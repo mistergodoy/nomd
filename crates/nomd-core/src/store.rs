@@ -7,8 +7,8 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, ToSql, TransactionBehavior, params};
 
 use crate::model::{
-    Event, Item, ItemDetail, ItemFilter, ItemPatch, LinkInfo, LinkKind, NewItem, RefKind,
-    SearchHit, Status,
+    Event, Item, ItemDetail, ItemFilter, ItemPatch, LinkInfo, LinkKind, NewItem, RefKind, Rule,
+    SearchHit, Session, Status,
 };
 use crate::search::{fts_query, search_text};
 use crate::{Error, Result, db};
@@ -77,6 +77,13 @@ impl Store {
 
     pub fn actor(&self) -> &Actor {
         &self.actor
+    }
+
+    /// Updates where writes are made from. Long-lived processes (the MCP
+    /// server) call it before each write: the branch can change under them.
+    pub fn set_location(&mut self, branch: Option<String>, worktree: Option<String>) {
+        self.actor.branch = branch;
+        self.actor.worktree = worktree;
     }
 
     pub fn base_branch(&self) -> Option<&str> {
@@ -503,14 +510,16 @@ impl Store {
         })
     }
 
-    pub fn add_ref(&mut self, id: i64, kind: RefKind, value: &str) -> Result<()> {
+    /// Returns whether the reference is new.
+    pub fn add_ref(&mut self, id: i64, kind: RefKind, value: &str) -> Result<bool> {
         self.write(|w| {
             get_item(w.conn, id)?;
             w.add_ref(id, kind, value)
         })
     }
 
-    pub fn add_tag(&mut self, id: i64, tag: &str) -> Result<()> {
+    /// Returns whether the tag is new.
+    pub fn add_tag(&mut self, id: i64, tag: &str) -> Result<bool> {
         self.write(|w| {
             get_item(w.conn, id)?;
             w.add_tag(id, tag)
@@ -743,7 +752,8 @@ impl Writer<'_> {
         Ok(())
     }
 
-    fn add_ref(&self, id: i64, kind: RefKind, value: &str) -> Result<()> {
+    /// Returns whether the reference is new.
+    fn add_ref(&self, id: i64, kind: RefKind, value: &str) -> Result<bool> {
         let value = value.trim();
         if value.is_empty() {
             return Err(Error::invalid("reference value is empty"));
@@ -762,10 +772,11 @@ impl Writer<'_> {
                 Some(value),
             )?;
         }
-        Ok(())
+        Ok(n == 1)
     }
 
-    fn add_tag(&self, id: i64, tag: &str) -> Result<()> {
+    /// Returns whether the tag is new.
+    fn add_tag(&self, id: i64, tag: &str) -> Result<bool> {
         let tag = tag.trim();
         if tag.is_empty() {
             return Err(Error::invalid("tag is empty"));
@@ -784,7 +795,7 @@ impl Writer<'_> {
                 Some(tag),
             )?;
         }
-        Ok(())
+        Ok(n == 1)
     }
 }
 
@@ -879,4 +890,226 @@ fn check_priority(p: u8) -> Result<()> {
 
 fn flag(b: bool) -> &'static str {
     if b { "1" } else { "0" }
+}
+
+// ------------------------------------------------------ sessions and rules
+
+const RULE_COLUMNS: &str = "id, scope, text, active, always, origin_branch, created_at, updated_at";
+
+const SESSION_COLUMNS: &str = "id, external_id, started_at, ended_at, summary, next_step, \
+    branch, worktree, commit_hash";
+
+fn rule_from_row(r: &Row<'_>) -> rusqlite::Result<Rule> {
+    Ok(Rule {
+        id: r.get(0)?,
+        scope: r.get(1)?,
+        text: r.get(2)?,
+        active: r.get(3)?,
+        always: r.get(4)?,
+        origin_branch: r.get(5)?,
+        created_at: r.get(6)?,
+        updated_at: r.get(7)?,
+    })
+}
+
+fn session_from_row(r: &Row<'_>) -> rusqlite::Result<Session> {
+    Ok(Session {
+        id: r.get(0)?,
+        external_id: r.get(1)?,
+        started_at: r.get(2)?,
+        ended_at: r.get(3)?,
+        summary: r.get(4)?,
+        next_step: r.get(5)?,
+        branch: r.get(6)?,
+        worktree: r.get(7)?,
+        commit_hash: r.get(8)?,
+    })
+}
+
+impl Store {
+    /// Starts a session and makes it the actor's: every later event carries
+    /// it. With `external_id`, an existing session with that id is resumed.
+    pub fn start_session(&mut self, external_id: Option<&str>) -> Result<i64> {
+        let external_id = clean_opt(external_id);
+        if let Some(ext) = external_id
+            && let Some(id) = self
+                .conn
+                .query_row(
+                    "SELECT id FROM sessions WHERE external_id = ?1",
+                    [ext],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?
+        {
+            self.actor.session_id = Some(id);
+            return Ok(id);
+        }
+        let id = self.write(|w| {
+            w.conn.execute(
+                "INSERT INTO sessions(external_id, branch, worktree) VALUES (?1, ?2, ?3)",
+                params![external_id, w.actor.branch, w.actor.worktree],
+            )?;
+            let id = w.conn.last_insert_rowid();
+            w.event(
+                "session",
+                &id.to_string(),
+                "create",
+                None,
+                None,
+                external_id,
+            )?;
+            Ok(id)
+        })?;
+        self.actor.session_id = Some(id);
+        Ok(id)
+    }
+
+    /// The actor's session, started on first use.
+    pub fn ensure_session(&mut self) -> Result<i64> {
+        match self.actor.session_id {
+            Some(id) => Ok(id),
+            None => self.start_session(None),
+        }
+    }
+
+    /// Records the handoff of the current session: what was done and what
+    /// comes next. Replaces any previous summary of the same session.
+    pub fn record_session(&mut self, summary: &str, next_step: &str) -> Result<i64> {
+        let (Some(summary), Some(next_step)) =
+            (clean_opt(Some(summary)), clean_opt(Some(next_step)))
+        else {
+            return Err(Error::invalid("summary and next step are both required"));
+        };
+        let id = self.ensure_session()?;
+        self.write(|w| {
+            let (old_summary, old_next): (Option<String>, Option<String>) = w.conn.query_row(
+                "SELECT summary, next_step FROM sessions WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            w.conn.execute(
+                "UPDATE sessions SET summary = ?1, next_step = ?2 WHERE id = ?3",
+                params![summary, next_step, id],
+            )?;
+            let sid = id.to_string();
+            if old_summary.as_deref() != Some(summary) {
+                w.event(
+                    "session",
+                    &sid,
+                    "update",
+                    Some("summary"),
+                    old_summary.as_deref(),
+                    Some(summary),
+                )?;
+            }
+            if old_next.as_deref() != Some(next_step) {
+                w.event(
+                    "session",
+                    &sid,
+                    "update",
+                    Some("next_step"),
+                    old_next.as_deref(),
+                    Some(next_step),
+                )?;
+            }
+            Ok(id)
+        })
+    }
+
+    pub fn get_session(&self, id: i64) -> Result<Option<Session>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE id = ?1"),
+                [id],
+                session_from_row,
+            )
+            .optional()?)
+    }
+
+    /// Most recent session that left a summary (the latest handoff).
+    pub fn last_handoff(&self) -> Result<Option<Session>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT {SESSION_COLUMNS} FROM sessions WHERE summary IS NOT NULL
+                     ORDER BY id DESC LIMIT 1"
+                ),
+                [],
+                session_from_row,
+            )
+            .optional()?)
+    }
+
+    /// Telemetry: the agent pulled an item it was not necessarily given
+    /// (see docs/DESIGN.md §9, "falta"). No-op without a session.
+    pub fn record_pull(&mut self, item_id: i64) -> Result<()> {
+        if let Some(sid) = self.actor.session_id {
+            self.conn.execute(
+                "INSERT INTO injections(session_id, origin, target_type, target_id)
+                 VALUES (?1, 'pulled', 'item', ?2)",
+                params![sid, item_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn create_rule(&mut self, scope: &str, text: &str, always: bool) -> Result<i64> {
+        let scope = scope.trim();
+        let text = text.trim();
+        if scope.is_empty() || text.is_empty() {
+            return Err(Error::invalid("rule scope and text are both required"));
+        }
+        self.write(|w| {
+            w.conn.execute(
+                "INSERT INTO rules(scope, text, always, origin_branch, search_text)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![scope, text, always, w.actor.branch, search_text(text)],
+            )?;
+            let id = w.conn.last_insert_rowid();
+            w.event("rule", &id.to_string(), "create", None, None, Some(text))?;
+            Ok(id)
+        })
+    }
+
+    pub fn set_rule_active(&mut self, id: i64, active: bool) -> Result<()> {
+        self.write(|w| {
+            let cur: bool = w
+                .conn
+                .query_row("SELECT active FROM rules WHERE id = ?1", [id], |r| r.get(0))
+                .optional()?
+                .ok_or_else(|| Error::invalid(format!("rule {id} not found")))?;
+            if cur == active {
+                let state = if active { "active" } else { "inactive" };
+                return Err(Error::invalid(format!("rule {id} is already {state}")));
+            }
+            w.conn.execute(
+                &format!("UPDATE rules SET active = ?1, updated_at = {NOW} WHERE id = ?2"),
+                params![active, id],
+            )?;
+            w.event(
+                "rule",
+                &id.to_string(),
+                "update",
+                Some("active"),
+                Some(flag(cur)),
+                Some(flag(active)),
+            )
+        })
+    }
+
+    /// Rules, `always` ones first.
+    pub fn list_rules(&self, include_inactive: bool) -> Result<Vec<Rule>> {
+        let filter = if include_inactive {
+            ""
+        } else {
+            "WHERE active = 1"
+        };
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {RULE_COLUMNS} FROM rules {filter} ORDER BY always DESC, scope, id"
+        ))?;
+        let rows = stmt.query_map([], rule_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
 }

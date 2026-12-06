@@ -210,6 +210,36 @@ pub struct ItemDetail {
     pub events: Vec<Event>,
 }
 
+/// Replaces CLAUDE.md: a standing instruction for the agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rule {
+    pub id: i64,
+    /// `global`, `project` or a path glob such as `src/parser/**`.
+    pub scope: String,
+    pub text: String,
+    pub active: bool,
+    /// Injected at the start of every session, whatever the request.
+    pub always: bool,
+    pub origin_branch: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// One agent session: replaces HANDOFF.md.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Session {
+    pub id: i64,
+    /// `session_id` given by the agent host (Claude Code hooks).
+    pub external_id: Option<String>,
+    pub started_at: String,
+    pub ended_at: Option<String>,
+    pub summary: Option<String>,
+    pub next_step: Option<String>,
+    pub branch: Option<String>,
+    pub worktree: Option<String>,
+    pub commit_hash: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct SearchHit {
     pub item: Item,

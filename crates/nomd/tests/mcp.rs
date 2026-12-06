@@ -1,0 +1,281 @@
+//! Talks MCP (JSON-RPC over stdio) to `nomd mcp`, the way an agent host does.
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+use nomd_core::{Actor, Store};
+use serde_json::{Value, json};
+
+struct Client {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    next_id: i64,
+}
+
+impl Client {
+    fn spawn(db: &Path) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_nomd"))
+            .arg("mcp")
+            .env("NOMD_DB", db)
+            .current_dir(db.parent().unwrap())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        Self {
+            child,
+            stdin,
+            stdout,
+            next_id: 1,
+        }
+    }
+
+    fn send(&mut self, msg: Value) {
+        writeln!(self.stdin, "{msg}").unwrap();
+        self.stdin.flush().unwrap();
+    }
+
+    /// Sends a request and returns its response, skipping notifications.
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        loop {
+            let mut line = String::new();
+            assert!(
+                self.stdout.read_line(&mut line).unwrap() > 0,
+                "server closed stdout"
+            );
+            let msg: Value = serde_json::from_str(&line)
+                .unwrap_or_else(|e| panic!("stdout is not JSON-RPC ({e}): {line}"));
+            if msg["id"] == json!(id) {
+                return msg;
+            }
+        }
+    }
+
+    /// Calls a tool; returns (is_error, text).
+    fn call(&mut self, tool: &str, args: Value) -> (bool, String) {
+        let resp = self.request("tools/call", json!({"name": tool, "arguments": args}));
+        let result = &resp["result"];
+        assert!(result.is_object(), "protocol error calling {tool}: {resp}");
+        let text = result["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        (result["isError"].as_bool().unwrap_or(false), text)
+    }
+
+    fn ok(&mut self, tool: &str, args: Value) -> String {
+        let (err, text) = self.call(tool, args.clone());
+        assert!(!err, "{tool}({args}) failed: {text}");
+        text
+    }
+
+    fn refused(&mut self, tool: &str, args: Value) -> String {
+        let (err, text) = self.call(tool, args.clone());
+        assert!(err, "{tool}({args}) should have been refused, got: {text}");
+        text
+    }
+
+    fn close(mut self) {
+        drop(self.stdin);
+        let status = self.child.wait().unwrap();
+        assert!(status.success(), "nomd mcp exited with {status}");
+    }
+}
+
+#[test]
+fn full_agent_flow_over_stdio() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    drop(Store::open(&db, Actor::default()).unwrap());
+
+    let mut c = Client::spawn(&db);
+    let init = c.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "nomd-test", "version": "0"}
+        }),
+    );
+    let info = &init["result"];
+    assert_eq!(info["serverInfo"]["name"], "nomd", "{init}");
+    assert!(
+        info["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("record_session"),
+        "{init}"
+    );
+    assert!(info["capabilities"]["tools"].is_object(), "{init}");
+    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    let tools = c.request("tools/list", json!({}));
+    let mut names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "claim",
+            "create_item",
+            "create_rule",
+            "link",
+            "list_items",
+            "list_rules",
+            "ready",
+            "record_session",
+            "search",
+            "set_rule_active",
+            "set_status",
+            "show",
+            "update_item"
+        ]
+    );
+
+    // Writes.
+    assert_eq!(
+        c.ok(
+            "create_item",
+            json!({"title": "Write the parser", "priority": 1, "files": ["src/parser.rs"]})
+        ),
+        "created #1"
+    );
+    assert_eq!(
+        c.ok("create_item", json!({"title": "Ship", "kind": "task"})),
+        "created #2"
+    );
+    c.ok("link", json!({"src": 1, "kind": "blocks", "dst": 2}));
+    assert!(
+        c.refused("link", json!({"src": 2, "kind": "blocks", "dst": 1}))
+            .contains("cycle")
+    );
+    assert!(
+        c.refused("create_item", json!({"title": "x", "kind": "epic"}))
+            .contains("expected one of")
+    );
+    assert!(
+        c.refused("set_status", json!({"id": 1, "status": "blocked"}))
+            .contains("reason")
+    );
+    assert!(c.refused("show", json!({"id": 99})).contains("not found"));
+
+    // Reads.
+    let ready = c.ok("ready", json!({}));
+    assert!(
+        ready.contains("Write the parser") && !ready.contains("Ship"),
+        "{ready}"
+    );
+    assert!(c.ok("search", json!({"query": "parsers"})).contains("#1"));
+
+    // Claims carry the session.
+    assert_eq!(c.ok("claim", json!({"id": 1})), "#1 claimed by session-1");
+    c.ok("set_status", json!({"id": 1, "status": "in_progress"}));
+    let shown = c.ok("show", json!({"id": 1}));
+    assert!(shown.contains("claimed by: session-1"), "{shown}");
+    assert!(shown.contains("file: src/parser.rs"), "{shown}");
+
+    assert_eq!(
+        c.ok(
+            "update_item",
+            json!({"id": 1, "add_tags": ["parser"], "add_files": ["src/parser.rs"]})
+        ),
+        "updated #1"
+    );
+    assert_eq!(
+        c.ok("update_item", json!({"id": 1, "add_tags": ["parser"]})),
+        "#1: nothing changed"
+    );
+
+    // Rules and handoff.
+    assert_eq!(
+        c.ok(
+            "create_rule",
+            json!({"text": "Respond in Portuguese", "always": true})
+        ),
+        "created rule R1"
+    );
+    assert!(
+        c.ok("list_rules", json!({}))
+            .contains("R1 (project) [always]: Respond in Portuguese")
+    );
+    assert_eq!(
+        c.ok(
+            "record_session",
+            json!({"summary": "Parser started", "next_step": "Finish #1"})
+        ),
+        "session 1 recorded"
+    );
+    c.close();
+
+    // A new session (new process) starts from the handoff.
+    let mut c = Client::spawn(&db);
+    c.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "nomd-test", "version": "0"}
+        }),
+    );
+    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let ready = c.ok("ready", json!({}));
+    assert!(ready.starts_with("last handoff:\nsession 1"), "{ready}");
+    assert!(
+        ready.contains("done: Parser started") && ready.contains("next: Finish #1"),
+        "{ready}"
+    );
+    assert!(
+        c.refused("claim", json!({"id": 1}))
+            .contains("claimed by session-1")
+    );
+    c.close();
+
+    // What the server wrote is in the database.
+    let s = Store::open(&db, Actor::default()).unwrap();
+    let h = s.last_handoff().unwrap().unwrap();
+    assert_eq!(h.summary.as_deref(), Some("Parser started"));
+    let events_with_session: i64 = s
+        .connection()
+        .query_row(
+            "SELECT count(*) FROM events WHERE session_id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(events_with_session >= 8, "{events_with_session}");
+    let pulls: i64 = s
+        .connection()
+        .query_row(
+            "SELECT count(*) FROM injections WHERE origin = 'pulled' AND target_id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(pulls, 1, "show records a pull");
+}
+
+#[test]
+fn missing_database_fails_loudly_before_serving() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_nomd"))
+        .arg("mcp")
+        .env("NOMD_DB", dir.path().join("nope.db"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty(), "nothing on the protocol channel");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("nomd init"));
+}

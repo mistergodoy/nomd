@@ -1,0 +1,417 @@
+//! MCP server: the agent's only write path into the tracker.
+//!
+//! Every tool goes through the same `Store` operations as the CLI. Refusals
+//! (validation, constraints, triggers) come back as tool errors the agent
+//! can read and act on. One server process is one agent session: the
+//! session row is created on the first tool call, and every event the
+//! process writes carries it.
+
+use std::path::PathBuf;
+use std::str::FromStr;
+use std::sync::{Arc, Mutex};
+
+use nomd_core::{ItemFilter, ItemPatch, Kind, LinkKind, NewItem, RefKind, Status, Store, render};
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::{ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router};
+use serde::Deserialize;
+
+#[derive(Clone)]
+pub struct Nomd {
+    state: Arc<Mutex<State>>,
+}
+
+struct State {
+    store: Store,
+    cwd: PathBuf,
+}
+
+type ToolResult = Result<String, String>;
+
+fn parse<T: FromStr<Err = nomd_core::Error>>(s: &str) -> Result<T, String> {
+    s.trim()
+        .parse()
+        .map_err(|e: nomd_core::Error| e.to_string())
+}
+
+fn parse_all<T: FromStr<Err = nomd_core::Error>>(items: &[String]) -> Result<Vec<T>, String> {
+    items.iter().map(|s| parse(s)).collect()
+}
+
+impl Nomd {
+    pub fn new(store: Store, cwd: PathBuf) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(State { store, cwd })),
+        }
+    }
+
+    /// Runs `f` on the store. Writes first refresh the branch: it may have
+    /// changed since the server started.
+    fn with<T>(
+        &self,
+        write: bool,
+        f: impl FnOnce(&mut Store) -> nomd_core::Result<T>,
+    ) -> Result<T, String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "internal error: nomd state lock poisoned".to_owned())?;
+        let State { store, cwd } = &mut *guard;
+        if write {
+            let (branch, worktree) = crate::location_of(cwd);
+            store.set_location(branch, worktree);
+        }
+        store.ensure_session().map_err(|e| e.to_string())?;
+        f(store).map_err(|e| e.to_string())
+    }
+
+    fn holder(store: &Store) -> String {
+        match store.actor().session_id {
+            Some(id) => format!("session-{id}"),
+            None => "mcp".to_owned(),
+        }
+    }
+}
+
+// ------------------------------------------------------------- parameters
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct CreateItem {
+    /// One of: task, debt, decision, note, bug. Default: task.
+    #[serde(default)]
+    kind: Option<String>,
+    title: String,
+    /// Details: context, acceptance criteria, what was tried, why.
+    #[serde(default)]
+    body: Option<String>,
+    /// 0 (most urgent) to 4. Default: 2.
+    #[serde(default)]
+    priority: Option<u8>,
+    /// Parent item id (for subtasks).
+    #[serde(default)]
+    parent_id: Option<i64>,
+    /// Repository-relative paths this item is about.
+    #[serde(default)]
+    files: Vec<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    /// Keep the item even if the current branch is discarded (lessons learned).
+    #[serde(default)]
+    permanent: bool,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct UpdateItem {
+    id: i64,
+    #[serde(default)]
+    title: Option<String>,
+    /// New body; an empty string clears it.
+    #[serde(default)]
+    body: Option<String>,
+    /// One of: task, debt, decision, note, bug.
+    #[serde(default)]
+    kind: Option<String>,
+    /// 0 (most urgent) to 4.
+    #[serde(default)]
+    priority: Option<u8>,
+    /// New parent id. Use clear_parent to remove the parent.
+    #[serde(default)]
+    parent_id: Option<i64>,
+    #[serde(default)]
+    clear_parent: bool,
+    #[serde(default)]
+    permanent: Option<bool>,
+    /// Repository-relative paths to add as references.
+    #[serde(default)]
+    add_files: Vec<String>,
+    #[serde(default)]
+    add_tags: Vec<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct SetStatus {
+    id: i64,
+    /// One of: open, in_progress, blocked, done, discarded.
+    status: String,
+    /// Required for blocked (and only for it): what the item waits on outside the
+    /// tracker. Blocking by another item is a `blocks` link instead.
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct Link {
+    /// Source item: `src <kind> dst`.
+    src: i64,
+    /// One of: blocks, related, supersedes, duplicates.
+    kind: String,
+    dst: i64,
+    /// Remove the link instead of creating it.
+    #[serde(default)]
+    remove: bool,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct Claim {
+    id: i64,
+    /// Release this session's claim instead of taking one.
+    #[serde(default)]
+    release: bool,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct ListItems {
+    /// Filter by status (open, in_progress, blocked, done, discarded). Default: not closed.
+    #[serde(default)]
+    status: Vec<String>,
+    /// Filter by kind (task, debt, decision, note, bug).
+    #[serde(default)]
+    kind: Vec<String>,
+    #[serde(default)]
+    tag: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct Search {
+    /// Free text (accents and plurals don't matter). `word*` = prefix,
+    /// "quoted phrase" = required, in order.
+    query: String,
+    /// Default: 20.
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct Show {
+    id: i64,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct RecordSession {
+    /// What this session did, decided and left unfinished.
+    summary: String,
+    /// The concrete next step for whoever continues.
+    next_step: String,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct ListRules {
+    #[serde(default)]
+    include_inactive: bool,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct CreateRule {
+    /// The instruction, as it should be read by an agent.
+    text: String,
+    /// `project` (default), `global`, or a path glob such as `src/parser/**`.
+    #[serde(default)]
+    scope: Option<String>,
+    /// Inject at the start of every session, whatever the request.
+    #[serde(default)]
+    always: bool,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct SetRuleActive {
+    id: i64,
+    active: bool,
+}
+
+// ------------------------------------------------------------------ tools
+
+#[tool_router]
+impl Nomd {
+    #[tool(description = "Create an item: task, debt (tech debt), decision, note or bug.")]
+    fn create_item(&self, Parameters(p): Parameters<CreateItem>) -> ToolResult {
+        let kind = match &p.kind {
+            Some(k) => parse::<Kind>(k)?,
+            None => Kind::Task,
+        };
+        let mut new = NewItem::new(kind, p.title);
+        new.body = p.body;
+        new.priority = p.priority.unwrap_or(2);
+        new.parent_id = p.parent_id;
+        new.permanent = p.permanent;
+        new.refs = p.files.into_iter().map(|f| (RefKind::File, f)).collect();
+        new.tags = p.tags;
+        let id = self.with(true, |s| s.create_item(new))?;
+        Ok(format!("created #{id}"))
+    }
+
+    #[tool(description = "Change fields of an item and add file references or tags.")]
+    fn update_item(&self, Parameters(p): Parameters<UpdateItem>) -> ToolResult {
+        let kind = p.kind.as_deref().map(parse::<Kind>).transpose()?;
+        let parent_id = match (p.clear_parent, p.parent_id) {
+            (true, Some(_)) => return Err("use either parent_id or clear_parent".into()),
+            (true, None) => Some(None),
+            (false, p) => p.map(Some),
+        };
+        let patch = ItemPatch {
+            kind,
+            title: p.title,
+            body: p.body.map(|b| Some(b).filter(|b| !b.trim().is_empty())),
+            priority: p.priority,
+            parent_id,
+            permanent: p.permanent,
+        };
+        let id = p.id;
+        self.with(true, |s| {
+            let mut changed = s.update_item(id, patch)?;
+            for f in &p.add_files {
+                changed |= s.add_ref(id, RefKind::File, f)?;
+            }
+            for t in &p.add_tags {
+                changed |= s.add_tag(id, t)?;
+            }
+            Ok(if changed {
+                format!("updated #{id}")
+            } else {
+                format!("#{id}: nothing changed")
+            })
+        })
+    }
+
+    #[tool(
+        description = "Move an item to open, in_progress, blocked (with reason), done or discarded."
+    )]
+    fn set_status(&self, Parameters(p): Parameters<SetStatus>) -> ToolResult {
+        let status = parse::<Status>(&p.status)?;
+        self.with(true, |s| s.set_status(p.id, status, p.reason.as_deref()))?;
+        Ok(format!("#{} -> {status}", p.id))
+    }
+
+    #[tool(
+        description = "Link two items (src blocks/related/supersedes/duplicates dst), or remove a link."
+    )]
+    fn link(&self, Parameters(p): Parameters<Link>) -> ToolResult {
+        let kind = parse::<LinkKind>(&p.kind)?;
+        if p.remove {
+            self.with(true, |s| s.unlink(p.src, kind, p.dst))?;
+            Ok(format!("removed #{} {kind} #{}", p.src, p.dst))
+        } else {
+            self.with(true, |s| s.link(p.src, kind, p.dst))?;
+            Ok(format!("#{} {kind} #{}", p.src, p.dst))
+        }
+    }
+
+    #[tool(
+        description = "Claim an item for this session before working on it (fails if another session holds it), or release it."
+    )]
+    fn claim(&self, Parameters(p): Parameters<Claim>) -> ToolResult {
+        self.with(true, |s| {
+            let holder = Self::holder(s);
+            if p.release {
+                s.release(p.id, Some(&holder))?;
+                Ok(format!("#{} released", p.id))
+            } else {
+                s.claim(p.id, &holder)?;
+                Ok(format!("#{} claimed by {holder}", p.id))
+            }
+        })
+    }
+
+    #[tool(
+        description = "Start here: the last session's handoff, then the items that can be worked on now (no open blocker, no open child), most urgent first."
+    )]
+    fn ready(&self) -> ToolResult {
+        self.with(false, |s| {
+            let mut out = String::new();
+            if let Some(h) = s.last_handoff()? {
+                out.push_str("last handoff:\n");
+                out.push_str(&render::handoff(&h));
+                out.push('\n');
+            }
+            out.push_str("ready:\n");
+            out.push_str(&render::item_list(&s.ready()?));
+            Ok(out)
+        })
+    }
+
+    #[tool(description = "List items by status, kind or tag (default: everything not closed).")]
+    fn list_items(&self, Parameters(p): Parameters<ListItems>) -> ToolResult {
+        let filter = ItemFilter {
+            statuses: parse_all(&p.status)?,
+            kinds: parse_all(&p.kind)?,
+            tag: p.tag,
+            include_archived: false,
+        };
+        self.with(false, |s| Ok(render::item_list(&s.list_items(&filter)?)))
+    }
+
+    #[tool(
+        description = "Full-text search over items (closed ones included), most relevant first."
+    )]
+    fn search(&self, Parameters(p): Parameters<Search>) -> ToolResult {
+        let limit = p.limit.unwrap_or(20).clamp(1, 100);
+        self.with(false, |s| {
+            let hits = s.search(&p.query, limit)?;
+            if hits.is_empty() {
+                return Ok("(no matches)\n".to_owned());
+            }
+            Ok(hits
+                .iter()
+                .map(|h| render::item_line(&h.item) + "\n")
+                .collect())
+        })
+    }
+
+    #[tool(description = "Show one item in full: body, children, links, files, tags and history.")]
+    fn show(&self, Parameters(p): Parameters<Show>) -> ToolResult {
+        self.with(false, |s| {
+            let detail = s.show(p.id)?;
+            s.record_pull(p.id)?;
+            Ok(render::detail(&detail))
+        })
+    }
+
+    #[tool(
+        description = "Record this session's handoff: what was done and the next step. Call before ending."
+    )]
+    fn record_session(&self, Parameters(p): Parameters<RecordSession>) -> ToolResult {
+        let id = self.with(true, |s| s.record_session(&p.summary, &p.next_step))?;
+        Ok(format!("session {id} recorded"))
+    }
+
+    #[tool(description = "List the project's rules (the instructions CLAUDE.md used to hold).")]
+    fn list_rules(&self, Parameters(p): Parameters<ListRules>) -> ToolResult {
+        self.with(false, |s| {
+            Ok(render::rule_list(&s.list_rules(p.include_inactive)?))
+        })
+    }
+
+    #[tool(description = "Create a rule: a standing instruction for future sessions.")]
+    fn create_rule(&self, Parameters(p): Parameters<CreateRule>) -> ToolResult {
+        let scope = p.scope.unwrap_or_else(|| "project".to_owned());
+        let id = self.with(true, |s| s.create_rule(&scope, &p.text, p.always))?;
+        Ok(format!("created rule R{id}"))
+    }
+
+    #[tool(description = "Deactivate or reactivate a rule (rules are never deleted).")]
+    fn set_rule_active(&self, Parameters(p): Parameters<SetRuleActive>) -> ToolResult {
+        self.with(true, |s| s.set_rule_active(p.id, p.active))?;
+        let state = if p.active { "activated" } else { "deactivated" };
+        Ok(format!("R{} {state}", p.id))
+    }
+}
+
+// The macro takes a literal only.
+#[tool_handler(
+    name = "nomd",
+    instructions = "nomd is this project's work tracker and memory: it replaces TODO, HANDOFF, NOTES and CLAUDE.md files. Never write those markdown files; record here instead. Start with `ready` (what can be done now). `search` before creating an item, to avoid duplicates. Record decisions, tech debt, bugs and notes as items as soon as they come up. `claim` an item before working on it and move it through `set_status`. Before ending, call `record_session` with what was done and the next step."
+)]
+impl ServerHandler for Nomd {}
+
+/// Serves MCP on stdin/stdout until the client disconnects. Nothing else may
+/// write to stdout while it runs.
+pub fn serve(store: Store, cwd: PathBuf) -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async move {
+        let service = Nomd::new(store, cwd)
+            .serve(rmcp::transport::stdio())
+            .await?;
+        service.waiting().await?;
+        anyhow::Ok(())
+    })
+}

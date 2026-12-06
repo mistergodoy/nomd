@@ -181,26 +181,38 @@ O `UserPromptSubmit` roda a cada mensagem. Não reinjeta o que já entrou nesta 
 
 Esses três números, por sessão, alimentam o ajuste de pesos (Fase 6) e o README (Fase 7).
 
-## 10. Ferramentas do MCP (primeira versão)
+## 10. Servidor MCP (Fase 3)
+
+`nomd mcp`, com `rmcp` 3.12 sobre stdio. 13 ferramentas, que chamam as mesmas operações do núcleo que a CLI e devolvem o mesmo texto (`nomd_core::render`):
 
 | Ferramenta | Função |
 |---|---|
-| `create_item` | kind, título, corpo, prioridade, pai, refs, tags, `permanent` |
-| `update_item` | campos permitidos; gera evento |
+| `ready` | **ponto de partida**: último resumo de sessão + itens prontos. Até a Fase 4 é o único jeito de uma sessão nova ver o resumo de sessão |
+| `create_item` | kind, título, corpo, prioridade, pai, arquivos, tags, `permanent` |
+| `update_item` | campos, `clear_parent`, `add_files`, `add_tags` |
 | `set_status` | `blocked` exige motivo; respeita triggers |
-| `link` / `unlink` | vínculo; checa ciclo antes |
-| `claim` / `release` | reserva atômica de item |
-| `ready` | view `ready` |
-| `search` | FTS com filtros (kind, status, tag) |
-| `show` | item completo + vínculos + refs + eventos |
+| `link` | cria ou remove (`remove`) vínculo; checa ciclo |
+| `claim` | reserva atômica para a sessão (`session-<id>`), ou libera (`release`) |
+| `list_items` | filtro por status, kind, tag |
+| `search` | FTS da seção 9.1 |
+| `show` | item completo; registra `injections` com origem `pulled` |
 | `record_session` | resumo + próximo passo |
-| `list_rules` / `create_rule` | gestão de regras |
+| `list_rules` / `create_rule` / `set_rule_active` | gestão de regras |
+
+- **Uma sessão por processo**: o servidor cria a linha em `sessions` na primeira chamada de ferramenta (não no `initialize`, para não criar sessão em verificação de saúde), e todo evento dele leva esse `session_id`.
+- **Branch lido a cada escrita**: o processo dura a sessão inteira e o branch pode mudar.
+- **Recusas viram erro de ferramenta** (`isError: true`) com a mensagem do núcleo ou do banco, para o agente ler e corrigir. Erro de protocolo só para falha de infraestrutura.
+- **Falha ruidosa**: sem banco, `nomd mcp` sai com erro no stderr antes de servir, e nada vai para o stdout.
+- **Custo de contexto medido**: a lista de ferramentas tem ~6,9 KB (~2 mil tokens por sessão), mais as instruções do servidor.
+- **Teste real** (05/12/2026; Claude Code em modo `-p` com o Haiku, só o MCP do nomd permitido, pedido em linguagem natural sem citar ferramentas): a sessão 1 começou pelo `ready`, buscou antes de criar, registrou decisão (`permanent`), débito, tarefa com 3 subtarefas e bloqueios em ordem, e fechou com `record_session` (22 turnos, US$ 0,014). A sessão 2 leu o resumo no `ready`, reservou o próximo item, liberou a reserva quando não pôde escrever código e registrou o resumo dela (11 turnos, US$ 0,008). Nenhuma tentativa de escrever `.md`.
 
 ## 11. Comandos da CLI
 
 ```
 nomd init                    # cria o banco (e, na Fase 4, instala hooks)
-nomd add / ls / ready / show / status / link / search
+nomd add / ls / ready / show / status / link / unlink / search / reindex
+nomd rule add|ls|on|off      # regras
+nomd handoff                 # último resumo de sessão
 nomd context --start         # hook SessionStart
 nomd context --prompt        # hook UserPromptSubmit (lê stdin)
 nomd mcp                     # servidor MCP (stdio)
@@ -237,8 +249,9 @@ nomd import-md <dir>         # migra .md antigos para o banco
 - [x] Tantivy descartado.
 
 ### Fase 3 — Servidor MCP
-- [ ] `rmcp` sobre stdio; ferramentas da seção 10.
-- [ ] `claude mcp add nomd -- nomd mcp`; teste real de uma sessão só com o MCP.
+- [x] `rmcp` sobre stdio; ferramentas da seção 10; núcleo com regras, sessões e telemetria de `show`.
+- [x] Teste de protocolo (JSON-RPC por stdio, duas sessões seguidas).
+- [x] `claude mcp add --scope local nomd -- nomd mcp` neste repositório; teste real com duas sessões só com o MCP.
 
 ### Fase 4 — Contexto e hooks
 - [ ] `context --start` e `context --prompt` com orçamento, sinais, deduplicação e `injections`.

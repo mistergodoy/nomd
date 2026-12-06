@@ -10,12 +10,13 @@ mod error;
 pub mod git;
 pub mod location;
 mod model;
+pub mod render;
 pub mod search;
 mod store;
 
 pub use error::{Error, Result};
 pub use model::{
     Event, Item, ItemDetail, ItemFilter, ItemPatch, Kind, LinkInfo, LinkKind, NewItem, RefKind,
-    SearchHit, Status,
+    Rule, SearchHit, Session, Status,
 };
 pub use store::{Actor, Store};

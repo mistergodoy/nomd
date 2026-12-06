@@ -14,8 +14,13 @@ path = "src/main.rs"
 nomd-core.workspace = true
 anyhow.workspace = true
 clap.workspace = true
+rmcp = { version = "3.12.1", default-features = false, features = ["server", "macros", "transport-io"] }
+tokio = { version = "1.54.1", features = ["rt", "macros", "io-std"] }
+serde = { version = "1.0.229", features = ["derive"] }
+schemars = "1.2.3"
 
 [dev-dependencies]
+serde_json = "1.0.154"
 tempfile.workspace = true
 
 [lints]
