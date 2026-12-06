@@ -125,7 +125,7 @@ Fonte da verdade: `crates/nomd-core/migrations/*.sql`. Resumo:
 | `sessions` | uma linha por sessão do agente; `external_id` = `session_id` do Claude Code; resumo, próximo passo, branch, worktree, commit, fim; `context_epoch`, `context_reset_at` e `handoff_event` (seção 9.2) |
 | `branches` | branches não-base, seu estado e `start_commit` (HEAD na primeira escrita) |
 | `events` | auditoria e base da reversão: alvo (tipo + id, sem FK), ação, campo, valor antigo/novo, sessão, branch, `reverted_at`. Só-anexa |
-| `injections` | telemetria de contexto: o que foi injetado, de onde (`start`, `prompt`, `pulled`), pontuação, tokens, época |
+| `injections` | telemetria de contexto: o que foi injetado, de onde (`start`, `prompt`, `pulled`), por quais sinais (`signals`), pontuação, tokens, época |
 | `items_fts`, `rules_fts` | FTS5 de conteúdo externo sobre as colunas `search_*` |
 | view `ready` | "o que dá para fazer agora": `task`/`debt`/`bug` abertos, sem bloqueador aberto, sem filho aberto |
 
@@ -215,6 +215,7 @@ Implementação (`nomd stats`), por sessão, contando só itens injetados no in�
 - **ruído** (`noise`): injetado e nunca tocado;
 - **falta** (`miss`): item que a sessão puxou ou alterou sem tê-lo recebido antes. Itens criados na sessão não contam.
 - Também: tokens injetados no início e por mensagem, mensagens que receberam contexto, regras injetadas. As linhas de prontos do início não são registradas e não entram na conta.
+- **Por sinal**: cada injeção grava os sinais que a trouxeram (`context::Signal`: `cited`, `path_in_prompt`, `path_changed`, `text`, `blocker`, `parent` e, no início, `always_rule`, `handoff`, `in_progress`). Os bônus de prioridade e de andamento só reordenam e não são sinais. O `stats` soma acerto, lido e ruído por sinal; um item trazido por dois sinais conta nos dois. É o que diz qual peso mexer, sem deduzir a origem pela pontuação.
 - `--baseline CLAUDE.md TODO.md …` estima os tokens que os `.md` custavam por sessão, para comparar com o que o nomd injeta.
 
 **Ajuste dos pesos com uso real**, por projeto:
@@ -223,7 +224,7 @@ Implementação (`nomd stats`), por sessão, contando só itens injetados no in�
 3. `nomd import-md <pasta>` (conferir o plano) e `--apply`. Tirar os `.md` importados do caminho do agente.
 4. Trabalhar normalmente. Uma vez por semana: `nomd stats` e `nomd verify`.
 5. Sinais (constantes em `crates/nomd-core/src/context.rs`):
-   - ruído alto (> ~50% dos injetados) → subir o limiar (2,0) ou o mínimo da busca (razão 0,25, dois termos);
+   - ruído alto (> ~50% dos injetados) → ver na tabela por sinal de onde ele vem; baixar o peso desse sinal, ou subir o limiar (2,0) ou o mínimo da busca (razão 0,25, dois termos);
    - faltas frequentes → olhar quais itens faltaram (`nomd show`), ver qual sinal teria pego e baixar o limiar ou dar peso a esse sinal;
    - tokens por mensagem altos sem acerto → baixar o orçamento por mensagem (2 000).
 6. Cada ajuste vira um commit com os números de antes e depois na mensagem.

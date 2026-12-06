@@ -155,6 +155,22 @@ fn changed_files_and_path_rules() {
         .context_prompt("go on", &changed, PROMPT_BUDGET, &DEFAULT_COUNTER)
         .unwrap();
     assert!(c.text.contains("Parser drops BOM"), "{}", c.text);
+    let signals: Vec<(String, String)> = s
+        .connection()
+        .prepare("SELECT target_type, signals FROM injections ORDER BY target_type")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        signals,
+        [
+            ("item".to_owned(), "path_changed".to_owned()),
+            ("rule".to_owned(), "path_changed".to_owned())
+        ],
+        "why each entry came is recorded"
+    );
     assert!(c.text.contains("fuzz run"), "{}", c.text);
     assert!(!c.text.contains("Docs rule"), "{}", c.text);
 }

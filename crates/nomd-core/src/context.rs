@@ -13,7 +13,7 @@
 //! and record what they injected in `injections`, which feeds the
 //! miss/hit/noise metrics.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 use globset::Glob;
@@ -76,6 +76,72 @@ pub struct Context {
     pub indexed: usize,
 }
 
+/// Why an entry was injected, recorded with it (`injections.signals`) so
+/// the metrics can say which signal brings hits and which brings noise.
+/// Priority and in-progress bonuses only reorder; they are not signals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Signal {
+    /// `#N` in the prompt.
+    Cited,
+    /// File reference named in the prompt.
+    PathInPrompt,
+    /// File reference changed in the worktree.
+    PathChanged,
+    /// Full-text match.
+    Text,
+    /// Blocks a relevant item.
+    Blocker,
+    /// Parent of a relevant item.
+    Parent,
+    /// At start: `always` rule.
+    AlwaysRule,
+    /// At start: last handoff.
+    Handoff,
+    /// At start: item in progress.
+    InProgress,
+}
+
+impl Signal {
+    pub const ALL: [Signal; 9] = [
+        Signal::Cited,
+        Signal::PathInPrompt,
+        Signal::PathChanged,
+        Signal::Text,
+        Signal::Blocker,
+        Signal::Parent,
+        Signal::AlwaysRule,
+        Signal::Handoff,
+        Signal::InProgress,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Signal::Cited => "cited",
+            Signal::PathInPrompt => "path_in_prompt",
+            Signal::PathChanged => "path_changed",
+            Signal::Text => "text",
+            Signal::Blocker => "blocker",
+            Signal::Parent => "parent",
+            Signal::AlwaysRule => "always_rule",
+            Signal::Handoff => "handoff",
+            Signal::InProgress => "in_progress",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Signal> {
+        Signal::ALL.into_iter().find(|x| x.as_str() == s)
+    }
+
+    /// Comma-separated, as stored.
+    fn join(signals: &BTreeSet<Signal>) -> String {
+        signals
+            .iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Target {
     Item(i64),
@@ -105,7 +171,7 @@ struct Builder<'a> {
     used: usize,
     out: String,
     section: Option<&'static str>,
-    records: Vec<(Target, f64, usize)>,
+    records: Vec<(Target, f64, usize, String)>,
     index: Vec<String>,
     overflow: usize,
 }
@@ -194,7 +260,13 @@ impl<'a> Builder<'a> {
     }
 
     /// Adds an entry if it fits. Returns whether it was added.
-    fn push(&mut self, text: &str, target: Option<Target>, score: f64) -> bool {
+    fn push(
+        &mut self,
+        text: &str,
+        target: Option<Target>,
+        score: f64,
+        signals: &BTreeSet<Signal>,
+    ) -> bool {
         let header = self
             .section
             .map(|s| format!("## {s}\n"))
@@ -211,7 +283,7 @@ impl<'a> Builder<'a> {
         self.section = None;
         self.used += cost;
         if let Some(t) = target {
-            self.records.push((t, score, cost));
+            self.records.push((t, score, cost, Signal::join(signals)));
         }
         true
     }
@@ -249,10 +321,10 @@ impl<'a> Builder<'a> {
             {
                 let mut stmt = tx.prepare(
                     "INSERT INTO injections(session_id, origin, target_type, target_id,
-                                            score, tokens, epoch)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                                            score, tokens, epoch, signals)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 )?;
-                for (target, score, cost) in &self.records {
+                for (target, score, cost, signals) in &self.records {
                     let (kind, id) = target.parts();
                     stmt.execute(params![
                         session,
@@ -261,7 +333,8 @@ impl<'a> Builder<'a> {
                         id,
                         score,
                         *cost as i64,
-                        epoch
+                        epoch,
+                        signals
                     ])?;
                 }
             }
@@ -308,7 +381,12 @@ impl Store {
         for r in self.list_rules(false)?.into_iter().filter(|r| r.always) {
             let t = Target::Rule(r.id);
             if !b.already(t, Some(&r.updated_at))? {
-                b.push(&render::rule_line(&r), Some(t), ALWAYS_RULE);
+                b.push(
+                    &render::rule_line(&r),
+                    Some(t),
+                    ALWAYS_RULE,
+                    &BTreeSet::from([Signal::AlwaysRule]),
+                );
             }
         }
 
@@ -316,7 +394,12 @@ impl Store {
         if let Some(s) = self.last_handoff()? {
             let t = Target::Session(s.id);
             if !b.already(t, None)? {
-                b.push(&render::handoff(&s), Some(t), ALWAYS_RULE);
+                b.push(
+                    &render::handoff(&s),
+                    Some(t),
+                    ALWAYS_RULE,
+                    &BTreeSet::from([Signal::Handoff]),
+                );
             }
         }
 
@@ -330,7 +413,12 @@ impl Store {
             if b.already(t, Some(&i.updated_at))? {
                 continue;
             }
-            if !b.push(&item_block(i), Some(t), CITED) {
+            if !b.push(
+                &item_block(i),
+                Some(t),
+                CITED,
+                &BTreeSet::from([Signal::InProgress]),
+            ) {
                 b.index(render::item_line(i));
             }
         }
@@ -345,7 +433,7 @@ impl Store {
             .collect();
         let mut rest = 0;
         for i in &ready {
-            if i.priority > 1 || !b.push(&render::item_line(i), None, 0.0) {
+            if i.priority > 1 || !b.push(&render::item_line(i), None, 0.0, &BTreeSet::new()) {
                 rest += 1;
             }
         }
@@ -355,6 +443,7 @@ impl Store {
                 &format!("{rest} more ready item(s): call ready to list them"),
                 None,
                 0.0,
+                &BTreeSet::new(),
             );
         }
 
@@ -377,11 +466,17 @@ impl Store {
 
         // ---- items
         let mut scores: HashMap<i64, f64> = HashMap::new();
-        let add = |scores: &mut HashMap<i64, f64>, id: i64, s: f64| {
+        let mut why: HashMap<i64, BTreeSet<Signal>> = HashMap::new();
+        let add = |scores: &mut HashMap<i64, f64>,
+                   why: &mut HashMap<i64, BTreeSet<Signal>>,
+                   id: i64,
+                   s: f64,
+                   signal: Signal| {
             *scores.entry(id).or_default() += s;
+            why.entry(id).or_default().insert(signal);
         };
         for &id in &cited {
-            add(&mut scores, id, CITED);
+            add(&mut scores, &mut why, id, CITED, Signal::Cited);
         }
         {
             let mut stmt = conn.prepare("SELECT item_id, value FROM refs WHERE kind = 'file'")?;
@@ -389,8 +484,8 @@ impl Store {
             for r in refs {
                 let (id, value) = r?;
                 let value = normalize_path(&value);
-                if let Some(s) = path_score(&value, &prompt_paths, changed) {
-                    add(&mut scores, id, s);
+                if let Some((s, signal)) = path_score(&value, &prompt_paths, changed) {
+                    add(&mut scores, &mut why, id, s, signal);
                 }
             }
         }
@@ -413,7 +508,7 @@ impl Store {
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             for (id, s) in text_scores(&terms, &hits) {
-                add(&mut scores, id, s);
+                add(&mut scores, &mut why, id, s, Signal::Text);
             }
         }
 
@@ -450,10 +545,10 @@ impl Store {
                 .query_map([id], |r| r.get::<_, i64>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let parent = items[&id].parent_id;
-            for (other, s) in blockers
+            for (other, s, signal) in blockers
                 .into_iter()
-                .map(|b| (b, BLOCKER))
-                .chain(parent.map(|p| (p, PARENT)))
+                .map(|b| (b, BLOCKER, Signal::Blocker))
+                .chain(parent.map(|p| (p, PARENT, Signal::Parent)))
             {
                 if let std::collections::hash_map::Entry::Vacant(slot) = items.entry(other) {
                     let item = self.get_item(other)?;
@@ -462,7 +557,7 @@ impl Store {
                     }
                     slot.insert(item);
                 }
-                add(&mut scores, other, s);
+                add(&mut scores, &mut why, other, s, signal);
             }
         }
 
@@ -481,23 +576,26 @@ impl Store {
 
         // ---- rules
         let mut rule_scores: HashMap<i64, f64> = HashMap::new();
+        let mut rule_why: HashMap<i64, BTreeSet<Signal>> = HashMap::new();
         let rules = self.list_rules(false)?;
         for r in &rules {
             if r.always {
                 rule_scores.insert(r.id, ALWAYS_RULE);
+                rule_why.entry(r.id).or_default().insert(Signal::AlwaysRule);
             } else if !matches!(r.scope.as_str(), "global" | "project")
                 && let Ok(glob) = Glob::new(&r.scope)
             {
                 let m = glob.compile_matcher();
                 let s = if prompt_paths.iter().any(|p| m.is_match(p)) {
-                    Some(PATH_IN_PROMPT)
+                    Some((PATH_IN_PROMPT, Signal::PathInPrompt))
                 } else if changed.iter().any(|p| m.is_match(normalize_path(p))) {
-                    Some(PATH_CHANGED)
+                    Some((PATH_CHANGED, Signal::PathChanged))
                 } else {
                     None
                 };
-                if let Some(s) = s {
+                if let Some((s, signal)) = s {
                     rule_scores.insert(r.id, s);
+                    rule_why.entry(r.id).or_default().insert(signal);
                 }
             }
         }
@@ -520,6 +618,7 @@ impl Store {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             for (id, s) in text_scores(&terms, &hits) {
                 *rule_scores.entry(id).or_default() += s;
+                rule_why.entry(id).or_default().insert(Signal::Text);
             }
         }
 
@@ -536,7 +635,8 @@ impl Store {
                 continue;
             };
             let t = Target::Rule(id);
-            if !b.already(t, Some(&r.updated_at))? && !b.push(&render::rule_line(r), Some(t), score)
+            if !b.already(t, Some(&r.updated_at))?
+                && !b.push(&render::rule_line(r), Some(t), score, &rule_why[&id])
             {
                 b.index(render::rule_line(r));
             }
@@ -549,7 +649,7 @@ impl Store {
             if b.already(t, Some(&i.updated_at))? {
                 continue;
             }
-            if !b.push(&item_block(i), Some(t), score) {
+            if !b.push(&item_block(i), Some(t), score, &why[&id]) {
                 b.index(render::item_line(i));
             }
         }
@@ -627,11 +727,11 @@ fn same_file(a: &str, b: &str) -> bool {
         || b.strip_suffix(a).is_some_and(|p| p.ends_with('/'))
 }
 
-fn path_score(value: &str, prompt_paths: &[String], changed: &[String]) -> Option<f64> {
+fn path_score(value: &str, prompt_paths: &[String], changed: &[String]) -> Option<(f64, Signal)> {
     if prompt_paths.iter().any(|p| same_file(value, p)) {
-        Some(PATH_IN_PROMPT)
+        Some((PATH_IN_PROMPT, Signal::PathInPrompt))
     } else if changed.iter().any(|p| same_file(value, &normalize_path(p))) {
-        Some(PATH_CHANGED)
+        Some((PATH_CHANGED, Signal::PathChanged))
     } else {
         None
     }

@@ -1,4 +1,5 @@
-use nomd_core::context::{DEFAULT_COUNTER, PROMPT_BUDGET, START_BUDGET};
+use nomd_core::context::{DEFAULT_COUNTER, PROMPT_BUDGET, START_BUDGET, Signal};
+use nomd_core::metrics::Outcome;
 use nomd_core::{Actor, ItemPatch, Kind, NewItem, Status, Store};
 
 #[test]
@@ -46,6 +47,17 @@ fn hits_reads_noise_and_misses() {
         (3, 1, 1, 1, 2),
         "{st:?}"
     );
+    assert_eq!(
+        st.by_signal.get(&Some(Signal::Cited)),
+        Some(&Outcome {
+            given: 3,
+            hits: 1,
+            read: 1,
+            noise: 1
+        }),
+        "{st:?}"
+    );
+    assert_eq!(st.by_signal.len(), 1, "{st:?}");
     assert_eq!(st.rules, 1);
     assert_eq!(st.prompts_with_context, 1);
     assert!(st.start_tokens > 0 && st.start_tokens <= start.tokens as i64);

@@ -297,6 +297,38 @@ pub fn stats(store: &Store, limit: usize, baseline: &[PathBuf]) -> Result<()> {
             noise,
             pct(noise),
         );
+
+        // By signal: an item brought by two signals counts under both.
+        let mut by_signal: std::collections::BTreeMap<_, nomd_core::metrics::Outcome> =
+            Default::default();
+        for s in &sessions {
+            for (signal, o) in &s.by_signal {
+                let t = by_signal.entry(*signal).or_default();
+                t.given += o.given;
+                t.hits += o.hits;
+                t.read += o.read;
+                t.noise += o.noise;
+            }
+        }
+        if !by_signal.is_empty() {
+            println!(
+                "\n{:<15} {:>5} {:>4} {:>4} {:>5} {:>6}",
+                "signal", "items", "hit", "read", "noise", "noise%"
+            );
+            for (signal, o) in &by_signal {
+                let name = signal.map_or("(not recorded)", |s| s.as_str());
+                println!(
+                    "{:<15} {:>5} {:>4} {:>4} {:>5} {:>5.0}%",
+                    name,
+                    o.given,
+                    o.hits,
+                    o.read,
+                    o.noise,
+                    100.0 * o.noise as f64 / o.given as f64
+                );
+            }
+            println!("(an item brought by more than one signal counts under each)");
+        }
     }
     if !baseline.is_empty() {
         let mut total = 0;

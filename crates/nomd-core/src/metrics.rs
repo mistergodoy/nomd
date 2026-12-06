@@ -11,10 +11,24 @@
 //!
 //! Only start/prompt injections of items count; the index lines of ready
 //! items at start are not recorded, so they are neither hits nor noise.
+//!
+//! Each given item is also counted under every [`Signal`] of the injection
+//! that first brought it (`None`: recorded before signals were), so one
+//! item with two signals counts under both.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::context::Signal;
 use crate::{Result, Store};
+
+/// What became of the items one signal brought.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Outcome {
+    pub given: i64,
+    pub hits: i64,
+    pub read: i64,
+    pub noise: i64,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionStats {
@@ -32,6 +46,8 @@ pub struct SessionStats {
     pub read: i64,
     pub noise: i64,
     pub misses: i64,
+    /// Given items by signal.
+    pub by_signal: BTreeMap<Option<Signal>, Outcome>,
 }
 
 impl SessionStats {
@@ -65,7 +81,7 @@ impl Store {
             };
             // Tokens and counts by origin.
             let mut stmt = conn.prepare(
-                "SELECT origin, target_type, target_id, coalesce(tokens, 0), at
+                "SELECT origin, target_type, target_id, coalesce(tokens, 0), at, signals
                    FROM injections WHERE session_id = ?1 ORDER BY id",
             )?;
             let rows = stmt
@@ -76,14 +92,17 @@ impl Store {
                         r.get::<_, i64>(2)?,
                         r.get::<_, i64>(3)?,
                         r.get::<_, String>(4)?,
+                        r.get::<_, Option<String>>(5)?,
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            // First time each item reached the session, given vs pulled.
+            // First time each item reached the session, given vs pulled,
+            // and the signals that first brought it.
             let mut given: BTreeMap<i64, String> = BTreeMap::new();
+            let mut why: BTreeMap<i64, Vec<Option<Signal>>> = BTreeMap::new();
             let mut pulled: BTreeMap<i64, String> = BTreeMap::new();
             let mut prompt_times: BTreeSet<String> = BTreeSet::new();
-            for (origin, kind, id, tokens, at) in rows {
+            for (origin, kind, id, tokens, at, signals) in rows {
                 match origin.as_str() {
                     "start" => s.start_tokens += tokens,
                     "prompt" => {
@@ -100,8 +119,23 @@ impl Store {
                 }
                 if origin == "pulled" {
                     pulled.entry(id).or_insert(at);
-                } else {
-                    given.entry(id).or_insert(at);
+                } else if let std::collections::btree_map::Entry::Vacant(slot) = given.entry(id) {
+                    slot.insert(at);
+                    let parsed: Vec<Option<Signal>> = signals
+                        .as_deref()
+                        .unwrap_or("")
+                        .split(',')
+                        .filter_map(Signal::parse)
+                        .map(Some)
+                        .collect();
+                    why.insert(
+                        id,
+                        if parsed.is_empty() {
+                            vec![None]
+                        } else {
+                            parsed
+                        },
+                    );
                 }
             }
             s.prompts_with_context = prompt_times.len() as i64;
@@ -132,12 +166,21 @@ impl Store {
 
             s.injected = given.len() as i64;
             for (id, at) in &given {
-                if changed.get(id).is_some_and(|c| c >= at) {
-                    s.hits += 1;
-                } else if pulled.contains_key(id) {
-                    s.read += 1;
-                } else {
-                    s.noise += 1;
+                let outcome: fn(&mut Outcome) -> &mut i64 =
+                    if changed.get(id).is_some_and(|c| c >= at) {
+                        s.hits += 1;
+                        |o| &mut o.hits
+                    } else if pulled.contains_key(id) {
+                        s.read += 1;
+                        |o| &mut o.read
+                    } else {
+                        s.noise += 1;
+                        |o| &mut o.noise
+                    };
+                for signal in &why[id] {
+                    let o = s.by_signal.entry(*signal).or_default();
+                    o.given += 1;
+                    *outcome(o) += 1;
                 }
             }
             let looked_up: BTreeSet<i64> = pulled
