@@ -1,6 +1,7 @@
 //! The single write path. Each public write is one `BEGIN IMMEDIATE`
 //! transaction that validates, writes and records events.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use rusqlite::types::Value;
@@ -49,6 +50,12 @@ impl Store {
     /// Opens (creating if needed) the database at `path` and migrates it.
     pub fn open(path: &Path, actor: Actor) -> Result<Self> {
         Self::from_connection(db::open(path)?, actor)
+    }
+
+    /// Opens an existing database for reading only (see
+    /// [`db::open_read_only`]): every write method fails.
+    pub fn open_read_only(path: &Path) -> Result<Self> {
+        Self::from_connection(db::open_read_only(path)?, Actor::default())
     }
 
     pub fn open_in_memory(actor: Actor) -> Result<Self> {
@@ -608,6 +615,19 @@ impl Store {
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), item_from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Tags of every item that has any, by item id, each list sorted.
+    pub fn tags_by_item(&self) -> Result<BTreeMap<i64, Vec<String>>> {
+        let mut out: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT item_id, name FROM tags ORDER BY item_id, name")?;
+        for row in stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))? {
+            let (id, name): (i64, String) = row?;
+            out.entry(id).or_default().push(name);
+        }
+        Ok(out)
     }
 
     /// Actionable items with no open blocker and no open child.
@@ -1313,6 +1333,16 @@ impl Store {
                 session_from_row,
             )
             .optional()?)
+    }
+
+    /// Sessions that left a summary (the handoffs), newest first.
+    pub fn handoffs(&self, limit: usize) -> Result<Vec<Session>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {SESSION_COLUMNS} FROM sessions WHERE summary IS NOT NULL
+              ORDER BY id DESC LIMIT ?1"
+        ))?;
+        let rows = stmt.query_map([limit as i64], session_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Telemetry: the agent pulled an item it was not necessarily given

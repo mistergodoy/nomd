@@ -4,6 +4,7 @@ mod admin;
 mod hook;
 mod judge;
 mod mcp;
+mod web;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -200,6 +201,12 @@ enum Command {
         #[arg(long = "baseline", num_args = 1..)]
         baseline: Vec<PathBuf>,
     },
+    /// Local read-only web page over the database (rules, handoff, ready,
+    /// items with filters, topics), on 127.0.0.1.
+    Web {
+        #[arg(long, default_value_t = web::DEFAULT_PORT)]
+        port: u16,
+    },
     /// Claude Code hook entry point; reads the event JSON on stdin.
     #[command(hide = true)]
     Hook { event: hook::Event },
@@ -353,6 +360,12 @@ fn run(cli: Cli) -> Result<()> {
         Some(p) => bail!("{} does not exist; run `nomd init`", p.display()),
         None => location::find(&cwd).context("no nomd database found here; run `nomd init`")?,
     };
+    // Read-only: no migration, no session, nothing recorded.
+    if let Command::Web { port } = cli.command {
+        let store = Store::open_read_only(&path)
+            .with_context(|| format!("opening {} read-only", path.display()))?;
+        return web::serve(store, port);
+    }
     let mut store =
         Store::open(&path, actor).with_context(|| format!("opening {}", path.display()))?;
     // Run by the agent of a Claude Code session: what it writes and reads
@@ -365,7 +378,7 @@ fn run(cli: Cli) -> Result<()> {
     }
 
     match cli.command {
-        Command::Init { .. } | Command::Hook { .. } => unreachable!(),
+        Command::Init { .. } | Command::Hook { .. } | Command::Web { .. } => unreachable!(),
         Command::Mcp => return mcp::serve(store, cwd),
         Command::Context { prompt, budget } => {
             use nomd_core::context::{DEFAULT_COUNTER, PROMPT_BUDGET, START_BUDGET};

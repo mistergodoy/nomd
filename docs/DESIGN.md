@@ -92,11 +92,12 @@ A resposta não tem texto para interpretar. A TypeSafe cobra US$ 0,042 por milh�
 
 ## 4. Arquitetura
 
-Um único binário `nomd` com três papéis:
+Um único binário `nomd` com quatro papéis:
 
 1. **CLI**: comandos para humano e para hooks.
 2. **Servidor MCP** (`nomd mcp`): ferramentas tipadas para o agente.
 3. **Gerador de contexto** (`nomd context`): chamado pelos hooks.
+4. **Página de consulta** (`nomd web`): leitura para pessoas, no navegador (seção 14).
 
 Workspace Cargo: `crates/nomd-core` (banco, migrações, operações, git) e `crates/nomd` (binário).
 
@@ -347,6 +348,7 @@ nomd branch ls|merged|discard # seção 5; discard mostra o plano, --yes aplica
 nomd backup [--list]         # VACUUM INTO com rotação
 nomd export [-o arquivo]     # texto determinístico para revisão/git (nunca relido)
 nomd import-md <arq|dir> [--apply]  # migra .md antigos para o banco (sem --apply só mostra)
+nomd web [--port N]          # página local só de leitura em 127.0.0.1 (seção 14); padrão 7700, 0 = porta livre
 ```
 
 `import-md` decide pelo nome do arquivo: `CLAUDE`/`AGENTS`/`rules` → regras `always` (uma por item de lista ou parágrafo); `TODO`/`backlog`/`roadmap`, `debt`, `bug` → um item por linha de lista (`[x]` ou seção "feito/done" fecham; aninhamento vira subtarefa); `decision`/`adr` → uma decisão por seção; `HANDOFF`/`progress`/`status` → resumo de uma sessão passada (a seção "próximo passo" vira o próximo passo), que o `ready` e o início de sessão mostram; o resto → uma nota por seção. Caixas de seleção viram tarefas em qualquer arquivo. Tudo leva a tag `imported` e a referência ao arquivo; importar de novo não duplica (mesmo kind e título, mesmo texto de regra). Diretórios: só os `*.md` do nível, sem README/CHANGELOG/LICENSE/CONTRIBUTING. Os `.md` nunca são alterados.
@@ -369,3 +371,35 @@ nomd import-md <arq|dir> [--apply]  # migra .md antigos para o banco (sem --appl
 7. **Distribuição**: README em inglês, crates.io, binários por GitHub Actions (`.github/workflows`).
 
 O que está em andamento e o que falta fica no banco do nomd deste repositório, não aqui.
+
+## 14. Página de consulta (`nomd web`)
+
+O banco tirou os `.md` do caminho do agente, mas a pessoa perdeu o jeito fácil de ler a memória: a CLI mostra uma lista por vez, e o `nomd export` é um texto corrido. `nomd web` serve uma página local que reproduz a leitura dos arquivos que o nomd substitui, com filtros.
+
+**Visões.** Cada uma faz o papel de um arquivo:
+
+| Página | Faz o papel de | Conteúdo |
+|---|---|---|
+| `/` (Start) | o que se lia no início | regras `always`, último resumo de sessão, itens em andamento com corpo, itens bloqueados por fora, prontos |
+| `/rules` | AGENTS.md / CLAUDE.md | regras agrupadas: sempre, `project`/`global` (achadas pela busca), por caminho; inativas com a caixa marcada |
+| `/handoff` | HANDOFF.md | sessões com resumo, da mais nova para a mais antiga, a última em destaque; filtro por branch |
+| `/ready` | TODO.md | a view `ready` |
+| `/items` | o resto | todos os itens, filtrados; atalhos por tipo (Tasks, Bugs, Debts, Decisions, Notes) são esta página com `kind` |
+| `/item/N` | — | item completo: corpo, assuntos, referências, vínculos, filhos e o histórico de eventos (o mais novo primeiro; revertidos riscados) |
+| `/topics` | — | vocabulário de assuntos com descrição, apelidos e contagem por status (cada número leva à lista) |
+
+Filtros de `/items`: texto (a busca da seção 9.1, ordenada por relevância), tipo, status, prioridade, assunto (apelido acha o assunto), branch de origem, incluir fechados, incluir arquivados e ordem. Sem status marcado, valem os abertos, como no `nomd ls`. Os filtros são aplicados em Rust sobre a lista do núcleo, depois da busca; o banco de um projeto tem dezenas a centenas de itens, e isso evita uma segunda forma de montar consulta. `#N` em qualquer texto vira link para o item.
+
+**Só leitura, de verdade.** O banco é aberto com `SQLITE_OPEN_READ_ONLY` (`Store::open_read_only`): qualquer escrita falha no próprio SQLite, não só por disciplina do código. Por isso a página:
+
+- não migra nem reindexa: se o esquema ou a versão da normalização da busca não forem os deste binário, recusa abrir e manda rodar outro comando uma vez (migrar e reindexar são escritas);
+- não entra em sessão nem grava `pulled` em `injections`, mesmo rodando dentro de uma sessão do Claude Code: ler pela página não é o agente puxando item e não pode mexer nas métricas da seção 9;
+- não muda o caminho único de escrita (seção 4): editar continua sendo pela CLI e pelo MCP.
+
+Cada consulta é uma leitura em modo WAL, sem transação longa: a página vê na hora o que o servidor MCP grava e não o atrapalha.
+
+**HTTP só com a biblioteca padrão.** Sem crate de servidor: `TcpListener` em `127.0.0.1`, só `GET` e `HEAD`, uma thread por conexão (o navegador abre conexões ociosas de antemão, e uma delas não pode travar as outras; o `Store` fica atrás de um `Mutex` e só é pego depois que o pedido chegou), pedido de até 16 KiB e 10 s de prazo. Uma página local para uma pessoa não precisa de mais, e o binário não ganha dependência.
+
+**Segurança de servidor local.** Ligado só no loopback. Mesmo assim, uma página de outro site aberta no navegador poderia apontar um nome dela para 127.0.0.1 e ler a memória (DNS rebinding); por isso só são atendidos pedidos com `Host` `127.0.0.1:<porta>` ou `localhost:<porta>`. Todo texto do banco é escapado. As respostas levam `Content-Security-Policy` sem script nenhum (só o CSS embutido), `frame-ancestors 'none'`, `nosniff`, `no-referrer` e `no-store`.
+
+**HTML gerado no servidor, sem JavaScript.** Filtros são formulários `GET`: toda visão é uma URL (dá para guardar e voltar), e o teste da página é chamar a função de rota e olhar o HTML. CSS embutido no binário, com tema claro e escuro pelo `prefers-color-scheme`. O texto da página é em inglês, como a CLI e o MCP; o conteúdo dos itens fica como foi escrito. Horas em hora local, como na CLI.

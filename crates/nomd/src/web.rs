@@ -1,0 +1,1483 @@
+//! `nomd web`: a local, read-only page over the database, laid out like the
+//! files nomd replaces (rules, handoff, TODO, decisions...), with filters.
+//! See docs/DESIGN.md §14.
+//!
+//! The HTTP side is the standard library only: GET and HEAD, one thread
+//! per connection, bound to 127.0.0.1. Pages are HTML built here, with no
+//! JavaScript; filters are GET forms, so every view is a URL.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use nomd_core::topics::Topic;
+use nomd_core::{
+    Error, Event, Item, ItemFilter, Kind, LinkKind, RefKind, Rule, Session, Status, Store, render,
+};
+
+pub const DEFAULT_PORT: u16 = 7700;
+
+/// Request line and headers; anything longer is refused.
+const MAX_REQUEST: u64 = 16 * 1024;
+const TIMEOUT: Duration = Duration::from_secs(10);
+/// Sessions shown on the handoff page unless `limit` says otherwise.
+const HANDOFF_LIMIT: usize = 30;
+/// Longer event values fold into a `<details>`.
+const EVENT_VALUE_MAX: usize = 160;
+
+/// Serves until the process is stopped.
+pub fn serve(store: Store, port: u16) -> Result<()> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).with_context(|| {
+        format!("listening on 127.0.0.1:{port} (another port: nomd web --port N)")
+    })?;
+    let port = listener.local_addr()?.port();
+    println!("nomd web: http://127.0.0.1:{port}/  (read-only; Ctrl+C stops it)");
+    std::io::stdout().flush()?;
+    // A connection waits for its request without holding the database:
+    // browsers open idle connections ahead of time.
+    let store = Arc::new(Mutex::new(store));
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else { continue };
+        let store = Arc::clone(&store);
+        std::thread::spawn(move || {
+            if let Err(e) = handle(&store, &stream, port) {
+                eprintln!("nomd web: {e}");
+            }
+        });
+    }
+    Ok(())
+}
+
+fn handle(store: &Mutex<Store>, stream: &TcpStream, port: u16) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(TIMEOUT))?;
+    stream.set_write_timeout(Some(TIMEOUT))?;
+    let mut reader = BufReader::new(Read::take(stream, MAX_REQUEST));
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line)? == 0 {
+        return Ok(()); // opened and closed without a request
+    }
+    let mut host = None;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        let line = line.trim_end();
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("host")
+        {
+            host = Some(value.trim().to_owned());
+        }
+    }
+    let (page, head) = answer(&request_line, host.as_deref(), port, || {
+        store.lock().unwrap_or_else(|p| p.into_inner())
+    });
+    write_page(stream, &page, head)
+}
+
+/// The page for one request; `head`: send headers only.
+fn answer<S: std::ops::Deref<Target = Store>>(
+    request_line: &str,
+    host: Option<&str>,
+    port: u16,
+    store: impl FnOnce() -> S,
+) -> (Page, bool) {
+    let mut parts = request_line.split_whitespace();
+    let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
+        return (Page::plain(400, "bad request"), false);
+    };
+    let head = method == "HEAD";
+    if method != "GET" && !head {
+        return (Page::plain(405, "nomd web is read-only: GET only"), false);
+    }
+    // Another site's page can point a name of its own at 127.0.0.1 (DNS
+    // rebinding); only the names of this machine are served.
+    if !host_ok(host, port) {
+        return (Page::plain(403, "unexpected Host header"), head);
+    }
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let store = store();
+    (route(&store, &decode(path), &Query::parse(query)), head)
+}
+
+fn host_ok(host: Option<&str>, port: u16) -> bool {
+    let Some(host) = host else { return false };
+    let host = host.to_ascii_lowercase();
+    ["127.0.0.1", "localhost"]
+        .iter()
+        .any(|name| host == format!("{name}:{port}") || (port == 80 && host == *name))
+}
+
+fn write_page(mut out: &TcpStream, page: &Page, head: bool) -> std::io::Result<()> {
+    let reason = match page.status {
+        200 => "OK",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        _ => "Internal Server Error",
+    };
+    let allow = if page.status == 405 {
+        "Allow: GET, HEAD\r\n"
+    } else {
+        ""
+    };
+    let header = format!(
+        "HTTP/1.1 {} {reason}\r\n\
+         Content-Type: {}; charset=utf-8\r\n\
+         Content-Length: {}\r\n\
+         {allow}\
+         Cache-Control: no-store\r\n\
+         Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Referrer-Policy: no-referrer\r\n\
+         Connection: close\r\n\r\n",
+        page.status,
+        page.content_type,
+        page.body.len()
+    );
+    out.write_all(header.as_bytes())?;
+    if !head {
+        out.write_all(page.body.as_bytes())?;
+    }
+    out.flush()
+}
+
+// ------------------------------------------------------------------ routing
+
+#[derive(Debug)]
+pub struct Page {
+    pub status: u16,
+    pub content_type: &'static str,
+    pub body: String,
+}
+
+impl Page {
+    fn html(status: u16, body: String) -> Self {
+        Page {
+            status,
+            content_type: "text/html",
+            body,
+        }
+    }
+
+    fn plain(status: u16, text: &str) -> Self {
+        Page {
+            status,
+            content_type: "text/plain",
+            body: format!("{text}\n"),
+        }
+    }
+}
+
+/// Decoded query string; repeated keys keep every value (checkboxes).
+#[derive(Debug, Default)]
+pub struct Query(Vec<(String, String)>);
+
+impl Query {
+    pub fn parse(raw: &str) -> Self {
+        Query(
+            raw.split('&')
+                .filter(|p| !p.is_empty())
+                .map(|p| {
+                    let (k, v) = p.split_once('=').unwrap_or((p, ""));
+                    (decode(k), decode(v))
+                })
+                .collect(),
+        )
+    }
+
+    /// First non-blank value of `key`, trimmed.
+    fn get(&self, key: &str) -> Option<&str> {
+        self.0
+            .iter()
+            .filter(|(k, _)| k == key)
+            .map(|(_, v)| v.trim())
+            .find(|v| !v.is_empty())
+    }
+
+    /// Non-blank values of `key`, trimmed.
+    fn all<'a>(&'a self, key: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        self.0
+            .iter()
+            .filter(move |(k, _)| k == key)
+            .map(|(_, v)| v.trim())
+            .filter(|v| !v.is_empty())
+    }
+
+    fn flag(&self, key: &str) -> bool {
+        self.get(key).is_some_and(|v| v != "0")
+    }
+}
+
+/// `application/x-www-form-urlencoded` decoding: `+` is a space, `%XX` a byte.
+fn decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 3 <= bytes.len()
+                && bytes[i + 1].is_ascii_hexdigit()
+                && bytes[i + 2].is_ascii_hexdigit() =>
+            {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("00");
+                out.push(u8::from_str_radix(hex, 16).unwrap_or(0));
+                i += 3;
+                continue;
+            }
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Percent-encoding for a query value.
+fn encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+pub fn route(store: &Store, path: &str, q: &Query) -> Page {
+    let path = path.trim_end_matches('/');
+    let result = match path {
+        "" => start(store),
+        "/rules" => rules(store, q),
+        "/handoff" => handoff(store, q),
+        "/ready" => ready(store),
+        "/items" => items(store, q),
+        "/topics" => topics(store),
+        _ => match path
+            .strip_prefix("/item/")
+            .and_then(|n| n.trim_start_matches('#').parse::<i64>().ok())
+        {
+            Some(id) => item(store, id),
+            None => Err(Error::Invalid(String::new())),
+        },
+    };
+    match result {
+        Ok(body) => Page::html(200, body),
+        Err(Error::NotFound(id)) => Page::html(
+            404,
+            layout(
+                store,
+                "Not found",
+                "",
+                "",
+                &format!("<p>There is no item #{id}.</p>"),
+            ),
+        ),
+        Err(Error::Invalid(msg)) if msg.is_empty() => Page::html(
+            404,
+            layout(
+                store,
+                "Not found",
+                "",
+                "",
+                &format!("<p>No page at <code>{}</code>.</p>", esc(path)),
+            ),
+        ),
+        Err(e) => Page::html(
+            500,
+            layout(
+                store,
+                "Error",
+                "",
+                "",
+                &format!("<p class=\"error\">{}</p>", esc(&e.to_string())),
+            ),
+        ),
+    }
+}
+
+// -------------------------------------------------------------------- pages
+
+type Res = nomd_core::Result<String>;
+
+fn start(store: &Store) -> Res {
+    let tags = store.tags_by_item()?;
+    let mut c = String::new();
+
+    c.push_str("<section><h2>Always-on rules</h2>");
+    let always: Vec<Rule> = store
+        .list_rules(false)?
+        .into_iter()
+        .filter(|r| r.always)
+        .collect();
+    if always.is_empty() {
+        c.push_str("<p class=\"empty\">No always-on rule.</p>");
+    }
+    for r in &always {
+        c.push_str(&rule_card(r));
+    }
+    c.push_str("<p class=\"more\"><a href=\"/rules\">All rules →</a></p></section>");
+
+    c.push_str("<section><h2>Last handoff</h2>");
+    match store.last_handoff()? {
+        Some(s) => c.push_str(&session_card(&s, true)),
+        None => c.push_str("<p class=\"empty\">No handoff recorded yet.</p>"),
+    }
+    c.push_str("<p class=\"more\"><a href=\"/handoff\">Earlier sessions →</a></p></section>");
+
+    let open = store.list_items(&ItemFilter::default())?;
+    let in_progress: Vec<&Item> = open
+        .iter()
+        .filter(|i| i.status == Status::InProgress)
+        .collect();
+    c.push_str("<section><h2>In progress</h2>");
+    if in_progress.is_empty() {
+        c.push_str("<p class=\"empty\">Nothing in progress.</p>");
+    }
+    for i in in_progress {
+        c.push_str(&item_card(i, &tags));
+    }
+    c.push_str("</section>");
+
+    let blocked: Vec<&Item> = open
+        .iter()
+        .filter(|i| i.status == Status::Blocked)
+        .collect();
+    if !blocked.is_empty() {
+        c.push_str("<section><h2>Waiting on something outside</h2>");
+        c.push_str(&item_table(&blocked, &tags, false));
+        c.push_str("</section>");
+    }
+
+    let ready = store.ready()?;
+    let _ = write!(
+        c,
+        "<section><h2>Ready <span class=\"count\">{}</span></h2>",
+        ready.len()
+    );
+    c.push_str(&item_table(&ready.iter().collect::<Vec<_>>(), &tags, false));
+    c.push_str("</section>");
+
+    Ok(layout(
+        store,
+        "Start",
+        "start",
+        "What an agent gets when a session starts: the always-on rules, the last \
+         handoff, the work in progress and what is ready.",
+        &c,
+    ))
+}
+
+fn rules(store: &Store, q: &Query) -> Res {
+    let all = q.flag("all");
+    let rules = store.list_rules(all)?;
+    let mut c = String::new();
+    let _ = write!(
+        c,
+        "<form class=\"filters\" method=\"get\" action=\"/rules\">\
+         <label><input type=\"checkbox\" name=\"all\" value=\"1\"{}> Include inactive rules</label>\
+         <button>Apply</button></form>",
+        checked(all)
+    );
+    // 0: always; 1: project and global, found by text; 2: by path.
+    let group = |r: &Rule| match (r.always, r.scope.as_str()) {
+        (true, _) => 0,
+        (false, "project" | "global") => 1,
+        _ => 2,
+    };
+    let titles = [
+        "Every session (always)",
+        "Project and global (found by text)",
+        "By path (glob)",
+    ];
+    for (g, title) in titles.into_iter().enumerate() {
+        let rs: Vec<&Rule> = rules.iter().filter(|r| group(r) == g).collect();
+        if rs.is_empty() {
+            continue;
+        }
+        let _ = write!(
+            c,
+            "<section><h2>{title} <span class=\"count\">{}</span></h2>",
+            rs.len()
+        );
+        for r in rs {
+            c.push_str(&rule_card(r));
+        }
+        c.push_str("</section>");
+    }
+    if rules.is_empty() {
+        c.push_str("<p class=\"empty\">No rules.</p>");
+    }
+    Ok(layout(
+        store,
+        "Rules",
+        "rules",
+        "Standing instructions for the agent: what AGENTS.md and CLAUDE.md used to hold.",
+        &c,
+    ))
+}
+
+fn handoff(store: &Store, q: &Query) -> Res {
+    let limit = q
+        .get("limit")
+        .and_then(|l| l.parse().ok())
+        .unwrap_or(HANDOFF_LIMIT);
+    let branch = q.get("branch");
+    // Branches seen in the sessions shown, plus the one asked for.
+    let sessions = store.handoffs(limit)?;
+    let mut branches: BTreeSet<&str> = sessions
+        .iter()
+        .filter_map(|s| s.branch.as_deref())
+        .collect();
+    branches.extend(branch);
+    let mut c = String::new();
+    c.push_str("<form class=\"filters\" method=\"get\" action=\"/handoff\">");
+    c.push_str(&select(
+        "branch",
+        "Branch",
+        "any",
+        branch,
+        branches.iter().map(|b| (*b, *b)),
+    ));
+    let _ = write!(
+        c,
+        "<label>Show <input type=\"number\" name=\"limit\" min=\"1\" value=\"{limit}\"> sessions</label>\
+         <button>Apply</button> <a href=\"/handoff\">Clear</a></form>"
+    );
+    let shown: Vec<&Session> = sessions
+        .iter()
+        .filter(|s| branch.is_none_or(|b| s.branch.as_deref() == Some(b)))
+        .collect();
+    if shown.is_empty() {
+        c.push_str("<p class=\"empty\">No handoff recorded.</p>");
+    }
+    let latest = sessions.first().map(|s| s.id);
+    for s in shown {
+        c.push_str(&session_card(s, Some(s.id) == latest));
+    }
+    Ok(layout(
+        store,
+        "Handoff",
+        "handoff",
+        "What each session did and the next step, newest first: what HANDOFF.md used to hold.",
+        &c,
+    ))
+}
+
+fn ready(store: &Store) -> Res {
+    let tags = store.tags_by_item()?;
+    let ready = store.ready()?;
+    let mut c = format!("<p class=\"count-line\">{} item(s)</p>", ready.len());
+    c.push_str(&item_table(&ready.iter().collect::<Vec<_>>(), &tags, false));
+    Ok(layout(
+        store,
+        "Ready",
+        "ready",
+        "What can be done now: open tasks, debts and bugs with no open blocker and \
+         no open child. The TODO list.",
+        &c,
+    ))
+}
+
+/// The item filters, as read from the query string.
+#[derive(Debug, Default)]
+struct ItemQuery {
+    text: Option<String>,
+    kinds: Vec<Kind>,
+    statuses: Vec<Status>,
+    priorities: Vec<u8>,
+    tag: Option<String>,
+    branch: Option<String>,
+    closed: bool,
+    archived: bool,
+    sort: Option<String>,
+}
+
+impl ItemQuery {
+    fn from(q: &Query) -> Self {
+        ItemQuery {
+            text: q.get("q").map(str::to_owned),
+            kinds: q.all("kind").filter_map(|k| k.parse().ok()).collect(),
+            statuses: q.all("status").filter_map(|s| s.parse().ok()).collect(),
+            priorities: q
+                .all("p")
+                .filter_map(|p| p.trim_start_matches(['P', 'p']).parse().ok())
+                .filter(|p| *p <= 4)
+                .collect(),
+            tag: q.get("tag").map(str::to_owned),
+            branch: q.get("branch").map(str::to_owned),
+            closed: q.flag("closed"),
+            archived: q.flag("archived"),
+            sort: q.get("sort").map(str::to_owned),
+        }
+    }
+
+    fn keeps(&self, i: &Item, tags: &BTreeMap<i64, Vec<String>>, tag: Option<&str>) -> bool {
+        let status_ok = if self.statuses.is_empty() {
+            self.closed || !i.status.is_closed()
+        } else {
+            self.statuses.contains(&i.status)
+        };
+        status_ok
+            && (self.archived || !i.archived)
+            && (self.kinds.is_empty() || self.kinds.contains(&i.kind))
+            && (self.priorities.is_empty() || self.priorities.contains(&i.priority))
+            && self
+                .branch
+                .as_deref()
+                .is_none_or(|b| i.origin_branch.as_deref() == Some(b))
+            && tag.is_none_or(|t| tags.get(&i.id).is_some_and(|ts| ts.iter().any(|x| x == t)))
+    }
+}
+
+fn items(store: &Store, q: &Query) -> Res {
+    let f = ItemQuery::from(q);
+    let tags = store.tags_by_item()?;
+    let (_, topics) = store.list_topics()?;
+    // A topic's alias, or another spelling of its name, finds the topic.
+    let tag = f.tag.as_deref().map(|t| {
+        let slug = nomd_core::topics::slug(t);
+        topics
+            .iter()
+            .find(|tp| tp.name == slug || tp.aliases.contains(&slug))
+            .map_or_else(|| t.to_owned(), |tp| tp.name.clone())
+    });
+
+    let mut found: Vec<Item> = match &f.text {
+        Some(text) => store
+            .search(text, 10_000)?
+            .into_iter()
+            .map(|h| h.item)
+            .collect(),
+        None => store.list_items(&ItemFilter {
+            statuses: Status::ALL.to_vec(),
+            include_archived: true,
+            ..ItemFilter::default()
+        })?,
+    };
+    // Branch choices come from every item, before filtering.
+    let all_branches: BTreeSet<String> = store
+        .list_items(&ItemFilter {
+            statuses: Status::ALL.to_vec(),
+            include_archived: true,
+            ..ItemFilter::default()
+        })?
+        .into_iter()
+        .filter_map(|i| i.origin_branch)
+        .collect();
+    found.retain(|i| f.keeps(i, &tags, tag.as_deref()));
+    match f.sort.as_deref() {
+        Some("updated") => {
+            found.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(b.id.cmp(&a.id)))
+        }
+        Some("created") => {
+            found.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)))
+        }
+        Some("id") => found.sort_by_key(|i| i.id),
+        Some("priority") => found.sort_by(|a, b| {
+            (a.priority, &a.created_at, a.id).cmp(&(b.priority, &b.created_at, b.id))
+        }),
+        _ => {} // search: relevance; otherwise already by priority
+    }
+
+    let mut c = String::new();
+    c.push_str("<form class=\"filters\" method=\"get\" action=\"/items\">");
+    let _ = write!(
+        c,
+        "<label class=\"wide\">Text <input type=\"search\" name=\"q\" value=\"{}\" \
+         placeholder=\"words, prefix*, &quot;a phrase&quot;\"></label>",
+        esc(f.text.as_deref().unwrap_or(""))
+    );
+    c.push_str("<fieldset><legend>Kind</legend>");
+    for k in Kind::ALL {
+        let _ = write!(
+            c,
+            "<label><input type=\"checkbox\" name=\"kind\" value=\"{k}\"{}> {k}</label>",
+            checked(f.kinds.contains(k))
+        );
+    }
+    c.push_str("</fieldset><fieldset><legend>Status</legend>");
+    for s in Status::ALL {
+        let _ = write!(
+            c,
+            "<label><input type=\"checkbox\" name=\"status\" value=\"{s}\"{}> {}</label>",
+            checked(f.statuses.contains(s)),
+            status_label(*s)
+        );
+    }
+    c.push_str("</fieldset><fieldset><legend>Priority</legend>");
+    for p in 0..=4u8 {
+        let _ = write!(
+            c,
+            "<label><input type=\"checkbox\" name=\"p\" value=\"{p}\"{}> P{p}</label>",
+            checked(f.priorities.contains(&p))
+        );
+    }
+    c.push_str("</fieldset>");
+    // Topics, then tags in use that are not topics (from before them).
+    let mut tag_options: Vec<(String, String)> = topics
+        .iter()
+        .map(|t| (t.name.clone(), t.name.clone()))
+        .collect();
+    let in_use: BTreeSet<&String> = tags.values().flatten().collect();
+    for t in in_use {
+        if !topics.iter().any(|tp| &tp.name == t) {
+            tag_options.push((t.clone(), format!("{t} (not a topic)")));
+        }
+    }
+    c.push_str(&select(
+        "tag",
+        "Topic",
+        "any",
+        tag.as_deref(),
+        tag_options.iter().map(|(v, l)| (v.as_str(), l.as_str())),
+    ));
+    c.push_str(&select(
+        "branch",
+        "Branch",
+        "any",
+        f.branch.as_deref(),
+        all_branches.iter().map(|b| (b.as_str(), b.as_str())),
+    ));
+    let sorts = [
+        ("priority", "priority"),
+        ("updated", "last updated"),
+        ("created", "newest"),
+        ("id", "id"),
+    ];
+    let default_sort = if f.text.is_some() {
+        "relevance"
+    } else {
+        "priority"
+    };
+    c.push_str(&select(
+        "sort",
+        "Order",
+        default_sort,
+        f.sort.as_deref(),
+        sorts
+            .into_iter()
+            .filter(|(v, _)| f.text.is_some() || *v != "priority"),
+    ));
+    let _ = write!(
+        c,
+        "<label><input type=\"checkbox\" name=\"closed\" value=\"1\"{}> Include closed</label>\
+         <label><input type=\"checkbox\" name=\"archived\" value=\"1\"{}> Include archived</label>\
+         <button>Filter</button> <a href=\"/items\">Clear</a></form>",
+        checked(f.closed),
+        checked(f.archived)
+    );
+    let _ = write!(c, "<p class=\"count-line\">{} item(s)</p>", found.len());
+    c.push_str(&item_table(&found.iter().collect::<Vec<_>>(), &tags, true));
+
+    let (title, nav, intro) = match f.kinds.as_slice() {
+        [Kind::Task] => ("Tasks", "task", "Work to do."),
+        [Kind::Bug] => ("Bugs", "bug", "Defects found."),
+        [Kind::Debt] => (
+            "Debts",
+            "debt",
+            "Technical debt: what a TECH_DEBT.md used to hold.",
+        ),
+        [Kind::Decision] => (
+            "Decisions",
+            "decision",
+            "Decisions and their reasons: the decision log (ADRs).",
+        ),
+        [Kind::Note] => (
+            "Notes",
+            "note",
+            "Notes and lessons: what NOTES.md used to hold.",
+        ),
+        _ => ("Items", "items", "Every item, filtered."),
+    };
+    Ok(layout(store, title, nav, intro, &c))
+}
+
+fn topics(store: &Store) -> Res {
+    let (version, topics) = store.list_topics()?;
+    let mut c = format!(
+        "<p class=\"count-line\">{} topic(s) · topics_version {version}</p>",
+        topics.len()
+    );
+    c.push_str("<table><thead><tr><th>Topic</th><th>What belongs under it</th><th>Aliases</th>");
+    for s in Status::ALL {
+        let _ = write!(c, "<th class=\"num\">{}</th>", status_label(*s));
+    }
+    c.push_str("</tr></thead><tbody>");
+    for t in &topics {
+        c.push_str(&topic_row(t));
+    }
+    c.push_str("</tbody></table>");
+    Ok(layout(
+        store,
+        "Topics",
+        "topics",
+        "The project's vocabulary: the only values item tags take.",
+        &c,
+    ))
+}
+
+fn topic_row(t: &Topic) -> String {
+    let mut row = format!(
+        "<tr><td><a href=\"/items?tag={}&amp;closed=1\">{}</a></td><td>{}</td><td>{}</td>",
+        encode(&t.name),
+        esc(&t.name),
+        esc(&t.description),
+        esc(&t.aliases.join(", "))
+    );
+    for s in Status::ALL {
+        let n = t.counts.get(s).copied().unwrap_or(0);
+        if n == 0 {
+            row.push_str("<td class=\"num muted\">·</td>");
+        } else {
+            let _ = write!(
+                row,
+                "<td class=\"num\"><a href=\"/items?tag={}&amp;status={s}\">{n}</a></td>",
+                encode(&t.name)
+            );
+        }
+    }
+    row.push_str("</tr>");
+    row
+}
+
+fn item(store: &Store, id: i64) -> Res {
+    let d = store.show(id)?;
+    let i = &d.item;
+    let mut c = String::new();
+    c.push_str("<div class=\"meta\">");
+    let _ = write!(
+        c,
+        "{} {} <span class=\"badge\">P{}</span>",
+        kind_badge(i.kind),
+        status_badge(i.status),
+        i.priority
+    );
+    if i.archived {
+        c.push_str(" <span class=\"badge\">archived</span>");
+    }
+    if i.permanent {
+        c.push_str(" <span class=\"badge\">permanent</span>");
+    }
+    for t in &d.tags {
+        let _ = write!(c, " {}", tag_link(t));
+    }
+    c.push_str("</div><dl class=\"facts\">");
+    if let Some(r) = &i.blocked_reason {
+        let _ = write!(c, "<dt>Waiting on</dt><dd>{}</dd>", esc(r));
+    }
+    if let Some(p) = i.parent_id {
+        let title = store.get_item(p).map(|p| p.title).unwrap_or_default();
+        let _ = write!(
+            c,
+            "<dt>Parent</dt><dd><a href=\"/item/{p}\">#{p} {}</a></dd>",
+            esc(&title)
+        );
+    }
+    if let Some(cl) = &i.claimed_by {
+        let since = i
+            .claimed_at
+            .as_deref()
+            .map(render::time)
+            .unwrap_or_default();
+        let _ = write!(c, "<dt>Claimed by</dt><dd>{} {}</dd>", esc(cl), esc(&since));
+    }
+    if let Some(b) = &i.origin_branch {
+        let _ = write!(c, "<dt>Created on</dt><dd>{}</dd>", esc(b));
+    }
+    let _ = write!(
+        c,
+        "<dt>Created</dt><dd>{}</dd><dt>Updated</dt><dd>{}</dd>",
+        esc(&render::time(&i.created_at)),
+        esc(&render::time(&i.updated_at))
+    );
+    if let Some(cl) = &i.closed_at {
+        let _ = write!(c, "<dt>Closed</dt><dd>{}</dd>", esc(&render::time(cl)));
+    }
+    c.push_str("</dl>");
+
+    match &i.body {
+        Some(b) => {
+            let _ = write!(c, "<div class=\"body\">{}</div>", text(b));
+        }
+        None => c.push_str("<p class=\"empty\">No body.</p>"),
+    }
+
+    if !d.refs.is_empty() {
+        c.push_str("<section><h2>References</h2><ul>");
+        for (kind, value) in &d.refs {
+            let shown = if *kind == RefKind::Url
+                && (value.starts_with("https://") || value.starts_with("http://"))
+            {
+                format!(
+                    "<a href=\"{0}\" rel=\"noreferrer noopener\">{0}</a>",
+                    esc(value)
+                )
+            } else {
+                format!("<code>{}</code>", esc(value))
+            };
+            let _ = write!(c, "<li><span class=\"muted\">{kind}</span> {shown}</li>");
+        }
+        c.push_str("</ul></section>");
+    }
+
+    if !d.links.is_empty() {
+        c.push_str("<section><h2>Links</h2><ul>");
+        for l in &d.links {
+            let verb = match (l.kind, l.outgoing) {
+                (LinkKind::Blocks, true) => "blocks",
+                (LinkKind::Blocks, false) => "blocked by",
+                (LinkKind::Related, _) => "related to",
+                (LinkKind::Supersedes, true) => "supersedes",
+                (LinkKind::Supersedes, false) => "superseded by",
+                (LinkKind::Duplicates, true) => "duplicates",
+                (LinkKind::Duplicates, false) => "duplicated by",
+            };
+            let _ = write!(
+                c,
+                "<li>{verb} <a href=\"/item/{0}\">#{0} {1}</a> {2}</li>",
+                l.other_id,
+                esc(&l.other_title),
+                status_badge(l.other_status)
+            );
+        }
+        c.push_str("</ul></section>");
+    }
+
+    if !d.children.is_empty() {
+        let tags = store.tags_by_item()?;
+        c.push_str("<section><h2>Children</h2>");
+        c.push_str(&item_table(
+            &d.children.iter().collect::<Vec<_>>(),
+            &tags,
+            false,
+        ));
+        c.push_str("</section>");
+    }
+
+    let _ = write!(
+        c,
+        "<section><h2>History <span class=\"count\">{}</span></h2>",
+        d.events.len()
+    );
+    c.push_str(&event_table(&d.events));
+    c.push_str("</section>");
+
+    Ok(layout(store, &format!("#{} {}", i.id, i.title), "", "", &c))
+}
+
+// ---------------------------------------------------------------- fragments
+
+fn layout(store: &Store, title: &str, nav: &str, intro: &str, content: &str) -> String {
+    const NAV: &[(&str, &str, &str)] = &[
+        ("start", "/", "Start"),
+        ("rules", "/rules", "Rules"),
+        ("handoff", "/handoff", "Handoff"),
+        ("ready", "/ready", "Ready"),
+        ("items", "/items", "Items"),
+        ("task", "/items?kind=task", "Tasks"),
+        ("bug", "/items?kind=bug", "Bugs"),
+        ("debt", "/items?kind=debt", "Debts"),
+        ("decision", "/items?kind=decision", "Decisions"),
+        ("note", "/items?kind=note", "Notes"),
+        ("topics", "/topics", "Topics"),
+    ];
+    let mut out = String::with_capacity(content.len() + 4096);
+    let _ = write!(
+        out,
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <title>{} · nomd</title><style>{CSS}</style></head><body><header><nav>\
+         <a class=\"brand\" href=\"/\">nomd</a>",
+        esc(title)
+    );
+    for (key, href, label) in NAV {
+        let class = if *key == nav { " class=\"active\"" } else { "" };
+        let _ = write!(out, "<a href=\"{}\"{class}>{label}</a>", esc(href));
+    }
+    out.push_str(
+        "<form method=\"get\" action=\"/items\" class=\"quick\">\
+         <input type=\"search\" name=\"q\" placeholder=\"Search items\" aria-label=\"Search items\">\
+         <input type=\"hidden\" name=\"closed\" value=\"1\"></form></nav></header><main>",
+    );
+    let _ = write!(out, "<h1>{}</h1>", esc(title));
+    if !intro.is_empty() {
+        let _ = write!(out, "<p class=\"intro\">{}</p>", esc(intro));
+    }
+    out.push_str(content);
+    let db = store.connection().path().unwrap_or("(in memory)");
+    let _ = write!(
+        out,
+        "</main><footer>nomd web · read-only · {}</footer></body></html>",
+        esc(db)
+    );
+    out
+}
+
+fn item_table(items: &[&Item], tags: &BTreeMap<i64, Vec<String>>, with_branch: bool) -> String {
+    if items.is_empty() {
+        return "<p class=\"empty\">Nothing here.</p>".to_owned();
+    }
+    let mut t = String::from(
+        "<table class=\"items\"><thead><tr><th>#</th><th>P</th><th>Kind</th><th>Status</th>\
+         <th>Title</th><th>Topics</th>",
+    );
+    if with_branch {
+        t.push_str("<th>Branch</th>");
+    }
+    t.push_str("<th>Updated</th></tr></thead><tbody>");
+    for i in items {
+        let closed = if i.status.is_closed() {
+            " class=\"closed\""
+        } else {
+            ""
+        };
+        let _ = write!(
+            t,
+            "<tr{closed}><td class=\"num\"><a href=\"/item/{0}\">#{0}</a></td><td>P{1}</td>\
+             <td>{2}</td><td>{3}</td><td><a href=\"/item/{0}\">{4}</a>",
+            i.id,
+            i.priority,
+            kind_badge(i.kind),
+            status_badge(i.status),
+            esc(&i.title)
+        );
+        if let Some(r) = &i.blocked_reason {
+            let _ = write!(t, "<div class=\"note\">waiting on: {}</div>", esc(r));
+        }
+        if let Some(c) = &i.claimed_by {
+            let _ = write!(t, "<div class=\"note\">claimed by {}</div>", esc(c));
+        }
+        if i.archived {
+            t.push_str(" <span class=\"badge\">archived</span>");
+        }
+        t.push_str("</td><td>");
+        for tag in tags.get(&i.id).into_iter().flatten() {
+            t.push_str(&tag_link(tag));
+            t.push(' ');
+        }
+        t.push_str("</td>");
+        if with_branch {
+            let _ = write!(
+                t,
+                "<td>{}</td>",
+                esc(i.origin_branch.as_deref().unwrap_or(""))
+            );
+        }
+        let _ = write!(
+            t,
+            "<td class=\"when\">{}</td></tr>",
+            esc(&render::time(&i.updated_at))
+        );
+    }
+    t.push_str("</tbody></table>");
+    t
+}
+
+fn item_card(i: &Item, tags: &BTreeMap<i64, Vec<String>>) -> String {
+    let mut c = format!(
+        "<article class=\"card\"><header><a href=\"/item/{0}\">#{0} {1}</a> {2} \
+         <span class=\"badge\">P{3}</span>",
+        i.id,
+        esc(&i.title),
+        kind_badge(i.kind),
+        i.priority
+    );
+    for t in tags.get(&i.id).into_iter().flatten() {
+        c.push(' ');
+        c.push_str(&tag_link(t));
+    }
+    if let Some(cl) = &i.claimed_by {
+        let _ = write!(c, " <span class=\"muted\">claimed by {}</span>", esc(cl));
+    }
+    c.push_str("</header>");
+    if let Some(b) = &i.body {
+        let _ = write!(c, "<div class=\"body\">{}</div>", text(b));
+    }
+    c.push_str("</article>");
+    c
+}
+
+fn rule_card(r: &Rule) -> String {
+    let mut flags = vec![format!("<span class=\"badge\">{}</span>", esc(&r.scope))];
+    if r.always {
+        flags.push("<span class=\"badge\">always</span>".into());
+    }
+    if !r.active {
+        flags.push("<span class=\"badge st-discarded\">inactive</span>".into());
+    }
+    if let Some(b) = &r.origin_branch {
+        flags.push(format!("<span class=\"muted\">on {}</span>", esc(b)));
+    }
+    let inactive = if r.active { "" } else { " inactive" };
+    format!(
+        "<article class=\"card rule{inactive}\"><header><strong>R{}</strong> {} \
+         <span class=\"muted\">updated {}</span></header><div class=\"body\">{}</div></article>",
+        r.id,
+        flags.join(" "),
+        esc(&render::time(&r.updated_at)),
+        text(&r.text)
+    )
+}
+
+fn session_card(s: &Session, latest: bool) -> String {
+    let mut head = format!("<strong>Session {}</strong>", s.id);
+    if latest {
+        head.push_str(" <span class=\"badge latest\">latest</span>");
+    }
+    let _ = write!(
+        head,
+        " <span class=\"muted\">{}",
+        esc(&render::time(&s.started_at))
+    );
+    if let Some(e) = &s.ended_at {
+        let _ = write!(head, " → {}", esc(&render::time(e)));
+    }
+    head.push_str("</span>");
+    if let Some(b) = &s.branch {
+        let _ = write!(head, " <span class=\"badge\">{}</span>", esc(b));
+    }
+    if let Some(c) = &s.commit_hash {
+        let _ = write!(head, " <code>{}</code>", esc(&c[..c.len().min(10)]));
+    }
+    let class = if latest {
+        "card session latest"
+    } else {
+        "card session"
+    };
+    let mut out = format!("<article class=\"{class}\"><header>{head}</header>");
+    if let Some(sum) = &s.summary {
+        let _ = write!(out, "<h3>Done</h3><div class=\"body\">{}</div>", text(sum));
+    }
+    if let Some(n) = &s.next_step {
+        let _ = write!(out, "<h3>Next</h3><div class=\"body\">{}</div>", text(n));
+    }
+    out.push_str("</article>");
+    out
+}
+
+fn event_table(events: &[Event]) -> String {
+    if events.is_empty() {
+        return "<p class=\"empty\">No events.</p>".to_owned();
+    }
+    let mut t = String::from(
+        "<table class=\"events\"><thead><tr><th>When</th><th>What</th><th>Change</th>\
+         <th>Session</th><th>Branch</th></tr></thead><tbody>",
+    );
+    // Newest first, as a log is read.
+    for e in events.iter().rev() {
+        let reverted = if e.reverted_at.is_some() {
+            " class=\"reverted\""
+        } else {
+            ""
+        };
+        let what = match &e.field {
+            Some(f) => format!(
+                "{} {} <code>{}</code>",
+                esc(&e.target_type),
+                esc(&e.action),
+                esc(f)
+            ),
+            None => format!("{} {}", esc(&e.target_type), esc(&e.action)),
+        };
+        let _ = write!(
+            t,
+            "<tr{reverted}><td class=\"when\">{}</td><td>{what}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            esc(&render::time(&e.at)),
+            change(e.old_value.as_deref(), e.new_value.as_deref()),
+            e.session_id.map(|s| s.to_string()).unwrap_or_default(),
+            esc(e.branch.as_deref().unwrap_or(""))
+        );
+    }
+    t.push_str("</tbody></table>");
+    t
+}
+
+fn change(old: Option<&str>, new: Option<&str>) -> String {
+    let long = old.is_some_and(|o| o.chars().count() > EVENT_VALUE_MAX)
+        || new.is_some_and(|n| n.chars().count() > EVENT_VALUE_MAX);
+    let side =
+        |v: Option<&str>| v.map_or_else(|| "<span class=\"muted\">∅</span>".to_owned(), text);
+    if long {
+        let mut s = String::from("<details><summary>long text changed</summary>");
+        if let Some(o) = old {
+            let _ = write!(s, "<div class=\"old body\">{}</div>", text(o));
+        }
+        if let Some(n) = new {
+            let _ = write!(s, "<div class=\"body\">{}</div>", text(n));
+        }
+        s.push_str("</details>");
+        return s;
+    }
+    match (old, new) {
+        (None, Some(n)) => format!("<span class=\"body\">{}</span>", text(n)),
+        _ => format!(
+            "<span class=\"old\">{}</span> → <span>{}</span>",
+            side(old),
+            side(new)
+        ),
+    }
+}
+
+fn select<'a>(
+    name: &str,
+    label: &str,
+    any: &str,
+    current: Option<&str>,
+    options: impl Iterator<Item = (&'a str, &'a str)>,
+) -> String {
+    let mut s = format!(
+        "<label>{label} <select name=\"{name}\"><option value=\"\">{}</option>",
+        esc(any)
+    );
+    for (value, shown) in options {
+        let sel = if current == Some(value) {
+            " selected"
+        } else {
+            ""
+        };
+        let _ = write!(
+            s,
+            "<option value=\"{}\"{sel}>{}</option>",
+            esc(value),
+            esc(shown)
+        );
+    }
+    s.push_str("</select></label>");
+    s
+}
+
+fn tag_link(t: &str) -> String {
+    format!(
+        "<a class=\"tag\" href=\"/items?tag={}\">{}</a>",
+        encode(t),
+        esc(t)
+    )
+}
+
+fn kind_badge(k: Kind) -> String {
+    format!("<span class=\"badge k-{k}\">{k}</span>")
+}
+
+fn status_badge(s: Status) -> String {
+    format!(
+        "<span class=\"badge st-{}\">{}</span>",
+        s.as_str(),
+        status_label(s)
+    )
+}
+
+fn status_label(s: Status) -> &'static str {
+    match s {
+        Status::InProgress => "in progress",
+        s => s.as_str(),
+    }
+}
+
+fn checked(on: bool) -> &'static str {
+    if on { " checked" } else { "" }
+}
+
+/// HTML-escaped.
+fn esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Free text (bodies, summaries, rules): escaped, with `#N` linking to
+/// the item. Line breaks are kept by the stylesheet.
+fn text(s: &str) -> String {
+    let escaped = esc(s);
+    let mut out = String::with_capacity(escaped.len());
+    let mut rest = escaped.as_str();
+    let mut prev: Option<char> = None;
+    while let Some(pos) = rest.find('#') {
+        let (before, after) = rest.split_at(pos);
+        out.push_str(before);
+        prev = before.chars().last().or(prev);
+        let digits: String = after[1..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        // `&#39;` is an escaped quote, and `a#1` is not a reference.
+        let standalone = prev.is_none_or(|c| !(c.is_alphanumeric() || c == '&'));
+        if !digits.is_empty() && standalone {
+            let _ = write!(out, "<a href=\"/item/{digits}\">#{digits}</a>");
+            rest = &after[1 + digits.len()..];
+            prev = digits.chars().last();
+        } else {
+            out.push('#');
+            rest = &after[1..];
+            prev = Some('#');
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+const CSS: &str = r#"
+:root{--bg:#fbfbfa;--fg:#1f2328;--muted:#6a737d;--line:#e3e3e0;--card:#fff;--accent:#2f6fde;--soft:#f1f3f5}
+@media (prefers-color-scheme:dark){:root{--bg:#17191c;--fg:#e6e6e3;--muted:#9aa1a9;--line:#30343a;--card:#1f2226;--accent:#6ea2ff;--soft:#262a30}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
+header{position:sticky;top:0;background:var(--card);border-bottom:1px solid var(--line);z-index:1}
+nav{display:flex;flex-wrap:wrap;align-items:center;gap:.15rem .25rem;max-width:1200px;margin:0 auto;padding:.5rem 1rem}
+nav a{padding:.25rem .55rem;border-radius:6px;color:var(--fg)}
+nav a.active{background:var(--soft);font-weight:600}
+nav a.brand{font-weight:700;margin-right:.5rem}
+nav .quick{margin-left:auto}
+main{max-width:1200px;margin:0 auto;padding:1rem 1rem 3rem}
+h1{font-size:1.5rem;margin:.5rem 0 .25rem}h2{font-size:1.1rem;margin:1.5rem 0 .5rem}h3{font-size:.8rem;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);margin:.75rem 0 .25rem}
+.intro{color:var(--muted);margin:0 0 1rem}
+.count{font-weight:400;color:var(--muted);font-size:.9rem}.count-line{color:var(--muted);margin:.5rem 0}
+.empty,.muted{color:var(--muted)}.more{margin:.25rem 0 0;font-size:.9rem}
+table{width:100%;border-collapse:collapse;background:var(--card);border:1px solid var(--line);border-radius:8px;overflow:hidden}
+th,td{text-align:left;padding:.4rem .6rem;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-size:.8rem;color:var(--muted);font-weight:600;background:var(--soft)}
+td.num,th.num{text-align:right;white-space:nowrap}td.when{white-space:nowrap;color:var(--muted);font-size:.85rem}
+tr.closed td{opacity:.65}tr.reverted td{text-decoration:line-through;opacity:.6}
+.note{font-size:.85rem;color:var(--muted)}
+.badge{display:inline-block;padding:0 .45rem;border-radius:999px;font-size:.78rem;background:var(--soft);border:1px solid var(--line);white-space:nowrap}
+.tag{display:inline-block;padding:0 .45rem;border-radius:4px;font-size:.78rem;background:var(--soft)}
+.st-open{background:#e7f0ff;color:#1d4fae;border-color:#c7dafc}.st-in_progress{background:#fff4d6;color:#7a5300;border-color:#f3dc9b}
+.st-blocked{background:#ffe3e3;color:#a11d1d;border-color:#f5bcbc}.st-done{background:#e2f5e6;color:#1e6b31;border-color:#b9e3c3}.st-discarded{background:#eee;color:#666}
+.k-bug{color:#a11d1d}.k-debt{color:#8a4b00}.k-decision{color:#5b3cc4}.k-note{color:#2d6a6a}
+.card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:.75rem 1rem;margin:.5rem 0}
+.card header{position:static;border:0;background:none}.card.latest{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
+.card.inactive{opacity:.6}
+.body{white-space:pre-wrap;overflow-wrap:anywhere;margin-top:.35rem}
+.old{color:var(--muted)}
+.meta{display:flex;flex-wrap:wrap;gap:.35rem;margin:.25rem 0 .75rem}
+dl.facts{display:grid;grid-template-columns:max-content 1fr;gap:.15rem 1rem;margin:0 0 1rem;font-size:.9rem}dl.facts dt{color:var(--muted)}dl.facts dd{margin:0}
+main>.body{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:.75rem 1rem}
+form.filters{display:flex;flex-wrap:wrap;gap:.5rem 1rem;align-items:flex-end;background:var(--card);border:1px solid var(--line);border-radius:8px;padding:.75rem 1rem;margin:0 0 .75rem}
+form.filters fieldset{border:0;margin:0;padding:0;display:flex;flex-wrap:wrap;gap:.1rem .6rem}form.filters legend{font-size:.8rem;color:var(--muted);padding:0}
+form.filters label{font-size:.9rem;white-space:nowrap}form.filters label.wide{flex:1 1 100%}form.filters label.wide input{width:100%}
+input,select,button{font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:.2rem .45rem}
+input[type=checkbox]{padding:0}button{cursor:pointer;background:var(--accent);color:#fff;border-color:var(--accent)}
+input[type=number]{width:5em}
+code{font:.85em ui-monospace,Consolas,monospace;background:var(--soft);padding:0 .25rem;border-radius:4px}
+details summary{cursor:pointer;color:var(--muted)}
+.error{color:#a11d1d}
+footer{max-width:1200px;margin:0 auto;padding:1rem;color:var(--muted);font-size:.8rem;border-top:1px solid var(--line)}
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nomd_core::{Actor, NewItem, topics::NewTopic, topics::NoJudge};
+
+    fn store() -> Store {
+        let mut s = Store::open_in_memory(Actor {
+            branch: Some("main".into()),
+            ..Actor::default()
+        })
+        .unwrap();
+        s.set_base_branch("main").unwrap();
+        let (v, _) = s.list_topics().unwrap();
+        s.create_topic(
+            NewTopic {
+                name: "parser".into(),
+                description: "Reading source files into a tree.".into(),
+                aliases: vec!["parsing".into()],
+                seen_version: Some(v),
+                ..NewTopic::default()
+            },
+            &NoJudge,
+        )
+        .unwrap();
+        let mut a = NewItem::new(Kind::Task, "Write the <parser>");
+        a.priority = 1;
+        a.body = Some("Needs #2 first.\nSecond line".into());
+        a.tags = vec!["parser".into()];
+        s.create_item(a).unwrap();
+        s.create_item(NewItem::new(Kind::Decision, "Use SQLite for state"))
+            .unwrap();
+        let mut n = NewItem::new(Kind::Note, "Old note about parsing");
+        n.priority = 3;
+        let n = s.create_item(n).unwrap();
+        s.set_status(n, Status::Done, None).unwrap();
+        s.create_rule("project", "Answer in Portuguese", true)
+            .unwrap();
+        s.create_rule("src/**", "Every parser change needs a test", false)
+            .unwrap();
+        s.start_session(Some("ext-1")).unwrap();
+        s.record_session("Did the first part", "Write the rest")
+            .unwrap();
+        s
+    }
+
+    fn get(s: &Store, target: &str) -> Page {
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        route(s, path, &Query::parse(query))
+    }
+
+    /// Table rows of an item list, by item id.
+    fn ids(page: &Page) -> Vec<i64> {
+        page.body
+            .split("<td class=\"num\"><a href=\"/item/")
+            .skip(1)
+            .map(|p| p.split('"').next().unwrap().parse().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn start_shows_rules_handoff_and_ready() {
+        let s = store();
+        let p = get(&s, "/");
+        assert_eq!(p.status, 200);
+        assert!(p.body.contains("Answer in Portuguese"));
+        assert!(
+            !p.body.contains("Every parser change"),
+            "path rules are not always-on"
+        );
+        assert!(p.body.contains("Did the first part"));
+        assert!(p.body.contains("Write the rest"));
+        assert_eq!(ids(&p), vec![1]);
+    }
+
+    #[test]
+    fn rules_group_by_scope() {
+        let s = store();
+        let p = get(&s, "/rules");
+        assert!(p.body.contains("Every session (always)"));
+        assert!(p.body.contains("By path (glob)"));
+        assert!(p.body.contains("src/**"));
+    }
+
+    #[test]
+    fn handoff_marks_the_latest() {
+        let s = store();
+        let p = get(&s, "/handoff");
+        assert!(p.body.contains("card session latest"));
+        assert!(p.body.contains("Did the first part"));
+        let p = get(&s, "/handoff?branch=other");
+        assert!(!p.body.contains("Did the first part"));
+    }
+
+    #[test]
+    fn item_filters() {
+        let s = store();
+        assert_eq!(ids(&get(&s, "/items")), vec![1, 2]);
+        assert_eq!(ids(&get(&s, "/items?closed=1")), vec![1, 2, 3]);
+        assert_eq!(ids(&get(&s, "/items?kind=decision")), vec![2]);
+        assert_eq!(
+            ids(&get(&s, "/items?kind=task&kind=note&closed=1")),
+            vec![1, 3]
+        );
+        assert_eq!(ids(&get(&s, "/items?status=done")), vec![3]);
+        assert_eq!(ids(&get(&s, "/items?p=1")), vec![1]);
+        assert_eq!(ids(&get(&s, "/items?tag=parser")), vec![1]);
+        // An alias finds its topic.
+        assert_eq!(ids(&get(&s, "/items?tag=parsing")), vec![1]);
+        assert_eq!(ids(&get(&s, "/items?branch=main")), vec![1, 2]);
+        assert_eq!(ids(&get(&s, "/items?branch=feat")), Vec::<i64>::new());
+        assert_eq!(ids(&get(&s, "/items?sort=id&closed=1")), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn text_search_uses_the_core_search() {
+        let s = store();
+        // Accent-free, stemmed: "sqlite" finds the decision.
+        assert_eq!(ids(&get(&s, "/items?q=sqlite")), vec![2]);
+        // Closed items only with the box ticked.
+        assert_eq!(ids(&get(&s, "/items?q=parsing")), Vec::<i64>::new());
+        assert_eq!(ids(&get(&s, "/items?q=parsing&closed=1")), vec![3]);
+    }
+
+    #[test]
+    fn kind_pages_have_their_own_title() {
+        let s = store();
+        let p = get(&s, "/items?kind=decision");
+        assert!(p.body.contains("<h1>Decisions</h1>"));
+        assert!(
+            p.body
+                .contains("href=\"/items?kind=decision\" class=\"active\"")
+        );
+    }
+
+    #[test]
+    fn item_page_shows_body_tags_and_history() {
+        let s = store();
+        let p = get(&s, "/item/1");
+        assert_eq!(p.status, 200);
+        assert!(p.body.contains("Write the &lt;parser&gt;"), "title escaped");
+        assert!(!p.body.contains("<parser>"));
+        assert!(p.body.contains("Needs <a href=\"/item/2\">#2</a> first."));
+        assert!(p.body.contains("href=\"/items?tag=parser\""));
+        assert!(p.body.contains("item create"));
+        assert_eq!(get(&s, "/item/99").status, 404);
+        assert_eq!(get(&s, "/nowhere").status, 404);
+    }
+
+    #[test]
+    fn topics_page_counts_items() {
+        let s = store();
+        let p = get(&s, "/topics");
+        assert!(p.body.contains("Reading source files into a tree."));
+        assert!(p.body.contains("/items?tag=parser&amp;status=open\">1</a>"));
+    }
+
+    #[test]
+    fn query_decoding() {
+        let q = Query::parse("q=sess%C3%B5es+abertas&kind=task&kind=&x");
+        assert_eq!(q.get("q"), Some("sessões abertas"));
+        assert_eq!(q.all("kind").collect::<Vec<_>>(), vec!["task"]);
+        assert!(!q.flag("x"));
+        assert_eq!(decode("100%"), "100%");
+        assert_eq!(decode("%zz"), "%zz");
+        assert_eq!(encode("a b/ç"), "a%20b%2F%C3%A7");
+    }
+
+    #[test]
+    fn text_links_item_references_only() {
+        assert_eq!(text("see #12."), "see <a href=\"/item/12\">#12</a>.");
+        assert_eq!(text("it's a#1 #x"), "it&#39;s a#1 #x");
+        assert_eq!(text("<b>"), "&lt;b&gt;");
+    }
+
+    #[test]
+    fn requests_are_checked() {
+        let s = store();
+        let get_page = |line: &str, host: Option<&str>| answer(line, host, 7700, || &s);
+        let (p, head) = get_page("GET /ready HTTP/1.1", Some("127.0.0.1:7700"));
+        assert_eq!((p.status, head), (200, false));
+        let (p, head) = get_page("HEAD / HTTP/1.1", Some("localhost:7700"));
+        assert_eq!((p.status, head), (200, true));
+        assert_eq!(
+            get_page("POST /items HTTP/1.1", Some("127.0.0.1:7700"))
+                .0
+                .status,
+            405
+        );
+        assert_eq!(
+            get_page("GET / HTTP/1.1", Some("evil.example:7700"))
+                .0
+                .status,
+            403
+        );
+        assert_eq!(get_page("GET / HTTP/1.1", None).0.status, 403);
+        assert_eq!(get_page("garbage", None).0.status, 400);
+    }
+}

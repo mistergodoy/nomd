@@ -87,6 +87,9 @@ Merged branches, including merged-and-deleted ones, are detected from git.
   manual, 3 before each schema migration).
 - `nomd export`: the whole database as deterministic text, for reading and
   diffing.
+- `nomd web`: a read-only page on `http://127.0.0.1:7700/` laid out like the
+  files nomd replaces (rules, handoff, ready, decisions, debts, notes, topics),
+  with filters by kind, status, topic, priority, branch and text.
 - `nomd stats`: per session, tokens injected and what happened to each item
   given: **hit** (changed), **read** (pulled), **noise** (never touched), and
   **misses** (items the agent had to look up without being given them).

@@ -230,7 +230,8 @@ pub fn any_of(terms: &[String]) -> Option<String> {
     })
 }
 
-pub(crate) fn ensure_index(conn: &mut Connection) -> Result<bool> {
+/// Whether the `search_*` columns were built with this [`SEARCH_VERSION`].
+pub(crate) fn index_current(conn: &Connection) -> Result<bool> {
     let stored: Option<String> = conn
         .query_row(
             "SELECT value FROM meta WHERE key = 'search_version'",
@@ -238,7 +239,11 @@ pub(crate) fn ensure_index(conn: &mut Connection) -> Result<bool> {
             |r| r.get(0),
         )
         .optional()?;
-    if stored.as_deref() == Some(SEARCH_VERSION.to_string().as_str()) {
+    Ok(stored.as_deref() == Some(SEARCH_VERSION.to_string().as_str()))
+}
+
+pub(crate) fn ensure_index(conn: &mut Connection) -> Result<bool> {
+    if index_current(conn)? {
         return Ok(false);
     }
     reindex(conn)?;

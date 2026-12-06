@@ -40,6 +40,36 @@ pub fn open(path: &Path) -> Result<Connection> {
     prepare(conn)
 }
 
+/// Opens an existing database read-only (`SQLITE_OPEN_READ_ONLY`): no
+/// migration, no reindex, and any write fails in SQLite itself. Refuses a
+/// schema or search normalization this binary does not write: migrating
+/// or reindexing is a write, left to a regular command.
+pub fn open_read_only(path: &Path) -> Result<Connection> {
+    use rusqlite::OpenFlags;
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    let found = user_version(&conn)?;
+    let supported = schema_version();
+    if found > supported {
+        return Err(Error::SchemaTooNew { found, supported });
+    }
+    if found < supported {
+        return Err(Error::invalid(format!(
+            "database schema version {found} is older than this nomd ({supported}); \
+             run any other nomd command (`nomd verify`) once to migrate it"
+        )));
+    }
+    if !crate::search::index_current(&conn)? {
+        return Err(Error::invalid(
+            "the search index was built by another nomd version; run `nomd reindex` once",
+        ));
+    }
+    Ok(conn)
+}
+
 /// In-memory database with the full schema, for tests.
 pub fn open_in_memory() -> Result<Connection> {
     prepare(Connection::open_in_memory()?)

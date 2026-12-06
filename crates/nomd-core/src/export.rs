@@ -62,15 +62,7 @@ pub fn export(store: &Store) -> Result<String> {
             refs.entry(id).or_default().push((kind, value));
         }
     }
-    let mut tags: BTreeMap<i64, Vec<String>> = BTreeMap::new();
-    {
-        let mut stmt = conn.prepare("SELECT item_id, name FROM tags ORDER BY item_id, name")?;
-        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        for row in rows {
-            let (id, name): (i64, String) = row?;
-            tags.entry(id).or_default().push(name);
-        }
-    }
+    let tags = store.tags_by_item()?;
 
     out.push_str("\n## Items\n");
     let items: Vec<Item> = conn
