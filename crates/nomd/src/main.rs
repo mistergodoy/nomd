@@ -237,6 +237,18 @@ fn main() -> ExitCode {
     }
 }
 
+/// Claude Code puts its session id in the environment of the commands its
+/// agent runs: the same id the hooks receive as `session_id`.
+pub(crate) const CLAUDE_SESSION_ENV: &str = "CLAUDE_CODE_SESSION_ID";
+
+/// The Claude Code session this process runs in, if any.
+pub(crate) fn claude_session() -> Option<String> {
+    std::env::var(CLAUDE_SESSION_ENV)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
 /// Branch and worktree of `cwd`, as recorded on writes.
 pub(crate) fn location_of(cwd: &Path) -> (Option<String>, Option<String>) {
     let git = git::info(cwd);
@@ -275,6 +287,14 @@ fn run(cli: Cli) -> Result<()> {
     };
     let mut store =
         Store::open(&path, actor).with_context(|| format!("opening {}", path.display()))?;
+    // Run by the agent of a Claude Code session: what it writes and reads
+    // belongs to that session (handoff check, metrics). `context` only
+    // previews and records nothing; the MCP server joins per call.
+    if !matches!(cli.command, Command::Mcp | Command::Context { .. })
+        && let Some(ext) = claude_session()
+    {
+        store.join_open_session(&ext)?;
+    }
 
     match cli.command {
         Command::Init { .. } | Command::Hook { .. } => unreachable!(),
@@ -335,7 +355,11 @@ fn run(cli: Cli) -> Result<()> {
             print!("{}", render::item_list(&store.list_items(&filter)?));
         }
         Command::Ready => print!("{}", render::item_list(&store.ready()?)),
-        Command::Show { id } => print!("{}", render::detail(&store.show(id)?)),
+        Command::Show { id } => {
+            print!("{}", render::detail(&store.show(id)?));
+            // Counts as a pull for the metrics, inside a session.
+            store.record_pull(id)?;
+        }
         Command::Status { id, status, reason } => {
             store.set_status(id, status, reason.as_deref())?;
             println!("#{id} -> {status}");

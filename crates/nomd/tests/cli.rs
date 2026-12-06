@@ -3,6 +3,7 @@ use std::process::{Command, Output};
 
 fn nomd(dir: &Path, db: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_nomd"))
+        .env_remove("CLAUDE_CODE_SESSION_ID")
         .args(args)
         .current_dir(dir)
         .env("NOMD_DB", db)

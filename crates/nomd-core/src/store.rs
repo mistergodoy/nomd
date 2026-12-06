@@ -1044,6 +1044,28 @@ impl Store {
         Ok(id)
     }
 
+    /// Makes the session with `external_id` the actor's if it exists and
+    /// has not ended (a CLI command or the MCP server run by the agent of
+    /// that Claude Code session). Returns its id when it joined.
+    pub fn join_open_session(&mut self, external_id: &str) -> Result<Option<i64>> {
+        let external_id = external_id.trim();
+        if external_id.is_empty() {
+            return Ok(None);
+        }
+        let id = self
+            .conn
+            .query_row(
+                "SELECT id FROM sessions WHERE external_id = ?1 AND ended_at IS NULL",
+                [external_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?;
+        if id.is_some() {
+            self.actor.session_id = id;
+        }
+        Ok(id)
+    }
+
     /// The actor's session. If it has none, or its session has ended, it
     /// joins the open session a hook started for the same worktree (the MCP
     /// server is not told Claude Code's session id); failing that, it

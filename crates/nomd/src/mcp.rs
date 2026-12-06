@@ -60,6 +60,11 @@ impl Nomd {
             let (branch, worktree) = crate::location_of(cwd);
             store.set_location(branch, worktree);
         }
+        // Started by Claude Code: its session, while open. After a /clear
+        // it has ended and ensure_session follows the newest open one.
+        if let Some(ext) = crate::claude_session() {
+            store.join_open_session(&ext).map_err(|e| e.to_string())?;
+        }
         store.ensure_session().map_err(|e| e.to_string())?;
         f(store).map_err(|e| e.to_string())
     }

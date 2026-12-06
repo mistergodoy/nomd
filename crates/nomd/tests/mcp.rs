@@ -16,7 +16,17 @@ struct Client {
 
 impl Client {
     fn spawn(db: &Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_nomd"))
+        Self::spawn_as(db, None)
+    }
+
+    /// Started by Claude Code: its session id in the environment.
+    fn spawn_as(db: &Path, session: Option<&str>) -> Self {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_nomd"));
+        cmd.env_remove("CLAUDE_CODE_SESSION_ID");
+        if let Some(s) = session {
+            cmd.env("CLAUDE_CODE_SESSION_ID", s);
+        }
+        let mut child = cmd
             .arg("mcp")
             .env("NOMD_DB", db)
             .current_dir(db.parent().unwrap())
@@ -270,6 +280,7 @@ fn full_agent_flow_over_stdio() {
 fn missing_database_fails_loudly_before_serving() {
     let dir = tempfile::tempdir().unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_nomd"))
+        .env_remove("CLAUDE_CODE_SESSION_ID")
         .arg("mcp")
         .env("NOMD_DB", dir.path().join("nope.db"))
         .stdin(Stdio::null())
@@ -317,4 +328,41 @@ fn ids_sent_as_text_are_accepted() {
     let err = c.refused("show", json!({"id": "two"}));
     assert!(err.contains("expected an item id"), "{err}");
     c.close();
+}
+
+#[test]
+fn server_started_by_claude_code_joins_that_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    // Two Claude Code sessions open in the same worktree, as the hooks
+    // leave them; without the environment the server would take the newest.
+    let mut s = Store::open(&db, Actor::default()).unwrap();
+    let older = s.start_session(Some("cc-older")).unwrap();
+    s.start_session(Some("cc-newer")).unwrap();
+    drop(s);
+
+    let mut c = Client::spawn_as(&db, Some("cc-older"));
+    c.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "nomd-test", "version": "0"}
+        }),
+    );
+    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    c.ok("create_item", json!({"title": "from the older session"}));
+    c.close();
+
+    let s = Store::open(&db, Actor::default()).unwrap();
+    let by: Option<i64> = s
+        .connection()
+        .query_row(
+            "SELECT session_id FROM events
+              WHERE target_type = 'item' AND target_id = '1' AND action = 'create'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(by, Some(older));
 }

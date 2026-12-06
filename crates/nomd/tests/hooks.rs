@@ -9,7 +9,18 @@ use nomd_core::{Actor, Kind, NewItem, Store, session_holder};
 use serde_json::{Value, json};
 
 fn nomd(dir: &Path, db: &Path, args: &[&str], stdin: &str) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_nomd"))
+    nomd_as(dir, db, args, stdin, None)
+}
+
+/// Runs nomd as Claude Code runs the agent's commands: with its session id
+/// in the environment.
+fn nomd_as(dir: &Path, db: &Path, args: &[&str], stdin: &str, session: Option<&str>) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_nomd"));
+    cmd.env_remove("CLAUDE_CODE_SESSION_ID");
+    if let Some(s) = session {
+        cmd.env("CLAUDE_CODE_SESSION_ID", s);
+    }
+    let mut child = cmd
         .args(args)
         .current_dir(dir)
         .env("NOMD_DB", db)
@@ -29,6 +40,16 @@ fn nomd(dir: &Path, db: &Path, args: &[&str], stdin: &str) -> Output {
 
 fn ok(dir: &Path, db: &Path, args: &[&str]) -> String {
     let out = nomd(dir, db, args, "");
+    assert!(
+        out.status.success(),
+        "nomd {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn ok_as(dir: &Path, db: &Path, args: &[&str], session: &str) -> String {
+    let out = nomd_as(dir, db, args, "", Some(session));
     assert!(
         out.status.success(),
         "nomd {args:?}: {}",
@@ -211,4 +232,61 @@ fn auto_memory_choice_is_respected() {
     ok(d, &db, &["init", "--hooks"]);
     let v: Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
     assert_eq!(v["autoMemoryEnabled"], true);
+}
+
+#[test]
+fn cli_run_by_the_agent_belongs_to_its_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    ok(d, &db, &["init"]);
+    let input = json!({"session_id": "cc-1", "cwd": d.to_str().unwrap()});
+    hook(d, &db, "session-start", input.clone());
+
+    ok(d, &db, &["add", "typed by a person"]);
+    ok_as(d, &db, &["add", "added by the agent"], "cc-1");
+    ok_as(d, &db, &["add", "unknown session"], "cc-404");
+    // `context` only previews: it joins nothing and records nothing.
+    ok_as(d, &db, &["context", "--prompt", "#1"], "cc-1");
+    ok_as(d, &db, &["show", "1"], "cc-1");
+
+    let store = Store::open(&db, Actor::default()).unwrap();
+    let conn = store.connection();
+    let sid: i64 = conn
+        .query_row(
+            "SELECT id FROM sessions WHERE external_id = 'cc-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let creator = |item: i64| -> Option<i64> {
+        conn.query_row(
+            "SELECT session_id FROM events
+              WHERE target_type = 'item' AND target_id = ?1 AND action = 'create'",
+            [item.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        (creator(1), creator(2), creator(3)),
+        (None, Some(sid), None)
+    );
+    let recorded: Vec<(String, i64)> = conn
+        .prepare("SELECT origin, target_id FROM injections WHERE session_id = ?1")
+        .unwrap()
+        .query_map([sid], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(recorded, [("pulled".to_owned(), 1)], "show is a pull");
+
+    // The agent wrote through the CLI: Stop asks for the handoff.
+    let stop = hook(d, &db, "stop", input.clone());
+    assert_eq!(stop["decision"], "block", "{stop}");
+
+    // An ended session is not joined again.
+    hook(d, &db, "session-end", input);
+    ok_as(d, &db, &["add", "after the end"], "cc-1");
+    assert_eq!(creator(4), None);
 }
