@@ -177,6 +177,10 @@ pub struct UpdateItem {
     /// Topics of the project (list_topics); an item has one to three.
     #[serde(default)]
     add_tags: Vec<String>,
+    /// Tags to take off (applied before add_tags): to retag an item, or to
+    /// drop a tag that is not a topic.
+    #[serde(default)]
+    remove_tags: Vec<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -340,7 +344,7 @@ impl Nomd {
         Ok(format!("created #{id}"))
     }
 
-    #[tool(description = "Change fields of an item and add file references or tags.")]
+    #[tool(description = "Change fields of an item, add file references, add or remove tags.")]
     fn update_item(&self, Parameters(p): Parameters<UpdateItem>) -> ToolResult {
         let kind = p.kind.as_deref().map(parse::<Kind>).transpose()?;
         let parent_id = match (p.clear_parent, p.parent_id) {
@@ -361,6 +365,9 @@ impl Nomd {
             let mut changed = s.update_item(id, patch)?;
             for f in &p.add_files {
                 changed |= s.add_ref(id, RefKind::File, f)?;
+            }
+            for t in &p.remove_tags {
+                changed |= s.remove_tag(id, t)?;
             }
             for t in &p.add_tags {
                 changed |= s.add_tag(id, t)?;

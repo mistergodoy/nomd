@@ -271,6 +271,44 @@ fn tags_are_topics_or_their_aliases() {
 }
 
 #[test]
+fn tags_come_off_by_name_alias_or_old_spelling() {
+    let mut s = seeded();
+    let mut n = NewItem::new(Kind::Decision, "SQLite com FTS5");
+    n.tags = vec!["busca".into(), "hooks".into()];
+    let id = s.create_item(n).unwrap();
+    // A tag from before topics (not one of them), as databases migrated
+    // to v6 have.
+    s.connection()
+        .execute(
+            "INSERT INTO tags(item_id, name) VALUES (?1, 'decisao')",
+            [id],
+        )
+        .unwrap();
+    assert!(refused(s.add_tag(id, "imported")).contains("one to 3"));
+
+    assert!(
+        s.remove_tag(id, "decisao").unwrap(),
+        "not a topic, still removable"
+    );
+    assert!(s.remove_tag(id, "Pesquisa").unwrap(), "alias of busca");
+    assert!(!s.remove_tag(id, "busca").unwrap(), "already gone");
+    assert!(!s.remove_tag(id, "deploy").unwrap(), "never there");
+    assert_eq!(s.show(id).unwrap().tags, ["hooks"]);
+    assert!(s.add_tag(id, "imported").unwrap(), "room again");
+
+    let events = s.show(id).unwrap().events;
+    let deleted = events
+        .iter()
+        .filter(|e| e.target_type == "tag" && e.action == "delete")
+        .count();
+    assert_eq!(deleted, 2, "each removal is an event");
+    assert!(matches!(
+        s.remove_tag(999, "busca"),
+        Err(Error::NotFound(999))
+    ));
+}
+
+#[test]
 fn aliases_must_not_be_ambiguous() {
     let mut s = seeded();
     let m = refused(s.update_topic(

@@ -542,6 +542,15 @@ impl Store {
         })
     }
 
+    /// Returns whether the item had the tag. Takes the tag as stored (also
+    /// one that is not a topic, from before topics) or a topic's alias.
+    pub fn remove_tag(&mut self, id: i64, tag: &str) -> Result<bool> {
+        self.write(|w| {
+            get_item(w.conn, id)?;
+            w.remove_tag(id, tag)
+        })
+    }
+
     // ----------------------------------------------------------------- reads
 
     pub fn get_item(&self, id: i64) -> Result<Item> {
@@ -857,6 +866,37 @@ impl Writer<'_> {
             )?;
         }
         Ok(n == 1)
+    }
+
+    fn remove_tag(&self, id: i64, tag: &str) -> Result<bool> {
+        let raw = tag.trim();
+        let stored: Vec<String> = self
+            .conn
+            .prepare("SELECT name FROM tags WHERE item_id = ?1")?
+            .query_map([id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let slug = crate::topics::slug(raw);
+        let name = match stored.iter().find(|s| *s == raw || **s == slug) {
+            Some(s) => s.clone(),
+            // An alias or another spelling of a topic the item has.
+            None => match crate::topics::resolve_tag(self.conn, raw) {
+                Ok(t) if stored.contains(&t) => t,
+                _ => return Ok(false),
+            },
+        };
+        self.conn.execute(
+            "DELETE FROM tags WHERE item_id = ?1 AND name = ?2",
+            params![id, name],
+        )?;
+        self.event(
+            "tag",
+            &format!("{id}:{name}"),
+            "delete",
+            None,
+            Some(&name),
+            None,
+        )?;
+        Ok(true)
     }
 }
 

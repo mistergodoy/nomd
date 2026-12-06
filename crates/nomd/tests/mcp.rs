@@ -235,6 +235,18 @@ note: the semantic check did not run"
         c.ok("update_item", json!({"id": 1, "add_tags": ["parser"]})),
         "#1: nothing changed"
     );
+    assert_eq!(
+        c.ok("update_item", json!({"id": 1, "remove_tags": ["parser"]})),
+        "updated #1"
+    );
+    // Removals go first: taking a tag off and putting it back changes it.
+    assert_eq!(
+        c.ok(
+            "update_item",
+            json!({"id": 1, "remove_tags": ["parser"], "add_tags": ["parser"]})
+        ),
+        "updated #1"
+    );
 
     // Rules and handoff.
     assert_eq!(

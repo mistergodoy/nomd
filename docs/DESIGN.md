@@ -299,7 +299,7 @@ Regras por mensagem: `always` (se ainda não entraram), regras com escopo de cam
 |---|---|
 | `ready` | **ponto de partida**: último resumo de sessão + itens prontos. Sem hooks, é o único jeito de uma sessão nova ver o resumo de sessão |
 | `create_item` | kind, título, corpo, prioridade, pai, arquivos, tags, `permanent` |
-| `update_item` | campos, `clear_parent`, `add_files`, `add_tags` |
+| `update_item` | campos, `clear_parent`, `add_files`, `add_tags`, `remove_tags` (aplicado antes de `add_tags`) |
 | `set_status` | `blocked` exige motivo; respeita triggers |
 | `link` | cria ou remove (`remove`) vínculo; checa ciclo |
 | `claim` | reserva atômica para a sessão (`session-<id>`), ou libera (`release`) |
@@ -325,6 +325,7 @@ nomd init [--hooks [--keep-auto-memory]]  # cria o banco; --hooks grava os hooks
 nomd add / ls / ready / show / status / link / unlink / search / reindex
 nomd rule add|ls|on|off      # regras
 nomd topic ls|add|update|merge  # vocabulário de assuntos (add pede --seen <topics_version>)
+nomd tag <id> [--add T] [--remove T]  # troca as tags de um item; --remove aceita tag antiga que não é assunto
 nomd handoff                 # último resumo de sessão
 nomd handoff --summary … --next …   # grava o desta sessão (o record_session do MCP)
 nomd context [--prompt TXT]  # mostra o contexto de início ou de uma mensagem (não registra)

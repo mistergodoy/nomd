@@ -83,6 +83,16 @@ enum Command {
     Ready,
     /// Show an item with its links, references, tags and history.
     Show { id: i64 },
+    /// Add or remove an item's tags: `nomd tag 3 --add busca --remove decisao`.
+    Tag {
+        id: i64,
+        /// Topic to add (repeatable).
+        #[arg(long = "add")]
+        add: Vec<String>,
+        /// Tag to remove (repeatable), applied before --add.
+        #[arg(long = "remove")]
+        remove: Vec<String>,
+    },
     /// Change an item's status.
     Status {
         id: i64,
@@ -417,6 +427,20 @@ fn run(cli: Cli) -> Result<()> {
             print!("{}", render::detail(&store.show(id)?));
             // Counts as a pull for the metrics, inside a session.
             store.record_pull(id)?;
+        }
+        Command::Tag { id, add, remove } => {
+            let mut changed = false;
+            for t in &remove {
+                changed |= store.remove_tag(id, t)?;
+            }
+            for t in &add {
+                changed |= store.add_tag(id, t)?;
+            }
+            if changed {
+                println!("updated #{id}");
+            } else {
+                println!("#{id}: nothing changed");
+            }
         }
         Command::Status { id, status, reason } => {
             store.set_status(id, status, reason.as_deref())?;
