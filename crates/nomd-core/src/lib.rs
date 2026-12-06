@@ -1,0 +1,21 @@
+//! Core of nomd: a SQLite-backed replacement for the markdown files
+//! (memory, handoff, todo, tech debt) that AI coding agents keep in a repo.
+//!
+//! Every write goes through [`Store`]: one `BEGIN IMMEDIATE` transaction per
+//! operation that validates, writes and records its [`Event`]s, tagged with
+//! the git branch it was made on. See `docs/DESIGN.md`.
+
+pub mod db;
+mod error;
+pub mod git;
+pub mod location;
+mod model;
+pub mod search;
+mod store;
+
+pub use error::{Error, Result};
+pub use model::{
+    Event, Item, ItemDetail, ItemFilter, ItemPatch, Kind, LinkInfo, LinkKind, NewItem, RefKind,
+    SearchHit, Status,
+};
+pub use store::{Actor, Store};

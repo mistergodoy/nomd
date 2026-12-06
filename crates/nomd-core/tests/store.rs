@@ -1,0 +1,405 @@
+use nomd_core::{
+    Actor, Error, ItemFilter, ItemPatch, Kind, LinkKind, NewItem, RefKind, Status, Store, db,
+};
+
+fn actor(branch: &str) -> Actor {
+    Actor {
+        session_id: None,
+        branch: Some(branch.into()),
+        worktree: None,
+    }
+}
+
+fn store() -> Store {
+    let mut s = Store::open_in_memory(actor("main")).unwrap();
+    s.set_base_branch("main").unwrap();
+    s
+}
+
+fn task(s: &mut Store, title: &str) -> i64 {
+    s.create_item(NewItem::new(Kind::Task, title)).unwrap()
+}
+
+fn invalid(r: Result<impl std::fmt::Debug, Error>) -> String {
+    match r {
+        Err(Error::Invalid(m)) => m,
+        other => panic!("expected Error::Invalid, got {other:?}"),
+    }
+}
+
+fn ready_ids(s: &Store) -> Vec<i64> {
+    s.ready().unwrap().iter().map(|i| i.id).collect()
+}
+
+#[test]
+fn create_records_event_with_branch_and_registers_non_base_branch() {
+    let mut s = store();
+    let a = task(&mut s, "  on main  ");
+    let item = s.get_item(a).unwrap();
+    assert_eq!(item.title, "on main");
+    assert_eq!(item.status, Status::Open);
+    assert_eq!(item.origin_branch.as_deref(), Some("main"));
+
+    let branches: i64 = s
+        .connection()
+        .query_row("SELECT count(*) FROM branches", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(branches, 0, "base branch is not tracked as pending");
+
+    let mut f = Store::open_in_memory(actor("feat-x")).unwrap();
+    f.set_base_branch("main").unwrap();
+    let b = task(&mut f, "on feature");
+    let ev = f.item_events(b).unwrap();
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].action, "create");
+    assert_eq!(ev[0].branch.as_deref(), Some("feat-x"));
+    let state: String = f
+        .connection()
+        .query_row(
+            "SELECT state FROM branches WHERE name = 'feat-x'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "active");
+}
+
+#[test]
+fn validation_refuses_bad_input() {
+    let mut s = store();
+    invalid(s.create_item(NewItem::new(Kind::Task, "   ")));
+    let mut n = NewItem::new(Kind::Task, "x");
+    n.priority = 5;
+    invalid(s.create_item(n));
+    let mut n = NewItem::new(Kind::Task, "x");
+    n.parent_id = Some(99);
+    assert!(matches!(s.create_item(n), Err(Error::NotFound(99))));
+}
+
+#[test]
+fn blocked_requires_reason_in_core_and_in_database() {
+    let mut s = store();
+    let a = task(&mut s, "a");
+    invalid(s.set_status(a, Status::Blocked, None));
+    invalid(s.set_status(a, Status::Blocked, Some("  ")));
+    invalid(s.set_status(a, Status::InProgress, Some("why")));
+
+    s.set_status(a, Status::Blocked, Some("waiting for API key"))
+        .unwrap();
+    let i = s.get_item(a).unwrap();
+    assert_eq!(i.blocked_reason.as_deref(), Some("waiting for API key"));
+
+    s.set_status(a, Status::Open, None).unwrap();
+    assert_eq!(s.get_item(a).unwrap().blocked_reason, None);
+
+    // The database refuses it even when the core is bypassed.
+    let err = s
+        .connection()
+        .execute("UPDATE items SET status = 'blocked' WHERE id = ?1", [a])
+        .unwrap_err();
+    assert!(err.to_string().contains("CHECK"), "{err}");
+}
+
+#[test]
+fn closed_at_follows_status() {
+    let mut s = store();
+    let a = task(&mut s, "a");
+    s.set_status(a, Status::Done, None).unwrap();
+    let closed = s.get_item(a).unwrap().closed_at.unwrap();
+    s.set_status(a, Status::Discarded, None).unwrap();
+    assert_eq!(
+        s.get_item(a).unwrap().closed_at.as_deref(),
+        Some(closed.as_str())
+    );
+    s.set_status(a, Status::Open, None).unwrap();
+    assert_eq!(s.get_item(a).unwrap().closed_at, None);
+    invalid(s.set_status(a, Status::Open, None));
+}
+
+#[test]
+fn parent_and_children_rules() {
+    let mut s = store();
+    let parent = task(&mut s, "epic");
+    let mut n = NewItem::new(Kind::Task, "child");
+    n.parent_id = Some(parent);
+    let child = s.create_item(n).unwrap();
+
+    assert!(invalid(s.set_status(parent, Status::Done, None)).contains("open children"));
+    assert!(invalid(s.set_status(parent, Status::Discarded, None)).contains("open children"));
+
+    s.set_status(child, Status::Done, None).unwrap();
+    s.set_status(parent, Status::Done, None).unwrap();
+
+    // No new or reopened child under a closed parent.
+    let mut n = NewItem::new(Kind::Task, "late child");
+    n.parent_id = Some(parent);
+    invalid(s.create_item(n));
+    assert!(invalid(s.set_status(child, Status::Open, None)).contains("parent item is closed"));
+}
+
+#[test]
+fn parent_cycles_are_refused() {
+    let mut s = store();
+    let a = task(&mut s, "a");
+    let b = task(&mut s, "b");
+    let c = task(&mut s, "c");
+    let set_parent = |s: &mut Store, id, p| {
+        s.update_item(
+            id,
+            ItemPatch {
+                parent_id: Some(Some(p)),
+                ..Default::default()
+            },
+        )
+    };
+    set_parent(&mut s, b, a).unwrap();
+    set_parent(&mut s, c, b).unwrap();
+    invalid(set_parent(&mut s, a, c));
+    invalid(set_parent(&mut s, a, a));
+}
+
+#[test]
+fn blocks_cycles_are_refused() {
+    let mut s = store();
+    let a = task(&mut s, "a");
+    let b = task(&mut s, "b");
+    let c = task(&mut s, "c");
+    s.link(a, LinkKind::Blocks, b).unwrap();
+    s.link(b, LinkKind::Blocks, c).unwrap();
+    invalid(s.link(b, LinkKind::Blocks, a));
+    invalid(s.link(c, LinkKind::Blocks, a));
+    invalid(s.link(a, LinkKind::Blocks, a));
+    invalid(s.link(a, LinkKind::Blocks, b));
+    // Other kinds may point back.
+    s.link(c, LinkKind::Related, a).unwrap();
+}
+
+#[test]
+fn ready_view() {
+    let mut s = store();
+    let blocker = task(&mut s, "blocker");
+    let blocked = task(&mut s, "blocked");
+    let note = s.create_item(NewItem::new(Kind::Note, "a note")).unwrap();
+    let mut n = NewItem::new(Kind::Bug, "urgent bug");
+    n.priority = 0;
+    let bug = s.create_item(n).unwrap();
+    let parent = task(&mut s, "parent");
+    let mut n = NewItem::new(Kind::Task, "child");
+    n.parent_id = Some(parent);
+    let child = s.create_item(n).unwrap();
+    let waiting = task(&mut s, "waiting");
+    s.set_status(waiting, Status::Blocked, Some("vendor"))
+        .unwrap();
+
+    s.link(blocker, LinkKind::Blocks, blocked).unwrap();
+    assert_eq!(ready_ids(&s), vec![bug, blocker, child]);
+    let _ = note;
+
+    s.set_status(blocker, Status::Done, None).unwrap();
+    s.set_status(child, Status::Done, None).unwrap();
+    assert_eq!(ready_ids(&s), vec![bug, blocked, parent]);
+}
+
+#[test]
+fn claims_are_exclusive_and_released_on_close() {
+    let mut s = store();
+    let a = task(&mut s, "a");
+    s.claim(a, "agent-1").unwrap();
+    s.claim(a, "agent-1").unwrap();
+    assert!(invalid(s.claim(a, "agent-2")).contains("claimed by agent-1"));
+    invalid(s.release(a, Some("agent-2")));
+
+    s.set_status(a, Status::Done, None).unwrap();
+    let i = s.get_item(a).unwrap();
+    assert_eq!((i.claimed_by, i.claimed_at), (None, None));
+    invalid(s.claim(a, "agent-2"));
+    invalid(s.release(a, None));
+}
+
+#[test]
+fn claim_is_atomic_across_connections() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let mut s1 = Store::open(&path, actor("main")).unwrap();
+    let mut s2 = Store::open(&path, actor("main")).unwrap();
+    let a = task(&mut s1, "shared");
+    s1.claim(a, "one").unwrap();
+    assert!(invalid(s2.claim(a, "two")).contains("claimed by one"));
+}
+
+#[test]
+fn nothing_is_deleted_and_events_are_append_only() {
+    let mut s = store();
+    let a = task(&mut s, "a");
+    let c = s.connection();
+    let e = c
+        .execute("DELETE FROM items WHERE id = ?1", [a])
+        .unwrap_err();
+    assert!(e.to_string().contains("never deleted"), "{e}");
+
+    let ev = c.execute("DELETE FROM events", []).unwrap_err();
+    assert!(ev.to_string().contains("append-only"), "{ev}");
+    let up = c
+        .execute("UPDATE events SET new_value = 'x'", [])
+        .unwrap_err();
+    assert!(up.to_string().contains("append-only"), "{up}");
+
+    // Marking as reverted is allowed, once.
+    c.execute(
+        "UPDATE events SET reverted_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')",
+        [],
+    )
+    .unwrap();
+    let again = c
+        .execute("UPDATE events SET reverted_at = '2030-01-01T00:00:00Z'", [])
+        .unwrap_err();
+    assert!(again.to_string().contains("append-only"), "{again}");
+}
+
+#[test]
+fn archive_only_closed_and_reopen_unarchives() {
+    let mut s = store();
+    let a = task(&mut s, "a");
+    invalid(s.archive(a));
+    s.set_status(a, Status::Done, None).unwrap();
+    s.archive(a).unwrap();
+    assert!(s.list_items(&ItemFilter::default()).unwrap().is_empty());
+    s.set_status(a, Status::Open, None).unwrap();
+    assert!(!s.get_item(a).unwrap().archived);
+}
+
+#[test]
+fn list_filters() {
+    let mut s = store();
+    let mut n = NewItem::new(Kind::Debt, "refactor parser");
+    n.tags = vec!["parser".into()];
+    n.refs = vec![(RefKind::File, "src/parser.rs".into())];
+    let debt = s.create_item(n).unwrap();
+    let t = task(&mut s, "write docs");
+    s.set_status(t, Status::Done, None).unwrap();
+
+    let open = s.list_items(&ItemFilter::default()).unwrap();
+    assert_eq!(open.iter().map(|i| i.id).collect::<Vec<_>>(), vec![debt]);
+
+    let tagged = s
+        .list_items(&ItemFilter {
+            tag: Some("parser".into()),
+            statuses: Status::ALL.to_vec(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(tagged.len(), 1);
+
+    let done = s
+        .list_items(&ItemFilter {
+            statuses: vec![Status::Done],
+            kinds: vec![Kind::Task],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(done.iter().map(|i| i.id).collect::<Vec<_>>(), vec![t]);
+
+    let d = s.show(debt).unwrap();
+    assert_eq!(d.tags, vec!["parser".to_string()]);
+    assert_eq!(d.refs, vec![(RefKind::File, "src/parser.rs".to_string())]);
+    assert_eq!(d.events.len(), 3, "item + ref + tag");
+}
+
+#[test]
+fn search_is_accent_insensitive_and_follows_updates() {
+    let mut s = store();
+    let mut n = NewItem::new(Kind::Decision, "Configuração do banco");
+    n.body = Some("Usar WAL e busy_timeout".into());
+    let a = s.create_item(n).unwrap();
+    task(&mut s, "outra coisa");
+
+    let hits = s.search("configuracao", 10).unwrap();
+    assert_eq!(hits.iter().map(|h| h.item.id).collect::<Vec<_>>(), vec![a]);
+    assert!(hits[0].score > 0.0);
+    assert_eq!(s.search("wal", 10).unwrap().len(), 1);
+    assert!(s.search("::", 10).unwrap().is_empty());
+
+    s.update_item(
+        a,
+        ItemPatch {
+            title: Some("Esquema do SQLite".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(s.search("configuração", 10).unwrap().is_empty());
+    assert_eq!(s.search("esquema", 10).unwrap().len(), 1);
+
+    let ok: String = s
+        .connection()
+        .query_row(
+            "SELECT 'ok' FROM items_fts WHERE items_fts MATCH 'esquema'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(ok, "ok");
+    s.connection()
+        .execute(
+            "INSERT INTO items_fts(items_fts) VALUES ('integrity-check')",
+            [],
+        )
+        .unwrap();
+}
+
+#[test]
+fn update_records_each_changed_field() {
+    let mut s = store();
+    let a = task(&mut s, "a");
+    let changed = s
+        .update_item(
+            a,
+            ItemPatch {
+                priority: Some(0),
+                body: Some(Some("details".into())),
+                kind: Some(Kind::Bug),
+                permanent: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(changed);
+    assert!(
+        !s.update_item(
+            a,
+            ItemPatch {
+                priority: Some(0),
+                ..Default::default()
+            }
+        )
+        .unwrap()
+    );
+
+    let fields: Vec<_> = s
+        .item_events(a)
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| e.field)
+        .collect();
+    assert_eq!(fields, vec!["kind", "body", "priority", "permanent"]);
+    let i = s.get_item(a).unwrap();
+    assert_eq!((i.kind, i.priority, i.permanent), (Kind::Bug, 0, true));
+}
+
+#[test]
+fn migrations_refuse_newer_schema_and_are_idempotent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    drop(Store::open(&path, Actor::default()).unwrap());
+    drop(Store::open(&path, Actor::default()).unwrap());
+    {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        assert_eq!(db::user_version(&c).unwrap(), db::schema_version());
+        c.pragma_update(None, "user_version", db::schema_version() + 1)
+            .unwrap();
+    }
+    assert!(matches!(
+        Store::open(&path, Actor::default()),
+        Err(Error::SchemaTooNew { .. })
+    ));
+}

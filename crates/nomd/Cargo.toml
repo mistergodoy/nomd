@@ -1,0 +1,22 @@
+[package]
+name = "nomd"
+description = "Replace markdown memory/handoff files with a database for AI coding agents"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "nomd"
+path = "src/main.rs"
+
+[dependencies]
+nomd-core.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

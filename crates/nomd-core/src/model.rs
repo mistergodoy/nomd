@@ -1,0 +1,218 @@
+//! Domain types.
+
+use std::fmt;
+use std::str::FromStr;
+
+use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
+
+use crate::Error;
+
+/// A closed set of strings stored as TEXT and guarded by a CHECK in the schema.
+macro_rules! str_enum {
+    ($(#[$meta:meta])* $name:ident { $($(#[$vmeta:meta])* $variant:ident => $s:literal),+ $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum $name { $($(#[$vmeta])* $variant),+ }
+
+        impl $name {
+            pub const ALL: &'static [$name] = &[$($name::$variant),+];
+
+            pub fn as_str(self) -> &'static str {
+                match self { $($name::$variant => $s),+ }
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                // `pad` honors width/alignment (`{:<8}`).
+                f.pad(self.as_str())
+            }
+        }
+
+        impl FromStr for $name {
+            type Err = Error;
+            fn from_str(s: &str) -> Result<Self, Error> {
+                match s {
+                    $($s => Ok($name::$variant),)+
+                    _ => Err(Error::Invalid(format!(
+                        "invalid {}: {s:?} (expected one of: {})",
+                        stringify!($name).to_lowercase(),
+                        [$($s),+].join(", ")
+                    ))),
+                }
+            }
+        }
+
+        impl ToSql for $name {
+            fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+                Ok(self.as_str().into())
+            }
+        }
+
+        impl FromSql for $name {
+            fn column_result(v: ValueRef<'_>) -> FromSqlResult<Self> {
+                v.as_str()?.parse().map_err(|e: Error| FromSqlError::Other(Box::new(e)))
+            }
+        }
+    };
+}
+
+str_enum!(
+    /// What an item is.
+    Kind {
+        Task => "task",
+        Debt => "debt",
+        Decision => "decision",
+        Note => "note",
+        Bug => "bug",
+    }
+);
+
+str_enum!(
+    Status {
+        Open => "open",
+        InProgress => "in_progress",
+        /// Waiting on something outside the tracker; always carries a reason.
+        /// Blocking between items is derived from `blocks` links instead.
+        Blocked => "blocked",
+        Done => "done",
+        Discarded => "discarded",
+    }
+);
+
+impl Status {
+    pub fn is_closed(self) -> bool {
+        matches!(self, Status::Done | Status::Discarded)
+    }
+}
+
+str_enum!(
+    /// Direction matters: `src blocks dst`, `src supersedes dst`, `src duplicates dst`.
+    LinkKind {
+        Blocks => "blocks",
+        Related => "related",
+        Supersedes => "supersedes",
+        Duplicates => "duplicates",
+    }
+);
+
+str_enum!(
+    RefKind {
+        File => "file",
+        Commit => "commit",
+        Url => "url",
+    }
+);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Item {
+    pub id: i64,
+    pub kind: Kind,
+    pub title: String,
+    pub body: Option<String>,
+    pub status: Status,
+    pub blocked_reason: Option<String>,
+    pub priority: u8,
+    pub parent_id: Option<i64>,
+    pub archived: bool,
+    /// Survives the discard of the branch it was created on.
+    pub permanent: bool,
+    pub origin_branch: Option<String>,
+    pub claimed_by: Option<String>,
+    pub claimed_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub closed_at: Option<String>,
+}
+
+/// Input for [`crate::Store::create_item`].
+#[derive(Debug, Clone)]
+pub struct NewItem {
+    pub kind: Kind,
+    pub title: String,
+    pub body: Option<String>,
+    pub priority: u8,
+    pub parent_id: Option<i64>,
+    pub permanent: bool,
+    pub refs: Vec<(RefKind, String)>,
+    pub tags: Vec<String>,
+}
+
+impl NewItem {
+    pub fn new(kind: Kind, title: impl Into<String>) -> Self {
+        Self {
+            kind,
+            title: title.into(),
+            body: None,
+            priority: 2,
+            parent_id: None,
+            permanent: false,
+            refs: Vec::new(),
+            tags: Vec::new(),
+        }
+    }
+}
+
+/// Fields to change in [`crate::Store::update_item`]; `None` leaves a field alone.
+/// For nullable fields, `Some(None)` clears it.
+#[derive(Debug, Clone, Default)]
+pub struct ItemPatch {
+    pub kind: Option<Kind>,
+    pub title: Option<String>,
+    pub body: Option<Option<String>>,
+    pub priority: Option<u8>,
+    pub parent_id: Option<Option<i64>>,
+    pub permanent: Option<bool>,
+}
+
+/// Filter for [`crate::Store::list_items`]. Empty `statuses` means "not closed".
+#[derive(Debug, Clone, Default)]
+pub struct ItemFilter {
+    pub statuses: Vec<Status>,
+    pub kinds: Vec<Kind>,
+    pub tag: Option<String>,
+    pub include_archived: bool,
+}
+
+/// A link seen from one item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkInfo {
+    pub kind: LinkKind,
+    /// `true`: this item is the source (`this <kind> other`).
+    pub outgoing: bool,
+    pub other_id: i64,
+    pub other_title: String,
+    pub other_status: Status,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Event {
+    pub id: i64,
+    pub target_type: String,
+    pub target_id: String,
+    pub action: String,
+    pub field: Option<String>,
+    pub old_value: Option<String>,
+    pub new_value: Option<String>,
+    pub session_id: Option<i64>,
+    pub branch: Option<String>,
+    pub at: String,
+    pub reverted_at: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ItemDetail {
+    pub item: Item,
+    pub children: Vec<Item>,
+    pub links: Vec<LinkInfo>,
+    pub refs: Vec<(RefKind, String)>,
+    pub tags: Vec<String>,
+    pub events: Vec<Event>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchHit {
+    pub item: Item,
+    /// Higher is more relevant (negated BM25).
+    pub score: f64,
+}
