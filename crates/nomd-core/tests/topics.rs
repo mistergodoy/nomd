@@ -1,4 +1,4 @@
-use nomd_core::topics::{NewTopic, TopicPatch};
+use nomd_core::topics::{NewTopic, NoJudge, TopicJudge, TopicPatch, Verdict};
 use nomd_core::{Actor, Error, ItemFilter, Kind, NewItem, Status, Store};
 
 fn store() -> Store {
@@ -20,7 +20,54 @@ fn topic(name: &str, description: &str) -> NewTopic {
 /// Creates after reading the list, as the agent must.
 fn create(s: &mut Store, mut t: NewTopic) -> Result<String, Error> {
     t.seen_version = Some(version(s));
-    s.create_topic(t)
+    s.create_topic(t, &NoJudge).map(|j| j.value)
+}
+
+/// A judge that answers from a table keyed by the proposed name.
+struct Fake(Vec<(&'static str, Verdict)>);
+
+impl TopicJudge for Fake {
+    fn judge(&self, existing: &[(String, String)], name: &str, _: &str) -> Result<Verdict, String> {
+        assert!(
+            existing.iter().all(|(n, _)| n != name),
+            "a topic is never judged against itself"
+        );
+        Ok(self
+            .0
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default())
+    }
+}
+
+fn same_as(name: &'static str, topic: &str) -> (&'static str, Verdict) {
+    (
+        name,
+        Verdict {
+            same_as: Some(topic.into()),
+            close: vec![],
+        },
+    )
+}
+
+fn close(name: &'static str, topics: &[&str]) -> (&'static str, Verdict) {
+    (
+        name,
+        Verdict {
+            same_as: None,
+            close: topics.iter().map(|t| t.to_string()).collect(),
+        },
+    )
+}
+
+fn judged(
+    s: &mut Store,
+    judge: &dyn TopicJudge,
+    mut t: NewTopic,
+) -> Result<nomd_core::topics::Judged<String>, Error> {
+    t.seen_version = Some(version(s));
+    s.create_topic(t, judge)
 }
 
 fn refused(r: Result<impl std::fmt::Debug, Error>) -> String {
@@ -58,7 +105,7 @@ fn seeded() -> Store {
 fn the_list_must_be_read_first() {
     let mut s = store();
     let t = topic("hooks", "Integração com o Claude Code e seus eventos");
-    assert!(refused(s.create_topic(t.clone())).contains("list_topics"));
+    assert!(refused(s.create_topic(t.clone(), &NoJudge)).contains("list_topics"));
     let v = version(&s);
     create(
         &mut s,
@@ -70,7 +117,7 @@ fn the_list_must_be_read_first() {
         ..t.clone()
     };
     assert!(
-        refused(s.create_topic(stale)).contains("list_topics"),
+        refused(s.create_topic(stale, &NoJudge)).contains("list_topics"),
         "the list changed since"
     );
     create(&mut s, t).unwrap();
@@ -232,6 +279,7 @@ fn aliases_must_not_be_ambiguous() {
             add_aliases: vec!["buscas".into()],
             ..Default::default()
         },
+        &NoJudge,
     ));
     assert!(m.contains("ambiguous") && m.contains("busca"), "{m}");
     assert!(
@@ -241,21 +289,24 @@ fn aliases_must_not_be_ambiguous() {
                 add_aliases: vec!["ganchos".into()],
                 ..Default::default()
             },
+            &NoJudge,
         )
         .unwrap()
+        .value
     );
     // A new description is checked like a new topic.
     let patch = TopicPatch {
         description: Some("Busca por texto: FTS5, normalização, radicais e BM25".into()),
         ..Default::default()
     };
-    assert!(refused(s.update_topic("hooks", patch.clone())).contains("list_topics"));
+    assert!(refused(s.update_topic("hooks", patch.clone(), &NoJudge)).contains("list_topics"));
     let m = refused(s.update_topic(
         "hooks",
         TopicPatch {
             seen_version: Some(version(&s)),
             ..patch
         },
+        &NoJudge,
     ));
     assert!(m.contains("- busca:"), "{m}");
 }
@@ -302,4 +353,119 @@ fn merging_moves_the_items_and_keeps_the_name_as_alias() {
         )
         .unwrap();
     assert!(events >= 5, "{events}");
+}
+
+#[test]
+fn a_judged_synonym_is_refused_even_with_reasons() {
+    let mut s = seeded();
+    let judge = Fake(vec![same_as("localizar", "Busca")]);
+    let t = NewTopic {
+        distinct_from: vec![("busca".into(), "é outra coisa, prometo, juro mesmo".into())],
+        ..topic("localizar", "Encontrar registros pelo conteúdo escrito")
+    };
+    let m = refused(judged(&mut s, &judge, t));
+    assert!(
+        m.contains("semantic") && m.contains("'busca'") && m.contains("rewrite"),
+        "{m}"
+    );
+    assert!(
+        !s.list_topics()
+            .unwrap()
+            .1
+            .iter()
+            .any(|t| t.name == "localizar")
+    );
+}
+
+#[test]
+fn judged_close_topics_need_a_reason() {
+    let mut s = seeded();
+    let judge = Fake(vec![close("eventos", &["hooks", "nao-existe"])]);
+    let t = topic("eventos", "Momentos do agente que disparam o nomd");
+    let m = refused(judged(&mut s, &judge, t.clone()));
+    assert!(
+        m.contains("- hooks:") && m.contains("semantic") && !m.contains("nao-existe"),
+        "{m}"
+    );
+    let ok = NewTopic {
+        distinct_from: vec![(
+            "hooks".into(),
+            "hooks é a integração; isto é a lista de momentos".into(),
+        )],
+        ..t
+    };
+    let r = judged(&mut s, &judge, ok).unwrap();
+    assert_eq!(r.value, "eventos");
+    assert_eq!(r.note, None, "the judge ran");
+}
+
+#[test]
+fn a_name_the_judge_invents_is_ignored() {
+    let mut s = seeded();
+    let judge = Fake(vec![same_as("backup", "copias")]);
+    let r = judged(
+        &mut s,
+        &judge,
+        topic("backup", "Cópias do banco antes de migrar e diárias"),
+    )
+    .unwrap();
+    assert_eq!((r.value.as_str(), r.note), ("backup", None));
+}
+
+#[test]
+fn without_a_judge_only_the_lexical_checks_run_and_say_so() {
+    let mut s = seeded();
+    let r = judged(
+        &mut s,
+        &NoJudge,
+        topic("localizar", "Encontrar registros pelo conteúdo escrito"),
+    )
+    .unwrap();
+    assert_eq!(r.value, "localizar");
+    let note = r.note.expect("a note");
+    assert!(
+        note.contains("did not run") && note.contains("lexical"),
+        "{note}"
+    );
+}
+
+#[test]
+fn the_judge_checks_new_aliases_and_descriptions() {
+    let mut s = seeded();
+    let judge = Fake(vec![
+        same_as("localizar", "busca"),
+        same_as("hooks", "busca"),
+    ]);
+    let m = refused(s.update_topic(
+        "hooks",
+        TopicPatch {
+            add_aliases: vec!["localizar".into()],
+            ..Default::default()
+        },
+        &judge,
+    ));
+    assert!(m.contains("ambiguous") && m.contains("'busca'"), "{m}");
+
+    // The same for an alias given at creation.
+    let m = refused(judged(
+        &mut s,
+        &judge,
+        NewTopic {
+            aliases: vec!["localizar".into()],
+            ..topic(
+                "restauro",
+                "Restaurar o arquivo do banco a partir de cópias",
+            )
+        },
+    ));
+    assert!(m.contains("ambiguous"), "{m}");
+
+    // A new description judged the same as another topic.
+    let patch = TopicPatch {
+        description: Some("Achar itens pelas palavras que eles contêm".into()),
+        seen_version: Some(version(&s)),
+        ..Default::default()
+    };
+    let m = refused(s.update_topic("hooks", patch, &judge));
+    assert!(m.contains("semantic") && m.contains("'busca'"), "{m}");
 }

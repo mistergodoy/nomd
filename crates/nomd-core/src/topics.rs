@@ -15,9 +15,13 @@
 //!    their words. Refused unless the caller says, for each close topic,
 //!    why this one is different (`distinct_from`), which is kept.
 //!
-//! The comparison is lexical: synonyms with no word in common get past it.
-//! What catches them is gate 1 (the agent has just read every description)
-//! and descriptions that list their own synonyms.
+//! Gates 2 and 3 are lexical: synonyms with no word in common get past
+//! them. A [`TopicJudge`] adds the meaning: a language model that says
+//! whether the new topic is the same subject as an existing one (refused,
+//! like gate 2) or related to some (added to gate 3). It runs before the
+//! write transaction (it takes seconds) and the write checks the version
+//! again. Without a judge, or when it fails, the lexical gates still apply
+//! and the result carries a note saying the semantic check did not run.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -103,6 +107,96 @@ pub struct TopicPatch {
     pub seen_version: Option<i64>,
 }
 
+/// What a semantic judge says about a proposed topic.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Verdict {
+    /// The existing topic it is the same subject as.
+    pub same_as: Option<String>,
+    /// Existing topics related to it but different.
+    pub close: Vec<String>,
+}
+
+/// Judges by meaning whether a proposed topic repeats an existing one.
+/// Implemented outside the core (the CLI asks a language model); tests use
+/// a fake.
+pub trait TopicJudge {
+    /// `existing`: name and description of each topic to compare with.
+    /// `Err`: the judge could not run (the reason goes into the note).
+    fn judge(
+        &self,
+        existing: &[(String, String)],
+        name: &str,
+        description: &str,
+    ) -> std::result::Result<Verdict, String>;
+}
+
+/// No semantic check: only the lexical gates.
+pub struct NoJudge;
+
+impl TopicJudge for NoJudge {
+    fn judge(
+        &self,
+        _: &[(String, String)],
+        _: &str,
+        _: &str,
+    ) -> std::result::Result<Verdict, String> {
+        Err("no semantic judge configured".to_owned())
+    }
+}
+
+/// A result and, when the semantic check did not run, why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Judged<T> {
+    pub value: T,
+    pub note: Option<String>,
+}
+
+/// The judge's verdict, kept to names that exist.
+#[derive(Default)]
+struct Semantic {
+    same_as: Option<String>,
+    close: BTreeSet<String>,
+}
+
+/// A topic as the judge sees it: name, and description with its aliases.
+fn shown(k: &Known) -> (String, String) {
+    let mut d = k.description.clone();
+    if k.slugs.len() > 1 {
+        let _ = write!(d, " (also called: {})", k.slugs[1..].join(", "));
+    }
+    (k.name.clone(), d)
+}
+
+fn not_run(e: String) -> String {
+    format!("the semantic check did not run ({e}); only the lexical checks were made")
+}
+
+/// Asks the judge, comparing with `pool`. `Err` holds the note.
+fn ask(
+    judge: &dyn TopicJudge,
+    pool: &[&Known],
+    name: &str,
+    description: &str,
+) -> std::result::Result<Semantic, String> {
+    if pool.is_empty() {
+        return Ok(Semantic::default());
+    }
+    let existing: Vec<(String, String)> = pool.iter().map(|k| shown(k)).collect();
+    let v = judge.judge(&existing, name, description).map_err(not_run)?;
+    let known = |n: &str| {
+        let n = slug(n);
+        pool.iter().find(|k| k.name == n).map(|k| k.name.clone())
+    };
+    let same_as = v.same_as.as_deref().and_then(known);
+    let close = v
+        .close
+        .iter()
+        .filter_map(|n| known(n))
+        .filter(|n| Some(n) != same_as.as_ref())
+        .collect();
+    Ok(Semantic { same_as, close })
+}
+
 /// Why a name or description looks like an existing topic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Closeness {
@@ -116,6 +210,8 @@ pub enum Closeness {
     NamedInDescription,
     /// The descriptions share most of their words.
     Description,
+    /// The semantic judge found them related.
+    Judged,
 }
 
 impl Closeness {
@@ -126,6 +222,7 @@ impl Closeness {
             Closeness::Contains => "one name contains the other",
             Closeness::NamedInDescription => "one is named in the other's description",
             Closeness::Description => "descriptions share most of their words",
+            Closeness::Judged => "a semantic check found them related",
         }
     }
 }
@@ -305,7 +402,21 @@ fn check_close(
     desc: &BTreeSet<String>,
     others: &[&Known],
     distinct_from: &[(String, String)],
+    semantic: &Semantic,
 ) -> Result<Option<String>> {
+    if let Some(k) = semantic
+        .same_as
+        .as_ref()
+        .and_then(|n| others.iter().find(|k| k.name == *n))
+    {
+        return Err(Error::invalid(format!(
+            "a semantic check judged '{slug}' the same subject as the topic '{}' ({}). \
+             Tag with '{}'; if this word is how people call it, add it as an alias of '{}' \
+             (update_topic add_aliases). If they really are different subjects, rewrite the \
+             description so the difference is explicit and retry.",
+            k.name, k.description, k.name, k.name
+        )));
+    }
     let reasons: BTreeMap<String, &str> = distinct_from
         .iter()
         .map(|(t, r)| (self::slug(t), r.trim()))
@@ -314,7 +425,12 @@ fn check_close(
     let mut missing = Vec::new();
     let mut kept = Vec::new();
     for k in others {
-        let Some(c) = closeness(slug, Some(desc), k) else {
+        let Some(c) = closeness(slug, Some(desc), k).or_else(|| {
+            semantic
+                .close
+                .contains(&k.name)
+                .then_some(Closeness::Judged)
+        }) else {
             continue;
         };
         if c == Closeness::SameName {
@@ -329,15 +445,7 @@ fn check_close(
         }
     }
     if let Some(k) = same.first() {
-        return Err(Error::invalid(format!(
-            "'{slug}' is the topic '{}' ({}): {}. Tag with '{}'; if this word is how people \
-             call it, add it as an alias of '{}' (update_topic add_aliases).",
-            k.name,
-            k.description,
-            Closeness::SameName.says(),
-            k.name,
-            k.name
-        )));
+        return Err(same_name(slug, k));
     }
     if !missing.is_empty() {
         let mut msg = format!(
@@ -353,6 +461,62 @@ fn check_close(
         return Err(Error::invalid(msg));
     }
     Ok((!kept.is_empty()).then(|| kept.join("\n")))
+}
+
+fn same_name(slug: &str, k: &Known) -> Error {
+    Error::invalid(format!(
+        "'{slug}' is the topic '{}' ({}): {}. Tag with '{}'; if this word is how people \
+         call it, add it as an alias of '{}' (update_topic add_aliases).",
+        k.name,
+        k.description,
+        Closeness::SameName.says(),
+        k.name,
+        k.name
+    ))
+}
+
+/// Gate 2 alone, before spending a semantic check.
+fn refuse_same_name(slug: &str, pool: &[&Known]) -> Result<()> {
+    match pool
+        .iter()
+        .find(|k| closeness(slug, None, k) == Some(Closeness::SameName))
+    {
+        Some(k) => Err(same_name(slug, k)),
+        None => Ok(()),
+    }
+}
+
+/// A new alias of `own` that the judge places in another topic is
+/// ambiguous. The judge sees every topic, `own` included, without being
+/// told which one the alias is meant for: told, it tends to agree. Returns
+/// the note when the judge did not run.
+fn check_alias_meaning(
+    judge: &dyn TopicJudge,
+    alias: &str,
+    own: &str,
+    own_description: &str,
+    others: &[&Known],
+) -> Result<Option<String>> {
+    let mut existing: Vec<(String, String)> = others.iter().map(|k| shown(k)).collect();
+    existing.push((own.to_owned(), own_description.to_owned()));
+    existing.sort();
+    let description = "a word proposed as another name (alias) for one of the topics above";
+    let v = match judge.judge(&existing, alias, description) {
+        Ok(v) => v,
+        Err(e) => return Ok(Some(not_run(e))),
+    };
+    let other = v
+        .same_as
+        .map(|n| slug(&n))
+        .and_then(|n| others.iter().find(|k| k.name == n));
+    match other {
+        Some(k) => Err(Error::invalid(format!(
+            "alias '{alias}' would be ambiguous: a semantic check judged it the topic \
+             '{}' ({}), not '{own}'",
+            k.name, k.description
+        ))),
+        None => Ok(None),
+    }
 }
 
 /// An alias must not be (close to) any topic but its own.
@@ -484,8 +648,12 @@ impl Store {
     }
 
     /// Registers a topic after the checks in the module docs. Returns its
-    /// name (as a slug).
-    pub fn create_topic(&mut self, new: NewTopic) -> Result<String> {
+    /// name (as a slug), and a note when the semantic check did not run.
+    pub fn create_topic(
+        &mut self,
+        new: NewTopic,
+        judge: &dyn TopicJudge,
+    ) -> Result<Judged<String>> {
         let name = slug(&new.name);
         check_slug(&name, "topic name", &new.name)?;
         let k = key(&name);
@@ -502,18 +670,43 @@ impl Store {
             )));
         }
         let description = check_description(&new.description)?;
-        self.write(|w| {
+
+        // Before asking the judge (seconds): what the lexical checks refuse
+        // anyway, without a semantic verdict to add.
+        let all = known(self.connection())?;
+        check_seen(self.connection(), new.seen_version)?;
+        if all.len() >= MAX_TOPICS {
+            return Err(Error::invalid(format!(
+                "this project already has {MAX_TOPICS} topics: merge close ones \
+                 (merge_topic) before adding another"
+            )));
+        }
+        let pool: Vec<&Known> = all.iter().collect();
+        refuse_same_name(&name, &pool)?;
+        for a in &new.aliases {
+            check_alias(a, &name, &all)?;
+        }
+
+        // Meaning: outside the write transaction.
+        let (semantic, mut note) = match ask(judge, &pool, &name, &description) {
+            Ok(s) => (s, None),
+            Err(n) => (Semantic::default(), Some(n)),
+        };
+        if note.is_none() {
+            for a in &new.aliases {
+                note = check_alias_meaning(judge, &slug(a), &name, &description, &pool)?;
+                if note.is_some() {
+                    break;
+                }
+            }
+        }
+
+        let name = self.write(|w| {
             check_seen(w.conn, new.seen_version)?;
             let all = known(w.conn)?;
-            if all.len() >= MAX_TOPICS {
-                return Err(Error::invalid(format!(
-                    "this project already has {MAX_TOPICS} topics: merge close ones \
-                     (merge_topic) before adding another"
-                )));
-            }
             let desc = description_terms(&name, &description);
             let others: Vec<&Known> = all.iter().collect();
-            let distinctions = check_close(&name, &desc, &others, &new.distinct_from)?;
+            let distinctions = check_close(&name, &desc, &others, &new.distinct_from, &semantic)?;
             let mut aliases = Vec::new();
             for a in &new.aliases {
                 let a = check_alias(a, &name, &all)?;
@@ -541,19 +734,52 @@ impl Store {
             }
             w.bump_topics()?;
             Ok(name)
-        })
+        })?;
+        Ok(Judged { value: name, note })
     }
 
     /// Changes a topic's description or aliases. Returns whether anything
-    /// changed.
-    pub fn update_topic(&mut self, name: &str, patch: TopicPatch) -> Result<bool> {
+    /// changed, and a note when the semantic check did not run.
+    pub fn update_topic(
+        &mut self,
+        name: &str,
+        patch: TopicPatch,
+        judge: &dyn TopicJudge,
+    ) -> Result<Judged<bool>> {
         let name = slug(name);
         let description = patch
             .description
             .as_deref()
             .map(check_description)
             .transpose()?;
-        self.write(|w| {
+
+        // Meaning, before the write: the new description against the other
+        // topics, and each new alias.
+        let mut semantic = Semantic::default();
+        let mut note = None;
+        {
+            let all = known(self.connection())?;
+            let Some(cur) = all.iter().find(|k| k.name == name) else {
+                return Err(Error::invalid(format!("no topic '{name}'")));
+            };
+            let others: Vec<&Known> = all.iter().filter(|k| k.name != name).collect();
+            if let Some(d) = description.as_ref().filter(|d| **d != cur.description) {
+                check_seen(self.connection(), patch.seen_version)?;
+                match ask(judge, &others, &name, d) {
+                    Ok(s) => semantic = s,
+                    Err(n) => note = Some(n),
+                }
+            }
+            let own = description.as_deref().unwrap_or(&cur.description);
+            for a in &patch.add_aliases {
+                check_alias(a, &name, &all)?;
+                if note.is_none() {
+                    note = check_alias_meaning(judge, &slug(a), &name, own, &others)?;
+                }
+            }
+        }
+
+        let changed = self.write(|w| {
             let all = known(w.conn)?;
             let Some(cur) = all.iter().find(|k| k.name == name) else {
                 return Err(Error::invalid(format!("no topic '{name}'")));
@@ -563,7 +789,8 @@ impl Store {
                 check_seen(w.conn, patch.seen_version)?;
                 let desc = description_terms(&cur.slugs.join(" "), &d);
                 let others: Vec<&Known> = all.iter().filter(|k| k.name != name).collect();
-                let distinctions = check_close(&name, &desc, &others, &patch.distinct_from)?;
+                let distinctions =
+                    check_close(&name, &desc, &others, &patch.distinct_from, &semantic)?;
                 w.conn.execute(
                     "UPDATE topics SET description = ?1,
                             distinctions = coalesce(?2, distinctions),
@@ -602,6 +829,10 @@ impl Store {
                 w.bump_topics()?;
             }
             Ok(changed)
+        })?;
+        Ok(Judged {
+            value: changed,
+            note,
         })
     }
 

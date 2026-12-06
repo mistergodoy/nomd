@@ -78,6 +78,17 @@ impl Nomd {
     }
 }
 
+/// A result line plus, when the semantic check did not run, why.
+fn with_note(text: String, note: Option<String>) -> String {
+    match note {
+        Some(n) => format!(
+            "{text}
+note: {n}"
+        ),
+        None => text,
+    }
+}
+
 // ------------------------------------------------------------- parameters
 
 /// Agents sometimes send ids as text (`"12"`, `"#12"`); accept them.
@@ -488,7 +499,7 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Register a new topic, only when no existing one fits (call list_topics first and pass its topics_version as seen_version). Refused when it is the same as or close to an existing topic: synonyms as separate topics split the search."
+        description = "Register a new topic, only when no existing one fits (call list_topics first and pass its topics_version as seen_version). Refused when it is the same as or close to an existing topic, by name or by meaning (a language model compares it with the descriptions; takes a few seconds): synonyms as separate topics split the search."
     )]
     fn create_topic(&self, Parameters(p): Parameters<CreateTopic>) -> ToolResult {
         let new = NewTopic {
@@ -498,8 +509,12 @@ impl Nomd {
             distinct_from: p.distinct_from.into_iter().collect(),
             seen_version: p.seen_version,
         };
-        let name = self.with(true, |s| s.create_topic(new))?;
-        Ok(format!("created topic {name}"))
+        let judge = crate::judge::from_env();
+        let created = self.with(true, |s| s.create_topic(new, judge.as_ref()))?;
+        Ok(with_note(
+            format!("created topic {}", created.value),
+            created.note,
+        ))
     }
 
     #[tool(description = "Change a topic's description or aliases.")]
@@ -512,12 +527,14 @@ impl Nomd {
             seen_version: p.seen_version,
         };
         let name = p.name;
-        let changed = self.with(true, |s| s.update_topic(&name, patch))?;
-        Ok(if changed {
+        let judge = crate::judge::from_env();
+        let updated = self.with(true, |s| s.update_topic(&name, patch, judge.as_ref()))?;
+        let text = if updated.value {
             format!("updated topic {name}")
         } else {
             format!("{name}: nothing changed")
-        })
+        };
+        Ok(with_note(text, updated.note))
     }
 
     #[tool(

@@ -61,15 +61,25 @@ Diferencial pretendido: (a) eliminar o .md do projeto por completo, (b) selecion
 
 Tag livre vira bagunça: cada sessão inventa uma palavra, sinônimos separam o que é o mesmo assunto e a busca por tag perde itens. Por isso a tag de um item é um **assunto** cadastrado (`topics`): nome em forma de slug (minúsculas, sem acento, palavras unidas por `-`), descrição do que cabe nele (com os sinônimos) e apelidos (`topic_aliases`). Tag escrita com apelido, ou com outra grafia do mesmo nome (plural, acento), é gravada como o assunto. De um a três assuntos por item, no máximo 40 por projeto (passou disso, junta-se). Tipo e status não são assuntos: `task`, `bug`, `decisao`, `pendente`… já têm campo próprio e são recusados como nome.
 
-A IA cadastra assuntos (`create_topic`), mas passa por três portões no núcleo:
+A IA cadastra assuntos (`create_topic`), mas passa por quatro portões no núcleo:
 
-1. **Ler a lista antes**: `list_topics` devolve um `topics_version`, e `create_topic` exige esse número (`seen_version`). Qualquer mudança no vocabulário o avança. É a prova de que a IA acabou de ler todas as descrições, e é ela quem julga sinônimos que não têm palavra em comum.
+1. **Ler a lista antes**: `list_topics` devolve um `topics_version`, e `create_topic` exige esse número (`seen_version`). Qualquer mudança no vocabulário o avança. É a prova de que a IA acabou de ler todas as descrições.
 2. **Mesmo nome**: com a normalização da busca (acento, plural, radical), um nome igual ao de um assunto, apelido, tipo ou status é recusado, sem exceção. A recusa manda usar o existente ou acrescentar a palavra como apelido.
-3. **Próximo**: nome a um erro de digitação de outro, um nome contido no outro, um citado na descrição do outro, ou descrições que dividem a maior parte das palavras. Recusado, a não ser que a chamada diga, para cada assunto próximo, por que este é diferente (`distinct_from`, 15 caracteres ou mais). As razões ficam gravadas em `topics.distinctions`.
+3. **Próximo**: recusado, a não ser que a chamada diga, para cada assunto próximo, por que este é diferente (`distinct_from`, 15 caracteres ou mais). As razões ficam gravadas em `topics.distinctions`. Conta como próximo:
+   - pela grafia: um erro de digitação do outro nome, um nome contido no outro, um citado na descrição do outro, ou descrições que dividem a maior parte das palavras;
+   - pelo sentido: o que o juiz semântico (abaixo) apontar como relacionado.
+4. **Mesmo assunto pelo sentido**: o que o juiz apontar como o mesmo assunto de outro é recusado, sem exceção, e não há razão que libere. A saída é reescrever a descrição deixando a diferença explícita.
 
-Apelido não pode ser igual nem próximo de outro assunto (seria ambíguo). `merge_topic` junta dois assuntos: os itens passam para o que fica e o nome do outro vira apelido dele. Toda mudança é evento (`target_type = 'topic'`). O `nomd verify` avisa das tags que não são assunto (as de antes do vocabulário).
+Apelido não pode ser igual nem próximo de outro assunto (seria ambíguo), nem ser posto pelo juiz em outro assunto. `merge_topic` junta dois assuntos: os itens passam para o que fica e o nome do outro vira apelido dele. Toda mudança é evento (`target_type = 'topic'`). O `nomd verify` avisa das tags que não são assunto (as de antes do vocabulário).
 
-**Limite**: a comparação é lexical. Sinônimos sem palavra em comum (busca × pesquisa, métricas × medição) passam pelos portões 2 e 3. Quem os pega é o portão 1 e descrições que listam os próprios sinônimos. Embeddings exigiriam um modelo junto do binário, o que fica fora por enquanto.
+**Juiz semântico.** A comparação pela grafia não pega sinônimos sem palavra em comum (busca × pesquisa, hooks × ganchos), e é o caso mais comum. Por isso um modelo de linguagem compara o assunto proposto com os existentes. O núcleo define o contrato (`topics::TopicJudge`: recebe nomes e descrições e devolve `same_as` e `close`) e não sabe de onde vem a resposta. O binário (`crates/nomd/src/judge.rs`) usa o Claude Code já instalado e logado:
+
+- Comando: `claude -p --model haiku`, sem ferramentas, sem servidores MCP, sem configurações (logo, sem hooks, os do nomd incluídos), sem gravar sessão, fora da sessão de quem chamou e com o texto pela entrada padrão.
+- Medido com 15 assuntos do próprio projeto: o Haiku pegou os 15 sinônimos (12 como mesmo assunto, 3 como próximo) e não deu falso positivo. Leva de 7 a 10 s e custa cerca de US$ 0,0005 por consulta.
+- Embeddings locais foram medidos e reprovados para isso: o potion-multilingual e o multilingual-e5-small puseram o sinônimo em 1º lugar em 3 e 4 de 10 casos.
+- A consulta roda fora da transação de escrita. A escrita confere de novo o `topics_version` e refaz a checagem pela grafia.
+- O apelido vai ao juiz com todos os assuntos, o dono incluído, sem dizer de qual assunto é. Quando se diz, o modelo tende a concordar.
+- Sem juiz (`NOMD_JUDGE=off`, `claude` fora do PATH, erro ou 60 s sem resposta), valem só as checagens pela grafia, e a resposta da ferramenta traz uma nota dizendo isso. `NOMD_JUDGE_CMD` e `NOMD_JUDGE_MODEL` trocam o programa e o modelo.
 
 ## 4. Arquitetura
 

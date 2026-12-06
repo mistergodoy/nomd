@@ -2,6 +2,7 @@
 
 mod admin;
 mod hook;
+mod judge;
 mod mcp;
 
 use std::path::{Path, PathBuf};
@@ -473,14 +474,21 @@ fn run(cli: Cli) -> Result<()> {
                 distinct_from,
                 seen_version,
             } => {
-                let name = store.create_topic(nomd_core::topics::NewTopic {
-                    name,
-                    description,
-                    aliases,
-                    distinct_from,
-                    seen_version,
-                })?;
-                println!("created topic {name}");
+                let judge = judge::from_env();
+                let created = store.create_topic(
+                    nomd_core::topics::NewTopic {
+                        name,
+                        description,
+                        aliases,
+                        distinct_from,
+                        seen_version,
+                    },
+                    judge.as_ref(),
+                )?;
+                println!("created topic {}", created.value);
+                if let Some(note) = created.note {
+                    println!("note: {note}");
+                }
             }
             TopicCommand::Update {
                 name,
@@ -497,10 +505,15 @@ fn run(cli: Cli) -> Result<()> {
                     distinct_from,
                     seen_version,
                 };
-                if store.update_topic(&name, patch)? {
+                let judge = judge::from_env();
+                let updated = store.update_topic(&name, patch, judge.as_ref())?;
+                if updated.value {
                     println!("updated topic {name}");
                 } else {
                     println!("{name}: nothing changed");
+                }
+                if let Some(note) = updated.note {
+                    println!("note: {note}");
                 }
             }
             TopicCommand::Merge { from, into } => {

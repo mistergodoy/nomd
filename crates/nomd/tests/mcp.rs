@@ -22,7 +22,8 @@ impl Client {
     /// Started by Claude Code: its session id in the environment.
     fn spawn_as(db: &Path, session: Option<&str>) -> Self {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_nomd"));
-        cmd.env_remove("CLAUDE_CODE_SESSION_ID");
+        cmd.env_remove("CLAUDE_CODE_SESSION_ID")
+            .env("NOMD_JUDGE", "off");
         if let Some(s) = session {
             cmd.env("CLAUDE_CODE_SESSION_ID", s);
         }
@@ -215,7 +216,14 @@ fn full_agent_flow_over_stdio() {
     assert!(listed.starts_with("topics_version: 1"), "{listed}");
     let mut with_version = topic.clone();
     with_version["seen_version"] = json!(1);
-    assert_eq!(c.ok("create_topic", with_version), "created topic parser");
+    let created = c.ok("create_topic", with_version);
+    assert!(
+        created.starts_with(
+            "created topic parser
+note: the semantic check did not run"
+        ),
+        "{created}"
+    );
     assert_eq!(
         c.ok(
             "update_item",
