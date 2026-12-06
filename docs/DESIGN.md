@@ -367,5 +367,5 @@ Procedimento por projeto piloto:
 - [x] `.github/workflows/ci.yml`: fmt, clippy `-D warnings` e testes em Linux, Windows e macOS; checagem da versão mínima (1.89). Testes e clippy conferidos em Linux num contêiner antes do commit.
 - [x] `.github/workflows/release.yml`: com a tag `v*` (igual à versão do `Cargo.toml`), compila para Linux x86_64 (musl, estático) e aarch64, Windows x86_64, macOS arm64 e x86_64, e publica o release com os arquivos e `SHA256SUMS`. O build musl foi conferido em Linux.
 - [x] Repositório público no GitHub (`repository` no `Cargo.toml`) e primeiro push (06/12/2026). Antes do push, o histórico foi reescrito para o e-mail noreply do GitHub e sem nomes de outros projetos do dono.
-- [ ] Primeira tag (`v0.1.0`), que dispara o release.
+- [x] Primeira tag, `v0.1.0` (06/12/2026): o release saiu com os cinco binários e o `SHA256SUMS`; o de Windows foi baixado, conferido e executado.
 - [ ] `cargo publish --workspace` (decisão e token do dono; irreversível).
