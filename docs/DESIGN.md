@@ -243,7 +243,7 @@ Implementação (`nomd stats`), por sessão, contando só itens injetados no in�
 | `#N` citado | 100 (traz até item fechado ou arquivado) |
 | caminho citado na mensagem casa com `refs` do item | 8 |
 | caminho só no diff do git (`git status`, inclusive não rastreados) | 4 |
-| busca: 5 × (BM25 / melhor BM25) | só se a razão ≥ 0,25 **e** o item tiver pelo menos 2 termos da mensagem (ou o único, se ela só tiver um) |
+| busca: 5 × (BM25 / melhor BM25) | só se a razão ≥ 0,25 **e** o item tiver pelo menos 2 termos da mensagem (ou o único, se ela só tiver um), ou se um termo que casa estiver no título escrito como nome (duas maiúsculas ou letra com dígito: PostgreSQL, FTS5). Uma palavra comum sozinha é ruído; um nome no título diz do que o item trata |
 | bloqueador aberto de item relevante | +6 |
 | pai de item relevante | +4 |
 | prioridade | +(4 − P) × 0,3 |

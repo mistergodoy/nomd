@@ -19,7 +19,7 @@ use globset::Glob;
 use rusqlite::{Connection, params};
 
 use crate::model::{Item, Kind, Status};
-use crate::search::{any_of, terms};
+use crate::search::{any_of, name_terms, terms};
 use crate::{ItemFilter, Result, Store, render};
 
 /// Estimates how many tokens a text costs. Behind a trait so a real
@@ -358,7 +358,8 @@ impl Store {
         }
         if let Some(q) = any_of(&terms) {
             let mut stmt = conn.prepare(
-                "SELECT i.id, bm25(items_fts, 10.0, 1.0), i.search_title, coalesce(i.search_body, '')
+                "SELECT i.id, bm25(items_fts, 10.0, 1.0), i.search_title, coalesce(i.search_body, ''),
+                        i.title
                    FROM items_fts JOIN items i ON i.id = items_fts.rowid
                   WHERE items_fts MATCH ?1
                   ORDER BY 2, i.id LIMIT ?2",
@@ -369,6 +370,7 @@ impl Store {
                         r.get::<_, i64>(0)?,
                         -r.get::<_, f64>(1)?,
                         format!("{} {}", r.get::<_, String>(2)?, r.get::<_, String>(3)?),
+                        name_terms(&r.get::<_, String>(4)?),
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -463,7 +465,7 @@ impl Store {
         }
         if let Some(q) = any_of(&terms) {
             let mut stmt = conn.prepare(
-                "SELECT r.id, bm25(rules_fts), r.search_text
+                "SELECT r.id, bm25(rules_fts), r.search_text, r.text
                    FROM rules_fts JOIN rules r ON r.id = rules_fts.rowid
                   WHERE rules_fts MATCH ?1 AND r.active = 1 AND r.always = 0
                   ORDER BY 2, r.id LIMIT ?2",
@@ -474,6 +476,7 @@ impl Store {
                         r.get::<_, i64>(0)?,
                         -r.get::<_, f64>(1)?,
                         r.get::<_, String>(2)?,
+                        name_terms(&r.get::<_, String>(3)?),
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -596,10 +599,16 @@ fn path_score(value: &str, prompt_paths: &[String], changed: &[String]) -> Optio
     }
 }
 
+/// One full-text hit: id, BM25 score (higher is better), its normalized
+/// text and the terms its title writes as names ([`name_terms`]).
+type Hit = (i64, f64, String, Vec<String>);
+
 /// Text score per hit: `TEXT × score / best`, kept only when the ratio is
 /// at least `TEXT_MIN_RATIO` and the hit matches at least two of the
-/// prompt's terms (or the only one): one common word is not enough.
-fn text_scores(terms: &[String], hits: &[(i64, f64, String)]) -> Vec<(i64, f64)> {
+/// prompt's terms (or the only one): one common word is not enough. A
+/// single term is enough when the hit's title writes it as a name
+/// (PostgreSQL, FTS5): then it says what the item is about.
+fn text_scores(terms: &[String], hits: &[Hit]) -> Vec<(i64, f64)> {
     let Some(best) = hits.iter().map(|h| h.1).reduce(f64::max) else {
         return Vec::new();
     };
@@ -608,11 +617,15 @@ fn text_scores(terms: &[String], hits: &[(i64, f64, String)]) -> Vec<(i64, f64)>
     }
     let need = terms.len().min(2);
     hits.iter()
-        .filter_map(|(id, score, text)| {
+        .filter_map(|(id, score, text, names)| {
             let ratio = score / best;
             let words: Vec<&str> = text.split(' ').collect();
-            let matched = terms.iter().filter(|t| words.contains(&t.as_str())).count();
-            (ratio >= TEXT_MIN_RATIO && matched >= need).then_some((*id, TEXT * ratio))
+            let matched: Vec<&String> = terms
+                .iter()
+                .filter(|t| words.contains(&t.as_str()))
+                .collect();
+            let enough = matched.len() >= need || matched.iter().any(|t| names.contains(t));
+            (ratio >= TEXT_MIN_RATIO && enough).then_some((*id, TEXT * ratio))
         })
         .collect()
 }

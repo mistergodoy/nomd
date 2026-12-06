@@ -194,6 +194,31 @@ pub fn terms(text: &str, max: usize) -> Vec<String> {
     out
 }
 
+/// Terms (as in [`terms`]) of the words of `text` written like a name:
+/// two or more capitals (PostgreSQL, SQLite, WAL) or letters mixed with
+/// digits (FTS5, BM25). Plain words, capitalized or not, are left out: a
+/// sentence can start with any of them.
+pub fn name_terms(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for w in text.split(|c: char| !c.is_alphanumeric()) {
+        let upper = w.chars().filter(|c| c.is_uppercase()).count();
+        let letters = w.chars().any(char::is_alphabetic);
+        let digits = w.chars().any(|c| c.is_ascii_digit());
+        if !letters || (upper < 2 && !digits) {
+            continue;
+        }
+        let folded = fold(w);
+        if STOPWORDS.contains(&folded.as_str()) {
+            continue;
+        }
+        let s = stem(&folded);
+        if s.len() > 1 && !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
+}
+
 /// FTS5 query matching any of `terms` (from [`terms`]).
 pub fn any_of(terms: &[String]) -> Option<String> {
     (!terms.is_empty()).then(|| {
@@ -267,6 +292,13 @@ mod tests {
 
     fn same(a: &str, b: &str) {
         assert_eq!(search_text(a), search_text(b), "{a:?} vs {b:?}");
+    }
+
+    #[test]
+    fn names_are_capitalized_inside_or_carry_digits() {
+        let n =
+            name_terms("SQLite + FTS5 embutido, não PostgreSQL nem Dolt; Banco WAL OR x86 2025");
+        assert_eq!(n, terms("sqlite fts5 postgresql wal x86", 10));
     }
 
     #[test]

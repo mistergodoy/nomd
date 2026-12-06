@@ -236,6 +236,29 @@ fn one_common_word_is_not_enough() {
 }
 
 #[test]
+fn one_name_in_the_title_is_enough() {
+    let mut s = store();
+    s.ensure_session().unwrap();
+    item(
+        &mut s,
+        Kind::Decision,
+        "SQLite + FTS5 embutido, não PostgreSQL nem Dolt",
+        Some("Arquivo único, sem servidor."),
+        &[],
+    );
+    item(
+        &mut s,
+        Kind::Task,
+        "README: pôr os números do piloto",
+        Some("Já tem a comparação da busca com o PostgreSQL."),
+        &[],
+    );
+    let t = prompt(&s, "vamos trocar o banco para postgresql?");
+    assert!(t.contains("não PostgreSQL"), "name in the title: {t}");
+    assert!(!t.contains("README"), "name only in the body: {t}");
+}
+
+#[test]
 fn without_a_session_nothing_is_recorded() {
     let mut s = store();
     let id = item(&mut s, Kind::Task, "Anything", None, &[]);
