@@ -74,6 +74,38 @@ impl Nomd {
 
 // ------------------------------------------------------------- parameters
 
+/// Agents sometimes send ids as text (`"12"`, `"#12"`); accept them.
+mod flex {
+    use serde::de::Error;
+    use serde::{Deserialize, Deserializer};
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Raw {
+        Number(i64),
+        Text(String),
+    }
+
+    fn parse<E: Error>(raw: Raw) -> Result<i64, E> {
+        match raw {
+            Raw::Number(n) => Ok(n),
+            Raw::Text(s) => s
+                .trim()
+                .trim_start_matches('#')
+                .parse()
+                .map_err(|_| E::custom(format!("expected an item id (a number), got {s:?}"))),
+        }
+    }
+
+    pub fn id<'de, D: Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
+        parse(Raw::deserialize(d)?)
+    }
+
+    pub fn opt_id<'de, D: Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
+        Option::<Raw>::deserialize(d)?.map(parse).transpose()
+    }
+}
+
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct CreateItem {
     /// One of: task, debt, decision, note, bug. Default: task.
@@ -87,7 +119,7 @@ pub struct CreateItem {
     #[serde(default)]
     priority: Option<u8>,
     /// Parent item id (for subtasks).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "flex::opt_id")]
     parent_id: Option<i64>,
     /// Repository-relative paths this item is about.
     #[serde(default)]
@@ -101,6 +133,7 @@ pub struct CreateItem {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct UpdateItem {
+    #[serde(alias = "item", alias = "item_id", deserialize_with = "flex::id")]
     id: i64,
     #[serde(default)]
     title: Option<String>,
@@ -114,7 +147,7 @@ pub struct UpdateItem {
     #[serde(default)]
     priority: Option<u8>,
     /// New parent id. Use clear_parent to remove the parent.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "flex::opt_id")]
     parent_id: Option<i64>,
     #[serde(default)]
     clear_parent: bool,
@@ -129,6 +162,7 @@ pub struct UpdateItem {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct SetStatus {
+    #[serde(alias = "item", alias = "item_id", deserialize_with = "flex::id")]
     id: i64,
     /// One of: open, in_progress, blocked, done, discarded.
     status: String,
@@ -141,9 +175,11 @@ pub struct SetStatus {
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct Link {
     /// Source item: `src <kind> dst`.
+    #[serde(deserialize_with = "flex::id")]
     src: i64,
     /// One of: blocks, related, supersedes, duplicates.
     kind: String,
+    #[serde(deserialize_with = "flex::id")]
     dst: i64,
     /// Remove the link instead of creating it.
     #[serde(default)]
@@ -152,6 +188,7 @@ pub struct Link {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct Claim {
+    #[serde(alias = "item", alias = "item_id", deserialize_with = "flex::id")]
     id: i64,
     /// Release this session's claim instead of taking one.
     #[serde(default)]
@@ -182,6 +219,7 @@ pub struct Search {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct Show {
+    #[serde(alias = "item", alias = "item_id", deserialize_with = "flex::id")]
     id: i64,
 }
 
@@ -213,6 +251,7 @@ pub struct CreateRule {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct SetRuleActive {
+    #[serde(alias = "item", alias = "item_id", deserialize_with = "flex::id")]
     id: i64,
     active: bool,
 }

@@ -4,6 +4,7 @@
 > Revisão 2 (05/12/2026): incorpora a revisão do desenho e as decisões fechadas.
 > Revisão 3 (05/12/2026): Fase 4 — seleção de contexto e hooks (seções 8 e 9.2).
 > Revisão 4 (06/12/2026): Fase 5 — branches, verificação, backup, export e importação (seções 5, 7 e 11).
+> Revisão 5 (06/12/2026): Fase 6 — métricas (`nomd stats`), memória automática desligada no piloto, procedimento de uso (seção 13).
 > Identificadores (tabelas, colunas, comandos, ferramentas) em inglês; o texto
 > deste documento segue em português.
 
@@ -165,11 +166,12 @@ Um subcomando só, `nomd hook <evento>`, lê o JSON do evento no stdin e respond
 - **Falhas**: só o `UserPromptSubmit` bloqueia (código 2). Nos outros, erro sai com código 1: o Claude Code mostra ao usuário e segue.
 - **`PreCompact` não é registrado**: não injeta contexto, e o `SessionStart` com `source: "compact"` já cobre a reinjeção.
 - **Sessão do hook = sessão do MCP**: o Claude Code passa o `session_id` aos hooks, mas não ao servidor MCP (nem variável de ambiente, nem `_meta` no `initialize`; conferido na documentação de 12/2026). O servidor MCP entra na sessão aberta mais recente da mesma worktree que tenha `external_id` (aberta por hook); se a dele terminar (`/clear` fecha uma e abre outra), ele segue a nova na próxima chamada. Sem hooks, cria a própria sessão como na Fase 3. Limite conhecido: duas sessões do Claude Code na **mesma** worktree ao mesmo tempo se confundem; para trabalho paralelo, uma worktree por sessão (que já é o uso previsto na seção 5).
+- **Memória automática**: `nomd init --hooks` também grava `autoMemoryEnabled: false` no mesmo arquivo (documentado pelo Claude Code como desligamento por projeto), para o banco ser a única memória. `--keep-auto-memory` não mexe; um valor já presente no arquivo nunca é sobrescrito. O `~/.claude/CLAUDE.md` global continua: a documentação só garante `claudeMdExcludes` para arquivos do projeto, e as regras pessoais desta máquina valem para todos os projetos.
 - **Windows**: o comando é só `nomd hook …`, resolvido pelo PATH, e funciona tanto no Git Bash quanto no PowerShell. O teste real foi no Windows 11.
 
 Para repositórios compartilhados: AGENTS.md de uma linha apontando para `nomd context` (opcional).
 
-Atenção: a memória automática do Claude Code (`~/.claude/projects/.../memory/`) e o `~/.claude/CLAUDE.md` global continuam existindo e competem com o banco. Ver se dá para desligar a memória automática no projeto piloto.
+Atenção: a memória automática do Claude Code (`~/.claude/projects/.../memory/`) e o `~/.claude/CLAUDE.md` global competem com o banco. A primeira é desligada por projeto pelo `init --hooks` (acima); o segundo fica.
 
 ## 9. Seleção de contexto (o diferencial)
 
@@ -207,6 +209,14 @@ O `UserPromptSubmit` roda a cada mensagem. Não reinjeta o que já entrou nesta 
 - **Ruído**: item injetado e nunca tocado.
 
 Esses três números, por sessão, alimentam o ajuste de pesos (Fase 6) e o README (Fase 7).
+
+Como ficou (`nomd stats`, Fase 6), por sessão, contando só itens injetados no início ou por mensagem:
+- **acerto** (`hit`): injetado e depois alterado pela sessão;
+- **lido** (`read`): injetado, não alterado, mas puxado com `show`;
+- **ruído** (`noise`): injetado e nunca tocado;
+- **falta** (`miss`): item que a sessão puxou ou alterou sem tê-lo recebido antes. Itens criados na sessão não contam.
+- Também: tokens injetados no início e por mensagem, mensagens que receberam contexto, regras injetadas. As linhas de prontos do início não são registradas e não entram na conta.
+- `--baseline CLAUDE.md TODO.md …` estima os tokens que os `.md` custavam por sessão, para a comparação da Fase 7.
 
 ### 9.2 Implementação (Fase 4)
 
@@ -265,6 +275,7 @@ Regras por mensagem: `always` (se ainda não entraram), regras com escopo de cam
 
 - **Uma sessão por processo**: na primeira chamada de ferramenta (não no `initialize`, para não criar sessão em verificação de saúde) o servidor entra na sessão que os hooks abriram para a worktree (seção 8) ou, sem hooks, cria a própria; todo evento dele leva esse `session_id`.
 - **Branch lido a cada escrita**: o processo dura a sessão inteira e o branch pode mudar.
+- **Ids flexíveis** (Fase 6): ids aceitam número ou texto (`12`, `"12"`, `"#12"`), e `id` aceita os apelidos `item`/`item_id`; o schema continua dizendo inteiro. Motivo: no teste real da Fase 4 o Haiku errou o `claim` duas vezes assim.
 - **Recusas viram erro de ferramenta** (`isError: true`) com a mensagem do núcleo ou do banco, para o agente ler e corrigir. Erro de protocolo só para falha de infraestrutura.
 - **Falha ruidosa**: sem banco, `nomd mcp` sai com erro no stderr antes de servir, e nada vai para o stdout.
 - **Custo de contexto medido**: a lista de ferramentas tem ~6,9 KB (~2 mil tokens por sessão), mais as instruções do servidor.
@@ -273,7 +284,7 @@ Regras por mensagem: `always` (se ainda não entraram), regras com escopo de cam
 ## 11. Comandos da CLI
 
 ```
-nomd init [--hooks]          # cria o banco; --hooks grava os hooks em .claude/settings.local.json
+nomd init [--hooks [--keep-auto-memory]]  # cria o banco; --hooks grava os hooks (e desliga a memória automática) em .claude/settings.local.json
 nomd add / ls / ready / show / status / link / unlink / search / reindex
 nomd rule add|ls|on|off      # regras
 nomd handoff                 # último resumo de sessão
@@ -281,6 +292,7 @@ nomd context [--prompt TXT]  # mostra o contexto de início ou de uma mensagem (
 nomd hook <evento>           # entrada dos hooks: session-start|prompt|stop|session-end (JSON no stdin)
 nomd mcp                     # servidor MCP (stdio)
 nomd release <id>            # libera a reserva de um item
+nomd stats [--baseline .md…] # métricas de contexto por sessão (seção 9)
 nomd verify [--fix] [--quick] # integridade + invariantes + branches a resolver (seção 7)
 nomd branch ls|merged|discard # seção 5; discard mostra o plano, --yes aplica
 nomd backup [--list]         # VACUUM INTO com rotação
@@ -331,8 +343,22 @@ nomd import-md <arq|dir> [--apply]  # migra .md antigos para o banco (sem --appl
 - [x] Hora local na CLI.
 
 ### Fase 6 — Uso e ajuste (contínuo)
-- [ ] Usar em 2–3 projetos reais por um mês; ajustar pesos pelas métricas da seção 9.
+- [x] Instrumentação: `nomd stats` (acerto, lido, ruído, falta, tokens por sessão; `--baseline` com os `.md` antigos).
+- [x] Correções do que o teste real mostrou: ids como texto no MCP; memória automática desligada por `init --hooks`.
+- [x] Piloto montado (06/12/2026): por decisão do dono, só neste repositório (o próprio desenvolvimento do nomd é o uso). Hooks e memória automática desligada em `.claude/settings.local.json` (fora do git), MCP local. Sem `.md` de memória a importar, então a linha de base é zero; o trabalho restante (Fases 6 e 7, calibração de tokens) foi registrado no banco.
+- [ ] Usar por um mês; ajustar pesos pelas métricas da seção 9. Outros projetos do dono ficam para depois, se o piloto for bem.
 - [ ] Métrica: tokens injetados por sessão vs. antes (com .md).
+
+Procedimento por projeto piloto:
+1. `nomd init --hooks` na raiz e `claude mcp add --scope local nomd -- nomd mcp`.
+2. Antes de importar, registrar a linha de base: `nomd stats --baseline` com os `.md` que o projeto carregava (anotar o número).
+3. `nomd import-md <pasta>` (conferir o plano) e `--apply`. Tirar os `.md` importados do caminho do agente (mover para fora do repositório ou apagar, a critério do dono).
+4. Trabalhar normalmente. Uma vez por semana: `nomd stats` e `nomd verify`.
+5. Sinais para ajustar (constantes em `crates/nomd-core/src/context.rs`):
+   - ruído alto (> ~50% dos injetados) → subir o limiar (2,0) ou o mínimo da busca (razão 0,25, dois termos);
+   - faltas frequentes → olhar quais itens faltaram (`nomd show`), ver qual sinal teria pego e baixar o limiar ou dar peso a esse sinal;
+   - tokens por mensagem altos sem acerto → baixar o orçamento por mensagem (2 000).
+6. Cada ajuste vira um commit com os números de antes e depois na mensagem.
 
 ### Fase 7 — Portfólio
 - [ ] README em inglês com o problema, a comparação com Beads/Memory Bank e números da Fase 6.

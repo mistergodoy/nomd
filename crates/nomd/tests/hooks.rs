@@ -78,7 +78,12 @@ fn install_merges_into_existing_settings() {
     let v: Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
     assert_eq!(v["permissions"]["allow"][0], "Bash(ls)");
     let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
-    assert_eq!(keys, ["permissions", "hooks"], "key order kept");
+    assert_eq!(
+        keys,
+        ["permissions", "hooks", "autoMemoryEnabled"],
+        "key order kept"
+    );
+    assert_eq!(v["autoMemoryEnabled"], false);
     let stop = v["hooks"]["Stop"].as_array().unwrap();
     assert_eq!(stop.len(), 2, "existing hook kept: {stop:?}");
     assert_eq!(stop[0]["hooks"][0]["command"], "echo bye");
@@ -188,4 +193,22 @@ fn broken_database_blocks_the_prompt_only() {
     let out = nomd(d, &missing, &["hook", "prompt"], &input);
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("nomd init"));
+}
+
+#[test]
+fn auto_memory_choice_is_respected() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    let settings = d.join(".claude").join("settings.local.json");
+
+    ok(d, &db, &["init", "--hooks", "--keep-auto-memory"]);
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+    assert!(v.get("autoMemoryEnabled").is_none(), "{v}");
+
+    // An explicit value is never overwritten.
+    std::fs::write(&settings, r#"{"autoMemoryEnabled": true}"#).unwrap();
+    ok(d, &db, &["init", "--hooks"]);
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+    assert_eq!(v["autoMemoryEnabled"], true);
 }

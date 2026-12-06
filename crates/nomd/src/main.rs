@@ -36,6 +36,10 @@ enum Command {
         /// of this worktree.
         #[arg(long)]
         hooks: bool,
+        /// With --hooks: leave Claude Code's auto memory on in this project
+        /// (by default it is turned off, so the database is the only memory).
+        #[arg(long, requires = "hooks")]
+        keep_auto_memory: bool,
     },
     /// Create an item.
     Add {
@@ -162,6 +166,16 @@ enum Command {
         #[arg(long)]
         apply: bool,
     },
+    /// Context metrics per session: tokens injected, hits, noise, misses.
+    Stats {
+        /// How many recent sessions.
+        #[arg(short, long, default_value_t = 20)]
+        limit: usize,
+        /// Markdown files the project loaded every session before nomd
+        /// (CLAUDE.md, TODO.md...), to compare token costs.
+        #[arg(long = "baseline", num_args = 1..)]
+        baseline: Vec<PathBuf>,
+    },
     /// Claude Code hook entry point; reads the event JSON on stdin.
     #[command(hide = true)]
     Hook { event: hook::Event },
@@ -241,11 +255,15 @@ fn run(cli: Cli) -> Result<()> {
         worktree,
     };
 
-    if let Command::Init { hooks } = cli.command {
+    if let Command::Init {
+        hooks,
+        keep_auto_memory,
+    } = cli.command
+    {
         let path = cli.db.unwrap_or_else(|| location::default_path(&cwd));
         init(&path, &cwd, actor)?;
         if hooks {
-            install_hooks(&cwd)?;
+            install_hooks(&cwd, !keep_auto_memory)?;
         }
         return Ok(());
     }
@@ -387,6 +405,7 @@ fn run(cli: Cli) -> Result<()> {
                 None => print!("{text}"),
             }
         }
+        Command::Stats { limit, baseline } => admin::stats(&store, limit, &baseline)?,
         Command::ImportMd { paths, apply } => admin::import_md(&mut store, &paths, apply)?,
         Command::Handoff => match store.last_handoff()? {
             Some(s) => print!("{}", render::handoff(&s)),
@@ -422,7 +441,7 @@ fn init(path: &Path, cwd: &Path, actor: Actor) -> Result<()> {
 
 /// Adds the nomd hooks to `.claude/settings.local.json` of the worktree
 /// (personal, not committed), keeping whatever else is there.
-fn install_hooks(cwd: &Path) -> Result<()> {
+fn install_hooks(cwd: &Path, no_auto_memory: bool) -> Result<()> {
     let root = git::info(cwd).map_or_else(|| cwd.to_path_buf(), |g| g.toplevel);
     let path = root.join(".claude").join("settings.local.json");
     let mut settings: serde_json::Value = if path.is_file() {
@@ -434,7 +453,15 @@ fn install_hooks(cwd: &Path) -> Result<()> {
     };
     let added =
         hook::install(&mut settings).with_context(|| format!("updating {}", path.display()))?;
-    if added == 0 {
+    // Claude Code's auto memory would be a second memory beside the
+    // database. An explicit value already in the file is respected.
+    let memory_off = no_auto_memory
+        && settings.get("autoMemoryEnabled").is_none()
+        && settings
+            .as_object_mut()
+            .map(|o| o.insert("autoMemoryEnabled".into(), false.into()))
+            .is_some();
+    if added == 0 && !memory_off {
         println!("hooks already installed: {}", path.display());
         return Ok(());
     }
@@ -444,7 +471,12 @@ fn install_hooks(cwd: &Path) -> Result<()> {
     let mut text = serde_json::to_string_pretty(&settings)?;
     text.push('\n');
     std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
-    println!("hooks installed: {}", path.display());
+    if added > 0 {
+        println!("hooks installed: {}", path.display());
+    }
+    if memory_off {
+        println!("Claude Code auto memory turned off for this project (autoMemoryEnabled: false)");
+    }
     println!("MCP server, if not registered yet: claude mcp add --scope local nomd -- nomd mcp");
     Ok(())
 }

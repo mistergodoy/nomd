@@ -121,20 +121,11 @@ fn handle(event: Event, db: Option<PathBuf>) -> Result<Option<String>> {
             let notes = maintenance(&mut store, &cwd);
             if !notes.is_empty() {
                 if text.is_empty() {
-                    text.push_str(
-                        "nomd:
-",
-                    );
+                    text.push_str("nomd:\n");
                 }
-                text.push_str(
-                    "## needs attention (nomd verify)
-",
-                );
+                text.push_str("## needs attention (nomd verify)\n");
                 for n in notes {
-                    text.push_str(&format!(
-                        "- {n}
-"
-                    ));
+                    text.push_str(&format!("- {n}\n"));
                 }
             }
             Ok(context_output(event, &text))

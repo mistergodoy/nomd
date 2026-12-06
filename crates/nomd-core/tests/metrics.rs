@@ -1,0 +1,60 @@
+use nomd_core::context::{DEFAULT_COUNTER, PROMPT_BUDGET, START_BUDGET};
+use nomd_core::{Actor, ItemPatch, Kind, NewItem, Status, Store};
+
+#[test]
+fn hits_reads_noise_and_misses() {
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let new = |s: &mut Store, t: &str| s.create_item(NewItem::new(Kind::Task, t)).unwrap();
+    let hit = new(&mut s, "will be changed");
+    let read = new(&mut s, "will be read");
+    let noise = new(&mut s, "never touched");
+    let pulled = new(&mut s, "pulled without being given");
+    let changed = new(&mut s, "changed without being given");
+    s.create_rule("project", "always rule", true).unwrap();
+
+    s.start_session(Some("claude-1")).unwrap();
+    let start = s.context_start(START_BUDGET, &DEFAULT_COUNTER).unwrap();
+    let ctx = s
+        .context_prompt(
+            &format!("#{hit} #{read} #{noise}"),
+            &[],
+            PROMPT_BUDGET,
+            &DEFAULT_COUNTER,
+        )
+        .unwrap();
+    assert_eq!(ctx.injected, 3);
+
+    s.update_item(
+        hit,
+        ItemPatch {
+            priority: Some(0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    s.record_pull(read).unwrap();
+    s.record_pull(pulled).unwrap();
+    s.set_status(changed, Status::InProgress, None).unwrap();
+    s.create_item(NewItem::new(Kind::Note, "created here: not a miss"))
+        .unwrap();
+
+    let stats = s.session_stats(10).unwrap();
+    assert_eq!(stats.len(), 1);
+    let st = &stats[0];
+    assert_eq!(
+        (st.injected, st.hits, st.read, st.noise, st.misses),
+        (3, 1, 1, 1, 2),
+        "{st:?}"
+    );
+    assert_eq!(st.rules, 1);
+    assert_eq!(st.prompts_with_context, 1);
+    assert!(st.start_tokens > 0 && st.start_tokens <= start.tokens as i64);
+    assert!(st.prompt_tokens > 0);
+}
+
+#[test]
+fn sessions_without_activity_are_left_out() {
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    s.start_session(Some("idle")).unwrap();
+    assert!(s.session_stats(10).unwrap().is_empty());
+}

@@ -13,6 +13,7 @@ pub mod export;
 pub mod git;
 pub mod import;
 pub mod location;
+pub mod metrics;
 mod model;
 pub mod render;
 pub mod search;

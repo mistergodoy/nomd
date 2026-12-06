@@ -231,3 +231,83 @@ pub fn import_md(store: &mut Store, paths: &[PathBuf], apply: bool) -> Result<()
     }
     Ok(())
 }
+
+pub fn stats(store: &Store, limit: usize, baseline: &[PathBuf]) -> Result<()> {
+    use nomd_core::context::{DEFAULT_COUNTER, TokenCounter};
+
+    let sessions = store.session_stats(limit)?;
+    if sessions.is_empty() {
+        println!("(no sessions with context yet)");
+    } else {
+        println!(
+            "{:>7}  {:<16}  {:>6} {:>6}  {:>7}  {:>5} {:>4} {:>4} {:>5} {:>4}",
+            "session",
+            "started",
+            "start",
+            "prompt",
+            "prompts",
+            "items",
+            "hit",
+            "read",
+            "noise",
+            "miss"
+        );
+        for s in &sessions {
+            println!(
+                "{:>7}  {:<16}  {:>6} {:>6}  {:>7}  {:>5} {:>4} {:>4} {:>5} {:>4}",
+                s.session_id,
+                render::time(&s.started_at),
+                s.start_tokens,
+                s.prompt_tokens,
+                s.prompts_with_context,
+                s.injected,
+                s.hits,
+                s.read,
+                s.noise,
+                s.misses
+            );
+        }
+        let n = sessions.len() as f64;
+        let sum = |f: fn(&nomd_core::metrics::SessionStats) -> i64| -> i64 {
+            sessions.iter().map(f).sum()
+        };
+        let (injected, hits, read, noise, misses) = (
+            sum(|s| s.injected),
+            sum(|s| s.hits),
+            sum(|s| s.read),
+            sum(|s| s.noise),
+            sum(|s| s.misses),
+        );
+        let pct = |a: i64| {
+            if injected == 0 {
+                "-".to_owned()
+            } else {
+                format!("{:.0}%", 100.0 * a as f64 / injected as f64)
+            }
+        };
+        println!(
+            "\n{} session(s): ~{:.0} tokens injected per session; of {injected} items given, \
+             {} changed ({}), {} read ({}), {} noise ({}); {misses} looked up without being given",
+            sessions.len(),
+            sum(|s| s.tokens()) as f64 / n,
+            hits,
+            pct(hits),
+            read,
+            pct(read),
+            noise,
+            pct(noise),
+        );
+    }
+    if !baseline.is_empty() {
+        let mut total = 0;
+        for f in baseline {
+            let text =
+                std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?;
+            let t = DEFAULT_COUNTER.tokens(&text);
+            println!("baseline {}: ~{t} tokens", f.display());
+            total += t;
+        }
+        println!("baseline: ~{total} tokens loaded every session (and every message, if re-read)");
+    }
+    Ok(())
+}

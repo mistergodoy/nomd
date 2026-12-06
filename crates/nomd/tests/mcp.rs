@@ -279,3 +279,42 @@ fn missing_database_fails_loudly_before_serving() {
     assert!(out.stdout.is_empty(), "nothing on the protocol channel");
     assert!(String::from_utf8_lossy(&out.stderr).contains("nomd init"));
 }
+
+#[test]
+fn ids_sent_as_text_are_accepted() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    drop(Store::open(&db, Actor::default()).unwrap());
+    let mut c = Client::spawn(&db);
+    c.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "nomd-test", "version": "0"}
+        }),
+    );
+    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    // The schema still says integer.
+    let tools = c.request("tools/list", json!({}));
+    let claim = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "claim")
+        .unwrap();
+    assert_eq!(
+        claim["inputSchema"]["properties"]["id"]["type"], "integer",
+        "{claim}"
+    );
+
+    c.ok("create_item", json!({"title": "a"}));
+    c.ok("create_item", json!({"title": "b", "parent_id": "#1"}));
+    assert!(c.ok("show", json!({"id": "2"})).contains("parent: #1"));
+    c.ok("claim", json!({"item": "#1"}));
+    c.ok("link", json!({"src": "2", "kind": "related", "dst": 1}));
+    let err = c.refused("show", json!({"id": "two"}));
+    assert!(err.contains("expected an item id"), "{err}");
+    c.close();
+}
