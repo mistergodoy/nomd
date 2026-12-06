@@ -83,6 +83,13 @@ impl Store {
         self.base_branch.as_deref()
     }
 
+    /// Recomputes every search column and rebuilds the FTS indexes.
+    /// Happens on its own when the normalization version changes; this
+    /// forces it (repair).
+    pub fn reindex(&mut self) -> Result<()> {
+        crate::search::reindex(&mut self.conn)
+    }
+
     /// Branch whose writes are definitive (see docs/DESIGN.md §5).
     pub fn set_base_branch(&mut self, name: &str) -> Result<()> {
         let name = name.trim();

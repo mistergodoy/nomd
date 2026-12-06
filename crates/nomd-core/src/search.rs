@@ -1,42 +1,318 @@
 //! Text normalization for full-text search.
 //!
 //! The FTS5 tables index the `search_*` shadow columns, which the core fills
-//! with [`search_text`]; queries go through the same function. Keeping the
-//! normalization in Rust (instead of a custom FTS5 tokenizer) means the
-//! database stays readable and repairable by any SQLite tool.
+//! with [`search_text`]; queries go through the same pipeline in
+//! [`fts_query`]. Keeping the normalization in Rust (instead of a custom FTS5
+//! tokenizer) means the database stays readable and repairable by any SQLite
+//! tool.
+//!
+//! Pipeline per word: lowercase → strip accents → fold common plurals →
+//! Portuguese Snowball stemmer. Accents are stripped *before* stemming so
+//! that "configuração" and "configuracao" reach the same stem; the plural
+//! folding covers what Snowball misses (-ões/-ão, -ens/-em, English -s).
 
-/// Normalized form stored in `search_*` columns.
-///
-/// Phase 1: identity. The `unicode61 remove_diacritics 2` tokenizer already
-/// folds case and accents. Phase 2 adds Portuguese stemming here, followed by
-/// a reindex.
-pub fn search_text(text: &str) -> String {
-    text.to_owned()
+use std::sync::LazyLock;
+
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rust_stemmers::{Algorithm, Stemmer};
+use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::is_combining_mark;
+
+use crate::Result;
+
+/// Version of the normalization below. Bump it whenever [`search_text`]
+/// changes: databases with another version are reindexed when opened.
+pub const SEARCH_VERSION: i64 = 3;
+
+static STEMMER: LazyLock<Stemmer> = LazyLock::new(|| Stemmer::create(Algorithm::Portuguese));
+
+/// Words ignored in queries (still indexed, so phrases keep working).
+/// Already lowercase and without accents.
+#[rustfmt::skip]
+const STOPWORDS: &[&str] = &[
+    // Portuguese
+    "a", "o", "as", "os", "um", "uma", "uns", "umas", "de", "do", "da", "dos", "das", "em", "no",
+    "na", "nos", "nas", "por", "pelo", "pela", "pelos", "pelas", "para", "pra", "com", "sem",
+    "sob", "sobre", "e", "ou", "mas", "que", "se", "nao", "sim", "ja", "mais", "menos", "muito",
+    "muita", "ao", "aos", "ate", "entre", "como", "quando", "onde", "porque", "pois", "isso",
+    "isto", "esse", "essa", "este", "esta", "aquele", "aquela", "ele", "ela", "eles", "elas", "eu",
+    "voce", "seu", "sua", "seus", "suas", "meu", "minha", "ser", "ter", "foi", "ha", "tem", "sao",
+    "estao", "vai", "vou", "deve", "pode", "so", "tambem", "ainda", "entao", "la", "aqui", "cada",
+    "todo", "toda", "todos", "todas", "qual", "quais", "me", "te", "lhe",
+    // English
+    "the", "an", "and", "or", "of", "to", "in", "on", "at", "for", "with", "by", "from", "is",
+    "are", "was", "were", "be", "been", "it", "its", "this", "that", "these", "those", "not",
+    "but", "if", "then", "do", "does", "did", "can", "will", "should", "would", "has", "have",
+    "had", "i", "we", "you", "they", "he", "she",
+];
+
+/// Lowercase, without accents.
+fn fold(word: &str) -> String {
+    word.to_lowercase()
+        .nfd()
+        .filter(|c| !is_combining_mark(*c))
+        .collect()
 }
 
-/// Builds a safe FTS5 MATCH expression from free text: every word becomes a
-/// quoted term, joined with OR so BM25 ranks documents matching more words
-/// higher. Returns `None` when the input has no searchable word.
+/// Lowercased, accent-free words of `text`.
+fn words(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(fold)
+}
+
+fn is_consonant(c: char) -> bool {
+    c.is_ascii_alphabetic() && !matches!(c, 'a' | 'e' | 'i' | 'o' | 'u' | 's')
+}
+
+/// Whether a final `s` after `before` is a plural mark worth dropping.
+/// After a consonant: always (bugs, commits). After a, e, o: only in longer
+/// words (worktrees, casas, análises), so short words like "pais" stay.
+/// Never after u, i or s: status, vírus, lápis, class are not plurals.
+fn plural_s(before: char, len: usize) -> bool {
+    is_consonant(before) || (len > 4 && matches!(before, 'a' | 'e' | 'o'))
+}
+
+/// Brings common plural forms to a shared singular-ish form. Not linguistics:
+/// it only has to map singular and plural to the same string, and does so
+/// identically on the index and query sides.
+fn fold_plural(w: &str) -> String {
+    let n = w.chars().count();
+    if n <= 3 {
+        return w.to_owned();
+    }
+    // sessões/sessão, pães/pão, mãos/mão (accents already stripped)
+    for suffix in ["oes", "aes", "aos"] {
+        if let Some(r) = w.strip_suffix(suffix) {
+            return format!("{r}ao");
+        }
+    }
+    if n > 4 {
+        // canais/canal, papéis/papel
+        if let Some(r) = w.strip_suffix("ais") {
+            return format!("{r}al");
+        }
+        if let Some(r) = w.strip_suffix("eis") {
+            return format!("{r}el");
+        }
+    }
+    // itens/item, mensagens/mensagem, tokens/token → *en
+    let mut w = match w.strip_suffix("ens") {
+        Some(r) => format!("{r}en"),
+        None => w.to_owned(),
+    };
+    // bugs/bug, commits/commit, worktrees/worktree, análises/análise
+    let len = w.chars().count();
+    let mut rev = w.chars().rev();
+    if rev.next() == Some('s') && rev.next().is_some_and(|c| plural_s(c, len)) {
+        w.pop();
+    }
+    match w.strip_suffix("em") {
+        Some(r) => format!("{r}en"),
+        None => w,
+    }
+}
+
+/// Normal form of one already-folded word.
+fn stem(folded: &str) -> String {
+    STEMMER.stem(&fold_plural(folded)).into_owned()
+}
+
+/// Normalized form stored in the `search_*` columns: one stem per word,
+/// stopwords included (phrase queries need them).
+pub fn search_text(text: &str) -> String {
+    words(text).map(|w| stem(&w)).collect::<Vec<_>>().join(" ")
+}
+
+/// Builds a safe FTS5 MATCH expression from free text.
+///
+/// - Bare words: stemmed, stopwords dropped, joined with OR (BM25 ranks
+///   documents matching more words higher).
+/// - `word*`: prefix search.
+/// - `"quoted phrase"`: words in that order; phrases are required.
+///
+/// Returns `None` when there is nothing to search for.
 pub fn fts_query(input: &str) -> Option<String> {
-    let normalized = search_text(input);
-    let terms: Vec<String> = normalized
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|t| !t.is_empty())
-        .map(|t| format!("\"{t}\""))
-        .collect();
-    (!terms.is_empty()).then(|| terms.join(" OR "))
+    let mut required = Vec::new();
+    let mut optional = Vec::new();
+
+    for (i, segment) in input.split('"').enumerate() {
+        if i % 2 == 1 {
+            let stems: Vec<String> = words(segment).map(|w| stem(&w)).collect();
+            if !stems.is_empty() {
+                required.push(format!("\"{}\"", stems.join(" ")));
+            }
+            continue;
+        }
+        for raw in segment.split(|c: char| !(c.is_alphanumeric() || c == '*')) {
+            let prefix = raw.ends_with('*');
+            let parts: Vec<&str> = raw.split('*').filter(|p| !p.is_empty()).collect();
+            for (j, part) in parts.iter().enumerate() {
+                let folded = fold(part);
+                if prefix && j == parts.len() - 1 {
+                    let s = stem(&folded);
+                    optional.push(format!("\"{s}\"*"));
+                    if s != folded {
+                        optional.push(format!("\"{folded}\"*"));
+                    }
+                } else if !STOPWORDS.contains(&folded.as_str()) {
+                    optional.push(format!("\"{}\"", stem(&folded)));
+                }
+            }
+        }
+    }
+    optional.dedup();
+
+    let optional = (!optional.is_empty()).then(|| optional.join(" OR "));
+    let required = (!required.is_empty()).then(|| required.join(" AND "));
+    match (required, optional) {
+        (Some(r), Some(o)) => Some(format!("{r} AND ({o})")),
+        (Some(r), None) => Some(r),
+        (None, o) => o,
+    }
+}
+
+/// Reindexes when the stored normalization version differs from
+/// [`SEARCH_VERSION`]. Returns whether it reindexed.
+pub(crate) fn ensure_index(conn: &mut Connection) -> Result<bool> {
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'search_version'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if stored.as_deref() == Some(SEARCH_VERSION.to_string().as_str()) {
+        return Ok(false);
+    }
+    reindex(conn)?;
+    Ok(true)
+}
+
+/// Recomputes every `search_*` column and rebuilds the FTS indexes.
+/// Derived data: no events are recorded.
+pub(crate) fn reindex(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    {
+        let rows: Vec<(i64, String, Option<String>)> = tx
+            .prepare("SELECT id, title, body FROM items")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut up =
+            tx.prepare("UPDATE items SET search_title = ?1, search_body = ?2 WHERE id = ?3")?;
+        for (id, title, body) in rows {
+            up.execute(params![
+                search_text(&title),
+                body.as_deref().map(search_text),
+                id
+            ])?;
+        }
+
+        let rows: Vec<(i64, String)> = tx
+            .prepare("SELECT id, text FROM rules")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut up = tx.prepare("UPDATE rules SET search_text = ?1 WHERE id = ?2")?;
+        for (id, text) in rows {
+            up.execute(params![search_text(&text), id])?;
+        }
+    }
+    tx.execute_batch(
+        "INSERT INTO items_fts(items_fts) VALUES ('rebuild');
+         INSERT INTO rules_fts(rules_fts) VALUES ('rebuild');",
+    )?;
+    tx.execute(
+        "INSERT INTO meta(key, value) VALUES ('search_version', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [SEARCH_VERSION.to_string()],
+    )?;
+    tx.commit()?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn same(a: &str, b: &str) {
+        assert_eq!(search_text(a), search_text(b), "{a:?} vs {b:?}");
+    }
+
     #[test]
-    fn query_quotes_words_and_drops_operators() {
-        assert_eq!(
-            fts_query("parser: NEAR(\"x\") -y").as_deref(),
-            Some("\"parser\" OR \"NEAR\" OR \"x\" OR \"y\"")
-        );
+    fn singular_and_plural_meet() {
+        for (a, b) in [
+            ("sessão", "sessões"),
+            ("migração", "migrações"),
+            ("decisão", "decisões"),
+            ("configuração", "configurações"),
+            ("pendência", "pendências"),
+            ("banco", "bancos"),
+            ("item", "itens"),
+            ("mensagem", "mensagens"),
+            ("canal", "canais"),
+            ("papel", "papéis"),
+            ("bug", "bugs"),
+            ("parser", "parsers"),
+            ("commit", "commits"),
+            ("token", "tokens"),
+            ("problem", "problems"),
+            ("worktree", "worktrees"),
+            ("casa", "casas"),
+            ("análise", "análises"),
+            ("funcionalidade", "funcionalidades"),
+            ("dado", "dados"),
+            ("país", "países"),
+            ("mês", "meses"),
+        ] {
+            same(a, b);
+        }
+    }
+
+    #[test]
+    fn accents_and_case_do_not_matter() {
+        for (a, b) in [
+            ("configuração", "configuracao"),
+            ("Configurações", "CONFIGURACOES"),
+            ("índice", "indice"),
+            ("sessão", "sessao"),
+            ("lentidão", "lentidao"),
+        ] {
+            same(a, b);
+        }
+    }
+
+    #[test]
+    fn invariant_words_keep_their_s() {
+        for w in ["status", "virus", "lapis", "pais", "class"] {
+            assert_eq!(fold_plural(w), w);
+        }
+    }
+
+    #[test]
+    fn verb_forms_share_stem() {
+        same("buscar", "buscando");
+        same("busca", "buscas");
+        same("testes", "testar");
+    }
+
+    #[test]
+    fn query_syntax() {
         assert_eq!(fts_query("  ;; "), None);
+        assert_eq!(fts_query("de para o"), None, "only stopwords");
+        assert_eq!(
+            fts_query("bugs no parser").as_deref(),
+            Some("\"bug\" OR \"pars\"")
+        );
+        // FTS5 operators in the input are plain words, never syntax.
+        assert_eq!(
+            fts_query("NEAR(x) -y").as_deref(),
+            Some("\"near\" OR \"x\" OR \"y\"")
+        );
+        assert_eq!(fts_query("config*").as_deref(), Some("\"config\"*"));
+        assert_eq!(
+            fts_query("\"banco de dados\" lento").as_deref(),
+            Some("\"banc de dad\" AND (\"lent\")")
+        );
+        assert_eq!(fts_query("\"Banco\"").as_deref(), Some("\"banc\""));
     }
 }

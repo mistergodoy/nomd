@@ -330,11 +330,13 @@ fn search_is_accent_insensitive_and_follows_updates() {
     assert!(s.search("configuração", 10).unwrap().is_empty());
     assert_eq!(s.search("esquema", 10).unwrap().len(), 1);
 
+    // The index holds normalized stems, so raw queries go through the same
+    // normalization.
     let ok: String = s
         .connection()
         .query_row(
-            "SELECT 'ok' FROM items_fts WHERE items_fts MATCH 'esquema'",
-            [],
+            "SELECT 'ok' FROM items_fts WHERE items_fts MATCH ?1",
+            [nomd_core::search::search_text("esquema")],
             |r| r.get(0),
         )
         .unwrap();

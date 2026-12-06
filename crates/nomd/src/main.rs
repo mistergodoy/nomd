@@ -82,7 +82,12 @@ enum Command {
     Link { src: i64, kind: LinkKind, dst: i64 },
     /// Remove a link: `nomd unlink 3 blocks 5`.
     Unlink { src: i64, kind: LinkKind, dst: i64 },
+    /// Rebuild the search index (normally automatic).
+    Reindex,
     /// Full-text search over titles and bodies.
+    ///
+    /// Words are matched by stem, ignoring accents ("sessões" finds "sessao").
+    /// `word*` searches by prefix; "quoted phrases" must appear in order.
     Search {
         #[arg(required = true)]
         query: Vec<String>,
@@ -172,6 +177,10 @@ fn run(cli: Cli) -> Result<()> {
         Command::Unlink { src, kind, dst } => {
             store.unlink(src, kind, dst)?;
             println!("removed #{src} {kind} #{dst}");
+        }
+        Command::Reindex => {
+            store.reindex()?;
+            println!("search index rebuilt");
         }
         Command::Search { query, limit } => {
             let hits = store.search(&query.join(" "), limit)?;

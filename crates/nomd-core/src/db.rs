@@ -16,19 +16,21 @@ pub fn schema_version() -> i64 {
     MIGRATIONS.len() as i64
 }
 
-/// Opens (creating if needed) the database file and brings its schema up to date.
+/// Opens (creating if needed) the database file, brings its schema up to
+/// date and reindexes the search columns if the normalization changed.
 pub fn open(path: &Path) -> Result<Connection> {
-    let mut conn = Connection::open(path)?;
-    configure(&conn)?;
-    migrate(&mut conn)?;
-    Ok(conn)
+    prepare(Connection::open(path)?)
 }
 
 /// In-memory database with the full schema, for tests.
 pub fn open_in_memory() -> Result<Connection> {
-    let mut conn = Connection::open_in_memory()?;
+    prepare(Connection::open_in_memory()?)
+}
+
+fn prepare(mut conn: Connection) -> Result<Connection> {
     configure(&conn)?;
     migrate(&mut conn)?;
+    crate::search::ensure_index(&mut conn)?;
     Ok(conn)
 }
 

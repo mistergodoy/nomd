@@ -38,7 +38,7 @@ Diferencial pretendido: (a) eliminar o .md do projeto por completo, (b) selecion
 | Tema | Decisão | Motivo |
 |---|---|---|
 | Banco | SQLite + FTS5 (`rusqlite`, feature `bundled`) | Arquivo único, ACID, WAL, BM25, não depende do SQLite do sistema |
-| Busca em português | Colunas-sombra (`search_*`) preenchidas pelo Rust (sem acento + radical via `rust-stemmers`); FTS5 com `unicode61` sobre elas; consulta passa pela mesma função | Sem tokenizador customizado: nada de FFI `unsafe` e o banco continua abrível e reparável por qualquer ferramenta. `nomd verify` detecta sombra desatualizada |
+| Busca em português | Colunas-sombra (`search_*`) preenchidas pelo Rust; FTS5 com `unicode61` sobre elas; consulta passa pela mesma função (seção 9.1) | Sem tokenizador customizado: nada de FFI `unsafe` e o banco continua abrível e reparável por qualquer ferramenta. `nomd verify` detecta sombra desatualizada |
 | Linguagem | Rust | Portfólio; binário único |
 | Plataforma | Windows (PowerShell) primeiro; Linux/macOS compatíveis | |
 | Plano B de busca | Tantivy como índice auxiliar | Só se o FTS5 não bastar |
@@ -153,6 +153,18 @@ Atenção: a memória automática do Claude Code (`~/.claude/projects/.../memory
 - **Recência/estado**: último resumo e itens `in_progress` sempre entram.
 - **Prioridade**: P0/P1 abertos ganham peso.
 
+### 9.1 Busca textual (Fase 2)
+Cada palavra passa por: minúsculas → sem acento → junção de plurais → Snowball português.
+
+- **Sem acento antes do radical**: o Snowball dá radicais diferentes para "configuração" (`configur`) e "configuracao" (`configuraca`); tirando o acento antes, os dois lados chegam ao mesmo radical.
+- **Junção de plurais**: o Snowball não junta -ão/-ões (`sessã` ≠ `sessõ`) nem plurais em inglês (`bugs`). Regras próprias, aplicadas igualmente no índice e na consulta: -ões/-ães/-ãos → -ão; -ais → -al; -eis → -el; -ens/-em → -en; -s final cai depois de consoante (bugs) e, em palavras com mais de 4 letras, depois de a/e/o (worktrees, análises); nunca depois de u/i/s (status, vírus, lápis).
+- **Consulta**: palavras soltas viram termos ligados por OR (o BM25 ordena quem casa mais palavras), sem palavras vazias (pt + en); `palavra*` busca por prefixo; `"frase entre aspas"` exige as palavras em ordem e é obrigatória. Operadores do FTS5 digitados pelo usuário nunca viram sintaxe.
+- **Pesos**: título 10, corpo 1.
+- **Versão da normalização**: `meta.search_version`. Ao abrir um banco com versão diferente, todas as colunas `search_*` são recalculadas e o FTS é reconstruído (`nomd reindex` força).
+- Tantivy não é necessário.
+- **Comparação com o PostgreSQL 18** (05/12/2026; tabela + `tsvector` + GIN + `websearch_to_tsquery`; 10 documentos e 21 consultas de vocabulário do projeto: com e sem acento, plurais, termos técnicos em inglês): `portuguese` 5/21, `unaccent`+Snowball 8/21, Hunspell pt_BR + Snowball 12/21, nomd 21/21. O Hunspell acerta a forma de dicionário em português bem escrito, mas perde quando falta acento (a palavra não está no dicionário) e em termos técnicos (bugs, commits, worktrees). Custa ~300 ms para carregar o dicionário por conexão. O conjunto de teste foi montado por nós e favorece o vocabulário deste uso.
+- **Possível melhoria (medir na Fase 6)**: dicionário pt_BR expandido offline numa tabela forma → forma de dicionário, com chave sem acento (crate `fst`), como camada antes das regras; termos fora do dicionário seguem o caminho atual. Verificar a licença do dicionário antes de distribuí-lo.
+
 ### Orçamento
 1. Regras `always = 1`
 2. Último resumo de sessão
@@ -220,8 +232,9 @@ nomd import-md <dir>         # migra .md antigos para o banco
 - [x] CLI mínima: `init`, `add`, `ls`, `ready`, `show`, `status`, `link`, `search`.
 
 ### Fase 2 — Busca em português
-- [ ] `search_text()` com remoção de acento + `rust-stemmers` (português); reindexação.
-- [ ] Testes de busca: plural/singular, acentos, prefixo, frase.
+- [x] `search_text()` com remoção de acento, junção de plurais e `rust-stemmers` (português); reindexação automática por versão.
+- [x] Testes de busca: plural/singular, acentos, prefixo, frase, palavras vazias, pesos, reindexação de banco antigo.
+- [x] Tantivy descartado.
 
 ### Fase 3 — Servidor MCP
 - [ ] `rmcp` sobre stdio; ferramentas da seção 10.
