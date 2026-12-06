@@ -64,9 +64,9 @@ Tag livre vira bagunça: cada sessão inventa uma palavra, sinônimos separam o 
 A IA cadastra assuntos (`create_topic`), mas passa por quatro portões no núcleo:
 
 1. **Ler a lista antes**: `list_topics` devolve um `topics_version`, e `create_topic` exige esse número (`seen_version`). Qualquer mudança no vocabulário o avança. É a prova de que a IA acabou de ler todas as descrições.
-2. **Mesmo nome**: com a normalização da busca (acento, plural, radical), um nome igual ao de um assunto, apelido, tipo ou status é recusado, sem exceção. A recusa manda usar o existente ou acrescentar a palavra como apelido.
+2. **Mesmo nome**: com a normalização da busca (acento, plural, radical; números contam, sem zero à esquerda), um nome igual ao de um assunto, apelido, tipo ou status é recusado, sem exceção. A recusa manda usar o existente ou acrescentar a palavra como apelido.
 3. **Próximo**: recusado, a não ser que a chamada diga, para cada assunto próximo, por que este é diferente (`distinct_from`, 15 caracteres ou mais). As razões ficam gravadas em `topics.distinctions`. Conta como próximo:
-   - pela grafia: um erro de digitação do outro nome, um nome contido no outro, um citado na descrição do outro, ou descrições que dividem a maior parte das palavras;
+   - pela grafia: um erro de digitação do outro nome (nomes que só diferem nos números, como fase-6 e fase-7, não contam), um nome contido no outro, um citado na descrição do outro, ou descrições que dividem a maior parte das palavras;
    - pelo sentido: o que o juiz semântico (abaixo) apontar como relacionado.
 4. **Mesmo assunto pelo sentido**: o que o juiz apontar como o mesmo assunto de outro é recusado, sem exceção, e não há razão que libere. A saída é reescrever a descrição deixando a diferença explícita.
 

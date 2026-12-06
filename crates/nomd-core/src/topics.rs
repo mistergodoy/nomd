@@ -253,11 +253,28 @@ fn check_slug(s: &str, what: &str, raw: &str) -> Result<()> {
     Ok(())
 }
 
-/// Normalized words of a name (search stems, stopwords dropped).
+/// Normalized words of a name (search stems, stopwords dropped). Numbers
+/// stay, without leading zeros: the search drops one-character terms, and
+/// fase-6 and fase-7 are not the same name.
 fn key(slug: &str) -> Vec<String> {
-    let mut k = terms(&slug.replace('-', " "), 16);
+    let is_number = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    let words: Vec<&str> = slug.split('-').filter(|p| !is_number(p)).collect();
+    let mut k = terms(&words.join(" "), 16);
+    for part in slug.split('-').filter(|p| is_number(p)) {
+        let n = part.trim_start_matches('0');
+        let n = if n.is_empty() { "0" } else { n };
+        if !k.iter().any(|t| t == n) {
+            k.push(n.to_owned());
+        }
+    }
     k.sort();
     k
+}
+
+/// The slug without its digits: two names equal here differ only in
+/// numbers (v1 and v2), which is no misspelling.
+fn without_digits(slug: &str) -> String {
+    slug.chars().filter(|c| !c.is_ascii_digit()).collect()
 }
 
 fn reserved(k: &[String]) -> Option<&'static str> {
@@ -334,7 +351,10 @@ fn closeness(slug: &str, desc: Option<&BTreeSet<String>>, k: &Known) -> Option<C
     for other in &k.slugs {
         let shorter = slug.len().min(other.len());
         let limit = if shorter <= 5 { 1 } else { 2 };
-        if shorter >= 3 && levenshtein(slug, other) <= limit {
+        if shorter >= 3
+            && levenshtein(slug, other) <= limit
+            && without_digits(slug) != without_digits(other)
+        {
             return Some(Closeness::Spelling);
         }
     }

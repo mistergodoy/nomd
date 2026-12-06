@@ -161,6 +161,57 @@ fn the_same_name_is_refused_even_with_a_reason() {
 }
 
 #[test]
+fn names_that_differ_only_in_numbers_are_different() {
+    let mut s = store();
+    create(
+        &mut s,
+        NewTopic {
+            aliases: vec!["fase-6".into()],
+            ..topic(
+                "piloto",
+                "Uso real neste repositório para medir acertos, ruído e faltas",
+            )
+        },
+    )
+    .unwrap();
+    // Neither the same name nor a misspelling of fase-6.
+    create(
+        &mut s,
+        NewTopic {
+            aliases: vec!["fase-7".into()],
+            ..topic(
+                "publicacao",
+                "Lançamento: crates.io, README, licença e versão pública",
+            )
+        },
+    )
+    .unwrap();
+    create(
+        &mut s,
+        topic(
+            "v1",
+            "Escopo da primeira versão: o que entra e o que fica fora",
+        ),
+    )
+    .unwrap();
+    create(
+        &mut s,
+        topic(
+            "v2",
+            "Ideias guardadas para depois do lançamento, sem prazo",
+        ),
+    )
+    .unwrap();
+
+    // Leading zeros are another spelling of the same number.
+    let m = refused(create(
+        &mut s,
+        topic("fase-06", "Qualquer coisa bem diferente do que já existe"),
+    ));
+    assert!(m.contains("same name") && m.contains("piloto"), "{m}");
+}
+
+#[test]
 fn close_topics_need_a_reason_for_each() {
     let mut s = seeded();
     let t = topic(
