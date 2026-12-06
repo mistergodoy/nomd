@@ -1,0 +1,273 @@
+use std::path::Path;
+use std::process::Command;
+
+use nomd_core::branch::Verdict;
+use nomd_core::{Actor, ItemPatch, Kind, LinkKind, NewItem, Status, Store};
+
+fn store() -> Store {
+    let mut s = Store::open_in_memory(Actor {
+        session_id: None,
+        branch: Some("main".into()),
+        worktree: Some("/repo".into()),
+    })
+    .unwrap();
+    s.set_base_branch("main").unwrap();
+    s
+}
+
+fn on(s: &mut Store, branch: &str) {
+    s.set_location(Some(branch.into()), Some(format!("/wt/{branch}")));
+}
+
+fn task(s: &mut Store, kind: Kind, title: &str) -> i64 {
+    s.create_item(NewItem::new(kind, title)).unwrap()
+}
+
+#[test]
+fn discard_reverts_work_and_keeps_knowledge() {
+    let mut s = store();
+    let a = task(&mut s, Kind::Task, "Existing task");
+    let b = task(&mut s, Kind::Bug, "Existing bug");
+
+    on(&mut s, "feat");
+    let c = task(&mut s, Kind::Task, "Branch task");
+    let mut child = NewItem::new(Kind::Task, "Branch subtask");
+    child.parent_id = Some(c);
+    let d = s.create_item(child).unwrap();
+    s.set_status(a, Status::InProgress, None).unwrap();
+    s.claim(a, "session-9").unwrap();
+    s.update_item(
+        a,
+        ItemPatch {
+            title: Some("Renamed on branch".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    s.set_status(b, Status::Done, None).unwrap();
+    let note = task(&mut s, Kind::Note, "Learned on branch");
+    let bug = task(&mut s, Kind::Bug, "Found on branch");
+    s.set_status(bug, Status::Done, None).unwrap();
+    let mut perm = NewItem::new(Kind::Task, "Permanent task");
+    perm.permanent = true;
+    let perm = s.create_item(perm).unwrap();
+    let rule = s.create_rule("project", "Rule from branch", false).unwrap();
+    s.link(c, LinkKind::Blocks, a).unwrap();
+
+    on(&mut s, "main");
+    let plan = s.discard_plan("feat").unwrap();
+    let discarded: Vec<i64> = plan.discard.iter().map(|i| i.id).collect();
+    assert_eq!(discarded, [d, c], "children first");
+    let kept: Vec<i64> = plan.kept_items.iter().map(|i| i.id).collect();
+    assert_eq!(kept, [note, bug, perm]);
+    assert_eq!(plan.kept_rules, [(rule, "Rule from branch".to_owned())]);
+    assert_eq!(plan.links.len(), 1);
+    assert!(plan.conflicts.is_empty(), "{:?}", plan.conflicts);
+    let fields: Vec<(i64, &str)> = plan
+        .restore
+        .iter()
+        .map(|c| (c.item, c.field.as_str()))
+        .collect();
+    assert_eq!(
+        fields,
+        [
+            (a, "claimed_by"),
+            (a, "status"),
+            (a, "title"),
+            (b, "status"),
+            (bug, "status")
+        ]
+    );
+    // The plan writes nothing.
+    assert_eq!(s.get_item(a).unwrap().status, Status::InProgress);
+
+    let done = s.discard_branch("feat").unwrap();
+    assert!(done.conflicts.is_empty(), "{:?}", done.conflicts);
+
+    let a = s.get_item(a).unwrap();
+    assert_eq!(
+        (a.status, a.title.as_str()),
+        (Status::Open, "Existing task")
+    );
+    assert_eq!(a.claimed_by, None);
+    assert_eq!(s.get_item(b).unwrap().status, Status::Open);
+    assert_eq!(s.get_item(c).unwrap().status, Status::Discarded);
+    assert_eq!(s.get_item(d).unwrap().status, Status::Discarded);
+    assert_eq!(s.get_item(note).unwrap().status, Status::Open, "kept");
+    assert_eq!(
+        s.get_item(bug).unwrap().status,
+        Status::Open,
+        "kept, work undone"
+    );
+    assert_eq!(
+        s.get_item(perm).unwrap().status,
+        Status::Open,
+        "permanent kept"
+    );
+    assert_eq!(s.list_rules(false).unwrap().len(), 1, "rule kept");
+    assert!(s.show(a.id).unwrap().links.is_empty(), "link undone");
+    // Search follows the restored title.
+    assert_eq!(s.search("existing task", 5).unwrap()[0].item.id, a.id);
+
+    let branches = s.list_branches().unwrap();
+    assert_eq!(branches[0].state, "discarded");
+    let reverted: i64 = s
+        .connection()
+        .query_row(
+            "SELECT count(*) FROM events WHERE branch = 'feat' AND reverted_at IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    // c, d created; a status, claim, title; b status; bug status; link.
+    // Creations of kept items stay unreverted.
+    assert_eq!(reverted, 8);
+    assert!(s.discard_branch("feat").is_err(), "already discarded");
+}
+
+#[test]
+fn a_field_changed_elsewhere_is_a_conflict_not_overwritten() {
+    let mut s = store();
+    let a = task(&mut s, Kind::Task, "Shared");
+
+    on(&mut s, "feat");
+    s.update_item(
+        a,
+        ItemPatch {
+            priority: Some(0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    s.set_status(a, Status::InProgress, None).unwrap();
+
+    on(&mut s, "main");
+    s.update_item(
+        a,
+        ItemPatch {
+            priority: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let done = s.discard_branch("feat").unwrap();
+    assert_eq!(done.conflicts.len(), 1, "{:?}", done.conflicts);
+    assert!(done.conflicts[0].contains("priority"));
+    let a = s.get_item(a).unwrap();
+    assert_eq!(a.priority, 1, "main's change stays");
+    assert_eq!(a.status, Status::Open, "the rest is reverted");
+}
+
+#[test]
+fn merge_keeps_everything() {
+    let mut s = store();
+    on(&mut s, "feat");
+    let c = task(&mut s, Kind::Task, "Branch task");
+    on(&mut s, "main");
+    s.merge_branch("feat").unwrap();
+    assert_eq!(s.get_item(c).unwrap().status, Status::Open);
+    assert_eq!(s.list_branches().unwrap()[0].state, "merged");
+    assert!(s.discard_branch("feat").is_err());
+    assert!(s.merge_branch("main").is_err(), "base");
+    assert!(s.merge_branch("nope").is_err());
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn commit(dir: &Path, file: &str) {
+    std::fs::write(dir.join(file), file).unwrap();
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-qm", file]);
+}
+
+#[test]
+fn review_reads_the_repository() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = &tmp.path().join("repo");
+    std::fs::create_dir(repo).unwrap();
+    git(repo, &["init", "-q", "-b", "main"]);
+    git(repo, &["config", "user.name", "t"]);
+    git(repo, &["config", "user.email", "t@example.invalid"]);
+    commit(repo, "a");
+
+    let db = tmp.path().join("state.db");
+    let wt = repo.display().to_string();
+    let mut s = Store::open(
+        &db,
+        Actor {
+            session_id: None,
+            branch: Some("main".into()),
+            worktree: Some(wt.clone()),
+        },
+    )
+    .unwrap();
+    s.set_base_branch("main").unwrap();
+    let write_on = |s: &mut Store, b: &str| {
+        git(repo, &["checkout", "-q", "-b", b]);
+        s.set_location(Some(b.into()), Some(wt.clone()));
+        s.create_item(NewItem::new(Kind::Task, b)).unwrap();
+    };
+
+    // Fresh branch, no commits: contained in main but not merged.
+    write_on(&mut s, "fresh");
+    git(repo, &["checkout", "-q", "main"]);
+
+    // Committed and merged.
+    write_on(&mut s, "done");
+    commit(repo, "b");
+    git(repo, &["checkout", "-q", "main"]);
+    git(repo, &["merge", "-q", "--no-ff", "-m", "merge", "done"]);
+
+    // Committed, then deleted without merging; its last session recorded
+    // where it was.
+    write_on(&mut s, "gone");
+    s.start_session(None).unwrap();
+    commit(repo, "c");
+    let last = nomd_core::git::head_commit(repo).unwrap();
+    s.end_session(Some(&last)).unwrap();
+    git(repo, &["checkout", "-q", "main"]);
+    git(repo, &["branch", "-q", "-D", "gone"]);
+
+    // Merged, then deleted: found through its last session.
+    write_on(&mut s, "merged-deleted");
+    s.start_session(None).unwrap();
+    commit(repo, "d");
+    let tip = nomd_core::git::head_commit(repo).unwrap();
+    s.end_session(Some(&tip)).unwrap();
+    git(repo, &["checkout", "-q", "main"]);
+    git(
+        repo,
+        &["merge", "-q", "--no-ff", "-m", "merge", "merged-deleted"],
+    );
+    git(repo, &["branch", "-q", "-d", "merged-deleted"]);
+
+    let review = s.review_branches(repo).unwrap();
+    let verdict = |name: &str| {
+        review
+            .iter()
+            .find(|(b, _)| b.name == name)
+            .map(|(_, v)| v.clone())
+            .unwrap()
+    };
+    assert_eq!(verdict("fresh"), Verdict::Pending);
+    assert!(matches!(verdict("done"), Verdict::Merged { .. }));
+    assert_eq!(
+        verdict("gone"),
+        Verdict::Gone {
+            last_commit: Some(last)
+        }
+    );
+    assert_eq!(verdict("merged-deleted"), Verdict::Merged { commit: tip });
+}

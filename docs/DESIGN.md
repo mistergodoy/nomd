@@ -3,6 +3,7 @@
 > Documento de desenho. Ironia registrada: é o último .md do projeto.
 > Revisão 2 (05/12/2026): incorpora a revisão do desenho e as decisões fechadas.
 > Revisão 3 (05/12/2026): Fase 4 — seleção de contexto e hooks (seções 8 e 9.2).
+> Revisão 4 (06/12/2026): Fase 5 — branches, verificação, backup, export e importação (seções 5, 7 e 11).
 > Identificadores (tabelas, colunas, comandos, ferramentas) em inglês; o texto
 > deste documento segue em português.
 
@@ -86,6 +87,19 @@ Um banco por repositório, compartilhado por todos os worktrees. Cada escrita re
 - Mantido por padrão, mas listado para revisão com a marca "veio de feat-y, descartado": `note`, `decision`, `bug`, regras e qualquer item com `permanent = 1`.
 - O evento revertido recebe `reverted_at`; o desfazer gera eventos próprios. Nada é apagado de `events`.
 
+Como ficou na Fase 5 (`nomd_core::branch`):
+- **Campos de fluxo** (`status`, `blocked_reason`, `claimed_by`, `archived`) voltam em **qualquer** item, inclusive nos mantidos: um bug criado no branch continua existindo, mas o "fechado" que o branch deu a ele volta a aberto. **Campos de conteúdo** (título, corpo, prioridade, kind, pai, `permanent`) só voltam em `task`/`debt` não permanentes.
+- O valor restaurado é o `old_value` do primeiro evento do branch naquele campo. Conflito: um evento de outro lugar no mesmo campo depois disso, ou valor atual diferente do último que o branch gravou. Item criado no branch e mexido fora dele também é conflito (não é descartado).
+- Os campos restaurados de um item vão num só `UPDATE`, com `closed_at`, `claimed_at` e colunas de busca recalculados; cada item, vínculo e descarte roda num savepoint: o que falhar (trigger, ciclo) vira conflito e o resto segue.
+- Itens descartados em ordem de id decrescente (filhos antes dos pais). Referências e tags ficam.
+- `nomd branch discard <nome>` só mostra o plano; `--yes` aplica.
+
+Detecção como ficou:
+- `branches.start_commit` guarda o HEAD da worktree na primeira escrita do branch. "Contido no base" só vale se o último commit conhecido **passou** desse ponto: um branch recém-criado a partir do base está contido nele e não foi mergeado.
+- Último commit conhecido: a ponta do branch se ele existe; se não existe mais, o `commit_hash` da última sessão encerrada nele (gravado pelo `SessionEnd`). Assim um branch mergeado e apagado ainda é reconhecido.
+- Base: o branch local e `origin/<base>`, se existir.
+- A sugestão pelo estado do PR no `gh` ficou de fora: o `verify` roda no início de toda sessão e não deve depender de rede.
+
 **Detecção** (no `nomd verify`, no início de cada sessão; não há hook de "worktree descartado"):
 
 | Situação | Ação |
@@ -109,7 +123,7 @@ Fonte da verdade: `crates/nomd-core/migrations/*.sql`. Resumo:
 | `tags` | etiquetas |
 | `rules` | substitui o CLAUDE.md: escopo (`global`, `project`, glob de caminho), `always`, `active`; indexada no FTS |
 | `sessions` | uma linha por sessão do agente; `external_id` = `session_id` do Claude Code; resumo, próximo passo, branch, worktree, commit, fim; `context_epoch` e `handoff_event` (seção 9.2) |
-| `branches` | branches não-base e seu estado |
+| `branches` | branches não-base, seu estado e `start_commit` (HEAD na primeira escrita) |
 | `events` | auditoria e base da reversão: alvo (tipo + id, sem FK), ação, campo, valor antigo/novo, sessão, branch, `reverted_at`. Só-anexa |
 | `injections` | telemetria de contexto: o que foi injetado, de onde (`start`, `prompt`, `pulled`), pontuação, tokens, época |
 | `items_fts`, `rules_fts` | FTS5 de conteúdo externo sobre as colunas `search_*` |
@@ -129,7 +143,13 @@ Camadas, cada uma pega o que a anterior deixa passar:
 5. **Higiene**: arquivamento de fechados antigos, `PRAGMA optimize`, `VACUUM` ocasional.
 6. **Backup**: `VACUUM INTO` antes de migração e diário com rotação. Nunca copiar o `.db` direto com WAL ativo.
 
-Datas gravadas em UTC (`YYYY-MM-DDTHH:MM:SSZ`); a CLI mostra em hora local.
+Datas gravadas em UTC (`YYYY-MM-DDTHH:MM:SSZ`); a CLI mostra em hora local (`2026-12-05 22:07`). O servidor MCP e os hooks mantêm UTC.
+
+Como ficou na Fase 5:
+- **`nomd verify`**: `integrity_check` (`--quick`: `quick_check`), `foreign_key_check`, `integrity-check` dos dois FTS, colunas `search_*` desatualizadas, ciclos em `blocks` e em `parent_id`, `in_progress` parado há 14+ dias, sessões abertas há mais de 1 dia, reservas de sessões encerradas, reservas com 3+ dias, branches a resolver e branches que receberam escrita depois de resolvidos. Sai com erro só se sobrar `error`.
+- **`--fix`** faz só o que é seguro: reconstrói a busca, encerra sessões esquecidas (liberando reservas), libera reservas de sessões encerradas, marca branches mergeados, `PRAGMA optimize`. O resto é relatado.
+- **No `SessionStart`**: backup diário e `verify --quick --fix`; o que sobrar como aviso ou erro entra no contexto do agente em "needs attention" (por exemplo, perguntar ao usuário sobre um branch sumido).
+- **Backup**: `VACUUM INTO` em `backups/` ao lado do banco: `daily-*` (no `SessionStart`, um por dia, guarda 7), `manual-*` (`nomd backup`, guarda 10), `pre-v<N>-*` (antes de migrar um banco que já tem dados, guarda 3).
 
 ## 8. Integração com Claude Code
 
@@ -260,12 +280,15 @@ nomd handoff                 # último resumo de sessão
 nomd context [--prompt TXT]  # mostra o contexto de início ou de uma mensagem (não registra)
 nomd hook <evento>           # entrada dos hooks: session-start|prompt|stop|session-end (JSON no stdin)
 nomd mcp                     # servidor MCP (stdio)
-nomd verify                  # integridade + invariantes + branches a resolver
-nomd branch merged|discard   # seção 5
-nomd backup                  # VACUUM INTO com rotação
-nomd export                  # texto determinístico para revisão/git (nunca relido)
-nomd import-md <dir>         # migra .md antigos para o banco
+nomd release <id>            # libera a reserva de um item
+nomd verify [--fix] [--quick] # integridade + invariantes + branches a resolver (seção 7)
+nomd branch ls|merged|discard # seção 5; discard mostra o plano, --yes aplica
+nomd backup [--list]         # VACUUM INTO com rotação
+nomd export [-o arquivo]     # texto determinístico para revisão/git (nunca relido)
+nomd import-md <arq|dir> [--apply]  # migra .md antigos para o banco (sem --apply só mostra)
 ```
+
+`import-md` decide pelo nome do arquivo: `CLAUDE`/`AGENTS`/`rules` → regras `always` (uma por item de lista ou parágrafo); `TODO`/`backlog`/`roadmap`, `debt`, `bug` → um item por linha de lista (`[x]` ou seção "feito/done" fecham; aninhamento vira subtarefa); `decision`/`adr` → uma decisão por seção; `HANDOFF`/`progress`/`status` → resumo de uma sessão passada (a seção "próximo passo" vira o próximo passo), que o `ready` e o início de sessão mostram; o resto → uma nota por seção. Caixas de seleção viram tarefas em qualquer arquivo. Tudo leva a tag `imported` e a referência ao arquivo; importar de novo não duplica (mesmo kind e título, mesmo texto de regra). Diretórios: só os `*.md` do nível, sem README/CHANGELOG/LICENSE/CONTRIBUTING. Os `.md` nunca são alterados.
 
 ## 12. Custos aceitos ao eliminar o .md
 
@@ -303,9 +326,9 @@ nomd import-md <dir>         # migra .md antigos para o banco
 - [x] CLAUDE.md do projeto piloto: este repositório não tem um; o global da máquina (`~/.claude/CLAUDE.md`) e a memória automática do Claude Code continuam e ficam fora do escopo do nomd.
 
 ### Fase 5 — Robustez e branches
-- [ ] `verify`, `backup`, `export`, `import-md`.
-- [ ] `branch merged|discard` com reversão e detecção da seção 5.
-- [ ] Hora local na CLI.
+- [x] `verify` (com `--fix` seguro e versão rápida no `SessionStart`), `backup` (manual, diário, antes de migração), `export`, `import-md`.
+- [x] `branch ls|merged|discard` com reversão e detecção da seção 5 (`start_commit`, commit da última sessão).
+- [x] Hora local na CLI.
 
 ### Fase 6 — Uso e ajuste (contínuo)
 - [ ] Usar em 2–3 projetos reais por um mês; ajustar pesos pelas métricas da seção 9.

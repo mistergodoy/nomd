@@ -75,6 +75,29 @@ pub fn head_commit(dir: &Path) -> Option<String> {
     run(dir, &["rev-parse", "HEAD"]).filter(|h| !h.is_empty())
 }
 
+/// Commit a revision points to, if it exists.
+pub fn commit_of(dir: &Path, rev: &str) -> Option<String> {
+    run(
+        dir,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{rev}^{{commit}}"),
+        ],
+    )
+    .filter(|c| !c.is_empty())
+}
+
+/// Whether commit `a` is contained in `b`.
+pub fn is_ancestor(dir: &Path, a: &str, b: &str) -> bool {
+    Command::new("git")
+        .args(["merge-base", "--is-ancestor", a, b])
+        .current_dir(dir)
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
 /// The branch the repository treats as base: `origin/HEAD` when known,
 /// otherwise the current branch.
 pub fn default_branch(dir: &Path) -> Option<String> {

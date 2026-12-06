@@ -1,0 +1,173 @@
+//! Phase 5 commands through the binary, in a real git repository.
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+fn run(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_nomd"))
+        .args(args)
+        .current_dir(dir)
+        .env_remove("NOMD_DB")
+        .output()
+        .unwrap()
+}
+
+fn ok(dir: &Path, args: &[&str]) -> String {
+    let out = run(dir, args);
+    assert!(
+        out.status.success(),
+        "nomd {args:?}: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}");
+}
+
+fn repo() -> tempfile::TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    git(d, &["init", "-q", "-b", "main"]);
+    git(d, &["config", "user.name", "t"]);
+    git(d, &["config", "user.email", "t@example.invalid"]);
+    std::fs::write(d.join("a.txt"), "a").unwrap();
+    git(d, &["add", "-A"]);
+    git(d, &["commit", "-qm", "a"]);
+    ok(d, &["init"]);
+    tmp
+}
+
+#[test]
+fn discard_a_branch_from_the_cli() {
+    let tmp = repo();
+    let d = tmp.path();
+    ok(d, &["add", "On main"]);
+    git(d, &["checkout", "-q", "-b", "feat"]);
+    ok(d, &["add", "On feat"]);
+    ok(d, &["status", "1", "in_progress"]);
+
+    let ls = ok(d, &["branch", "ls"]);
+    assert!(ls.contains("feat") && ls.contains("active"), "{ls}");
+
+    git(d, &["checkout", "-q", "main"]);
+    let plan = ok(d, &["branch", "discard", "feat"]);
+    assert!(
+        plan.contains("On feat") && plan.contains("#1 status: in_progress -> open"),
+        "{plan}"
+    );
+    assert!(plan.contains("--yes"), "{plan}");
+    assert!(
+        ok(d, &["show", "1"]).contains("in_progress"),
+        "dry run changes nothing"
+    );
+
+    ok(d, &["branch", "discard", "feat", "--yes"]);
+    assert!(ok(d, &["show", "1"]).contains("status: open"));
+    assert!(ok(d, &["show", "2"]).contains("status: discarded"));
+    assert!(ok(d, &["branch", "ls"]).contains("discarded"));
+    assert!(
+        !run(d, &["branch", "discard", "feat", "--yes"])
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn verify_backup_export() {
+    let tmp = repo();
+    let d = tmp.path();
+    ok(d, &["add", "Sessões em worktrees", "--body", "corpo"]);
+    assert!(ok(d, &["verify"]).contains("ok: no problems"));
+
+    // A branch merged into main is found and marked by --fix.
+    git(d, &["checkout", "-q", "-b", "feat"]);
+    ok(d, &["add", "Feature work"]);
+    std::fs::write(d.join("b.txt"), "b").unwrap();
+    git(d, &["add", "-A"]);
+    git(d, &["commit", "-qm", "b"]);
+    git(d, &["checkout", "-q", "main"]);
+    git(d, &["merge", "-q", "--no-ff", "-m", "m", "feat"]);
+    let v = ok(d, &["verify"]);
+    assert!(v.contains("feat is merged"), "{v}");
+    assert!(ok(d, &["verify", "--fix"]).contains("(fixed)"));
+    assert!(ok(d, &["branch", "ls"]).contains("merged"));
+
+    let b = ok(d, &["backup"]);
+    assert!(b.contains("manual-"), "{b}");
+    assert!(ok(d, &["backup", "--list"]).contains("manual-"));
+
+    let e1 = ok(d, &["export"]);
+    assert_eq!(e1, ok(d, &["export"]), "deterministic");
+    assert!(
+        e1.contains("### #1 Sessões em worktrees — task open P2"),
+        "{e1}"
+    );
+    assert!(e1.contains("    corpo"));
+    assert!(e1.contains("- feat: merged"));
+
+    // The CLI shows local time, without the stored UTC format.
+    let show = ok(d, &["show", "1"]);
+    let created = show.lines().find(|l| l.starts_with("created:")).unwrap();
+    assert!(
+        !created.contains('T') && !created.contains('Z'),
+        "{created}"
+    );
+}
+
+#[test]
+fn import_markdown_files() {
+    let tmp = repo();
+    let d = tmp.path();
+    let docs = d.join("docs");
+    std::fs::create_dir(&docs).unwrap();
+    std::fs::write(
+        docs.join("TODO.md"),
+        "# TODO\n\n- [ ] Parser\n  - [x] Lexer\n- [x] Setup\n",
+    )
+    .unwrap();
+    std::fs::write(docs.join("CLAUDE.md"), "- Responda em português\n").unwrap();
+    std::fs::write(
+        docs.join("HANDOFF.md"),
+        "Fiz o lexer.\n\n## Próximo passo\n\nTerminar o parser.\n",
+    )
+    .unwrap();
+    std::fs::write(docs.join("README.md"), "- [ ] not imported\n").unwrap();
+
+    let dry = ok(d, &["import-md", "docs"]);
+    assert!(dry.contains("Parser") && dry.contains("--apply"), "{dry}");
+    assert!(!dry.contains("not imported"), "README skipped: {dry}");
+    assert!(
+        ok(d, &["ls", "--all"]).contains("(nothing)"),
+        "dry run writes nothing"
+    );
+
+    let applied = ok(d, &["import-md", "docs", "--apply"]);
+    assert!(applied.contains("3 item(s)"), "{applied}");
+    let all = ok(d, &["ls", "--all"]);
+    assert!(
+        all.contains("Parser") && all.contains("Lexer") && all.contains("Setup"),
+        "{all}"
+    );
+    assert!(ok(d, &["show", "2"]).contains("parent: #1"));
+    assert!(ok(d, &["rule", "ls"]).contains("[always]: Responda em português"));
+    let h = ok(d, &["handoff"]);
+    assert!(
+        h.contains("Fiz o lexer") && h.contains("Terminar o parser"),
+        "{h}"
+    );
+
+    let again = ok(d, &["import-md", "docs", "--apply"]);
+    assert!(
+        again.contains("0 item(s)") && again.contains("already there"),
+        "{again}"
+    );
+    assert!(docs.join("TODO.md").is_file(), "files are kept");
+}

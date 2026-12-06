@@ -1,6 +1,6 @@
 //! Opening the database and applying migrations.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::{Connection, TransactionBehavior};
@@ -12,6 +12,7 @@ use crate::{Error, Result};
 pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_init.sql"),
     include_str!("../migrations/0002_context.sql"),
+    include_str!("../migrations/0003_branches.sql"),
 ];
 
 /// Schema version this binary writes.
@@ -21,8 +22,19 @@ pub fn schema_version() -> i64 {
 
 /// Opens (creating if needed) the database file, brings its schema up to
 /// date and reindexes the search columns if the normalization changed.
+/// A database that already has data is backed up before a migration
+/// changes it (`backups/pre-v<N>-<time>.db`).
 pub fn open(path: &Path) -> Result<Connection> {
-    prepare(Connection::open(path)?)
+    let conn = Connection::open(path)?;
+    let found = user_version(&conn)?;
+    if found > 0 && found < schema_version() {
+        backup(
+            &conn,
+            &format!("pre-v{}", schema_version()),
+            PRE_MIGRATION_KEEP,
+        )?;
+    }
+    prepare(conn)
 }
 
 /// In-memory database with the full schema, for tests.
@@ -65,4 +77,88 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
         tx.commit()?;
     }
     Ok(())
+}
+
+/// Backups live next to the database, in `backups/`.
+pub const BACKUP_DIR: &str = "backups";
+pub const DAILY_KEEP: usize = 7;
+const PRE_MIGRATION_KEEP: usize = 3;
+
+/// Directory of the backups of `conn`'s database (`None` in memory).
+pub fn backup_dir(conn: &Connection) -> Option<PathBuf> {
+    let path = conn.path().filter(|p| !p.is_empty())?;
+    Some(Path::new(path).parent()?.join(BACKUP_DIR))
+}
+
+/// Consistent copy with `VACUUM INTO` (never a file copy: the WAL may hold
+/// committed pages), named `<prefix>-<UTC time>.db`. Keeps the `keep`
+/// newest backups with that prefix. Returns the new file.
+pub fn backup(conn: &Connection, prefix: &str, keep: usize) -> Result<PathBuf> {
+    let dir =
+        backup_dir(conn).ok_or_else(|| Error::invalid("an in-memory database has no backups"))?;
+    std::fs::create_dir_all(&dir)?;
+    let stamp: String =
+        conn.query_row("SELECT strftime('%Y%m%d-%H%M%S','now')", [], |r| r.get(0))?;
+    let mut file = dir.join(format!("{prefix}-{stamp}.db"));
+    let mut n = 1;
+    while file.exists() {
+        n += 1;
+        file = dir.join(format!("{prefix}-{stamp}-{n}.db"));
+    }
+    let target = file
+        .to_str()
+        .ok_or_else(|| Error::invalid("backup path is not valid UTF-8"))?;
+    conn.execute("VACUUM INTO ?1", [target])?;
+    rotate(&dir, prefix, keep)?;
+    Ok(file)
+}
+
+/// Backups with `prefix`, newest first.
+pub fn backups(dir: &Path, prefix: &str) -> Result<Vec<PathBuf>> {
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let start = format!("{prefix}-");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.extension().is_some_and(|e| e == "db")
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(&start))
+        })
+        .collect();
+    // The time stamp sorts as text.
+    files.sort();
+    files.reverse();
+    Ok(files)
+}
+
+fn rotate(dir: &Path, prefix: &str, keep: usize) -> Result<()> {
+    for old in backups(dir, prefix)?.into_iter().skip(keep.max(1)) {
+        std::fs::remove_file(old)?;
+    }
+    Ok(())
+}
+
+/// Takes the daily backup if the newest one is older than a day (or there
+/// is none). Returns the new file, if one was made.
+pub fn daily_backup(conn: &Connection) -> Result<Option<PathBuf>> {
+    let Some(dir) = backup_dir(conn) else {
+        return Ok(None);
+    };
+    let cutoff: String = conn.query_row(
+        "SELECT 'daily-' || strftime('%Y%m%d-%H%M%S','now','-1 day')",
+        [],
+        |r| r.get(0),
+    )?;
+    let newest = backups(&dir, "daily")?.into_iter().next();
+    let recent = newest
+        .as_ref()
+        .and_then(|p| p.file_stem()?.to_str().map(str::to_owned))
+        .is_some_and(|stem| stem.as_str() > cutoff.as_str());
+    if recent {
+        return Ok(None);
+    }
+    backup(conn, "daily", DAILY_KEEP).map(Some)
 }

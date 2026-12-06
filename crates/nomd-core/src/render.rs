@@ -3,8 +3,23 @@
 //! agent reads costs context.
 
 use std::fmt::Write as _;
+use std::sync::OnceLock;
 
 use crate::model::{Item, ItemDetail, Rule, Session};
+
+static TIME_FORMAT: OnceLock<fn(&str) -> String> = OnceLock::new();
+
+/// How timestamps are shown. Stored times are UTC (`2026-12-05T21:04:00Z`)
+/// and shown as stored unless a formatter is set: the CLI sets one for
+/// local time; the MCP server keeps UTC. Set once per process.
+pub fn set_time_format(f: fn(&str) -> String) {
+    let _ = TIME_FORMAT.set(f);
+}
+
+/// A stored timestamp, as this process shows it.
+pub fn time(t: &str) -> String {
+    TIME_FORMAT.get().map_or_else(|| t.to_owned(), |f| f(t))
+}
 
 /// One line per item: `#12   P1 task     in_progress Title  [claimed by x]`.
 pub fn item_line(i: &Item) -> String {
@@ -47,7 +62,7 @@ pub fn detail(d: &ItemDetail) -> String {
         let _ = writeln!(out, "parent: #{p}");
     }
     if let Some(c) = &i.claimed_by {
-        let since = i.claimed_at.as_deref().unwrap_or("?");
+        let since = i.claimed_at.as_deref().map_or_else(|| "?".to_owned(), time);
         let _ = writeln!(out, "claimed by: {c} since {since}");
     }
     if let Some(b) = &i.origin_branch {
@@ -56,10 +71,15 @@ pub fn detail(d: &ItemDetail) -> String {
     if i.permanent {
         let _ = writeln!(out, "permanent: kept if its branch is discarded");
     }
-    let _ = writeln!(out, "created: {}   updated: {}", i.created_at, i.updated_at);
+    let _ = writeln!(
+        out,
+        "created: {}   updated: {}",
+        time(&i.created_at),
+        time(&i.updated_at)
+    );
     if let Some(c) = &i.closed_at {
         let archived = if i.archived { " (archived)" } else { "" };
-        let _ = writeln!(out, "closed: {c}{archived}");
+        let _ = writeln!(out, "closed: {}{archived}", time(c));
     }
     if !d.tags.is_empty() {
         let _ = writeln!(out, "tags: {}", d.tags.join(", "));
@@ -110,7 +130,7 @@ pub fn detail(d: &ItemDetail) -> String {
             .as_deref()
             .map(|b| format!(" [{b}]"))
             .unwrap_or_default();
-        let _ = writeln!(out, "  {}{branch}  {what}", e.at);
+        let _ = writeln!(out, "  {}{branch}  {what}", time(&e.at));
     }
     out
 }
@@ -146,7 +166,7 @@ pub fn handoff(s: &Session) -> String {
         .as_deref()
         .map(|b| format!(" on {b}"))
         .unwrap_or_default();
-    let _ = writeln!(out, "session {} ({}{branch})", s.id, s.started_at);
+    let _ = writeln!(out, "session {} ({}{branch})", s.id, time(&s.started_at));
     if let Some(summary) = &s.summary {
         let _ = writeln!(out, "done: {summary}");
     }

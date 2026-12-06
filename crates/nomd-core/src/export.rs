@@ -1,0 +1,180 @@
+//! `nomd export`: the whole database as deterministic text, for reading
+//! and for reviewing changes in git (docs/DESIGN.md §12). The same database
+//! always gives the same text: ordered by id, and without what changes on
+//! its own (`updated_at`, claims, telemetry). It is never read back.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+use rusqlite::params;
+
+use crate::model::{Item, LinkKind, RefKind};
+use crate::store::{ITEM_COLUMNS, item_from_row};
+use crate::{Result, Store};
+
+/// Markdown-ish text; an indented body keeps its line breaks.
+pub fn export(store: &Store) -> Result<String> {
+    let conn = store.connection();
+    let mut out = String::from("# nomd export\n");
+    if let Some(base) = store.base_branch() {
+        let _ = writeln!(out, "\nbase branch: {base}");
+    }
+
+    // ---- rules
+    out.push_str("\n## Rules\n\n");
+    let mut rules = store.list_rules(true)?;
+    rules.sort_by_key(|r| r.id);
+    if rules.is_empty() {
+        out.push_str("(none)\n");
+    }
+    for r in &rules {
+        let mut flags = vec![r.scope.clone()];
+        if r.always {
+            flags.push("always".into());
+        }
+        if !r.active {
+            flags.push("inactive".into());
+        }
+        if let Some(b) = &r.origin_branch {
+            flags.push(format!("branch {b}"));
+        }
+        let _ = writeln!(out, "- R{} [{}] {}", r.id, flags.join(", "), r.text);
+    }
+
+    // ---- items, with their links, references and tags
+    let mut links: BTreeMap<i64, Vec<(LinkKind, i64)>> = BTreeMap::new();
+    {
+        let mut stmt =
+            conn.prepare("SELECT src_id, kind, dst_id FROM links ORDER BY src_id, kind, dst_id")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        for row in rows {
+            let (src, kind, dst): (i64, LinkKind, i64) = row?;
+            links.entry(src).or_default().push((kind, dst));
+        }
+    }
+    let mut refs: BTreeMap<i64, Vec<(RefKind, String)>> = BTreeMap::new();
+    {
+        let mut stmt =
+            conn.prepare("SELECT item_id, kind, value FROM refs ORDER BY item_id, kind, value")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        for row in rows {
+            let (id, kind, value): (i64, RefKind, String) = row?;
+            refs.entry(id).or_default().push((kind, value));
+        }
+    }
+    let mut tags: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+    {
+        let mut stmt = conn.prepare("SELECT item_id, name FROM tags ORDER BY item_id, name")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        for row in rows {
+            let (id, name): (i64, String) = row?;
+            tags.entry(id).or_default().push(name);
+        }
+    }
+
+    out.push_str("\n## Items\n");
+    let items: Vec<Item> = conn
+        .prepare(&format!("SELECT {ITEM_COLUMNS} FROM items i ORDER BY i.id"))?
+        .query_map(params![], item_from_row)?
+        .collect::<rusqlite::Result<_>>()?;
+    if items.is_empty() {
+        out.push_str("\n(none)\n");
+    }
+    for i in &items {
+        let _ = writeln!(
+            out,
+            "\n### #{} {} — {} {} P{}",
+            i.id, i.title, i.kind, i.status, i.priority
+        );
+        let mut meta = Vec::new();
+        if let Some(r) = &i.blocked_reason {
+            meta.push(format!("waiting on: {r}"));
+        }
+        if let Some(p) = i.parent_id {
+            meta.push(format!("parent: #{p}"));
+        }
+        if let Some(b) = &i.origin_branch {
+            meta.push(format!("branch: {b}"));
+        }
+        if i.permanent {
+            meta.push("permanent".into());
+        }
+        if i.archived {
+            meta.push("archived".into());
+        }
+        meta.push(format!("created: {}", i.created_at));
+        if let Some(c) = &i.closed_at {
+            meta.push(format!("closed: {c}"));
+        }
+        let _ = writeln!(out, "{}", meta.join(" · "));
+        if let Some(t) = tags.get(&i.id) {
+            let _ = writeln!(out, "tags: {}", t.join(", "));
+        }
+        if let Some(r) = refs.get(&i.id) {
+            let r: Vec<String> = r.iter().map(|(k, v)| format!("{k}:{v}")).collect();
+            let _ = writeln!(out, "refs: {}", r.join(", "));
+        }
+        if let Some(l) = links.get(&i.id) {
+            let l: Vec<String> = l.iter().map(|(k, d)| format!("{k} #{d}")).collect();
+            let _ = writeln!(out, "links: {}", l.join(", "));
+        }
+        if let Some(body) = &i.body {
+            out.push('\n');
+            for line in body.lines() {
+                let _ = writeln!(out, "    {line}");
+            }
+        }
+    }
+
+    // ---- handoffs
+    out.push_str("\n## Sessions\n");
+    let mut stmt = conn.prepare(
+        "SELECT id, started_at, ended_at, branch, commit_hash, summary, next_step
+           FROM sessions WHERE summary IS NOT NULL ORDER BY id",
+    )?;
+    let sessions = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, Option<String>>(6)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if sessions.is_empty() {
+        out.push_str("\n(none)\n");
+    }
+    for (id, started, ended, branch, commit, summary, next) in sessions {
+        let mut head = format!("\n### Session {id} — {started}");
+        if let Some(e) = ended {
+            let _ = write!(head, " to {e}");
+        }
+        if let Some(b) = branch {
+            let _ = write!(head, " · {b}");
+        }
+        if let Some(c) = commit {
+            let _ = write!(head, " · {}", &c[..c.len().min(10)]);
+        }
+        let _ = writeln!(out, "{head}");
+        let _ = writeln!(out, "done: {summary}");
+        if let Some(n) = next {
+            let _ = writeln!(out, "next: {n}");
+        }
+    }
+
+    // ---- branches
+    let mut branches = store.list_branches()?;
+    if !branches.is_empty() {
+        out.push_str("\n## Branches\n\n");
+        branches.sort_by(|a, b| a.name.cmp(&b.name));
+        for b in branches {
+            let when = b.resolved_at.map(|r| format!(" ({r})")).unwrap_or_default();
+            let _ = writeln!(out, "- {}: {}{when}", b.name, b.state);
+        }
+    }
+    Ok(out)
+}

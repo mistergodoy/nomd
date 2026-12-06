@@ -19,6 +19,7 @@ tokio = { version = "1.54.1", features = ["rt", "macros", "io-std"] }
 serde = { version = "1.0.229", features = ["derive"] }
 schemars = "1.2.3"
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 
 [dev-dependencies]
 tempfile.workspace = true

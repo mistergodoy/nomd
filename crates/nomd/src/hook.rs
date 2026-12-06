@@ -21,7 +21,8 @@ use std::process::ExitCode;
 use anyhow::{Context as _, Result, bail};
 use clap::ValueEnum;
 use nomd_core::context::{DEFAULT_COUNTER, PROMPT_BUDGET, START_BUDGET};
-use nomd_core::{Actor, Store, git, location};
+use nomd_core::verify::{Severity, VerifyOptions};
+use nomd_core::{Actor, Store, db, git, location};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -116,8 +117,27 @@ fn handle(event: Event, db: Option<PathBuf>) -> Result<Option<String>> {
             if input.source.as_deref() == Some("compact") {
                 store.reset_context()?;
             }
-            let ctx = store.context_start(START_BUDGET, &DEFAULT_COUNTER)?;
-            Ok(context_output(event, &ctx.text))
+            let mut text = store.context_start(START_BUDGET, &DEFAULT_COUNTER)?.text;
+            let notes = maintenance(&mut store, &cwd);
+            if !notes.is_empty() {
+                if text.is_empty() {
+                    text.push_str(
+                        "nomd:
+",
+                    );
+                }
+                text.push_str(
+                    "## needs attention (nomd verify)
+",
+                );
+                for n in notes {
+                    text.push_str(&format!(
+                        "- {n}
+"
+                    ));
+                }
+            }
+            Ok(context_output(event, &text))
         }
         Event::Prompt => {
             store.start_session(Some(session))?;
@@ -150,6 +170,33 @@ fn handle(event: Event, db: Option<PathBuf>) -> Result<Option<String>> {
             Ok(None)
         }
     }
+}
+
+/// At session start: the daily backup, and a quick `verify --fix`. Returns
+/// what the agent should know (problems left, branches to ask about).
+/// Never fails the hook: a failure here becomes a note.
+fn maintenance(store: &mut Store, cwd: &Path) -> Vec<String> {
+    let mut notes = Vec::new();
+    if let Err(e) = db::daily_backup(store.connection()) {
+        notes.push(format!("daily backup failed: {e}"));
+    }
+    let repo = git::info(cwd).map(|g| g.toplevel);
+    match store.verify(
+        repo.as_deref(),
+        VerifyOptions {
+            full: false,
+            fix: true,
+        },
+    ) {
+        Ok(findings) => notes.extend(
+            findings
+                .into_iter()
+                .filter(|f| !f.fixed && f.severity != Severity::Info)
+                .map(|f| format!("{} [{}]: {}", f.severity, f.check, f.message)),
+        ),
+        Err(e) => notes.push(format!("verify failed: {e}")),
+    }
+    notes
 }
 
 fn open(cwd: &Path, db: Option<PathBuf>) -> Result<Store> {

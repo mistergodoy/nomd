@@ -14,9 +14,9 @@ use crate::search::{fts_query, search_text};
 use crate::{Error, Result, db};
 
 /// SQL expression for "now" in the stored format.
-const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%SZ','now')";
+pub(crate) const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%SZ','now')";
 
-const ITEM_COLUMNS: &str = "i.id, i.kind, i.title, i.body, i.status, i.blocked_reason, \
+pub(crate) const ITEM_COLUMNS: &str = "i.id, i.kind, i.title, i.body, i.status, i.blocked_reason, \
     i.priority, i.parent_id, i.archived, i.permanent, i.origin_branch, i.claimed_by, \
     i.claimed_at, i.created_at, i.updated_at, i.closed_at";
 
@@ -40,9 +40,9 @@ pub struct Store {
 }
 
 /// Write access inside one transaction.
-struct Writer<'a> {
-    conn: &'a Connection,
-    actor: &'a Actor,
+pub(crate) struct Writer<'a> {
+    pub(crate) conn: &'a Connection,
+    pub(crate) actor: &'a Actor,
 }
 
 impl Store {
@@ -84,6 +84,11 @@ impl Store {
     pub fn set_location(&mut self, branch: Option<String>, worktree: Option<String>) {
         self.actor.branch = branch;
         self.actor.worktree = worktree;
+    }
+
+    /// Sets the session later events are recorded with (`None`: none).
+    pub fn set_session(&mut self, session_id: Option<i64>) {
+        self.actor.session_id = session_id;
     }
 
     pub fn base_branch(&self) -> Option<&str> {
@@ -131,13 +136,13 @@ impl Store {
         Ok(())
     }
 
-    fn write<T>(&mut self, f: impl FnOnce(&Writer<'_>) -> Result<T>) -> Result<T> {
+    pub(crate) fn write<T>(&mut self, f: impl FnOnce(&Writer<'_>) -> Result<T>) -> Result<T> {
         self.write_with(true, f)
     }
 
     /// One transaction. With `register_branch`, a non-base branch the actor
     /// writes on is recorded in `branches` (its writes are pending).
-    fn write_with<T>(
+    pub(crate) fn write_with<T>(
         &mut self,
         register_branch: bool,
         f: impl FnOnce(&Writer<'_>) -> Result<T>,
@@ -152,10 +157,21 @@ impl Store {
             && let Some(b) = actor.branch.as_deref()
             && Some(b) != base_branch.as_deref()
         {
-            tx.execute(
-                "INSERT OR IGNORE INTO branches(name, worktree) VALUES (?1, ?2)",
-                params![b, actor.worktree],
+            let known: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM branches WHERE name = ?1)",
+                [b],
+                |r| r.get(0),
             )?;
+            if !known {
+                let start = actor
+                    .worktree
+                    .as_deref()
+                    .and_then(|w| crate::git::head_commit(Path::new(w)));
+                tx.execute(
+                    "INSERT INTO branches(name, worktree, start_commit) VALUES (?1, ?2, ?3)",
+                    params![b, actor.worktree, start],
+                )?;
+            }
         }
         let out = f(&Writer {
             conn: &tx,
@@ -701,7 +717,7 @@ impl Store {
 }
 
 impl Writer<'_> {
-    fn event(
+    pub(crate) fn event(
         &self,
         target_type: &str,
         target_id: &str,
@@ -725,6 +741,33 @@ impl Writer<'_> {
                 self.actor.branch
             ],
         )?;
+        Ok(())
+    }
+
+    /// Releases every claim held by `holder`.
+    pub(crate) fn release_claims(&self, holder: &str) -> Result<()> {
+        let claimed: Vec<i64> = self
+            .conn
+            .prepare("SELECT id FROM items WHERE claimed_by = ?1")?
+            .query_map([holder], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for item in claimed {
+            self.conn.execute(
+                &format!(
+                    "UPDATE items SET claimed_by = NULL, claimed_at = NULL, updated_at = {NOW}
+                     WHERE id = ?1"
+                ),
+                [item],
+            )?;
+            self.event(
+                "item",
+                &item.to_string(),
+                "update",
+                Some("claimed_by"),
+                Some(holder),
+                None,
+            )?;
+        }
         Ok(())
     }
 
@@ -799,7 +842,7 @@ impl Writer<'_> {
     }
 }
 
-fn get_item(conn: &Connection, id: i64) -> Result<Item> {
+pub(crate) fn get_item(conn: &Connection, id: i64) -> Result<Item> {
     conn.query_row(
         &format!("SELECT {ITEM_COLUMNS} FROM items i WHERE i.id = ?1"),
         [id],
@@ -809,7 +852,7 @@ fn get_item(conn: &Connection, id: i64) -> Result<Item> {
     .ok_or(Error::NotFound(id))
 }
 
-fn item_from_row(r: &Row<'_>) -> rusqlite::Result<Item> {
+pub(crate) fn item_from_row(r: &Row<'_>) -> rusqlite::Result<Item> {
     Ok(Item {
         id: r.get(0)?,
         kind: r.get(1)?,
@@ -833,7 +876,7 @@ fn item_from_row(r: &Row<'_>) -> rusqlite::Result<Item> {
 /// Would `src blocks dst` close a cycle? True when `src` is reachable from
 /// `dst` through existing `blocks` links. (SQLite does not allow `WITH`
 /// inside triggers, so this check lives here.)
-fn blocks_cycle(conn: &Connection, src: i64, dst: i64) -> Result<bool> {
+pub(crate) fn blocks_cycle(conn: &Connection, src: i64, dst: i64) -> Result<bool> {
     Ok(conn.query_row(
         "WITH RECURSIVE down(id) AS (
              SELECT ?1
@@ -861,7 +904,7 @@ fn parent_cycle(conn: &Connection, id: i64, parent: i64) -> Result<bool> {
     )?)
 }
 
-fn link_id(src: i64, kind: LinkKind, dst: i64) -> String {
+pub(crate) fn link_id(src: i64, kind: LinkKind, dst: i64) -> String {
     format!("{src}:{dst}:{kind}")
 }
 
@@ -1040,10 +1083,14 @@ impl Store {
     /// releases the claims it still holds. No-op without a session or if
     /// it already ended.
     pub fn end_session(&mut self, commit: Option<&str>) -> Result<()> {
-        let Some(id) = self.actor.session_id else {
-            return Ok(());
-        };
-        let holder = session_holder(id);
+        match self.actor.session_id {
+            Some(id) => self.close_session(id, commit),
+            None => Ok(()),
+        }
+    }
+
+    /// Ends session `id` (see [`Store::end_session`]).
+    pub fn close_session(&mut self, id: i64, commit: Option<&str>) -> Result<()> {
         self.write(|w| {
             let n = w.conn.execute(
                 &format!(
@@ -1063,29 +1110,7 @@ impl Store {
                 None,
                 commit,
             )?;
-            let claimed: Vec<i64> = w
-                .conn
-                .prepare("SELECT id FROM items WHERE claimed_by = ?1")?
-                .query_map([&holder], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
-            for item in claimed {
-                w.conn.execute(
-                    &format!(
-                        "UPDATE items SET claimed_by = NULL, claimed_at = NULL, updated_at = {NOW}
-                         WHERE id = ?1"
-                    ),
-                    [item],
-                )?;
-                w.event(
-                    "item",
-                    &item.to_string(),
-                    "update",
-                    Some("claimed_by"),
-                    Some(&holder),
-                    None,
-                )?;
-            }
-            Ok(())
+            w.release_claims(&session_holder(id))
         })
     }
 

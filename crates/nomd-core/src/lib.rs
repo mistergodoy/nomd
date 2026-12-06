@@ -5,15 +5,19 @@
 //! operation that validates, writes and records its [`Event`]s, tagged with
 //! the git branch it was made on. See `docs/DESIGN.md`.
 
+pub mod branch;
 pub mod context;
 pub mod db;
 mod error;
+pub mod export;
 pub mod git;
+pub mod import;
 pub mod location;
 mod model;
 pub mod render;
 pub mod search;
 mod store;
+pub mod verify;
 
 pub use error::{Error, Result};
 pub use model::{

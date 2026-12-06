@@ -1,0 +1,233 @@
+//! Maintenance commands: verify, branch, backup, import-md, and how the CLI
+//! shows time.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Local};
+use nomd_core::branch::{DiscardPlan, Verdict};
+use nomd_core::import::{classify, describe, parse};
+use nomd_core::verify::{Severity, VerifyOptions};
+use nomd_core::{Store, db, git, render};
+
+/// `2026-12-05T21:04:00Z` → `2026-12-05 18:04` in the local time zone.
+pub fn local_time(t: &str) -> String {
+    DateTime::parse_from_rfc3339(t).map_or_else(
+        |_| t.to_owned(),
+        |d| d.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string(),
+    )
+}
+
+pub fn verify(store: &mut Store, cwd: &Path, fix: bool, quick: bool) -> Result<()> {
+    let repo = git::info(cwd).map(|g| g.toplevel);
+    let findings = store.verify(repo.as_deref(), VerifyOptions { full: !quick, fix })?;
+    if findings.is_empty() {
+        println!("ok: no problems found");
+        return Ok(());
+    }
+    for f in &findings {
+        let fixed = if f.fixed { "  (fixed)" } else { "" };
+        println!("{:<7} [{}] {}{fixed}", f.severity, f.check, f.message);
+    }
+    let errors = findings
+        .iter()
+        .filter(|f| f.severity == Severity::Error && !f.fixed)
+        .count();
+    if !fix && findings.iter().any(|f| f.severity != Severity::Error) {
+        println!("\n--fix makes the safe repairs");
+    }
+    if errors > 0 {
+        bail!("{errors} error(s) found");
+    }
+    Ok(())
+}
+
+pub fn branches(store: &Store, cwd: &Path) -> Result<()> {
+    let list = store.list_branches()?;
+    if list.is_empty() {
+        println!(
+            "(no branches with writes; base: {})",
+            store.base_branch().unwrap_or("-")
+        );
+        return Ok(());
+    }
+    let review = match git::info(cwd) {
+        Some(g) => store.review_branches(&g.toplevel)?,
+        None => Vec::new(),
+    };
+    for b in list {
+        let verdict = review
+            .iter()
+            .find(|(r, _)| r.name == b.name)
+            .map(|(_, v)| match v {
+                Verdict::Merged { .. } => {
+                    "  → merged in the repository: nomd verify --fix marks it"
+                }
+                Verdict::Pending => "",
+                Verdict::Gone { .. } => {
+                    "  → gone and not merged: squash-merged or abandoned? merged | discard"
+                }
+            })
+            .unwrap_or("");
+        let when = b
+            .resolved_at
+            .as_deref()
+            .map(|r| format!(" {}", render::time(r)))
+            .unwrap_or_default();
+        println!(
+            "{:<24} {:<9}{when}  {} pending event(s){verdict}",
+            b.name, b.state, b.events
+        );
+    }
+    Ok(())
+}
+
+fn print_plan(p: &DiscardPlan) {
+    if p.is_empty() {
+        println!("nothing to revert on {}", p.branch);
+        return;
+    }
+    if !p.discard.is_empty() {
+        println!("discarded (created on {}):", p.branch);
+        for i in &p.discard {
+            println!("  {}", render::item_line(i));
+        }
+    }
+    if !p.restore.is_empty() {
+        println!("restored:");
+        for c in &p.restore {
+            println!(
+                "  #{} {}: {} -> {}",
+                c.item,
+                c.field,
+                c.from.as_deref().unwrap_or("-"),
+                c.to.as_deref().unwrap_or("-")
+            );
+        }
+    }
+    if !p.links.is_empty() {
+        println!("links:");
+        for l in &p.links {
+            let what = if l.recreate { "recreate" } else { "remove" };
+            println!("  {what} #{} {} #{}", l.src, l.kind, l.dst);
+        }
+    }
+    if !p.kept_items.is_empty() || !p.kept_rules.is_empty() {
+        println!("kept (came from {}; review them):", p.branch);
+        for i in &p.kept_items {
+            println!("  {}", render::item_line(i));
+        }
+        for (id, text) in &p.kept_rules {
+            println!("  R{id}: {text}");
+        }
+    }
+    if !p.conflicts.is_empty() {
+        println!("conflicts (left as they are):");
+        for c in &p.conflicts {
+            println!("  {c}");
+        }
+    }
+}
+
+pub fn discard(store: &mut Store, name: &str, yes: bool) -> Result<()> {
+    if !yes {
+        let plan = store.discard_plan(name)?;
+        print_plan(&plan);
+        println!("\nnothing changed yet: nomd branch discard {name} --yes applies it");
+        return Ok(());
+    }
+    let done = store.discard_branch(name)?;
+    print_plan(&done);
+    println!("\n{name}: discarded");
+    Ok(())
+}
+
+pub fn backup(store: &Store, list: bool, keep: usize) -> Result<()> {
+    let conn = store.connection();
+    let dir = db::backup_dir(conn).context("this database has no file")?;
+    if list {
+        let mut files: Vec<PathBuf> = if dir.is_dir() {
+            std::fs::read_dir(&dir)?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.extension().is_some_and(|e| e == "db"))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        files.sort();
+        if files.is_empty() {
+            println!("(no backups in {})", dir.display());
+        }
+        for f in files {
+            let size = std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0);
+            println!("{}  {} KB", f.display(), size.div_ceil(1024));
+        }
+        return Ok(());
+    }
+    let file = db::backup(conn, "manual", keep)?;
+    println!("backup: {}", file.display());
+    Ok(())
+}
+
+/// Files to import: the paths given, and the `*.md` of directories given
+/// (without README, CHANGELOG, LICENSE, CONTRIBUTING).
+fn md_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    for p in paths {
+        if p.is_dir() {
+            let mut found: Vec<PathBuf> = std::fs::read_dir(p)
+                .with_context(|| format!("reading {}", p.display()))?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|f| {
+                    let name = f
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_lowercase();
+                    f.is_file()
+                        && name.ends_with(".md")
+                        && !["readme", "changelog", "license", "contributing"]
+                            .iter()
+                            .any(|s| name.starts_with(s))
+                })
+                .collect();
+            found.sort();
+            out.extend(found);
+        } else if p.is_file() {
+            out.push(p.clone());
+        } else {
+            bail!("{} does not exist", p.display());
+        }
+    }
+    Ok(out)
+}
+
+pub fn import_md(store: &mut Store, paths: &[PathBuf], apply: bool) -> Result<()> {
+    let files = md_files(paths)?;
+    if files.is_empty() {
+        println!("(no markdown files)");
+        return Ok(());
+    }
+    for file in files {
+        let text = std::fs::read_to_string(&file)
+            .with_context(|| format!("reading {}", file.display()))?;
+        let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let stem = file.file_stem().and_then(|n| n.to_str()).unwrap_or(name);
+        let class = classify(name);
+        let entries = parse(class, stem, &text);
+        let source = file.display().to_string().replace('\\', "/");
+        println!("{source} ({class:?}): {} entr(ies)", entries.len());
+        print!("{}", describe(&entries));
+        if apply {
+            let r = store.import_entries(&source, &entries)?;
+            println!(
+                "  imported: {} item(s), {} rule(s), {} handoff(s); {} already there",
+                r.items, r.rules, r.handoffs, r.skipped
+            );
+        }
+    }
+    if !apply {
+        println!("\nnothing written yet: add --apply. The .md files are never changed or deleted.");
+    }
+    Ok(())
+}

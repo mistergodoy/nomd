@@ -1,0 +1,377 @@
+//! `nomd verify`: integrity, invariants the schema cannot express, and
+//! things that need a person (docs/DESIGN.md §7, layer 4).
+//!
+//! With `fix`, only safe repairs are made: rebuilding the search index,
+//! ending sessions left open for more than a day (and releasing their
+//! claims), releasing claims of ended sessions, and marking branches the
+//! repository shows as merged. The rest is reported.
+
+use std::fmt;
+use std::path::Path;
+
+use crate::branch::Verdict;
+use crate::search::search_text;
+use crate::{Result, Store};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Severity {
+    Error,
+    Warning,
+    Info,
+}
+
+impl fmt::Display for Severity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(match self {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+            Severity::Info => "info",
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finding {
+    pub severity: Severity,
+    pub check: &'static str,
+    pub message: String,
+    /// Repaired by this run (`fix`).
+    pub fixed: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VerifyOptions {
+    /// `integrity_check` instead of the faster `quick_check`.
+    pub full: bool,
+    /// Make the safe repairs.
+    pub fix: bool,
+}
+
+const STALE_IN_PROGRESS_DAYS: i64 = 14;
+const STALE_CLAIM_DAYS: i64 = 3;
+const OPEN_SESSION_DAYS: i64 = 1;
+
+fn ago(days: i64) -> String {
+    format!("strftime('%Y-%m-%dT%H:%M:%SZ','now','-{days} days')")
+}
+
+fn ids(v: &[i64]) -> String {
+    v.iter()
+        .map(|i| format!("#{i}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+impl Store {
+    /// Runs every check. `repo` is the worktree to read branches from
+    /// (`None`: branch checks are skipped).
+    pub fn verify(&mut self, repo: Option<&Path>, opts: VerifyOptions) -> Result<Vec<Finding>> {
+        let mut out = Vec::new();
+        let mut push = |severity, check, message: String, fixed| {
+            out.push(Finding {
+                severity,
+                check,
+                message,
+                fixed,
+            });
+        };
+
+        // ---- SQLite integrity
+        let pragma = if opts.full {
+            "integrity_check"
+        } else {
+            "quick_check"
+        };
+        let problems: Vec<String> = self
+            .connection()
+            .prepare(&format!("PRAGMA {pragma}"))?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        if problems != ["ok"] {
+            push(
+                Severity::Error,
+                "integrity",
+                format!(
+                    "{pragma}: {}; restore a backup (nomd backup --list)",
+                    problems.join("; ")
+                ),
+                false,
+            );
+        }
+        let fk: i64 = self.connection().query_row(
+            "SELECT count(*) FROM pragma_foreign_key_check",
+            [],
+            |r| r.get(0),
+        )?;
+        if fk > 0 {
+            push(
+                Severity::Error,
+                "foreign keys",
+                format!("{fk} row(s) point to rows that do not exist"),
+                false,
+            );
+        }
+
+        // ---- search index
+        let mut index_broken = Vec::new();
+        for table in ["items_fts", "rules_fts"] {
+            let r = self.connection().execute(
+                &format!("INSERT INTO {table}({table}, rank) VALUES ('integrity-check', 1)"),
+                [],
+            );
+            if r.is_err() {
+                index_broken.push(table);
+            }
+        }
+        let stale = self.stale_search_rows()?;
+        if !index_broken.is_empty() || stale > 0 {
+            let fixed = opts.fix && self.reindex().is_ok();
+            let mut what = Vec::new();
+            if !index_broken.is_empty() {
+                what.push(format!("{} out of sync", index_broken.join(" and ")));
+            }
+            if stale > 0 {
+                what.push(format!("{stale} row(s) with outdated search columns"));
+            }
+            push(
+                Severity::Warning,
+                "search index",
+                format!("{}; nomd reindex rebuilds it", what.join(", ")),
+                fixed,
+            );
+        }
+
+        // ---- cycles (the core refuses them; this catches outside edits)
+        let blocks: Vec<i64> = self
+            .connection()
+            .prepare(
+                "WITH RECURSIVE r(start, id) AS (
+                     SELECT src_id, dst_id FROM links WHERE kind = 'blocks'
+                     UNION
+                     SELECT r.start, l.dst_id FROM r
+                       JOIN links l ON l.src_id = r.id AND l.kind = 'blocks')
+                 SELECT DISTINCT start FROM r WHERE start = id ORDER BY start",
+            )?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        if !blocks.is_empty() {
+            push(
+                Severity::Error,
+                "cycles",
+                format!("items in a blocks cycle: {}", ids(&blocks)),
+                false,
+            );
+        }
+        let parents: Vec<i64> = self
+            .connection()
+            .prepare(
+                "WITH RECURSIVE up(start, id) AS (
+                     SELECT id, parent_id FROM items WHERE parent_id IS NOT NULL
+                     UNION
+                     SELECT up.start, i.parent_id FROM up
+                       JOIN items i ON i.id = up.id WHERE i.parent_id IS NOT NULL)
+                 SELECT DISTINCT start FROM up WHERE start = id ORDER BY start",
+            )?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        if !parents.is_empty() {
+            push(
+                Severity::Error,
+                "cycles",
+                format!("items that are their own ancestor: {}", ids(&parents)),
+                false,
+            );
+        }
+
+        // ---- work that went quiet
+        let quiet: Vec<i64> = self
+            .connection()
+            .prepare(&format!(
+                "SELECT id FROM items WHERE status = 'in_progress' AND updated_at < {}
+                 ORDER BY id",
+                ago(STALE_IN_PROGRESS_DAYS)
+            ))?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        if !quiet.is_empty() {
+            push(
+                Severity::Warning,
+                "stale work",
+                format!(
+                    "in progress with no change for {STALE_IN_PROGRESS_DAYS}+ days: {}",
+                    ids(&quiet)
+                ),
+                false,
+            );
+        }
+
+        // ---- sessions left open
+        let current = self.actor().session_id;
+        let open: Vec<i64> = self
+            .connection()
+            .prepare(&format!(
+                "SELECT id FROM sessions WHERE ended_at IS NULL AND started_at < {}
+                   AND id IS NOT ?1 ORDER BY id",
+                ago(OPEN_SESSION_DAYS)
+            ))?
+            .query_map([current], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        if !open.is_empty() {
+            let fixed = opts.fix && open.iter().all(|&id| self.close_session(id, None).is_ok());
+            push(
+                Severity::Info,
+                "sessions",
+                format!(
+                    "{} session(s) never ended (no SessionEnd): {}",
+                    open.len(),
+                    open.iter()
+                        .map(|i| i.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                fixed,
+            );
+        }
+
+        // ---- claims
+        let orphan: Vec<(i64, String)> = self
+            .connection()
+            .prepare(
+                "SELECT i.id, i.claimed_by FROM items i JOIN sessions s
+                    ON i.claimed_by = 'session-' || s.id
+                 WHERE s.ended_at IS NOT NULL ORDER BY i.id",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        if !orphan.is_empty() {
+            let mut fixed = opts.fix;
+            if opts.fix {
+                for (id, holder) in &orphan {
+                    fixed &= self.release(*id, Some(holder)).is_ok();
+                }
+            }
+            let list: Vec<i64> = orphan.iter().map(|o| o.0).collect();
+            push(
+                Severity::Warning,
+                "claims",
+                format!("claimed by sessions that ended: {}", ids(&list)),
+                fixed,
+            );
+        }
+        let old: Vec<(i64, String)> = self
+            .connection()
+            .prepare(&format!(
+                "SELECT id, claimed_by FROM items WHERE claimed_at < {} ORDER BY id",
+                ago(STALE_CLAIM_DAYS)
+            ))?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let old: Vec<_> = old
+            .into_iter()
+            .filter(|(id, _)| !orphan.iter().any(|o| o.0 == *id))
+            .collect();
+        if !old.is_empty() {
+            let list: Vec<String> = old.iter().map(|(i, h)| format!("#{i} ({h})")).collect();
+            push(
+                Severity::Warning,
+                "claims",
+                format!(
+                    "claimed for {STALE_CLAIM_DAYS}+ days: {}; release with nomd release",
+                    list.join(", ")
+                ),
+                false,
+            );
+        }
+
+        // ---- branches
+        if let Some(repo) = repo {
+            for (b, verdict) in self.review_branches(repo)? {
+                match verdict {
+                    Verdict::Merged { commit } => {
+                        let fixed = opts.fix && self.merge_branch(&b.name).is_ok();
+                        push(
+                            Severity::Info,
+                            "branches",
+                            format!(
+                                "{} is merged into the base (at {})",
+                                b.name,
+                                &commit[..commit.len().min(10)]
+                            ),
+                            fixed,
+                        );
+                    }
+                    Verdict::Pending => {}
+                    Verdict::Gone { .. } => push(
+                        Severity::Warning,
+                        "branches",
+                        format!(
+                            "{} is gone and not contained in the base: squash-merged or \
+                             abandoned? Ask, then run nomd branch merged {0} or \
+                             nomd branch discard {0}",
+                            b.name
+                        ),
+                        false,
+                    ),
+                }
+            }
+        }
+        let late: Vec<String> = self
+            .connection()
+            .prepare(
+                "SELECT DISTINCT b.name FROM branches b JOIN events e ON e.branch = b.name
+                  WHERE b.state <> 'active' AND e.at > b.resolved_at
+                    AND e.reverted_at IS NULL AND e.target_type <> 'branch'
+                  ORDER BY b.name",
+            )?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for name in late {
+            push(
+                Severity::Warning,
+                "branches",
+                format!("{name} got writes after it was resolved"),
+                false,
+            );
+        }
+
+        if opts.fix {
+            self.connection().execute_batch("PRAGMA optimize")?;
+        }
+        out.sort_by_key(|f| f.severity);
+        Ok(out)
+    }
+
+    /// Rows whose `search_*` columns differ from what the current
+    /// normalization gives.
+    fn stale_search_rows(&self) -> Result<usize> {
+        let conn = self.connection();
+        let mut n = 0;
+        let mut stmt = conn.prepare("SELECT title, body, search_title, search_body FROM items")?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let (title, body): (String, Option<String>) = (r.get(0)?, r.get(1)?);
+            let (st, sb): (String, Option<String>) = (r.get(2)?, r.get(3)?);
+            if st != search_text(&title) || sb != body.as_deref().map(search_text) {
+                n += 1;
+            }
+        }
+        let mut stmt = conn.prepare("SELECT text, search_text FROM rules")?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let (text, st): (String, String) = (r.get(0)?, r.get(1)?);
+            if st != search_text(&text) {
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The orphan-claims query builds holder names as `'session-' || id`.
+    #[test]
+    fn holder_format_matches_the_query() {
+        assert_eq!(crate::session_holder(7), "session-7");
+    }
+}

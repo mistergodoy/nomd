@@ -1,0 +1,655 @@
+//! Resolving branches (docs/DESIGN.md §5).
+//!
+//! Writes made on a branch other than the base are pending until the branch
+//! is resolved:
+//! - **merged**: they become definitive; nothing else changes;
+//! - **discarded**: the work is reverted. Items created on the branch as
+//!   `task`/`debt` become `discarded`; status, claims and archiving go back
+//!   to what they were before the branch touched them, on every item; the
+//!   other fields go back on `task`/`debt` items; links are undone. What is
+//!   knowledge (notes, decisions, bugs, rules, `permanent` items) is kept
+//!   and listed for review. A field changed elsewhere after the branch
+//!   touched it is a conflict: reported, never overwritten. References and
+//!   tags are kept.
+//!
+//! Reverting never deletes: the undo writes its own events, and the
+//! branch's events get `reverted_at`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::model::{Item, Kind, LinkKind, Status};
+use crate::search::search_text;
+use crate::store::{NOW, Writer, blocks_cycle, get_item};
+use crate::{Error, Result, Store, git};
+
+/// A non-base branch known to the database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchInfo {
+    pub name: String,
+    pub worktree: Option<String>,
+    /// `active`, `merged` or `discarded`.
+    pub state: String,
+    pub start_commit: Option<String>,
+    pub created_at: String,
+    pub resolved_at: Option<String>,
+    /// Events written on the branch and not reverted.
+    pub events: i64,
+}
+
+/// One field going back to its value before the branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldChange {
+    pub item: i64,
+    pub field: String,
+    pub from: Option<String>,
+    pub to: Option<String>,
+}
+
+/// A link put back as it was: removed if the branch created it, created
+/// again if the branch removed it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkChange {
+    pub src: i64,
+    pub kind: LinkKind,
+    pub dst: i64,
+    pub recreate: bool,
+}
+
+/// What discarding a branch does. `nomd branch discard` shows it before
+/// applying.
+#[derive(Debug, Clone, Default)]
+pub struct DiscardPlan {
+    pub branch: String,
+    /// Created on the branch as task/debt: become `discarded`.
+    pub discard: Vec<Item>,
+    pub restore: Vec<FieldChange>,
+    pub links: Vec<LinkChange>,
+    /// Created on the branch, kept: notes, decisions, bugs, `permanent`.
+    pub kept_items: Vec<Item>,
+    /// Rules created on the branch, kept: `(id, text)`.
+    pub kept_rules: Vec<(i64, String)>,
+    /// What cannot be reverted without overwriting someone else's change.
+    pub conflicts: Vec<String>,
+    /// Events each action reverts, to mark when it is applied.
+    item_events: BTreeMap<i64, Vec<i64>>,
+    link_events: Vec<(LinkChange, Vec<i64>)>,
+    /// Events already at their pre-branch value (nothing to do).
+    noop_events: Vec<i64>,
+}
+
+impl DiscardPlan {
+    pub fn is_empty(&self) -> bool {
+        self.discard.is_empty()
+            && self.restore.is_empty()
+            && self.links.is_empty()
+            && self.kept_items.is_empty()
+            && self.kept_rules.is_empty()
+            && self.conflicts.is_empty()
+    }
+}
+
+/// What the repository says about an active branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    /// Its last known commit moved past where tracking started and is
+    /// contained in the base: merged.
+    Merged { commit: String },
+    /// The branch exists and is not merged: still pending (maybe an open PR).
+    Pending,
+    /// The branch is gone and not contained in the base. Maybe a squash
+    /// merge, maybe abandoned: only a person can tell.
+    Gone { last_commit: Option<String> },
+}
+
+#[derive(Debug, Clone)]
+struct Ev {
+    id: i64,
+    target_type: String,
+    target_id: String,
+    action: String,
+    field: Option<String>,
+    old: Option<String>,
+    new: Option<String>,
+}
+
+/// Status, blocking reason, claim and archiving: workflow, reverted on any
+/// item. The other fields are content, reverted only on task/debt.
+fn is_workflow(field: &str) -> bool {
+    matches!(
+        field,
+        "status" | "blocked_reason" | "claimed_by" | "archived"
+    )
+}
+
+fn is_work(item: &Item) -> bool {
+    matches!(item.kind, Kind::Task | Kind::Debt) && !item.permanent
+}
+
+fn flag(b: bool) -> String {
+    if b { "1" } else { "0" }.to_owned()
+}
+
+/// Current value of an item field, encoded as events encode it.
+fn field_value(i: &Item, field: &str) -> Option<String> {
+    match field {
+        "kind" => Some(i.kind.as_str().to_owned()),
+        "title" => Some(i.title.clone()),
+        "body" => i.body.clone(),
+        "priority" => Some(i.priority.to_string()),
+        "parent_id" => i.parent_id.map(|p| p.to_string()),
+        "permanent" => Some(flag(i.permanent)),
+        "status" => Some(i.status.as_str().to_owned()),
+        "blocked_reason" => i.blocked_reason.clone(),
+        "claimed_by" => i.claimed_by.clone(),
+        "archived" => Some(flag(i.archived)),
+        _ => None,
+    }
+}
+
+fn parse_link(id: &str) -> Option<(i64, i64, LinkKind)> {
+    let mut parts = id.splitn(3, ':');
+    let src = parts.next()?.parse().ok()?;
+    let dst = parts.next()?.parse().ok()?;
+    let kind = parts.next()?.parse().ok()?;
+    Some((src, dst, kind))
+}
+
+fn link_exists(conn: &Connection, l: &LinkChange) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM links WHERE src_id = ?1 AND dst_id = ?2 AND kind = ?3)",
+        params![l.src, l.dst, l.kind],
+        |r| r.get(0),
+    )?)
+}
+
+/// Is there an unreverted event on the same target (and field) after
+/// `after`, written somewhere other than `branch`?
+fn touched_elsewhere(
+    conn: &Connection,
+    branch: &str,
+    target_type: &str,
+    target_id: &str,
+    field: Option<&str>,
+    after: i64,
+) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM events
+                         WHERE target_type = ?1 AND target_id = ?2
+                           AND (?3 IS NULL OR field IS ?3)
+                           AND id > ?4 AND reverted_at IS NULL
+                           AND branch IS NOT ?5)",
+        params![target_type, target_id, field, after, branch],
+        |r| r.get(0),
+    )?)
+}
+
+fn plan(conn: &Connection, branch: &str) -> Result<DiscardPlan> {
+    let mut stmt = conn.prepare(
+        "SELECT id, target_type, target_id, action, field, old_value, new_value
+           FROM events WHERE branch = ?1 AND reverted_at IS NULL ORDER BY id",
+    )?;
+    let events = stmt
+        .query_map([branch], |r| {
+            Ok(Ev {
+                id: r.get(0)?,
+                target_type: r.get(1)?,
+                target_id: r.get(2)?,
+                action: r.get(3)?,
+                field: r.get(4)?,
+                old: r.get(5)?,
+                new: r.get(6)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut p = DiscardPlan {
+        branch: branch.to_owned(),
+        ..DiscardPlan::default()
+    };
+
+    // ---- items
+    let mut by_item: BTreeMap<i64, Vec<&Ev>> = BTreeMap::new();
+    for e in events.iter().filter(|e| e.target_type == "item") {
+        if let Ok(id) = e.target_id.parse() {
+            by_item.entry(id).or_default().push(e);
+        }
+    }
+    for (&id, evs) in &by_item {
+        let item = get_item(conn, id)?;
+        let created = evs.iter().find(|e| e.action == "create");
+
+        if let Some(c) = created {
+            if is_work(&item) {
+                if touched_elsewhere(conn, branch, "item", &c.target_id, None, c.id)? {
+                    p.conflicts.push(format!(
+                        "#{id} \"{}\" was created on {branch} and then changed elsewhere: \
+                         not discarded",
+                        item.title
+                    ));
+                } else if item.status == Status::Discarded {
+                    p.noop_events.extend(evs.iter().map(|e| e.id));
+                } else {
+                    p.item_events.insert(id, evs.iter().map(|e| e.id).collect());
+                    p.discard.push(item);
+                }
+                continue;
+            }
+            p.kept_items.push(item.clone());
+        }
+
+        let mut fields: BTreeMap<&str, Vec<&Ev>> = BTreeMap::new();
+        for e in evs.iter().filter(|e| e.action == "update") {
+            if let Some(f) = e.field.as_deref() {
+                fields.entry(f).or_default().push(e);
+            }
+        }
+        for (field, fevs) in fields {
+            if !is_workflow(field) && !is_work(&item) {
+                continue; // knowledge: kept
+            }
+            let first = fevs[0];
+            let last = fevs[fevs.len() - 1];
+            let current = field_value(&item, field);
+            let ids: Vec<i64> = fevs.iter().map(|e| e.id).collect();
+            if touched_elsewhere(
+                conn,
+                branch,
+                "item",
+                &first.target_id,
+                Some(field),
+                first.id,
+            )? || current != last.new
+            {
+                p.conflicts.push(format!(
+                    "#{id} {field}: changed elsewhere after {branch} (now {}); kept",
+                    current.as_deref().unwrap_or("-")
+                ));
+                continue;
+            }
+            if first.old == current {
+                p.noop_events.extend(ids);
+                continue;
+            }
+            p.restore.push(FieldChange {
+                item: id,
+                field: field.to_owned(),
+                from: current,
+                to: first.old.clone(),
+            });
+            p.item_events.entry(id).or_default().extend(ids);
+        }
+    }
+    // Children before parents: closing a parent with open children fails.
+    p.discard.sort_by_key(|i| std::cmp::Reverse(i.id));
+
+    // ---- links
+    let mut by_link: BTreeMap<&str, Vec<&Ev>> = BTreeMap::new();
+    for e in events.iter().filter(|e| e.target_type == "link") {
+        by_link.entry(&e.target_id).or_default().push(e);
+    }
+    for (lid, levs) in by_link {
+        let Some((src, dst, kind)) = parse_link(lid) else {
+            continue;
+        };
+        let change = LinkChange {
+            src,
+            kind,
+            dst,
+            recreate: levs[0].action == "delete",
+        };
+        let ids: Vec<i64> = levs.iter().map(|e| e.id).collect();
+        if touched_elsewhere(conn, branch, "link", lid, None, levs[0].id)? {
+            p.conflicts.push(format!(
+                "link #{src} {kind} #{dst}: changed elsewhere after {branch}; kept"
+            ));
+            continue;
+        }
+        if link_exists(conn, &change)? == change.recreate {
+            p.noop_events.extend(ids);
+            continue;
+        }
+        p.links.push(change.clone());
+        p.link_events.push((change, ids));
+    }
+
+    // ---- rules: knowledge, kept
+    for e in events
+        .iter()
+        .filter(|e| e.target_type == "rule" && e.action == "create")
+    {
+        if let Ok(id) = e.target_id.parse() {
+            p.kept_rules.push((id, e.new.clone().unwrap_or_default()));
+        }
+    }
+    Ok(p)
+}
+
+/// Writes the restored fields of one item in a single UPDATE, keeping
+/// the derived columns (closed_at, claimed_at, search_*) consistent.
+fn restore_item(w: &Writer<'_>, id: i64, changes: &[&FieldChange]) -> Result<()> {
+    let cur = get_item(w.conn, id)?;
+    let mut next = cur.clone();
+    for c in changes {
+        let to = c.to.as_deref();
+        let bad = || Error::invalid(format!("#{id} {}: cannot restore {to:?}", c.field));
+        match c.field.as_str() {
+            "kind" => next.kind = to.ok_or_else(bad)?.parse()?,
+            "title" => next.title = to.ok_or_else(bad)?.to_owned(),
+            "body" => next.body = to.map(str::to_owned),
+            "priority" => next.priority = to.ok_or_else(bad)?.parse().map_err(|_| bad())?,
+            "parent_id" => {
+                next.parent_id = to.map(str::parse).transpose().map_err(|_| bad())?;
+            }
+            "permanent" => next.permanent = to == Some("1"),
+            "status" => next.status = to.ok_or_else(bad)?.parse()?,
+            "blocked_reason" => next.blocked_reason = to.map(str::to_owned),
+            "claimed_by" => next.claimed_by = to.map(str::to_owned),
+            "archived" => next.archived = to == Some("1"),
+            _ => return Err(bad()),
+        }
+    }
+    if let Some(parent) = next.parent_id
+        && next.parent_id != cur.parent_id
+    {
+        get_item(w.conn, parent)?;
+    }
+    let closed_at = match (cur.status.is_closed(), next.status.is_closed()) {
+        (true, true) => "closed_at",
+        (false, true) => NOW,
+        (_, false) => "NULL",
+    };
+    let claimed_at = match (&cur.claimed_by, &next.claimed_by) {
+        (_, None) => "NULL",
+        (Some(a), Some(b)) if a == b => "claimed_at",
+        _ => NOW,
+    };
+    w.conn.execute(
+        &format!(
+            "UPDATE items SET kind = ?1, title = ?2, body = ?3, priority = ?4, parent_id = ?5,
+                    permanent = ?6, status = ?7, blocked_reason = ?8, claimed_by = ?9,
+                    archived = ?10, search_title = ?11, search_body = ?12,
+                    closed_at = {closed_at}, claimed_at = {claimed_at}, updated_at = {NOW}
+              WHERE id = ?13"
+        ),
+        params![
+            next.kind,
+            next.title,
+            next.body,
+            next.priority,
+            next.parent_id,
+            next.permanent,
+            next.status,
+            next.blocked_reason,
+            next.claimed_by,
+            next.archived,
+            search_text(&next.title),
+            next.body.as_deref().map(search_text),
+            id
+        ],
+    )?;
+    for c in changes {
+        w.event(
+            "item",
+            &id.to_string(),
+            "update",
+            Some(&c.field),
+            c.from.as_deref(),
+            c.to.as_deref(),
+        )?;
+    }
+    Ok(())
+}
+
+fn discard_item(w: &Writer<'_>, item: &Item) -> Result<()> {
+    let closed_at = if item.status.is_closed() {
+        "closed_at"
+    } else {
+        NOW
+    };
+    w.conn.execute(
+        &format!(
+            "UPDATE items SET status = 'discarded', blocked_reason = NULL, claimed_by = NULL,
+                    claimed_at = NULL, closed_at = {closed_at}, updated_at = {NOW}
+              WHERE id = ?1"
+        ),
+        [item.id],
+    )?;
+    let sid = item.id.to_string();
+    w.event(
+        "item",
+        &sid,
+        "update",
+        Some("status"),
+        Some(item.status.as_str()),
+        Some("discarded"),
+    )?;
+    if let Some(r) = &item.blocked_reason {
+        w.event(
+            "item",
+            &sid,
+            "update",
+            Some("blocked_reason"),
+            Some(r),
+            None,
+        )?;
+    }
+    if let Some(c) = &item.claimed_by {
+        w.event("item", &sid, "update", Some("claimed_by"), Some(c), None)?;
+    }
+    Ok(())
+}
+
+fn restore_link(w: &Writer<'_>, l: &LinkChange) -> Result<()> {
+    let lid = crate::store::link_id(l.src, l.kind, l.dst);
+    if l.recreate {
+        if l.kind == LinkKind::Blocks && blocks_cycle(w.conn, l.src, l.dst)? {
+            return Err(Error::invalid("would close a blocks cycle"));
+        }
+        w.conn.execute(
+            "INSERT INTO links(src_id, dst_id, kind) VALUES (?1, ?2, ?3)",
+            params![l.src, l.dst, l.kind],
+        )?;
+        w.event("link", &lid, "create", None, None, None)
+    } else {
+        w.conn.execute(
+            "DELETE FROM links WHERE src_id = ?1 AND dst_id = ?2 AND kind = ?3",
+            params![l.src, l.dst, l.kind],
+        )?;
+        w.event("link", &lid, "delete", None, None, None)
+    }
+}
+
+/// Runs `f` inside a savepoint: on error its writes are undone and the
+/// error is returned, the transaction goes on.
+fn savepoint(w: &Writer<'_>, f: impl FnOnce() -> Result<()>) -> Result<()> {
+    w.conn.execute_batch("SAVEPOINT nomd_step")?;
+    match f() {
+        Ok(()) => {
+            w.conn.execute_batch("RELEASE nomd_step")?;
+            Ok(())
+        }
+        Err(e) => {
+            w.conn
+                .execute_batch("ROLLBACK TO nomd_step; RELEASE nomd_step")?;
+            Err(e)
+        }
+    }
+}
+
+fn resolve(w: &Writer<'_>, name: &str, state: &str) -> Result<()> {
+    w.conn.execute(
+        &format!("UPDATE branches SET state = ?1, resolved_at = {NOW} WHERE name = ?2"),
+        params![state, name],
+    )?;
+    w.event(
+        "branch",
+        name,
+        "update",
+        Some("state"),
+        Some("active"),
+        Some(state),
+    )
+}
+
+fn mark_reverted(w: &Writer<'_>, ids: &[i64]) -> Result<()> {
+    let mut stmt = w.conn.prepare(&format!(
+        "UPDATE events SET reverted_at = {NOW} WHERE id = ?1 AND reverted_at IS NULL"
+    ))?;
+    for id in ids {
+        stmt.execute([id])?;
+    }
+    Ok(())
+}
+
+impl Store {
+    pub fn list_branches(&self) -> Result<Vec<BranchInfo>> {
+        let mut stmt = self.connection().prepare(
+            "SELECT b.name, b.worktree, b.state, b.start_commit, b.created_at, b.resolved_at,
+                    (SELECT count(*) FROM events e
+                      WHERE e.branch = b.name AND e.reverted_at IS NULL)
+               FROM branches b ORDER BY b.state = 'active' DESC, b.created_at, b.name",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(BranchInfo {
+                name: r.get(0)?,
+                worktree: r.get(1)?,
+                state: r.get(2)?,
+                start_commit: r.get(3)?,
+                created_at: r.get(4)?,
+                resolved_at: r.get(5)?,
+                events: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn active_branch(&self, name: &str) -> Result<()> {
+        if self.base_branch() == Some(name) {
+            return Err(Error::invalid(format!("{name} is the base branch")));
+        }
+        let state: Option<String> = self
+            .connection()
+            .query_row("SELECT state FROM branches WHERE name = ?1", [name], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        match state.as_deref() {
+            None => Err(Error::invalid(format!(
+                "branch {name} has no writes in the database"
+            ))),
+            Some("active") => Ok(()),
+            Some(s) => Err(Error::invalid(format!("branch {name} is already {s}"))),
+        }
+    }
+
+    /// The branch was merged: its writes become definitive.
+    pub fn merge_branch(&mut self, name: &str) -> Result<()> {
+        self.active_branch(name)?;
+        self.write_with(false, |w| resolve(w, name, "merged"))
+    }
+
+    /// What discarding `name` would do (nothing is written).
+    pub fn discard_plan(&self, name: &str) -> Result<DiscardPlan> {
+        self.active_branch(name)?;
+        plan(self.connection(), name)
+    }
+
+    /// Discards the branch: reverts its work (see the module docs). Returns
+    /// what was done; steps that failed are added to `conflicts`.
+    pub fn discard_branch(&mut self, name: &str) -> Result<DiscardPlan> {
+        self.active_branch(name)?;
+        self.write_with(false, |w| {
+            let mut p = plan(w.conn, name)?;
+            let mut failed: BTreeSet<i64> = BTreeSet::new();
+
+            for item in &p.discard {
+                if let Err(e) = savepoint(w, || discard_item(w, item)) {
+                    p.conflicts.push(format!(
+                        "#{} \"{}\": not discarded: {e}",
+                        item.id, item.title
+                    ));
+                    failed.insert(item.id);
+                }
+            }
+            let mut by_item: BTreeMap<i64, Vec<&FieldChange>> = BTreeMap::new();
+            for c in &p.restore {
+                if !failed.contains(&c.item) {
+                    by_item.entry(c.item).or_default().push(c);
+                }
+            }
+            for (id, changes) in by_item {
+                if let Err(e) = savepoint(w, || restore_item(w, id, &changes)) {
+                    p.conflicts.push(format!("#{id}: not restored: {e}"));
+                    failed.insert(id);
+                }
+            }
+            for (id, ids) in &p.item_events {
+                if !failed.contains(id) {
+                    mark_reverted(w, ids)?;
+                }
+            }
+            let mut link_failed = Vec::new();
+            for (l, ids) in &p.link_events {
+                match savepoint(w, || restore_link(w, l)) {
+                    Ok(()) => mark_reverted(w, ids)?,
+                    Err(e) => link_failed.push(format!(
+                        "link #{} {} #{}: not restored: {e}",
+                        l.src, l.kind, l.dst
+                    )),
+                }
+            }
+            p.conflicts.extend(link_failed);
+            mark_reverted(w, &p.noop_events)?;
+
+            resolve(w, name, "discarded")?;
+            Ok(p)
+        })
+    }
+
+    /// Looks at the repository in `dir` for each active branch.
+    pub fn review_branches(&self, dir: &Path) -> Result<Vec<(BranchInfo, Verdict)>> {
+        let Some(base) = self.base_branch() else {
+            return Ok(Vec::new());
+        };
+        let bases: Vec<String> = [base.to_owned(), format!("origin/{base}")]
+            .into_iter()
+            .filter_map(|b| git::commit_of(dir, &b))
+            .collect();
+        let mut out = Vec::new();
+        for b in self
+            .list_branches()?
+            .into_iter()
+            .filter(|b| b.state == "active")
+        {
+            let tip = git::commit_of(dir, &format!("refs/heads/{}", b.name));
+            let exists = tip.is_some();
+            let last = match tip {
+                Some(t) => Some(t),
+                None => self
+                    .connection()
+                    .query_row(
+                        "SELECT commit_hash FROM sessions
+                          WHERE branch = ?1 AND commit_hash IS NOT NULL
+                          ORDER BY id DESC LIMIT 1",
+                        [&b.name],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?,
+            };
+            let merged = last.as_ref().filter(|c| {
+                Some(c.as_str()) != b.start_commit.as_deref()
+                    && bases.iter().any(|base| git::is_ancestor(dir, c, base))
+            });
+            let verdict = match (merged, exists) {
+                (Some(c), _) => Verdict::Merged { commit: c.clone() },
+                (None, true) => Verdict::Pending,
+                (None, false) => Verdict::Gone { last_commit: last },
+            };
+            out.push((b, verdict));
+        }
+        Ok(out)
+    }
+}

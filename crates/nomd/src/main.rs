@@ -1,5 +1,6 @@
 //! `nomd`: command-line interface and MCP server.
 
+mod admin;
 mod hook;
 mod mcp;
 
@@ -120,9 +121,64 @@ enum Command {
         #[arg(long)]
         budget: Option<usize>,
     },
+    /// Release an item's claim (whoever holds it).
+    Release { id: i64 },
+    /// Check integrity, invariants and branches to resolve.
+    Verify {
+        /// Make the safe repairs (search index, sessions never ended,
+        /// claims of ended sessions, merged branches).
+        #[arg(long)]
+        fix: bool,
+        /// `quick_check` instead of the full `integrity_check`.
+        #[arg(long)]
+        quick: bool,
+    },
+    /// Branches with pending writes: list, mark merged, discard.
+    Branch {
+        #[command(subcommand)]
+        command: BranchCommand,
+    },
+    /// Consistent copy of the database into backups/ next to it.
+    Backup {
+        /// Show the existing backups instead.
+        #[arg(long)]
+        list: bool,
+        /// How many manual backups to keep.
+        #[arg(long, default_value_t = 10)]
+        keep: usize,
+    },
+    /// The whole database as deterministic text (for reading and diffs).
+    Export {
+        /// Write to this file instead of stdout.
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+    },
+    /// Import TODO/HANDOFF/NOTES/CLAUDE.md-style files (dry run by default).
+    ImportMd {
+        /// Markdown files, or directories (their *.md files).
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        /// Write to the database (without it, only shows what would be imported).
+        #[arg(long)]
+        apply: bool,
+    },
     /// Claude Code hook entry point; reads the event JSON on stdin.
     #[command(hide = true)]
     Hook { event: hook::Event },
+}
+
+#[derive(Subcommand)]
+enum BranchCommand {
+    /// Branches known to the database and what the repository says.
+    Ls,
+    /// The branch was merged: its writes become definitive.
+    Merged { name: String },
+    /// Revert the branch's work (shows the plan; --yes applies it).
+    Discard {
+        name: String,
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -151,6 +207,10 @@ enum RuleCommand {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    // Humans read local time; the hooks and the MCP server keep UTC.
+    if !matches!(cli.command, Command::Hook { .. } | Command::Mcp) {
+        render::set_time_format(admin::local_time);
+    }
     if let Command::Hook { event } = cli.command {
         return hook::run(event, cli.db);
     }
@@ -302,6 +362,32 @@ fn run(cli: Cli) -> Result<()> {
                 println!("R{id} activated");
             }
         },
+        Command::Release { id } => {
+            store.release(id, None)?;
+            println!("#{id} released");
+        }
+        Command::Verify { fix, quick } => admin::verify(&mut store, &cwd, fix, quick)?,
+        Command::Branch { command } => match command {
+            BranchCommand::Ls => admin::branches(&store, &cwd)?,
+            BranchCommand::Merged { name } => {
+                store.merge_branch(&name)?;
+                println!("{name}: merged; its writes are definitive");
+            }
+            BranchCommand::Discard { name, yes } => admin::discard(&mut store, &name, yes)?,
+        },
+        Command::Backup { list, keep } => admin::backup(&store, list, keep)?,
+        Command::Export { out } => {
+            let text = nomd_core::export::export(&store)?;
+            match out {
+                Some(path) => {
+                    std::fs::write(&path, text)
+                        .with_context(|| format!("writing {}", path.display()))?;
+                    println!("exported to {}", path.display());
+                }
+                None => print!("{text}"),
+            }
+        }
+        Command::ImportMd { paths, apply } => admin::import_md(&mut store, &paths, apply)?,
         Command::Handoff => match store.last_handoff()? {
             Some(s) => print!("{}", render::handoff(&s)),
             None => println!("(no handoff recorded yet)"),
