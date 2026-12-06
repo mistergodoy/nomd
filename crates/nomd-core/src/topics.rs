@@ -34,6 +34,11 @@ use crate::search::terms;
 use crate::store::Writer;
 use crate::{Error, Result, Status, Store};
 
+/// The topic `nomd import-md` tags what it brings in with (migration 0006).
+/// It marks where an item came from, not what it is about, so the semantic
+/// judge never compares with it: any new subject would look related to
+/// "items still to sort" (#31).
+pub const IMPORTED: &str = "imported";
 /// Active topics per project: past this, merge before adding.
 pub const MAX_TOPICS: usize = 40;
 /// Tags per item.
@@ -167,6 +172,11 @@ fn shown(k: &Known) -> (String, String) {
     (k.name.clone(), d)
 }
 
+/// Whether the semantic judge compares with this topic (all but [`IMPORTED`]).
+fn judged_with(k: &Known) -> bool {
+    k.name != IMPORTED
+}
+
 fn not_run(e: String) -> String {
     format!("the semantic check did not run ({e}); only the lexical checks were made")
 }
@@ -178,6 +188,7 @@ fn ask(
     name: &str,
     description: &str,
 ) -> std::result::Result<Semantic, String> {
+    let pool: Vec<&Known> = pool.iter().copied().filter(|k| judged_with(k)).collect();
     if pool.is_empty() {
         return Ok(Semantic::default());
     }
@@ -517,7 +528,12 @@ fn check_alias_meaning(
     own_description: &str,
     others: &[&Known],
 ) -> Result<Option<String>> {
-    let mut existing: Vec<(String, String)> = others.iter().map(|k| shown(k)).collect();
+    let mut existing: Vec<(String, String)> = others
+        .iter()
+        .copied()
+        .filter(|k| judged_with(k))
+        .map(shown)
+        .collect();
     existing.push((own.to_owned(), own_description.to_owned()));
     existing.sort();
     let description = "a word proposed as another name (alias) for one of the topics above";
@@ -528,7 +544,7 @@ fn check_alias_meaning(
     let other = v
         .same_as
         .map(|n| slug(&n))
-        .and_then(|n| others.iter().find(|k| k.name == n));
+        .and_then(|n| others.iter().find(|k| k.name == n && judged_with(k)));
     match other {
         Some(k) => Err(Error::invalid(format!(
             "alias '{alias}' would be ambiguous: a semantic check judged it the topic \

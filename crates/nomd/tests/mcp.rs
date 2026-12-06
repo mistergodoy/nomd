@@ -216,10 +216,18 @@ fn full_agent_flow_over_stdio() {
     assert!(listed.starts_with("topics_version: 1"), "{listed}");
     let mut with_version = topic.clone();
     with_version["seen_version"] = json!(1);
-    let created = c.ok("create_topic", with_version);
+    // The first topic has nothing to be compared with ('imported' marks
+    // origin, not a subject), so the judge is not asked.
+    assert_eq!(c.ok("create_topic", with_version), "created topic parser");
+    // The second is, and the answer says the check did not run (judge off).
+    let created = c.ok(
+        "create_topic",
+        json!({"name": "cli", "seen_version": 2,
+               "description": "Command line flags, exit codes and terminal output"}),
+    );
     assert!(
         created.starts_with(
-            "created topic parser
+            "created topic cli
 note: the semantic check did not run"
         ),
         "{created}"

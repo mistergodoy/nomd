@@ -1,4 +1,4 @@
-use nomd_core::topics::{NewTopic, NoJudge, TopicJudge, TopicPatch, Verdict};
+use nomd_core::topics::{IMPORTED, NewTopic, NoJudge, TopicJudge, TopicPatch, Verdict};
 use nomd_core::{Actor, Error, ItemFilter, Kind, NewItem, Status, Store};
 
 fn store() -> Store {
@@ -31,6 +31,10 @@ impl TopicJudge for Fake {
         assert!(
             existing.iter().all(|(n, _)| n != name),
             "a topic is never judged against itself"
+        );
+        assert!(
+            existing.iter().all(|(n, _)| n != IMPORTED),
+            "the import marker is not a subject to compare with"
         );
         Ok(self
             .0
@@ -499,6 +503,27 @@ fn a_name_the_judge_invents_is_ignored() {
     )
     .unwrap();
     assert_eq!((r.value.as_str(), r.note), ("backup", None));
+}
+
+#[test]
+fn the_import_marker_is_left_out_of_the_semantic_check() {
+    let mut s = seeded();
+    // Fake asserts the judge never sees 'imported'; a verdict naming it
+    // anyway (same or close) counts for nothing.
+    let judge = Fake(vec![
+        same_as("backup", IMPORTED),
+        close("restauro", &[IMPORTED]),
+    ]);
+    for (name, desc) in [
+        ("backup", "Cópias do banco antes de migrar e diárias"),
+        (
+            "restauro",
+            "Recuperar o estado salvo depois de uma pane do disco",
+        ),
+    ] {
+        let r = judged(&mut s, &judge, topic(name, desc)).unwrap();
+        assert_eq!((r.value.as_str(), r.note), (name, None));
+    }
 }
 
 #[test]

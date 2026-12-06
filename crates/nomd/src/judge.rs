@@ -94,8 +94,10 @@ Proposed new topic: {name}: {desc}
 Is the proposed topic the same subject as an existing one (a synonym, a translation, or a \
 subset so close that tagging items with the existing topic would be just as right)? \
 Related-but-different subjects are NOT the same.
+An existing topic is close only if the same item could reasonably be tagged with either one; \
+being parts of the same software project is not enough. Most proposals have no close topic.
 Answer with JSON only, no prose: {\"same_as\": \"<existing name>\" or null, \"close\": \
-[<existing names that are related but different>]}";
+[<existing names that are close but different>]}";
 
 impl TopicJudge for Claude {
     fn judge(

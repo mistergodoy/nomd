@@ -79,6 +79,8 @@ Apelido não pode ser igual nem próximo de outro assunto (seria ambíguo), nem 
 - Embeddings locais foram medidos e reprovados para isso: o potion-multilingual e o multilingual-e5-small puseram o sinônimo em 1º lugar em 3 e 4 de 10 casos.
 - A consulta roda fora da transação de escrita. A escrita confere de novo o `topics_version` e refaz a checagem pela grafia.
 - O apelido vai ao juiz com todos os assuntos, o dono incluído, sem dizer de qual assunto é. Quando se diz, o modelo tende a concordar.
+- O assunto `imported` (`topics::IMPORTED`) não vai ao juiz: diz de onde o item veio, não do que ele trata, e "itens por conferir" parece parente de qualquer assunto novo. As checagens pela grafia continuam valendo para ele.
+- "Próximo" só quando o mesmo item poderia levar qualquer um dos dois assuntos; fazer parte do mesmo projeto não basta. Sem essa regra no prompt, o Haiku apontava quase todo assunto novo como próximo de dois ou três outros, e o `distinct_from` virava texto de praxe.
 - Sem juiz (`NOMD_JUDGE=off`, `claude` fora do PATH, erro ou 60 s sem resposta), valem só as checagens pela grafia, e a resposta da ferramenta traz uma nota dizendo isso. `NOMD_JUDGE_CMD` e `NOMD_JUDGE_MODEL` trocam o programa e o modelo.
 
 **Jev como alternativa** (`NOMD_JUDGE=jev`, `crates/nomd/src/judge/jev.rs`). O Jev, da TypeSafe AI, é um modelo de decisão: em vez de texto, devolve uma escolha com probabilidades. O juiz faz uma única chamada à API System One (`POST https://api.typesafe.ai/v1/systemone`, chave em `TYPESAFE_API_KEY`, modelo `jev-latest` por padrão, `NOMD_JUDGE_URL` troca o endereço). Nessa chamada vão os assuntos no `state` e duas espécies de pergunta:

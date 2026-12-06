@@ -381,7 +381,7 @@ impl Store {
                     new.body = body.clone();
                     new.parent_id = parent.and_then(|p| ids[p]);
                     new.refs = vec![(RefKind::File, source.to_owned())];
-                    new.tags = vec!["imported".to_owned()];
+                    new.tags = vec![crate::topics::IMPORTED.to_owned()];
                     // A parent closed in the database refuses open children.
                     if let Some(p) = new.parent_id
                         && self.get_item(p)?.status.is_closed()
