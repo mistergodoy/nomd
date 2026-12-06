@@ -238,6 +238,11 @@ pub struct Session {
     pub branch: Option<String>,
     pub worktree: Option<String>,
     pub commit_hash: Option<String>,
+    /// When the handoff stopped being pending: a session that received it
+    /// recorded its own, or it was closed by hand.
+    pub taken_over_at: Option<String>,
+    /// The session that took it over (`None` when closed outside one).
+    pub taken_over_by: Option<i64>,
 }
 
 #[derive(Debug, Clone)]

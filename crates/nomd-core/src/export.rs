@@ -20,6 +20,13 @@ pub fn export(store: &Store) -> Result<String> {
         let _ = writeln!(out, "\nbase branch: {base}");
     }
 
+    // ---- brief
+    if let Some(brief) = store.brief()? {
+        out.push_str("\n## Project brief\n\n");
+        out.push_str(&brief);
+        out.push('\n');
+    }
+
     // ---- rules
     out.push_str("\n## Rules\n\n");
     let mut rules = store.list_rules(true)?;
@@ -121,7 +128,8 @@ pub fn export(store: &Store) -> Result<String> {
     // ---- handoffs
     out.push_str("\n## Sessions\n");
     let mut stmt = conn.prepare(
-        "SELECT id, started_at, ended_at, branch, commit_hash, summary, next_step
+        "SELECT id, started_at, ended_at, branch, commit_hash, summary, next_step,
+                taken_over_at, taken_over_by
            FROM sessions WHERE summary IS NOT NULL ORDER BY id",
     )?;
     let sessions = stmt
@@ -134,13 +142,15 @@ pub fn export(store: &Store) -> Result<String> {
                 r.get::<_, Option<String>>(4)?,
                 r.get::<_, String>(5)?,
                 r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<i64>>(8)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if sessions.is_empty() {
         out.push_str("\n(none)\n");
     }
-    for (id, started, ended, branch, commit, summary, next) in sessions {
+    for (id, started, ended, branch, commit, summary, next, taken_at, taken_by) in sessions {
         let mut head = format!("\n### Session {id} — {started}");
         if let Some(e) = ended {
             let _ = write!(head, " to {e}");
@@ -155,6 +165,15 @@ pub fn export(store: &Store) -> Result<String> {
         let _ = writeln!(out, "done: {summary}");
         if let Some(n) = next {
             let _ = writeln!(out, "next: {n}");
+        }
+        match (taken_at, taken_by) {
+            (Some(at), Some(by)) => {
+                let _ = writeln!(out, "taken over by session {by} ({at})");
+            }
+            (Some(at), None) => {
+                let _ = writeln!(out, "closed ({at})");
+            }
+            _ => out.push_str("pending\n"),
         }
     }
 

@@ -128,8 +128,9 @@ enum Command {
         #[command(subcommand)]
         command: TopicCommand,
     },
-    /// Show the latest session handoff; with --summary and --next, record
-    /// this session's (what the MCP tool record_session does).
+    /// Show the handoffs not taken over yet; with --summary and --next,
+    /// record this session's (what the MCP tool record_session does), which
+    /// takes over the ones it received.
     Handoff {
         /// What this session did, decided and left unfinished.
         #[arg(long, requires = "next")]
@@ -137,6 +138,23 @@ enum Command {
         /// The concrete next step for whoever continues.
         #[arg(long, requires = "summary")]
         next: Option<String>,
+        /// Close the pending handoff of this session (its next step is done
+        /// or dropped).
+        #[arg(long, value_name = "SESSION", conflicts_with = "summary")]
+        close: Option<i64>,
+    },
+    /// Show the project brief (read at the start of every session), or
+    /// replace it.
+    Brief {
+        /// The new brief.
+        #[arg(long, conflicts_with_all = ["file", "clear"])]
+        set: Option<String>,
+        /// Read the new brief from this file.
+        #[arg(long, conflicts_with = "clear")]
+        file: Option<PathBuf>,
+        /// Remove the brief.
+        #[arg(long)]
+        clear: bool,
     },
     /// Run the MCP server on stdio (for `claude mcp add nomd -- nomd mcp`).
     Mcp,
@@ -588,14 +606,60 @@ fn run(cli: Cli) -> Result<()> {
         Command::Handoff {
             summary: Some(summary),
             next: Some(next),
+            ..
         } => {
             let id = store.record_session(&summary, &next)?;
             println!("session {id} recorded");
         }
-        Command::Handoff { .. } => match store.last_handoff()? {
-            Some(s) => print!("{}", render::handoff(&s)),
-            None => println!("(no handoff recorded yet)"),
-        },
+        Command::Handoff {
+            close: Some(id), ..
+        } => {
+            store.close_handoff(id)?;
+            println!("handoff of session {id} closed");
+        }
+        Command::Handoff { .. } => {
+            let pending = store.pending_handoffs()?;
+            if pending.is_empty() {
+                println!("(no pending handoff)");
+            }
+            for (n, s) in pending.iter().enumerate() {
+                if n > 0 {
+                    println!();
+                }
+                print!("{}", render::handoff(s));
+            }
+            // Inside a session: recording its own takes these over.
+            store.record_handoffs_read(&pending.iter().map(|s| s.id).collect::<Vec<_>>())?;
+        }
+        Command::Brief { set, file, clear } => {
+            let text = match (set, file) {
+                (Some(t), _) => Some(t),
+                (None, Some(f)) => Some(
+                    std::fs::read_to_string(&f)
+                        .with_context(|| format!("reading {}", f.display()))?,
+                ),
+                (None, None) if clear => Some(String::new()),
+                (None, None) => None,
+            };
+            match text {
+                Some(t) => {
+                    let what = if t.trim().is_empty() {
+                        "cleared"
+                    } else {
+                        "updated"
+                    };
+                    if store.set_brief(&t)? {
+                        println!("brief {what}");
+                    } else {
+                        println!("brief unchanged");
+                    }
+                }
+                None => match store.brief()? {
+                    Some(b) => println!("{b}"),
+                    None => println!("(no brief yet: nomd brief --set TEXT or --file PATH)"),
+                },
+            }
+        }
     }
     Ok(())
 }

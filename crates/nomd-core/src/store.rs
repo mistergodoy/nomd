@@ -23,6 +23,9 @@ pub(crate) const ITEM_COLUMNS: &str = "i.id, i.kind, i.title, i.body, i.status, 
 
 const ORDER: &str = "ORDER BY i.priority, i.created_at, i.id";
 
+/// The brief is read at the start of every session (~700 tokens at most).
+pub const BRIEF_MAX_CHARS: usize = 2000;
+
 /// Who is writing: recorded on every event.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Actor {
@@ -777,6 +780,28 @@ impl Writer<'_> {
         Ok(())
     }
 
+    /// Marks a pending handoff as taken over by session `by` (`None`:
+    /// closed outside a session).
+    pub(crate) fn take_over(&self, id: i64, by: Option<i64>) -> Result<()> {
+        let at: String = self
+            .conn
+            .query_row(&format!("SELECT {NOW}"), [], |r| r.get(0))?;
+        self.conn.execute(
+            "UPDATE sessions SET taken_over_at = ?1, taken_over_by = ?2
+              WHERE id = ?3 AND taken_over_at IS NULL",
+            params![at, by, id],
+        )?;
+        let by = by.map(|b| b.to_string());
+        self.event(
+            "session",
+            &id.to_string(),
+            "update",
+            Some("taken_over"),
+            None,
+            Some(by.as_deref().unwrap_or("closed")),
+        )
+    }
+
     /// Releases every claim held by `holder`.
     pub(crate) fn release_claims(&self, holder: &str) -> Result<()> {
         let claimed: Vec<i64> = self
@@ -1023,7 +1048,7 @@ fn flag(b: bool) -> &'static str {
 const RULE_COLUMNS: &str = "id, scope, text, active, always, origin_branch, created_at, updated_at";
 
 const SESSION_COLUMNS: &str = "id, external_id, started_at, ended_at, summary, next_step, \
-    branch, worktree, commit_hash";
+    branch, worktree, commit_hash, taken_over_at, taken_over_by";
 
 fn rule_from_row(r: &Row<'_>) -> rusqlite::Result<Rule> {
     Ok(Rule {
@@ -1049,6 +1074,8 @@ fn session_from_row(r: &Row<'_>) -> rusqlite::Result<Session> {
         branch: r.get(6)?,
         worktree: r.get(7)?,
         commit_hash: r.get(8)?,
+        taken_over_at: r.get(9)?,
+        taken_over_by: r.get(10)?,
     })
 }
 
@@ -1301,12 +1328,110 @@ impl Store {
                     Some(next_step),
                 )?;
             }
+            // The pending handoffs this session received are carried on by
+            // the one it just recorded.
+            let received: Vec<i64> = w
+                .conn
+                .prepare(
+                    "SELECT s.id FROM sessions s
+                      WHERE s.id <> ?1 AND s.summary IS NOT NULL AND s.taken_over_at IS NULL
+                        AND EXISTS (SELECT 1 FROM injections j
+                                     WHERE j.session_id = ?1 AND j.target_type = 'session'
+                                       AND j.target_id = s.id)
+                      ORDER BY s.id",
+                )?
+                .query_map([id], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            for other in received {
+                w.take_over(other, Some(id))?;
+            }
             w.conn.execute(
                 "UPDATE sessions SET handoff_event = (SELECT max(id) FROM events) WHERE id = ?1",
                 [id],
             )?;
             Ok(id)
         })
+    }
+
+    /// Handoffs not taken over yet, newest first: what the start of a
+    /// session shows.
+    pub fn pending_handoffs(&self) -> Result<Vec<Session>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {SESSION_COLUMNS} FROM sessions
+              WHERE summary IS NOT NULL AND taken_over_at IS NULL ORDER BY id DESC"
+        ))?;
+        let rows = stmt.query_map([], session_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Closes a pending handoff by hand (its next step was done or dropped),
+    /// on behalf of the current session, if any.
+    pub fn close_handoff(&mut self, id: i64) -> Result<()> {
+        let s = self
+            .get_session(id)?
+            .filter(|s| s.summary.is_some())
+            .ok_or_else(|| Error::invalid(format!("session {id} left no handoff")))?;
+        if s.taken_over_at.is_some() {
+            let by = s
+                .taken_over_by
+                .map(|b| format!(" by session {b}"))
+                .unwrap_or_default();
+            return Err(Error::invalid(format!(
+                "the handoff of session {id} was already taken over{by}"
+            )));
+        }
+        let by = self.actor.session_id;
+        self.write(|w| w.take_over(id, by))
+    }
+
+    /// The project brief: what the project is, shown first at the start of
+    /// every session.
+    pub fn brief(&self) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = 'brief'", [], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
+
+    /// Replaces the brief (an empty text clears it). Returns `false` when
+    /// nothing changed.
+    pub fn set_brief(&mut self, text: &str) -> Result<bool> {
+        let text = text.trim();
+        let chars = text.chars().count();
+        if chars > BRIEF_MAX_CHARS {
+            return Err(Error::invalid(format!(
+                "the brief has {chars} characters, more than {BRIEF_MAX_CHARS}: it is read at the \
+                 start of every session. Keep what the project is, its stack and where things \
+                 are; move details into notes, decisions or rules"
+            )));
+        }
+        let old = self.brief()?;
+        let new = (!text.is_empty()).then_some(text);
+        if old.as_deref() == new {
+            return Ok(false);
+        }
+        self.write(|w| {
+            match new {
+                Some(t) => w.conn.execute(
+                    "INSERT INTO meta(key, value) VALUES ('brief', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    [t],
+                )?,
+                None => w.conn.execute("DELETE FROM meta WHERE key = 'brief'", [])?,
+            };
+            let action = if old.is_none() { "create" } else { "update" };
+            w.event(
+                "project",
+                "brief",
+                action,
+                Some("brief"),
+                old.as_deref(),
+                new,
+            )
+        })?;
+        Ok(true)
     }
 
     pub fn get_session(&self, id: i64) -> Result<Option<Session>> {
@@ -1355,6 +1480,24 @@ impl Store {
                          (SELECT context_epoch FROM sessions WHERE id = ?1))",
                 params![sid, item_id],
             )?;
+        }
+        Ok(())
+    }
+
+    /// The session read these handoffs outside the start context (`ready`,
+    /// `nomd handoff`): recording its own will take them over, as if they
+    /// had been injected. Telemetry; the metrics count items only.
+    /// No-op without a session.
+    pub fn record_handoffs_read(&mut self, ids: &[i64]) -> Result<()> {
+        if let Some(sid) = self.actor.session_id {
+            for id in ids.iter().filter(|id| **id != sid) {
+                self.conn.execute(
+                    "INSERT INTO injections(session_id, origin, target_type, target_id, epoch)
+                     VALUES (?1, 'pulled', 'session', ?2,
+                             (SELECT context_epoch FROM sessions WHERE id = ?1))",
+                    params![sid, id],
+                )?;
+            }
         }
         Ok(())
     }

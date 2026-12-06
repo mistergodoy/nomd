@@ -140,6 +140,7 @@ fn full_agent_flow_over_stdio() {
         names,
         [
             "claim",
+            "close_handoff",
             "create_item",
             "create_rule",
             "create_topic",
@@ -151,6 +152,7 @@ fn full_agent_flow_over_stdio() {
             "ready",
             "record_session",
             "search",
+            "set_brief",
             "set_rule_active",
             "set_status",
             "show",
@@ -288,8 +290,20 @@ note: the semantic check did not run"
         }),
     );
     c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    assert_eq!(
+        c.ok(
+            "set_brief",
+            json!({"text": "A parser for config files. Rust."})
+        ),
+        "brief updated"
+    );
     let ready = c.ok("ready", json!({}));
-    assert!(ready.starts_with("last handoff:\nsession 1"), "{ready}");
+    assert!(
+        ready.starts_with(
+            "project:\nA parser for config files. Rust.\n\npending handoffs:\nsession 1"
+        ),
+        "{ready}"
+    );
     assert!(
         ready.contains("done: Parser started") && ready.contains("next: Finish #1"),
         "{ready}"
@@ -298,12 +312,33 @@ note: the semantic check did not run"
         c.refused("claim", json!({"id": 1}))
             .contains("claimed by session-1")
     );
+    // Read through ready: recording this session's handoff takes it over.
+    c.ok(
+        "record_session",
+        json!({"summary": "Brief written", "next_step": "Finish #1"}),
+    );
+    let ready = c.ok("ready", json!({}));
+    assert!(
+        ready.contains("session 2") && !ready.contains("session 1 "),
+        "{ready}"
+    );
+    assert!(
+        c.refused("close_handoff", json!({"id": 1}))
+            .contains("already taken over by session 2")
+    );
+    assert_eq!(
+        c.ok("close_handoff", json!({"session": "2"})),
+        "handoff of session 2 closed"
+    );
+    assert!(!c.ok("ready", json!({})).contains("pending handoffs"));
     c.close();
 
     // What the server wrote is in the database.
     let s = Store::open(&db, Actor::default()).unwrap();
-    let h = s.last_handoff().unwrap().unwrap();
-    assert_eq!(h.summary.as_deref(), Some("Parser started"));
+    let h = s.handoffs(5).unwrap();
+    assert_eq!(h[1].summary.as_deref(), Some("Parser started"));
+    assert_eq!(h[1].taken_over_by, Some(2));
+    assert!(s.pending_handoffs().unwrap().is_empty());
     let events_with_session: i64 = s
         .connection()
         .query_row(
@@ -316,7 +351,8 @@ note: the semantic check did not run"
     let pulls: i64 = s
         .connection()
         .query_row(
-            "SELECT count(*) FROM injections WHERE origin = 'pulled' AND target_id = 1",
+            "SELECT count(*) FROM injections
+              WHERE origin = 'pulled' AND target_type = 'item' AND target_id = 1",
             [],
             |r| r.get(0),
         )

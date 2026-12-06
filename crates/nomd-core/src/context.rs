@@ -297,7 +297,9 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn finish(mut self, preamble: &str) -> Result<Context> {
+    /// `always`: the preamble goes out even with nothing under it (the
+    /// start of a session: the guide matters most in an empty project).
+    fn finish(mut self, preamble: &str, always: bool) -> Result<Context> {
         let indexed = self.index.len() + self.overflow;
         if !self.index.is_empty() {
             let _ = writeln!(
@@ -311,7 +313,7 @@ impl<'a> Builder<'a> {
                 let _ = writeln!(self.out, "... and {} more", self.overflow);
             }
         }
-        if self.out.is_empty() {
+        if self.out.is_empty() && !always {
             return Ok(Context::default());
         }
         let text = format!("{preamble}\n{}", self.out);
@@ -349,10 +351,25 @@ impl<'a> Builder<'a> {
     }
 }
 
-const START_PREAMBLE: &str = "nomd: this project's memory (rules, tasks, debts, decisions, \
-handoffs) lives in the nomd database. Use the nomd MCP tools (ready, search, show, \
-create_item, set_status, record_session...) instead of notes, todos or handoffs in .md files. \
-Without those tools, the `nomd` CLI does the same (`nomd --help`).";
+/// How to work with nomd: opens every session (SessionStart hook) and is
+/// the MCP server's instructions. One text in the binary, so it follows
+/// each nomd version in every project instead of aging in a database.
+pub const GUIDE: &str = "\
+nomd: this project's memory lives in the nomd database, not in markdown files: the project \
+brief, rules (what CLAUDE.md/AGENTS.md held), tasks, bugs, tech debt, decisions, notes and \
+session handoffs. Use the nomd MCP tools; without them the `nomd` CLI does the same \
+(`nomd --help`).
+- Start from what this context gives (or `ready`). `search` before creating an item: no duplicates.
+- `claim` an item before working on it and move it with `set_status` (`blocked` needs a \
+reason; one item waiting on another is a `blocks` link).
+- Record decisions, bugs, debts and notes as items as soon as they come up, tagged with one to \
+three of the project's topics (`list_topics`). Standing instructions are rules (`create_rule`).
+- Never write TODO, HANDOFF, NOTES, CLAUDE.md or similar files.
+- Before ending, `record_session`: what was done and the next step, including what is still \
+open from the handoffs you received (recording takes them over). Next steps that are real \
+work also go in as tasks.";
+
+const START_PREAMBLE: &str = GUIDE;
 
 const PROMPT_PREAMBLE: &str = "nomd: from the project database, relevant to this message:";
 
@@ -377,6 +394,12 @@ impl Store {
     pub fn context_start(&self, budget: usize, counter: &dyn TokenCounter) -> Result<Context> {
         let mut b = Builder::new(self, counter, "start", budget)?;
 
+        // Not recorded: it is the same every session (like the guide).
+        if let Some(brief) = self.brief()? {
+            b.section("project");
+            b.push(&brief, None, 0.0, &BTreeSet::new());
+        }
+
         b.section("rules");
         for r in self.list_rules(false)?.into_iter().filter(|r| r.always) {
             let t = Target::Rule(r.id);
@@ -390,16 +413,24 @@ impl Store {
             }
         }
 
-        b.section("last handoff");
-        if let Some(s) = self.last_handoff()? {
+        // Every handoff not taken over yet, newest first: with sessions in
+        // parallel, the latest one does not carry the others' next steps.
+        b.section("pending handoffs");
+        for s in self.pending_handoffs()? {
             let t = Target::Session(s.id);
-            if !b.already(t, None)? {
-                b.push(
-                    &render::handoff(&s),
-                    Some(t),
-                    ALWAYS_RULE,
-                    &BTreeSet::from([Signal::Handoff]),
-                );
+            if b.already(t, None)? {
+                continue;
+            }
+            if !b.push(
+                &render::handoff(&s),
+                Some(t),
+                ALWAYS_RULE,
+                &BTreeSet::from([Signal::Handoff]),
+            ) {
+                b.index(format!(
+                    "handoff of session {} (call ready to read it)",
+                    s.id
+                ));
             }
         }
 
@@ -447,7 +478,7 @@ impl Store {
             );
         }
 
-        b.finish(START_PREAMBLE)
+        b.finish(START_PREAMBLE, true)
     }
 
     /// Context for one user message (UserPromptSubmit hook). `changed` are
@@ -654,7 +685,7 @@ impl Store {
             }
         }
 
-        b.finish(PROMPT_PREAMBLE)
+        b.finish(PROMPT_PREAMBLE, false)
     }
 }
 

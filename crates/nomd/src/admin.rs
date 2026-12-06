@@ -220,8 +220,9 @@ pub fn import_md(store: &mut Store, paths: &[PathBuf], apply: bool) -> Result<()
         print!("{}", describe(&entries));
         if apply {
             let r = store.import_entries(&source, &entries)?;
+            let brief = if r.brief { ", the brief" } else { "" };
             println!(
-                "  imported: {} item(s), {} rule(s), {} handoff(s); {} already there",
+                "  imported: {} item(s), {} rule(s), {} handoff(s){brief}; {} already there",
                 r.items, r.rules, r.handoffs, r.skipped
             );
         }

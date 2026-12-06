@@ -26,4 +26,4 @@ pub use model::{
     Event, Item, ItemDetail, ItemFilter, ItemPatch, Kind, LinkInfo, LinkKind, NewItem, RefKind,
     Rule, SearchHit, Session, Status,
 };
-pub use store::{Actor, Store, session_holder};
+pub use store::{Actor, BRIEF_MAX_CHARS, Store, session_holder};

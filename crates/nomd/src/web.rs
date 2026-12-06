@@ -314,6 +314,22 @@ fn start(store: &Store) -> Res {
     let tags = store.tags_by_item()?;
     let mut c = String::new();
 
+    c.push_str("<section><h2>Project</h2>");
+    match store.brief()? {
+        Some(b) => {
+            let _ = write!(
+                c,
+                "<article class=\"card brief\"><div class=\"body\">{}</div></article>",
+                text(&b)
+            );
+        }
+        None => c.push_str(
+            "<p class=\"empty\">No project brief yet: <code>nomd brief --set \"…\"</code> \
+             or the MCP tool <code>set_brief</code>.</p>",
+        ),
+    }
+    c.push_str("</section>");
+
     c.push_str("<section><h2>Always-on rules</h2>");
     let always: Vec<Rule> = store
         .list_rules(false)?
@@ -328,10 +344,17 @@ fn start(store: &Store) -> Res {
     }
     c.push_str("<p class=\"more\"><a href=\"/rules\">All rules →</a></p></section>");
 
-    c.push_str("<section><h2>Last handoff</h2>");
-    match store.last_handoff()? {
-        Some(s) => c.push_str(&session_card(&s, true)),
-        None => c.push_str("<p class=\"empty\">No handoff recorded yet.</p>"),
+    let pending = store.pending_handoffs()?;
+    let _ = write!(
+        c,
+        "<section><h2>Pending handoffs <span class=\"count\">{}</span></h2>",
+        pending.len()
+    );
+    if pending.is_empty() {
+        c.push_str("<p class=\"empty\">No pending handoff.</p>");
+    }
+    for s in &pending {
+        c.push_str(&session_card(s));
     }
     c.push_str("<p class=\"more\"><a href=\"/handoff\">Earlier sessions →</a></p></section>");
 
@@ -372,8 +395,8 @@ fn start(store: &Store) -> Res {
         store,
         "Start",
         "start",
-        "What an agent gets when a session starts: the always-on rules, the last \
-         handoff, the work in progress and what is ready.",
+        "What an agent gets when a session starts: the project brief, the always-on \
+         rules, the pending handoffs, the work in progress and what is ready.",
         &c,
     ))
 }
@@ -454,17 +477,40 @@ fn handoff(store: &Store, q: &Query) -> Res {
         "<label>Show <input type=\"number\" name=\"limit\" min=\"1\" value=\"{limit}\"> sessions</label>\
          <button>Apply</button> <a href=\"/handoff\">Clear</a></form>"
     );
-    let shown: Vec<&Session> = sessions
+    let on_branch = |s: &&Session| branch.is_none_or(|b| s.branch.as_deref() == Some(b));
+    // Every pending one, whatever the limit: they are what comes next.
+    let pending = store.pending_handoffs()?;
+    let pending: Vec<&Session> = pending.iter().filter(on_branch).collect();
+    let _ = write!(
+        c,
+        "<section><h2>Pending <span class=\"count\">{}</span></h2>\
+         <p class=\"note\">Given at the start of every session until a session that received \
+         them records its own handoff, or they are closed (<code>nomd handoff --close N</code>).</p>",
+        pending.len()
+    );
+    if pending.is_empty() {
+        c.push_str("<p class=\"empty\">No pending handoff.</p>");
+    }
+    for s in pending {
+        c.push_str(&session_card(s));
+    }
+    let taken: Vec<&Session> = sessions
         .iter()
-        .filter(|s| branch.is_none_or(|b| s.branch.as_deref() == Some(b)))
+        .filter(on_branch)
+        .filter(|s| s.taken_over_at.is_some())
         .collect();
-    if shown.is_empty() {
-        c.push_str("<p class=\"empty\">No handoff recorded.</p>");
+    let _ = write!(
+        c,
+        "</section><section><h2>Taken over <span class=\"count\">{}</span></h2>",
+        taken.len()
+    );
+    if taken.is_empty() {
+        c.push_str("<p class=\"empty\">None among the sessions shown.</p>");
     }
-    let latest = sessions.first().map(|s| s.id);
-    for s in shown {
-        c.push_str(&session_card(s, Some(s.id) == latest));
+    for s in taken {
+        c.push_str(&session_card(s));
     }
+    c.push_str("</section>");
     Ok(layout(
         store,
         "Handoff",
@@ -873,7 +919,13 @@ fn item(store: &Store, id: i64) -> Res {
     c.push_str(&event_table(&d.events));
     c.push_str("</section>");
 
-    Ok(layout(store, &format!("#{} {}", i.id, i.title), "", "", &c))
+    Ok(layout(
+        store,
+        &format!("#{} {}", i.id, i.title),
+        "item",
+        "",
+        &c,
+    ))
 }
 
 // ---------------------------------------------------------------- fragments
@@ -883,33 +935,45 @@ fn layout(store: &Store, title: &str, nav: &str, intro: &str, content: &str) -> 
         ("start", "/", "Start"),
         ("rules", "/rules", "Rules"),
         ("handoff", "/handoff", "Handoff"),
-        ("ready", "/ready", "Ready"),
         ("items", "/items", "Items"),
+        ("topics", "/topics", "Topics"),
+    ];
+    // Views of the items: tabs under Items, not menu entries of their own.
+    const ITEM_TABS: &[(&str, &str, &str)] = &[
+        ("items", "/items", "All"),
+        ("ready", "/ready", "Ready"),
         ("task", "/items?kind=task", "Tasks"),
         ("bug", "/items?kind=bug", "Bugs"),
         ("debt", "/items?kind=debt", "Debts"),
         ("decision", "/items?kind=decision", "Decisions"),
         ("note", "/items?kind=note", "Notes"),
-        ("topics", "/topics", "Topics"),
     ];
+    let in_items = nav == "item" || ITEM_TABS.iter().any(|(k, _, _)| *k == nav);
     let mut out = String::with_capacity(content.len() + 4096);
     let _ = write!(
         out,
-        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
-         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
-         <title>{} · nomd</title><style>{CSS}</style></head><body><header><nav>\
-         <a class=\"brand\" href=\"/\">nomd</a>",
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">         <title>{} · nomd</title><style>{CSS}</style></head><body><header><nav>         <a class=\"brand\" href=\"/\">nomd</a>",
         esc(title)
     );
     for (key, href, label) in NAV {
-        let class = if *key == nav { " class=\"active\"" } else { "" };
+        let active = *key == nav || (*key == "items" && in_items);
+        let class = if active { " class=\"active\"" } else { "" };
         let _ = write!(out, "<a href=\"{}\"{class}>{label}</a>", esc(href));
     }
     out.push_str(
         "<form method=\"get\" action=\"/items\" class=\"quick\">\
          <input type=\"search\" name=\"q\" placeholder=\"Search items\" aria-label=\"Search items\">\
-         <input type=\"hidden\" name=\"closed\" value=\"1\"></form></nav></header><main>",
+         <input type=\"hidden\" name=\"closed\" value=\"1\"></form></nav>",
     );
+    if in_items {
+        out.push_str("<nav class=\"tabs\" aria-label=\"Item views\">");
+        for (key, href, label) in ITEM_TABS {
+            let class = if *key == nav { " class=\"active\"" } else { "" };
+            let _ = write!(out, "<a href=\"{}\"{class}>{label}</a>", esc(href));
+        }
+        out.push_str("</nav>");
+    }
+    out.push_str("</header><main>");
     let _ = write!(out, "<h1>{}</h1>", esc(title));
     if !intro.is_empty() {
         let _ = write!(out, "<p class=\"intro\">{}</p>", esc(intro));
@@ -1030,10 +1094,26 @@ fn rule_card(r: &Rule) -> String {
     )
 }
 
-fn session_card(s: &Session, latest: bool) -> String {
+fn session_card(s: &Session) -> String {
+    let pending = s.taken_over_at.is_none();
     let mut head = format!("<strong>Session {}</strong>", s.id);
-    if latest {
-        head.push_str(" <span class=\"badge latest\">latest</span>");
+    match (&s.taken_over_at, s.taken_over_by) {
+        (None, _) => head.push_str(" <span class=\"badge st-in_progress\">pending</span>"),
+        (Some(at), Some(by)) => {
+            let _ = write!(
+                head,
+                " <span class=\"badge st-done\">taken over by <a href=\"#s-{by}\">session {by}</a> \
+                 {}</span>",
+                esc(&render::time(at))
+            );
+        }
+        (Some(at), None) => {
+            let _ = write!(
+                head,
+                " <span class=\"badge st-done\">closed {}</span>",
+                esc(&render::time(at))
+            );
+        }
     }
     let _ = write!(
         head,
@@ -1050,12 +1130,15 @@ fn session_card(s: &Session, latest: bool) -> String {
     if let Some(c) = &s.commit_hash {
         let _ = write!(head, " <code>{}</code>", esc(&c[..c.len().min(10)]));
     }
-    let class = if latest {
-        "card session latest"
+    let class = if pending {
+        "card session pending"
     } else {
         "card session"
     };
-    let mut out = format!("<article class=\"{class}\"><header>{head}</header>");
+    let mut out = format!(
+        "<article class=\"{class}\" id=\"s-{}\"><header>{head}</header>",
+        s.id
+    );
     if let Some(sum) = &s.summary {
         let _ = write!(out, "<h3>Done</h3><div class=\"body\">{}</div>", text(sum));
     }
@@ -1246,6 +1329,9 @@ nav{display:flex;flex-wrap:wrap;align-items:center;gap:.15rem .25rem;max-width:1
 nav a{padding:.25rem .55rem;border-radius:6px;color:var(--fg)}
 nav a.active{background:var(--soft);font-weight:600}
 nav a.brand{font-weight:700;margin-right:.5rem}
+nav.tabs{padding:0 1rem;gap:0;border-top:1px solid var(--line);flex-wrap:nowrap;overflow-x:auto;white-space:nowrap}
+nav.tabs a{border-radius:0;padding:.4rem .8rem;border-bottom:2px solid transparent;color:var(--muted)}
+nav.tabs a.active{background:none;color:var(--fg);border-bottom-color:var(--accent)}
 nav .quick{margin-left:auto}
 main{max-width:1200px;margin:0 auto;padding:1rem 1rem 3rem}
 h1{font-size:1.5rem;margin:.5rem 0 .25rem}h2{font-size:1.1rem;margin:1.5rem 0 .5rem}h3{font-size:.8rem;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);margin:.75rem 0 .25rem}
@@ -1264,7 +1350,7 @@ tr.closed td{opacity:.65}tr.reverted td{text-decoration:line-through;opacity:.6}
 .st-blocked{background:#ffe3e3;color:#a11d1d;border-color:#f5bcbc}.st-done{background:#e2f5e6;color:#1e6b31;border-color:#b9e3c3}.st-discarded{background:#eee;color:#666}
 .k-bug{color:#a11d1d}.k-debt{color:#8a4b00}.k-decision{color:#5b3cc4}.k-note{color:#2d6a6a}
 .card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:.75rem 1rem;margin:.5rem 0}
-.card header{position:static;border:0;background:none}.card.latest{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
+.card header{position:static;border:0;background:none}.card.pending{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}.badge a{color:inherit}
 .card.inactive{opacity:.6}
 .body{white-space:pre-wrap;overflow-wrap:anywhere;margin-top:.35rem}
 .old{color:var(--muted)}
@@ -1367,13 +1453,35 @@ mod tests {
     }
 
     #[test]
-    fn handoff_marks_the_latest() {
-        let s = store();
+    fn handoff_splits_pending_and_taken_over() {
+        let mut s = store();
+        let first = s.handoffs(1).unwrap()[0].id;
+        s.start_session(Some("ext-2")).unwrap();
+        let second = s.record_session("Did the second part", "Ship it").unwrap();
+        s.close_handoff(first).unwrap();
+
         let p = get(&s, "/handoff");
-        assert!(p.body.contains("card session latest"));
-        assert!(p.body.contains("Did the first part"));
+        let (pending, taken) = p.body.split_once("Taken over").unwrap();
+        assert!(pending.contains("Did the second part"));
+        assert!(!pending.contains("Did the first part"));
+        assert!(taken.contains("Did the first part"));
+        assert!(taken.contains(&format!("taken over by <a href=\"#s-{second}\">")));
+        assert!(
+            !get(&s, "/").body.contains("Did the first part"),
+            "start: pending only"
+        );
         let p = get(&s, "/handoff?branch=other");
-        assert!(!p.body.contains("Did the first part"));
+        assert!(!p.body.contains("Did the second part"));
+    }
+
+    #[test]
+    fn start_shows_the_brief_first() {
+        let mut s = store();
+        assert!(get(&s, "/").body.contains("No project brief yet"));
+        s.set_brief("A tracker for agents.\nRust, SQLite.").unwrap();
+        let body = get(&s, "/").body;
+        let brief = body.find("A tracker for agents.").unwrap();
+        assert!(brief < body.find("Answer in Portuguese").unwrap());
     }
 
     #[test]
@@ -1411,6 +1519,19 @@ mod tests {
         let s = store();
         let p = get(&s, "/items?kind=decision");
         assert!(p.body.contains("<h1>Decisions</h1>"));
+        // A view of the items: Items stays active in the menu, the kind is a tab.
+        assert!(
+            p.body
+                .contains("<a href=\"/items\" class=\"active\">Items</a>")
+        );
+        assert!(p.body.contains("<nav class=\"tabs\""));
+        assert!(
+            get(&s, "/ready")
+                .body
+                .contains("<a href=\"/ready\" class=\"active\">Ready</a>")
+        );
+        assert!(get(&s, "/item/1").body.contains("<nav class=\"tabs\""));
+        assert!(!get(&s, "/rules").body.contains("<nav class=\"tabs\""));
         assert!(
             p.body
                 .contains("href=\"/items?kind=decision\" class=\"active\"")

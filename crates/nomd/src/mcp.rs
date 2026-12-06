@@ -299,6 +299,20 @@ pub struct RecordSession {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+pub struct CloseHandoff {
+    /// The session whose handoff is done with (the number after "session").
+    #[serde(alias = "session", alias = "session_id", deserialize_with = "flex::id")]
+    id: i64,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct SetBrief {
+    /// The whole brief (replaces the current one; empty clears it): what the
+    /// project is, its stack and where things are. At most 2000 characters.
+    text: String,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
 pub struct ListRules {
     #[serde(default)]
     include_inactive: bool,
@@ -420,16 +434,26 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Start here: the last session's handoff, then the items that can be worked on now (no open blocker, no open child), most urgent first."
+        description = "Start here: the project brief, the handoffs not taken over yet, then the items that can be worked on now (no open blocker, no open child), most urgent first."
     )]
     fn ready(&self) -> ToolResult {
         self.with(false, |s| {
             let mut out = String::new();
-            if let Some(h) = s.last_handoff()? {
-                out.push_str("last handoff:\n");
-                out.push_str(&render::handoff(&h));
+            if let Some(brief) = s.brief()? {
+                out.push_str("project:\n");
+                out.push_str(&brief);
+                out.push_str("\n\n");
+            }
+            let pending = s.pending_handoffs()?;
+            if !pending.is_empty() {
+                out.push_str("pending handoffs:\n");
+                for h in &pending {
+                    out.push_str(&render::handoff(h));
+                }
                 out.push('\n');
             }
+            // Read now: recording this session's handoff takes them over.
+            s.record_handoffs_read(&pending.iter().map(|h| h.id).collect::<Vec<_>>())?;
             out.push_str("ready:\n");
             out.push_str(&render::item_list(&s.ready()?));
             Ok(out)
@@ -474,11 +498,32 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Record this session's handoff: what was done and the next step. Call before ending."
+        description = "Record this session's handoff: what was done and the next step. Call before ending. Include what is still open from the handoffs you received: recording takes them over."
     )]
     fn record_session(&self, Parameters(p): Parameters<RecordSession>) -> ToolResult {
         let id = self.with(true, |s| s.record_session(&p.summary, &p.next_step))?;
         Ok(format!("session {id} recorded"))
+    }
+
+    #[tool(
+        description = "Close a pending handoff whose next step is done or dropped, when you will not record a handoff that carries it on."
+    )]
+    fn close_handoff(&self, Parameters(p): Parameters<CloseHandoff>) -> ToolResult {
+        self.with(true, |s| s.close_handoff(p.id))?;
+        Ok(format!("handoff of session {} closed", p.id))
+    }
+
+    #[tool(
+        description = "Replace the project brief: what the project is, its stack and where things are, read at the start of every session."
+    )]
+    fn set_brief(&self, Parameters(p): Parameters<SetBrief>) -> ToolResult {
+        let changed = self.with(true, |s| s.set_brief(&p.text))?;
+        Ok(if changed {
+            "brief updated"
+        } else {
+            "brief unchanged"
+        }
+        .to_owned())
     }
 
     #[tool(description = "List the project's rules (the instructions CLAUDE.md used to hold).")]
@@ -563,12 +608,23 @@ impl Nomd {
     }
 }
 
-// The macro takes a literal only.
-#[tool_handler(
-    name = "nomd",
-    instructions = "nomd is this project's work tracker and memory: it replaces TODO, HANDOFF, NOTES and CLAUDE.md files. Never write those markdown files; record here instead. Start with `ready` (what can be done now). `search` before creating an item, to avoid duplicates. Record decisions, tech debt, bugs and notes as items as soon as they come up. Tag items only with the project's topics (`list_topics`); add a topic with `create_topic` only when none fits. `claim` an item before working on it and move it through `set_status`. Before ending, call `record_session` with what was done and the next step."
-)]
-impl ServerHandler for Nomd {}
+// The instructions are the guide that also opens every session; the
+// macro takes a literal only, so get_info is written here.
+#[tool_handler]
+impl ServerHandler for Nomd {
+    fn get_info(&self) -> rmcp::model::ServerConfig {
+        rmcp::model::ServerConfig::new(
+            rmcp::model::ServerCapabilities::builder()
+                .enable_tools()
+                .build(),
+        )
+        .with_server_info(rmcp::model::Implementation::new(
+            "nomd",
+            env!("CARGO_PKG_VERSION"),
+        ))
+        .with_instructions(nomd_core::context::GUIDE.to_string())
+    }
+}
 
 /// Serves MCP on stdin/stdout until the client disconnects. Nothing else may
 /// write to stdout while it runs.

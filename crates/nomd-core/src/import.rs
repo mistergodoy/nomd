@@ -27,13 +27,17 @@ pub enum FileClass {
     List(Kind),
     Sections(Kind),
     Handoff,
+    /// The project brief (Memory Bank's projectbrief.md).
+    Brief,
 }
 
 /// What a markdown file is, from its name.
 pub fn classify(file_name: &str) -> FileClass {
     let n = file_name.to_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| n.contains(w));
-    if has(&["claude", "agents", "rules", "conventions", "guidelines"]) {
+    if has(&["brief", "overview"]) {
+        FileClass::Brief
+    } else if has(&["claude", "agents", "rules", "conventions", "guidelines"]) {
         FileClass::Rules
     } else if has(&["handoff", "progress", "session", "status"]) {
         FileClass::Handoff
@@ -66,6 +70,9 @@ pub enum Entry {
     Handoff {
         summary: String,
         next_step: String,
+    },
+    Brief {
+        text: String,
     },
 }
 
@@ -205,6 +212,22 @@ pub fn parse(class: FileClass, stem: &str, text: &str) -> Vec<Entry> {
 
     match class {
         FileClass::List(_) => {}
+        // Too long to be read every session: kept as a note instead.
+        FileClass::Brief => {
+            if let Some(text) = clean_body(&rest) {
+                if text.chars().count() <= crate::store::BRIEF_MAX_CHARS {
+                    out.push(Entry::Brief { text });
+                } else {
+                    out.push(Entry::Item {
+                        kind: Kind::Note,
+                        title: title_and_body(stem).0,
+                        body: Some(text),
+                        done: false,
+                        parent: None,
+                    });
+                }
+            }
+        }
         FileClass::Rules => {
             let mut para: Vec<&str> = Vec::new();
             let flush = |para: &mut Vec<&str>, out: &mut Vec<Entry>| {
@@ -333,6 +356,11 @@ pub fn describe(entries: &[Entry]) -> String {
                     .collect();
                 let _ = writeln!(out, "  handoff  next: {short}");
             }
+            Entry::Brief { text } => {
+                let short: String = text.chars().take(80).collect();
+                let more = if short.len() < text.len() { "…" } else { "" };
+                let _ = writeln!(out, "  brief    {}{more}", short.replace('\n', " "));
+            }
         }
     }
     out
@@ -343,6 +371,7 @@ pub struct ImportReport {
     pub items: usize,
     pub rules: usize,
     pub handoffs: usize,
+    pub brief: bool,
     /// Already in the database.
     pub skipped: usize,
 }
@@ -426,6 +455,15 @@ impl Store {
                     self.set_session(previous);
                     report.handoffs += 1;
                 }
+                // A brief already written is not replaced.
+                Entry::Brief { text } => {
+                    if self.brief()?.is_some() {
+                        report.skipped += 1;
+                        continue;
+                    }
+                    self.set_brief(text)?;
+                    report.brief = true;
+                }
             }
         }
         // Children first: a parent with open children cannot close.
@@ -453,6 +491,41 @@ mod tests {
             FileClass::Sections(Kind::Decision)
         );
         assert_eq!(classify("MEMORY.md"), FileClass::Sections(Kind::Note));
+        assert_eq!(classify("projectbrief.md"), FileClass::Brief);
+    }
+
+    #[test]
+    fn a_brief_file_becomes_the_brief_unless_too_long() {
+        let md = "# Project\n\nA tracker for agents.\n\n- [ ] write docs\n";
+        let e = parse(FileClass::Brief, "projectbrief", md);
+        assert_eq!(
+            e[1],
+            Entry::Brief {
+                text: "# Project\n\nA tracker for agents.".into()
+            }
+        );
+        assert!(matches!(&e[0], Entry::Item { title, .. } if title == "write docs"));
+
+        let long = "x".repeat(crate::store::BRIEF_MAX_CHARS + 1);
+        let e = parse(FileClass::Brief, "projectbrief", &long);
+        assert!(matches!(
+            &e[0],
+            Entry::Item {
+                kind: Kind::Note,
+                ..
+            }
+        ));
+
+        let mut s = Store::open_in_memory(crate::Actor::default()).unwrap();
+        let entries = parse(FileClass::Brief, "projectbrief", md);
+        assert!(s.import_entries("projectbrief.md", &entries).unwrap().brief);
+        // Imported again, or over a brief already written: kept as it is.
+        let again = s.import_entries("projectbrief.md", &entries).unwrap();
+        assert!(!again.brief);
+        assert_eq!(
+            s.brief().unwrap().as_deref(),
+            Some("# Project\n\nA tracker for agents.")
+        );
     }
 
     #[test]

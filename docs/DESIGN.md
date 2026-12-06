@@ -151,16 +151,16 @@ Fonte da verdade: `crates/nomd-core/migrations/*.sql`. Resumo:
 
 | Tabela | Papel |
 |---|---|
-| `meta` | chave/valor do banco (`base_branch`) |
+| `meta` | chave/valor do banco (`base_branch`, `search_version`, `topics_version`, `brief`: o resumo do projeto) |
 | `items` | tarefas, débitos, decisões, notas, bugs (`kind`); status, prioridade 0–4, pai, arquivamento, `permanent`, `origin_branch`, claim, colunas `search_*` |
 | `links` | `blocks`, `related`, `supersedes`, `duplicates` |
 | `refs` | item → arquivo, commit, URL |
 | `tags` | assuntos de cada item (um a três) |
 | `topics`, `topic_aliases` | vocabulário de assuntos: nome, descrição, razões de distinção; apelidos |
 | `rules` | substitui o CLAUDE.md: escopo (`global`, `project`, glob de caminho), `always`, `active`; indexada no FTS |
-| `sessions` | uma linha por sessão do agente; `external_id` = `session_id` do Claude Code; resumo, próximo passo, branch, worktree, commit, fim; `context_epoch`, `context_reset_at` e `handoff_event` (seção 9.2) |
+| `sessions` | uma linha por sessão do agente; `external_id` = `session_id` do Claude Code; resumo, próximo passo, branch, worktree, commit, fim; `context_epoch`, `context_reset_at` e `handoff_event` (seção 9.2); `taken_over_at`/`taken_over_by` (handoff assumido, seção 9.2) |
 | `branches` | branches não-base, seu estado e `start_commit` (HEAD na primeira escrita) |
-| `events` | auditoria e base da reversão: alvo (tipo + id, sem FK), ação, campo, valor antigo/novo, sessão, branch, `reverted_at`. Só-anexa |
+| `events` | auditoria e base da reversão: alvo (tipo + id, sem FK; `project`/`brief` para o resumo do projeto), ação, campo, valor antigo/novo, sessão, branch, `reverted_at`. Só-anexa |
 | `injections` | telemetria de contexto: o que foi injetado, de onde (`start`, `prompt`, `pulled`), por quais sinais (`signals`), pontuação, tokens, época |
 | `items_fts`, `rules_fts` | FTS5 de conteúdo externo sobre as colunas `search_*` |
 | view `ready` | "o que dá para fazer agora": `task`/`debt`/`bug` abertos, sem bloqueador aberto, sem filho aberto |
@@ -215,7 +215,7 @@ Atenção: a memória automática do Claude Code (`~/.claude/projects/.../memory
 - **Escopo por caminho**: arquivos no diff ou citados no pedido → regras com escopo correspondente (glob via `globset`) + itens via `refs`.
 - **Texto**: BM25 sobre o pedido, em itens, regras e resumos de sessão.
 - **Grafo**: item citado traz bloqueadores e pais.
-- **Recência/estado**: último resumo e itens `in_progress` sempre entram.
+- **Recência/estado**: resumo do projeto, handoffs pendentes e itens `in_progress` sempre entram.
 - **Prioridade**: P0/P1 abertos ganham peso.
 
 ### 9.1 Busca textual
@@ -230,8 +230,8 @@ Cada palavra passa por: minúsculas → sem acento → junção de plurais → S
 - **Comparação com o PostgreSQL 18** (05/12/2026; tabela + `tsvector` + GIN + `websearch_to_tsquery`; 10 documentos e 21 consultas de vocabulário do projeto: com e sem acento, plurais, termos técnicos em inglês): `portuguese` 5/21, `unaccent`+Snowball 8/21, Hunspell pt_BR + Snowball 12/21, nomd 21/21. O Hunspell acerta a forma de dicionário em português bem escrito, mas perde quando falta acento (a palavra não está no dicionário) e em termos técnicos (bugs, commits, worktrees). Custa ~300 ms para carregar o dicionário por conexão. O conjunto de teste foi montado por nós e favorece o vocabulário deste uso.
 
 ### Orçamento
-1. Regras `always = 1`
-2. Último resumo de sessão
+1. Resumo do projeto e regras `always = 1`
+2. Handoffs pendentes
 3. Itens por pontuação até o limite (2–4 mil tokens)
 4. O que não coube: só **título + ID** (índice)
 
@@ -271,7 +271,7 @@ Implementação (`nomd stats`), por sessão, contando só itens injetados no in�
 
 **Tokens**: estimativa `caracteres / 3`, atrás do trait `TokenCounter`. Orçamento padrão: 2 500 no início, 2 000 por mensagem.
 
-**Início de sessão**, nesta ordem: preâmbulo de uma frase (a memória está no banco; use as ferramentas, não `.md`), regras `always`, último resumo de sessão, itens `in_progress` (com corpo), itens prontos P0/P1 (uma linha cada, sem registrar em `injections`: são índice, e uma mensagem sobre um deles ainda traz o corpo) e a contagem dos outros prontos.
+**Início de sessão**, nesta ordem: o guia de uso, resumo do projeto, regras `always`, handoffs pendentes, itens `in_progress` (com corpo), itens prontos P0/P1 (uma linha cada, sem registrar em `injections`: são índice, e uma mensagem sobre um deles ainda traz o corpo) e a contagem dos outros prontos.
 
 **Por mensagem**, pontuação por item:
 
@@ -294,6 +294,12 @@ Regras por mensagem: `always` (se ainda não entraram), regras com escopo de cam
 
 **Deduplicação por época**: `sessions.context_epoch` começa em 0 e avança quando a conversa perde o que foi injetado (compactação). Não se reinjeta o que já está em `injections` na sessão e época atuais, a não ser que o item ou a regra tenha mudado depois (`updated_at` posterior). O que o agente puxou com `show` também conta como já visto. E um item que a própria sessão criou na época atual, sem mudança de outra sessão depois, não lhe é injetado: o agente o escreveu, então ele já está na conversa. Uma compactação posterior à criação (`sessions.context_reset_at`) o devolve ao jogo.
 
+**Guia de uso** (`context::GUIDE`): um texto só, no binário, que abre toda sessão e é também o `instructions` do servidor MCP. Diz onde está a memória e o fluxo de trabalho (partir do contexto ou do `ready`, `search` antes de criar, `claim` e `set_status`, registrar decisões, bugs, débitos e notas na hora com os assuntos do projeto, nunca escrever `.md` de memória, `record_session` no fim levando o que ficou dos handoffs recebidos). Fica no binário, e não no banco, para acompanhar cada versão do nomd em todos os projetos; um texto copiado para o banco no `init` envelheceria a cada mudança. São ~350 tokens fixos por sessão (1 000 caracteres), e ele entra mesmo num projeto vazio, que o `nomd stats` não conta (não vão para `injections`, como o preâmbulo de antes). Sem o hook, as `instructions` do MCP fazem o mesmo papel.
+
+**Resumo do projeto** (`meta.brief`): o que o projeto é, a stack e onde está cada coisa; o `projectbrief.md` do Memory Bank. Um texto só, de até 2 000 caracteres (~700 tokens), porque é lido em toda sessão: o que passa disso vai para notas, decisões ou regras. Não é regra `always`: regra é instrução ("faça", "não faça"), e o resumo descreve. Cada mudança é evento (`project`/`brief`). Entra logo depois do guia e não é registrado em `injections` (é o mesmo em toda sessão). `set_brief` (MCP), `nomd brief` (CLI) e o `import-md` de um `projectbrief.md`/`overview.md` o gravam.
+
+**Handoffs pendentes**: antes só o último handoff entrava, e com sessões em paralelo (worktrees, sessões laterais) o mais novo escondia o próximo passo de outra sessão. Agora um handoff fica pendente até ser assumido, e o início traz todos os pendentes, do mais novo ao mais antigo (o que não cabe no orçamento vira linha de índice). Um handoff é assumido quando uma sessão que o recebeu grava o próprio: quem recebe é quem teve o handoff injetado no início ou o leu pelo `ready`/`nomd handoff` (as duas leituras ficam em `injections`, alvo `session`; as métricas contam só itens). O handoff novo deve levar o que ficou pendente dos recebidos, e o guia e a descrição de `record_session` dizem isso. Uma sessão que não recebeu um handoff (aberta antes dele) não o assume: ele continua pendente ao lado do dela. `close_handoff` (MCP) e `nomd handoff --close N` fecham à mão um handoff cujo próximo passo foi feito ou abandonado. A assunção grava `taken_over_at`, `taken_over_by` (vazio quando fechado fora de sessão) e um evento `session`/`taken_over`. A migração 0007 marcou como assumido cada handoff antigo que tinha um mais novo depois dele (até então cada sessão só recebia o último).
+
 **Resumo pendente**: `sessions.handoff_event` guarda o último evento coberto pelo resumo; o `Stop` só bloqueia se a sessão tem evento (fora os da própria sessão) depois dele.
 
 **Teste real** (05/12/2026; Claude Code 2.1 em modo `-p` com o Haiku, Windows 11, projeto de teste com `nomd init --hooks` e MCP pelo `--mcp-config`):
@@ -303,11 +309,11 @@ Regras por mensagem: `always` (se ainda não entraram), regras com escopo de cam
 
 ## 10. Servidor MCP
 
-`nomd mcp`, com `rmcp` 3.12 sobre stdio. 17 ferramentas, que chamam as mesmas operações do núcleo que a CLI e devolvem o mesmo texto (`nomd_core::render`):
+`nomd mcp`, com `rmcp` 3.12 sobre stdio. 19 ferramentas, que chamam as mesmas operações do núcleo que a CLI e devolvem o mesmo texto (`nomd_core::render`):
 
 | Ferramenta | Função |
 |---|---|
-| `ready` | **ponto de partida**: último resumo de sessão + itens prontos. Sem hooks, é o único jeito de uma sessão nova ver o resumo de sessão |
+| `ready` | **ponto de partida**: resumo do projeto, handoffs pendentes e itens prontos. Sem hooks, é o único jeito de uma sessão nova vê-los; os handoffs lidos contam como recebidos |
 | `create_item` | kind, título, corpo, prioridade, pai, arquivos, tags, `permanent` |
 | `update_item` | campos, `clear_parent`, `add_files`, `add_tags`, `remove_tags` (aplicado antes de `add_tags`) |
 | `set_status` | `blocked` exige motivo; respeita triggers |
@@ -316,7 +322,9 @@ Regras por mensagem: `always` (se ainda não entraram), regras com escopo de cam
 | `list_items` | filtro por status, kind, assunto (ou apelido) |
 | `search` | FTS da seção 9.1 |
 | `show` | item completo; registra `injections` com origem `pulled` |
-| `record_session` | resumo + próximo passo |
+| `record_session` | resumo + próximo passo; assume os handoffs pendentes que a sessão recebeu |
+| `close_handoff` | fecha à mão um handoff pendente |
+| `set_brief` | troca o resumo do projeto |
 | `list_rules` / `create_rule` / `set_rule_active` | gestão de regras |
 | `list_topics` / `create_topic` / `update_topic` / `merge_topic` | vocabulário de assuntos (seção 3) |
 
@@ -333,10 +341,11 @@ Regras por mensagem: `always` (se ainda não entraram), regras com escopo de cam
 ```
 nomd init [--hooks [--keep-auto-memory]]  # cria o banco; --hooks grava os hooks (e desliga a memória automática) em .claude/settings.local.json
 nomd add / ls / ready / show / status / link / unlink / search / reindex
+nomd brief [--set T | --file F | --clear]  # resumo do projeto
 nomd rule add|ls|on|off      # regras
 nomd topic ls|add|update|merge  # vocabulário de assuntos (add pede --seen <topics_version>)
 nomd tag <id> [--add T] [--remove T]  # troca as tags de um item; --remove aceita tag antiga que não é assunto
-nomd handoff                 # último resumo de sessão
+nomd handoff [--close N]     # handoffs pendentes; --close fecha o da sessão N
 nomd handoff --summary … --next …   # grava o desta sessão (o record_session do MCP)
 nomd context [--prompt TXT]  # mostra o contexto de início ou de uma mensagem (não registra)
 nomd hook <evento>           # entrada dos hooks: session-start|prompt|stop|session-end (JSON no stdin)
@@ -351,7 +360,7 @@ nomd import-md <arq|dir> [--apply]  # migra .md antigos para o banco (sem --appl
 nomd web [--port N]          # página local só de leitura em 127.0.0.1 (seção 14); padrão 7700, 0 = porta livre
 ```
 
-`import-md` decide pelo nome do arquivo: `CLAUDE`/`AGENTS`/`rules` → regras `always` (uma por item de lista ou parágrafo); `TODO`/`backlog`/`roadmap`, `debt`, `bug` → um item por linha de lista (`[x]` ou seção "feito/done" fecham; aninhamento vira subtarefa); `decision`/`adr` → uma decisão por seção; `HANDOFF`/`progress`/`status` → resumo de uma sessão passada (a seção "próximo passo" vira o próximo passo), que o `ready` e o início de sessão mostram; o resto → uma nota por seção. Caixas de seleção viram tarefas em qualquer arquivo. Tudo leva a tag `imported` e a referência ao arquivo; importar de novo não duplica (mesmo kind e título, mesmo texto de regra). Diretórios: só os `*.md` do nível, sem README/CHANGELOG/LICENSE/CONTRIBUTING. Os `.md` nunca são alterados.
+`import-md` decide pelo nome do arquivo: `CLAUDE`/`AGENTS`/`rules` → regras `always` (uma por item de lista ou parágrafo); `TODO`/`backlog`/`roadmap`, `debt`, `bug` → um item por linha de lista (`[x]` ou seção "feito/done" fecham; aninhamento vira subtarefa); `decision`/`adr` → uma decisão por seção; `HANDOFF`/`progress`/`status` → resumo de uma sessão passada (a seção "próximo passo" vira o próximo passo), que o `ready` e o início de sessão mostram; `brief`/`overview` (o `projectbrief.md` do Memory Bank) → o resumo do projeto, se ainda não houver um e couber no limite, senão uma nota; o resto → uma nota por seção. Caixas de seleção viram tarefas em qualquer arquivo. Tudo leva a tag `imported` e a referência ao arquivo; importar de novo não duplica (mesmo kind e título, mesmo texto de regra). Diretórios: só os `*.md` do nível, sem README/CHANGELOG/LICENSE/CONTRIBUTING. Os `.md` nunca são alterados.
 
 ## 12. Custos aceitos ao eliminar o .md
 
@@ -380,13 +389,16 @@ O banco tirou os `.md` do caminho do agente, mas a pessoa perdeu o jeito fácil 
 
 | Página | Faz o papel de | Conteúdo |
 |---|---|---|
-| `/` (Start) | o que se lia no início | regras `always`, último resumo de sessão, itens em andamento com corpo, itens bloqueados por fora, prontos |
+| `/` (Start) | o que se lia no início | resumo do projeto, regras `always`, handoffs pendentes, itens em andamento com corpo, itens bloqueados por fora, prontos |
 | `/rules` | AGENTS.md / CLAUDE.md | regras agrupadas: sempre, `project`/`global` (achadas pela busca), por caminho; inativas com a caixa marcada |
-| `/handoff` | HANDOFF.md | sessões com resumo, da mais nova para a mais antiga, a última em destaque; filtro por branch |
+| `/handoff` | HANDOFF.md | handoffs pendentes (todos) e assumidos (os das últimas sessões, com quem assumiu), do mais novo ao mais antigo; filtro por branch |
+| `/items` | o resto | todos os itens, filtrados |
 | `/ready` | TODO.md | a view `ready` |
-| `/items` | o resto | todos os itens, filtrados; atalhos por tipo (Tasks, Bugs, Debts, Decisions, Notes) são esta página com `kind` |
+| `/items?kind=…` | decisões, débitos, notas… | a lista filtrada por tipo |
 | `/item/N` | — | item completo: corpo, assuntos, referências, vínculos, filhos e o histórico de eventos (o mais novo primeiro; revertidos riscados) |
 | `/topics` | — | vocabulário de assuntos com descrição, apelidos e contagem por status (cada número leva à lista) |
+
+No menu ficam Start, Rules, Handoff, Items e Topics. Ready e os tipos (Tasks, Bugs, Debts, Decisions, Notes) são visões dos itens: aparecem como abas embaixo do menu quando se está em Items, numa página de tipo ou num item, e não como entradas soltas no menu.
 
 Filtros de `/items`: texto (a busca da seção 9.1, ordenada por relevância), tipo, status, prioridade, assunto (apelido acha o assunto), branch de origem, incluir fechados, incluir arquivados e ordem. Sem status marcado, valem os abertos, como no `nomd ls`. Os filtros são aplicados em Rust sobre a lista do núcleo, depois da busca; o banco de um projeto tem dezenas a centenas de itens, e isso evita uma segunda forma de montar consulta. `#N` em qualquer texto vira link para o item.
 
