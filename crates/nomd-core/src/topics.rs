@@ -1,0 +1,679 @@
+//! The project's vocabulary of topics (docs/DESIGN.md §3): the only values
+//! an item tag may take. Each topic has a description saying what belongs
+//! under it, so the agent picks one by reading them.
+//!
+//! Synonyms registered as different topics would split the search, so a
+//! new topic (or alias) goes through three gates:
+//!
+//! 1. **Read the list first**: the caller passes the `topics_version` it got
+//!    from [`Store::list_topics`]; any topic change since bumps it.
+//! 2. **Same name**: once normalized like the search (accents, plurals,
+//!    stem), a name equal to an existing topic, alias, kind or status is
+//!    refused outright.
+//! 3. **Close**: a name a typo away, one name containing the other, one
+//!    named in the other's description, or descriptions sharing most of
+//!    their words. Refused unless the caller says, for each close topic,
+//!    why this one is different (`distinct_from`), which is kept.
+//!
+//! The comparison is lexical: synonyms with no word in common get past it.
+//! What catches them is gate 1 (the agent has just read every description)
+//! and descriptions that list their own synonyms.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+use rusqlite::{Connection, OptionalExtension, params};
+use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::is_combining_mark;
+
+use crate::search::terms;
+use crate::store::Writer;
+use crate::{Error, Result, Status, Store};
+
+/// Active topics per project: past this, merge before adding.
+pub const MAX_TOPICS: usize = 40;
+/// Tags per item.
+pub const MAX_TAGS_PER_ITEM: usize = 3;
+/// Shortest accepted reason in `distinct_from`.
+pub const MIN_REASON_CHARS: usize = 15;
+const MIN_DESCRIPTION_CHARS: usize = 20;
+const MIN_DESCRIPTION_TERMS: usize = 3;
+/// Share of the smaller description's terms found in the other one.
+const DESCRIPTION_OVERLAP: f64 = 0.5;
+const DESCRIPTION_MIN_COMMON: usize = 3;
+
+/// Kinds and statuses, in English and Portuguese: they already have their
+/// own fields, a topic must not repeat them.
+const RESERVED: &[&str] = &[
+    "task",
+    "debt",
+    "decision",
+    "note",
+    "bug",
+    "open",
+    "in-progress",
+    "blocked",
+    "done",
+    "discarded",
+    "tarefa",
+    "debito",
+    "divida",
+    "decisao",
+    "nota",
+    "erro",
+    "defeito",
+    "aberto",
+    "andamento",
+    "bloqueado",
+    "feito",
+    "concluido",
+    "descartado",
+    "pendente",
+    "pendencia",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Topic {
+    pub name: String,
+    pub description: String,
+    pub aliases: Vec<String>,
+    /// Items tagged with it, by status (archived ones left out).
+    pub counts: BTreeMap<Status, i64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct NewTopic {
+    pub name: String,
+    pub description: String,
+    pub aliases: Vec<String>,
+    /// For each close topic the core named: why this one is different.
+    pub distinct_from: Vec<(String, String)>,
+    /// `topics_version` from the last [`Store::list_topics`].
+    pub seen_version: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TopicPatch {
+    pub description: Option<String>,
+    pub add_aliases: Vec<String>,
+    pub remove_aliases: Vec<String>,
+    /// As in [`NewTopic`], when the new description is close to another topic.
+    pub distinct_from: Vec<(String, String)>,
+    /// Required with a new description.
+    pub seen_version: Option<i64>,
+}
+
+/// Why a name or description looks like an existing topic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Closeness {
+    /// Same words once normalized: refused outright.
+    SameName,
+    /// A typo away.
+    Spelling,
+    /// One name's words contain the other's.
+    Contains,
+    /// One is named in the other's description.
+    NamedInDescription,
+    /// The descriptions share most of their words.
+    Description,
+}
+
+impl Closeness {
+    fn says(self) -> &'static str {
+        match self {
+            Closeness::SameName => "same name once accents, plurals and endings are removed",
+            Closeness::Spelling => "names a typo apart",
+            Closeness::Contains => "one name contains the other",
+            Closeness::NamedInDescription => "one is named in the other's description",
+            Closeness::Description => "descriptions share most of their words",
+        }
+    }
+}
+
+/// Lowercase, no accents, words joined by `-` (`"Busca de Contexto"` →
+/// `busca-de-contexto`).
+pub fn slug(raw: &str) -> String {
+    let folded: String = raw
+        .trim()
+        .to_lowercase()
+        .nfd()
+        .filter(|c| !is_combining_mark(*c))
+        .collect();
+    folded
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+fn check_slug(s: &str, what: &str, raw: &str) -> Result<()> {
+    let n = s.chars().count();
+    if !(2..=32).contains(&n) || !s.starts_with(|c: char| c.is_ascii_lowercase()) {
+        return Err(Error::invalid(format!(
+            "{what} {raw:?} must have 2 to 32 letters, digits or '-' and start with a letter"
+        )));
+    }
+    Ok(())
+}
+
+/// Normalized words of a name (search stems, stopwords dropped).
+fn key(slug: &str) -> Vec<String> {
+    let mut k = terms(&slug.replace('-', " "), 16);
+    k.sort();
+    k
+}
+
+fn reserved(k: &[String]) -> Option<&'static str> {
+    RESERVED.iter().copied().find(|r| key(r) == k)
+}
+
+fn levenshtein(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut cur = vec![i + 1];
+        for (j, cb) in b.iter().enumerate() {
+            let sub = prev[j] + usize::from(ca != *cb);
+            cur.push(sub.min(prev[j + 1] + 1).min(cur[j] + 1));
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+/// One existing topic as the checks see it.
+struct Known {
+    name: String,
+    description: String,
+    /// Keys of its name and aliases.
+    keys: Vec<Vec<String>>,
+    /// Slugs of its name and aliases.
+    slugs: Vec<String>,
+    /// Terms of name, aliases and description.
+    terms: BTreeSet<String>,
+}
+
+fn known(conn: &Connection) -> Result<Vec<Known>> {
+    let mut aliases: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut stmt = conn.prepare("SELECT alias, topic FROM topic_aliases ORDER BY alias")?;
+    for r in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (alias, topic) = r?;
+        aliases.entry(topic).or_default().push(alias);
+    }
+    let mut stmt = conn.prepare("SELECT name, description FROM topics ORDER BY name")?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows
+        .into_iter()
+        .map(|(name, description)| {
+            let mut slugs = vec![name.clone()];
+            slugs.extend(aliases.remove(&name).unwrap_or_default());
+            let keys = slugs.iter().map(|s| key(s)).collect();
+            let terms = description_terms(&slugs.join(" "), &description);
+            Known {
+                name,
+                description,
+                keys,
+                slugs,
+                terms,
+            }
+        })
+        .collect())
+}
+
+fn description_terms(names: &str, description: &str) -> BTreeSet<String> {
+    terms(&format!("{} {description}", names.replace('-', " ")), 64)
+        .into_iter()
+        .collect()
+}
+
+/// How close a name (and, for a topic, its description terms) is to `k`.
+fn closeness(slug: &str, desc: Option<&BTreeSet<String>>, k: &Known) -> Option<Closeness> {
+    let mine = key(slug);
+    if k.keys.contains(&mine) {
+        return Some(Closeness::SameName);
+    }
+    for other in &k.slugs {
+        let shorter = slug.len().min(other.len());
+        let limit = if shorter <= 5 { 1 } else { 2 };
+        if shorter >= 3 && levenshtein(slug, other) <= limit {
+            return Some(Closeness::Spelling);
+        }
+    }
+    let contains = |a: &[String], b: &[String]| !a.is_empty() && a.iter().all(|w| b.contains(w));
+    if k.keys
+        .iter()
+        .any(|other| contains(&mine, other) || contains(other, &mine))
+    {
+        return Some(Closeness::Contains);
+    }
+    let desc = desc?;
+    let name_in = |name: &[String], terms: &BTreeSet<String>| {
+        !name.is_empty() && name.iter().all(|w| terms.contains(w))
+    };
+    let other_desc_terms = description_terms("", &k.description);
+    if name_in(&mine, &other_desc_terms) || k.keys.iter().any(|other| name_in(other, desc)) {
+        return Some(Closeness::NamedInDescription);
+    }
+    let common = desc.intersection(&k.terms).count();
+    let smaller = desc.len().min(k.terms.len()).max(1);
+    if common >= DESCRIPTION_MIN_COMMON && common as f64 / smaller as f64 >= DESCRIPTION_OVERLAP {
+        return Some(Closeness::Description);
+    }
+    None
+}
+
+fn version(conn: &Connection) -> Result<i64> {
+    Ok(conn
+        .query_row(
+            "SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'topics_version'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0))
+}
+
+fn check_seen(conn: &Connection, seen: Option<i64>) -> Result<()> {
+    let current = version(conn)?;
+    if seen != Some(current) {
+        return Err(Error::invalid(format!(
+            "read the current topics first: call list_topics (topics_version is {current}), \
+             check that none of them already covers this subject, then retry with \
+             seen_version = {current}"
+        )));
+    }
+    Ok(())
+}
+
+fn check_description(description: &str) -> Result<String> {
+    let d = description.trim();
+    if d.chars().count() < MIN_DESCRIPTION_CHARS || terms(d, 64).len() < MIN_DESCRIPTION_TERMS {
+        return Err(Error::invalid(format!(
+            "a topic needs a description of at least {MIN_DESCRIPTION_CHARS} characters saying \
+             what belongs under it (list its synonyms too: they help catch duplicates)"
+        )));
+    }
+    Ok(d.to_owned())
+}
+
+/// Close topics without a reason in `distinct_from` → refusal. Returns the
+/// reasons to keep, one `name: reason` per line.
+fn check_close(
+    slug: &str,
+    desc: &BTreeSet<String>,
+    others: &[&Known],
+    distinct_from: &[(String, String)],
+) -> Result<Option<String>> {
+    let reasons: BTreeMap<String, &str> = distinct_from
+        .iter()
+        .map(|(t, r)| (self::slug(t), r.trim()))
+        .collect();
+    let mut same = Vec::new();
+    let mut missing = Vec::new();
+    let mut kept = Vec::new();
+    for k in others {
+        let Some(c) = closeness(slug, Some(desc), k) else {
+            continue;
+        };
+        if c == Closeness::SameName {
+            same.push(k);
+            continue;
+        }
+        match reasons.get(&k.name) {
+            Some(r) if r.chars().count() >= MIN_REASON_CHARS => {
+                kept.push(format!("{}: {r}", k.name));
+            }
+            _ => missing.push((k, c)),
+        }
+    }
+    if let Some(k) = same.first() {
+        return Err(Error::invalid(format!(
+            "'{slug}' is the topic '{}' ({}): {}. Tag with '{}'; if this word is how people \
+             call it, add it as an alias of '{}' (update_topic add_aliases).",
+            k.name,
+            k.description,
+            Closeness::SameName.says(),
+            k.name,
+            k.name
+        )));
+    }
+    if !missing.is_empty() {
+        let mut msg = format!(
+            "'{slug}' looks too close to existing topics; synonyms registered as different \
+             topics split the search. If it is the same subject, tag with the existing topic \
+             (or add '{slug}' as its alias). If it really is different, retry with \
+             distinct_from = {{topic: why it is different}} (at least {MIN_REASON_CHARS} \
+             characters) for each of these:"
+        );
+        for (k, c) in &missing {
+            let _ = write!(msg, "\n- {}: {} ({})", k.name, k.description, c.says());
+        }
+        return Err(Error::invalid(msg));
+    }
+    Ok((!kept.is_empty()).then(|| kept.join("\n")))
+}
+
+/// An alias must not be (close to) any topic but its own.
+fn check_alias(raw: &str, own: &str, all: &[Known]) -> Result<String> {
+    let a = slug(raw);
+    check_slug(&a, "alias", raw)?;
+    let k = key(&a);
+    if k.is_empty() {
+        return Err(Error::invalid(format!(
+            "alias {raw:?} has no meaningful word"
+        )));
+    }
+    if let Some(r) = reserved(&k) {
+        return Err(Error::invalid(format!(
+            "alias '{a}' repeats '{r}', a kind or status: items already have that field"
+        )));
+    }
+    for t in all {
+        if t.name == own {
+            if t.slugs.contains(&a) {
+                return Err(Error::invalid(format!(
+                    "'{a}' is already a name of '{own}'"
+                )));
+            }
+            continue;
+        }
+        if let Some(c) = closeness(&a, None, t) {
+            return Err(Error::invalid(format!(
+                "alias '{a}' would be ambiguous with topic '{}' ({}): {}",
+                t.name,
+                t.description,
+                c.says()
+            )));
+        }
+    }
+    Ok(a)
+}
+
+/// The topic a tag stands for: its name or one of its aliases. Unknown →
+/// refusal naming the nearest topics. Another spelling of the same name
+/// (plural, accents) is the topic.
+pub(crate) fn resolve_tag(conn: &Connection, raw: &str) -> Result<String> {
+    let s = slug(raw);
+    if let Some(t) = lookup(conn, &s)? {
+        return Ok(t);
+    }
+    let all = known(conn)?;
+    if let Some(k) = all
+        .iter()
+        .find(|k| closeness(&s, None, k) == Some(Closeness::SameName))
+    {
+        return Ok(k.name.clone());
+    }
+    let near: Vec<String> = all
+        .iter()
+        .filter(|k| closeness(&s, None, k).is_some())
+        .map(|k| format!("'{}' ({})", k.name, k.description))
+        .collect();
+    let mut msg = format!("'{s}' is not a topic of this project.");
+    if near.is_empty() {
+        msg.push_str(" Call list_topics and pick one; create_topic only if none fits.");
+    } else {
+        let _ = write!(msg, " Did you mean {}?", near.join(" or "));
+    }
+    Err(Error::invalid(msg))
+}
+
+/// Topic name for a name or alias, if there is one.
+pub(crate) fn lookup(conn: &Connection, slug: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT name FROM topics WHERE name = ?1
+             UNION ALL SELECT topic FROM topic_aliases WHERE alias = ?1",
+            [slug],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+impl Writer<'_> {
+    fn bump_topics(&self) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO meta(key, value) VALUES ('topics_version', '1')
+             ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1",
+            [],
+        )?;
+        Ok(())
+    }
+
+    fn insert_alias(&self, alias: &str, topic: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO topic_aliases(alias, topic) VALUES (?1, ?2)",
+            params![alias, topic],
+        )?;
+        self.event("topic", topic, "update", Some("alias"), None, Some(alias))
+    }
+}
+
+impl Store {
+    /// Every topic, with its aliases and item counts, and the
+    /// `topics_version` to pass back when creating one.
+    pub fn list_topics(&self) -> Result<(i64, Vec<Topic>)> {
+        let conn = self.connection();
+        let mut counts: BTreeMap<String, BTreeMap<Status, i64>> = BTreeMap::new();
+        let mut stmt = conn.prepare(
+            "SELECT t.name, i.status, count(*) FROM tags t JOIN items i ON i.id = t.item_id
+              WHERE i.archived = 0 GROUP BY 1, 2",
+        )?;
+        for r in stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Status>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })? {
+            let (name, status, n) = r?;
+            counts.entry(name).or_default().insert(status, n);
+        }
+        let topics = known(conn)?
+            .into_iter()
+            .map(|k| Topic {
+                counts: counts.remove(&k.name).unwrap_or_default(),
+                aliases: k.slugs[1..].to_vec(),
+                name: k.name,
+                description: k.description,
+            })
+            .collect();
+        Ok((version(conn)?, topics))
+    }
+
+    /// Registers a topic after the checks in the module docs. Returns its
+    /// name (as a slug).
+    pub fn create_topic(&mut self, new: NewTopic) -> Result<String> {
+        let name = slug(&new.name);
+        check_slug(&name, "topic name", &new.name)?;
+        let k = key(&name);
+        if k.is_empty() {
+            return Err(Error::invalid(format!(
+                "topic name {:?} has no meaningful word",
+                new.name
+            )));
+        }
+        if let Some(r) = reserved(&k) {
+            return Err(Error::invalid(format!(
+                "'{name}' repeats '{r}', a kind or status: items already have that field \
+                 (list_items filters by kind and status)"
+            )));
+        }
+        let description = check_description(&new.description)?;
+        self.write(|w| {
+            check_seen(w.conn, new.seen_version)?;
+            let all = known(w.conn)?;
+            if all.len() >= MAX_TOPICS {
+                return Err(Error::invalid(format!(
+                    "this project already has {MAX_TOPICS} topics: merge close ones \
+                     (merge_topic) before adding another"
+                )));
+            }
+            let desc = description_terms(&name, &description);
+            let others: Vec<&Known> = all.iter().collect();
+            let distinctions = check_close(&name, &desc, &others, &new.distinct_from)?;
+            let mut aliases = Vec::new();
+            for a in &new.aliases {
+                let a = check_alias(a, &name, &all)?;
+                if a != name && !aliases.contains(&a) {
+                    aliases.push(a);
+                }
+            }
+            w.conn.execute(
+                "INSERT INTO topics(name, description, distinctions) VALUES (?1, ?2, ?3)",
+                params![name, description, distinctions],
+            )?;
+            w.event("topic", &name, "create", None, None, Some(&description))?;
+            if let Some(d) = &distinctions {
+                w.event(
+                    "topic",
+                    &name,
+                    "update",
+                    Some("distinctions"),
+                    None,
+                    Some(d),
+                )?;
+            }
+            for a in &aliases {
+                w.insert_alias(a, &name)?;
+            }
+            w.bump_topics()?;
+            Ok(name)
+        })
+    }
+
+    /// Changes a topic's description or aliases. Returns whether anything
+    /// changed.
+    pub fn update_topic(&mut self, name: &str, patch: TopicPatch) -> Result<bool> {
+        let name = slug(name);
+        let description = patch
+            .description
+            .as_deref()
+            .map(check_description)
+            .transpose()?;
+        self.write(|w| {
+            let all = known(w.conn)?;
+            let Some(cur) = all.iter().find(|k| k.name == name) else {
+                return Err(Error::invalid(format!("no topic '{name}'")));
+            };
+            let mut changed = false;
+            if let Some(d) = description.filter(|d| *d != cur.description) {
+                check_seen(w.conn, patch.seen_version)?;
+                let desc = description_terms(&cur.slugs.join(" "), &d);
+                let others: Vec<&Known> = all.iter().filter(|k| k.name != name).collect();
+                let distinctions = check_close(&name, &desc, &others, &patch.distinct_from)?;
+                w.conn.execute(
+                    "UPDATE topics SET description = ?1,
+                            distinctions = coalesce(?2, distinctions),
+                            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
+                      WHERE name = ?3",
+                    params![d, distinctions, name],
+                )?;
+                w.event(
+                    "topic",
+                    &name,
+                    "update",
+                    Some("description"),
+                    Some(&cur.description),
+                    Some(&d),
+                )?;
+                changed = true;
+            }
+            for a in &patch.remove_aliases {
+                let a = slug(a);
+                let n = w.conn.execute(
+                    "DELETE FROM topic_aliases WHERE alias = ?1 AND topic = ?2",
+                    params![a, name],
+                )?;
+                if n == 0 {
+                    return Err(Error::invalid(format!("'{a}' is not an alias of '{name}'")));
+                }
+                w.event("topic", &name, "update", Some("alias"), Some(&a), None)?;
+                changed = true;
+            }
+            for a in &patch.add_aliases {
+                let a = check_alias(a, &name, &all)?;
+                w.insert_alias(&a, &name)?;
+                changed = true;
+            }
+            if changed {
+                w.bump_topics()?;
+            }
+            Ok(changed)
+        })
+    }
+
+    /// Merges `from` into `into`: its items get `into`, and `from` (with
+    /// its aliases) becomes an alias of `into`. Returns how many items
+    /// were retagged.
+    pub fn merge_topic(&mut self, from: &str, into: &str) -> Result<usize> {
+        let (from, into) = (slug(from), slug(into));
+        if from == into {
+            return Err(Error::invalid("merge a topic into a different one"));
+        }
+        self.write(|w| {
+            for t in [&from, &into] {
+                let exists: bool = w.conn.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM topics WHERE name = ?1)",
+                    [t],
+                    |r| r.get(0),
+                )?;
+                if !exists {
+                    return Err(Error::invalid(format!("no topic '{t}'")));
+                }
+            }
+            let items: Vec<i64> = w
+                .conn
+                .prepare("SELECT item_id FROM tags WHERE name = ?1 ORDER BY item_id")?
+                .query_map([&from], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            for id in &items {
+                w.conn.execute(
+                    "DELETE FROM tags WHERE item_id = ?1 AND name = ?2",
+                    params![id, from],
+                )?;
+                w.event(
+                    "tag",
+                    &format!("{id}:{from}"),
+                    "delete",
+                    None,
+                    Some(&from),
+                    None,
+                )?;
+                let n = w.conn.execute(
+                    "INSERT OR IGNORE INTO tags(item_id, name) VALUES (?1, ?2)",
+                    params![id, into],
+                )?;
+                if n == 1 {
+                    w.event(
+                        "tag",
+                        &format!("{id}:{into}"),
+                        "create",
+                        None,
+                        None,
+                        Some(&into),
+                    )?;
+                }
+            }
+            w.conn.execute(
+                "UPDATE topic_aliases SET topic = ?1 WHERE topic = ?2",
+                params![into, from],
+            )?;
+            w.conn
+                .execute("DELETE FROM topics WHERE name = ?1", [&from])?;
+            w.event(
+                "topic",
+                &from,
+                "delete",
+                Some("merged_into"),
+                None,
+                Some(&into),
+            )?;
+            w.insert_alias(&from, &into)?;
+            w.bump_topics()?;
+            Ok(items.len())
+        })
+    }
+}

@@ -271,6 +271,15 @@ fn archive_only_closed_and_reopen_unarchives() {
 #[test]
 fn list_filters() {
     let mut s = store();
+    let version = s.list_topics().unwrap().0;
+    s.create_topic(nomd_core::topics::NewTopic {
+        name: "parser".into(),
+        description: "Lexer, parser and syntax errors of the input".into(),
+        aliases: vec!["sintaxe".into()],
+        seen_version: Some(version),
+        ..Default::default()
+    })
+    .unwrap();
     let mut n = NewItem::new(Kind::Debt, "refactor parser");
     n.tags = vec!["parser".into()];
     n.refs = vec![(RefKind::File, "src/parser.rs".into())];
@@ -283,7 +292,7 @@ fn list_filters() {
 
     let tagged = s
         .list_items(&ItemFilter {
-            tag: Some("parser".into()),
+            tag: Some("Sintaxe".into()),
             statuses: Status::ALL.to_vec(),
             ..Default::default()
         })

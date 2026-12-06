@@ -580,7 +580,11 @@ impl Store {
             clauses.push(format!("i.kind IN ({p})"));
         }
         if let Some(tag) = &filter.tag {
-            let p = placeholders(vec![tag.trim().to_owned()], &mut values);
+            // An alias finds its topic; an unknown word, a tag from before topics.
+            let slug = crate::topics::slug(tag);
+            let tag =
+                crate::topics::lookup(&self.conn, &slug)?.unwrap_or_else(|| tag.trim().to_owned());
+            let p = placeholders(vec![tag], &mut values);
             clauses.push(format!(
                 "EXISTS (SELECT 1 FROM tags t WHERE t.item_id = i.id AND t.name = {p})"
             ));
@@ -818,11 +822,25 @@ impl Writer<'_> {
         Ok(n == 1)
     }
 
-    /// Returns whether the tag is new.
+    /// Returns whether the tag is new. A tag is a topic of the project
+    /// (or one of its aliases, stored as the topic): see `topics`.
     fn add_tag(&self, id: i64, tag: &str) -> Result<bool> {
-        let tag = tag.trim();
-        if tag.is_empty() {
+        if tag.trim().is_empty() {
             return Err(Error::invalid("tag is empty"));
+        }
+        let tag = crate::topics::resolve_tag(self.conn, tag)?;
+        let tag = tag.as_str();
+        let (has, count): (bool, i64) = self.conn.query_row(
+            "SELECT coalesce(max(name = ?2), 0), count(*) FROM tags WHERE item_id = ?1",
+            params![id, tag],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if !has && count as usize >= crate::topics::MAX_TAGS_PER_ITEM {
+            return Err(Error::invalid(format!(
+                "#{id} already has {} topics: an item is about one to {} subjects",
+                count,
+                crate::topics::MAX_TAGS_PER_ITEM
+            )));
         }
         let n = self.conn.execute(
             "INSERT OR IGNORE INTO tags(item_id, name) VALUES (?1, ?2)",

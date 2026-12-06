@@ -55,6 +55,21 @@ Diferencial pretendido: (a) eliminar o .md do projeto por completo, (b) selecion
 | Onde fica o banco | `<git-common-dir>/nomd/state.db`: fora do Git e o mesmo para todos os worktrees. Fora de repositório Git: `.nomd/state.db` |
 | Status `blocked` | Só para bloqueio externo (esperando pessoa/sistema), com `blocked_reason` obrigatório. Bloqueio entre itens é derivado de `links` |
 | Branch descartado | Trabalho do branch é revertido; conhecimento (notas, decisões, bugs, regras) é mantido por padrão (seção 5) |
+| Tags | Só assuntos do vocabulário do projeto (`topics`), que a IA pode ampliar sob regras (abaixo) |
+
+### Vocabulário de assuntos
+
+Tag livre vira bagunça: cada sessão inventa uma palavra, sinônimos separam o que é o mesmo assunto e a busca por tag perde itens. Por isso a tag de um item é um **assunto** cadastrado (`topics`): nome em forma de slug (minúsculas, sem acento, palavras unidas por `-`), descrição do que cabe nele (com os sinônimos) e apelidos (`topic_aliases`). Tag escrita com apelido, ou com outra grafia do mesmo nome (plural, acento), é gravada como o assunto. De um a três assuntos por item, no máximo 40 por projeto (passou disso, junta-se). Tipo e status não são assuntos: `task`, `bug`, `decisao`, `pendente`… já têm campo próprio e são recusados como nome.
+
+A IA cadastra assuntos (`create_topic`), mas passa por três portões no núcleo:
+
+1. **Ler a lista antes**: `list_topics` devolve um `topics_version`, e `create_topic` exige esse número (`seen_version`). Qualquer mudança no vocabulário o avança. É a prova de que a IA acabou de ler todas as descrições, e é ela quem julga sinônimos que não têm palavra em comum.
+2. **Mesmo nome**: com a normalização da busca (acento, plural, radical), um nome igual ao de um assunto, apelido, tipo ou status é recusado, sem exceção. A recusa manda usar o existente ou acrescentar a palavra como apelido.
+3. **Próximo**: nome a um erro de digitação de outro, um nome contido no outro, um citado na descrição do outro, ou descrições que dividem a maior parte das palavras. Recusado, a não ser que a chamada diga, para cada assunto próximo, por que este é diferente (`distinct_from`, 15 caracteres ou mais). As razões ficam gravadas em `topics.distinctions`.
+
+Apelido não pode ser igual nem próximo de outro assunto (seria ambíguo). `merge_topic` junta dois assuntos: os itens passam para o que fica e o nome do outro vira apelido dele. Toda mudança é evento (`target_type = 'topic'`). O `nomd verify` avisa das tags que não são assunto (as de antes do vocabulário).
+
+**Limite**: a comparação é lexical. Sinônimos sem palavra em comum (busca × pesquisa, métricas × medição) passam pelos portões 2 e 3. Quem os pega é o portão 1 e descrições que listam os próprios sinônimos. Embeddings exigiriam um modelo junto do binário, o que fica fora por enquanto.
 
 ## 4. Arquitetura
 
@@ -120,7 +135,8 @@ Fonte da verdade: `crates/nomd-core/migrations/*.sql`. Resumo:
 | `items` | tarefas, débitos, decisões, notas, bugs (`kind`); status, prioridade 0–4, pai, arquivamento, `permanent`, `origin_branch`, claim, colunas `search_*` |
 | `links` | `blocks`, `related`, `supersedes`, `duplicates` |
 | `refs` | item → arquivo, commit, URL |
-| `tags` | etiquetas |
+| `tags` | assuntos de cada item (um a três) |
+| `topics`, `topic_aliases` | vocabulário de assuntos: nome, descrição, razões de distinção; apelidos |
 | `rules` | substitui o CLAUDE.md: escopo (`global`, `project`, glob de caminho), `always`, `active`; indexada no FTS |
 | `sessions` | uma linha por sessão do agente; `external_id` = `session_id` do Claude Code; resumo, próximo passo, branch, worktree, commit, fim; `context_epoch`, `context_reset_at` e `handoff_event` (seção 9.2) |
 | `branches` | branches não-base, seu estado e `start_commit` (HEAD na primeira escrita) |
@@ -146,7 +162,7 @@ Camadas, cada uma pega o que a anterior deixa passar:
 Datas gravadas em UTC (`YYYY-MM-DDTHH:MM:SSZ`); a CLI mostra em hora local (`2026-12-05 22:07`). O servidor MCP e os hooks mantêm UTC.
 
 Implementação:
-- **`nomd verify`**: `integrity_check` (`--quick`: `quick_check`), `foreign_key_check`, `integrity-check` dos dois FTS, colunas `search_*` desatualizadas, ciclos em `blocks` e em `parent_id`, `in_progress` parado há 14+ dias, sessões abertas há mais de 1 dia, reservas de sessões encerradas, reservas com 3+ dias, branches a resolver e branches que receberam escrita depois de resolvidos. Sai com erro só se sobrar `error`.
+- **`nomd verify`**: `integrity_check` (`--quick`: `quick_check`), `foreign_key_check`, `integrity-check` dos dois FTS, colunas `search_*` desatualizadas, ciclos em `blocks` e em `parent_id`, `in_progress` parado há 14+ dias, sessões abertas há mais de 1 dia, reservas de sessões encerradas, reservas com 3+ dias, branches a resolver, branches que receberam escrita depois de resolvidos e tags que não são assunto. Sai com erro só se sobrar `error`.
 - **`--fix`** faz só o que é seguro: reconstrói a busca, encerra sessões esquecidas (liberando reservas), libera reservas de sessões encerradas, marca branches mergeados, `PRAGMA optimize`. O resto é relatado.
 - **No `SessionStart`**: backup diário e `verify --quick --fix`; o que sobrar como aviso ou erro entra no contexto do agente em "needs attention" (por exemplo, perguntar ao usuário sobre um branch sumido).
 - **Backup**: `VACUUM INTO` em `backups/` ao lado do banco: `daily-*` (no `SessionStart`, um por dia, guarda 7), `manual-*` (`nomd backup`, guarda 10), `pre-v<N>-*` (antes de migrar um banco que já tem dados, guarda 3).
@@ -267,7 +283,7 @@ Regras por mensagem: `always` (se ainda não entraram), regras com escopo de cam
 
 ## 10. Servidor MCP
 
-`nomd mcp`, com `rmcp` 3.12 sobre stdio. 13 ferramentas, que chamam as mesmas operações do núcleo que a CLI e devolvem o mesmo texto (`nomd_core::render`):
+`nomd mcp`, com `rmcp` 3.12 sobre stdio. 17 ferramentas, que chamam as mesmas operações do núcleo que a CLI e devolvem o mesmo texto (`nomd_core::render`):
 
 | Ferramenta | Função |
 |---|---|
@@ -277,18 +293,19 @@ Regras por mensagem: `always` (se ainda não entraram), regras com escopo de cam
 | `set_status` | `blocked` exige motivo; respeita triggers |
 | `link` | cria ou remove (`remove`) vínculo; checa ciclo |
 | `claim` | reserva atômica para a sessão (`session-<id>`), ou libera (`release`) |
-| `list_items` | filtro por status, kind, tag |
+| `list_items` | filtro por status, kind, assunto (ou apelido) |
 | `search` | FTS da seção 9.1 |
 | `show` | item completo; registra `injections` com origem `pulled` |
 | `record_session` | resumo + próximo passo |
 | `list_rules` / `create_rule` / `set_rule_active` | gestão de regras |
+| `list_topics` / `create_topic` / `update_topic` / `merge_topic` | vocabulário de assuntos (seção 3) |
 
 - **Uma sessão por processo**: na primeira chamada de ferramenta (não no `initialize`, para não criar sessão em verificação de saúde) o servidor entra na sessão que os hooks abriram para a worktree (seção 8) ou, sem hooks, cria a própria; todo evento dele leva esse `session_id`.
 - **Branch lido a cada escrita**: o processo dura a sessão inteira e o branch pode mudar.
 - **Ids flexíveis**: ids aceitam número ou texto (`12`, `"12"`, `"#12"`), e `id` aceita os apelidos `item`/`item_id`; o schema continua dizendo inteiro. Motivo: no teste real o Haiku errou o `claim` duas vezes assim (`item`, `"1"`).
 - **Recusas viram erro de ferramenta** (`isError: true`) com a mensagem do núcleo ou do banco, para o agente ler e corrigir. Erro de protocolo só para falha de infraestrutura.
 - **Falha ruidosa**: sem banco, `nomd mcp` sai com erro no stderr antes de servir, e nada vai para o stdout.
-- **Custo de contexto medido**: a lista de ferramentas tem ~6,9 KB (~2 mil tokens por sessão), mais as instruções do servidor.
+- **Custo de contexto medido**: a lista de ferramentas tinha ~6,9 KB (~2 mil tokens por sessão) com 13 ferramentas, mais as instruções do servidor; as 4 de assuntos aumentam isso.
 - **Teste real** (05/12/2026; Claude Code em modo `-p` com o Haiku, só o MCP do nomd permitido, pedido em linguagem natural sem citar ferramentas): a sessão 1 começou pelo `ready`, buscou antes de criar, registrou decisão (`permanent`), débito, tarefa com 3 subtarefas e bloqueios em ordem, e fechou com `record_session` (22 turnos, US$ 0,014). A sessão 2 leu o resumo no `ready`, reservou o próximo item, liberou a reserva quando não pôde escrever código e registrou o resumo dela (11 turnos, US$ 0,008). Nenhuma tentativa de escrever `.md`.
 
 ## 11. Comandos da CLI
@@ -297,6 +314,7 @@ Regras por mensagem: `always` (se ainda não entraram), regras com escopo de cam
 nomd init [--hooks [--keep-auto-memory]]  # cria o banco; --hooks grava os hooks (e desliga a memória automática) em .claude/settings.local.json
 nomd add / ls / ready / show / status / link / unlink / search / reindex
 nomd rule add|ls|on|off      # regras
+nomd topic ls|add|update|merge  # vocabulário de assuntos (add pede --seen <topics_version>)
 nomd handoff                 # último resumo de sessão
 nomd handoff --summary … --next …   # grava o desta sessão (o record_session do MCP)
 nomd context [--prompt TXT]  # mostra o contexto de início ou de uma mensagem (não registra)

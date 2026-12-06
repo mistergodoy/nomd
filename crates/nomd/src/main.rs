@@ -111,6 +111,11 @@ enum Command {
         #[command(subcommand)]
         command: RuleCommand,
     },
+    /// The project's topics: the values item tags take.
+    Topic {
+        #[command(subcommand)]
+        command: TopicCommand,
+    },
     /// Show the latest session handoff; with --summary and --next, record
     /// this session's (what the MCP tool record_session does).
     Handoff {
@@ -225,6 +230,50 @@ enum RuleCommand {
     Off { id: i64 },
     /// Reactivate a rule.
     On { id: i64 },
+}
+
+#[derive(Subcommand)]
+enum TopicCommand {
+    /// List topics with their descriptions, aliases, item counts and the
+    /// version `add` asks for.
+    Ls,
+    /// Register a topic (refused if the same as or close to an existing one).
+    Add {
+        name: String,
+        /// What belongs under it, with its synonyms.
+        description: String,
+        /// Another name for it (repeatable).
+        #[arg(long = "alias")]
+        aliases: Vec<String>,
+        /// When asked: `topic=why it is different` (repeatable).
+        #[arg(long = "distinct", value_parser = parse_distinct)]
+        distinct_from: Vec<(String, String)>,
+        /// topics_version printed by `nomd topic ls`.
+        #[arg(long = "seen")]
+        seen_version: Option<i64>,
+    },
+    /// Change a topic's description or aliases.
+    Update {
+        name: String,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long = "alias")]
+        add_aliases: Vec<String>,
+        #[arg(long = "remove-alias")]
+        remove_aliases: Vec<String>,
+        #[arg(long = "distinct", value_parser = parse_distinct)]
+        distinct_from: Vec<(String, String)>,
+        #[arg(long = "seen")]
+        seen_version: Option<i64>,
+    },
+    /// Merge `from` into `into`: its items move, its name becomes an alias.
+    Merge { from: String, into: String },
+}
+
+fn parse_distinct(s: &str) -> Result<(String, String), String> {
+    s.split_once('=')
+        .map(|(t, r)| (t.trim().to_owned(), r.trim().to_owned()))
+        .ok_or_else(|| format!("expected topic=reason, got {s:?}"))
 }
 
 fn main() -> ExitCode {
@@ -410,6 +459,53 @@ fn run(cli: Cli) -> Result<()> {
             RuleCommand::On { id } => {
                 store.set_rule_active(id, true)?;
                 println!("R{id} activated");
+            }
+        },
+        Command::Topic { command } => match command {
+            TopicCommand::Ls => {
+                let (version, topics) = store.list_topics()?;
+                print!("{}", render::topic_list(version, &topics));
+            }
+            TopicCommand::Add {
+                name,
+                description,
+                aliases,
+                distinct_from,
+                seen_version,
+            } => {
+                let name = store.create_topic(nomd_core::topics::NewTopic {
+                    name,
+                    description,
+                    aliases,
+                    distinct_from,
+                    seen_version,
+                })?;
+                println!("created topic {name}");
+            }
+            TopicCommand::Update {
+                name,
+                description,
+                add_aliases,
+                remove_aliases,
+                distinct_from,
+                seen_version,
+            } => {
+                let patch = nomd_core::topics::TopicPatch {
+                    description,
+                    add_aliases,
+                    remove_aliases,
+                    distinct_from,
+                    seen_version,
+                };
+                if store.update_topic(&name, patch)? {
+                    println!("updated topic {name}");
+                } else {
+                    println!("{name}: nothing changed");
+                }
+            }
+            TopicCommand::Merge { from, into } => {
+                let n = store.merge_topic(&from, &into)?;
+                println!("merged {from} into {into} ({n} item(s) retagged)");
             }
         },
         Command::Release { id } => {

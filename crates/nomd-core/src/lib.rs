@@ -18,6 +18,7 @@ mod model;
 pub mod render;
 pub mod search;
 mod store;
+pub mod topics;
 pub mod verify;
 
 pub use error::{Error, Result};

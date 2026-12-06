@@ -175,3 +175,23 @@ pub fn handoff(s: &Session) -> String {
     }
     out
 }
+
+/// The topic list with the version `create_topic` asks for.
+pub fn topic_list(version: i64, topics: &[crate::topics::Topic]) -> String {
+    let mut out = format!("topics_version: {version} (pass it as seen_version to create_topic)\n");
+    if topics.is_empty() {
+        out.push_str("(no topics)\n");
+    }
+    for t in topics {
+        let _ = write!(out, "{}: {}", t.name, t.description);
+        if !t.aliases.is_empty() {
+            let _ = write!(out, " (also: {})", t.aliases.join(", "));
+        }
+        if !t.counts.is_empty() {
+            let counts: Vec<String> = t.counts.iter().map(|(s, n)| format!("{s} {n}")).collect();
+            let _ = write!(out, " [{}]", counts.join(", "));
+        }
+        out.push('\n');
+    }
+    out
+}

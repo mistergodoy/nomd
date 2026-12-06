@@ -183,6 +183,30 @@ impl Store {
             );
         }
 
+        // ---- tags from before topics (or written outside the core)
+        let loose: Vec<(String, i64)> = self
+            .connection()
+            .prepare(
+                "SELECT t.name, count(*) FROM tags t
+                  WHERE NOT EXISTS (SELECT 1 FROM topics p WHERE p.name = t.name)
+                  GROUP BY t.name ORDER BY t.name",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        if !loose.is_empty() {
+            let list: Vec<String> = loose.iter().map(|(t, n)| format!("{t} ({n})")).collect();
+            push(
+                Severity::Warning,
+                "topics",
+                format!(
+                    "tags that are not topics: {}. Register them (nomd topic add) or merge \
+                     them into one (nomd topic merge after registering)",
+                    list.join(", ")
+                ),
+                false,
+            );
+        }
+
         // ---- work that went quiet
         let quiet: Vec<i64> = self
             .connection()

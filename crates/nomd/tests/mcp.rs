@@ -141,16 +141,20 @@ fn full_agent_flow_over_stdio() {
             "claim",
             "create_item",
             "create_rule",
+            "create_topic",
             "link",
             "list_items",
             "list_rules",
+            "list_topics",
+            "merge_topic",
             "ready",
             "record_session",
             "search",
             "set_rule_active",
             "set_status",
             "show",
-            "update_item"
+            "update_item",
+            "update_topic"
         ]
     );
 
@@ -196,6 +200,22 @@ fn full_agent_flow_over_stdio() {
     assert!(shown.contains("claimed by: session-1"), "{shown}");
     assert!(shown.contains("file: src/parser.rs"), "{shown}");
 
+    // Tags come from the topics: list them, then register one.
+    assert!(
+        c.refused("update_item", json!({"id": 1, "add_tags": ["parser"]}))
+            .contains("not a topic")
+    );
+    let topic =
+        json!({"name": "Parser", "description": "Lexer, parser and syntax errors of the input"});
+    assert!(
+        c.refused("create_topic", topic.clone())
+            .contains("list_topics")
+    );
+    let listed = c.ok("list_topics", json!({}));
+    assert!(listed.starts_with("topics_version: 1"), "{listed}");
+    let mut with_version = topic.clone();
+    with_version["seen_version"] = json!(1);
+    assert_eq!(c.ok("create_topic", with_version), "created topic parser");
     assert_eq!(
         c.ok(
             "update_item",

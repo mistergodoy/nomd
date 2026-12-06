@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
+use nomd_core::topics::{NewTopic, TopicPatch};
 use nomd_core::{ItemFilter, ItemPatch, Kind, LinkKind, NewItem, RefKind, Status, Store, render};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::{ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router};
@@ -129,6 +130,7 @@ pub struct CreateItem {
     /// Repository-relative paths this item is about.
     #[serde(default)]
     files: Vec<String>,
+    /// Topics of the project (list_topics), one to three.
     #[serde(default)]
     tags: Vec<String>,
     /// Keep the item even if the current branch is discarded (lessons learned).
@@ -161,6 +163,7 @@ pub struct UpdateItem {
     /// Repository-relative paths to add as references.
     #[serde(default)]
     add_files: Vec<String>,
+    /// Topics of the project (list_topics); an item has one to three.
     #[serde(default)]
     add_tags: Vec<String>,
 }
@@ -208,8 +211,52 @@ pub struct ListItems {
     /// Filter by kind (task, debt, decision, note, bug).
     #[serde(default)]
     kind: Vec<String>,
+    /// A topic (or one of its aliases).
     #[serde(default)]
     tag: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct CreateTopic {
+    /// Short name; written as a slug (lowercase, no accents, words joined by '-').
+    name: String,
+    /// What belongs under this topic, with its synonyms (they help catch duplicates).
+    description: String,
+    /// Other names for the same topic: a tag written with one is stored as the topic.
+    #[serde(default)]
+    aliases: Vec<String>,
+    /// Only when a previous call said the topic is close to existing ones:
+    /// for each of them, why this one is different.
+    #[serde(default)]
+    distinct_from: std::collections::BTreeMap<String, String>,
+    /// topics_version from your last list_topics: proof you read the current list.
+    #[serde(default)]
+    seen_version: Option<i64>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct UpdateTopic {
+    name: String,
+    /// New description (needs seen_version, and distinct_from if it becomes
+    /// close to another topic).
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    add_aliases: Vec<String>,
+    #[serde(default)]
+    remove_aliases: Vec<String>,
+    #[serde(default)]
+    distinct_from: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    seen_version: Option<i64>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct MergeTopic {
+    /// Topic that goes away (it becomes an alias of `into`).
+    from: String,
+    /// Topic that stays and gets its items.
+    into: String,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -430,6 +477,60 @@ impl Nomd {
         Ok(format!("created rule R{id}"))
     }
 
+    #[tool(
+        description = "The project's topics: the only values item tags take. Each has a description of what belongs under it, aliases and item counts by status. Read it before tagging; filter items by topic with list_items."
+    )]
+    fn list_topics(&self) -> ToolResult {
+        self.with(false, |s| {
+            let (version, topics) = s.list_topics()?;
+            Ok(render::topic_list(version, &topics))
+        })
+    }
+
+    #[tool(
+        description = "Register a new topic, only when no existing one fits (call list_topics first and pass its topics_version as seen_version). Refused when it is the same as or close to an existing topic: synonyms as separate topics split the search."
+    )]
+    fn create_topic(&self, Parameters(p): Parameters<CreateTopic>) -> ToolResult {
+        let new = NewTopic {
+            name: p.name,
+            description: p.description,
+            aliases: p.aliases,
+            distinct_from: p.distinct_from.into_iter().collect(),
+            seen_version: p.seen_version,
+        };
+        let name = self.with(true, |s| s.create_topic(new))?;
+        Ok(format!("created topic {name}"))
+    }
+
+    #[tool(description = "Change a topic's description or aliases.")]
+    fn update_topic(&self, Parameters(p): Parameters<UpdateTopic>) -> ToolResult {
+        let patch = TopicPatch {
+            description: p.description,
+            add_aliases: p.add_aliases,
+            remove_aliases: p.remove_aliases,
+            distinct_from: p.distinct_from.into_iter().collect(),
+            seen_version: p.seen_version,
+        };
+        let name = p.name;
+        let changed = self.with(true, |s| s.update_topic(&name, patch))?;
+        Ok(if changed {
+            format!("updated topic {name}")
+        } else {
+            format!("{name}: nothing changed")
+        })
+    }
+
+    #[tool(
+        description = "Merge two topics that mean the same: the items of `from` move to `into`, and `from` becomes an alias of `into`."
+    )]
+    fn merge_topic(&self, Parameters(p): Parameters<MergeTopic>) -> ToolResult {
+        let n = self.with(true, |s| s.merge_topic(&p.from, &p.into))?;
+        Ok(format!(
+            "merged {} into {} ({n} item(s) retagged)",
+            p.from, p.into
+        ))
+    }
+
     #[tool(description = "Deactivate or reactivate a rule (rules are never deleted).")]
     fn set_rule_active(&self, Parameters(p): Parameters<SetRuleActive>) -> ToolResult {
         self.with(true, |s| s.set_rule_active(p.id, p.active))?;
@@ -441,7 +542,7 @@ impl Nomd {
 // The macro takes a literal only.
 #[tool_handler(
     name = "nomd",
-    instructions = "nomd is this project's work tracker and memory: it replaces TODO, HANDOFF, NOTES and CLAUDE.md files. Never write those markdown files; record here instead. Start with `ready` (what can be done now). `search` before creating an item, to avoid duplicates. Record decisions, tech debt, bugs and notes as items as soon as they come up. `claim` an item before working on it and move it through `set_status`. Before ending, call `record_session` with what was done and the next step."
+    instructions = "nomd is this project's work tracker and memory: it replaces TODO, HANDOFF, NOTES and CLAUDE.md files. Never write those markdown files; record here instead. Start with `ready` (what can be done now). `search` before creating an item, to avoid duplicates. Record decisions, tech debt, bugs and notes as items as soon as they come up. Tag items only with the project's topics (`list_topics`); add a topic with `create_topic` only when none fits. `claim` an item before working on it and move it through `set_status`. Before ending, call `record_session` with what was done and the next step."
 )]
 impl ServerHandler for Nomd {}
 
