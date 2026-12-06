@@ -81,6 +81,13 @@ Apelido não pode ser igual nem próximo de outro assunto (seria ambíguo), nem 
 - O apelido vai ao juiz com todos os assuntos, o dono incluído, sem dizer de qual assunto é. Quando se diz, o modelo tende a concordar.
 - Sem juiz (`NOMD_JUDGE=off`, `claude` fora do PATH, erro ou 60 s sem resposta), valem só as checagens pela grafia, e a resposta da ferramenta traz uma nota dizendo isso. `NOMD_JUDGE_CMD` e `NOMD_JUDGE_MODEL` trocam o programa e o modelo.
 
+**Jev como alternativa** (`NOMD_JUDGE=jev`, `crates/nomd/src/judge/jev.rs`). O Jev, da TypeSafe AI, é um modelo de decisão: em vez de texto, devolve uma escolha com probabilidades. O juiz faz uma única chamada à API System One (`POST https://api.typesafe.ai/v1/systemone`, chave em `TYPESAFE_API_KEY`, modelo `jev-latest` por padrão, `NOMD_JUDGE_URL` troca o endereço). Nessa chamada vão os assuntos no `state` e duas espécies de pergunta:
+
+- uma `choice` "qual assunto existente é o mesmo", com os assuntos como opções e mais a opção `(none)`. Vira `same_as` quando a escolhida não é `(none)` e tem probabilidade 0,5 ou mais;
+- uma `noul` (sim/não) por assunto existente, "é relacionado a ponto de o mesmo item caber nos dois". Vira `close` com 0,5 ou mais.
+
+A resposta não tem texto para interpretar. A TypeSafe cobra US$ 0,042 por milhão de tokens de entrada, e a saída é de graça. Medido em 06/12/2026 contra o Haiku, com 6 propostas no banco do projeto: os dois pegam os sinônimos claros, e o Jev leva de 0,7 a 1,2 s (o Haiku, de 7 a 8 s). O Jev é mais severo: põe como "mesmo assunto" casos que o Haiku deixa como "próximo" (ganchos × contexto). Fica assim de propósito (decisão do dono): um assunto novo precisa de um nome e de uma descrição realmente distantes dos existentes. Erros 429 e 529 têm uma nova tentativa; o resto vira a nota de "sem juiz". Os nomes e descrições dos assuntos vão para o serviço da TypeSafe, como vão para a Anthropic no caso do Haiku.
+
 ## 4. Arquitetura
 
 Um único binário `nomd` com três papéis:

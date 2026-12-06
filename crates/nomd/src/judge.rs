@@ -1,14 +1,21 @@
-//! The semantic judge for topics (docs/DESIGN.md §3): asks a language model,
-//! through the Claude Code CLI already installed and signed in, whether a
-//! proposed topic repeats an existing one.
+//! The semantic judge for topics (docs/DESIGN.md §3): asks a language model
+//! whether a proposed topic repeats an existing one.
 //!
-//! The model runs isolated: no tools, no MCP servers, no settings (so no
-//! hooks, nomd's included), no saved session, and without the caller's
-//! Claude Code session id. It only reads the topic names and descriptions.
+//! `NOMD_JUDGE` picks it:
+//! - unset or `claude`: the Claude Code CLI already installed and signed in
+//!   (below);
+//! - `jev`: TypeSafe AI's Jev over its HTTP API (`jev.rs`);
+//! - `off`: no semantic check (tests, offline work).
 //!
-//! - `NOMD_JUDGE=off`: no semantic check (tests, offline work).
+//! The Claude model runs isolated: no tools, no MCP servers, no settings
+//! (so no hooks, nomd's included), no saved session, and without the
+//! caller's Claude Code session id. It only reads the topic names and
+//! descriptions.
+//!
 //! - `NOMD_JUDGE_CMD`: the program to run instead of `claude` from the PATH.
-//! - `NOMD_JUDGE_MODEL`: the model (default `haiku`).
+//! - `NOMD_JUDGE_MODEL`: the model (default `haiku`, or `jev-latest`).
+
+mod jev;
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -23,9 +30,18 @@ const DEFAULT_MODEL: &str = "haiku";
 
 /// The judge the CLI and the MCP server use.
 pub fn from_env() -> Box<dyn TopicJudge> {
-    if std::env::var("NOMD_JUDGE").is_ok_and(|v| v.eq_ignore_ascii_case("off")) {
-        return Box::new(Off);
+    let choice = std::env::var("NOMD_JUDGE").unwrap_or_default();
+    match choice.trim().to_ascii_lowercase().as_str() {
+        "off" => Box::new(Unavailable("turned off by NOMD_JUDGE=off".to_owned())),
+        "jev" => jev::from_env(),
+        "" | "claude" => claude_from_env(),
+        other => Box::new(Unavailable(format!(
+            "unknown NOMD_JUDGE={other:?} (use claude, jev or off)"
+        ))),
     }
+}
+
+fn claude_from_env() -> Box<dyn TopicJudge> {
     let program = std::env::var_os("NOMD_JUDGE_CMD")
         .map(PathBuf::from)
         .or_else(find_claude);
@@ -34,23 +50,18 @@ pub fn from_env() -> Box<dyn TopicJudge> {
             program,
             model: std::env::var("NOMD_JUDGE_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_owned()),
         }),
-        None => Box::new(Missing),
+        None => Box::new(Unavailable(
+            "the claude command was not found in the PATH".to_owned(),
+        )),
     }
 }
 
-struct Off;
+/// No semantic check, and why (it becomes the note in the answer).
+struct Unavailable(String);
 
-impl TopicJudge for Off {
+impl TopicJudge for Unavailable {
     fn judge(&self, _: &[(String, String)], _: &str, _: &str) -> Result<Verdict, String> {
-        Err("turned off by NOMD_JUDGE=off".to_owned())
-    }
-}
-
-struct Missing;
-
-impl TopicJudge for Missing {
-    fn judge(&self, _: &[(String, String)], _: &str, _: &str) -> Result<Verdict, String> {
-        Err("the claude command was not found in the PATH".to_owned())
+        Err(self.0.clone())
     }
 }
 
