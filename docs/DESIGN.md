@@ -366,5 +366,6 @@ Procedimento por projeto piloto:
 - [x] Pacotes prontos para o crates.io: palavras-chave, categorias, README por crate, `nomd-core` com versão na dependência; `LICENSE-MIT` (titular: "The nomd contributors") e `LICENSE-APACHE`. `cargo publish --workspace --dry-run` passa.
 - [x] `.github/workflows/ci.yml`: fmt, clippy `-D warnings` e testes em Linux, Windows e macOS; checagem da versão mínima (1.89). Testes e clippy conferidos em Linux num contêiner antes do commit.
 - [x] `.github/workflows/release.yml`: com a tag `v*` (igual à versão do `Cargo.toml`), compila para Linux x86_64 (musl, estático) e aarch64, Windows x86_64, macOS arm64 e x86_64, e publica o release com os arquivos e `SHA256SUMS`. O build musl foi conferido em Linux.
-- [ ] Repositório no GitHub (e `repository` no `Cargo.toml`), primeiro push, primeira tag.
+- [x] Repositório público no GitHub (`repository` no `Cargo.toml`) e primeiro push (06/12/2026). Antes do push, o histórico foi reescrito para o e-mail noreply do GitHub e sem nomes de outros projetos do dono.
+- [ ] Primeira tag (`v0.1.0`), que dispara o release.
 - [ ] `cargo publish --workspace` (decisão e token do dono; irreversível).
