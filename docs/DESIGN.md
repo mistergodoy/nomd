@@ -1,11 +1,9 @@
 # nomd: substituir arquivos .md por banco de dados na gestão de trabalho com IA
 
-> Documento de desenho. Ironia registrada: é o último .md do projeto.
-> Revisão 2 (05/12/2026): incorpora a revisão do desenho e as decisões fechadas.
-> Revisão 3 (05/12/2026): Fase 4 — seleção de contexto e hooks (seções 8 e 9.2).
-> Revisão 4 (06/12/2026): Fase 5 — branches, verificação, backup, export e importação (seções 5, 7 e 11).
-> Revisão 5 (06/12/2026): Fase 6 — métricas (`nomd stats`), memória automática desligada no piloto, procedimento de uso (seção 13).
-> Revisão 6 (06/12/2026): Fase 7 — README em inglês, metadados de pacote, licenças, CI e release (seção 13).
+> Documento de arquitetura: o que o nomd é e por que é assim. É documentação
+> para pessoas, não memória do agente: o roadmap, as pendências, o andamento e
+> o registro das decisões ficam no banco do próprio nomd (`nomd ls`,
+> `nomd ready`, itens `decision`), e o histórico, no `git log`.
 > Identificadores (tabelas, colunas, comandos, ferramentas) em inglês; o texto
 > deste documento segue em português.
 
@@ -47,7 +45,7 @@ Diferencial pretendido: (a) eliminar o .md do projeto por completo, (b) selecion
 | Plataforma | Windows (PowerShell) primeiro; Linux/macOS compatíveis | |
 | Plano B de busca | Tantivy como índice auxiliar | Só se o FTS5 não bastar |
 
-### Pendências da revisão 1, fechadas
+### Outras decisões
 | Tema | Decisão |
 |---|---|
 | Banco global para regras pessoais | Só por projeto na v1. O esquema já aceita `scope = 'global'` |
@@ -89,7 +87,7 @@ Um banco por repositório, compartilhado por todos os worktrees. Cada escrita re
 - Mantido por padrão, mas listado para revisão com a marca "veio de feat-y, descartado": `note`, `decision`, `bug`, regras e qualquer item com `permanent = 1`.
 - O evento revertido recebe `reverted_at`; o desfazer gera eventos próprios. Nada é apagado de `events`.
 
-Como ficou na Fase 5 (`nomd_core::branch`):
+Implementação (`nomd_core::branch`):
 - **Campos de fluxo** (`status`, `blocked_reason`, `claimed_by`, `archived`) voltam em **qualquer** item, inclusive nos mantidos: um bug criado no branch continua existindo, mas o "fechado" que o branch deu a ele volta a aberto. **Campos de conteúdo** (título, corpo, prioridade, kind, pai, `permanent`) só voltam em `task`/`debt` não permanentes.
 - O valor restaurado é o `old_value` do primeiro evento do branch naquele campo. Conflito: um evento de outro lugar no mesmo campo depois disso, ou valor atual diferente do último que o branch gravou. Item criado no branch e mexido fora dele também é conflito (não é descartado).
 - Os campos restaurados de um item vão num só `UPDATE`, com `closed_at`, `claimed_at` e colunas de busca recalculados; cada item, vínculo e descarte roda num savepoint: o que falhar (trigger, ciclo) vira conflito e o resto segue.
@@ -147,7 +145,7 @@ Camadas, cada uma pega o que a anterior deixa passar:
 
 Datas gravadas em UTC (`YYYY-MM-DDTHH:MM:SSZ`); a CLI mostra em hora local (`2026-12-05 22:07`). O servidor MCP e os hooks mantêm UTC.
 
-Como ficou na Fase 5:
+Implementação:
 - **`nomd verify`**: `integrity_check` (`--quick`: `quick_check`), `foreign_key_check`, `integrity-check` dos dois FTS, colunas `search_*` desatualizadas, ciclos em `blocks` e em `parent_id`, `in_progress` parado há 14+ dias, sessões abertas há mais de 1 dia, reservas de sessões encerradas, reservas com 3+ dias, branches a resolver e branches que receberam escrita depois de resolvidos. Sai com erro só se sobrar `error`.
 - **`--fix`** faz só o que é seguro: reconstrói a busca, encerra sessões esquecidas (liberando reservas), libera reservas de sessões encerradas, marca branches mergeados, `PRAGMA optimize`. O resto é relatado.
 - **No `SessionStart`**: backup diário e `verify --quick --fix`; o que sobrar como aviso ou erro entra no contexto do agente em "needs attention" (por exemplo, perguntar ao usuário sobre um branch sumido).
@@ -166,7 +164,7 @@ Um subcomando só, `nomd hook <evento>`, lê o JSON do evento no stdin e respond
 
 - **Falhas**: só o `UserPromptSubmit` bloqueia (código 2). Nos outros, erro sai com código 1: o Claude Code mostra ao usuário e segue.
 - **`PreCompact` não é registrado**: não injeta contexto, e o `SessionStart` com `source: "compact"` já cobre a reinjeção.
-- **Sessão do hook = sessão do MCP**: o Claude Code passa o `session_id` aos hooks, mas não ao servidor MCP (nem variável de ambiente, nem `_meta` no `initialize`; conferido na documentação de 12/2026). O servidor MCP entra na sessão aberta mais recente da mesma worktree que tenha `external_id` (aberta por hook); se a dele terminar (`/clear` fecha uma e abre outra), ele segue a nova na próxima chamada. Sem hooks, cria a própria sessão como na Fase 3. Limite conhecido: duas sessões do Claude Code na **mesma** worktree ao mesmo tempo se confundem; para trabalho paralelo, uma worktree por sessão (que já é o uso previsto na seção 5).
+- **Sessão do hook = sessão do MCP**: o Claude Code passa o `session_id` aos hooks, mas não ao servidor MCP (nem variável de ambiente, nem `_meta` no `initialize`; conferido na documentação de 12/2026). O servidor MCP entra na sessão aberta mais recente da mesma worktree que tenha `external_id` (aberta por hook); se a dele terminar (`/clear` fecha uma e abre outra), ele segue a nova na próxima chamada. Sem hooks, cria a própria sessão. Limite conhecido: duas sessões do Claude Code na **mesma** worktree ao mesmo tempo se confundem; para trabalho paralelo, uma worktree por sessão (que já é o uso previsto na seção 5).
 - **Memória automática**: `nomd init --hooks` também grava `autoMemoryEnabled: false` no mesmo arquivo (documentado pelo Claude Code como desligamento por projeto), para o banco ser a única memória. `--keep-auto-memory` não mexe; um valor já presente no arquivo nunca é sobrescrito. O `~/.claude/CLAUDE.md` global continua: a documentação só garante `claudeMdExcludes` para arquivos do projeto, e as regras pessoais desta máquina valem para todos os projetos.
 - **Windows**: o comando é só `nomd hook …`, resolvido pelo PATH, e funciona tanto no Git Bash quanto no PowerShell. O teste real foi no Windows 11.
 
@@ -183,7 +181,7 @@ Atenção: a memória automática do Claude Code (`~/.claude/projects/.../memory
 - **Recência/estado**: último resumo e itens `in_progress` sempre entram.
 - **Prioridade**: P0/P1 abertos ganham peso.
 
-### 9.1 Busca textual (Fase 2)
+### 9.1 Busca textual
 Cada palavra passa por: minúsculas → sem acento → junção de plurais → Snowball português.
 
 - **Sem acento antes do radical**: o Snowball dá radicais diferentes para "configuração" (`configur`) e "configuracao" (`configuraca`); tirando o acento antes, os dois lados chegam ao mesmo radical.
@@ -193,7 +191,6 @@ Cada palavra passa por: minúsculas → sem acento → junção de plurais → S
 - **Versão da normalização**: `meta.search_version`. Ao abrir um banco com versão diferente, todas as colunas `search_*` são recalculadas e o FTS é reconstruído (`nomd reindex` força).
 - Tantivy não é necessário.
 - **Comparação com o PostgreSQL 18** (05/12/2026; tabela + `tsvector` + GIN + `websearch_to_tsquery`; 10 documentos e 21 consultas de vocabulário do projeto: com e sem acento, plurais, termos técnicos em inglês): `portuguese` 5/21, `unaccent`+Snowball 8/21, Hunspell pt_BR + Snowball 12/21, nomd 21/21. O Hunspell acerta a forma de dicionário em português bem escrito, mas perde quando falta acento (a palavra não está no dicionário) e em termos técnicos (bugs, commits, worktrees). Custa ~300 ms para carregar o dicionário por conexão. O conjunto de teste foi montado por nós e favorece o vocabulário deste uso.
-- **Possível melhoria (medir na Fase 6)**: dicionário pt_BR expandido offline numa tabela forma → forma de dicionário, com chave sem acento (crate `fst`), como camada antes das regras; termos fora do dicionário seguem o caminho atual. Verificar a licença do dicionário antes de distribuí-lo.
 
 ### Orçamento
 1. Regras `always = 1`
@@ -209,17 +206,28 @@ O `UserPromptSubmit` roda a cada mensagem. Não reinjeta o que já entrou nesta 
 - **Acerto**: item injetado que depois foi alterado na sessão.
 - **Ruído**: item injetado e nunca tocado.
 
-Esses três números, por sessão, alimentam o ajuste de pesos (Fase 6) e o README (Fase 7).
+Esses três números, por sessão, alimentam o ajuste dos pesos.
 
-Como ficou (`nomd stats`, Fase 6), por sessão, contando só itens injetados no início ou por mensagem:
+Implementação (`nomd stats`), por sessão, contando só itens injetados no início ou por mensagem:
 - **acerto** (`hit`): injetado e depois alterado pela sessão;
 - **lido** (`read`): injetado, não alterado, mas puxado com `show`;
 - **ruído** (`noise`): injetado e nunca tocado;
 - **falta** (`miss`): item que a sessão puxou ou alterou sem tê-lo recebido antes. Itens criados na sessão não contam.
 - Também: tokens injetados no início e por mensagem, mensagens que receberam contexto, regras injetadas. As linhas de prontos do início não são registradas e não entram na conta.
-- `--baseline CLAUDE.md TODO.md …` estima os tokens que os `.md` custavam por sessão, para a comparação da Fase 7.
+- `--baseline CLAUDE.md TODO.md …` estima os tokens que os `.md` custavam por sessão, para comparar com o que o nomd injeta.
 
-### 9.2 Implementação (Fase 4)
+**Ajuste dos pesos com uso real**, por projeto:
+1. `nomd init --hooks` na raiz e `claude mcp add --scope local nomd -- nomd mcp`.
+2. Antes de importar, registrar a linha de base: `nomd stats --baseline` com os `.md` que o projeto carregava.
+3. `nomd import-md <pasta>` (conferir o plano) e `--apply`. Tirar os `.md` importados do caminho do agente.
+4. Trabalhar normalmente. Uma vez por semana: `nomd stats` e `nomd verify`.
+5. Sinais (constantes em `crates/nomd-core/src/context.rs`):
+   - ruído alto (> ~50% dos injetados) → subir o limiar (2,0) ou o mínimo da busca (razão 0,25, dois termos);
+   - faltas frequentes → olhar quais itens faltaram (`nomd show`), ver qual sinal teria pego e baixar o limiar ou dar peso a esse sinal;
+   - tokens por mensagem altos sem acerto → baixar o orçamento por mensagem (2 000).
+6. Cada ajuste vira um commit com os números de antes e depois na mensagem.
+
+### 9.2 Implementação
 
 `nomd_core::context`: `Store::context_start` e `Store::context_prompt`. A CLI `nomd context [--prompt TEXTO]` mostra o que seria injetado, sem registrar nada.
 
@@ -254,9 +262,8 @@ Regras por mensagem: `always` (se ainda não entraram), regras com escopo de cam
 - Sessão 1, pedido "Corrija o problema do BOM em src/parser.rs": o início trouxe a regra `always` (o agente respondeu em português), a mensagem trouxe o bug #1 com o corpo e a regra `src/**` "toda mudança no parser precisa de teste" (o agente escreveu 4 testes e citou a regra). Reservou o #1, registrou o resumo por conta própria; o `Stop` rodou e não precisou bloquear. O `SessionEnd` fechou a sessão com o commit e liberou a reserva. Uma linha só em `sessions`: o MCP entrou na sessão do hook. 15 turnos, US$ 0,014.
 - Sessão 2, pedido "crie um item de dívida e responda só 'ok'": o início trouxe o resumo da sessão 1. O agente criou o item e tentou parar; o `Stop` bloqueou, o agente chamou `record_session` e o segundo `Stop` passou. 6 turnos, US$ 0,007. Custo do bloqueio: um turno a mais, e a resposta final virou o aviso do resumo em vez do "ok".
 - O teste achou um bug: a saída do `git status` era aparada e o primeiro caminho perdia uma letra (` M src/parser.rs` → `rc/parser.rs`), então o diff não trazia nada. Corrigido, com teste em repositório git real.
-- Observado para a Fase 6: o Haiku errou o nome/tipo do parâmetro de `claim` duas vezes (`item`, `"1"` como texto) antes de acertar.
 
-## 10. Servidor MCP (Fase 3)
+## 10. Servidor MCP
 
 `nomd mcp`, com `rmcp` 3.12 sobre stdio. 13 ferramentas, que chamam as mesmas operações do núcleo que a CLI e devolvem o mesmo texto (`nomd_core::render`):
 
@@ -276,7 +283,7 @@ Regras por mensagem: `always` (se ainda não entraram), regras com escopo de cam
 
 - **Uma sessão por processo**: na primeira chamada de ferramenta (não no `initialize`, para não criar sessão em verificação de saúde) o servidor entra na sessão que os hooks abriram para a worktree (seção 8) ou, sem hooks, cria a própria; todo evento dele leva esse `session_id`.
 - **Branch lido a cada escrita**: o processo dura a sessão inteira e o branch pode mudar.
-- **Ids flexíveis** (Fase 6): ids aceitam número ou texto (`12`, `"12"`, `"#12"`), e `id` aceita os apelidos `item`/`item_id`; o schema continua dizendo inteiro. Motivo: no teste real da Fase 4 o Haiku errou o `claim` duas vezes assim.
+- **Ids flexíveis**: ids aceitam número ou texto (`12`, `"12"`, `"#12"`), e `id` aceita os apelidos `item`/`item_id`; o schema continua dizendo inteiro. Motivo: no teste real o Haiku errou o `claim` duas vezes assim (`item`, `"1"`).
 - **Recusas viram erro de ferramenta** (`isError: true`) com a mensagem do núcleo ou do banco, para o agente ler e corrigir. Erro de protocolo só para falha de infraestrutura.
 - **Falha ruidosa**: sem banco, `nomd mcp` sai com erro no stderr antes de servir, e nada vai para o stdout.
 - **Custo de contexto medido**: a lista de ferramentas tem ~6,9 KB (~2 mil tokens por sessão), mais as instruções do servidor.
@@ -310,62 +317,14 @@ nomd import-md <arq|dir> [--apply]  # migra .md antigos para o banco (sem --appl
 - Outro agente/pessoa sem o binário não vê nada → AGENTS.md de uma linha se necessário.
 - O banco fica fora do Git → não viaja entre máquinas sozinho; `export` resolve a leitura, sincronização fica fora da v1.
 
-## 13. Plano de execução
+## 13. Camadas, na ordem em que foram construídas
 
-### Fase 0 — Preparação
-- [x] Criar o repositório (workspace Cargo).
-- [ ] Ler código do `task-graph-mcp` como referência (pontual, quando surgir dúvida).
+1. **Núcleo**: esquema, migrações por `user_version`, regras de consistência, eventos com branch, CLI mínima.
+2. **Busca em português** (seção 9.1).
+3. **Servidor MCP** (seção 10).
+4. **Contexto e hooks** (seções 8 e 9.2).
+5. **Robustez e branches**: `verify`, `backup`, `export`, `import-md`, reversão de branch (seções 5, 7 e 11).
+6. **Medição** (`nomd stats`, seção 9) e ajuste dos pesos com uso real.
+7. **Distribuição**: README em inglês, crates.io, binários por GitHub Actions (`.github/workflows`).
 
-### Fase 1 — Núcleo do banco
-- [x] `rusqlite` com `bundled`; migrações com `user_version`.
-- [x] Esquema da seção 6 + regras da seção 7 (camadas 1 e 2).
-- [x] Eventos com branch em toda escrita.
-- [x] Testes: constraints, triggers, view `ready`, ciclos, claim, migrações, FTS.
-- [x] CLI mínima: `init`, `add`, `ls`, `ready`, `show`, `status`, `link`, `search`.
-
-### Fase 2 — Busca em português
-- [x] `search_text()` com remoção de acento, junção de plurais e `rust-stemmers` (português); reindexação automática por versão.
-- [x] Testes de busca: plural/singular, acentos, prefixo, frase, palavras vazias, pesos, reindexação de banco antigo.
-- [x] Tantivy descartado.
-
-### Fase 3 — Servidor MCP
-- [x] `rmcp` sobre stdio; ferramentas da seção 10; núcleo com regras, sessões e telemetria de `show`.
-- [x] Teste de protocolo (JSON-RPC por stdio, duas sessões seguidas).
-- [x] `claude mcp add --scope local nomd -- nomd mcp` neste repositório; teste real com duas sessões só com o MCP.
-
-### Fase 4 — Contexto e hooks
-- [x] Contexto de início e por mensagem com orçamento, sinais, deduplicação por época e `injections` (seção 9.2); `nomd context` para inspecionar.
-- [x] `nomd hook` para os quatro eventos da seção 8, `nomd init --hooks`, sessão do MCP ligada à do hook; testado no Windows com sessões reais.
-- [x] CLAUDE.md do projeto piloto: este repositório não tem um; o global da máquina (`~/.claude/CLAUDE.md`) e a memória automática do Claude Code continuam e ficam fora do escopo do nomd.
-
-### Fase 5 — Robustez e branches
-- [x] `verify` (com `--fix` seguro e versão rápida no `SessionStart`), `backup` (manual, diário, antes de migração), `export`, `import-md`.
-- [x] `branch ls|merged|discard` com reversão e detecção da seção 5 (`start_commit`, commit da última sessão).
-- [x] Hora local na CLI.
-
-### Fase 6 — Uso e ajuste (contínuo)
-- [x] Instrumentação: `nomd stats` (acerto, lido, ruído, falta, tokens por sessão; `--baseline` com os `.md` antigos).
-- [x] Correções do que o teste real mostrou: ids como texto no MCP; memória automática desligada por `init --hooks`.
-- [x] Piloto montado (06/12/2026): por decisão do dono, só neste repositório (o próprio desenvolvimento do nomd é o uso). Hooks e memória automática desligada em `.claude/settings.local.json` (fora do git), MCP local. Sem `.md` de memória a importar, então a linha de base é zero; o trabalho restante (Fases 6 e 7, calibração de tokens) foi registrado no banco.
-- [ ] Usar por um mês; ajustar pesos pelas métricas da seção 9. Outros projetos do dono ficam para depois, se o piloto for bem.
-- [ ] Métrica: tokens injetados por sessão vs. antes (com .md).
-
-Procedimento por projeto piloto:
-1. `nomd init --hooks` na raiz e `claude mcp add --scope local nomd -- nomd mcp`.
-2. Antes de importar, registrar a linha de base: `nomd stats --baseline` com os `.md` que o projeto carregava (anotar o número).
-3. `nomd import-md <pasta>` (conferir o plano) e `--apply`. Tirar os `.md` importados do caminho do agente (mover para fora do repositório ou apagar, a critério do dono).
-4. Trabalhar normalmente. Uma vez por semana: `nomd stats` e `nomd verify`.
-5. Sinais para ajustar (constantes em `crates/nomd-core/src/context.rs`):
-   - ruído alto (> ~50% dos injetados) → subir o limiar (2,0) ou o mínimo da busca (razão 0,25, dois termos);
-   - faltas frequentes → olhar quais itens faltaram (`nomd show`), ver qual sinal teria pego e baixar o limiar ou dar peso a esse sinal;
-   - tokens por mensagem altos sem acerto → baixar o orçamento por mensagem (2 000).
-6. Cada ajuste vira um commit com os números de antes e depois na mensagem.
-
-### Fase 7 — Portfólio
-- [x] README em inglês com o problema, como funciona, a comparação com Beads/Memory Bank e os números medidos até aqui (busca vs. PostgreSQL, sessões reais, custo fixo). Os números do mês de piloto entram quando a Fase 6 fechar.
-- [x] Pacotes prontos para o crates.io: palavras-chave, categorias, README por crate, `nomd-core` com versão na dependência; `LICENSE-MIT` (titular: "The nomd contributors") e `LICENSE-APACHE`. `cargo publish --workspace --dry-run` passa.
-- [x] `.github/workflows/ci.yml`: fmt, clippy `-D warnings` e testes em Linux, Windows e macOS; checagem da versão mínima (1.89). Testes e clippy conferidos em Linux num contêiner antes do commit.
-- [x] `.github/workflows/release.yml`: com a tag `v*` (igual à versão do `Cargo.toml`), compila para Linux x86_64 (musl, estático) e aarch64, Windows x86_64, macOS arm64 e x86_64, e publica o release com os arquivos e `SHA256SUMS`. O build musl foi conferido em Linux.
-- [x] Repositório público no GitHub (`repository` no `Cargo.toml`) e primeiro push (06/12/2026). Antes do push, o histórico foi reescrito para o e-mail noreply do GitHub e sem nomes de outros projetos do dono.
-- [x] Primeira tag, `v0.1.0` (06/12/2026): o release saiu com os cinco binários e o `SHA256SUMS`; o de Windows foi baixado, conferido e executado.
-- [ ] `cargo publish --workspace` (decisão e token do dono; irreversível).
+O que está em andamento e o que falta fica no banco do nomd deste repositório, não aqui.
