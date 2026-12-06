@@ -9,14 +9,15 @@
 //!   their blockers and parents.
 //!
 //! Both stay within a token budget, skip what this session already got in
-//! its current context epoch (unless it changed since) and record what they
-//! injected in `injections`, which feeds the miss/hit/noise metrics.
+//! its current context epoch (unless it changed since) or created itself,
+//! and record what they injected in `injections`, which feeds the
+//! miss/hit/noise metrics.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use globset::Glob;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::model::{Item, Kind, Status};
 use crate::search::{any_of, name_terms, terms};
@@ -98,6 +99,8 @@ struct Builder<'a> {
     counter: &'a dyn TokenCounter,
     origin: &'static str,
     session: Option<(i64, i64)>,
+    /// When the session's context epoch last advanced.
+    reset_at: Option<String>,
     budget: usize,
     used: usize,
     out: String,
@@ -118,11 +121,24 @@ impl<'a> Builder<'a> {
             Some(id) => Some((id, store.context_epoch()?)),
             None => None,
         };
+        let reset_at = match session {
+            Some((id, _)) => store
+                .connection()
+                .query_row(
+                    "SELECT context_reset_at FROM sessions WHERE id = ?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten(),
+            None => None,
+        };
         Ok(Self {
             conn: store.connection(),
             counter,
             origin,
             session,
+            reset_at,
             budget,
             used: 0,
             out: String::new(),
@@ -134,18 +150,40 @@ impl<'a> Builder<'a> {
     }
 
     /// Whether this session already got `target` in the current epoch, at
-    /// or after `changed_at` (its last change, when it has one).
+    /// or after `changed_at` (its last change, when it has one), or wrote
+    /// it itself ([`Builder::created_here`]).
     fn already(&self, target: Target, changed_at: Option<&str>) -> Result<bool> {
         let Some((session, epoch)) = self.session else {
             return Ok(false);
         };
         let (kind, id) = target.parts();
-        Ok(self.conn.query_row(
+        let given: bool = self.conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM injections
                              WHERE session_id = ?1 AND epoch = ?2
                                AND target_type = ?3 AND target_id = ?4
                                AND (?5 IS NULL OR at >= ?5))",
             params![session, epoch, kind, id, changed_at],
+            |r| r.get(0),
+        )?;
+        Ok(given || (matches!(target, Target::Item(_)) && self.created_here(session, id)?))
+    }
+
+    /// An item this session created in its current epoch, changed since
+    /// only by this session: the agent wrote it, so it is in the
+    /// conversation already. A compaction after the creation puts it back
+    /// in play (strictly after: timestamps have 1 s resolution).
+    fn created_here(&self, session: i64, id: i64) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM events c
+                  WHERE c.target_type = 'item' AND c.target_id = ?2
+                    AND c.action = 'create' AND c.session_id = ?1
+                    AND (?3 IS NULL OR c.at > ?3)
+                    AND NOT EXISTS (
+                        SELECT 1 FROM events o
+                         WHERE o.target_type = 'item' AND o.target_id = ?2
+                           AND o.id > c.id AND o.session_id IS NOT ?1))",
+            params![session, id.to_string(), self.reset_at],
             |r| r.get(0),
         )?)
     }

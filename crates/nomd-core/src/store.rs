@@ -1174,7 +1174,9 @@ impl Store {
     pub fn reset_context(&mut self) -> Result<()> {
         if let Some(id) = self.actor.session_id {
             self.conn.execute(
-                "UPDATE sessions SET context_epoch = context_epoch + 1 WHERE id = ?1",
+                "UPDATE sessions SET context_epoch = context_epoch + 1,
+                        context_reset_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
+                  WHERE id = ?1",
                 [id],
             )?;
         }

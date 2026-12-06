@@ -122,7 +122,7 @@ Fonte da verdade: `crates/nomd-core/migrations/*.sql`. Resumo:
 | `refs` | item → arquivo, commit, URL |
 | `tags` | etiquetas |
 | `rules` | substitui o CLAUDE.md: escopo (`global`, `project`, glob de caminho), `always`, `active`; indexada no FTS |
-| `sessions` | uma linha por sessão do agente; `external_id` = `session_id` do Claude Code; resumo, próximo passo, branch, worktree, commit, fim; `context_epoch` e `handoff_event` (seção 9.2) |
+| `sessions` | uma linha por sessão do agente; `external_id` = `session_id` do Claude Code; resumo, próximo passo, branch, worktree, commit, fim; `context_epoch`, `context_reset_at` e `handoff_event` (seção 9.2) |
 | `branches` | branches não-base, seu estado e `start_commit` (HEAD na primeira escrita) |
 | `events` | auditoria e base da reversão: alvo (tipo + id, sem FK), ação, campo, valor antigo/novo, sessão, branch, `reverted_at`. Só-anexa |
 | `injections` | telemetria de contexto: o que foi injetado, de onde (`start`, `prompt`, `pulled`), pontuação, tokens, época |
@@ -255,7 +255,7 @@ Regras por mensagem: `always` (se ainda não entraram), regras com escopo de cam
 
 **O que não cabe** no orçamento vira índice (título + ID, até 12 linhas, depois "… e mais N") e **não** é registrado: pode entrar inteiro numa mensagem seguinte.
 
-**Deduplicação por época**: `sessions.context_epoch` começa em 0 e avança quando a conversa perde o que foi injetado (compactação). Não se reinjeta o que já está em `injections` na sessão e época atuais, a não ser que o item ou a regra tenha mudado depois (`updated_at` posterior). O que o agente puxou com `show` também conta como já visto.
+**Deduplicação por época**: `sessions.context_epoch` começa em 0 e avança quando a conversa perde o que foi injetado (compactação). Não se reinjeta o que já está em `injections` na sessão e época atuais, a não ser que o item ou a regra tenha mudado depois (`updated_at` posterior). O que o agente puxou com `show` também conta como já visto. E um item que a própria sessão criou na época atual, sem mudança de outra sessão depois, não lhe é injetado: o agente o escreveu, então ele já está na conversa. Uma compactação posterior à criação (`sessions.context_reset_at`) o devolve ao jogo.
 
 **Resumo pendente**: `sessions.handoff_event` guarda o último evento coberto pelo resumo; o `Stop` só bloqueia se a sessão tem evento (fora os da própria sessão) depois dele.
 

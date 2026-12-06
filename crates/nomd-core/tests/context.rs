@@ -93,7 +93,6 @@ fn start_brings_rules_handoff_and_work_in_progress_once() {
 #[test]
 fn prompt_selects_by_citation_path_and_text() {
     let mut s = store();
-    s.ensure_session().unwrap();
     let cited = item(&mut s, Kind::Task, "Old finished task", None, &[]);
     s.set_status(cited, Status::Done, None).unwrap();
     let by_path = item(
@@ -114,6 +113,8 @@ fn prompt_selects_by_citation_path_and_text() {
     let closed = item(&mut s, Kind::Task, "Sessão antiga de worktree", None, &[]);
     s.set_status(closed, Status::Done, None).unwrap();
 
+    // Created before the session: not by it.
+    s.ensure_session().unwrap();
     let t = prompt(
         &s,
         &format!("see #{cited}; change store.rs for the sessão em worktrees"),
@@ -136,7 +137,6 @@ fn prompt_selects_by_citation_path_and_text() {
 #[test]
 fn changed_files_and_path_rules() {
     let mut s = store();
-    s.ensure_session().unwrap();
     item(
         &mut s,
         Kind::Bug,
@@ -148,6 +148,8 @@ fn changed_files_and_path_rules() {
         .unwrap();
     s.create_rule("docs/**", "Docs rule", false).unwrap();
 
+    // Created before the session: not by it.
+    s.ensure_session().unwrap();
     let changed = vec!["src/parser/lex.rs".to_owned()];
     let c = s
         .context_prompt("go on", &changed, PROMPT_BUDGET, &DEFAULT_COUNTER)
@@ -160,7 +162,6 @@ fn changed_files_and_path_rules() {
 #[test]
 fn blockers_and_parent_come_along() {
     let mut s = store();
-    s.ensure_session().unwrap();
     let epic = item(&mut s, Kind::Task, "Epic: hooks", None, &[]);
     let mut child = NewItem::new(Kind::Task, "Stop hook");
     child.parent_id = Some(epic);
@@ -168,6 +169,8 @@ fn blockers_and_parent_come_along() {
     let blocker = item(&mut s, Kind::Task, "Decide session linking", None, &[]);
     s.link(blocker, LinkKind::Blocks, child).unwrap();
 
+    // Created before the session: not by it.
+    s.ensure_session().unwrap();
     let t = prompt(&s, &format!("work on #{child}"));
     assert!(t.contains("Epic: hooks"), "{t}");
     assert!(t.contains("Decide session linking"), "{t}");
@@ -176,8 +179,9 @@ fn blockers_and_parent_come_along() {
 #[test]
 fn prompt_dedupes_until_the_item_changes_or_context_resets() {
     let mut s = store();
-    s.ensure_session().unwrap();
     let id = item(&mut s, Kind::Task, "Budget overflow index", None, &[]);
+    // Created before the session: not by it.
+    s.ensure_session().unwrap();
     let q = format!("#{id}");
     assert!(prompt(&s, &q).contains("Budget overflow"));
     assert_eq!(prompt(&s, &q), "", "already injected");
@@ -202,13 +206,49 @@ fn prompt_dedupes_until_the_item_changes_or_context_resets() {
 }
 
 #[test]
+fn what_the_session_created_is_not_given_back_to_it() {
+    let mut s = store();
+    s.start_session(Some("a")).unwrap();
+    let mine = item(
+        &mut s,
+        Kind::Decision,
+        "Weights stay until week 2",
+        None,
+        &[],
+    );
+    let q = format!("#{mine}");
+    assert_eq!(prompt(&s, &q), "", "the agent wrote it");
+
+    // Another session changes it: the agent no longer knows it as it is.
+    s.start_session(Some("b")).unwrap();
+    s.update_item(
+        mine,
+        ItemPatch {
+            body: Some(Some("unless noise passes 50%".into())),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    s.start_session(Some("a")).unwrap();
+    assert!(prompt(&s, &q).contains("unless noise passes 50%"));
+
+    // A compaction after the creation loses it too.
+    let other = item(&mut s, Kind::Note, "Pilot started on Sunday", None, &[]);
+    let q = format!("#{other}");
+    assert_eq!(prompt(&s, &q), "");
+    s.reset_context().unwrap();
+    assert!(prompt(&s, &q).contains("Pilot started"), "after compaction");
+}
+
+#[test]
 fn what_does_not_fit_goes_to_the_index() {
     let mut s = store();
-    s.ensure_session().unwrap();
     let long = "x".repeat(500);
     let ids: Vec<i64> = (0..6)
         .map(|i| item(&mut s, Kind::Task, &format!("Item {i}"), Some(&long), &[]))
         .collect();
+    // Created before the session: not by it.
+    s.ensure_session().unwrap();
     let q: Vec<String> = ids.iter().map(|i| format!("#{i}")).collect();
     let c = s
         .context_prompt(&q.join(" "), &[], 300, &CharRatio(3.0))
@@ -227,8 +267,9 @@ fn what_does_not_fit_goes_to_the_index() {
 #[test]
 fn one_common_word_is_not_enough() {
     let mut s = store();
-    s.ensure_session().unwrap();
     item(&mut s, Kind::Note, "Migração do banco para WAL", None, &[]);
+    // Created before the session: not by it.
+    s.ensure_session().unwrap();
     let t = prompt(&s, "qual o estado do banco de testes e da documentação?");
     assert_eq!(t, "", "only 'banco' matches");
     let t = prompt(&s, "o banco está em WAL?");
@@ -238,7 +279,6 @@ fn one_common_word_is_not_enough() {
 #[test]
 fn one_name_in_the_title_is_enough() {
     let mut s = store();
-    s.ensure_session().unwrap();
     item(
         &mut s,
         Kind::Decision,
@@ -253,6 +293,8 @@ fn one_name_in_the_title_is_enough() {
         Some("Já tem a comparação da busca com o PostgreSQL."),
         &[],
     );
+    // Created before the session: not by it.
+    s.ensure_session().unwrap();
     let t = prompt(&s, "vamos trocar o banco para postgresql?");
     assert!(t.contains("não PostgreSQL"), "name in the title: {t}");
     assert!(!t.contains("README"), "name only in the body: {t}");

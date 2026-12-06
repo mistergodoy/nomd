@@ -54,5 +54,10 @@ fn migrating_an_old_database_backs_it_up_first() {
     // An up-to-date database is not copied again.
     drop(conn);
     db::open(&path).unwrap();
-    assert_eq!(db::backups(&dir, "pre-v3").unwrap().len(), 1);
+    assert_eq!(
+        db::backups(&dir, &format!("pre-v{}", db::schema_version()))
+            .unwrap()
+            .len(),
+        1
+    );
 }
