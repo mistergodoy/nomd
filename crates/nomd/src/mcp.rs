@@ -2,9 +2,9 @@
 //!
 //! Every tool goes through the same `Store` operations as the CLI. Refusals
 //! (validation, constraints, triggers) come back as tool errors the agent
-//! can read and act on. One server process is one agent session: the
-//! session row is created on the first tool call, and every event the
-//! process writes carries it.
+//! can read and act on. The server joins the session the hooks opened for
+//! its worktree (Claude Code does not tell MCP servers its session id), or
+//! starts its own on the first tool call; every event it writes carries it.
 
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -66,7 +66,7 @@ impl Nomd {
 
     fn holder(store: &Store) -> String {
         match store.actor().session_id {
-            Some(id) => format!("session-{id}"),
+            Some(id) => nomd_core::session_holder(id),
             None => "mcp".to_owned(),
         }
     }

@@ -13,7 +13,13 @@ pub struct GitInfo {
     pub branch: Option<String>,
 }
 
+/// Trimmed stdout of a successful git command.
 fn run(dir: &Path, args: &[&str]) -> Option<String> {
+    run_raw(dir, args).map(|s| s.trim().to_owned())
+}
+
+/// Untrimmed stdout: porcelain formats start lines with a space.
+fn run_raw(dir: &Path, args: &[&str]) -> Option<String> {
     let out = Command::new("git")
         .args(args)
         .current_dir(dir)
@@ -22,7 +28,7 @@ fn run(dir: &Path, args: &[&str]) -> Option<String> {
     if !out.status.success() {
         return None;
     }
-    Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// `None` when `dir` is not inside a git worktree or git is not installed.
@@ -45,6 +51,28 @@ pub fn info(dir: &Path) -> Option<GitInfo> {
         toplevel,
         branch,
     })
+}
+
+/// Files changed in the worktree (modified, staged or untracked), relative to
+/// its root, with forward slashes. Empty outside git.
+pub fn changed_files(dir: &Path) -> Vec<String> {
+    let Some(out) = run_raw(dir, &["status", "--porcelain=v1", "--untracked-files=all"]) else {
+        return Vec::new();
+    };
+    out.lines()
+        .filter_map(|l| l.get(3..))
+        .map(|p| {
+            // Renames are "old -> new": the new path is the one that exists.
+            let p = p.rsplit(" -> ").next().unwrap_or(p);
+            p.trim_matches('"').replace('\\', "/")
+        })
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+/// Current commit, if any.
+pub fn head_commit(dir: &Path) -> Option<String> {
+    run(dir, &["rev-parse", "HEAD"]).filter(|h| !h.is_empty())
 }
 
 /// The branch the repository treats as base: `origin/HEAD` when known,

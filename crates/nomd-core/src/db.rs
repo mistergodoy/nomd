@@ -9,7 +9,10 @@ use crate::{Error, Result};
 
 /// Migrations in order. Index `i` brings the schema to `user_version = i + 1`.
 /// Never edit a released migration: append a new one.
-pub const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_init.sql")];
+pub const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/0001_init.sql"),
+    include_str!("../migrations/0002_context.sql"),
+];
 
 /// Schema version this binary writes.
 pub fn schema_version() -> i64 {

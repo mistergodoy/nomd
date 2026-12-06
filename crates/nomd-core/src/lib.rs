@@ -5,6 +5,7 @@
 //! operation that validates, writes and records its [`Event`]s, tagged with
 //! the git branch it was made on. See `docs/DESIGN.md`.
 
+pub mod context;
 pub mod db;
 mod error;
 pub mod git;
@@ -19,4 +20,4 @@ pub use model::{
     Event, Item, ItemDetail, ItemFilter, ItemPatch, Kind, LinkInfo, LinkKind, NewItem, RefKind,
     Rule, SearchHit, Session, Status,
 };
-pub use store::{Actor, Store};
+pub use store::{Actor, Store, session_holder};

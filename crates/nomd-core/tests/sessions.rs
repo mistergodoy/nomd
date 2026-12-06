@@ -126,3 +126,63 @@ fn rules_are_listed_deactivated_and_never_deleted() {
         .unwrap();
     assert_eq!(n, 1);
 }
+
+#[test]
+fn ending_a_session_releases_its_claims() {
+    let mut s = store();
+    let sid = s.start_session(Some("hook-1")).unwrap();
+    let id = s.create_item(NewItem::new(Kind::Task, "x")).unwrap();
+    s.claim(id, &nomd_core::session_holder(sid)).unwrap();
+    s.end_session(Some("abc123")).unwrap();
+    assert_eq!(s.get_item(id).unwrap().claimed_by, None);
+    let sess = s.get_session(sid).unwrap().unwrap();
+    assert!(sess.ended_at.is_some());
+    assert_eq!(sess.commit_hash.as_deref(), Some("abc123"));
+    s.end_session(None).unwrap(); // already ended: no-op
+
+    // Resuming reopens it.
+    assert_eq!(s.start_session(Some("hook-1")).unwrap(), sid);
+    assert!(s.get_session(sid).unwrap().unwrap().ended_at.is_none());
+}
+
+#[test]
+fn handoff_is_needed_only_after_writes() {
+    let mut s = store();
+    s.start_session(Some("hook-1")).unwrap();
+    assert!(!s.needs_handoff().unwrap(), "nothing written yet");
+    let id = s.create_item(NewItem::new(Kind::Task, "x")).unwrap();
+    assert!(s.needs_handoff().unwrap());
+    s.record_session("did x", "do y").unwrap();
+    assert!(!s.needs_handoff().unwrap());
+    s.set_status(id, nomd_core::Status::Done, None).unwrap();
+    assert!(s.needs_handoff().unwrap());
+    // Same summary text again still counts as a new handoff.
+    s.record_session("did x", "do y").unwrap();
+    assert!(!s.needs_handoff().unwrap());
+}
+
+#[test]
+fn mcp_process_joins_the_hook_session_of_its_worktree() {
+    let path = tempfile::tempdir().unwrap();
+    let db = path.path().join("state.db");
+    let actor = |wt: &str| Actor {
+        session_id: None,
+        branch: Some("main".into()),
+        worktree: Some(wt.into()),
+    };
+    // The hook opens the session for /repo.
+    let mut hook = Store::open(&db, actor("/repo")).unwrap();
+    let sid = hook.start_session(Some("claude-1")).unwrap();
+
+    // MCP servers of /repo and of another worktree.
+    let mut mcp = Store::open(&db, actor("/repo")).unwrap();
+    assert_eq!(mcp.ensure_session().unwrap(), sid);
+    let mut other = Store::open(&db, actor("/other")).unwrap();
+    assert_ne!(other.ensure_session().unwrap(), sid);
+
+    // /clear: the hook ends this session and opens a new one; the MCP
+    // server follows on its next call.
+    hook.end_session(None).unwrap();
+    let sid2 = hook.start_session(Some("claude-2")).unwrap();
+    assert_eq!(mcp.ensure_session().unwrap(), sid2);
+}

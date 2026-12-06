@@ -888,6 +888,11 @@ fn check_priority(p: u8) -> Result<()> {
     }
 }
 
+/// Claim holder name of a session (what the MCP server claims items as).
+pub fn session_holder(session_id: i64) -> String {
+    format!("session-{session_id}")
+}
+
 fn flag(b: bool) -> &'static str {
     if b { "1" } else { "0" }
 }
@@ -928,20 +933,35 @@ fn session_from_row(r: &Row<'_>) -> rusqlite::Result<Session> {
 
 impl Store {
     /// Starts a session and makes it the actor's: every later event carries
-    /// it. With `external_id`, an existing session with that id is resumed.
+    /// it. With `external_id`, an existing session with that id is resumed
+    /// (and reopened if it had ended).
     pub fn start_session(&mut self, external_id: Option<&str>) -> Result<i64> {
         let external_id = clean_opt(external_id);
         if let Some(ext) = external_id
-            && let Some(id) = self
+            && let Some((id, ended)) = self
                 .conn
                 .query_row(
-                    "SELECT id FROM sessions WHERE external_id = ?1",
+                    "SELECT id, ended_at FROM sessions WHERE external_id = ?1",
                     [ext],
-                    |r| r.get::<_, i64>(0),
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)),
                 )
                 .optional()?
         {
             self.actor.session_id = Some(id);
+            if let Some(ended) = ended {
+                self.write(|w| {
+                    w.conn
+                        .execute("UPDATE sessions SET ended_at = NULL WHERE id = ?1", [id])?;
+                    w.event(
+                        "session",
+                        &id.to_string(),
+                        "update",
+                        Some("ended_at"),
+                        Some(&ended),
+                        None,
+                    )
+                })?;
+            }
             return Ok(id);
         }
         let id = self.write(|w| {
@@ -964,12 +984,154 @@ impl Store {
         Ok(id)
     }
 
-    /// The actor's session, started on first use.
+    /// Makes the session with `external_id` the actor's, without creating
+    /// or reopening it. Returns its id, if it exists.
+    pub fn attach_session(&mut self, external_id: &str) -> Result<Option<i64>> {
+        let id = self
+            .conn
+            .query_row(
+                "SELECT id FROM sessions WHERE external_id = ?1",
+                [external_id.trim()],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?;
+        if id.is_some() {
+            self.actor.session_id = id;
+        }
+        Ok(id)
+    }
+
+    /// The actor's session. If it has none, or its session has ended, it
+    /// joins the open session a hook started for the same worktree (the MCP
+    /// server is not told Claude Code's session id); failing that, it
+    /// starts a new one.
     pub fn ensure_session(&mut self) -> Result<i64> {
-        match self.actor.session_id {
-            Some(id) => Ok(id),
+        if let Some(id) = self.actor.session_id {
+            let ended: Option<Option<String>> = self
+                .conn
+                .query_row("SELECT ended_at FROM sessions WHERE id = ?1", [id], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            if matches!(ended, Some(None)) {
+                return Ok(id);
+            }
+        }
+        let open: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT id FROM sessions
+                  WHERE ended_at IS NULL AND external_id IS NOT NULL AND worktree IS ?1
+                  ORDER BY id DESC LIMIT 1",
+                [&self.actor.worktree],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match open {
+            Some(id) => {
+                self.actor.session_id = Some(id);
+                Ok(id)
+            }
             None => self.start_session(None),
         }
+    }
+
+    /// Ends the actor's session: records when and at which commit, and
+    /// releases the claims it still holds. No-op without a session or if
+    /// it already ended.
+    pub fn end_session(&mut self, commit: Option<&str>) -> Result<()> {
+        let Some(id) = self.actor.session_id else {
+            return Ok(());
+        };
+        let holder = session_holder(id);
+        self.write(|w| {
+            let n = w.conn.execute(
+                &format!(
+                    "UPDATE sessions SET ended_at = {NOW}, commit_hash = coalesce(?1, commit_hash)
+                     WHERE id = ?2 AND ended_at IS NULL"
+                ),
+                params![commit, id],
+            )?;
+            if n == 0 {
+                return Ok(());
+            }
+            w.event(
+                "session",
+                &id.to_string(),
+                "update",
+                Some("ended_at"),
+                None,
+                commit,
+            )?;
+            let claimed: Vec<i64> = w
+                .conn
+                .prepare("SELECT id FROM items WHERE claimed_by = ?1")?
+                .query_map([&holder], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            for item in claimed {
+                w.conn.execute(
+                    &format!(
+                        "UPDATE items SET claimed_by = NULL, claimed_at = NULL, updated_at = {NOW}
+                         WHERE id = ?1"
+                    ),
+                    [item],
+                )?;
+                w.event(
+                    "item",
+                    &item.to_string(),
+                    "update",
+                    Some("claimed_by"),
+                    Some(&holder),
+                    None,
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Whether the actor's session wrote something after its last handoff
+    /// (what the Stop hook asks a summary for).
+    pub fn needs_handoff(&self) -> Result<bool> {
+        let Some(id) = self.actor.session_id else {
+            return Ok(false);
+        };
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM events e
+                  WHERE e.session_id = ?1
+                    AND e.id > coalesce((SELECT handoff_event FROM sessions WHERE id = ?1), 0)
+                    AND e.target_type <> 'session')",
+            [id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Context epoch of the actor's session (0 without one).
+    pub fn context_epoch(&self) -> Result<i64> {
+        let Some(id) = self.actor.session_id else {
+            return Ok(0);
+        };
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT context_epoch FROM sessions WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0))
+    }
+
+    /// The conversation lost what was injected (compaction): everything
+    /// relevant may be injected again. Telemetry, not an audited write.
+    pub fn reset_context(&mut self) -> Result<()> {
+        if let Some(id) = self.actor.session_id {
+            self.conn.execute(
+                "UPDATE sessions SET context_epoch = context_epoch + 1 WHERE id = ?1",
+                [id],
+            )?;
+        }
+        Ok(())
     }
 
     /// Records the handoff of the current session: what was done and what
@@ -1012,6 +1174,10 @@ impl Store {
                     Some(next_step),
                 )?;
             }
+            w.conn.execute(
+                "UPDATE sessions SET handoff_event = (SELECT max(id) FROM events) WHERE id = ?1",
+                [id],
+            )?;
             Ok(id)
         })
     }
@@ -1047,8 +1213,9 @@ impl Store {
     pub fn record_pull(&mut self, item_id: i64) -> Result<()> {
         if let Some(sid) = self.actor.session_id {
             self.conn.execute(
-                "INSERT INTO injections(session_id, origin, target_type, target_id)
-                 VALUES (?1, 'pulled', 'item', ?2)",
+                "INSERT INTO injections(session_id, origin, target_type, target_id, epoch)
+                 VALUES (?1, 'pulled', 'item', ?2,
+                         (SELECT context_epoch FROM sessions WHERE id = ?1))",
                 params![sid, item_id],
             )?;
         }

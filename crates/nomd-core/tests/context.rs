@@ -1,0 +1,253 @@
+use nomd_core::context::{CharRatio, DEFAULT_COUNTER, PROMPT_BUDGET, START_BUDGET};
+use nomd_core::{Actor, ItemPatch, Kind, LinkKind, NewItem, RefKind, Status, Store};
+
+fn store() -> Store {
+    Store::open_in_memory(Actor {
+        session_id: None,
+        branch: Some("main".into()),
+        worktree: Some("/repo".into()),
+    })
+    .unwrap()
+}
+
+fn item(s: &mut Store, kind: Kind, title: &str, body: Option<&str>, files: &[&str]) -> i64 {
+    let mut n = NewItem::new(kind, title);
+    n.body = body.map(str::to_owned);
+    n.refs = files
+        .iter()
+        .map(|f| (RefKind::File, (*f).to_owned()))
+        .collect();
+    s.create_item(n).unwrap()
+}
+
+fn prompt(s: &Store, text: &str) -> String {
+    s.context_prompt(text, &[], PROMPT_BUDGET, &DEFAULT_COUNTER)
+        .unwrap()
+        .text
+}
+
+/// Pretend everything injected so far happened long ago, so that any
+/// change made "now" counts as newer (timestamps have 1 s resolution).
+fn age_injections(s: &Store) {
+    s.connection()
+        .execute("UPDATE injections SET at = '2000-01-01T00:00:00Z'", [])
+        .unwrap();
+}
+
+#[test]
+fn start_brings_rules_handoff_and_work_in_progress_once() {
+    let mut s = store();
+    s.create_rule("project", "Always answer in Portuguese", true)
+        .unwrap();
+    s.create_rule("project", "Not an always rule", false)
+        .unwrap();
+    let wip = item(
+        &mut s,
+        Kind::Task,
+        "Hook installer",
+        Some("writes settings.local.json"),
+        &[],
+    );
+    s.set_status(wip, Status::InProgress, None).unwrap();
+    let p0 = item(&mut s, Kind::Bug, "Crash on empty prompt", None, &[]);
+    s.update_item(
+        p0,
+        ItemPatch {
+            priority: Some(0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    item(&mut s, Kind::Task, "Low priority chore", None, &[]);
+    s.start_session(Some("old")).unwrap();
+    s.record_session("did the parser", "write the hooks")
+        .unwrap();
+
+    s.start_session(Some("new")).unwrap();
+    let c = s.context_start(START_BUDGET, &DEFAULT_COUNTER).unwrap();
+    let t = &c.text;
+    assert!(t.contains("Always answer in Portuguese"), "{t}");
+    assert!(!t.contains("Not an always rule"), "{t}");
+    assert!(t.contains("next: write the hooks"), "{t}");
+    assert!(
+        t.contains("Hook installer") && t.contains("writes settings.local.json"),
+        "{t}"
+    );
+    assert!(t.contains("Crash on empty prompt"), "{t}");
+    assert!(!t.contains("Low priority chore"), "{t}");
+    assert!(t.contains("1 more ready item"), "{t}");
+    assert_eq!(c.injected, 3, "rule, handoff, in-progress item");
+
+    // Same epoch: nothing recorded is repeated.
+    let again = s.context_start(START_BUDGET, &DEFAULT_COUNTER).unwrap();
+    assert!(!again.text.contains("Always answer"), "{}", again.text);
+    assert!(!again.text.contains("Hook installer"), "{}", again.text);
+
+    // After a compaction everything comes back.
+    s.reset_context().unwrap();
+    let after = s.context_start(START_BUDGET, &DEFAULT_COUNTER).unwrap();
+    assert!(after.text.contains("Always answer"), "{}", after.text);
+    assert!(after.text.contains("Hook installer"), "{}", after.text);
+}
+
+#[test]
+fn prompt_selects_by_citation_path_and_text() {
+    let mut s = store();
+    s.ensure_session().unwrap();
+    let cited = item(&mut s, Kind::Task, "Old finished task", None, &[]);
+    s.set_status(cited, Status::Done, None).unwrap();
+    let by_path = item(
+        &mut s,
+        Kind::Debt,
+        "Store has no connection pool",
+        None,
+        &["crates/nomd-core/src/store.rs"],
+    );
+    let by_text = item(
+        &mut s,
+        Kind::Decision,
+        "Sessões compartilhadas entre worktrees",
+        Some("O banco fica no git-common-dir"),
+        &[],
+    );
+    let unrelated = item(&mut s, Kind::Task, "Write the README", None, &[]);
+    let closed = item(&mut s, Kind::Task, "Sessão antiga de worktree", None, &[]);
+    s.set_status(closed, Status::Done, None).unwrap();
+
+    let t = prompt(
+        &s,
+        &format!("see #{cited}; change store.rs for the sessão em worktrees"),
+    );
+    assert!(
+        t.contains("Old finished task"),
+        "cited closed item comes: {t}"
+    );
+    assert!(t.contains("connection pool"), "path match: {t}");
+    assert!(t.contains("Sessões compartilhadas"), "text match: {t}");
+    assert!(t.contains("git-common-dir"), "body comes with it: {t}");
+    assert!(!t.contains("README"), "{t}");
+    assert!(
+        !t.contains("Sessão antiga"),
+        "closed task only when cited: {t}"
+    );
+    let _ = (by_path, by_text, unrelated);
+}
+
+#[test]
+fn changed_files_and_path_rules() {
+    let mut s = store();
+    s.ensure_session().unwrap();
+    item(
+        &mut s,
+        Kind::Bug,
+        "Parser drops BOM",
+        None,
+        &["src/parser/lex.rs"],
+    );
+    s.create_rule("src/parser/**", "Parser changes need a fuzz run", false)
+        .unwrap();
+    s.create_rule("docs/**", "Docs rule", false).unwrap();
+
+    let changed = vec!["src/parser/lex.rs".to_owned()];
+    let c = s
+        .context_prompt("go on", &changed, PROMPT_BUDGET, &DEFAULT_COUNTER)
+        .unwrap();
+    assert!(c.text.contains("Parser drops BOM"), "{}", c.text);
+    assert!(c.text.contains("fuzz run"), "{}", c.text);
+    assert!(!c.text.contains("Docs rule"), "{}", c.text);
+}
+
+#[test]
+fn blockers_and_parent_come_along() {
+    let mut s = store();
+    s.ensure_session().unwrap();
+    let epic = item(&mut s, Kind::Task, "Epic: hooks", None, &[]);
+    let mut child = NewItem::new(Kind::Task, "Stop hook");
+    child.parent_id = Some(epic);
+    let child = s.create_item(child).unwrap();
+    let blocker = item(&mut s, Kind::Task, "Decide session linking", None, &[]);
+    s.link(blocker, LinkKind::Blocks, child).unwrap();
+
+    let t = prompt(&s, &format!("work on #{child}"));
+    assert!(t.contains("Epic: hooks"), "{t}");
+    assert!(t.contains("Decide session linking"), "{t}");
+}
+
+#[test]
+fn prompt_dedupes_until_the_item_changes_or_context_resets() {
+    let mut s = store();
+    s.ensure_session().unwrap();
+    let id = item(&mut s, Kind::Task, "Budget overflow index", None, &[]);
+    let q = format!("#{id}");
+    assert!(prompt(&s, &q).contains("Budget overflow"));
+    assert_eq!(prompt(&s, &q), "", "already injected");
+
+    age_injections(&s);
+    s.update_item(
+        id,
+        ItemPatch {
+            body: Some(Some("now with a body".into())),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        prompt(&s, &q).contains("now with a body"),
+        "changed: injected again"
+    );
+    assert_eq!(prompt(&s, &q), "");
+
+    s.reset_context().unwrap();
+    assert!(prompt(&s, &q).contains("Budget overflow"), "new epoch");
+}
+
+#[test]
+fn what_does_not_fit_goes_to_the_index() {
+    let mut s = store();
+    s.ensure_session().unwrap();
+    let long = "x".repeat(500);
+    let ids: Vec<i64> = (0..6)
+        .map(|i| item(&mut s, Kind::Task, &format!("Item {i}"), Some(&long), &[]))
+        .collect();
+    let q: Vec<String> = ids.iter().map(|i| format!("#{i}")).collect();
+    let c = s
+        .context_prompt(&q.join(" "), &[], 300, &CharRatio(3.0))
+        .unwrap();
+    assert!(c.injected >= 1 && c.indexed >= 1, "{c:?}");
+    assert!(c.text.contains("also relevant"), "{}", c.text);
+    assert_eq!(c.injected + c.indexed, 6);
+
+    // Indexed items were not recorded: they can still come in full later.
+    let rest = s
+        .context_prompt(&q.join(" "), &[], 100_000, &CharRatio(3.0))
+        .unwrap();
+    assert_eq!(rest.injected, c.indexed, "{}", rest.text);
+}
+
+#[test]
+fn one_common_word_is_not_enough() {
+    let mut s = store();
+    s.ensure_session().unwrap();
+    item(&mut s, Kind::Note, "Migração do banco para WAL", None, &[]);
+    let t = prompt(&s, "qual o estado do banco de testes e da documentação?");
+    assert_eq!(t, "", "only 'banco' matches");
+    let t = prompt(&s, "o banco está em WAL?");
+    assert!(t.contains("Migração"), "{t}");
+}
+
+#[test]
+fn without_a_session_nothing_is_recorded() {
+    let mut s = store();
+    let id = item(&mut s, Kind::Task, "Anything", None, &[]);
+    let q = format!("#{id}");
+    assert!(prompt(&s, &q).contains("Anything"));
+    assert!(
+        prompt(&s, &q).contains("Anything"),
+        "no dedupe without session"
+    );
+    let n: i64 = s
+        .connection()
+        .query_row("SELECT count(*) FROM injections", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 0);
+}

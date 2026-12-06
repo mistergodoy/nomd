@@ -1,0 +1,647 @@
+//! Context selection: what the hooks inject into the agent's conversation
+//! (docs/DESIGN.md §9).
+//!
+//! Two moments:
+//! - **start** of a session: `always` rules, the last handoff, items in
+//!   progress and a short list of ready items;
+//! - each **prompt**: items and rules the prompt points at (cited `#N`,
+//!   file paths in the prompt or in the git diff, full-text match), plus
+//!   their blockers and parents.
+//!
+//! Both stay within a token budget, skip what this session already got in
+//! its current context epoch (unless it changed since) and record what they
+//! injected in `injections`, which feeds the miss/hit/noise metrics.
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+
+use globset::Glob;
+use rusqlite::{Connection, params};
+
+use crate::model::{Item, Kind, Status};
+use crate::search::{any_of, terms};
+use crate::{ItemFilter, Result, Store, render};
+
+/// Estimates how many tokens a text costs. Behind a trait so a real
+/// tokenizer can replace the estimate.
+pub trait TokenCounter {
+    fn tokens(&self, text: &str) -> usize;
+}
+
+/// `chars / ratio`, rounded up. About 3 characters per token is a cautious
+/// estimate for mixed Portuguese, English and code.
+#[derive(Debug, Clone, Copy)]
+pub struct CharRatio(pub f64);
+
+impl TokenCounter for CharRatio {
+    fn tokens(&self, text: &str) -> usize {
+        (text.chars().count() as f64 / self.0).ceil() as usize
+    }
+}
+
+pub const DEFAULT_COUNTER: CharRatio = CharRatio(3.0);
+pub const START_BUDGET: usize = 2500;
+pub const PROMPT_BUDGET: usize = 2000;
+
+// Scores (tuned in Phase 6 from the injection metrics).
+const CITED: f64 = 100.0;
+const ALWAYS_RULE: f64 = 50.0;
+const PATH_IN_PROMPT: f64 = 8.0;
+const PATH_CHANGED: f64 = 4.0;
+const TEXT: f64 = 5.0;
+/// A text match counts only if its BM25 score is at least this fraction of
+/// the best one.
+const TEXT_MIN_RATIO: f64 = 0.25;
+const BLOCKER: f64 = 6.0;
+const PARENT: f64 = 4.0;
+const PRIORITY_STEP: f64 = 0.3;
+const IN_PROGRESS: f64 = 0.5;
+const THRESHOLD: f64 = 2.0;
+
+const MAX_TERMS: usize = 48;
+const TEXT_CANDIDATES: usize = 30;
+const BODY_CHARS: usize = 600;
+const INDEX_MAX: usize = 12;
+
+/// What to inject, ready to print.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Context {
+    /// Empty when there is nothing new to say.
+    pub text: String,
+    pub tokens: usize,
+    /// Entries injected in full (recorded in `injections`).
+    pub injected: usize,
+    /// Entries that did not fit and went to the title index.
+    pub indexed: usize,
+}
+
+#[derive(Clone, Copy)]
+enum Target {
+    Item(i64),
+    Rule(i64),
+    Session(i64),
+}
+
+impl Target {
+    fn parts(self) -> (&'static str, i64) {
+        match self {
+            Target::Item(id) => ("item", id),
+            Target::Rule(id) => ("rule", id),
+            Target::Session(id) => ("session", id),
+        }
+    }
+}
+
+/// Accumulates sections within the budget and remembers what to record.
+struct Builder<'a> {
+    conn: &'a Connection,
+    counter: &'a dyn TokenCounter,
+    origin: &'static str,
+    session: Option<(i64, i64)>,
+    budget: usize,
+    used: usize,
+    out: String,
+    section: Option<&'static str>,
+    records: Vec<(Target, f64, usize)>,
+    index: Vec<String>,
+    overflow: usize,
+}
+
+impl<'a> Builder<'a> {
+    fn new(
+        store: &'a Store,
+        counter: &'a dyn TokenCounter,
+        origin: &'static str,
+        budget: usize,
+    ) -> Result<Self> {
+        let session = match store.actor().session_id {
+            Some(id) => Some((id, store.context_epoch()?)),
+            None => None,
+        };
+        Ok(Self {
+            conn: store.connection(),
+            counter,
+            origin,
+            session,
+            budget,
+            used: 0,
+            out: String::new(),
+            section: None,
+            records: Vec::new(),
+            index: Vec::new(),
+            overflow: 0,
+        })
+    }
+
+    /// Whether this session already got `target` in the current epoch, at
+    /// or after `changed_at` (its last change, when it has one).
+    fn already(&self, target: Target, changed_at: Option<&str>) -> Result<bool> {
+        let Some((session, epoch)) = self.session else {
+            return Ok(false);
+        };
+        let (kind, id) = target.parts();
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM injections
+                             WHERE session_id = ?1 AND epoch = ?2
+                               AND target_type = ?3 AND target_id = ?4
+                               AND (?5 IS NULL OR at >= ?5))",
+            params![session, epoch, kind, id, changed_at],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Starts a section; its header is written with its first entry.
+    fn section(&mut self, title: &'static str) {
+        self.section = Some(title);
+    }
+
+    /// Adds an entry if it fits. Returns whether it was added.
+    fn push(&mut self, text: &str, target: Option<Target>, score: f64) -> bool {
+        let header = self
+            .section
+            .map(|s| format!("## {s}\n"))
+            .unwrap_or_default();
+        let cost = self.counter.tokens(&header) + self.counter.tokens(text);
+        if self.used + cost > self.budget {
+            return false;
+        }
+        self.out.push_str(&header);
+        self.out.push_str(text);
+        if !text.ends_with('\n') {
+            self.out.push('\n');
+        }
+        self.section = None;
+        self.used += cost;
+        if let Some(t) = target {
+            self.records.push((t, score, cost));
+        }
+        true
+    }
+
+    /// Title line for what did not fit.
+    fn index(&mut self, line: String) {
+        if self.index.len() < INDEX_MAX {
+            self.index.push(line);
+        } else {
+            self.overflow += 1;
+        }
+    }
+
+    fn finish(mut self, preamble: &str) -> Result<Context> {
+        let indexed = self.index.len() + self.overflow;
+        if !self.index.is_empty() {
+            let _ = writeln!(
+                self.out,
+                "## also relevant (titles only; call show for details)"
+            );
+            for line in &self.index {
+                let _ = writeln!(self.out, "{line}");
+            }
+            if self.overflow > 0 {
+                let _ = writeln!(self.out, "... and {} more", self.overflow);
+            }
+        }
+        if self.out.is_empty() {
+            return Ok(Context::default());
+        }
+        let text = format!("{preamble}\n{}", self.out);
+        let tokens = self.counter.tokens(&text);
+        if let Some((session, epoch)) = self.session {
+            let tx = self.conn.unchecked_transaction()?;
+            {
+                let mut stmt = tx.prepare(
+                    "INSERT INTO injections(session_id, origin, target_type, target_id,
+                                            score, tokens, epoch)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                )?;
+                for (target, score, cost) in &self.records {
+                    let (kind, id) = target.parts();
+                    stmt.execute(params![
+                        session,
+                        self.origin,
+                        kind,
+                        id,
+                        score,
+                        *cost as i64,
+                        epoch
+                    ])?;
+                }
+            }
+            tx.commit()?;
+        }
+        Ok(Context {
+            text,
+            tokens,
+            injected: self.records.len(),
+            indexed,
+        })
+    }
+}
+
+const START_PREAMBLE: &str = "nomd: this project's memory (rules, tasks, debts, decisions, \
+handoffs) lives in the nomd database. Use the nomd MCP tools (ready, search, show, \
+create_item, set_status, record_session...) instead of notes, todos or handoffs in .md files.";
+
+const PROMPT_PREAMBLE: &str = "nomd: from the project database, relevant to this message:";
+
+/// Item line plus its body, shortened.
+fn item_block(i: &Item) -> String {
+    let mut out = render::item_line(i);
+    if let Some(body) = i.body.as_deref().map(str::trim).filter(|b| !b.is_empty()) {
+        let short: String = body.chars().take(BODY_CHARS).collect();
+        let cut = short.len() < body.len();
+        for line in short.lines() {
+            let _ = write!(out, "\n    {line}");
+        }
+        if cut {
+            out.push_str(" …");
+        }
+    }
+    out
+}
+
+impl Store {
+    /// Context for the start of a session (SessionStart hook).
+    pub fn context_start(&self, budget: usize, counter: &dyn TokenCounter) -> Result<Context> {
+        let mut b = Builder::new(self, counter, "start", budget)?;
+
+        b.section("rules");
+        for r in self.list_rules(false)?.into_iter().filter(|r| r.always) {
+            let t = Target::Rule(r.id);
+            if !b.already(t, Some(&r.updated_at))? {
+                b.push(&render::rule_line(&r), Some(t), ALWAYS_RULE);
+            }
+        }
+
+        b.section("last handoff");
+        if let Some(s) = self.last_handoff()? {
+            let t = Target::Session(s.id);
+            if !b.already(t, None)? {
+                b.push(&render::handoff(&s), Some(t), ALWAYS_RULE);
+            }
+        }
+
+        b.section("in progress");
+        let in_progress = self.list_items(&ItemFilter {
+            statuses: vec![Status::InProgress],
+            ..ItemFilter::default()
+        })?;
+        for i in &in_progress {
+            let t = Target::Item(i.id);
+            if b.already(t, Some(&i.updated_at))? {
+                continue;
+            }
+            if !b.push(&item_block(i), Some(t), CITED) {
+                b.index(render::item_line(i));
+            }
+        }
+
+        // Ready items are listed as an index (one line each, not recorded):
+        // a prompt about one of them still brings its body.
+        b.section("ready (P0/P1)");
+        let ready: Vec<Item> = self
+            .ready()?
+            .into_iter()
+            .filter(|i| i.status != Status::InProgress)
+            .collect();
+        let mut rest = 0;
+        for i in &ready {
+            if i.priority > 1 || !b.push(&render::item_line(i), None, 0.0) {
+                rest += 1;
+            }
+        }
+        if rest > 0 {
+            b.section("ready");
+            b.push(
+                &format!("{rest} more ready item(s): call ready to list them"),
+                None,
+                0.0,
+            );
+        }
+
+        b.finish(START_PREAMBLE)
+    }
+
+    /// Context for one user message (UserPromptSubmit hook). `changed` are
+    /// the worktree's changed files (from git), relative to its root.
+    pub fn context_prompt(
+        &self,
+        prompt: &str,
+        changed: &[String],
+        budget: usize,
+        counter: &dyn TokenCounter,
+    ) -> Result<Context> {
+        let conn = self.connection();
+        let cited = cited_ids(prompt);
+        let prompt_paths = paths_in(prompt);
+        let terms = terms(prompt, MAX_TERMS);
+
+        // ---- items
+        let mut scores: HashMap<i64, f64> = HashMap::new();
+        let add = |scores: &mut HashMap<i64, f64>, id: i64, s: f64| {
+            *scores.entry(id).or_default() += s;
+        };
+        for &id in &cited {
+            add(&mut scores, id, CITED);
+        }
+        {
+            let mut stmt = conn.prepare("SELECT item_id, value FROM refs WHERE kind = 'file'")?;
+            let refs = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+            for r in refs {
+                let (id, value) = r?;
+                let value = normalize_path(&value);
+                if let Some(s) = path_score(&value, &prompt_paths, changed) {
+                    add(&mut scores, id, s);
+                }
+            }
+        }
+        if let Some(q) = any_of(&terms) {
+            let mut stmt = conn.prepare(
+                "SELECT i.id, bm25(items_fts, 10.0, 1.0), i.search_title, coalesce(i.search_body, '')
+                   FROM items_fts JOIN items i ON i.id = items_fts.rowid
+                  WHERE items_fts MATCH ?1
+                  ORDER BY 2, i.id LIMIT ?2",
+            )?;
+            let hits = stmt
+                .query_map(params![q, TEXT_CANDIDATES as i64], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        -r.get::<_, f64>(1)?,
+                        format!("{} {}", r.get::<_, String>(2)?, r.get::<_, String>(3)?),
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (id, s) in text_scores(&terms, &hits) {
+                add(&mut scores, id, s);
+            }
+        }
+
+        // Closed work only when cited; archived only when cited.
+        let mut items: HashMap<i64, Item> = HashMap::new();
+        scores.retain(|&id, _| {
+            let Ok(item) = self.get_item(id) else {
+                return false;
+            };
+            let keep = cited.contains(&id)
+                || !(item.archived
+                    || item.status == Status::Discarded
+                    || (item.status.is_closed()
+                        && matches!(item.kind, Kind::Task | Kind::Debt | Kind::Bug)));
+            if keep {
+                items.insert(id, item);
+            }
+            keep
+        });
+
+        // Graph: what blocks a relevant item, and its parent.
+        let relevant: Vec<i64> = scores
+            .iter()
+            .filter(|(_, s)| **s >= THRESHOLD)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in relevant {
+            let mut stmt = conn.prepare(
+                "SELECT l.src_id FROM links l JOIN items s ON s.id = l.src_id
+                  WHERE l.kind = 'blocks' AND l.dst_id = ?1
+                    AND s.status NOT IN ('done','discarded')",
+            )?;
+            let blockers = stmt
+                .query_map([id], |r| r.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let parent = items[&id].parent_id;
+            for (other, s) in blockers
+                .into_iter()
+                .map(|b| (b, BLOCKER))
+                .chain(parent.map(|p| (p, PARENT)))
+            {
+                if let std::collections::hash_map::Entry::Vacant(slot) = items.entry(other) {
+                    let item = self.get_item(other)?;
+                    if item.archived || item.status.is_closed() {
+                        continue;
+                    }
+                    slot.insert(item);
+                }
+                add(&mut scores, other, s);
+            }
+        }
+
+        for (id, s) in scores.iter_mut() {
+            let i = &items[id];
+            *s += f64::from(4 - i.priority.min(4)) * PRIORITY_STEP;
+            if i.status == Status::InProgress {
+                *s += IN_PROGRESS;
+            }
+        }
+        let mut ranked: Vec<(i64, f64)> = scores
+            .into_iter()
+            .filter(|(_, s)| *s >= THRESHOLD)
+            .collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+
+        // ---- rules
+        let mut rule_scores: HashMap<i64, f64> = HashMap::new();
+        let rules = self.list_rules(false)?;
+        for r in &rules {
+            if r.always {
+                rule_scores.insert(r.id, ALWAYS_RULE);
+            } else if !matches!(r.scope.as_str(), "global" | "project")
+                && let Ok(glob) = Glob::new(&r.scope)
+            {
+                let m = glob.compile_matcher();
+                let s = if prompt_paths.iter().any(|p| m.is_match(p)) {
+                    Some(PATH_IN_PROMPT)
+                } else if changed.iter().any(|p| m.is_match(normalize_path(p))) {
+                    Some(PATH_CHANGED)
+                } else {
+                    None
+                };
+                if let Some(s) = s {
+                    rule_scores.insert(r.id, s);
+                }
+            }
+        }
+        if let Some(q) = any_of(&terms) {
+            let mut stmt = conn.prepare(
+                "SELECT r.id, bm25(rules_fts), r.search_text
+                   FROM rules_fts JOIN rules r ON r.id = rules_fts.rowid
+                  WHERE rules_fts MATCH ?1 AND r.active = 1 AND r.always = 0
+                  ORDER BY 2, r.id LIMIT ?2",
+            )?;
+            let hits = stmt
+                .query_map(params![q, TEXT_CANDIDATES as i64], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        -r.get::<_, f64>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (id, s) in text_scores(&terms, &hits) {
+                *rule_scores.entry(id).or_default() += s;
+            }
+        }
+
+        // ---- output
+        let mut b = Builder::new(self, counter, "prompt", budget)?;
+        b.section("rules");
+        let mut ranked_rules: Vec<(i64, f64)> = rule_scores
+            .into_iter()
+            .filter(|(_, s)| *s >= THRESHOLD)
+            .collect();
+        ranked_rules.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        for (id, score) in ranked_rules {
+            let Some(r) = rules.iter().find(|r| r.id == id) else {
+                continue;
+            };
+            let t = Target::Rule(id);
+            if !b.already(t, Some(&r.updated_at))? && !b.push(&render::rule_line(r), Some(t), score)
+            {
+                b.index(render::rule_line(r));
+            }
+        }
+
+        b.section("items");
+        for (id, score) in ranked {
+            let i = &items[&id];
+            let t = Target::Item(id);
+            if b.already(t, Some(&i.updated_at))? {
+                continue;
+            }
+            if !b.push(&item_block(i), Some(t), score) {
+                b.index(render::item_line(i));
+            }
+        }
+
+        b.finish(PROMPT_PREAMBLE)
+    }
+}
+
+/// `#12` references in free text (not `abc#12`, not `#12a`).
+fn cited_ids(text: &str) -> Vec<i64> {
+    let mut out = Vec::new();
+    let chars: Vec<char> = text.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        if c != '#' || (i > 0 && chars[i - 1].is_alphanumeric()) {
+            continue;
+        }
+        let digits: String = chars[i + 1..]
+            .iter()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        let after = chars.get(i + 1 + digits.len());
+        if digits.is_empty() || after.is_some_and(|c| c.is_alphanumeric() || *c == '_') {
+            continue;
+        }
+        if let Ok(id) = digits.parse::<i64>()
+            && !out.contains(&id)
+        {
+            out.push(id);
+        }
+    }
+    out
+}
+
+/// Forward slashes, no leading `./`.
+fn normalize_path(p: &str) -> String {
+    let p = p.replace('\\', "/");
+    p.strip_prefix("./").unwrap_or(&p).to_owned()
+}
+
+/// Things in the prompt that look like file paths: contain a slash, or end
+/// in `.ext`. A `:line` suffix is dropped.
+fn paths_in(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in text.split(|c: char| c.is_whitespace() || "\"'`()[]{}<>,;".contains(c)) {
+        let w = raw.trim_end_matches(['.', ':', '!', '?']);
+        let w = match w.rsplit_once(':') {
+            Some((p, line)) if line.chars().all(|c| c.is_ascii_digit()) => p,
+            _ => w,
+        };
+        if w.contains("://") || w.is_empty() {
+            continue;
+        }
+        let has_slash = w.contains('/') || w.contains('\\');
+        let has_ext = w.rsplit_once('.').is_some_and(|(name, ext)| {
+            !name.is_empty()
+                && (1..=6).contains(&ext.len())
+                && ext.chars().all(|c| c.is_ascii_alphanumeric())
+                && ext.chars().any(|c| c.is_ascii_alphabetic())
+        });
+        if has_slash || has_ext {
+            let p = normalize_path(w);
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// Same file, allowing one side to be a suffix of the other
+/// (`store.rs` ~ `crates/nomd-core/src/store.rs`).
+fn same_file(a: &str, b: &str) -> bool {
+    a == b
+        || a.strip_suffix(b).is_some_and(|p| p.ends_with('/'))
+        || b.strip_suffix(a).is_some_and(|p| p.ends_with('/'))
+}
+
+fn path_score(value: &str, prompt_paths: &[String], changed: &[String]) -> Option<f64> {
+    if prompt_paths.iter().any(|p| same_file(value, p)) {
+        Some(PATH_IN_PROMPT)
+    } else if changed.iter().any(|p| same_file(value, &normalize_path(p))) {
+        Some(PATH_CHANGED)
+    } else {
+        None
+    }
+}
+
+/// Text score per hit: `TEXT × score / best`, kept only when the ratio is
+/// at least `TEXT_MIN_RATIO` and the hit matches at least two of the
+/// prompt's terms (or the only one): one common word is not enough.
+fn text_scores(terms: &[String], hits: &[(i64, f64, String)]) -> Vec<(i64, f64)> {
+    let Some(best) = hits.iter().map(|h| h.1).reduce(f64::max) else {
+        return Vec::new();
+    };
+    if best <= 0.0 {
+        return Vec::new();
+    }
+    let need = terms.len().min(2);
+    hits.iter()
+        .filter_map(|(id, score, text)| {
+            let ratio = score / best;
+            let words: Vec<&str> = text.split(' ').collect();
+            let matched = terms.iter().filter(|t| words.contains(&t.as_str())).count();
+            (ratio >= TEXT_MIN_RATIO && matched >= need).then_some((*id, TEXT * ratio))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cited() {
+        assert_eq!(
+            cited_ids("fix #12 and #3, not a#4 nor #5x; #12 again"),
+            [12, 3]
+        );
+        assert_eq!(cited_ids("#7."), [7]);
+    }
+
+    #[test]
+    fn paths() {
+        let p = paths_in("look at `crates/nomd/src/main.rs:42` and store.rs, see https://x.y/z.");
+        assert_eq!(p, ["crates/nomd/src/main.rs", "store.rs"]);
+        assert!(paths_in("version 1.2 is out. Done.").is_empty());
+        assert!(same_file("crates/nomd-core/src/store.rs", "store.rs"));
+        assert!(same_file("store.rs", "src/store.rs"));
+        assert!(!same_file("crates/x/restore.rs", "store.rs"));
+    }
+
+    #[test]
+    fn char_ratio() {
+        assert_eq!(CharRatio(3.0).tokens("abcd"), 2);
+        assert_eq!(CharRatio(3.0).tokens("ção"), 1);
+    }
+}

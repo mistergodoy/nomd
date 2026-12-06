@@ -174,6 +174,37 @@ pub fn fts_query(input: &str) -> Option<String> {
 
 /// Reindexes when the stored normalization version differs from
 /// [`SEARCH_VERSION`]. Returns whether it reindexed.
+/// Distinct search terms of free text (a prompt): stems without stopwords,
+/// in order of appearance, at most `max`. No query syntax: quotes and `*`
+/// are plain characters here.
+pub fn terms(text: &str, max: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for w in words(text) {
+        if STOPWORDS.contains(&w.as_str()) {
+            continue;
+        }
+        let s = stem(&w);
+        if s.len() > 1 && !out.contains(&s) {
+            out.push(s);
+            if out.len() == max {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// FTS5 query matching any of `terms` (from [`terms`]).
+pub fn any_of(terms: &[String]) -> Option<String> {
+    (!terms.is_empty()).then(|| {
+        terms
+            .iter()
+            .map(|t| format!("\"{t}\""))
+            .collect::<Vec<_>>()
+            .join(" OR ")
+    })
+}
+
 pub(crate) fn ensure_index(conn: &mut Connection) -> Result<bool> {
     let stored: Option<String> = conn
         .query_row(

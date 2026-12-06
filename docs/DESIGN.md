@@ -2,6 +2,7 @@
 
 > Documento de desenho. Ironia registrada: é o último .md do projeto.
 > Revisão 2 (05/12/2026): incorpora a revisão do desenho e as decisões fechadas.
+> Revisão 3 (05/12/2026): Fase 4 — seleção de contexto e hooks (seções 8 e 9.2).
 > Identificadores (tabelas, colunas, comandos, ferramentas) em inglês; o texto
 > deste documento segue em português.
 
@@ -107,10 +108,10 @@ Fonte da verdade: `crates/nomd-core/migrations/*.sql`. Resumo:
 | `refs` | item → arquivo, commit, URL |
 | `tags` | etiquetas |
 | `rules` | substitui o CLAUDE.md: escopo (`global`, `project`, glob de caminho), `always`, `active`; indexada no FTS |
-| `sessions` | uma linha por sessão do agente; `external_id` = `session_id` do Claude Code; resumo, próximo passo, branch, worktree, commit |
+| `sessions` | uma linha por sessão do agente; `external_id` = `session_id` do Claude Code; resumo, próximo passo, branch, worktree, commit, fim; `context_epoch` e `handoff_event` (seção 9.2) |
 | `branches` | branches não-base e seu estado |
 | `events` | auditoria e base da reversão: alvo (tipo + id, sem FK), ação, campo, valor antigo/novo, sessão, branch, `reverted_at`. Só-anexa |
-| `injections` | telemetria de contexto: o que foi injetado, de onde, pontuação, tokens |
+| `injections` | telemetria de contexto: o que foi injetado, de onde (`start`, `prompt`, `pulled`), pontuação, tokens, época |
 | `items_fts`, `rules_fts` | FTS5 de conteúdo externo sobre as colunas `search_*` |
 | view `ready` | "o que dá para fazer agora": `task`/`debt`/`bug` abertos, sem bloqueador aberto, sem filho aberto |
 
@@ -132,13 +133,19 @@ Datas gravadas em UTC (`YYYY-MM-DDTHH:MM:SSZ`); a CLI mostra em hora local.
 
 ## 8. Integração com Claude Code
 
-| Hook | Ação |
-|---|---|
-| `SessionStart` | abre/retoma a sessão por `session_id`; roda `verify` rápido; injeta regras `always`, último resumo, itens prontos P0/P1, índice resumido. Com `source: "compact"`, reinjeta o que a compactação levou e zera a deduplicação |
-| `UserPromptSubmit` | `nomd context --prompt`: busca + escopo de caminho + grafo; injeta só o relevante e ainda não injetado nesta sessão. **Falha ruidosa mora aqui**: se o banco estiver quebrado, sai com código 2 e o pedido é barrado com a mensagem de erro |
-| `Stop` | dispara a cada resposta: só bloqueia (pedindo resumo e próximo passo) se houve escrita no banco desde o último resumo, e respeita `stop_hook_active` para não entrar em laço |
-| `SessionEnd` | fecha a sessão mecanicamente (fim, branch, commit). Não envolve o modelo |
-| `PreCompact` | só registro mecânico (não dá a vez ao modelo) |
+Um subcomando só, `nomd hook <evento>`, lê o JSON do evento no stdin e responde em JSON no stdout (contexto em `hookSpecificOutput.additionalContext`). `nomd init --hooks` grava os quatro hooks em `.claude/settings.local.json` da worktree, sem mexer no que já está lá (outras chaves, outros hooks, ordem das chaves).
+
+| Hook | `nomd hook …` | Ação |
+|---|---|---|
+| `SessionStart` | `session-start` | abre a sessão com o `session_id` do Claude Code (ou a retoma, reabrindo se tinha terminado); injeta o contexto de início (seção 9.2). Com `source: "compact"`, avança a época de contexto e reinjeta tudo |
+| `UserPromptSubmit` | `prompt` | contexto da mensagem: citação `#N`, caminhos citados ou no diff do git, busca, grafo; só o que esta sessão ainda não recebeu. **Falha ruidosa mora aqui**: banco quebrado ou ausente sai com código 2 e a mensagem é barrada com o erro |
+| `Stop` | `stop` | dispara a cada resposta; bloqueia (`decision: block`, pedindo `record_session`) só se a sessão escreveu no banco depois do último resumo. Respeita `stop_hook_active`, para não entrar em laço |
+| `SessionEnd` | `session-end` | fecha a sessão mecanicamente (hora, commit do HEAD) e libera as reservas dela. Não envolve o modelo |
+
+- **Falhas**: só o `UserPromptSubmit` bloqueia (código 2). Nos outros, erro sai com código 1: o Claude Code mostra ao usuário e segue.
+- **`PreCompact` não é registrado**: não injeta contexto, e o `SessionStart` com `source: "compact"` já cobre a reinjeção.
+- **Sessão do hook = sessão do MCP**: o Claude Code passa o `session_id` aos hooks, mas não ao servidor MCP (nem variável de ambiente, nem `_meta` no `initialize`; conferido na documentação de 12/2026). O servidor MCP entra na sessão aberta mais recente da mesma worktree que tenha `external_id` (aberta por hook); se a dele terminar (`/clear` fecha uma e abre outra), ele segue a nova na próxima chamada. Sem hooks, cria a própria sessão como na Fase 3. Limite conhecido: duas sessões do Claude Code na **mesma** worktree ao mesmo tempo se confundem; para trabalho paralelo, uma worktree por sessão (que já é o uso previsto na seção 5).
+- **Windows**: o comando é só `nomd hook …`, resolvido pelo PATH, e funciona tanto no Git Bash quanto no PowerShell. O teste real foi no Windows 11.
 
 Para repositórios compartilhados: AGENTS.md de uma linha apontando para `nomd context` (opcional).
 
@@ -181,13 +188,50 @@ O `UserPromptSubmit` roda a cada mensagem. Não reinjeta o que já entrou nesta 
 
 Esses três números, por sessão, alimentam o ajuste de pesos (Fase 6) e o README (Fase 7).
 
+### 9.2 Implementação (Fase 4)
+
+`nomd_core::context`: `Store::context_start` e `Store::context_prompt`. A CLI `nomd context [--prompt TEXTO]` mostra o que seria injetado, sem registrar nada.
+
+**Tokens**: estimativa `caracteres / 3`, atrás do trait `TokenCounter`. Orçamento padrão: 2 500 no início, 2 000 por mensagem.
+
+**Início de sessão**, nesta ordem: preâmbulo de uma frase (a memória está no banco; use as ferramentas, não `.md`), regras `always`, último resumo de sessão, itens `in_progress` (com corpo), itens prontos P0/P1 (uma linha cada, sem registrar em `injections`: são índice, e uma mensagem sobre um deles ainda traz o corpo) e a contagem dos outros prontos.
+
+**Por mensagem**, pontuação por item:
+
+| Sinal | Pontos |
+|---|---|
+| `#N` citado | 100 (traz até item fechado ou arquivado) |
+| caminho citado na mensagem casa com `refs` do item | 8 |
+| caminho só no diff do git (`git status`, inclusive não rastreados) | 4 |
+| busca: 5 × (BM25 / melhor BM25) | só se a razão ≥ 0,25 **e** o item tiver pelo menos 2 termos da mensagem (ou o único, se ela só tiver um) |
+| bloqueador aberto de item relevante | +6 |
+| pai de item relevante | +4 |
+| prioridade | +(4 − P) × 0,3 |
+| `in_progress` | +0,5 |
+
+Entra quem chega a 2. Tarefa/débito/bug fechados e itens arquivados só entram citados. Caminhos casam por sufixo (`store.rs` casa `crates/nomd-core/src/store.rs`); `arquivo.rs:42` vale como `arquivo.rs`.
+
+Regras por mensagem: `always` (se ainda não entraram), regras com escopo de caminho (glob via `globset`: `src/parser/**`, `*.rs`) que casam caminho citado (8) ou do diff (4), e regras `global`/`project` achadas pela busca com o mesmo critério dos itens.
+
+**O que não cabe** no orçamento vira índice (título + ID, até 12 linhas, depois "… e mais N") e **não** é registrado: pode entrar inteiro numa mensagem seguinte.
+
+**Deduplicação por época**: `sessions.context_epoch` começa em 0 e avança quando a conversa perde o que foi injetado (compactação). Não se reinjeta o que já está em `injections` na sessão e época atuais, a não ser que o item ou a regra tenha mudado depois (`updated_at` posterior). O que o agente puxou com `show` também conta como já visto.
+
+**Resumo pendente**: `sessions.handoff_event` guarda o último evento coberto pelo resumo; o `Stop` só bloqueia se a sessão tem evento (fora os da própria sessão) depois dele.
+
+**Teste real** (05/12/2026; Claude Code 2.1 em modo `-p` com o Haiku, Windows 11, projeto de teste com `nomd init --hooks` e MCP pelo `--mcp-config`):
+- Sessão 1, pedido "Corrija o problema do BOM em src/parser.rs": o início trouxe a regra `always` (o agente respondeu em português), a mensagem trouxe o bug #1 com o corpo e a regra `src/**` "toda mudança no parser precisa de teste" (o agente escreveu 4 testes e citou a regra). Reservou o #1, registrou o resumo por conta própria; o `Stop` rodou e não precisou bloquear. O `SessionEnd` fechou a sessão com o commit e liberou a reserva. Uma linha só em `sessions`: o MCP entrou na sessão do hook. 15 turnos, US$ 0,014.
+- Sessão 2, pedido "crie um item de dívida e responda só 'ok'": o início trouxe o resumo da sessão 1. O agente criou o item e tentou parar; o `Stop` bloqueou, o agente chamou `record_session` e o segundo `Stop` passou. 6 turnos, US$ 0,007. Custo do bloqueio: um turno a mais, e a resposta final virou o aviso do resumo em vez do "ok".
+- O teste achou um bug: a saída do `git status` era aparada e o primeiro caminho perdia uma letra (` M src/parser.rs` → `rc/parser.rs`), então o diff não trazia nada. Corrigido, com teste em repositório git real.
+- Observado para a Fase 6: o Haiku errou o nome/tipo do parâmetro de `claim` duas vezes (`item`, `"1"` como texto) antes de acertar.
+
 ## 10. Servidor MCP (Fase 3)
 
 `nomd mcp`, com `rmcp` 3.12 sobre stdio. 13 ferramentas, que chamam as mesmas operações do núcleo que a CLI e devolvem o mesmo texto (`nomd_core::render`):
 
 | Ferramenta | Função |
 |---|---|
-| `ready` | **ponto de partida**: último resumo de sessão + itens prontos. Até a Fase 4 é o único jeito de uma sessão nova ver o resumo de sessão |
+| `ready` | **ponto de partida**: último resumo de sessão + itens prontos. Sem hooks, é o único jeito de uma sessão nova ver o resumo de sessão |
 | `create_item` | kind, título, corpo, prioridade, pai, arquivos, tags, `permanent` |
 | `update_item` | campos, `clear_parent`, `add_files`, `add_tags` |
 | `set_status` | `blocked` exige motivo; respeita triggers |
@@ -199,7 +243,7 @@ Esses três números, por sessão, alimentam o ajuste de pesos (Fase 6) e o READ
 | `record_session` | resumo + próximo passo |
 | `list_rules` / `create_rule` / `set_rule_active` | gestão de regras |
 
-- **Uma sessão por processo**: o servidor cria a linha em `sessions` na primeira chamada de ferramenta (não no `initialize`, para não criar sessão em verificação de saúde), e todo evento dele leva esse `session_id`.
+- **Uma sessão por processo**: na primeira chamada de ferramenta (não no `initialize`, para não criar sessão em verificação de saúde) o servidor entra na sessão que os hooks abriram para a worktree (seção 8) ou, sem hooks, cria a própria; todo evento dele leva esse `session_id`.
 - **Branch lido a cada escrita**: o processo dura a sessão inteira e o branch pode mudar.
 - **Recusas viram erro de ferramenta** (`isError: true`) com a mensagem do núcleo ou do banco, para o agente ler e corrigir. Erro de protocolo só para falha de infraestrutura.
 - **Falha ruidosa**: sem banco, `nomd mcp` sai com erro no stderr antes de servir, e nada vai para o stdout.
@@ -209,12 +253,12 @@ Esses três números, por sessão, alimentam o ajuste de pesos (Fase 6) e o READ
 ## 11. Comandos da CLI
 
 ```
-nomd init                    # cria o banco (e, na Fase 4, instala hooks)
+nomd init [--hooks]          # cria o banco; --hooks grava os hooks em .claude/settings.local.json
 nomd add / ls / ready / show / status / link / unlink / search / reindex
 nomd rule add|ls|on|off      # regras
 nomd handoff                 # último resumo de sessão
-nomd context --start         # hook SessionStart
-nomd context --prompt        # hook UserPromptSubmit (lê stdin)
+nomd context [--prompt TXT]  # mostra o contexto de início ou de uma mensagem (não registra)
+nomd hook <evento>           # entrada dos hooks: session-start|prompt|stop|session-end (JSON no stdin)
 nomd mcp                     # servidor MCP (stdio)
 nomd verify                  # integridade + invariantes + branches a resolver
 nomd branch merged|discard   # seção 5
@@ -254,9 +298,9 @@ nomd import-md <dir>         # migra .md antigos para o banco
 - [x] `claude mcp add --scope local nomd -- nomd mcp` neste repositório; teste real com duas sessões só com o MCP.
 
 ### Fase 4 — Contexto e hooks
-- [ ] `context --start` e `context --prompt` com orçamento, sinais, deduplicação e `injections`.
-- [ ] Hooks da seção 8 (testar no Windows).
-- [ ] Remover CLAUDE.md do projeto piloto.
+- [x] Contexto de início e por mensagem com orçamento, sinais, deduplicação por época e `injections` (seção 9.2); `nomd context` para inspecionar.
+- [x] `nomd hook` para os quatro eventos da seção 8, `nomd init --hooks`, sessão do MCP ligada à do hook; testado no Windows com sessões reais.
+- [x] CLAUDE.md do projeto piloto: este repositório não tem um; o global da máquina (`~/.claude/CLAUDE.md`) e a memória automática do Claude Code continuam e ficam fora do escopo do nomd.
 
 ### Fase 5 — Robustez e branches
 - [ ] `verify`, `backup`, `export`, `import-md`.

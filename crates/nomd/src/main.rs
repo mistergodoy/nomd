@@ -1,5 +1,6 @@
 //! `nomd`: command-line interface and MCP server.
 
+mod hook;
 mod mcp;
 
 use std::path::{Path, PathBuf};
@@ -29,7 +30,12 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Create the database (shared by every worktree of the repository).
-    Init,
+    Init {
+        /// Also install the Claude Code hooks in .claude/settings.local.json
+        /// of this worktree.
+        #[arg(long)]
+        hooks: bool,
+    },
     /// Create an item.
     Add {
         title: String,
@@ -104,6 +110,19 @@ enum Command {
     Handoff,
     /// Run the MCP server on stdio (for `claude mcp add nomd -- nomd mcp`).
     Mcp,
+    /// Print the context the hooks would inject (nothing is recorded).
+    Context {
+        /// Context for this message (UserPromptSubmit); without it, the
+        /// start of a session.
+        #[arg(long)]
+        prompt: Option<String>,
+        /// Token budget.
+        #[arg(long)]
+        budget: Option<usize>,
+    },
+    /// Claude Code hook entry point; reads the event JSON on stdin.
+    #[command(hide = true)]
+    Hook { event: hook::Event },
 }
 
 #[derive(Subcommand)]
@@ -131,7 +150,11 @@ enum RuleCommand {
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse()) {
+    let cli = Cli::parse();
+    if let Command::Hook { event } = cli.command {
+        return hook::run(event, cli.db);
+    }
+    match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("nomd: {e:#}");
@@ -158,9 +181,13 @@ fn run(cli: Cli) -> Result<()> {
         worktree,
     };
 
-    if let Command::Init = cli.command {
+    if let Command::Init { hooks } = cli.command {
         let path = cli.db.unwrap_or_else(|| location::default_path(&cwd));
-        return init(&path, &cwd, actor);
+        init(&path, &cwd, actor)?;
+        if hooks {
+            install_hooks(&cwd)?;
+        }
+        return Ok(());
     }
 
     let path = match cli.db {
@@ -172,8 +199,29 @@ fn run(cli: Cli) -> Result<()> {
         Store::open(&path, actor).with_context(|| format!("opening {}", path.display()))?;
 
     match cli.command {
-        Command::Init => unreachable!(),
+        Command::Init { .. } | Command::Hook { .. } => unreachable!(),
         Command::Mcp => return mcp::serve(store, cwd),
+        Command::Context { prompt, budget } => {
+            use nomd_core::context::{DEFAULT_COUNTER, PROMPT_BUDGET, START_BUDGET};
+            let ctx = match prompt {
+                Some(p) => store.context_prompt(
+                    &p,
+                    &git::changed_files(&cwd),
+                    budget.unwrap_or(PROMPT_BUDGET),
+                    &DEFAULT_COUNTER,
+                )?,
+                None => store.context_start(budget.unwrap_or(START_BUDGET), &DEFAULT_COUNTER)?,
+            };
+            if ctx.text.is_empty() {
+                println!("(nothing to inject)");
+            } else {
+                print!("{}", ctx.text);
+                println!(
+                    "-- ~{} tokens, {} in full, {} as titles",
+                    ctx.tokens, ctx.injected, ctx.indexed
+                );
+            }
+        }
         Command::Add {
             title,
             kind,
@@ -283,5 +331,34 @@ fn init(path: &Path, cwd: &Path, actor: Actor) -> Result<()> {
     if let Some(base) = store.base_branch() {
         println!("base branch: {base}");
     }
+    Ok(())
+}
+
+/// Adds the nomd hooks to `.claude/settings.local.json` of the worktree
+/// (personal, not committed), keeping whatever else is there.
+fn install_hooks(cwd: &Path) -> Result<()> {
+    let root = git::info(cwd).map_or_else(|| cwd.to_path_buf(), |g| g.toplevel);
+    let path = root.join(".claude").join("settings.local.json");
+    let mut settings: serde_json::Value = if path.is_file() {
+        let raw = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?
+    } else {
+        serde_json::json!({})
+    };
+    let added =
+        hook::install(&mut settings).with_context(|| format!("updating {}", path.display()))?;
+    if added == 0 {
+        println!("hooks already installed: {}", path.display());
+        return Ok(());
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    let mut text = serde_json::to_string_pretty(&settings)?;
+    text.push('\n');
+    std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
+    println!("hooks installed: {}", path.display());
+    println!("MCP server, if not registered yet: claude mcp add --scope local nomd -- nomd mcp");
     Ok(())
 }
