@@ -5,6 +5,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+keywords.workspace = true
+categories = ["database", "development-tools"]
+readme = "README.md"
 
 [dependencies]
 globset = "0.4.22"

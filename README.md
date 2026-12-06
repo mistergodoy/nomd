@@ -1,0 +1,188 @@
+# nomd
+
+**Work tracking for AI coding agents, in SQLite instead of markdown.**
+
+Coding agents keep their memory in markdown: `CLAUDE.md` / `AGENTS.md` for
+rules, `TODO.md` for tasks, `HANDOFF.md` or `progress.md` for "where I
+stopped", a notes file for decisions and tech debt. That is using `.txt` as a
+database:
+
+- **no schema**: every session writes in its own way;
+- **no integrity**: contradictory states, the same item in three files;
+- **no queries**: to know what is blocked, the agent reads everything;
+- **no atomicity**: a session that dies halfway leaves a half-written file;
+- **no selection**: a file is loaded whole or not at all, so the context grows
+  with the project, every session, whether it is relevant or not.
+
+nomd replaces those files with one SQLite database per repository, a CLI, an
+MCP server for the agent, and Claude Code hooks that inject **only what the
+current message points at**, within a token budget.
+
+> Status: early (0.1). Built and used in its own repository. The numbers below
+> are what has been measured so far; the one-month pilot that tunes the
+> context weights is still running.
+
+## How it works
+
+```
+ agent ──MCP──▶ nomd mcp ─┐
+                          ├──▶ nomd-core ──▶ <git-common-dir>/nomd/state.db
+ you ───CLI──▶ nomd ──────┤                  (SQLite, WAL, FTS5)
+ Claude Code ─hooks──▶ nomd hook ─┘
+```
+
+- **One database per repository**, at `<git-common-dir>/nomd/state.db`: inside
+  `.git`, shared by every worktree, never committed. Outside git:
+  `.nomd/state.db`. `--db` / `NOMD_DB` override it.
+- **One write path.** The agent never runs SQL. The MCP tools and the CLI call
+  the same core operations; each is one `BEGIN IMMEDIATE` transaction that
+  validates, writes and appends an event (who, which session, which branch).
+- **Items** are tasks, bugs, tech debt, decisions and notes, with status,
+  priority, parent, `blocks` / `relates` links (cycles rejected), files they
+  are about, tags, and claims (which session is working on it).
+  **Rules** replace `CLAUDE.md`: `always` rules go into every session, the
+  others when they match. **Sessions** carry the handoff: what was done and the
+  next step.
+- **Search** that works in Portuguese and English: accents removed, plurals
+  folded, Snowball stems, over SQLite FTS5 with BM25. No custom tokenizer, so
+  the file opens in any SQLite tool.
+
+### Context, selected per message
+
+Claude Code hooks run `nomd hook <event>`:
+
+| Hook | What nomd does |
+| --- | --- |
+| `SessionStart` | Opens the session; injects the `always` rules, the last handoff, what is in progress, the ready list (one line each), all within 2,500 tokens. Daily backup and a quick integrity check; anything left goes into a "needs attention" section. |
+| `UserPromptSubmit` | Scores items against the message: `#12` cited (100), a file path in the message (8), a file in the git diff (4), full-text match (up to 5), plus blockers, parents and priority. Injects what passes the threshold, up to 2,000 tokens, never the same item twice in a context window (it starts over after a compaction). A broken database blocks the message instead of letting the agent work blind. |
+| `Stop` | If the session changed the database after its last handoff, asks the agent to call `record_session` before stopping. Once. |
+| `SessionEnd` | Closes the session with the commit it ended on and releases its claims. |
+
+`nomd context "<message>"` prints what a message would inject, without
+recording anything.
+
+### Branches and worktrees
+
+Every write records its branch. When a branch is merged, its writes simply
+stay. When it is **discarded**, its work is reverted in the database too:
+
+```
+nomd branch ls                 # branches with writes, and whether git says merged / gone
+nomd branch discard feat-x     # dry run: what would be reverted, kept, or conflicts
+nomd branch discard feat-x --yes
+```
+
+Tasks and debt created on the branch are discarded; status, claims and links
+it changed are restored; notes, decisions, bugs, rules and items marked
+`--permanent` are kept (knowledge outlives the branch); a field that someone
+changed elsewhere since then is reported as a conflict and left alone.
+Merged branches, including merged-and-deleted ones, are detected from git.
+
+### Keeping it healthy
+
+- `nomd verify [--fix] [--quick]`: SQLite integrity, foreign keys, FTS
+  consistency, stale search columns, dependency cycles, stale claims and
+  sessions, branches to resolve.
+- `nomd backup`: consistent copies with `VACUUM INTO`, rotated (7 daily, 10
+  manual, 3 before each schema migration).
+- `nomd export`: the whole database as deterministic text, for reading and
+  diffing.
+- `nomd stats`: per session, tokens injected and what happened to each item
+  given: **hit** (changed), **read** (pulled), **noise** (never touched), and
+  **misses** (items the agent had to look up without being given them).
+  `--baseline CLAUDE.md TODO.md` estimates what the markdown files cost.
+
+## Install
+
+```sh
+cargo install nomd
+```
+
+or download a binary for Windows, Linux or macOS from the
+[releases](../../releases). Requires git on the `PATH` for branch tracking.
+
+## Quick start (Claude Code)
+
+```sh
+cd your-repo
+nomd init --hooks                    # database + hooks in .claude/settings.local.json
+claude mcp add nomd -- nomd mcp      # the MCP tools for the agent
+nomd import-md .                     # dry run: what your TODO/HANDOFF/CLAUDE.md would become
+nomd import-md . --apply             # import it (the .md files are never changed)
+```
+
+`init --hooks` also turns off Claude Code's auto memory in that project, so
+the database is the only memory (`--keep-auto-memory` to keep it).
+
+Then work as usual. From the CLI:
+
+```sh
+nomd add "Retry the upload on 503" -k bug -p 1 --file src/upload.rs
+nomd link 3 blocks 5
+nomd ready                           # no open blocker, no open child
+nomd rule add "Run cargo test before every commit" --always
+nomd handoff                         # where the last session stopped
+```
+
+The agent gets 13 MCP tools: `create_item`, `update_item`, `set_status`,
+`link`, `claim`, `ready`, `list_items`, `search`, `show`, `record_session`,
+`list_rules`, `create_rule`, `set_rule_active`.
+
+## Compared with
+
+| | Markdown (Memory Bank, `CLAUDE.md`, `TODO.md`) | Beads (`bd`) | nomd |
+| --- | --- | --- | --- |
+| Storage | Files in the repo | Dolt (versioned SQL) | One SQLite file inside `.git` |
+| Structure | Free text | Issues, dependency graph | Items, links, rules, sessions, events |
+| What reaches the agent | Whole files, every session | `bd prime` workflow context; the agent queries the rest | Scored per message, within a token budget, deduplicated |
+| Branches | Whatever git does to the files | Dolt branches | Every write tagged; discarded branch reverted, with conflicts reported |
+| Measures its own context | No | No | Hits, noise and misses per session |
+| Still needs `AGENTS.md` / `CLAUDE.md` | Is it | Yes | No: rules live in the database |
+| Weight | None | Dolt engine | One binary, bundled SQLite |
+
+**Memory Bank** (Cline, Roo, Cursor, Copilot) and spec-driven layouts (Kiro)
+get the split right, stable context versus volatile state, but keep both in
+markdown, read whole at the start of every session. **Beads** proved that an
+issue graph with `ready` is what agents need; it brings a versioned database
+engine to get branches. nomd aims at the middle: Beads' structure, in plain
+SQLite, plus context selection and a way to tell whether the selection worked.
+Other MCP + SQLite memory servers exist (task-graph-mcp, sqlite-memory-mcp,
+Engram, among others); as far as we found in December 2026, none selects
+context per message within a budget, measures it, or reverts a discarded
+branch's work.
+
+## Numbers so far
+
+- **Search, against PostgreSQL 18 full-text search**: 10 documents, 21 queries
+  in the project's vocabulary (with and without accents, plurals, English
+  technical terms in Portuguese text). `portuguese` config 5/21;
+  `unaccent` + Snowball 8/21; Hunspell pt_BR + Snowball 12/21; **nomd 21/21**.
+  We built the test set, so it favors this use.
+- **Real Claude Code sessions (Haiku)**: a session that read the injected
+  rules and context, claimed a task and recorded its handoff cost US$ 0.014;
+  the next one started from that handoff, and the `Stop` hook made it record
+  its own before finishing, US$ 0.007, one extra turn.
+- **Fixed cost**: the MCP tool list is ~6.9 KB (~2k tokens) per session. The
+  start context is capped at 2,500 tokens, each message at 2,000, and an
+  unrelated message injects nothing.
+- **Pending**: hit / noise / miss rates from a month of real use, and the
+  comparison with the markdown files they replace (`nomd stats --baseline`).
+  They will be published here.
+
+Token counts are estimated (characters / 3) behind a trait, to be calibrated.
+
+## Building
+
+```sh
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+Rust 1.89 or newer. `crates/nomd-core` is the library (schema, migrations,
+operations, search, context, branches); `crates/nomd` is the binary (CLI, MCP
+server, hooks). The design, with the decisions and why, is in
+[docs/DESIGN.md](docs/DESIGN.md) (Portuguese).
+
+## License
+
+MIT OR Apache-2.0, at your option.

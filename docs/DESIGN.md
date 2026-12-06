@@ -5,6 +5,7 @@
 > Revisão 3 (05/12/2026): Fase 4 — seleção de contexto e hooks (seções 8 e 9.2).
 > Revisão 4 (06/12/2026): Fase 5 — branches, verificação, backup, export e importação (seções 5, 7 e 11).
 > Revisão 5 (06/12/2026): Fase 6 — métricas (`nomd stats`), memória automática desligada no piloto, procedimento de uso (seção 13).
+> Revisão 6 (06/12/2026): Fase 7 — README em inglês, metadados de pacote, licenças, CI e release (seção 13).
 > Identificadores (tabelas, colunas, comandos, ferramentas) em inglês; o texto
 > deste documento segue em português.
 
@@ -33,7 +34,7 @@ Ideia aproveitável: separar **contexto estável** (regras, arquitetura) de **es
 - **task-graph-mcp (Rust)**: MCP + SQLite com tarefas, agentes, dependências, locks de arquivo. Melhor referência técnica.
 - **sqlite-memory-mcp**, **sqlew**, **lifecycle-mcp**, **mcp-task-manager-server**: variações MCP + SQLite.
 
-Diferencial pretendido: (a) eliminar o .md do projeto por completo, (b) selecionar contexto por relevância com orçamento de tokens, (c) medir se a seleção funcionou, (d) acompanhar branches/worktrees, revertendo o trabalho de um branch descartado. **Reverificar essa afirmação antes do README (Fase 7)**: o mercado anda rápido.
+Diferencial pretendido: (a) eliminar o .md do projeto por completo, (b) selecionar contexto por relevância com orçamento de tokens, (c) medir se a seleção funcionou, (d) acompanhar branches/worktrees, revertendo o trabalho de um branch descartado. Reverificada em 06/12/2026, para o README: há mais servidores MCP + SQLite de memória (Engram, passoff, memex, entre outros), com handoff estruturado e, no Engram, o branch no handoff; o Beads injeta contexto por hook (`bd prime`) e ainda cria AGENTS.md. Não achamos nenhum que selecione contexto por mensagem com orçamento, meça a seleção ou reverta o trabalho de um branch descartado.
 
 ## 3. Decisões
 
@@ -361,5 +362,9 @@ Procedimento por projeto piloto:
 6. Cada ajuste vira um commit com os números de antes e depois na mensagem.
 
 ### Fase 7 — Portfólio
-- [ ] README em inglês com o problema, a comparação com Beads/Memory Bank e números da Fase 6.
-- [ ] crates.io; binários para Windows/Linux/macOS via GitHub Actions.
+- [x] README em inglês com o problema, como funciona, a comparação com Beads/Memory Bank e os números medidos até aqui (busca vs. PostgreSQL, sessões reais, custo fixo). Os números do mês de piloto entram quando a Fase 6 fechar.
+- [x] Pacotes prontos para o crates.io: palavras-chave, categorias, README por crate, `nomd-core` com versão na dependência; `LICENSE-MIT` (titular: "The nomd contributors") e `LICENSE-APACHE`. `cargo publish --workspace --dry-run` passa.
+- [x] `.github/workflows/ci.yml`: fmt, clippy `-D warnings` e testes em Linux, Windows e macOS; checagem da versão mínima (1.89). Testes e clippy conferidos em Linux num contêiner antes do commit.
+- [x] `.github/workflows/release.yml`: com a tag `v*` (igual à versão do `Cargo.toml`), compila para Linux x86_64 (musl, estático) e aarch64, Windows x86_64, macOS arm64 e x86_64, e publica o release com os arquivos e `SHA256SUMS`. O build musl foi conferido em Linux.
+- [ ] Repositório no GitHub (e `repository` no `Cargo.toml`), primeiro push, primeira tag.
+- [ ] `cargo publish --workspace` (decisão e token do dono; irreversível).

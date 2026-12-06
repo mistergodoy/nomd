@@ -7,9 +7,11 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.89"
+keywords = ["ai-agents", "claude-code", "mcp", "sqlite", "memory"]
+categories = ["command-line-utilities", "development-tools"]
 
 [workspace.dependencies]
-nomd-core = { path = "crates/nomd-core" }
+nomd-core = { path = "crates/nomd-core", version = "0.1.0" }
 rusqlite = { version = "0.43", features = ["bundled"] }
 thiserror = "2"
 anyhow = "1"
