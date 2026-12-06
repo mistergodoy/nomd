@@ -240,7 +240,8 @@ impl<'a> Builder<'a> {
 
 const START_PREAMBLE: &str = "nomd: this project's memory (rules, tasks, debts, decisions, \
 handoffs) lives in the nomd database. Use the nomd MCP tools (ready, search, show, \
-create_item, set_status, record_session...) instead of notes, todos or handoffs in .md files.";
+create_item, set_status, record_session...) instead of notes, todos or handoffs in .md files. \
+Without those tools, the `nomd` CLI does the same (`nomd --help`).";
 
 const PROMPT_PREAMBLE: &str = "nomd: from the project database, relevant to this message:";
 

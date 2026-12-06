@@ -149,7 +149,8 @@ fn handle(event: Event, db: Option<PathBuf>) -> Result<Option<String>> {
                     "decision": "block",
                     "reason": "nomd: this session changed the project database since its last \
                                handoff. Call the nomd tool record_session (what was done and the \
-                               next step) before finishing. Do not write a handoff file.",
+                               next step) before finishing; without the tool, run `nomd handoff \
+                               --summary \"...\" --next \"...\"`. Do not write a handoff file.",
                 })
                 .to_string(),
             ))

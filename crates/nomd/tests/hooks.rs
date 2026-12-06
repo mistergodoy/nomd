@@ -284,6 +284,25 @@ fn cli_run_by_the_agent_belongs_to_its_session() {
     // The agent wrote through the CLI: Stop asks for the handoff.
     let stop = hook(d, &db, "stop", input.clone());
     assert_eq!(stop["decision"], "block", "{stop}");
+    assert!(stop["reason"].as_str().unwrap().contains("nomd handoff"));
+    // Without the MCP tools, the handoff goes through the CLI too.
+    assert!(
+        ok_as(
+            d,
+            &db,
+            &[
+                "handoff",
+                "--summary",
+                "added an item",
+                "--next",
+                "review it"
+            ],
+            "cc-1"
+        )
+        .contains(&format!("session {sid} recorded"))
+    );
+    assert_eq!(hook(d, &db, "stop", input.clone()), Value::Null);
+    assert!(ok(d, &db, &["handoff"]).contains("review it"));
 
     // An ended session is not joined again.
     hook(d, &db, "session-end", input);

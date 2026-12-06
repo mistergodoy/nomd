@@ -163,6 +163,7 @@ Um subcomando só, `nomd hook <evento>`, lê o JSON do evento no stdin e respond
 | `SessionEnd` | `session-end` | fecha a sessão mecanicamente (hora, commit do HEAD) e libera as reservas dela. Não envolve o modelo |
 
 - **Falhas**: só o `UserPromptSubmit` bloqueia (código 2). Nos outros, erro sai com código 1: o Claude Code mostra ao usuário e segue.
+- **Ferramentas MCP só numa sessão nova**: o Claude Code lê os servidores MCP quando a sessão começa, e os hooks na hora. Numa sessão aberta antes do `claude mcp add`, os hooks funcionam e as ferramentas não aparecem (visto em 06/12/2026 no app desktop). Por isso o preâmbulo do início e o aviso do `Stop` apontam a CLI como alternativa, inclusive para o resumo (`nomd handoff --summary … --next …`), e o `init --hooks` avisa para abrir uma sessão nova.
 - **`PreCompact` não é registrado**: não injeta contexto, e o `SessionStart` com `source: "compact"` já cobre a reinjeção.
 - **Sessão do hook = sessão do agente**: o Claude Code passa o `session_id` aos hooks no JSON, e o mesmo valor na variável `CLAUDE_CODE_SESSION_ID` aos processos que abre: o servidor MCP e os comandos do agente pelo Bash (não documentado; observado no Claude Code 2.1.337, no app desktop e em `claude -p`). Quem a recebe entra na sessão **aberta** com esse `external_id`: a CLI, para que o que o agente grava e lê por ela conte no `Stop` e nas métricas (`nomd context` só mostra e não entra), e o servidor MCP, a cada chamada. Sem a variável, ou se essa sessão já terminou (um `/clear` encerra uma e abre outra, e o processo do MCP continua com a variável antiga), o servidor MCP entra na sessão aberta mais recente da mesma worktree aberta por hook; sem hooks, cria a própria. A CLI fora do Claude Code não entra em sessão nenhuma.
 - **Memória automática**: `nomd init --hooks` também grava `autoMemoryEnabled: false` no mesmo arquivo (documentado pelo Claude Code como desligamento por projeto), para o banco ser a única memória. `--keep-auto-memory` não mexe; um valor já presente no arquivo nunca é sobrescrito. O `~/.claude/CLAUDE.md` global continua: a documentação só garante `claudeMdExcludes` para arquivos do projeto, e as regras pessoais desta máquina valem para todos os projetos.
@@ -296,6 +297,7 @@ nomd init [--hooks [--keep-auto-memory]]  # cria o banco; --hooks grava os hooks
 nomd add / ls / ready / show / status / link / unlink / search / reindex
 nomd rule add|ls|on|off      # regras
 nomd handoff                 # último resumo de sessão
+nomd handoff --summary … --next …   # grava o desta sessão (o record_session do MCP)
 nomd context [--prompt TXT]  # mostra o contexto de início ou de uma mensagem (não registra)
 nomd hook <evento>           # entrada dos hooks: session-start|prompt|stop|session-end (JSON no stdin)
 nomd mcp                     # servidor MCP (stdio)

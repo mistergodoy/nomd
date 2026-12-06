@@ -114,6 +114,11 @@ nomd import-md . --apply             # import it (the .md files are never change
 `init --hooks` also turns off Claude Code's auto memory in that project, so
 the database is the only memory (`--keep-auto-memory` to keep it).
 
+Claude Code reads MCP servers when a session starts and hooks right away:
+after `claude mcp add`, open a new session to get the tools. Without them the
+agent is told to use the CLI, which does the same, handoff included
+(`nomd handoff --summary "..." --next "..."`).
+
 Then work as usual. From the CLI:
 
 ```sh
@@ -122,6 +127,7 @@ nomd link 3 blocks 5
 nomd ready                           # no open blocker, no open child
 nomd rule add "Run cargo test before every commit" --always
 nomd handoff                         # where the last session stopped
+nomd handoff --summary "..." --next "..."   # record this session's
 ```
 
 The agent gets 13 MCP tools: `create_item`, `update_item`, `set_status`,

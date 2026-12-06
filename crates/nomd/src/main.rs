@@ -111,8 +111,16 @@ enum Command {
         #[command(subcommand)]
         command: RuleCommand,
     },
-    /// Show the latest session handoff (summary and next step).
-    Handoff,
+    /// Show the latest session handoff; with --summary and --next, record
+    /// this session's (what the MCP tool record_session does).
+    Handoff {
+        /// What this session did, decided and left unfinished.
+        #[arg(long, requires = "next")]
+        summary: Option<String>,
+        /// The concrete next step for whoever continues.
+        #[arg(long, requires = "summary")]
+        next: Option<String>,
+    },
     /// Run the MCP server on stdio (for `claude mcp add nomd -- nomd mcp`).
     Mcp,
     /// Print the context the hooks would inject (nothing is recorded).
@@ -431,7 +439,14 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Stats { limit, baseline } => admin::stats(&store, limit, &baseline)?,
         Command::ImportMd { paths, apply } => admin::import_md(&mut store, &paths, apply)?,
-        Command::Handoff => match store.last_handoff()? {
+        Command::Handoff {
+            summary: Some(summary),
+            next: Some(next),
+        } => {
+            let id = store.record_session(&summary, &next)?;
+            println!("session {id} recorded");
+        }
+        Command::Handoff { .. } => match store.last_handoff()? {
             Some(s) => print!("{}", render::handoff(&s)),
             None => println!("(no handoff recorded yet)"),
         },
@@ -502,5 +517,9 @@ fn install_hooks(cwd: &Path, no_auto_memory: bool) -> Result<()> {
         println!("Claude Code auto memory turned off for this project (autoMemoryEnabled: false)");
     }
     println!("MCP server, if not registered yet: claude mcp add --scope local nomd -- nomd mcp");
+    println!(
+        "Claude Code reads MCP servers when a session starts: open a new session to get the \
+         nomd tools (the hooks apply right away)"
+    );
     Ok(())
 }
