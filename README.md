@@ -145,9 +145,13 @@ nomd brief --set "..."               # the project brief read by every session
 nomd handoff --summary "..." --next "..."   # record this session's
 ```
 
-The agent gets 13 MCP tools: `create_item`, `update_item`, `set_status`,
-`link`, `claim`, `ready`, `list_items`, `search`, `show`, `record_session`,
-`list_rules`, `create_rule`, `set_rule_active`.
+The agent gets 19 MCP tools:
+
+- items: `create_item`, `update_item`, `set_status`, `link`, `claim`,
+  `ready`, `list_items`, `search`, `show`;
+- sessions and the brief: `record_session`, `close_handoff`, `set_brief`;
+- rules: `list_rules`, `create_rule`, `set_rule_active`;
+- topics: `list_topics`, `create_topic`, `update_topic`, `merge_topic`.
 
 ## Compared with
 
@@ -183,7 +187,7 @@ branch's work.
   rules and context, claimed a task and recorded its handoff cost US$ 0.014;
   the next one started from that handoff, and the `Stop` hook made it record
   its own before finishing, US$ 0.007, one extra turn.
-- **Fixed cost**: the MCP tool list is ~6.9 KB (~2k tokens) per session. The
+- **Fixed cost**: the MCP tool list is ~11 KB (~3.7k tokens) per session. The
   start context is capped at 2,500 tokens, each message at 2,000, and an
   unrelated message injects nothing.
 - **Pending**: hit / noise / miss rates from a month of real use, and the

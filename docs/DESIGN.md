@@ -344,7 +344,7 @@ Regras por mensagem: `always` (se ainda não entraram), regras com escopo de cam
 - **Ids flexíveis**: ids aceitam número ou texto (`12`, `"12"`, `"#12"`), e `id` aceita os apelidos `item`/`item_id`; o schema continua dizendo inteiro. Motivo: no teste real o Haiku errou o `claim` duas vezes assim (`item`, `"1"`).
 - **Recusas viram erro de ferramenta** (`isError: true`) com a mensagem do núcleo ou do banco, para o agente ler e corrigir. Erro de protocolo só para falha de infraestrutura.
 - **Falha ruidosa**: sem banco, `nomd mcp` sai com erro no stderr antes de servir, e nada vai para o stdout.
-- **Custo de contexto medido**: a lista de ferramentas tinha ~6,9 KB (~2 mil tokens por sessão) com 13 ferramentas, mais as instruções do servidor; as 4 de assuntos aumentam isso.
+- **Custo de contexto medido**: a lista de ferramentas (`tools/list`) tem ~11 KB (~3,7 mil tokens por sessão) com 19 ferramentas, mais as instruções do servidor; com 13 eram ~6,9 KB.
 - **Teste real** (05/12/2026; Claude Code em modo `-p` com o Haiku, só o MCP do nomd permitido, pedido em linguagem natural sem citar ferramentas): a sessão 1 começou pelo `ready`, buscou antes de criar, registrou decisão (`permanent`), débito, tarefa com 3 subtarefas e bloqueios em ordem, e fechou com `record_session` (22 turnos, US$ 0,014). A sessão 2 leu o resumo no `ready`, reservou o próximo item, liberou a reserva quando não pôde escrever código e registrou o resumo dela (11 turnos, US$ 0,008). Nenhuma tentativa de escrever `.md`.
 
 ## 11. Comandos da CLI
