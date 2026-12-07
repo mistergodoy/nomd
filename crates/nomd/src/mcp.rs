@@ -2,9 +2,17 @@
 //!
 //! Every tool goes through the same `Store` operations as the CLI. Refusals
 //! (validation, constraints, triggers) come back as tool errors the agent
-//! can read and act on. The server joins the session the hooks opened for
-//! its worktree (Claude Code does not tell MCP servers its session id), or
-//! starts its own on the first tool call; every event it writes carries it.
+//! can read and act on. Ids are lenient (`12`, `"12"`, `"#12"`, and `item` /
+//! `item_id` for `id`) because models get them wrong in those ways.
+//!
+//! The server joins the open session whose id Claude Code passes in
+//! `CLAUDE_CODE_SESSION_ID` (undocumented, observed in Claude Code 2.1.337);
+//! without it, or if that session ended (a `/clear`), the latest open
+//! session of its worktree opened by a hook; without hooks, it starts its
+//! own. It does so on the first tool call, not on `initialize`, so a health
+//! check opens no session. Every event it writes carries that session, and
+//! the branch is read at each write, since it can change while the server
+//! runs.
 
 use std::path::PathBuf;
 use std::str::FromStr;

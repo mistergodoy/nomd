@@ -1,4 +1,4 @@
-//! The semantic judge for topics (docs/DESIGN.md §3): asks a language model
+//! The semantic judge for topics (`nomd_core::topics`): asks a language model
 //! whether a proposed topic repeats an existing one.
 //!
 //! `NOMD_JUDGE` picks it:

@@ -1,4 +1,4 @@
-//! The automatic handoff's second half (docs/DESIGN.md §9.2): a session that
+//! The automatic handoff's second half (`nomd_core::draft`): a session that
 //! ended without a handoff got one from nomd's draft; a model then reads
 //! its transcript and writes a real one in its place.
 //!

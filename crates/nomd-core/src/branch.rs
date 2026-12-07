@@ -1,7 +1,13 @@
-//! Resolving branches (docs/DESIGN.md §5).
+//! Resolving branches.
 //!
-//! Writes made on a branch other than the base are pending until the branch
-//! is resolved:
+//! Every write records the branch it was made on, read at write time (not
+//! when the session started), so switching branches in one folder works
+//! too. Writes on the base branch (`meta.base_branch`, set by `init`) are
+//! definitive. Other branches are registered in `branches` (`active` →
+//! `merged` | `discarded`); while active, what they changed shows up for
+//! everyone marked with the branch, and claims keep another session off the
+//! same item. Writes on a branch other than the base are pending until the
+//! branch is resolved:
 //! - **merged**: they become definitive; nothing else changes;
 //! - **discarded**: the work is reverted. Items created on the branch as
 //!   `task`/`debt` become `discarded`; status, claims and archiving go back
@@ -14,6 +20,44 @@
 //!
 //! Reverting never deletes: the undo writes its own events, and the
 //! branch's events get `reverted_at`.
+//!
+//! # How a discard is applied
+//!
+//! - **Flow fields** (`status`, `blocked_reason`, `claimed_by`, `archived`)
+//!   go back on any item, kept ones included: a bug created on the branch
+//!   still exists, but the "done" the branch gave it goes back to open.
+//!   **Content fields** (title, body, priority, kind, parent, `permanent`)
+//!   go back only on non-permanent `task`/`debt` items.
+//! - The restored value is the `old_value` of the branch's first event on
+//!   that field. Conflict: an event from elsewhere on the same field after
+//!   it, or a current value different from the last one the branch wrote.
+//!   An item created on the branch and changed outside it is a conflict
+//!   too, and is not discarded.
+//! - An item's restored fields go in one `UPDATE`, with `closed_at`,
+//!   `claimed_at` and the search columns recomputed. Each item, link and
+//!   discard runs in a savepoint: what fails (a trigger, a cycle) becomes a
+//!   conflict and the rest goes on.
+//! - Items are discarded in decreasing id order (children before parents).
+//! - `nomd branch discard <name>` only shows the plan; `--yes` applies it.
+//!
+//! # Detection (run by `nomd verify` at the start of every session)
+//!
+//! | Situation | Action |
+//! |---|---|
+//! | branch contained in the base | `merged`, automatically |
+//! | worktree gone, branch exists | still pending (a PR may be open) |
+//! | branch gone and not contained in the base | **asks** (it may have been a squash merge, and reverting would undo work that landed) |
+//!
+//! - `branches.start_commit` keeps the worktree's HEAD at the branch's first
+//!   write. "Contained in the base" only counts if the last known commit
+//!   **went past** that point: a branch just created from the base is
+//!   contained in it and was not merged.
+//! - Last known commit: the branch tip if it exists; otherwise the
+//!   `commit_hash` of the last session that ended on it (written by
+//!   `SessionEnd`), so a merged and deleted branch is still recognized.
+//! - Base: the local branch and `origin/<base>`, if it exists.
+//! - The state of the PR on GitHub is not consulted: verify runs at the
+//!   start of every session and must not depend on the network.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;

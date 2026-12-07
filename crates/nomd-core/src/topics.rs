@@ -1,6 +1,6 @@
-//! The project's vocabulary of topics (docs/DESIGN.md §3): the only values
-//! an item tag may take. Each topic has a description saying what belongs
-//! under it, so the agent picks one by reading them.
+//! The project's vocabulary of topics: the only values an item tag may
+//! take. Each topic has a description saying what belongs under it, so the
+//! agent picks one by reading them.
 //!
 //! Synonyms registered as different topics would split the search, so a
 //! new topic (or alias) goes through three gates:

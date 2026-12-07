@@ -1,17 +1,62 @@
-//! Context selection: what the hooks inject into the agent's conversation
-//! (docs/DESIGN.md §9).
+//! Context selection: what the hooks inject into the agent's conversation.
+//! `nomd context [--prompt TEXT]` prints what would be injected, without
+//! recording anything.
 //!
-//! Two moments:
-//! - **start** of a session: `always` rules, the last handoff, items in
-//!   progress and a short list of ready items;
-//! - each **prompt**: items and rules the prompt points at (cited `#N`,
-//!   file paths in the prompt or in the git diff, full-text match), plus
-//!   their blockers and parents.
+//! # Start of a session (`Store::context_start`, `START_BUDGET`)
 //!
-//! Both stay within a token budget, skip what this session already got in
-//! its current context epoch (unless it changed since) or created itself,
-//! and record what they injected in `injections`, which feeds the
-//! miss/hit/noise metrics.
+//! In this order: the usage guide (`GUIDE`), the project brief, the
+//! `always` rules, the pending handoffs (newest first), one line per other
+//! open session without a handoff, items in progress (with their body),
+//! ready P0/P1 items (one line each) and the count of the other ready
+//! items. The guide, the brief and the ready lines are the same in every
+//! session or only an index, so they are not recorded in `injections`.
+//!
+//! # Each prompt (`Store::context_prompt`, `PROMPT_BUDGET`)
+//!
+//! Every item gets a score from the signals (`Signal`):
+//!
+//! | Signal | Points |
+//! |---|---|
+//! | `#N` cited | `CITED` (brings even a closed or archived item) |
+//! | a path in the prompt matches the item's `refs` | `PATH_IN_PROMPT` |
+//! | a path only in the git diff (`git status`, untracked included) | `PATH_CHANGED` |
+//! | full-text match | `TEXT` × (BM25 / best BM25), see below |
+//! | open blocker of a relevant item | +`BLOCKER` |
+//! | parent of a relevant item | +`PARENT` |
+//! | priority | +(4 − P) × `PRIORITY_STEP` |
+//! | `in_progress` | +`IN_PROGRESS` |
+//!
+//! An item enters at `THRESHOLD`. Closed tasks, debts and bugs and
+//! archived items only enter when cited. A text match counts only if its
+//! ratio is at least `TEXT_MIN_RATIO` **and** the item has at least two
+//! of the prompt's terms (or the only one), or a matching term is written
+//! in its title as a name (two capitals, or a letter next to a digit:
+//! PostgreSQL, FTS5): one common word alone is noise. Paths match by suffix
+//! (`store.rs` matches `crates/nomd-core/src/store.rs`; `file.rs:42` counts
+//! as `file.rs`). Priority and in-progress bonuses only reorder; they are
+//! not signals.
+//!
+//! Rules per prompt: `always` rules not yet given, path-scoped rules whose
+//! glob matches a path in the prompt (8) or in the diff (4), and
+//! `global`/`project` rules found by the search under the same criterion.
+//!
+//! What does not fit in the budget becomes an index line (title and id, up
+//! to `INDEX_MAX`, then "… and N more") and is **not** recorded, so it can
+//! come in full with a later prompt.
+//!
+//! # Deduplication by context epoch
+//!
+//! `sessions.context_epoch` starts at 0 and advances when the conversation
+//! loses what was injected (a compaction). Nothing already in `injections`
+//! for this session and epoch is injected again, unless the item or rule
+//! changed since (`updated_at`). What the agent pulled with `show` counts as
+//! seen. An item the session itself created in the current epoch, with no
+//! change from another session since, is not injected into it; a later
+//! compaction (`sessions.context_reset_at`) brings it back.
+//!
+//! Every injection records the signals that brought it (`injections.signals`),
+//! which feeds the hit/read/noise/miss metrics per signal (`metrics.rs`).
+//! The weights here are tuned from those numbers.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;

@@ -1,7 +1,7 @@
 //! The session's draft: what the hooks see as a session goes (its last
 //! message, the files it changed, the commit) plus what it wrote to the
 //! database. A session that ends without a handoff, or dies, leaves one
-//! made from it (docs/DESIGN.md §9.2, "Handoff automático").
+//! made from it, which `nomd summarize-session` may then rewrite.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;

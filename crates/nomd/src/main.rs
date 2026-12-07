@@ -202,6 +202,23 @@ enum Command {
         out: Option<PathBuf>,
     },
     /// Import TODO/HANDOFF/NOTES/CLAUDE.md-style files (dry run by default).
+    ///
+    /// The file name decides what each file becomes:
+    /// CLAUDE/AGENTS/rules → `always` rules, one per list item or paragraph;
+    /// TODO/backlog/roadmap, debt, bug → one item per list line (`[x]` or a
+    /// "done" section closes it; nesting makes subtasks);
+    /// decision/adr → one decision per section;
+    /// HANDOFF/progress/status → a past session's handoff (a "next step"
+    /// section becomes its next step);
+    /// brief/overview → the project brief, if there is none yet and it fits,
+    /// otherwise a note;
+    /// anything else → one note per section.
+    ///
+    /// Checkboxes become tasks in any file. Everything gets the `imported`
+    /// topic and a reference to its file; importing again does not
+    /// duplicate (same kind and title, same rule text). In a directory only
+    /// its own *.md files are read, without README, CHANGELOG, LICENSE and
+    /// CONTRIBUTING. The markdown files are never changed.
     ImportMd {
         /// Markdown files, or directories (their *.md files).
         #[arg(required = true)]

@@ -1,5 +1,5 @@
-//! Context metrics (docs/DESIGN.md §9, "Medição"), from `injections` and
-//! `events`, per session:
+//! Context metrics (`nomd stats`), from `injections` and `events`, per
+//! session:
 //!
 //! - **hit**: an item injected (at start or by a prompt) that the session
 //!   then changed;

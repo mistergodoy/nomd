@@ -1,10 +1,37 @@
 //! `nomd web`: a local, read-only page over the database, laid out like the
 //! files nomd replaces (rules, handoff, TODO, decisions...), with filters.
-//! See docs/DESIGN.md §14.
+//!
+//! | Page | Stands for | Content |
+//! |---|---|---|
+//! | `/` (Start) | what was read at start | brief, `always` rules, pending handoffs, open sessions, items in progress with body, items blocked from outside, ready |
+//! | `/rules` | AGENTS.md / CLAUDE.md | rules grouped: always, `project`/`global`, by path; inactive ones marked |
+//! | `/handoff` | HANDOFF.md | pending handoffs (automatic ones marked), open sessions with their draft, taken-over ones; filter by branch |
+//! | `/items` | the rest | every item, filtered |
+//! | `/ready` | TODO.md | the `ready` view |
+//! | `/items?kind=…` | decisions, debts, notes… | the list filtered by kind |
+//! | `/item/N` | — | the whole item and its event history (newest first; reverted ones struck through) |
+//! | `/topics` | — | topics with description, aliases and counts by status |
+//!
+//! The menu has Start, Rules, Handoff, Items and Topics; Ready and the
+//! kinds show as tabs under it on the item pages. Filters of `/items`:
+//! text (the search, by relevance), kind, status, priority, topic (an
+//! alias finds it), origin branch, closed, archived and order. They are
+//! applied in Rust over the core's list. `#N` in any text links to the
+//! item.
+//!
+//! **Read-only for real**: the database is opened with
+//! `SQLITE_OPEN_READ_ONLY`, so the page does not migrate or reindex (it
+//! refuses and says which command to run), joins no session and records
+//! nothing in `injections`.
 //!
 //! The HTTP side is the standard library only: GET and HEAD, one thread
-//! per connection, bound to 127.0.0.1. Pages are HTML built here, with no
-//! JavaScript; filters are GET forms, so every view is a URL.
+//! per connection (browsers open idle connections ahead, and one must not
+//! hold up the others), bound to 127.0.0.1, requests up to 16 KiB and
+//! 10 s. Pages are HTML built here, with no JavaScript; filters are GET
+//! forms, so every view is a URL. Only `Host` `127.0.0.1:<port>` or
+//! `localhost:<port>` is served (DNS rebinding); all database text is
+//! escaped; responses carry a script-less `Content-Security-Policy`,
+//! `frame-ancestors 'none'`, `nosniff`, `no-referrer` and `no-store`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;

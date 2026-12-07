@@ -3,7 +3,7 @@
 //!
 //! Every write goes through [`Store`]: one `BEGIN IMMEDIATE` transaction per
 //! operation that validates, writes and records its [`Event`]s, tagged with
-//! the git branch it was made on. See `docs/DESIGN.md`.
+//! the git branch it was made on. Each module documents how its part works.
 
 pub mod branch;
 pub mod context;

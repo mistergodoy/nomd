@@ -112,7 +112,7 @@ impl Store {
         crate::search::reindex(&mut self.conn)
     }
 
-    /// Branch whose writes are definitive (see docs/DESIGN.md §5).
+    /// Branch whose writes are definitive (see [`crate::branch`]).
     pub fn set_base_branch(&mut self, name: &str) -> Result<()> {
         let name = name.trim();
         if name.is_empty() {
@@ -1478,7 +1478,7 @@ impl Store {
     }
 
     /// Telemetry: the agent pulled an item it was not necessarily given
-    /// (see docs/DESIGN.md §9, "falta"). No-op without a session.
+    /// (a miss in [`crate::metrics`]). No-op without a session.
     pub fn record_pull(&mut self, item_id: i64) -> Result<()> {
         if let Some(sid) = self.actor.session_id {
             self.conn.execute(

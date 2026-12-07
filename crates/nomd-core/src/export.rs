@@ -1,7 +1,8 @@
 //! `nomd export`: the whole database as deterministic text, for reading
-//! and for reviewing changes in git (docs/DESIGN.md §12). The same database
-//! always gives the same text: ordered by id, and without what changes on
-//! its own (`updated_at`, claims, telemetry). It is never read back.
+//! and for reviewing changes in git, since the database itself stays out of
+//! it. The same database always gives the same text: ordered by id, and
+//! without what changes on its own (`updated_at`, claims, telemetry). It is
+//! never read back.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;

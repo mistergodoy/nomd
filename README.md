@@ -176,6 +176,47 @@ Engram, among others); as far as we found in December 2026, none selects
 context per message within a budget, measures it, or reverts a discarded
 branch's work.
 
+## Design choices
+
+Each choice, with the reasons and what was measured, is a `decision` item in
+nomd's own database; how each part works is in its module's documentation.
+The main ones:
+
+- **SQLite with FTS5, bundled**: one file, ACID, no server, no system SQLite.
+  PostgreSQL lost on search (above) and needs a server; Dolt would bring a
+  whole engine to get branches, which nomd gets from its event log instead.
+- **Search columns filled by Rust**, no custom FTS5 tokenizer: no `unsafe`
+  FFI, and the database still opens in any SQLite tool.
+- **One write path**: the agent never runs SQL; every write validates,
+  writes and logs an event in one transaction, and the schema refuses
+  invalid states on its own (checks, triggers, no `DELETE` of items or
+  events).
+- **Topics instead of free tags**: the agent may add topics, but a new one
+  must be read against the list, may not repeat a name, and is compared by
+  meaning with the existing ones by a small model (Haiku, run isolated), so
+  synonyms do not split the search.
+- **Fail loudly where it matters**: a broken database blocks the prompt
+  instead of letting the agent work without its memory; the other hooks
+  report and carry on.
+- **Handoffs that do not get lost**: one stays pending until a session that
+  received it records its own, and a session that forgets or dies gets one
+  from its draft.
+- **The usage guide ships in the binary**, not in the database, so every
+  project gets the guide of the installed version.
+- **`verify` needs no network**: a branch that vanished without being
+  merged is a question for the user, not a guess (it may have been a squash
+  merge).
+
+### Trade-offs
+
+- Rules no longer diff in git: `nomd export` gives the whole database as
+  deterministic text.
+- Editing by hand goes through the CLI (or `nomd web` to read).
+- An agent or person without the binary sees nothing: a one-line
+  `AGENTS.md` pointing at `nomd context` helps, if needed.
+- The database stays out of git, so it does not travel between machines on
+  its own; syncing is out of scope for now.
+
 ## Numbers so far
 
 - **Search, against PostgreSQL 18 full-text search**: 10 documents, 21 queries
@@ -205,8 +246,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 Rust 1.89 or newer. `crates/nomd-core` is the library (schema, migrations,
 operations, search, context, branches); `crates/nomd` is the binary (CLI, MCP
-server, hooks). The design, with the decisions and why, is in
-[docs/DESIGN.md](docs/DESIGN.md) (Portuguese).
+server, hooks, web page). Each module's documentation explains how its part
+works: context selection in `context.rs`, branch reverting in `branch.rs`,
+checks in `verify.rs`, topics in `topics.rs`, the page in `web.rs`
+(`cargo doc --open`).
 
 ## License
 

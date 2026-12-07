@@ -1,10 +1,30 @@
 //! `nomd verify`: integrity, invariants the schema cannot express, and
-//! things that need a person (docs/DESIGN.md §7, layer 4).
+//! things that need a person.
+//!
+//! It is the fourth of the layers that keep the database consistent: the
+//! schema refuses the invalid (CHECK, foreign keys, triggers), the single
+//! write path in [`crate::Store`] dates, checks cycles and records events,
+//! migrations are versioned by `PRAGMA user_version`, and this module
+//! catches what got past them. Backups (`VACUUM INTO`, in `db.rs`) and
+//! hygiene (`PRAGMA optimize`) come after.
+//!
+//! Checks: `integrity_check` (`quick_check` with `--quick`),
+//! `foreign_key_check`, `integrity-check` of both FTS tables, stale
+//! `search_*` columns, cycles in `blocks` and `parent_id`, items
+//! `in_progress` untouched for 14+ days, sessions with no activity for more
+//! than a day, claims of ended sessions, claims 3+ days old, branches to
+//! resolve (`branch.rs`), branches written to after being resolved, and
+//! tags that are not topics. It fails only if an `error` is left.
 //!
 //! With `fix`, only safe repairs are made: rebuilding the search index,
 //! ending sessions left open for more than a day (and releasing their
 //! claims), releasing claims of ended sessions, and marking branches the
 //! repository shows as merged. The rest is reported.
+//!
+//! At `SessionStart` the hook takes the daily backup and runs
+//! `verify --quick --fix`; what is left as a warning or error goes into the
+//! agent's context under "needs attention" (for example, asking the user
+//! about a branch that disappeared).
 
 use std::fmt;
 use std::path::Path;
