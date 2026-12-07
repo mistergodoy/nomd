@@ -166,7 +166,15 @@ pub fn handoff(s: &Session) -> String {
         .as_deref()
         .map(|b| format!(" on {b}"))
         .unwrap_or_default();
-    let _ = writeln!(out, "session {} ({}{branch})", s.id, time(&s.started_at));
+    let _ = writeln!(
+        out,
+        "session {} ({}{branch}{})",
+        s.id,
+        time(&s.started_at),
+        handoff_source(s)
+            .map(|w| format!(", {w}"))
+            .unwrap_or_default()
+    );
     if let Some(summary) = &s.summary {
         let _ = writeln!(out, "done: {summary}");
     }
@@ -174,6 +182,31 @@ pub fn handoff(s: &Session) -> String {
         let _ = writeln!(out, "next: {next}");
     }
     out
+}
+
+/// Who wrote a handoff nomd made: `None` when the agent recorded it.
+pub fn handoff_source(s: &Session) -> Option<&'static str> {
+    match s.handoff_source.as_deref() {
+        Some("draft") => Some("automatic: ended without a handoff, from nomd's draft"),
+        Some("model") => Some("automatic: ended without a handoff, summarized from the transcript"),
+        _ => None,
+    }
+}
+
+/// One line for a session still open (another one, in parallel or dead).
+pub fn open_session(s: &Session, d: &crate::draft::Draft) -> String {
+    let branch = s
+        .branch
+        .as_deref()
+        .map(|b| format!(" on {b}"))
+        .unwrap_or_default();
+    let seen = s.activity_at.as_deref().unwrap_or(&s.started_at);
+    format!(
+        "session {} open{branch}, last seen {}: {}",
+        s.id,
+        time(seen),
+        d.line()
+    )
 }
 
 /// The topic list with the version `create_topic` asks for.

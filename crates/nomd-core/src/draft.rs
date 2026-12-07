@@ -1,0 +1,506 @@
+//! The session's draft: what the hooks see as a session goes (its last
+//! message, the files it changed, the commit) plus what it wrote to the
+//! database. A session that ends without a handoff, or dies, leaves one
+//! made from it (docs/DESIGN.md §9.2, "Handoff automático").
+
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::model::Session;
+use crate::store::{NOW, SESSION_COLUMNS, Writer, session_from_row};
+use crate::{Result, Store, session_holder};
+
+/// How much of the user's last message is kept.
+pub const PROMPT_CHARS: usize = 300;
+/// How many changed files are kept per session.
+const MAX_FILES: usize = 50;
+/// How many changed files the draft names.
+const SHOWN_FILES: usize = 12;
+
+/// What a hook saw now.
+#[derive(Debug, Default, Clone)]
+pub struct Activity<'a> {
+    /// The user's message (UserPromptSubmit).
+    pub prompt: Option<&'a str>,
+    /// The worktree's changed files (git).
+    pub files: &'a [String],
+    /// HEAD.
+    pub head: Option<&'a str>,
+    /// Claude Code's transcript file.
+    pub transcript: Option<&'a str>,
+}
+
+/// What a session did, as the hooks and its events tell it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Draft {
+    pub session: i64,
+    pub last_prompt: Option<String>,
+    /// Items it created, changed (and did not close) and closed.
+    pub created: Vec<i64>,
+    pub changed: Vec<i64>,
+    pub closed: Vec<i64>,
+    /// Items it still holds.
+    pub claimed: Vec<i64>,
+    /// Writes that are not about items (rules, topics, the brief).
+    pub other_writes: usize,
+    /// Files changed in the worktree that were not changed when it opened.
+    pub files: Vec<String>,
+    pub start_commit: Option<String>,
+    pub commit: Option<String>,
+}
+
+fn short(commit: &str) -> &str {
+    commit.get(..7).unwrap_or(commit)
+}
+
+fn ids(v: &[i64]) -> String {
+    v.iter()
+        .map(|i| format!("#{i}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The first `max` characters of `text` on one line, with "…" if cut.
+pub fn cut(text: &str, max: usize) -> String {
+    let one: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one.chars().count() <= max {
+        return one;
+    }
+    let mut s: String = one.chars().take(max).collect();
+    s.push('…');
+    s
+}
+
+impl Draft {
+    /// Whether there is anything to hand over: it wrote to the database,
+    /// changed files or committed. A session that only answered questions
+    /// leaves no automatic handoff.
+    pub fn did_something(&self) -> bool {
+        !(self.created.is_empty() && self.changed.is_empty() && self.closed.is_empty())
+            || self.other_writes > 0
+            || !self.files.is_empty()
+            || self.moved()
+    }
+
+    fn moved(&self) -> bool {
+        matches!((&self.start_commit, &self.commit), (Some(a), Some(b)) if a != b)
+    }
+
+    /// Every item it touched, in order.
+    pub fn items(&self) -> Vec<i64> {
+        let all: BTreeSet<i64> = self
+            .created
+            .iter()
+            .chain(&self.changed)
+            .chain(&self.closed)
+            .chain(&self.claimed)
+            .copied()
+            .collect();
+        all.into_iter().collect()
+    }
+
+    /// The draft as a handoff summary.
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(p) = &self.last_prompt {
+            parts.push(format!("last request: \"{}\"", cut(p, PROMPT_CHARS)));
+        }
+        let mut items = Vec::new();
+        if !self.created.is_empty() {
+            items.push(format!("created {}", ids(&self.created)));
+        }
+        if !self.changed.is_empty() {
+            items.push(format!("changed {}", ids(&self.changed)));
+        }
+        if !self.closed.is_empty() {
+            items.push(format!("closed {}", ids(&self.closed)));
+        }
+        if !items.is_empty() {
+            parts.push(format!("items: {}", items.join("; ")));
+        }
+        if self.other_writes > 0 {
+            parts.push(format!(
+                "{} other database change(s) (rules, topics, brief)",
+                self.other_writes
+            ));
+        }
+        if !self.files.is_empty() {
+            let mut f = self
+                .files
+                .iter()
+                .take(SHOWN_FILES)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            if self.files.len() > SHOWN_FILES {
+                let _ = write!(f, " (+{} more)", self.files.len() - SHOWN_FILES);
+            }
+            parts.push(format!("files changed, not committed: {f}"));
+        }
+        if self.moved()
+            && let (Some(a), Some(b)) = (&self.start_commit, &self.commit)
+        {
+            parts.push(format!("commits: {}..{}", short(a), short(b)));
+        }
+        if parts.is_empty() {
+            "nothing recorded".to_owned()
+        } else {
+            parts.join("; ")
+        }
+    }
+
+    /// The draft's next step: what it still held, then the last request.
+    pub fn next_step(&self) -> String {
+        let held: Vec<i64> = self
+            .claimed
+            .iter()
+            .filter(|i| !self.closed.contains(i))
+            .copied()
+            .collect();
+        if held.is_empty() {
+            "check whether the last request was finished".to_owned()
+        } else {
+            format!(
+                "continue {} (still claimed when the session ended); check whether the last \
+                 request was finished",
+                ids(&held)
+            )
+        }
+    }
+
+    /// One line for an open session: the items it touched, its last
+    /// request.
+    pub fn line(&self) -> String {
+        let mut parts = Vec::new();
+        let items = self.items();
+        if !items.is_empty() {
+            parts.push(ids(&items));
+        }
+        if !self.files.is_empty() {
+            parts.push(format!("{} file(s) changed", self.files.len()));
+        }
+        if let Some(p) = &self.last_prompt {
+            parts.push(format!("last request: \"{}\"", cut(p, 80)));
+        }
+        if parts.is_empty() {
+            "nothing recorded yet".to_owned()
+        } else {
+            parts.join("; ")
+        }
+    }
+}
+
+fn lines(text: Option<String>) -> Vec<String> {
+    text.map(|t| t.lines().map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
+/// The draft of session `id`.
+pub(crate) fn load(conn: &Connection, id: i64) -> Result<Draft> {
+    type Row = (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let (last_prompt, start_commit, commit, start_files, files): Row = conn.query_row(
+        "SELECT last_prompt, start_commit, commit_hash, start_files, files
+           FROM sessions WHERE id = ?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )?;
+    let before: BTreeSet<String> = lines(start_files).into_iter().collect();
+    let files = lines(files)
+        .into_iter()
+        .filter(|f| !before.contains(f))
+        .collect();
+
+    let mut created = BTreeSet::new();
+    let mut changed = BTreeSet::new();
+    let mut closed = BTreeSet::new();
+    let mut other_writes = 0;
+    let mut stmt = conn.prepare(
+        "SELECT target_type, target_id, action, field, new_value FROM events
+          WHERE session_id = ?1 AND target_type <> 'session' ORDER BY id",
+    )?;
+    let rows = stmt.query_map([id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, Option<String>>(4)?,
+        ))
+    })?;
+    for row in rows {
+        let (target, tid, action, field, new) = row?;
+        let item = match target.as_str() {
+            "item" | "tag" | "ref" | "link" => tid.split(':').next().and_then(|n| n.parse().ok()),
+            _ => None,
+        };
+        let Some(item) = item else {
+            other_writes += 1;
+            continue;
+        };
+        if target == "item" && action == "create" {
+            created.insert(item);
+        } else if target == "item"
+            && field.as_deref() == Some("status")
+            && matches!(new.as_deref(), Some("done" | "discarded"))
+        {
+            closed.insert(item);
+        } else if target == "item" && field.as_deref() == Some("status") && new.is_some() {
+            // Reopened: no longer closed by this session.
+            closed.remove(&item);
+            changed.insert(item);
+        } else {
+            changed.insert(item);
+        }
+    }
+    let changed: Vec<i64> = changed
+        .into_iter()
+        .filter(|i| !created.contains(i) && !closed.contains(i))
+        .collect();
+    let closed: Vec<i64> = closed.into_iter().collect();
+    let claimed: Vec<i64> = conn
+        .prepare("SELECT id FROM items WHERE claimed_by = ?1 ORDER BY id")?
+        .query_map([session_holder(id)], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(Draft {
+        session: id,
+        last_prompt,
+        created: created.into_iter().collect(),
+        changed,
+        closed,
+        claimed,
+        other_writes,
+        files,
+        start_commit,
+        commit,
+    })
+}
+
+impl Writer<'_> {
+    /// Writes a handoff nomd made (`source` 'draft' or 'model'). One from
+    /// the draft is pending again and will be asked of a model again; a
+    /// model's only rewrites it.
+    pub(crate) fn auto_handoff(
+        &self,
+        id: i64,
+        summary: &str,
+        next_step: &str,
+        source: &str,
+    ) -> Result<()> {
+        let (old_summary, old_next): (Option<String>, Option<String>) = self.conn.query_row(
+            "SELECT summary, next_step FROM sessions WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        self.conn.execute(
+            "UPDATE sessions SET summary = ?1, next_step = ?2, handoff_source = ?3,
+                    taken_over_at = CASE WHEN ?3 = 'draft' THEN NULL ELSE taken_over_at END,
+                    taken_over_by = CASE WHEN ?3 = 'draft' THEN NULL ELSE taken_over_by END,
+                    summarized_at = CASE WHEN ?3 = 'draft' THEN NULL ELSE summarized_at END
+              WHERE id = ?4",
+            params![summary, next_step, source, id],
+        )?;
+        let sid = id.to_string();
+        if old_summary.as_deref() != Some(summary) {
+            self.event(
+                "session",
+                &sid,
+                "update",
+                Some("summary"),
+                old_summary.as_deref(),
+                Some(summary),
+            )?;
+        }
+        if old_next.as_deref() != Some(next_step) {
+            self.event(
+                "session",
+                &sid,
+                "update",
+                Some("next_step"),
+                old_next.as_deref(),
+                Some(next_step),
+            )?;
+        }
+        self.conn.execute(
+            "UPDATE sessions SET handoff_event = (SELECT max(id) FROM events) WHERE id = ?1",
+            [id],
+        )?;
+        Ok(())
+    }
+
+    /// When session `id` ends: if it left no handoff (or only an automatic
+    /// one, and wrote since), and did something, its draft becomes one.
+    pub(crate) fn handoff_from_draft(&self, id: i64) -> Result<bool> {
+        let (summary, source): (Option<String>, Option<String>) = self.conn.query_row(
+            "SELECT summary, handoff_source FROM sessions WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let due = match (&summary, &source) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            // An automatic handoff is made again if the session (resumed)
+            // wrote after it.
+            (Some(_), Some(_)) => wrote_since_handoff(self.conn, id)?,
+        };
+        if !due {
+            return Ok(false);
+        }
+        let d = load(self.conn, id)?;
+        if !d.did_something() {
+            return Ok(false);
+        }
+        self.auto_handoff(id, &d.summary(), &d.next_step(), "draft")?;
+        Ok(true)
+    }
+}
+
+fn wrote_since_handoff(conn: &Connection, id: i64) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM events e
+              WHERE e.session_id = ?1
+                AND e.id > coalesce((SELECT handoff_event FROM sessions WHERE id = ?1), 0)
+                AND e.target_type <> 'session')",
+        [id],
+        |r| r.get(0),
+    )?)
+}
+
+/// What the summarizer needs: the transcript, and the draft handoff it
+/// replaces.
+#[derive(Debug, Clone)]
+pub struct SummaryJob {
+    pub session: i64,
+    pub transcript: String,
+    pub draft: String,
+}
+
+impl Store {
+    /// Records what a hook saw for the actor's session. Telemetry, not an
+    /// audited write: no event. The first call sets the baseline (HEAD and
+    /// the files already changed).
+    pub fn note_activity(&mut self, a: &Activity<'_>) -> Result<()> {
+        let Some(id) = self.actor().session_id else {
+            return Ok(());
+        };
+        let prompt = a
+            .prompt
+            .map(|p| cut(p, PROMPT_CHARS))
+            .filter(|p| !p.is_empty());
+        let mut files: Vec<&str> = a.files.iter().map(String::as_str).collect();
+        files.sort_unstable();
+        files.dedup();
+        files.truncate(MAX_FILES);
+        let files = files.join("\n");
+        let head = a.head.map(str::trim).filter(|h| !h.is_empty());
+        let transcript = a.transcript.map(str::trim).filter(|t| !t.is_empty());
+        self.connection().execute(
+            &format!(
+                "UPDATE sessions SET activity_at = {NOW},
+                        last_prompt = coalesce(?1, last_prompt),
+                        start_files = coalesce(start_files, ?2),
+                        files = ?2,
+                        start_commit = coalesce(start_commit, ?3),
+                        commit_hash = coalesce(?3, commit_hash),
+                        transcript = coalesce(?4, transcript)
+                  WHERE id = ?5"
+            ),
+            params![prompt, files, head, transcript, id],
+        )?;
+        Ok(())
+    }
+
+    /// The draft of session `id`.
+    pub fn draft(&self, id: i64) -> Result<Draft> {
+        load(self.connection(), id)
+    }
+
+    /// Sessions still open with no handoff yet, other than the actor's,
+    /// oldest first: running in parallel, or dead before SessionEnd (until
+    /// `verify` closes them). One that recorded a handoff shows as that.
+    pub fn open_sessions(&self) -> Result<Vec<Session>> {
+        let mut stmt = self.connection().prepare(&format!(
+            "SELECT {SESSION_COLUMNS} FROM sessions
+              WHERE ended_at IS NULL AND summary IS NULL AND id IS NOT ?1 ORDER BY id"
+        ))?;
+        let rows = stmt.query_map([self.actor().session_id], session_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Ended sessions whose handoff came from the draft and was never
+    /// given to a model.
+    pub fn sessions_to_summarize(&self) -> Result<Vec<i64>> {
+        Ok(self
+            .connection()
+            .prepare(
+                "SELECT id FROM sessions
+                  WHERE handoff_source = 'draft' AND summarized_at IS NULL
+                    AND transcript IS NOT NULL AND ended_at IS NOT NULL
+                  ORDER BY id",
+            )?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Takes session `id`'s summary job: `None` if another process took it,
+    /// or it has none. Once per session (until a new draft handoff).
+    pub fn take_summary_job(&mut self, id: i64) -> Result<Option<SummaryJob>> {
+        let n = self.connection().execute(
+            &format!(
+                "UPDATE sessions SET summarized_at = {NOW}
+                  WHERE id = ?1 AND handoff_source = 'draft' AND summarized_at IS NULL
+                    AND transcript IS NOT NULL"
+            ),
+            [id],
+        )?;
+        if n == 0 {
+            return Ok(None);
+        }
+        Ok(self
+            .connection()
+            .query_row(
+                "SELECT transcript, summary, next_step FROM sessions WHERE id = ?1",
+                [id],
+                |r| {
+                    Ok(SummaryJob {
+                        session: id,
+                        transcript: r.get(0)?,
+                        draft: format!(
+                            "{}\nnext: {}",
+                            r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                            r.get::<_, Option<String>>(2)?.unwrap_or_default()
+                        ),
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Replaces a draft handoff with a model's summary. `false` if it is no
+    /// longer a draft (the agent recorded one meanwhile).
+    pub fn set_model_handoff(&mut self, id: i64, summary: &str, next_step: &str) -> Result<bool> {
+        let (summary, next_step) = (summary.trim(), next_step.trim());
+        if summary.is_empty() || next_step.is_empty() {
+            return Ok(false);
+        }
+        self.write(|w| {
+            let draft: bool = w.conn.query_row(
+                "SELECT handoff_source IS 'draft' FROM sessions WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )?;
+            if draft {
+                w.auto_handoff(id, summary, next_step, "model")?;
+            }
+            Ok(draft)
+        })
+    }
+}

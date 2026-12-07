@@ -367,7 +367,8 @@ three of the project's topics (`list_topics`). Standing instructions are rules (
 - Never write TODO, HANDOFF, NOTES, CLAUDE.md or similar files.
 - Before ending, `record_session`: what was done and the next step, including what is still \
 open from the handoffs you received (recording takes them over). Next steps that are real \
-work also go in as tasks.";
+work also go in as tasks. A session that ends without one gets an automatic handoff (marked \
+so): a lead to check, not a record.";
 
 const START_PREAMBLE: &str = GUIDE;
 
@@ -432,6 +433,14 @@ impl Store {
                     s.id
                 ));
             }
+        }
+
+        // Sessions running in parallel (or dead before SessionEnd): one
+        // line each, not recorded; their work is not handed over yet.
+        b.section("other open sessions");
+        for s in self.open_sessions()? {
+            let d = self.draft(s.id)?;
+            b.push(&render::open_session(&s, &d), None, 0.0, &BTreeSet::new());
         }
 
         b.section("in progress");

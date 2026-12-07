@@ -4,6 +4,7 @@ mod admin;
 mod hook;
 mod judge;
 mod mcp;
+mod summary;
 mod web;
 
 use std::path::{Path, PathBuf};
@@ -228,6 +229,10 @@ enum Command {
     /// Claude Code hook entry point; reads the event JSON on stdin.
     #[command(hide = true)]
     Hook { event: hook::Event },
+    /// Rewrites the automatic handoff of a session that ended without one,
+    /// from its transcript (started by the hooks in the background).
+    #[command(hide = true)]
+    SummarizeSession { id: i64 },
 }
 
 #[derive(Subcommand)]
@@ -389,8 +394,10 @@ fn run(cli: Cli) -> Result<()> {
     // Run by the agent of a Claude Code session: what it writes and reads
     // belongs to that session (handoff check, metrics). `context` only
     // previews and records nothing; the MCP server joins per call.
-    if !matches!(cli.command, Command::Mcp | Command::Context { .. })
-        && let Some(ext) = claude_session()
+    if !matches!(
+        cli.command,
+        Command::Mcp | Command::Context { .. } | Command::SummarizeSession { .. }
+    ) && let Some(ext) = claude_session()
     {
         store.join_open_session(&ext)?;
     }
@@ -398,6 +405,7 @@ fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Init { .. } | Command::Hook { .. } | Command::Web { .. } => unreachable!(),
         Command::Mcp => return mcp::serve(store, cwd),
+        Command::SummarizeSession { id } => println!("{}", summary::run(&mut store, &path, id)?),
         Command::Context { prompt, budget } => {
             use nomd_core::context::{DEFAULT_COUNTER, PROMPT_BUDGET, START_BUDGET};
             let ctx = match prompt {
@@ -630,6 +638,13 @@ fn run(cli: Cli) -> Result<()> {
             }
             // Inside a session: recording its own takes these over.
             store.record_handoffs_read(&pending.iter().map(|s| s.id).collect::<Vec<_>>())?;
+            let open = store.open_sessions()?;
+            if !open.is_empty() {
+                println!("\nother open sessions (no handoff yet):");
+                for o in &open {
+                    println!("{}", render::open_session(o, &store.draft(o.id)?));
+                }
+            }
         }
         Command::Brief { set, file, clear } => {
             let text = match (set, file) {

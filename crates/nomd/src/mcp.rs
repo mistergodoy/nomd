@@ -454,6 +454,15 @@ impl Nomd {
             }
             // Read now: recording this session's handoff takes them over.
             s.record_handoffs_read(&pending.iter().map(|h| h.id).collect::<Vec<_>>())?;
+            let open = s.open_sessions()?;
+            if !open.is_empty() {
+                out.push_str("other open sessions:\n");
+                for o in &open {
+                    out.push_str(&render::open_session(o, &s.draft(o.id)?));
+                    out.push('\n');
+                }
+                out.push('\n');
+            }
             out.push_str("ready:\n");
             out.push_str(&render::item_list(&s.ready()?));
             Ok(out)

@@ -357,6 +357,9 @@ fn start(store: &Store) -> Res {
         c.push_str(&session_card(s));
     }
     c.push_str("<p class=\"more\"><a href=\"/handoff\">Earlier sessions →</a></p></section>");
+    if !store.open_sessions()?.is_empty() {
+        c.push_str(&open_sessions_section(store)?);
+    }
 
     let open = store.list_items(&ItemFilter::default())?;
     let in_progress: Vec<&Item> = open
@@ -494,6 +497,8 @@ fn handoff(store: &Store, q: &Query) -> Res {
     for s in pending {
         c.push_str(&session_card(s));
     }
+    c.push_str("</section>");
+    c.push_str(&open_sessions_section(store)?);
     let taken: Vec<&Session> = sessions
         .iter()
         .filter(on_branch)
@@ -501,7 +506,7 @@ fn handoff(store: &Store, q: &Query) -> Res {
         .collect();
     let _ = write!(
         c,
-        "</section><section><h2>Taken over <span class=\"count\">{}</span></h2>",
+        "<section><h2>Taken over <span class=\"count\">{}</span></h2>",
         taken.len()
     );
     if taken.is_empty() {
@@ -1098,6 +1103,9 @@ fn session_card(s: &Session) -> String {
     let pending = s.taken_over_at.is_none();
     let mut head = format!("<strong>Session {}</strong>", s.id);
     match (&s.taken_over_at, s.taken_over_by) {
+        (None, _) if s.ended_at.is_none() && s.summary.is_none() => {
+            head.push_str(" <span class=\"badge st-open\">open</span>")
+        }
         (None, _) => head.push_str(" <span class=\"badge st-in_progress\">pending</span>"),
         (Some(at), Some(by)) => {
             let _ = write!(
@@ -1124,6 +1132,13 @@ fn session_card(s: &Session) -> String {
         let _ = write!(head, " → {}", esc(&render::time(e)));
     }
     head.push_str("</span>");
+    if let Some(src) = render::handoff_source(s) {
+        let _ = write!(
+            head,
+            " <span class=\"badge st-auto\" title=\"{}\">automatic</span>",
+            esc(src)
+        );
+    }
     if let Some(b) = &s.branch {
         let _ = write!(head, " <span class=\"badge\">{}</span>", esc(b));
     }
@@ -1147,6 +1162,42 @@ fn session_card(s: &Session) -> String {
     }
     out.push_str("</article>");
     out
+}
+
+/// A session still open: what its draft says so far.
+fn open_session_card(store: &Store, s: &Session) -> Res {
+    let d = store.draft(s.id)?;
+    let mut out = session_card(s);
+    out.truncate(out.len() - "</article>".len());
+    let seen = s.activity_at.as_deref().unwrap_or(&s.started_at);
+    let _ = write!(
+        out,
+        "<h3>So far <span class=\"muted\">(nomd's draft, last seen {})</span></h3>\
+         <div class=\"body\">{}</div></article>",
+        esc(&render::time(seen)),
+        text(&d.summary())
+    );
+    Ok(out)
+}
+
+/// The "Open sessions" section: sessions running in parallel, or dead
+/// before SessionEnd (closed by `verify` after a quiet day).
+fn open_sessions_section(store: &Store) -> Res {
+    let open = store.open_sessions()?;
+    let mut c = format!(
+        "<section><h2>Open sessions <span class=\"count\">{}</span></h2>\
+         <p class=\"note\">No handoff yet. One that ends without recording it gets an automatic \
+         handoff from this draft.</p>",
+        open.len()
+    );
+    if open.is_empty() {
+        c.push_str("<p class=\"empty\">No open session.</p>");
+    }
+    for s in &open {
+        c.push_str(&open_session_card(store, s)?);
+    }
+    c.push_str("</section>");
+    Ok(c)
 }
 
 fn event_table(events: &[Event]) -> String {
@@ -1347,7 +1398,7 @@ tr.closed td{opacity:.65}tr.reverted td{text-decoration:line-through;opacity:.6}
 .badge{display:inline-block;padding:0 .45rem;border-radius:999px;font-size:.78rem;background:var(--soft);border:1px solid var(--line);white-space:nowrap}
 .tag{display:inline-block;padding:0 .45rem;border-radius:4px;font-size:.78rem;background:var(--soft)}
 .st-open{background:#e7f0ff;color:#1d4fae;border-color:#c7dafc}.st-in_progress{background:#fff4d6;color:#7a5300;border-color:#f3dc9b}
-.st-blocked{background:#ffe3e3;color:#a11d1d;border-color:#f5bcbc}.st-done{background:#e2f5e6;color:#1e6b31;border-color:#b9e3c3}.st-discarded{background:#eee;color:#666}
+.st-blocked{background:#ffe3e3;color:#a11d1d;border-color:#f5bcbc}.st-auto{background:#f1e8ff;color:#5b2a9e;border-color:#dcc8f7}.st-done{background:#e2f5e6;color:#1e6b31;border-color:#b9e3c3}.st-discarded{background:#eee;color:#666}
 .k-bug{color:#a11d1d}.k-debt{color:#8a4b00}.k-decision{color:#5b3cc4}.k-note{color:#2d6a6a}
 .card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:.75rem 1rem;margin:.5rem 0}
 .card header{position:static;border:0;background:none}.card.pending{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}.badge a{color:inherit}
@@ -1450,6 +1501,38 @@ mod tests {
         assert!(p.body.contains("Every session (always)"));
         assert!(p.body.contains("By path (glob)"));
         assert!(p.body.contains("src/**"));
+    }
+
+    #[test]
+    fn handoff_shows_open_sessions_and_automatic_handoffs() {
+        use nomd_core::draft::Activity;
+        let mut s = store();
+        s.start_session(Some("ext-open")).unwrap();
+        s.note_activity(&Activity {
+            prompt: Some("halfway through <the parser>"),
+            ..Activity::default()
+        })
+        .unwrap();
+        s.create_item(NewItem::new(Kind::Bug, "Found while parsing"))
+            .unwrap();
+        let auto = s.start_session(Some("ext-auto")).unwrap();
+        s.create_item(NewItem::new(Kind::Task, "Left behind"))
+            .unwrap();
+        s.end_session(None).unwrap();
+
+        let p = get(&s, "/handoff");
+        let (pending, rest) = p.body.split_once("Open sessions").unwrap();
+        assert!(
+            pending.contains(&format!("id=\"s-{auto}\"")),
+            "auto is pending"
+        );
+        assert!(pending.contains("st-auto"), "marked automatic");
+        assert!(
+            rest.contains("halfway through &lt;the parser&gt;"),
+            "escaped draft"
+        );
+        assert!(rest.contains("badge st-open"));
+        assert!(get(&s, "/").body.contains("Open sessions"));
     }
 
     #[test]

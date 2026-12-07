@@ -158,7 +158,7 @@ Fonte da verdade: `crates/nomd-core/migrations/*.sql`. Resumo:
 | `tags` | assuntos de cada item (um a três) |
 | `topics`, `topic_aliases` | vocabulário de assuntos: nome, descrição, razões de distinção; apelidos |
 | `rules` | substitui o CLAUDE.md: escopo (`global`, `project`, glob de caminho), `always`, `active`; indexada no FTS |
-| `sessions` | uma linha por sessão do agente; `external_id` = `session_id` do Claude Code; resumo, próximo passo, branch, worktree, commit, fim; `context_epoch`, `context_reset_at` e `handoff_event` (seção 9.2); `taken_over_at`/`taken_over_by` (handoff assumido, seção 9.2) |
+| `sessions` | uma linha por sessão do agente; `external_id` = `session_id` do Claude Code; resumo, próximo passo, branch, worktree, commit, fim; `context_epoch`, `context_reset_at` e `handoff_event` (seção 9.2); `taken_over_at`/`taken_over_by` (handoff assumido, seção 9.2); o rascunho (`last_prompt`, `activity_at`, `start_commit`, `start_files`, `files`, `transcript`) e quem escreveu o handoff (`handoff_source`, `summarized_at`), seção 9.2 |
 | `branches` | branches não-base, seu estado e `start_commit` (HEAD na primeira escrita) |
 | `events` | auditoria e base da reversão: alvo (tipo + id, sem FK; `project`/`brief` para o resumo do projeto), ação, campo, valor antigo/novo, sessão, branch, `reverted_at`. Só-anexa |
 | `injections` | telemetria de contexto: o que foi injetado, de onde (`start`, `prompt`, `pulled`), por quais sinais (`signals`), pontuação, tokens, época |
@@ -182,7 +182,7 @@ Camadas, cada uma pega o que a anterior deixa passar:
 Datas gravadas em UTC (`YYYY-MM-DDTHH:MM:SSZ`); a CLI mostra em hora local (`2026-12-05 22:07`). O servidor MCP e os hooks mantêm UTC.
 
 Implementação:
-- **`nomd verify`**: `integrity_check` (`--quick`: `quick_check`), `foreign_key_check`, `integrity-check` dos dois FTS, colunas `search_*` desatualizadas, ciclos em `blocks` e em `parent_id`, `in_progress` parado há 14+ dias, sessões abertas há mais de 1 dia, reservas de sessões encerradas, reservas com 3+ dias, branches a resolver, branches que receberam escrita depois de resolvidos e tags que não são assunto. Sai com erro só se sobrar `error`.
+- **`nomd verify`**: `integrity_check` (`--quick`: `quick_check`), `foreign_key_check`, `integrity-check` dos dois FTS, colunas `search_*` desatualizadas, ciclos em `blocks` e em `parent_id`, `in_progress` parado há 14+ dias, sessões sem atividade há mais de 1 dia, reservas de sessões encerradas, reservas com 3+ dias, branches a resolver, branches que receberam escrita depois de resolvidos e tags que não são assunto. Sai com erro só se sobrar `error`.
 - **`--fix`** faz só o que é seguro: reconstrói a busca, encerra sessões esquecidas (liberando reservas), libera reservas de sessões encerradas, marca branches mergeados, `PRAGMA optimize`. O resto é relatado.
 - **No `SessionStart`**: backup diário e `verify --quick --fix`; o que sobrar como aviso ou erro entra no contexto do agente em "needs attention" (por exemplo, perguntar ao usuário sobre um branch sumido).
 - **Backup**: `VACUUM INTO` em `backups/` ao lado do banco: `daily-*` (no `SessionStart`, um por dia, guarda 7), `manual-*` (`nomd backup`, guarda 10), `pre-v<N>-*` (antes de migrar um banco que já tem dados, guarda 3).
@@ -196,7 +196,9 @@ Um subcomando só, `nomd hook <evento>`, lê o JSON do evento no stdin e respond
 | `SessionStart` | `session-start` | abre a sessão com o `session_id` do Claude Code (ou a retoma, reabrindo se tinha terminado); injeta o contexto de início (seção 9.2). Com `source: "compact"`, avança a época de contexto e reinjeta tudo |
 | `UserPromptSubmit` | `prompt` | contexto da mensagem: citação `#N`, caminhos citados ou no diff do git, busca, grafo; só o que esta sessão ainda não recebeu. **Falha ruidosa mora aqui**: banco quebrado ou ausente sai com código 2 e a mensagem é barrada com o erro |
 | `Stop` | `stop` | dispara a cada resposta; bloqueia (`decision: block`, pedindo `record_session`) só se a sessão escreveu no banco depois do último resumo. Respeita `stop_hook_active`, para não entrar em laço |
-| `SessionEnd` | `session-end` | fecha a sessão mecanicamente (hora, commit do HEAD) e libera as reservas dela. Não envolve o modelo |
+| `SessionEnd` | `session-end` | fecha a sessão (hora, commit do HEAD) e libera as reservas dela. Se ela não deixou handoff, o rascunho vira um, e um modelo é chamado em segundo plano para reescrevê-lo pela transcrição (seção 9.2, "Handoff automático"); o hook não espera |
+
+Os quatro também atualizam o rascunho da sessão: a última mensagem (cortada), os arquivos mudados, o HEAD e o caminho da transcrição.
 
 - **Falhas**: só o `UserPromptSubmit` bloqueia (código 2). Nos outros, erro sai com código 1: o Claude Code mostra ao usuário e segue.
 - **Ferramentas MCP só numa sessão nova**: o Claude Code lê os servidores MCP quando a sessão começa, e os hooks na hora. Numa sessão aberta antes do `claude mcp add`, os hooks funcionam e as ferramentas não aparecem (visto em 06/12/2026 no app desktop). Por isso o preâmbulo do início e o aviso do `Stop` apontam a CLI como alternativa, inclusive para o resumo (`nomd handoff --summary … --next …`), e o `init --hooks` avisa para abrir uma sessão nova.
@@ -231,7 +233,7 @@ Cada palavra passa por: minúsculas → sem acento → junção de plurais → S
 
 ### Orçamento
 1. Resumo do projeto e regras `always = 1`
-2. Handoffs pendentes
+2. Handoffs pendentes, e uma linha por sessão aberta sem handoff
 3. Itens por pontuação até o limite (2–4 mil tokens)
 4. O que não coube: só **título + ID** (índice)
 
@@ -300,6 +302,15 @@ Regras por mensagem: `always` (se ainda não entraram), regras com escopo de cam
 
 **Handoffs pendentes**: antes só o último handoff entrava, e com sessões em paralelo (worktrees, sessões laterais) o mais novo escondia o próximo passo de outra sessão. Agora um handoff fica pendente até ser assumido, e o início traz todos os pendentes, do mais novo ao mais antigo (o que não cabe no orçamento vira linha de índice). Um handoff é assumido quando uma sessão que o recebeu grava o próprio: quem recebe é quem teve o handoff injetado no início ou o leu pelo `ready`/`nomd handoff` (as duas leituras ficam em `injections`, alvo `session`; as métricas contam só itens). O handoff novo deve levar o que ficou pendente dos recebidos, e o guia e a descrição de `record_session` dizem isso. Uma sessão que não recebeu um handoff (aberta antes dele) não o assume: ele continua pendente ao lado do dela. `close_handoff` (MCP) e `nomd handoff --close N` fecham à mão um handoff cujo próximo passo foi feito ou abandonado. A assunção grava `taken_over_at`, `taken_over_by` (vazio quando fechado fora de sessão) e um evento `session`/`taken_over`. A migração 0007 marcou como assumido cada handoff antigo que tinha um mais novo depois dele (até então cada sessão só recebia o último).
 
+**Handoff automático**: o handoff só existia se o agente chamasse `record_session`. O `Stop` cobra uma vez, e só se a sessão escreveu no banco; uma sessão que esquece, que o usuário fecha antes, ou que cai, não deixava nada. Agora cada sessão tem um rascunho, um cache do handoff que os hooks atualizam enquanto ela anda:
+
+- **O que o rascunho guarda** (colunas de `sessions`, migração 0008): a última mensagem do usuário, cortada em 300 caracteres (só a última: as mensagens podem ter texto sensível, e a transcrição já guarda o resto); os arquivos mudados no git no início da sessão e agora (a diferença é o que ela mexeu; um arquivo que já estava sujo e foi mexido de novo escapa); o HEAD no início e agora; o caminho da transcrição do Claude Code; a hora da última atividade. É telemetria, sem evento. O resto vem dos eventos da sessão: itens criados, mudados e fechados, reservas, e escritas que não são de item (regras, assuntos, resumo do projeto).
+- **No fim** (`close_session`, chamado pelo `SessionEnd` e pelo `verify --fix`): se a sessão não deixou handoff e fez alguma coisa (escreveu no banco, mudou arquivo ou fez commit), o rascunho vira o handoff, com `handoff_source = 'draft'`. Ele é pendente como os outros e é assumido do mesmo jeito. O próximo passo do rascunho é continuar o que ela ainda reservava e conferir se o último pedido terminou. Uma sessão que só respondeu perguntas não deixa handoff (seria ruído em todo início); o rascunho fica no banco. O handoff do agente nunca é trocado; um automático é refeito se a sessão, retomada, escrever de novo. Um handoff automático não assume os que a sessão recebeu: eles continuam pendentes ao lado dele.
+- **O modelo**: logo depois, o hook abre `nomd summarize-session N` como processo separado e não espera (no Windows, fora do job object do hook quando possível, para sobreviver ao fechamento do Claude Code). Ele chama o Claude Code isolado como o juiz de assuntos (seção 3), Haiku por padrão, com o rascunho e a conversa da transcrição: texto do usuário e do assistente, cada chamada de ferramenta em uma linha, sem resultados de ferramenta, sem pensamento, sem subagentes; a primeira mensagem e as últimas até 24 mil caracteres (~8 mil tokens, cerca de US$ 0,01). A resposta (`done`, `next`) troca o rascunho e vira `handoff_source = 'model'`, só se ninguém gravou um handoff nesse meio-tempo. Uma vez por sessão (`summarized_at`); cada tentativa deixa uma linha em `summary.log`, ao lado do banco. `NOMD_SUMMARY=off` desliga (fica o rascunho); `NOMD_SUMMARY_CMD` e `NOMD_SUMMARY_MODEL` trocam o programa e o modelo.
+- **Queda**: sem `SessionEnd`, a sessão fica aberta. O `verify --fix` do início de sessão fecha a que ficou um dia sem atividade (antes contava desde o início, e fechava sessões longas e vivas), e o fechamento faz o handoff do rascunho. O mesmo início dispara o modelo para os handoffs de rascunho que ainda não passaram por ele.
+- **Sessões abertas**: as outras sessões abertas sem handoff (em paralelo, ou caídas e ainda não fechadas) aparecem no início, no `ready`, no `nomd handoff` e na página web, uma linha cada: itens em que mexeram, quantos arquivos, o último pedido. Não são registradas em `injections`.
+- **Marcação**: o handoff automático sai como "automatic" (rascunho ou transcrição) no início, no `ready`, no export e na página, e o guia diz que é uma pista a conferir, não um registro.
+
 **Resumo pendente**: `sessions.handoff_event` guarda o último evento coberto pelo resumo; o `Stop` só bloqueia se a sessão tem evento (fora os da própria sessão) depois dele.
 
 **Teste real** (05/12/2026; Claude Code 2.1 em modo `-p` com o Haiku, Windows 11, projeto de teste com `nomd init --hooks` e MCP pelo `--mcp-config`):
@@ -349,6 +360,7 @@ nomd handoff [--close N]     # handoffs pendentes; --close fecha o da sessão N
 nomd handoff --summary … --next …   # grava o desta sessão (o record_session do MCP)
 nomd context [--prompt TXT]  # mostra o contexto de início ou de uma mensagem (não registra)
 nomd hook <evento>           # entrada dos hooks: session-start|prompt|stop|session-end (JSON no stdin)
+nomd summarize-session <N>   # handoff automático da sessão N pela transcrição (os hooks o abrem em segundo plano)
 nomd mcp                     # servidor MCP (stdio)
 nomd release <id>            # libera a reserva de um item
 nomd stats [--baseline .md…] # métricas de contexto por sessão (seção 9)
@@ -389,9 +401,9 @@ O banco tirou os `.md` do caminho do agente, mas a pessoa perdeu o jeito fácil 
 
 | Página | Faz o papel de | Conteúdo |
 |---|---|---|
-| `/` (Start) | o que se lia no início | resumo do projeto, regras `always`, handoffs pendentes, itens em andamento com corpo, itens bloqueados por fora, prontos |
+| `/` (Start) | o que se lia no início | resumo do projeto, regras `always`, handoffs pendentes, sessões abertas (se houver), itens em andamento com corpo, itens bloqueados por fora, prontos |
 | `/rules` | AGENTS.md / CLAUDE.md | regras agrupadas: sempre, `project`/`global` (achadas pela busca), por caminho; inativas com a caixa marcada |
-| `/handoff` | HANDOFF.md | handoffs pendentes (todos) e assumidos (os das últimas sessões, com quem assumiu), do mais novo ao mais antigo; filtro por branch |
+| `/handoff` | HANDOFF.md | handoffs pendentes (todos, os automáticos marcados), sessões abertas sem handoff com o rascunho até agora, e assumidos (os das últimas sessões, com quem assumiu), do mais novo ao mais antigo; filtro por branch |
 | `/items` | o resto | todos os itens, filtrados |
 | `/ready` | TODO.md | a view `ready` |
 | `/items?kind=…` | decisões, débitos, notas… | a lista filtrada por tipo |

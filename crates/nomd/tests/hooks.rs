@@ -15,8 +15,25 @@ fn nomd(dir: &Path, db: &Path, args: &[&str], stdin: &str) -> Output {
 /// Runs nomd as Claude Code runs the agent's commands: with its session id
 /// in the environment.
 fn nomd_as(dir: &Path, db: &Path, args: &[&str], stdin: &str, session: Option<&str>) -> Output {
+    nomd_env(dir, db, args, stdin, session, &[])
+}
+
+/// Like `nomd_as`, with more environment. The automatic handoff's model is
+/// off unless `env` turns it on.
+fn nomd_env(
+    dir: &Path,
+    db: &Path,
+    args: &[&str],
+    stdin: &str,
+    session: Option<&str>,
+    env: &[(&str, &str)],
+) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_nomd"));
     cmd.env_remove("CLAUDE_CODE_SESSION_ID");
+    cmd.env("NOMD_SUMMARY", "off");
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
     if let Some(s) = session {
         cmd.env("CLAUDE_CODE_SESSION_ID", s);
     }
@@ -308,4 +325,149 @@ fn cli_run_by_the_agent_belongs_to_its_session() {
     hook(d, &db, "session-end", input);
     ok_as(d, &db, &["add", "after the end"], "cc-1");
     assert_eq!(creator(4), None);
+}
+
+/// A stand-in for the `claude` CLI: saves the prompt it reads next to
+/// itself and answers like `claude -p --output-format json`.
+fn fake_claude(dir: &Path) -> std::path::PathBuf {
+    let answer = r#"{"is_error":false,"result":"{\"done\": \"Fixed the parser (from the transcript)\", \"next\": \"Ship it\"}"}"#;
+    if cfg!(windows) {
+        let p = dir.join("fake-claude.cmd");
+        std::fs::write(
+            &p,
+            format!("@echo off\r\nfindstr \"^\" > \"%~dp0prompt.txt\"\r\necho {answer}\r\n"),
+        )
+        .unwrap();
+        p
+    } else {
+        let p = dir.join("fake-claude");
+        std::fs::write(
+            &p,
+            format!("#!/bin/sh\ncat > \"$(dirname \"$0\")/prompt.txt\"\necho '{answer}'\n"),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        p
+    }
+}
+
+#[test]
+fn a_session_that_ends_without_a_handoff_gets_one_from_its_transcript() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    ok(d, &db, &["init"]);
+    let transcript = d.join("transcript.jsonl");
+    std::fs::write(
+        &transcript,
+        [
+            r#"{"type":"user","message":{"role":"user","content":"fix the parser BOM bug"}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Fixed in src/parse.rs."}]}}"#,
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+    let fake = fake_claude(d);
+    let env = [
+        ("NOMD_SUMMARY", "claude"),
+        ("NOMD_SUMMARY_CMD", fake.to_str().unwrap()),
+    ];
+    let input = |extra: Value| {
+        let mut v = json!({
+            "session_id": "cc-auto",
+            "cwd": d.to_str().unwrap(),
+            "transcript_path": transcript.to_str().unwrap(),
+        });
+        v.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        v.to_string()
+    };
+    let run = |event: &str, extra: Value| {
+        let out = nomd_env(d, &db, &["hook", event], &input(extra), None, &env);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    run("session-start", json!({"source": "startup"}));
+    run("prompt", json!({"prompt": "fix the parser BOM bug"}));
+    ok_as(d, &db, &["add", "Parser drops BOM", "-k", "bug"], "cc-auto");
+
+    // Another session sees it as open, with what it did so far.
+    let other = nomd_env(
+        d,
+        &db,
+        &["hook", "session-start"],
+        &json!({"session_id": "cc-other", "cwd": d.to_str().unwrap()}).to_string(),
+        None,
+        &[],
+    );
+    let other: Value = serde_json::from_slice(&other.stdout).unwrap();
+    let ctx = context(&other);
+    assert!(ctx.contains("## other open sessions"), "{ctx}");
+    assert!(
+        ctx.contains("#1") && ctx.contains("fix the parser BOM bug"),
+        "{ctx}"
+    );
+
+    // It ends without record_session (the agent forgot, or the user quit).
+    run("session-end", json!({"reason": "prompt_input_exit"}));
+    let store = Store::open(&db, Actor::default()).unwrap();
+    let sid: i64 = store
+        .connection()
+        .query_row(
+            "SELECT id FROM sessions WHERE external_id = 'cc-auto'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    // The draft handoff is there at once; the model's replaces it in the
+    // background.
+    let mut s = store.get_session(sid).unwrap().unwrap();
+    assert!(s.summary.is_some());
+    for _ in 0..200 {
+        if s.handoff_source.as_deref() == Some("model") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        s = store.get_session(sid).unwrap().unwrap();
+    }
+    assert_eq!(s.handoff_source.as_deref(), Some("model"), "{s:?}");
+    assert_eq!(
+        s.summary.as_deref(),
+        Some("Fixed the parser (from the transcript)")
+    );
+    assert_eq!(s.next_step.as_deref(), Some("Ship it"));
+    assert!(s.taken_over_at.is_none(), "pending");
+
+    let prompt = std::fs::read_to_string(d.join("prompt.txt")).unwrap();
+    assert!(prompt.contains("user: fix the parser BOM bug"), "{prompt}");
+    assert!(
+        prompt.contains("assistant: Fixed in src/parse.rs."),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("created #1"),
+        "the draft goes along: {prompt}"
+    );
+    let log = std::fs::read_to_string(d.join("summary.log")).unwrap();
+    assert!(log.contains(&format!("session {sid}: summarized")), "{log}");
+
+    // The next session gets it, marked automatic.
+    let next = hook(
+        d,
+        &db,
+        "session-start",
+        json!({"session_id": "cc-next", "cwd": d.to_str().unwrap()}),
+    );
+    let ctx = context(&next);
+    assert!(ctx.contains("summarized from the transcript"), "{ctx}");
+    assert!(ctx.contains("next: Ship it"), "{ctx}");
 }

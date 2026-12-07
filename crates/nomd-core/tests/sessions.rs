@@ -366,3 +366,225 @@ fn migrating_marks_every_handoff_but_the_latest_as_taken_over() {
     assert_eq!(pending(&s), vec![4]);
     assert_eq!(s.get_session(2).unwrap().unwrap().taken_over_at, None);
 }
+
+// ------------------------------------------------- the draft and automatic handoffs
+
+use nomd_core::draft::Activity;
+
+fn files(v: &[&str]) -> Vec<String> {
+    v.iter().map(|s| s.to_string()).collect()
+}
+
+#[test]
+fn a_session_that_ends_without_a_handoff_leaves_its_draft_as_one() {
+    let mut s = store();
+    let sid = s.start_session(Some("claude-a")).unwrap();
+    // The baseline: what was already changed when it opened.
+    let before = files(&["old.rs"]);
+    s.note_activity(&Activity {
+        files: &before,
+        head: Some("1111111aaaa"),
+        transcript: Some("/tmp/t.jsonl"),
+        ..Activity::default()
+    })
+    .unwrap();
+    let made = s.create_item(NewItem::new(Kind::Task, "made")).unwrap();
+    let done = s.create_item(NewItem::new(Kind::Task, "done")).unwrap();
+    s.set_status(done, nomd_core::Status::Done, None).unwrap();
+    s.claim(made, &nomd_core::session_holder(sid)).unwrap();
+    let prompt = format!("Fix the upload {}", "x".repeat(400));
+    let after = files(&["old.rs", "src/new.rs"]);
+    s.note_activity(&Activity {
+        prompt: Some(&prompt),
+        files: &after,
+        head: Some("2222222bbbb"),
+        transcript: None,
+    })
+    .unwrap();
+
+    let d = s.draft(sid).unwrap();
+    assert_eq!(d.files, ["src/new.rs"], "only what changed since it opened");
+    assert_eq!(d.claimed, [made]);
+    assert!(d.did_something());
+
+    s.end_session(Some("2222222bbbb")).unwrap();
+    let h = s.get_session(sid).unwrap().unwrap();
+    assert_eq!(h.handoff_source.as_deref(), Some("draft"));
+    let summary = h.summary.unwrap();
+    assert!(
+        summary.contains("last request: \"Fix the upload"),
+        "{summary}"
+    );
+    assert!(summary.contains('…'), "cut: {summary}");
+    assert!(
+        summary.contains(&format!("created #{made}, #{done}")),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("src/new.rs") && !summary.contains("old.rs"),
+        "{summary}"
+    );
+    assert!(summary.contains("commits: 1111111..2222222"), "{summary}");
+    assert!(
+        h.next_step.unwrap().contains(&format!("continue #{made}")),
+        "names what it held"
+    );
+    assert_eq!(
+        s.get_item(made).unwrap().claimed_by,
+        None,
+        "claims released"
+    );
+    assert_eq!(pending(&s), vec![sid], "an automatic handoff is pending");
+    assert_eq!(s.sessions_to_summarize().unwrap(), vec![sid]);
+    let text = nomd_core::render::handoff(&s.get_session(sid).unwrap().unwrap());
+    assert!(text.contains("automatic"), "{text}");
+}
+
+#[test]
+fn a_session_that_did_nothing_leaves_no_handoff() {
+    let mut s = store();
+    let sid = s.start_session(Some("claude-q")).unwrap();
+    s.note_activity(&Activity {
+        prompt: Some("what does verify check?"),
+        ..Activity::default()
+    })
+    .unwrap();
+    s.end_session(None).unwrap();
+    let h = s.get_session(sid).unwrap().unwrap();
+    assert_eq!(h.summary, None);
+    assert_eq!(h.last_prompt.as_deref(), Some("what does verify check?"));
+    assert!(pending(&s).is_empty());
+}
+
+#[test]
+fn the_agents_handoff_is_never_replaced() {
+    let mut s = store();
+    let sid = s.start_session(Some("claude-r")).unwrap();
+    s.create_item(NewItem::new(Kind::Task, "x")).unwrap();
+    s.record_session("did x", "do y").unwrap();
+    s.create_item(NewItem::new(Kind::Task, "z")).unwrap();
+    s.end_session(None).unwrap();
+    let h = s.get_session(sid).unwrap().unwrap();
+    assert_eq!(h.summary.as_deref(), Some("did x"));
+    assert_eq!(h.handoff_source, None);
+    assert!(s.sessions_to_summarize().unwrap().is_empty());
+}
+
+#[test]
+fn a_model_rewrites_the_draft_handoff_once() {
+    let mut s = store();
+    let sid = s.start_session(Some("claude-m")).unwrap();
+    s.note_activity(&Activity {
+        transcript: Some("/tmp/t.jsonl"),
+        ..Activity::default()
+    })
+    .unwrap();
+    s.create_item(NewItem::new(Kind::Task, "x")).unwrap();
+    s.end_session(None).unwrap();
+
+    let job = s.take_summary_job(sid).unwrap().unwrap();
+    assert_eq!(job.transcript, "/tmp/t.jsonl");
+    assert!(job.draft.contains("created #1"), "{}", job.draft);
+    assert!(s.take_summary_job(sid).unwrap().is_none(), "once");
+    assert!(s.sessions_to_summarize().unwrap().is_empty());
+
+    assert!(
+        s.set_model_handoff(sid, "Started #1.", "Finish #1.")
+            .unwrap()
+    );
+    let h = s.get_session(sid).unwrap().unwrap();
+    assert_eq!(h.handoff_source.as_deref(), Some("model"));
+    assert_eq!(h.summary.as_deref(), Some("Started #1."));
+    assert_eq!(pending(&s), vec![sid]);
+
+    // Resumed, it records its own: the model's is no longer wanted.
+    s.start_session(Some("claude-m")).unwrap();
+    s.record_session("Did #1 by hand", "Ship").unwrap();
+    assert!(!s.set_model_handoff(sid, "late", "late").unwrap());
+    assert_eq!(
+        s.get_session(sid).unwrap().unwrap().summary.as_deref(),
+        Some("Did #1 by hand")
+    );
+}
+
+#[test]
+fn open_sessions_show_as_one_line_at_the_start() {
+    let mut s = store();
+    let a = s.start_session(Some("claude-par")).unwrap();
+    let id = s
+        .create_item(NewItem::new(Kind::Task, "parallel work"))
+        .unwrap();
+    s.note_activity(&Activity {
+        prompt: Some("work on the parser"),
+        ..Activity::default()
+    })
+    .unwrap();
+    let b = s.start_session(Some("claude-me")).unwrap();
+    let open = s.open_sessions().unwrap();
+    assert_eq!(open.iter().map(|o| o.id).collect::<Vec<_>>(), vec![a]);
+    let ctx = s
+        .context_start(10_000, &nomd_core::context::DEFAULT_COUNTER)
+        .unwrap()
+        .text;
+    assert!(ctx.contains("## other open sessions"), "{ctx}");
+    assert!(
+        ctx.contains(&format!("session {a} open on main")) && ctx.contains(&format!("#{id}")),
+        "{ctx}"
+    );
+    assert!(
+        ctx.contains("last request: \"work on the parser\""),
+        "{ctx}"
+    );
+    assert!(!ctx.contains(&format!("session {b} open")), "not itself");
+
+    // One that recorded a handoff shows as that, not as open.
+    s.start_session(Some("claude-par")).unwrap();
+    s.record_session("parser half done", "finish it").unwrap();
+    s.start_session(Some("claude-me")).unwrap();
+    assert!(s.open_sessions().unwrap().is_empty());
+}
+
+#[test]
+fn verify_closes_a_dead_session_and_its_draft_becomes_a_handoff() {
+    let mut s = store();
+    let dead = s.start_session(Some("claude-dead")).unwrap();
+    s.create_item(NewItem::new(Kind::Bug, "found it")).unwrap();
+    let quiet = "strftime('%Y-%m-%dT%H:%M:%SZ','now','-2 days')";
+    s.connection()
+        .execute(
+            &format!("UPDATE sessions SET activity_at = {quiet}, started_at = {quiet}"),
+            [],
+        )
+        .unwrap();
+    // Long but active: not closed.
+    let alive = s.start_session(Some("claude-alive")).unwrap();
+    s.connection()
+        .execute(
+            &format!("UPDATE sessions SET started_at = {quiet} WHERE id = ?1"),
+            [alive],
+        )
+        .unwrap();
+    s.note_activity(&Activity::default()).unwrap();
+    let mut other = s;
+    other.start_session(Some("claude-now")).unwrap();
+    other
+        .verify(
+            None,
+            nomd_core::verify::VerifyOptions {
+                full: false,
+                fix: true,
+            },
+        )
+        .unwrap();
+    let d = other.get_session(dead).unwrap().unwrap();
+    assert!(d.ended_at.is_some());
+    assert_eq!(d.handoff_source.as_deref(), Some("draft"));
+    assert!(
+        other
+            .get_session(alive)
+            .unwrap()
+            .unwrap()
+            .ended_at
+            .is_none()
+    );
+}

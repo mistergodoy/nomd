@@ -234,8 +234,9 @@ impl Store {
         let open: Vec<i64> = self
             .connection()
             .prepare(&format!(
-                "SELECT id FROM sessions WHERE ended_at IS NULL AND started_at < {}
-                   AND id IS NOT ?1 ORDER BY id",
+                "SELECT id FROM sessions
+                  WHERE ended_at IS NULL AND coalesce(activity_at, started_at) < {}
+                    AND id IS NOT ?1 ORDER BY id",
                 ago(OPEN_SESSION_DAYS)
             ))?
             .query_map([current], |r| r.get(0))?
@@ -246,7 +247,7 @@ impl Store {
                 Severity::Info,
                 "sessions",
                 format!(
-                    "{} session(s) never ended (no SessionEnd): {}",
+                    "{} session(s) quiet for a day and never ended (no SessionEnd): {}",
                     open.len(),
                     open.iter()
                         .map(|i| i.to_string())

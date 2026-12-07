@@ -1047,8 +1047,9 @@ fn flag(b: bool) -> &'static str {
 
 const RULE_COLUMNS: &str = "id, scope, text, active, always, origin_branch, created_at, updated_at";
 
-const SESSION_COLUMNS: &str = "id, external_id, started_at, ended_at, summary, next_step, \
-    branch, worktree, commit_hash, taken_over_at, taken_over_by";
+pub(crate) const SESSION_COLUMNS: &str = "id, external_id, started_at, ended_at, summary, \
+    next_step, branch, worktree, commit_hash, taken_over_at, taken_over_by, last_prompt, \
+    activity_at, handoff_source";
 
 fn rule_from_row(r: &Row<'_>) -> rusqlite::Result<Rule> {
     Ok(Rule {
@@ -1063,7 +1064,7 @@ fn rule_from_row(r: &Row<'_>) -> rusqlite::Result<Rule> {
     })
 }
 
-fn session_from_row(r: &Row<'_>) -> rusqlite::Result<Session> {
+pub(crate) fn session_from_row(r: &Row<'_>) -> rusqlite::Result<Session> {
     Ok(Session {
         id: r.get(0)?,
         external_id: r.get(1)?,
@@ -1076,6 +1077,9 @@ fn session_from_row(r: &Row<'_>) -> rusqlite::Result<Session> {
         commit_hash: r.get(8)?,
         taken_over_at: r.get(9)?,
         taken_over_by: r.get(10)?,
+        last_prompt: r.get(11)?,
+        activity_at: r.get(12)?,
+        handoff_source: r.get(13)?,
     })
 }
 
@@ -1237,6 +1241,8 @@ impl Store {
                 None,
                 commit,
             )?;
+            // Before the claims go: the draft names what it still held.
+            w.handoff_from_draft(id)?;
             w.release_claims(&session_holder(id))
         })
     }
@@ -1304,7 +1310,8 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
             w.conn.execute(
-                "UPDATE sessions SET summary = ?1, next_step = ?2 WHERE id = ?3",
+                "UPDATE sessions SET summary = ?1, next_step = ?2, handoff_source = NULL
+                  WHERE id = ?3",
                 params![summary, next_step, id],
             )?;
             let sid = id.to_string();

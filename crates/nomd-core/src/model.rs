@@ -243,6 +243,13 @@ pub struct Session {
     pub taken_over_at: Option<String>,
     /// The session that took it over (`None` when closed outside one).
     pub taken_over_by: Option<i64>,
+    /// The user's last message, cut (the draft).
+    pub last_prompt: Option<String>,
+    /// Last time a hook saw the session.
+    pub activity_at: Option<String>,
+    /// Who wrote the handoff: `None` the agent; `draft` nomd, when the
+    /// session ended without one; `model` a model, from the transcript.
+    pub handoff_source: Option<String>,
 }
 
 #[derive(Debug, Clone)]

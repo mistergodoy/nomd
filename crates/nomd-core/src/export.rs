@@ -129,7 +129,7 @@ pub fn export(store: &Store) -> Result<String> {
     out.push_str("\n## Sessions\n");
     let mut stmt = conn.prepare(
         "SELECT id, started_at, ended_at, branch, commit_hash, summary, next_step,
-                taken_over_at, taken_over_by
+                taken_over_at, taken_over_by, handoff_source
            FROM sessions WHERE summary IS NOT NULL ORDER BY id",
     )?;
     let sessions = stmt
@@ -144,13 +144,15 @@ pub fn export(store: &Store) -> Result<String> {
                 r.get::<_, Option<String>>(6)?,
                 r.get::<_, Option<String>>(7)?,
                 r.get::<_, Option<i64>>(8)?,
+                r.get::<_, Option<String>>(9)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if sessions.is_empty() {
         out.push_str("\n(none)\n");
     }
-    for (id, started, ended, branch, commit, summary, next, taken_at, taken_by) in sessions {
+    for (id, started, ended, branch, commit, summary, next, taken_at, taken_by, source) in sessions
+    {
         let mut head = format!("\n### Session {id} — {started}");
         if let Some(e) = ended {
             let _ = write!(head, " to {e}");
@@ -162,6 +164,9 @@ pub fn export(store: &Store) -> Result<String> {
             let _ = write!(head, " · {}", &c[..c.len().min(10)]);
         }
         let _ = writeln!(out, "{head}");
+        if let Some(src) = source {
+            let _ = writeln!(out, "automatic handoff ({src})");
+        }
         let _ = writeln!(out, "done: {summary}");
         if let Some(n) = next {
             let _ = writeln!(out, "next: {n}");

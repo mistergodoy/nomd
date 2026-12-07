@@ -9,7 +9,12 @@
 //! - `stop`: if the session wrote to the database after its last handoff,
 //!   asks the agent for `record_session` before stopping.
 //! - `session-end`: closes the session (time, commit) and releases its
-//!   claims.
+//!   claims. Without a handoff, its draft becomes one, and a model is
+//!   started in the background to rewrite it from the transcript
+//!   (`summary.rs`).
+//!
+//! Every event also updates the session's draft (last message, changed
+//! files, HEAD, transcript): what is left if it never records a handoff.
 //!
 //! Context goes out as `hookSpecificOutput.additionalContext`. Other
 //! failures exit 1: Claude Code shows them and carries on.
@@ -21,6 +26,7 @@ use std::process::ExitCode;
 use anyhow::{Context as _, Result, bail};
 use clap::ValueEnum;
 use nomd_core::context::{DEFAULT_COUNTER, PROMPT_BUDGET, START_BUDGET};
+use nomd_core::draft::Activity;
 use nomd_core::verify::{Severity, VerifyOptions};
 use nomd_core::{Actor, Store, db, git, location};
 use serde::Deserialize;
@@ -74,6 +80,8 @@ struct Input {
     /// Stop: already continuing because of a stop hook.
     #[serde(default)]
     stop_hook_active: bool,
+    /// Claude Code's transcript (JSON lines).
+    transcript_path: Option<String>,
 }
 
 pub fn run(event: Event, db: Option<PathBuf>) -> ExitCode {
@@ -109,7 +117,20 @@ fn handle(event: Event, db: Option<PathBuf>) -> Result<Option<String>> {
     let Some(session) = input.session_id.as_deref().filter(|s| !s.trim().is_empty()) else {
         bail!("hook input has no session_id");
     };
-    let mut store = open(&cwd, db)?;
+    let (path, mut store) = open(&cwd, db)?;
+    let transcript = input.transcript_path.as_deref();
+    // What the hook sees goes into the session's draft.
+    let note = |store: &mut Store, prompt: Option<&str>| -> Result<()> {
+        let files = git::changed_files(&cwd);
+        let head = git::head_commit(&cwd);
+        store.note_activity(&Activity {
+            prompt,
+            files: &files,
+            head: head.as_deref(),
+            transcript,
+        })?;
+        Ok(())
+    };
 
     match event {
         Event::SessionStart => {
@@ -117,47 +138,67 @@ fn handle(event: Event, db: Option<PathBuf>) -> Result<Option<String>> {
             if input.source.as_deref() == Some("compact") {
                 store.reset_context()?;
             }
-            let mut text = store.context_start(START_BUDGET, &DEFAULT_COUNTER)?.text;
+            note(&mut store, None)?;
+            // First: it closes dead sessions, whose drafts become handoffs
+            // this start then shows.
             let notes = maintenance(&mut store, &cwd);
+            let mut text = store.context_start(START_BUDGET, &DEFAULT_COUNTER)?.text;
             if !notes.is_empty() {
                 if text.is_empty() {
-                    text.push_str("nomd:\n");
+                    text.push_str(
+                        "nomd:
+",
+                    );
                 }
-                text.push_str("## needs attention (nomd verify)\n");
+                text.push_str(
+                    "## needs attention (nomd verify)
+",
+                );
                 for n in notes {
-                    text.push_str(&format!("- {n}\n"));
+                    text.push_str(&format!(
+                        "- {n}
+"
+                    ));
                 }
+            }
+            // Sessions that ended without a handoff and were never
+            // summarized (dead ones, or the summary did not start).
+            if let Ok(due) = store.sessions_to_summarize() {
+                crate::summary::spawn(&path, &due);
             }
             Ok(context_output(event, &text))
         }
         Event::Prompt => {
             store.start_session(Some(session))?;
             let prompt = input.prompt.unwrap_or_default();
+            note(&mut store, Some(&prompt))?;
             let changed = git::changed_files(&cwd);
             let ctx = store.context_prompt(&prompt, &changed, PROMPT_BUDGET, &DEFAULT_COUNTER)?;
             Ok(context_output(event, &ctx.text))
         }
         Event::Stop => {
-            if input.stop_hook_active || store.attach_session(session)?.is_none() {
+            if store.attach_session(session)?.is_none() {
                 return Ok(None);
             }
-            if !store.needs_handoff()? {
+            note(&mut store, None)?;
+            if input.stop_hook_active || !store.needs_handoff()? {
                 return Ok(None);
             }
             Ok(Some(
                 json!({
                     "decision": "block",
-                    "reason": "nomd: this session changed the project database since its last \
-                               handoff. Call the nomd tool record_session (what was done and the \
-                               next step) before finishing; without the tool, run `nomd handoff \
-                               --summary \"...\" --next \"...\"`. Do not write a handoff file.",
+                    "reason": "nomd: this session changed the project database since its last                                handoff. Call the nomd tool record_session (what was done and the                                next step) before finishing; without the tool, run `nomd handoff                                --summary \"...\" --next \"...\"`. Do not write a handoff file.",
                 })
                 .to_string(),
             ))
         }
         Event::SessionEnd => {
-            if store.attach_session(session)?.is_some() {
+            if let Some(id) = store.attach_session(session)? {
+                note(&mut store, None)?;
                 store.end_session(git::head_commit(&cwd).as_deref())?;
+                if store.sessions_to_summarize()?.contains(&id) {
+                    crate::summary::spawn(&path, &[id]);
+                }
             }
             Ok(None)
         }
@@ -191,7 +232,7 @@ fn maintenance(store: &mut Store, cwd: &Path) -> Vec<String> {
     notes
 }
 
-fn open(cwd: &Path, db: Option<PathBuf>) -> Result<Store> {
+fn open(cwd: &Path, db: Option<PathBuf>) -> Result<(PathBuf, Store)> {
     let path = match db {
         Some(p) if p.is_file() => p,
         Some(p) => bail!("{} does not exist; run `nomd init`", p.display()),
@@ -208,7 +249,8 @@ fn open(cwd: &Path, db: Option<PathBuf>) -> Result<Store> {
         branch,
         worktree,
     };
-    Store::open(&path, actor).with_context(|| format!("opening {}", path.display()))
+    let store = Store::open(&path, actor).with_context(|| format!("opening {}", path.display()))?;
+    Ok((path, store))
 }
 
 fn context_output(event: Event, text: &str) -> Option<String> {

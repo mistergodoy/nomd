@@ -18,7 +18,7 @@
 mod jev;
 
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -67,7 +67,7 @@ impl TopicJudge for Unavailable {
 
 /// `claude` in the PATH. On Windows npm installs `claude.cmd`; a native
 /// install is `claude.exe`.
-fn find_claude() -> Option<PathBuf> {
+pub(crate) fn find_claude() -> Option<PathBuf> {
     let names: &[&str] = if cfg!(windows) {
         &["claude.exe", "claude.cmd"]
     } else {
@@ -124,78 +124,84 @@ fn one_line(s: &str) -> String {
 }
 
 impl Claude {
-    /// Runs the CLI with the prompt on stdin; returns its stdout.
     fn run(&self, prompt: &str) -> Result<String, String> {
-        let mut child = Command::new(&self.program)
-            .args([
-                "-p",
-                "--model",
-                &self.model,
-                "--output-format",
-                "json",
-                "--tools",
-                "",
-                "--strict-mcp-config",
-                "--setting-sources",
-                "",
-                "--no-session-persistence",
-            ])
-            .env_remove("CLAUDE_CODE_SESSION_ID")
-            .env("NOMD_JUDGE", "off")
-            .current_dir(std::env::temp_dir())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("could not start {}: {e}", self.program.display()))?;
-        {
-            let mut stdin = child.stdin.take().expect("piped");
-            stdin
-                .write_all(prompt.as_bytes())
-                .map_err(|e| format!("writing the prompt: {e}"))?;
-        }
-        // Read both pipes on threads so a full pipe never blocks the child.
-        let mut stdout = child.stdout.take().expect("piped");
-        let mut stderr = child.stderr.take().expect("piped");
-        let out = std::thread::spawn(move || {
-            let mut s = String::new();
-            let _ = stdout.read_to_string(&mut s);
-            s
-        });
-        let err = std::thread::spawn(move || {
-            let mut s = String::new();
-            let _ = stderr.read_to_string(&mut s);
-            s
-        });
-        let start = Instant::now();
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if start.elapsed() > TIMEOUT => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!("no answer in {} s", TIMEOUT.as_secs()));
-                }
-                Ok(None) => std::thread::sleep(Duration::from_millis(100)),
-                Err(e) => return Err(format!("waiting for claude: {e}")),
-            }
-        };
-        let out = out.join().unwrap_or_default();
-        let err = err.join().unwrap_or_default();
-        if !status.success() {
-            let tail: String = err
-                .trim()
-                .chars()
-                .rev()
-                .take(200)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
-            return Err(format!("claude exited with {status}: {tail}"));
-        }
-        Ok(out)
+        run_claude(&self.program, &self.model, prompt)
     }
+}
+
+/// Runs the Claude Code CLI isolated (no tools, MCP servers, settings or
+/// saved session) with the prompt on stdin; returns its stdout. Also used
+/// for the automatic handoff (`summary.rs`).
+pub(crate) fn run_claude(program: &Path, model: &str, prompt: &str) -> Result<String, String> {
+    let mut child = Command::new(program)
+        .args([
+            "-p",
+            "--model",
+            model,
+            "--output-format",
+            "json",
+            "--tools",
+            "",
+            "--strict-mcp-config",
+            "--setting-sources",
+            "",
+            "--no-session-persistence",
+        ])
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env("NOMD_JUDGE", "off")
+        .current_dir(std::env::temp_dir())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("could not start {}: {e}", program.display()))?;
+    {
+        let mut stdin = child.stdin.take().expect("piped");
+        stdin
+            .write_all(prompt.as_bytes())
+            .map_err(|e| format!("writing the prompt: {e}"))?;
+    }
+    // Read both pipes on threads so a full pipe never blocks the child.
+    let mut stdout = child.stdout.take().expect("piped");
+    let mut stderr = child.stderr.take().expect("piped");
+    let out = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stdout.read_to_string(&mut s);
+        s
+    });
+    let err = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stderr.read_to_string(&mut s);
+        s
+    });
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() > TIMEOUT => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("no answer in {} s", TIMEOUT.as_secs()));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Err(e) => return Err(format!("waiting for claude: {e}")),
+        }
+    };
+    let out = out.join().unwrap_or_default();
+    let err = err.join().unwrap_or_default();
+    if !status.success() {
+        let tail: String = err
+            .trim()
+            .chars()
+            .rev()
+            .take(200)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        return Err(format!("claude exited with {status}: {tail}"));
+    }
+    Ok(out)
 }
 
 /// The CLI's JSON result, whose `result` holds the model's JSON answer

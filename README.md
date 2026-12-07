@@ -56,10 +56,18 @@ Claude Code hooks run `nomd hook <event>`:
 
 | Hook | What nomd does |
 | --- | --- |
-| `SessionStart` | Opens the session; injects a short guide to working with nomd, the project brief, the `always` rules, the pending handoffs, what is in progress, the ready list (one line each), all within 2,500 tokens. Daily backup and a quick integrity check; anything left goes into a "needs attention" section. |
+| `SessionStart` | Opens the session; injects a short guide to working with nomd, the project brief, the `always` rules, the pending handoffs, one line per other open session, what is in progress, the ready list (one line each), all within 2,500 tokens. Daily backup and a quick integrity check; anything left goes into a "needs attention" section. |
 | `UserPromptSubmit` | Scores items against the message: `#12` cited (100), a file path in the message (8), a file in the git diff (4), full-text match (up to 5), plus blockers, parents and priority. Injects what passes the threshold, up to 2,000 tokens, never the same item twice in a context window (it starts over after a compaction). A broken database blocks the message instead of letting the agent work blind. |
 | `Stop` | If the session changed the database after its last handoff, asks the agent to call `record_session` before stopping. Once. |
-| `SessionEnd` | Closes the session with the commit it ended on and releases its claims. |
+| `SessionEnd` | Closes the session with the commit it ended on and releases its claims. If it left no handoff, nomd writes one from the session's draft (below), and a model rewrites it from the transcript in the background. |
+
+Every hook also keeps a **draft** of the session: the user's last message
+(cut), the files changed, the commit, and what it wrote to the database. A
+session that ends without `record_session`, or dies, still leaves a pending
+handoff, marked *automatic*: first from the draft, then summarized by Haiku
+from the transcript (about US$ 0.01, run outside the session;
+`NOMD_SUMMARY=off` keeps only the draft). A session that only answered
+questions leaves none.
 
 `nomd context "<message>"` prints what a message would inject, without
 recording anything.
