@@ -86,8 +86,8 @@ enum Command {
         #[arg(long, conflicts_with = "status")]
         all: bool,
     },
-    /// What can be done now: no open blocker, no open child.
-    Ready,
+    /// The to-do list: what can be done now (no open blocker, no open child).
+    Todo,
     /// Show an item with its links, references, tags and history.
     Show { id: i64 },
     /// Add or remove an item's tags: `nomd tag 3 --add busca --remove decisao`.
@@ -257,7 +257,7 @@ enum Command {
         #[arg(long = "baseline", num_args = 1..)]
         baseline: Vec<PathBuf>,
     },
-    /// Local read-only web page over the database (rules, handoff, ready,
+    /// Local read-only web page over the database (rules, handoff, to-do,
     /// items with filters, topics), on 127.0.0.1.
     Web {
         #[arg(long, default_value_t = web::DEFAULT_PORT)]
@@ -525,7 +525,7 @@ fn run(cli: Cli) -> Result<()> {
             };
             print!("{}", render::item_list(&store.list_items(&filter)?));
         }
-        Command::Ready => print!("{}", render::item_list(&store.ready()?)),
+        Command::Todo => print!("{}", render::item_list(&store.todo()?)),
         Command::Show { id } => {
             print!("{}", render::detail(&store.show(id)?));
             // Counts as a pull for the metrics, inside a session.

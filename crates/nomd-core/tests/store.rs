@@ -27,8 +27,8 @@ fn invalid(r: Result<impl std::fmt::Debug, Error>) -> String {
     }
 }
 
-fn ready_ids(s: &Store) -> Vec<i64> {
-    s.ready().unwrap().iter().map(|i| i.id).collect()
+fn todo_ids(s: &Store) -> Vec<i64> {
+    s.todo().unwrap().iter().map(|i| i.id).collect()
 }
 
 #[test]
@@ -175,7 +175,7 @@ fn blocks_cycles_are_refused() {
 }
 
 #[test]
-fn ready_view() {
+fn todo_view() {
     let mut s = store();
     let blocker = task(&mut s, "blocker");
     let blocked = task(&mut s, "blocked");
@@ -192,12 +192,12 @@ fn ready_view() {
         .unwrap();
 
     s.link(blocker, LinkKind::Blocks, blocked).unwrap();
-    assert_eq!(ready_ids(&s), vec![bug, blocker, child]);
+    assert_eq!(todo_ids(&s), vec![bug, blocker, child]);
     let _ = note;
 
     s.set_status(blocker, Status::Done, None).unwrap();
     s.set_status(child, Status::Done, None).unwrap();
-    assert_eq!(ready_ids(&s), vec![bug, blocked, parent]);
+    assert_eq!(todo_ids(&s), vec![bug, blocked, parent]);
 }
 
 #[test]

@@ -9,7 +9,7 @@
 //!   given it first (it had to look for it). Items the session created are
 //!   not misses.
 //!
-//! Only start/prompt injections of items count; the index lines of ready
+//! Only start/prompt injections of items count; the index lines of to-do
 //! items at start are not recorded, so they are neither hits nor noise.
 //!
 //! Each given item is also counted under every [`Signal`] of the injection

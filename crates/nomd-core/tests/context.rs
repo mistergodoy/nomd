@@ -77,7 +77,7 @@ fn start_brings_rules_handoff_and_work_in_progress_once() {
     );
     assert!(t.contains("Crash on empty prompt"), "{t}");
     assert!(!t.contains("Low priority chore"), "{t}");
-    assert!(t.contains("1 more ready item"), "{t}");
+    assert!(t.contains("1 more to-do item"), "{t}");
     assert_eq!(c.injected, 3, "rule, handoff, in-progress item");
 
     // Same epoch: nothing recorded is repeated.

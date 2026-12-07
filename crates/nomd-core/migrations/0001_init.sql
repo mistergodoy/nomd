@@ -206,8 +206,8 @@ BEGIN
   SELECT RAISE(ABORT, 'events are append-only: only reverted_at may be set, once');
 END;
 
--- "What can be done now."
-CREATE VIEW ready AS
+-- "What can be done now": the to-do list.
+CREATE VIEW todo AS
 SELECT i.* FROM items i
 WHERE i.kind IN ('task','debt','bug')
   AND i.status IN ('open','in_progress')

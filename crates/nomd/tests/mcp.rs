@@ -153,13 +153,13 @@ fn full_agent_flow_over_stdio() {
             "list_rules",
             "list_topics",
             "merge_topic",
-            "ready",
             "record_session",
             "search",
             "set_brief",
             "set_rule_active",
             "set_status",
             "show",
+            "todo",
             "update_item",
             "update_topic"
         ]
@@ -193,10 +193,10 @@ fn full_agent_flow_over_stdio() {
     assert!(c.refused("show", json!({"id": 99})).contains("not found"));
 
     // Reads.
-    let ready = c.ok("ready", json!({}));
+    let todo = c.ok("todo", json!({}));
     assert!(
-        ready.contains("Write the parser") && !ready.contains("Ship"),
-        "{ready}"
+        todo.contains("Write the parser") && !todo.contains("Ship"),
+        "{todo}"
     );
     assert!(c.ok("search", json!({"query": "parsers"})).contains("#1"));
 
@@ -328,30 +328,30 @@ fn full_agent_flow_over_stdio() {
         ),
         "brief updated"
     );
-    let ready = c.ok("ready", json!({}));
+    let todo = c.ok("todo", json!({}));
     assert!(
-        ready.starts_with(
+        todo.starts_with(
             "project:\nA parser for config files. Rust.\n\npending handoffs:\nsession 1"
         ),
-        "{ready}"
+        "{todo}"
     );
     assert!(
-        ready.contains("done: Parser started") && ready.contains("next: Finish #1"),
-        "{ready}"
+        todo.contains("done: Parser started") && todo.contains("next: Finish #1"),
+        "{todo}"
     );
     assert!(
         c.refused("claim", json!({"id": 1}))
             .contains("claimed by session-1")
     );
-    // Read through ready: recording this session's handoff takes it over.
+    // Read through todo: recording this session's handoff takes it over.
     c.ok(
         "record_session",
         json!({"summary": "Brief written", "next_step": "Finish #1"}),
     );
-    let ready = c.ok("ready", json!({}));
+    let todo = c.ok("todo", json!({}));
     assert!(
-        ready.contains("session 2") && !ready.contains("session 1 "),
-        "{ready}"
+        todo.contains("session 2") && !todo.contains("session 1 "),
+        "{todo}"
     );
     assert!(
         c.refused("close_handoff", json!({"id": 1}))
@@ -361,7 +361,7 @@ fn full_agent_flow_over_stdio() {
         c.ok("close_handoff", json!({"session": "2"})),
         "handoff of session 2 closed"
     );
-    assert!(!c.ok("ready", json!({})).contains("pending handoffs"));
+    assert!(!c.ok("todo", json!({})).contains("pending handoffs"));
     c.close();
 
     // What the server wrote is in the database.
@@ -475,10 +475,10 @@ fn instructions_point_to_the_guide_when_the_start_hook_brings_it() {
     c.close();
 }
 
-/// `ready` right after the start context (#80): the brief and the handoffs
+/// `todo` right after the start context (#80): the brief and the handoffs
 /// the hook injected are not sent again, and are not recorded as read.
 #[test]
-fn ready_does_not_repeat_the_start_context() {
+fn todo_does_not_repeat_the_start_context() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("state.db");
     let mut s = Store::open(&db, Actor::default()).unwrap();
@@ -513,12 +513,12 @@ fn ready_does_not_repeat_the_start_context() {
         }),
     );
     c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
-    let ready = c.ok("ready", json!({}));
-    assert!(!ready.contains("A parser for config files"), "{ready}");
-    assert!(!ready.contains("write the hooks"), "{ready}");
+    let todo = c.ok("todo", json!({}));
+    assert!(!todo.contains("A parser for config files"), "{todo}");
+    assert!(!todo.contains("write the hooks"), "{todo}");
     assert!(
-        ready.contains(&format!("session {old}: already in this conversation")),
-        "{ready}"
+        todo.contains(&format!("session {old}: already in this conversation")),
+        "{todo}"
     );
     c.close();
 

@@ -8,7 +8,7 @@
 //! | `debt`, `divida` | debts, the same way |
 //! | `bug`, `issue` | bugs, the same way |
 //! | `decision`, `adr`, `decis` | decisions: one per section (heading + text) |
-//! | `handoff`, `progress`, `session`, `status` | a past session's handoff (shown by `ready` and at session start) |
+//! | `handoff`, `progress`, `session`, `status` | a past session's handoff (shown by `todo` and at session start) |
 //! | anything else (memory, notes, context…) | notes: one per section |
 //!
 //! Checkboxes (`- [ ]`, `- [x]`) become tasks in any file, nested ones as

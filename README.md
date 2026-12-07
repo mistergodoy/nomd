@@ -56,7 +56,7 @@ Claude Code hooks run `nomd hook <event>`:
 
 | Hook | What nomd does |
 | --- | --- |
-| `SessionStart` | Opens the session; injects a short guide to working with nomd, the project brief, the `always` rules, the pending handoffs, one line per other open session, what is in progress, the ready list (one line each), all within 2,500 tokens. Daily backup and a quick integrity check; anything left goes into a "needs attention" section. |
+| `SessionStart` | Opens the session; injects a short guide to working with nomd, the project brief, the `always` rules, the pending handoffs, one line per other open session, what is in progress, the to-do list (one line each), all within 2,500 tokens. Daily backup and a quick integrity check; anything left goes into a "needs attention" section. |
 | `UserPromptSubmit` | Scores items against the message: `#12` cited (100), a file path in the message (8), a file in the git diff (4), full-text match (up to 5), plus blockers, parents and priority. Injects what passes the threshold, up to 2,000 tokens, never the same item twice in a context window (it starts over after a compaction). What only a text match or the diff brought goes past a relevance judge first (below). A broken database blocks the message instead of letting the agent work blind. |
 | `Stop` | If the session changed the database or committed after its last handoff, asks the agent to call `record_session` before stopping. Once. Claude Code gives the agent no turn before a `/clear`, so the handoff has to be current when each turn ends. |
 | `SessionEnd` | Closes the session with the commit it ended on and releases its claims. If it left no handoff, nomd writes one from the session's draft (below), and a model rewrites it from the transcript in the background. |
@@ -112,7 +112,7 @@ Merged branches, including merged-and-deleted ones, are detected from git.
 - `nomd export`: the whole database as deterministic text, for reading and
   diffing.
 - `nomd web`: a read-only page on `http://127.0.0.1:7700/` laid out like the
-  files nomd replaces (rules, handoff, ready, decisions, debts, notes, topics),
+  files nomd replaces (rules, handoff, TODO, decisions, debts, notes, topics),
   with filters by kind, status, topic, priority, branch and text. Item bodies
   are rendered from Markdown (lists, code, bold, links, headings), with their
   images. A Sessions tab lists every session with the `nomd stats` numbers,
@@ -163,7 +163,7 @@ Then work as usual. From the CLI:
 ```sh
 nomd add "Retry the upload on 503" -k bug -p 1 --file src/upload.rs
 nomd link 3 blocks 5
-nomd ready                           # no open blocker, no open child
+nomd todo                            # to do: no open blocker, no open child
 nomd rule add "Run cargo test before every commit" --always
 nomd handoff                         # pending handoffs: where sessions stopped
 nomd brief --set "..."               # the project brief read by every session
@@ -173,7 +173,7 @@ nomd handoff --summary "..." --next "..."   # record this session's
 The agent gets 19 MCP tools:
 
 - items: `create_item`, `update_item`, `set_status`, `link`, `claim`,
-  `ready`, `list_items`, `search`, `show`;
+  `todo`, `list_items`, `search`, `show`;
 - sessions and the brief: `record_session`, `close_handoff`, `set_brief`;
 - rules: `list_rules`, `create_rule`, `set_rule_active`;
 - topics: `list_topics`, `create_topic`, `update_topic`, `merge_topic`.
@@ -193,8 +193,8 @@ The agent gets 19 MCP tools:
 **Memory Bank** (Cline, Roo, Cursor, Copilot) and spec-driven layouts (Kiro)
 get the split right, stable context versus volatile state, but keep both in
 markdown, read whole at the start of every session. **Beads** proved that an
-issue graph with `ready` is what agents need; it brings a versioned database
-engine to get branches. nomd aims at the middle: Beads' structure, in plain
+issue graph that says what can be done now is what agents need; it brings a
+versioned database engine to get branches. nomd aims at the middle: Beads' structure, in plain
 SQLite, plus context selection and a way to tell whether the selection worked.
 Other MCP + SQLite memory servers exist (task-graph-mcp, sqlite-memory-mcp,
 Engram, among others); as far as we found in December 2026, none selects

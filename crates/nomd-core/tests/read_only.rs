@@ -18,7 +18,7 @@ fn reads_and_refuses_every_write() {
     let mut writer = Store::open(&path, Actor::default()).unwrap();
 
     let mut ro = Store::open_read_only(&path).unwrap();
-    assert_eq!(ro.ready().unwrap().len(), 1);
+    assert_eq!(ro.todo().unwrap().len(), 1);
     assert_eq!(ro.search("parser", 5).unwrap().len(), 1);
     assert_eq!(
         ro.handoffs(10).unwrap()[0].summary.as_deref(),
@@ -33,7 +33,7 @@ fn reads_and_refuses_every_write() {
     writer
         .create_item(NewItem::new(Kind::Bug, "Found later"))
         .unwrap();
-    assert_eq!(ro.ready().unwrap().len(), 2);
+    assert_eq!(ro.todo().unwrap().len(), 2);
     assert_eq!(ro.tags_by_item().unwrap().len(), 0);
 }
 

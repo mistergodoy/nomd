@@ -473,9 +473,9 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Start here: the project brief, the handoffs not taken over yet, then the items that can be worked on now (no open blocker, no open child), most urgent first."
+        description = "Start here: the project brief, the handoffs not taken over yet, then the to-do list: the items that can be worked on now (no open blocker, no open child), most urgent first."
     )]
-    fn ready(&self) -> ToolResult {
+    fn todo(&self) -> ToolResult {
         self.with(false, |s| {
             let mut out = String::new();
             // What the start context already put in this conversation is
@@ -515,8 +515,8 @@ impl Nomd {
                 }
                 out.push('\n');
             }
-            out.push_str("ready:\n");
-            out.push_str(&render::item_list(&s.ready()?));
+            out.push_str("todo:\n");
+            out.push_str(&render::item_list(&s.todo()?));
             Ok(out)
         })
     }

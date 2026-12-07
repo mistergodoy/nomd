@@ -69,10 +69,10 @@ fn basic_flow() {
     assert!(ok(d, &db, &["add", "Ship it"]).contains("#3"));
     ok(d, &db, &["link", "1", "blocks", "3"]);
 
-    let ready = ok(d, &db, &["ready"]);
+    let todo = ok(d, &db, &["todo"]);
     assert!(
-        ready.contains("Write the parser") && !ready.contains("Ship it"),
-        "{ready}"
+        todo.contains("Write the parser") && !todo.contains("Ship it"),
+        "{todo}"
     );
 
     let out = nomd(d, &db, &["link", "3", "blocks", "1"]);
@@ -86,7 +86,7 @@ fn basic_flow() {
         &["status", "1", "blocked", "--reason", "waiting for grammar"],
     );
     ok(d, &db, &["status", "1", "done"]);
-    assert!(ok(d, &db, &["ready"]).contains("Ship it"));
+    assert!(ok(d, &db, &["todo"]).contains("Ship it"));
 
     let show = ok(d, &db, &["show", "1"]);
     assert!(show.contains("file: src/parser.rs"), "{show}");

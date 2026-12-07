@@ -3,11 +3,11 @@
 //!
 //! | Page | Stands for | Content |
 //! |---|---|---|
-//! | `/` (Start) | what was read at start | the usage guide built into the binary, brief, `always` rules, pending handoffs, open sessions, items in progress with body, items blocked from outside, ready |
+//! | `/` (Start) | what was read at start | the usage guide built into the binary, brief, `always` rules, pending handoffs, open sessions, items in progress with body, items blocked from outside, the to-do list |
 //! | `/rules` | AGENTS.md / CLAUDE.md | rules grouped: always, `project`/`global`, by path; inactive ones marked |
 //! | `/handoff` | HANDOFF.md | pending handoffs (automatic ones marked), open sessions with their draft, taken-over ones; filter by branch |
 //! | `/items` | the rest | every item, filtered |
-//! | `/ready` | TODO.md | the `ready` view |
+//! | `/todo` | TODO.md | the `todo` view |
 //! | `/items?kind=…` | decisions, debts, notes… | the list filtered by kind |
 //! | `/item/N` | — | the whole item and its event history (newest first; reverted ones struck through) |
 //! | `/topics` | — | topics with description, aliases and counts by status |
@@ -21,7 +21,7 @@
 //! texts (rules, handoffs) stay plain with line breaks kept. The context
 //! injected into the agent is never rendered: it carries the text.
 //!
-//! The menu has Start, Rules, Handoff, Sessions, Items and Topics; Ready and the
+//! The menu has Start, Rules, Handoff, Sessions, Items and Topics; TODO and the
 //! kinds show as tabs under it on the item pages. Filters of `/items`:
 //! text (the search, by relevance), kind, status, priority, topic (an
 //! alias finds it), origin branch, closed, archived and order. They are
@@ -334,7 +334,7 @@ pub fn route(store: &Store, path: &str, q: &Query) -> Page {
         "" => start(store),
         "/rules" => rules(store, q),
         "/handoff" => handoff(store, q),
-        "/ready" => ready(store),
+        "/todo" => todo(store),
         "/items" => items(store, q),
         "/topics" => topics(store),
         "/sessions" => sessions(store, q),
@@ -475,13 +475,13 @@ fn start(store: &Store) -> Res {
         c.push_str("</section>");
     }
 
-    let ready = store.ready()?;
+    let todo = store.todo()?;
     let _ = write!(
         c,
-        "<section><h2>Ready <span class=\"count\">{}</span></h2>",
-        ready.len()
+        "<section><h2>TODO <span class=\"count\">{}</span></h2>",
+        todo.len()
     );
-    c.push_str(&item_table(&ready.iter().collect::<Vec<_>>(), &tags, false));
+    c.push_str(&item_table(&todo.iter().collect::<Vec<_>>(), &tags, false));
     c.push_str("</section>");
 
     Ok(layout(
@@ -489,7 +489,7 @@ fn start(store: &Store) -> Res {
         "Start",
         "start",
         "What an agent gets when a session starts: the usage guide, the project brief, \
-         the always-on rules, the pending handoffs, the work in progress and what is ready.",
+         the always-on rules, the pending handoffs, the work in progress and what is still to do.",
         &c,
     ))
 }
@@ -615,17 +615,17 @@ fn handoff(store: &Store, q: &Query) -> Res {
     ))
 }
 
-fn ready(store: &Store) -> Res {
+fn todo(store: &Store) -> Res {
     let tags = store.tags_by_item()?;
-    let ready = store.ready()?;
-    let mut c = format!("<p class=\"count-line\">{} item(s)</p>", ready.len());
-    c.push_str(&item_table(&ready.iter().collect::<Vec<_>>(), &tags, false));
+    let todo = store.todo()?;
+    let mut c = format!("<p class=\"count-line\">{} item(s)</p>", todo.len());
+    c.push_str(&item_table(&todo.iter().collect::<Vec<_>>(), &tags, false));
     Ok(layout(
         store,
-        "Ready",
-        "ready",
+        "TODO",
+        "todo",
         "What can be done now: open tasks, debts and bugs with no open blocker and \
-         no open child. The TODO list.",
+         no open child. The to-do list.",
         &c,
     ))
 }
@@ -1306,7 +1306,7 @@ fn layout(store: &Store, title: &str, nav: &str, intro: &str, content: &str) -> 
     // Views of the items: tabs under Items, not menu entries of their own.
     const ITEM_TABS: &[(&str, &str, &str)] = &[
         ("items", "/items", "All"),
-        ("ready", "/ready", "Ready"),
+        ("todo", "/todo", "TODO"),
         ("task", "/items?kind=task", "Tasks"),
         ("bug", "/items?kind=bug", "Bugs"),
         ("debt", "/items?kind=debt", "Debts"),
@@ -2066,7 +2066,7 @@ mod tests {
     }
 
     #[test]
-    fn start_shows_rules_handoff_and_ready() {
+    fn start_shows_rules_handoff_and_todo() {
         let s = store();
         let p = get(&s, "/");
         assert_eq!(p.status, 200);
@@ -2315,9 +2315,9 @@ mod tests {
         );
         assert!(p.body.contains("<nav class=\"tabs\""));
         assert!(
-            get(&s, "/ready")
+            get(&s, "/todo")
                 .body
-                .contains("<a href=\"/ready\" class=\"active\">Ready</a>")
+                .contains("<a href=\"/todo\" class=\"active\">TODO</a>")
         );
         assert!(get(&s, "/item/1").body.contains("<nav class=\"tabs\""));
         assert!(!get(&s, "/rules").body.contains("<nav class=\"tabs\""));
@@ -2371,7 +2371,7 @@ mod tests {
     fn requests_are_checked() {
         let s = store();
         let get_page = |line: &str, host: Option<&str>| answer(line, host, 7700, || &s);
-        let (p, head) = get_page("GET /ready HTTP/1.1", Some("127.0.0.1:7700"));
+        let (p, head) = get_page("GET /todo HTTP/1.1", Some("127.0.0.1:7700"));
         assert_eq!((p.status, head), (200, false));
         let (p, head) = get_page("HEAD / HTTP/1.1", Some("localhost:7700"));
         assert_eq!((p.status, head), (200, true));

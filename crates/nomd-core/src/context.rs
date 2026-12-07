@@ -7,12 +7,12 @@
 //! In this order: the usage guide (`GUIDE`), the project brief, the
 //! `always` rules, the pending handoffs (newest first), one line per other
 //! open session without a handoff, items in progress (with their body),
-//! ready P0/P1 items (one line each) and the count of the other ready
-//! items. The guide, the brief and the ready lines are the same in every
+//! to-do P0/P1 items (one line each) and the count of the other to-do
+//! items. The guide, the brief and the to-do lines are the same in every
 //! session or only an index, so they are not recorded in `injections`.
 //! A resume in the same epoch (`Store::context_resume`) brings only the
 //! recorded parts not given yet: the conversation still has the rest.
-//! The MCP tool `ready` does not send again what this put in the
+//! The MCP tool `todo` does not send again what this put in the
 //! conversation (`Store::start_context_given`, `Store::handoff_given`):
 //! a handoff left out for the budget still comes in full there.
 //!
@@ -140,7 +140,7 @@ const JUDGE_MAX: usize = 12;
 const JUDGE_BODY_CHARS: usize = 400;
 const JUDGE_HANDOFF_CHARS: usize = 700;
 
-/// What to inject, ready to print.
+/// What to inject, formatted to print.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Context {
     /// Empty when there is nothing new to say.
@@ -510,7 +510,7 @@ impl<'a> Builder<'a> {
 pub const GUIDE_POINTER: &str = "\
 nomd: this project's memory (brief, rules, tasks, bugs, decisions, notes, handoffs) lives in \
 the nomd database. Its usage guide opens every session, in the context the nomd hooks inject; \
-follow it. If that context is missing, call ready.";
+follow it. If that context is missing, call todo.";
 
 /// How to work with nomd: opens every session (SessionStart hook) and is
 /// the MCP server's instructions when that hook is not installed. One text
@@ -521,12 +521,12 @@ nomd: this project's memory lives in the nomd database, not in markdown files: t
 brief, rules (what CLAUDE.md/AGENTS.md held), tasks, bugs, tech debt, decisions, notes and \
 session handoffs. Use the nomd MCP tools; without them the `nomd` CLI does the same \
 (`nomd --help`).
-- Start from what this context gives (or `ready`). `search` before creating an item: no duplicates.
+- Start from what this context gives (or `todo`). `search` before creating an item: no duplicates.
 - `claim` an item before working on it and move it with `set_status` (`blocked` needs a \
 reason; one item waiting on another is a `blocks` link).
 - Record decisions, bugs, debts and notes as items as soon as they come up, tagged with one to \
 three of the project's topics (`list_topics`). Standing instructions are rules (`create_rule`).
-- Never write TODO, HANDOFF, NOTES, CLAUDE.md or similar files.
+- Never write TODO.md, HANDOFF.md, NOTES.md, CLAUDE.md or similar files.
 - Before ending, `record_session`: what was done and the next step, including what is still \
 open from the handoffs you received (recording takes them over). Next steps that are real \
 work also go in as tasks. A session that ends without one gets an automatic handoff (marked \
@@ -558,7 +558,7 @@ impl Store {
     /// Whether the actor's session got the start context (the brief
     /// included) in its current epoch: a session opened by the SessionStart
     /// hook (it has Claude Code's id), which injects it at every epoch's
-    /// start (startup, resume, clear, compaction). `ready` leaves out what
+    /// start (startup, resume, clear, compaction). `todo` leaves out what
     /// the conversation already has.
     pub fn start_context_given(&self) -> Result<bool> {
         let Some(id) = self.actor().session_id else {
@@ -595,7 +595,7 @@ impl Store {
     /// Context for a session that starts again in the same epoch (a
     /// resume): its conversation still has the first start, so only what
     /// is recorded and new comes (rules, handoffs, items in progress), not
-    /// the guide, the brief, the open sessions or the ready lines. Empty
+    /// the guide, the brief, the open sessions or the to-do lines. Empty
     /// when nothing is new.
     pub fn context_resume(&self, budget: usize, counter: &dyn TokenCounter) -> Result<Context> {
         self.start_context(false, budget, counter)
@@ -643,7 +643,7 @@ impl Store {
                 &BTreeSet::from([Signal::Handoff]),
             ) {
                 b.index(format!(
-                    "handoff of session {} (call ready to read it)",
+                    "handoff of session {} (call todo to read it)",
                     s.id
                 ));
             }
@@ -683,24 +683,24 @@ impl Store {
             return b.finish(RESUME_PREAMBLE, false);
         }
 
-        // Ready items are listed as an index (one line each, not recorded):
+        // To-do items are listed as an index (one line each, not recorded):
         // a prompt about one of them still brings its body.
-        b.section("ready (P0/P1)");
-        let ready: Vec<Item> = self
-            .ready()?
+        b.section("todo (P0/P1)");
+        let todo: Vec<Item> = self
+            .todo()?
             .into_iter()
             .filter(|i| i.status != Status::InProgress)
             .collect();
         let mut rest = 0;
-        for i in &ready {
+        for i in &todo {
             if i.priority > 1 || !b.push(&render::item_line(i), None, 0.0, &BTreeSet::new()) {
                 rest += 1;
             }
         }
         if rest > 0 {
-            b.section("ready");
+            b.section("todo");
             b.push(
-                &format!("{rest} more ready item(s): call ready to list them"),
+                &format!("{rest} more to-do item(s): call todo to list them"),
                 None,
                 0.0,
                 &BTreeSet::new(),

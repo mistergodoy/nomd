@@ -655,9 +655,10 @@ impl Store {
         Ok(out)
     }
 
-    /// Actionable items with no open blocker and no open child.
-    pub fn ready(&self) -> Result<Vec<Item>> {
-        let sql = format!("SELECT {ITEM_COLUMNS} FROM ready i {ORDER}");
+    /// The to-do list: actionable items with no open blocker and no open
+    /// child.
+    pub fn todo(&self) -> Result<Vec<Item>> {
+        let sql = format!("SELECT {ITEM_COLUMNS} FROM todo i {ORDER}");
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map([], item_from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1547,7 +1548,7 @@ impl Store {
         Ok(())
     }
 
-    /// The session read these handoffs outside the start context (`ready`,
+    /// The session read these handoffs outside the start context (`todo`,
     /// `nomd handoff`): recording its own will take them over, as if they
     /// had been injected. Telemetry; the metrics count items only.
     /// No-op without a session.
