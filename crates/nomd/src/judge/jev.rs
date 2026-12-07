@@ -65,7 +65,12 @@ impl TopicJudge for Jev {
         if existing.is_empty() {
             return Ok(Verdict::default());
         }
-        let answer = self.post(&request(&self.model, existing, name, description))?;
+        let answer = post(
+            &self.url,
+            &self.key,
+            &request(&self.model, existing, name, description),
+            TIMEOUT,
+        )?;
         parse(&answer, existing)
     }
 }
@@ -130,44 +135,43 @@ fn parse(answer: &Value, existing: &[(String, String)]) -> Result<Verdict, Strin
     Ok(Verdict { same_as, close })
 }
 
-impl Jev {
-    /// POSTs the request; retries once on 429 (rate limit) and 529
-    /// (overloaded), as TypeSafe asks.
-    fn post(&self, body: &Value) -> Result<Value, String> {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(TIMEOUT))
-            .http_status_as_error(false)
-            .build()
-            .into();
-        let body = body.to_string();
-        let auth = format!("Bearer {}", self.key);
-        let mut attempt = 0;
-        loop {
-            attempt += 1;
-            let mut resp = agent
-                .post(&self.url)
-                .header("Authorization", auth.as_str())
-                .header("Content-Type", "application/json")
-                .send(body.as_str())
-                .map_err(|e| format!("calling Jev: {e}"))?;
-            let status = resp.status().as_u16();
-            let text = resp
-                .body_mut()
-                .read_to_string()
-                .map_err(|e| format!("reading Jev's answer: {e}"))?;
-            match status {
-                200 => {
-                    return serde_json::from_str(&text)
-                        .map_err(|e| format!("unreadable answer from Jev: {e}"));
-                }
-                429 | 529 if attempt == 1 => std::thread::sleep(Duration::from_secs(1)),
-                401 => {
-                    return Err("TypeSafe refused the key (401): check TYPESAFE_API_KEY".to_owned());
-                }
-                _ => {
-                    let tail: String = text.trim().chars().take(200).collect();
-                    return Err(format!("Jev answered {status}: {tail}"));
-                }
+/// POSTs a request to the System One API; retries once on 429 (rate
+/// limit) and 529 (overloaded), as TypeSafe asks. Also used by the
+/// relevance judge (`relevance.rs`).
+pub(crate) fn post(url: &str, key: &str, body: &Value, timeout: Duration) -> Result<Value, String> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let body = body.to_string();
+    let auth = format!("Bearer {key}");
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let mut resp = agent
+            .post(url)
+            .header("Authorization", auth.as_str())
+            .header("Content-Type", "application/json")
+            .send(body.as_str())
+            .map_err(|e| format!("calling Jev: {e}"))?;
+        let status = resp.status().as_u16();
+        let text = resp
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| format!("reading Jev's answer: {e}"))?;
+        match status {
+            200 => {
+                return serde_json::from_str(&text)
+                    .map_err(|e| format!("unreadable answer from Jev: {e}"));
+            }
+            429 | 529 if attempt == 1 => std::thread::sleep(Duration::from_secs(1)),
+            401 => {
+                return Err("TypeSafe refused the key (401): check TYPESAFE_API_KEY".to_owned());
+            }
+            _ => {
+                let tail: String = text.trim().chars().take(200).collect();
+                return Err(format!("Jev answered {status}: {tail}"));
             }
         }
     }

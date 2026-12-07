@@ -179,7 +179,14 @@ fn handle(event: Event, db: Option<PathBuf>) -> Result<Option<String>> {
             let prompt = input.prompt.unwrap_or_default();
             note(&mut store, Some(&prompt))?;
             let changed = git::changed_files(&cwd);
-            let ctx = store.context_prompt(&prompt, &changed, PROMPT_BUDGET, &DEFAULT_COUNTER)?;
+            let judge = crate::relevance::from_env();
+            let ctx = store.context_prompt_with(
+                &prompt,
+                &changed,
+                PROMPT_BUDGET,
+                &DEFAULT_COUNTER,
+                judge.as_deref(),
+            )?;
             Ok(context_output(event, &ctx.text))
         }
         Event::Stop => {

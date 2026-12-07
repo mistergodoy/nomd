@@ -1,4 +1,6 @@
-use nomd_core::context::{CharRatio, DEFAULT_COUNTER, PROMPT_BUDGET, START_BUDGET};
+use nomd_core::context::{
+    CharRatio, DEFAULT_COUNTER, PROMPT_BUDGET, RelevanceAsk, RelevanceJudge, START_BUDGET,
+};
 use nomd_core::{Actor, ItemPatch, Kind, LinkKind, NewItem, RefKind, Status, Store};
 
 fn store() -> Store {
@@ -346,4 +348,185 @@ fn without_a_session_nothing_is_recorded() {
         .query_row("SELECT count(*) FROM injections", [], |r| r.get(0))
         .unwrap();
     assert_eq!(n, 0);
+}
+
+/// What a judge was asked: message, handoff, candidate keys.
+type Asked = (String, Option<String>, Vec<String>);
+
+/// Keeps the keys it is given and remembers what it was asked.
+struct FakeJudge {
+    keep: Vec<String>,
+    fail: bool,
+    asked: std::cell::RefCell<Vec<Asked>>,
+}
+
+impl FakeJudge {
+    fn new(keep: &[String], fail: bool) -> Self {
+        FakeJudge {
+            keep: keep.to_vec(),
+            fail,
+            asked: Default::default(),
+        }
+    }
+}
+
+impl RelevanceJudge for FakeJudge {
+    fn relevant(&self, ask: &RelevanceAsk<'_>) -> Result<Vec<String>, String> {
+        self.asked.borrow_mut().push((
+            ask.message.to_owned(),
+            ask.handoff.map(str::to_owned),
+            ask.candidates.iter().map(|c| c.key.clone()).collect(),
+        ));
+        if self.fail {
+            Err("no answer".into())
+        } else {
+            Ok(self.keep.clone())
+        }
+    }
+}
+
+#[test]
+fn relevance_judge_decides_only_on_weak_entries() {
+    let mut s = store();
+    let cited = item(&mut s, Kind::Task, "Cited task", None, &[]);
+    let _named = item(
+        &mut s,
+        Kind::Debt,
+        "Pool de conexões",
+        None,
+        &["src/store.rs"],
+    );
+    let kept = item(
+        &mut s,
+        Kind::Decision,
+        "Sessões compartilhadas entre worktrees",
+        Some("O banco fica no git-common-dir"),
+        &[],
+    );
+    let dropped = item(
+        &mut s,
+        Kind::Note,
+        "Worktrees de teste e sessões antigas",
+        None,
+        &[],
+    );
+    let in_diff = item(
+        &mut s,
+        Kind::Note,
+        "Sobre o parser",
+        None,
+        &["src/parser.rs"],
+    );
+    s.ensure_session().unwrap();
+    s.record_session("did the parser", "worktree sessions")
+        .unwrap();
+
+    let msg = format!("see #{cited} and src/store.rs: sessões em worktrees");
+    let changed = vec!["src/parser.rs".to_owned()];
+    let judge = FakeJudge::new(&[format!("#{kept}")], false);
+    let ctx = s
+        .context_prompt_with(
+            &msg,
+            &changed,
+            PROMPT_BUDGET,
+            &DEFAULT_COUNTER,
+            Some(&judge),
+        )
+        .unwrap();
+
+    let asked = judge.asked.borrow();
+    assert_eq!(asked.len(), 1);
+    let (message, handoff, keys) = &asked[0];
+    assert_eq!(message, &msg);
+    assert!(handoff.as_deref().unwrap().contains("did the parser"));
+    let mut keys = keys.clone();
+    keys.sort();
+    let mut want = vec![
+        format!("#{kept}"),
+        format!("#{dropped}"),
+        format!("#{in_diff}"),
+    ];
+    want.sort();
+    assert_eq!(keys, want, "a #N or a path the user wrote is not judged");
+
+    let t = &ctx.text;
+    assert!(
+        t.contains("Cited task") && t.contains("Pool de conexões"),
+        "{t}"
+    );
+    assert!(
+        t.contains("Sessões compartilhadas"),
+        "kept by the judge: {t}"
+    );
+    assert!(!t.contains("Worktrees de teste"), "left out: {t}");
+    assert!(
+        !t.contains("Sobre o parser"),
+        "a diff file is weak too: {t}"
+    );
+    let mut gone = ctx.dropped.clone();
+    gone.sort();
+    let mut want = vec![format!("#{dropped}"), format!("#{in_diff}")];
+    want.sort();
+    assert_eq!(gone, want);
+    assert_eq!(ctx.judge_error, None);
+    drop(asked);
+
+    // Given already: not judged again, and nothing to ask.
+    let again = FakeJudge::new(&[], false);
+    let ctx = s
+        .context_prompt_with(
+            &msg,
+            &changed,
+            PROMPT_BUDGET,
+            &DEFAULT_COUNTER,
+            Some(&again),
+        )
+        .unwrap();
+    let asked = again.asked.borrow();
+    assert!(
+        asked
+            .iter()
+            .all(|(_, _, k)| !k.contains(&format!("#{kept}"))),
+        "{asked:?}"
+    );
+    assert!(!ctx.dropped.contains(&format!("#{kept}")));
+}
+
+#[test]
+fn a_failing_judge_leaves_the_mechanical_selection() {
+    let mut s = store();
+    item(
+        &mut s,
+        Kind::Decision,
+        "Sessões compartilhadas entre worktrees",
+        None,
+        &[],
+    );
+    let judge = FakeJudge::new(&[], true);
+    let ctx = s
+        .context_prompt_with(
+            "sessões em worktrees",
+            &[],
+            PROMPT_BUDGET,
+            &DEFAULT_COUNTER,
+            Some(&judge),
+        )
+        .unwrap();
+    assert_eq!(ctx.judge_error.as_deref(), Some("no answer"));
+    assert!(ctx.dropped.is_empty());
+    assert!(ctx.text.contains("Sessões compartilhadas"), "{}", ctx.text);
+
+    // Nothing weak: the judge is not called.
+    let quiet = FakeJudge::new(&[], false);
+    let ctx = s
+        .context_prompt_with(
+            "nada a ver",
+            &[],
+            PROMPT_BUDGET,
+            &DEFAULT_COUNTER,
+            Some(&quiet),
+        )
+        .unwrap();
+    assert!(quiet.asked.borrow().is_empty());
+    assert!(ctx.judged.is_empty());
 }

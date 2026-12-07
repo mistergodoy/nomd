@@ -31,6 +31,7 @@ fn nomd_env(
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_nomd"));
     cmd.env_remove("CLAUDE_CODE_SESSION_ID");
     cmd.env("NOMD_SUMMARY", "off");
+    cmd.env("NOMD_RELEVANCE", "off");
     for (k, v) in env {
         cmd.env(k, v);
     }

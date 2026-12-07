@@ -57,7 +57,7 @@ Claude Code hooks run `nomd hook <event>`:
 | Hook | What nomd does |
 | --- | --- |
 | `SessionStart` | Opens the session; injects a short guide to working with nomd, the project brief, the `always` rules, the pending handoffs, one line per other open session, what is in progress, the ready list (one line each), all within 2,500 tokens. Daily backup and a quick integrity check; anything left goes into a "needs attention" section. |
-| `UserPromptSubmit` | Scores items against the message: `#12` cited (100), a file path in the message (8), a file in the git diff (4), full-text match (up to 5), plus blockers, parents and priority. Injects what passes the threshold, up to 2,000 tokens, never the same item twice in a context window (it starts over after a compaction). A broken database blocks the message instead of letting the agent work blind. |
+| `UserPromptSubmit` | Scores items against the message: `#12` cited (100), a file path in the message (8), a file in the git diff (4), full-text match (up to 5), plus blockers, parents and priority. Injects what passes the threshold, up to 2,000 tokens, never the same item twice in a context window (it starts over after a compaction). What only a text match or the diff brought goes past a relevance judge first (below). A broken database blocks the message instead of letting the agent work blind. |
 | `Stop` | If the session changed the database or committed after its last handoff, asks the agent to call `record_session` before stopping. Once. Claude Code gives the agent no turn before a `/clear`, so the handoff has to be current when each turn ends. |
 | `SessionEnd` | Closes the session with the commit it ended on and releases its claims. If it left no handoff, nomd writes one from the session's draft (below), and a model rewrites it from the transcript in the background. |
 
@@ -69,8 +69,21 @@ from the transcript (about US$ 0.01, run outside the session;
 `NOMD_SUMMARY=off` keeps only the draft). A session that only answered
 questions leaves none.
 
-`nomd context "<message>"` prints what a message would inject, without
-recording anything.
+Words are a weak signal: "continuar" matches every item that says
+"continua", and two common words of the project match half the database. So
+the entries only a text match or the git diff brought go to a **relevance
+judge** with the message and the newest handoff, and only those it says the
+agent needs are injected. A `#12` or a path the user wrote is never judged.
+By default the judge is TypeSafe AI's Jev (`TYPESAFE_API_KEY`), one yes/no
+question per entry, about half a second a message; `NOMD_RELEVANCE=claude`
+uses Haiku through the Claude Code CLI (3 to 6 seconds), and `off` keeps the
+mechanical selection. If the judge fails or times out, nothing is left out.
+The message, the handoff and the start of each candidate go to that
+provider.
+
+`nomd context --prompt "<message>"` prints what a message would inject,
+without recording anything; `--judge compare` shows what Jev and Haiku each
+keep, and how long they took.
 
 ### Branches and worktrees
 

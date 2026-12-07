@@ -15,7 +15,7 @@
 //! - `NOMD_JUDGE_CMD`: the program to run instead of `claude` from the PATH.
 //! - `NOMD_JUDGE_MODEL`: the model (default `haiku`, or `jev-latest`).
 
-mod jev;
+pub(crate) mod jev;
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -133,6 +133,16 @@ impl Claude {
 /// saved session) with the prompt on stdin; returns its stdout. Also used
 /// for the automatic handoff (`summary.rs`).
 pub(crate) fn run_claude(program: &Path, model: &str, prompt: &str) -> Result<String, String> {
+    run_claude_within(program, model, prompt, TIMEOUT)
+}
+
+/// [`run_claude`] with its own time limit.
+pub(crate) fn run_claude_within(
+    program: &Path,
+    model: &str,
+    prompt: &str,
+    timeout: Duration,
+) -> Result<String, String> {
     let mut child = Command::new(program)
         .args([
             "-p",
@@ -178,10 +188,10 @@ pub(crate) fn run_claude(program: &Path, model: &str, prompt: &str) -> Result<St
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if start.elapsed() > TIMEOUT => {
+            Ok(None) if start.elapsed() > timeout => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("no answer in {} s", TIMEOUT.as_secs()));
+                return Err(format!("no answer in {} s", timeout.as_secs()));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(100)),
             Err(e) => return Err(format!("waiting for claude: {e}")),
@@ -207,20 +217,7 @@ pub(crate) fn run_claude(program: &Path, model: &str, prompt: &str) -> Result<St
 /// The CLI's JSON result, whose `result` holds the model's JSON answer
 /// (sometimes inside a code fence).
 fn parse(stdout: &str) -> Result<Verdict, String> {
-    let outer: Value =
-        serde_json::from_str(stdout.trim()).map_err(|e| format!("unexpected output: {e}"))?;
-    if outer["is_error"].as_bool() == Some(true) {
-        return Err(format!(
-            "claude reported an error: {}",
-            outer["result"].as_str().unwrap_or("?")
-        ));
-    }
-    let text = outer["result"].as_str().ok_or("no result in the output")?;
-    let (Some(a), Some(b)) = (text.find('{'), text.rfind('}')) else {
-        return Err("the answer had no JSON".to_owned());
-    };
-    let answer: Value =
-        serde_json::from_str(&text[a..=b]).map_err(|e| format!("unreadable answer: {e}"))?;
+    let answer = answer_json(stdout)?;
     let same_as = answer["same_as"]
         .as_str()
         .map(str::trim)
@@ -235,6 +232,24 @@ fn parse(stdout: &str) -> Result<Verdict, String> {
         })
         .unwrap_or_default();
     Ok(Verdict { same_as, close })
+}
+
+/// The model's JSON answer inside the CLI's JSON result (`result`,
+/// sometimes inside a code fence).
+pub(crate) fn answer_json(stdout: &str) -> Result<Value, String> {
+    let outer: Value =
+        serde_json::from_str(stdout.trim()).map_err(|e| format!("unexpected output: {e}"))?;
+    if outer["is_error"].as_bool() == Some(true) {
+        return Err(format!(
+            "claude reported an error: {}",
+            outer["result"].as_str().unwrap_or("?")
+        ));
+    }
+    let text = outer["result"].as_str().ok_or("no result in the output")?;
+    let (Some(a), Some(b)) = (text.find('{'), text.rfind('}')) else {
+        return Err("the answer had no JSON".to_owned());
+    };
+    serde_json::from_str(&text[a..=b]).map_err(|e| format!("unreadable answer: {e}"))
 }
 
 #[cfg(test)]

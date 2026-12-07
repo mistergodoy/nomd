@@ -4,6 +4,7 @@ mod admin;
 mod hook;
 mod judge;
 mod mcp;
+mod relevance;
 mod summary;
 mod web;
 
@@ -178,6 +179,11 @@ enum Command {
         /// Token budget.
         #[arg(long)]
         budget: Option<usize>,
+        /// With --prompt: the relevance judge (default: NOMD_RELEVANCE, as
+        /// the hook). `compare` shows the mechanical selection and what Jev
+        /// and Haiku each keep, with the time they took.
+        #[arg(long, value_parser = ["jev", "claude", "off", "compare"])]
+        judge: Option<String>,
     },
     /// Release an item's claim (whoever holds it).
     Release { id: i64 },
@@ -437,15 +443,40 @@ fn run(cli: Cli) -> Result<()> {
         Command::Init { .. } | Command::Hook { .. } | Command::Web { .. } => unreachable!(),
         Command::Mcp => return mcp::serve(store, cwd),
         Command::SummarizeSession { id } => println!("{}", summary::run(&mut store, &path, id)?),
-        Command::Context { prompt, budget } => {
+        Command::Context {
+            prompt,
+            budget,
+            judge,
+        } => {
             use nomd_core::context::{DEFAULT_COUNTER, PROMPT_BUDGET, START_BUDGET};
             let ctx = match prompt {
-                Some(p) => store.context_prompt(
-                    &p,
-                    &git::changed_files(&cwd),
-                    budget.unwrap_or(PROMPT_BUDGET),
-                    &DEFAULT_COUNTER,
-                )?,
+                Some(p) if judge.as_deref() == Some("compare") => {
+                    return compare_judges(&store, &p, &cwd, budget.unwrap_or(PROMPT_BUDGET));
+                }
+                Some(p) => {
+                    let judge = match judge.as_deref() {
+                        None => relevance::from_env(),
+                        Some("jev") => relevance::jev_from_env(None),
+                        Some("claude") => relevance::claude_from_env(None),
+                        _ => None,
+                    };
+                    let ctx = store.context_prompt_with(
+                        &p,
+                        &git::changed_files(&cwd),
+                        budget.unwrap_or(PROMPT_BUDGET),
+                        &DEFAULT_COUNTER,
+                        judge.as_deref(),
+                    )?;
+                    if let Some(e) = &ctx.judge_error {
+                        eprintln!("nomd: the relevance judge failed, nothing was left out: {e}");
+                    } else if !ctx.dropped.is_empty() {
+                        eprintln!(
+                            "nomd: left out by the relevance judge: {}",
+                            ctx.dropped.join(" ")
+                        );
+                    }
+                    ctx
+                }
                 None => store.context_start(budget.unwrap_or(START_BUDGET), &DEFAULT_COUNTER)?,
             };
             if ctx.text.is_empty() {
@@ -813,5 +844,65 @@ fn install_handoff_skill(root: &Path) -> Result<()> {
         "skill installed: {} (type /handoff before /clear to record the handoff)",
         path.display()
     );
+    Ok(())
+}
+
+/// `nomd context --prompt ... --judge compare`: the mechanical selection,
+/// then what each judge keeps of the entries sent to it, and its time.
+fn compare_judges(store: &Store, prompt: &str, cwd: &Path, budget: usize) -> Result<()> {
+    use nomd_core::context::DEFAULT_COUNTER;
+    use std::time::Instant;
+    let changed = git::changed_files(cwd);
+    let plain = store.context_prompt(prompt, &changed, budget, &DEFAULT_COUNTER)?;
+    println!(
+        "off    {:>7}  ~{} tokens injected, {} in full, {} as titles",
+        "", plain.tokens, plain.injected, plain.indexed
+    );
+    let judges = [
+        ("jev", relevance::jev_from_env(None)),
+        ("haiku", relevance::claude_from_env(None)),
+    ];
+    for (name, judge) in &judges {
+        let Some(judge) = judge else {
+            println!("{name:<6} unavailable (no TYPESAFE_API_KEY, or no claude in the PATH)");
+            continue;
+        };
+        let start = Instant::now();
+        let ctx = store.context_prompt_with(
+            prompt,
+            &changed,
+            budget,
+            &DEFAULT_COUNTER,
+            Some(judge.as_ref()),
+        )?;
+        let secs = start.elapsed().as_secs_f64();
+        if ctx.judged.is_empty() {
+            println!("judged: (nothing: no entry came only from weak signals)");
+            return Ok(());
+        }
+        if *name == "jev" {
+            println!("judged: {}", ctx.judged.join(" "));
+        }
+        match &ctx.judge_error {
+            Some(e) => println!("{name:<6} {secs:>5.1} s  failed: {e}"),
+            None => {
+                let kept: Vec<&str> = ctx
+                    .judged
+                    .iter()
+                    .filter(|k| !ctx.dropped.contains(k))
+                    .map(String::as_str)
+                    .collect();
+                println!(
+                    "{name:<6} {secs:>5.1} s  keeps: {}  (~{} tokens injected)",
+                    if kept.is_empty() {
+                        "-".to_owned()
+                    } else {
+                        kept.join(" ")
+                    },
+                    ctx.tokens
+                );
+            }
+        }
+    }
     Ok(())
 }

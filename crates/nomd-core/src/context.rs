@@ -41,6 +41,19 @@
 //! as `file.rs`). Priority and in-progress bonuses only reorder; they are
 //! not signals.
 //!
+//! **Relevance judge** (`Store::context_prompt_with`, [`RelevanceJudge`]).
+//! Words are a weak signal: a one-word message like "continuar" matches
+//! every item that says "continua", and two common words of the project
+//! match half the database. Entries brought only by a text match or a
+//! changed file (`weak`), that would enter and the session was not given
+//! yet, go to a judge with the message and the newest handoff (up to
+//! `JUDGE_MAX` items and as many rules, strongest first). When it answers,
+//! every weak entry it did not keep stays out, those past the cap included;
+//! blockers and parents then come only for what is left. A `#N` or a path
+//! the user wrote is never judged. If the judge fails, the mechanical
+//! selection stands (`Context::judge_error`). The binary picks the judge
+//! (`relevance.rs` in the `nomd` crate).
+//!
 //! Rules per prompt: `always` rules not yet given, path-scoped rules whose
 //! glob matches a path in the prompt (8) or in the diff (4), and
 //! `global`/`project` rules found by the search under the same criterion.
@@ -121,6 +134,10 @@ const MAX_TERMS: usize = 48;
 const TEXT_CANDIDATES: usize = 30;
 const BODY_CHARS: usize = 600;
 const INDEX_MAX: usize = 12;
+/// At most this many items, and this many rules, go to the judge.
+const JUDGE_MAX: usize = 12;
+const JUDGE_BODY_CHARS: usize = 400;
+const JUDGE_HANDOFF_CHARS: usize = 700;
 
 /// What to inject, ready to print.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -132,6 +149,69 @@ pub struct Context {
     pub injected: usize,
     /// Entries that did not fit and went to the title index.
     pub indexed: usize,
+    /// Entries sent to the relevance judge (`#12`, `R3`).
+    pub judged: Vec<String>,
+    /// Those the judge left out.
+    pub dropped: Vec<String>,
+    /// The judge failed: the mechanical selection stood.
+    pub judge_error: Option<String>,
+}
+
+/// An entry the relevance judge decides on: `key` is `#12` for an item,
+/// `R3` for a rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidate {
+    pub key: String,
+    /// The item's kind, or `rule`.
+    pub kind: String,
+    pub title: String,
+    /// The start of the body (empty for a rule: its text is the title).
+    pub text: String,
+}
+
+/// What the judge reads: the user's message, the newest handoff (what the
+/// conversation is probably continuing) and the candidates.
+#[derive(Debug, Clone, Copy)]
+pub struct RelevanceAsk<'a> {
+    pub message: &'a str,
+    pub handoff: Option<&'a str>,
+    pub candidates: &'a [Candidate],
+}
+
+/// Decides which candidates the agent needs for a message. The core only
+/// defines the contract; the binary answers it with a language model.
+pub trait RelevanceJudge {
+    /// The keys of the candidates to keep. An error keeps them all.
+    fn relevant(&self, ask: &RelevanceAsk<'_>) -> std::result::Result<Vec<String>, String>;
+}
+
+/// Brought only by signals a judge may overrule: a text match or a file
+/// changed in the worktree (not a `#N` or a path the user wrote).
+fn weak(signals: &BTreeSet<Signal>) -> bool {
+    signals
+        .iter()
+        .all(|s| matches!(s, Signal::Text | Signal::PathChanged))
+}
+
+/// Priority and in-progress bonuses (they only reorder).
+fn item_bonus(i: &Item) -> f64 {
+    let mut b = f64::from(4 - i.priority.min(4)) * PRIORITY_STEP;
+    if i.status == Status::InProgress {
+        b += IN_PROGRESS;
+    }
+    b
+}
+
+/// The first `max` characters on one line, with `…` when cut.
+fn excerpt(text: &str, max: usize) -> String {
+    let one: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one.chars().count() <= max {
+        one
+    } else {
+        let mut s: String = one.chars().take(max).collect();
+        s.push('…');
+        s
+    }
 }
 
 /// Why an entry was injected, recorded with it (`injections.signals`) so
@@ -416,6 +496,7 @@ impl<'a> Builder<'a> {
             tokens,
             injected: self.records.len(),
             indexed,
+            ..Context::default()
         })
     }
 }
@@ -635,6 +716,20 @@ impl Store {
         budget: usize,
         counter: &dyn TokenCounter,
     ) -> Result<Context> {
+        self.context_prompt_with(prompt, changed, budget, counter, None)
+    }
+
+    /// [`Store::context_prompt`], with a relevance judge that decides on the
+    /// entries only weak signals brought (see the module doc). If the judge
+    /// fails, the mechanical selection stands and `judge_error` says why.
+    pub fn context_prompt_with(
+        &self,
+        prompt: &str,
+        changed: &[String],
+        budget: usize,
+        counter: &dyn TokenCounter,
+        judge: Option<&dyn RelevanceJudge>,
+    ) -> Result<Context> {
         let conn = self.connection();
         let cited = cited_ids(prompt);
         let prompt_paths = paths_in(prompt);
@@ -705,51 +800,6 @@ impl Store {
             keep
         });
 
-        // Graph: what blocks a relevant item, and its parent.
-        let relevant: Vec<i64> = scores
-            .iter()
-            .filter(|(_, s)| **s >= THRESHOLD)
-            .map(|(id, _)| *id)
-            .collect();
-        for id in relevant {
-            let mut stmt = conn.prepare(
-                "SELECT l.src_id FROM links l JOIN items s ON s.id = l.src_id
-                  WHERE l.kind = 'blocks' AND l.dst_id = ?1
-                    AND s.status NOT IN ('done','discarded')",
-            )?;
-            let blockers = stmt
-                .query_map([id], |r| r.get::<_, i64>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let parent = items[&id].parent_id;
-            for (other, s, signal) in blockers
-                .into_iter()
-                .map(|b| (b, BLOCKER, Signal::Blocker))
-                .chain(parent.map(|p| (p, PARENT, Signal::Parent)))
-            {
-                if let std::collections::hash_map::Entry::Vacant(slot) = items.entry(other) {
-                    let item = self.get_item(other)?;
-                    if item.archived || item.status.is_closed() {
-                        continue;
-                    }
-                    slot.insert(item);
-                }
-                add(&mut scores, &mut why, other, s, signal);
-            }
-        }
-
-        for (id, s) in scores.iter_mut() {
-            let i = &items[id];
-            *s += f64::from(4 - i.priority.min(4)) * PRIORITY_STEP;
-            if i.status == Status::InProgress {
-                *s += IN_PROGRESS;
-            }
-        }
-        let mut ranked: Vec<(i64, f64)> = scores
-            .into_iter()
-            .filter(|(_, s)| *s >= THRESHOLD)
-            .collect();
-        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-
         // ---- rules
         let mut rule_scores: HashMap<i64, f64> = HashMap::new();
         let mut rule_why: HashMap<i64, BTreeSet<Signal>> = HashMap::new();
@@ -798,8 +848,135 @@ impl Store {
             }
         }
 
-        // ---- output
         let mut b = Builder::new(self, counter, "prompt", budget)?;
+
+        // ---- relevance judge: entries only weak signals brought, that
+        // would enter and the session has not been given yet.
+        let mut judged = Vec::new();
+        let mut dropped = Vec::new();
+        let mut judge_error = None;
+        if let Some(judge) = judge {
+            // Weak entries the session was not given yet, strongest first.
+            // The judge reads the first JUDGE_MAX of each; when it answers,
+            // every weak entry it did not keep stays out, those past the
+            // cap included (they would rank below the ones it read).
+            let mut weak_items: Vec<(i64, f64)> = Vec::new();
+            for (&id, &s) in &scores {
+                let i = &items[&id];
+                if weak(&why[&id])
+                    && s + item_bonus(i) >= THRESHOLD
+                    && !b.already(Target::Item(id), Some(&i.updated_at))?
+                {
+                    weak_items.push((id, s));
+                }
+            }
+            weak_items.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            let mut weak_rules: Vec<(i64, f64)> = Vec::new();
+            for (&id, &s) in &rule_scores {
+                let Some(r) = rules.iter().find(|r| r.id == id) else {
+                    continue;
+                };
+                if weak(&rule_why[&id])
+                    && s >= THRESHOLD
+                    && !b.already(Target::Rule(id), Some(&r.updated_at))?
+                {
+                    weak_rules.push((id, s));
+                }
+            }
+            weak_rules.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+
+            let mut candidates = Vec::new();
+            for &(id, _) in weak_items.iter().take(JUDGE_MAX) {
+                let i = &items[&id];
+                candidates.push(Candidate {
+                    key: format!("#{id}"),
+                    kind: i.kind.as_str().to_owned(),
+                    title: i.title.clone(),
+                    text: excerpt(i.body.as_deref().unwrap_or(""), JUDGE_BODY_CHARS),
+                });
+            }
+            for &(id, _) in weak_rules.iter().take(JUDGE_MAX) {
+                if let Some(r) = rules.iter().find(|r| r.id == id) {
+                    candidates.push(Candidate {
+                        key: format!("R{id}"),
+                        kind: "rule".to_owned(),
+                        title: excerpt(&r.text, JUDGE_BODY_CHARS),
+                        text: String::new(),
+                    });
+                }
+            }
+            if !candidates.is_empty() {
+                let handoff = self.latest_handoff()?;
+                let ask = RelevanceAsk {
+                    message: prompt,
+                    handoff: handoff.as_deref(),
+                    candidates: &candidates,
+                };
+                match judge.relevant(&ask) {
+                    Ok(keep) => {
+                        for (id, _) in weak_items {
+                            let key = format!("#{id}");
+                            if !keep.contains(&key) {
+                                scores.remove(&id);
+                                dropped.push(key);
+                            }
+                        }
+                        for (id, _) in weak_rules {
+                            let key = format!("R{id}");
+                            if !keep.contains(&key) {
+                                rule_scores.remove(&id);
+                                dropped.push(key);
+                            }
+                        }
+                    }
+                    Err(e) => judge_error = Some(e),
+                }
+                judged = candidates.into_iter().map(|c| c.key).collect();
+            }
+        }
+
+        // Graph: what blocks a relevant item, and its parent.
+        let relevant: Vec<i64> = scores
+            .iter()
+            .filter(|(_, s)| **s >= THRESHOLD)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in relevant {
+            let mut stmt = conn.prepare(
+                "SELECT l.src_id FROM links l JOIN items s ON s.id = l.src_id
+                  WHERE l.kind = 'blocks' AND l.dst_id = ?1
+                    AND s.status NOT IN ('done','discarded')",
+            )?;
+            let blockers = stmt
+                .query_map([id], |r| r.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let parent = items[&id].parent_id;
+            for (other, s, signal) in blockers
+                .into_iter()
+                .map(|b| (b, BLOCKER, Signal::Blocker))
+                .chain(parent.map(|p| (p, PARENT, Signal::Parent)))
+            {
+                if let std::collections::hash_map::Entry::Vacant(slot) = items.entry(other) {
+                    let item = self.get_item(other)?;
+                    if item.archived || item.status.is_closed() {
+                        continue;
+                    }
+                    slot.insert(item);
+                }
+                add(&mut scores, &mut why, other, s, signal);
+            }
+        }
+
+        for (id, s) in scores.iter_mut() {
+            *s += item_bonus(&items[id]);
+        }
+        let mut ranked: Vec<(i64, f64)> = scores
+            .into_iter()
+            .filter(|(_, s)| *s >= THRESHOLD)
+            .collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+
+        // ---- output
         b.section("rules");
         let mut ranked_rules: Vec<(i64, f64)> = rule_scores
             .into_iter()
@@ -830,7 +1007,32 @@ impl Store {
             }
         }
 
-        b.finish(PROMPT_PREAMBLE, false)
+        let mut ctx = b.finish(PROMPT_PREAMBLE, false)?;
+        ctx.judged = judged;
+        ctx.dropped = dropped;
+        ctx.judge_error = judge_error;
+        Ok(ctx)
+    }
+
+    /// The newest recorded handoff, as the judge reads it: what the
+    /// conversation is probably continuing.
+    fn latest_handoff(&self) -> Result<Option<String>> {
+        Ok(self
+            .connection()
+            .query_row(
+                "SELECT summary, next_step FROM sessions WHERE summary IS NOT NULL
+                  ORDER BY coalesce(handoff_event, 0) DESC, id DESC LIMIT 1",
+                [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+            )
+            .optional()?
+            .map(|(done, next)| {
+                let mut s = format!("done: {}", excerpt(&done, JUDGE_HANDOFF_CHARS));
+                if let Some(next) = next {
+                    s.push_str(&format!("\nnext: {}", excerpt(&next, JUDGE_HANDOFF_CHARS)));
+                }
+                s
+            }))
     }
 }
 
