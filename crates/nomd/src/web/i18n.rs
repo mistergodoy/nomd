@@ -1,0 +1,509 @@
+//! The page in English or Portuguese (#94). English lives at `/`, the same
+//! pages in Portuguese under `/pt/`: the language is part of the URL, like
+//! every other view, so there is no script, cookie or header to read. A
+//! link in the menu goes to the same page in the other language.
+//!
+//! The text of the page is written in English in `web.rs` and goes through
+//! [`t`] (or [`tf`], for text around values): in Portuguese it looks the
+//! English up in [`pt`]. The language is set per request in a thread-local,
+//! since each request is answered by one thread from start to end. What
+//! comes from the binary or the database stays as it is: item titles and
+//! bodies, rules, handoffs, the usage guide and the command help on the
+//! Docs page (written in English with the CLI and MCP).
+//!
+//! In tests, a text missing from [`pt`] is remembered (`missing`), and the
+//! test of the Portuguese pages fails on any; another test reads the
+//! source and asks [`pt`] for every `t("…")` and `tf("…")` in it.
+
+use std::cell::{Cell, RefCell};
+use std::fmt::Display;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lang {
+    En,
+    Pt,
+}
+
+thread_local! {
+    static LANG: Cell<Lang> = const { Cell::new(Lang::En) };
+    /// The page being answered, without the language prefix, with its
+    /// query: where the language link goes.
+    static HERE: RefCell<String> = const { RefCell::new(String::new()) };
+    #[cfg(test)]
+    static MISSING: RefCell<std::collections::BTreeSet<String>> =
+        const { RefCell::new(std::collections::BTreeSet::new()) };
+}
+
+/// Sets the language and the page for the rest of this request.
+pub fn set(lang: Lang, here: String) {
+    LANG.with(|l| l.set(lang));
+    HERE.with(|h| *h.borrow_mut() = here);
+}
+
+pub fn lang() -> Lang {
+    LANG.with(Cell::get)
+}
+
+/// The same page in the other language, and that language's name in it.
+pub fn other() -> (String, &'static str, &'static str) {
+    let here = HERE.with(|h| h.borrow().clone());
+    match lang() {
+        Lang::En => (format!("/pt{here}"), "pt-BR", "Português"),
+        Lang::Pt => (here, "en", "English"),
+    }
+}
+
+/// The text in the current language.
+pub fn t(en: &'static str) -> &'static str {
+    match lang() {
+        Lang::En => en,
+        Lang::Pt => match pt(en) {
+            Some(text) => text,
+            None => {
+                #[cfg(test)]
+                MISSING.with(|m| m.borrow_mut().insert(en.to_owned()));
+                en
+            }
+        },
+    }
+}
+
+/// [`t`] of a template whose `{}` take `args` in order.
+pub fn tf(template: &'static str, args: &[&dyn Display]) -> String {
+    let mut out = String::new();
+    let mut args = args.iter();
+    let mut parts = t(template).split("{}").peekable();
+    while let Some(part) = parts.next() {
+        out.push_str(part);
+        if parts.peek().is_some()
+            && let Some(a) = args.next()
+        {
+            out.push_str(&a.to_string());
+        }
+    }
+    out
+}
+
+/// Texts asked in Portuguese that the table does not have (tests).
+#[cfg(test)]
+pub fn missing() -> Vec<String> {
+    MISSING.with(|m| m.borrow().iter().cloned().collect())
+}
+
+/// Portuguese for an English text of the page. The vocabulary follows the
+/// project's: TODO is "A Fazer" and done is "pronto" (#90); hit, read,
+/// noise and miss are acerto, lido, ruído and falta; a topic is an assunto.
+pub fn pt(en: &str) -> Option<&'static str> {
+    Some(match en {
+        // Menu and tabs.
+        "Start" => "Início",
+        "Rules" => "Regras",
+        "Handoff" => "Handoff",
+        "Sessions" => "Sessões",
+        "Items" => "Itens",
+        "Topics" => "Assuntos",
+        "Docs" => "Docs",
+        "All" => "Todos",
+        "TODO" => "A Fazer",
+        "Tasks" => "Tarefas",
+        "Bugs" => "Bugs",
+        "Debts" => "Dívidas",
+        "Decisions" => "Decisões",
+        "Notes" => "Notas",
+        "Search items" => "Buscar itens",
+        "Item views" => "Visões dos itens",
+        "read-only" => "só leitura",
+
+        // Kinds, statuses, outcomes, links.
+        "task" => "tarefa",
+        "bug" => "bug",
+        "debt" => "dívida",
+        "decision" => "decisão",
+        "note" => "nota",
+        "open" => "aberto",
+        "in progress" => "em andamento",
+        "blocked" => "bloqueado",
+        "done" => "pronto",
+        "discarded" => "descartado",
+        "hit" => "acerto",
+        "read" => "lido",
+        "noise" => "ruído",
+        "miss" => "falta",
+        "blocks" => "bloqueia",
+        "blocked by" => "bloqueado por",
+        "related to" => "relacionado a",
+        "supersedes" => "substitui",
+        "superseded by" => "substituído por",
+        "duplicates" => "duplica",
+        "duplicated by" => "duplicado por",
+
+        // Start.
+        "What an agent gets when a session starts: the usage guide, the project brief, the always-on rules and the pending handoffs in full; the work in progress, what waits on something outside and the first to-do items (at least 5, most urgent, then oldest) as one title line each." => {
+            "O que um agente recebe quando a sessão começa: o guia de uso, o brief do projeto, as \
+             regras sempre ativas e os handoffs pendentes, inteiros; o trabalho em andamento, o que \
+             espera algo de fora e os primeiros itens a fazer (pelo menos 5, os mais urgentes e, \
+             depois, os mais antigos), uma linha de título cada."
+        }
+        "Usage guide" => "Guia de uso",
+        "Built into this nomd version, the same in every project: it opens every session and is the MCP server's instructions." => {
+            "Embutido nesta versão do nomd, igual em todo projeto: abre toda sessão e é a \
+             instrução do servidor MCP."
+        }
+        "Project" => "Projeto",
+        "No project brief yet: <code>nomd brief --set \"…\"</code> or the MCP tool <code>set_brief</code>." => {
+            "Ainda não há brief do projeto: <code>nomd brief --set \"…\"</code> ou a ferramenta \
+             MCP <code>set_brief</code>."
+        }
+        "Always-on rules" => "Regras sempre ativas",
+        "No always-on rule." => "Nenhuma regra sempre ativa.",
+        "All rules →" => "Todas as regras →",
+        "Pending handoffs" => "Handoffs pendentes",
+        "No pending handoff." => "Nenhum handoff pendente.",
+        "Earlier sessions →" => "Sessões anteriores →",
+        "In progress" => "Em andamento",
+        "Nothing in progress." => "Nada em andamento.",
+        "Waiting on something outside" => "Esperando algo de fora",
+
+        // Rules.
+        "Standing instructions for the agent: what AGENTS.md and CLAUDE.md used to hold." => {
+            "Instruções permanentes para o agente: o que o AGENTS.md e o CLAUDE.md guardavam."
+        }
+        "Include inactive rules" => "Incluir regras inativas",
+        "Every session (always)" => "Toda sessão (sempre)",
+        "Project and global (found by text)" => "Projeto e globais (achadas pelo texto)",
+        "By path (glob)" => "Por caminho (glob)",
+        "No rules." => "Nenhuma regra.",
+        "always" => "sempre",
+        "inactive" => "inativa",
+        "on {}" => "no branch {}",
+        "updated {}" => "atualizada em {}",
+
+        // Handoff and sessions.
+        "What each session did and the next step, newest first: what HANDOFF.md used to hold." => {
+            "O que cada sessão fez e o próximo passo, das mais novas para as mais antigas: o que \
+             o HANDOFF.md guardava."
+        }
+        "Show {} sessions" => "Mostrar {} sessões",
+        "Pending" => "Pendentes",
+        "Given at the start of every session until a session that received them records its own handoff, or they are closed (<code>nomd handoff --close N</code>)." => {
+            "Entregues no início de toda sessão até que uma sessão que os recebeu grave o próprio \
+             handoff, ou até serem fechados (<code>nomd handoff --close N</code>)."
+        }
+        "Taken over" => "Assumidos",
+        "None among the sessions shown." => "Nenhum entre as sessões mostradas.",
+        "Open sessions" => "Sessões abertas",
+        "No handoff yet. One that ends without recording it gets an automatic handoff from this draft." => {
+            "Ainda sem handoff. A que terminar sem gravar o seu recebe um handoff automático \
+             feito deste rascunho."
+        }
+        "No open session." => "Nenhuma sessão aberta.",
+        "Session {}" => "Sessão {}",
+        "session {}" => "sessão {}",
+        "pending" => "pendente",
+        "taken over by {} {}" => "assumido pela {} em {}",
+        "closed {}" => "fechado em {}",
+        "automatic" => "automático",
+        "by the agent" => "pelo agente",
+        "none" => "nenhum",
+        "Done" => "Feito",
+        "Next" => "Próximo passo",
+        "So far" => "Até agora",
+        "(nomd's draft, last seen {})" => "(rascunho do nomd, visto por último em {})",
+        "What each session was given and what became of it: hit (changed), read (pulled with show), noise (never touched), miss (looked up without being given). Tokens are estimated." => {
+            "O que cada sessão recebeu e o que foi feito disso: acerto (alterado), lido (puxado \
+             com show), ruído (nunca tocado), falta (consultado sem ter sido entregue). Os tokens \
+             são estimados."
+        }
+        "No session yet: they start with the hooks or the MCP server." => {
+            "Nenhuma sessão ainda: elas começam com os hooks ou com o servidor MCP."
+        }
+        "{} session(s): ~{} tokens of context per session; of {} items given, {} changed ({}%), {} read ({}%), {} noise ({}%); {} looked up without being given." => {
+            "{} sessão(ões): ~{} tokens de contexto por sessão; dos {} itens entregues, {} \
+             alterados ({}%), {} lidos ({}%), {} ruído ({}%); {} consultados sem terem sido \
+             entregues."
+        }
+        "Session" => "Sessão",
+        "Started" => "Começo",
+        "Ended" => "Fim",
+        "Start tokens" => "Tokens no início",
+        "Message tokens" => "Tokens nas mensagens",
+        "Messages" => "Mensagens",
+        "Hit" => "Acerto",
+        "Read" => "Lido",
+        "Noise" => "Ruído",
+        "Miss" => "Falta",
+        "Numbers" => "Números",
+        "Context" => "Contexto",
+        "~{} tokens: {} at start, {} over {} message(s)" => {
+            "~{} tokens: {} no início, {} em {} mensagem(ns)"
+        }
+        "Items given" => "Itens entregues",
+        "{}: {} hit, {} read, {} noise" => "{}: {} acerto(s), {} lido(s), {} ruído",
+        "Missed" => "Faltas",
+        "Signal" => "Sinal",
+        "(not recorded)" => "(não gravado)",
+        "Context history" => "Histórico de contexto",
+        "Every entry injected into this session, in order. How says what brought it: a hook (<code>SessionStart</code> with its source, <code>UserPromptSubmit</code> under the message it answered) or what the agent called (<code>MCP show</code>, <code>nomd show</code>, <code>MCP todo</code>, <code>MCP claim</code>, <code>nomd handoff</code>). What shows exactly the text that went in: a title line only, or the whole entry (open it to read). A title line does not count as given: it is neither hit nor noise. An item is not given twice in one context window; after a compaction the window starts over." => {
+            "Toda entrada injetada nesta sessão, em ordem. Como diz o que a trouxe: um hook \
+             (<code>SessionStart</code> com a sua origem, <code>UserPromptSubmit</code> abaixo da \
+             mensagem que respondeu) ou o que o agente chamou (<code>MCP show</code>, \
+             <code>nomd show</code>, <code>MCP todo</code>, <code>MCP claim</code>, \
+             <code>nomd handoff</code>). O quê mostra exatamente o texto que entrou: só uma linha \
+             de título ou a entrada inteira (abra para ler). Uma linha de título não conta como \
+             entregue: não é acerto nem ruído. Um item não é entregue duas vezes na mesma janela \
+             de contexto; depois de uma compactação, a janela recomeça."
+        }
+        "Nothing was injected." => "Nada foi injetado.",
+        "When" => "Quando",
+        "How" => "Como",
+        "What" => "O quê",
+        "Signals" => "Sinais",
+        "Score" => "Pontos",
+        "Tokens" => "Tokens",
+        "Outcome" => "Resultado",
+        "Message" => "Mensagem",
+        "Context window {}: the conversation was compacted, everything may come again" => {
+            "Janela de contexto {}: a conversa foi compactada, tudo pode voltar"
+        }
+        "rule R{}" => "regra R{}",
+        "handoff of {}" => "handoff da {}",
+        "(text not recorded)" => "(texto não gravado)",
+        "title line only" => "só a linha de título",
+        "{} lines, {} characters" => "{} linhas, {} caracteres",
+        "MCP todo or nomd handoff" => "MCP todo ou nomd handoff",
+        "MCP show or nomd show" => "MCP show ou nomd show",
+        "recorded before nomd kept the exact source" => {
+            "gravado antes de o nomd guardar a origem exata"
+        }
+
+        // TODO and items.
+        "What can be done now: open tasks, debts and bugs with no open blocker and no open child. The to-do list." => {
+            "O que dá para fazer agora: tarefas, dívidas e bugs abertos, sem bloqueador aberto e \
+             sem filho aberto. A lista A Fazer."
+        }
+        "{} item(s)" => "{} item(ns)",
+        "Work to do." => "Trabalho a fazer.",
+        "Defects found." => "Defeitos encontrados.",
+        "Technical debt: what a TECH_DEBT.md used to hold." => {
+            "Dívida técnica: o que um TECH_DEBT.md guardava."
+        }
+        "Decisions and their reasons: the decision log (ADRs)." => {
+            "Decisões e os seus porquês: o registro de decisões (ADRs)."
+        }
+        "Notes and lessons: what NOTES.md used to hold." => {
+            "Notas e lições: o que o NOTES.md guardava."
+        }
+        "Every item, filtered." => "Todos os itens, filtrados.",
+        "Text" => "Texto",
+        "words, prefix*, &quot;a phrase&quot;" => "palavras, prefixo*, &quot;uma frase&quot;",
+        "Kind" => "Tipo",
+        "Status" => "Status",
+        "Priority" => "Prioridade",
+        "Topic" => "Assunto",
+        "Branch" => "Branch",
+        "any" => "qualquer",
+        "{} (not a topic)" => "{} (não é assunto)",
+        "Order" => "Ordem",
+        "priority" => "prioridade",
+        "last updated" => "última atualização",
+        "newest" => "mais novos",
+        "relevance" => "relevância",
+        "Include closed" => "Incluir fechados",
+        "Include archived" => "Incluir arquivados",
+        "Filter" => "Filtrar",
+        "Apply" => "Aplicar",
+        "Clear" => "Limpar",
+        "Nothing here." => "Nada aqui.",
+        "Title" => "Título",
+        "Updated" => "Atualizado",
+        "waiting on: {}" => "esperando: {}",
+        "claimed by {}" => "pego por {}",
+        "archived" => "arquivado",
+        "permanent" => "permanente",
+
+        // One item.
+        "Waiting on" => "Esperando",
+        "Parent" => "Pai",
+        "Claimed by" => "Pego por",
+        "Created on" => "Criado no branch",
+        "Created" => "Criado",
+        "Closed" => "Fechado",
+        "No body." => "Sem corpo.",
+        "Images" => "Imagens",
+        "References" => "Referências",
+        "Links" => "Links",
+        "Children" => "Filhos",
+        "History" => "Histórico",
+        "No events." => "Nenhum evento.",
+        "Change" => "Mudança",
+        "long text changed" => "texto longo alterado",
+
+        // Topics.
+        "The project's vocabulary: the only values item tags take." => {
+            "O vocabulário do projeto: os únicos valores que as tags dos itens aceitam."
+        }
+        "{} topic(s)" => "{} assunto(s)",
+        "What belongs under it" => "O que entra nele",
+        "Aliases" => "Apelidos",
+
+        // Docs: the help of each command stays as the binary writes it.
+        "Every command of this binary, read from its own definitions: click one for the details." => {
+            "Todos os comandos deste binário, lidos das próprias definições: clique em um para \
+             ver os detalhes. A ajuda de cada comando fica em inglês, como na CLI e no MCP."
+        }
+        "Command line" => "Linha de comando",
+        "MCP tools" => "Ferramentas MCP",
+        "Expand all" => "Abrir todos",
+        "Collapse all" => "Fechar todos",
+        "Every command also takes {}: {} ({})." => "Todo comando também aceita {}: {} ({}).",
+        "What the agent calls through <code>nomd mcp</code>; most have a command-line twin above." => {
+            "O que o agente chama pelo <code>nomd mcp</code>; a maioria tem um equivalente na \
+             linha de comando, acima."
+        }
+        "Subcommands:" => "Subcomandos:",
+        "No arguments." => "Sem argumentos.",
+        "No parameters." => "Sem parâmetros.",
+        "Argument" => "Argumento",
+        "Parameter" => "Parâmetro",
+        "Type" => "Tipo",
+        "What it is" => "O que é",
+        "required" => "obrigatório",
+        "repeatable" => "repetível",
+        "default {}" => "padrão {}",
+        "one of {}" => "um de {}",
+        "environment variable {}" => "variável de ambiente {}",
+
+        // Errors.
+        "Not found" => "Não encontrado",
+        "There is no item #{}." => "Não existe o item #{}.",
+        "No page at {}." => "Não há página em {}.",
+        "Error" => "Erro",
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The literal of every `t("…")` and `tf("…")` call in `src`, as Rust
+    /// reads it (a `\` at a line end drops the break and the indentation).
+    fn keys(src: &str) -> Vec<String> {
+        let src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let mut out = Vec::new();
+        for (at, _) in src.match_indices('t') {
+            // `t(` or `tf(`, as a name of its own (not `print(`, `get(`).
+            let named = src[..at]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+            let args = src[at + 1..]
+                .strip_prefix('(')
+                .or_else(|| src[at + 1..].strip_prefix("f("));
+            let (true, Some(args)) = (named, args) else {
+                continue;
+            };
+            let Some(rest) = args.trim_start().strip_prefix('"') else {
+                continue;
+            };
+            let mut key = String::new();
+            let mut chars = rest.chars().peekable();
+            while let Some(c) = chars.next() {
+                match c {
+                    '"' => break,
+                    '\\' => match chars.next() {
+                        Some('\n') => {
+                            while chars.peek().is_some_and(|c| c.is_whitespace()) {
+                                chars.next();
+                            }
+                        }
+                        Some('\r') => {
+                            chars.next();
+                            while chars.peek().is_some_and(|c| c.is_whitespace()) {
+                                chars.next();
+                            }
+                        }
+                        Some(other) => key.push(other),
+                        None => {}
+                    },
+                    c => key.push(c),
+                }
+            }
+            out.push(key);
+        }
+        out
+    }
+
+    #[test]
+    fn every_text_of_the_page_has_portuguese() {
+        let mut all = keys(include_str!("../web.rs"));
+        all.extend(keys(include_str!("docs.rs")));
+        assert!(all.len() > 150, "{}", all.len());
+        // Texts that reach `t` from a list, not as a literal.
+        for k in [
+            "Start",
+            "Rules",
+            "Handoff",
+            "Sessions",
+            "Items",
+            "Topics",
+            "Docs",
+            "All",
+            "TODO",
+            "Tasks",
+            "Bugs",
+            "Debts",
+            "Decisions",
+            "Notes",
+            "task",
+            "bug",
+            "debt",
+            "decision",
+            "note",
+            "open",
+            "in progress",
+            "blocked",
+            "done",
+            "discarded",
+            "hit",
+            "read",
+            "noise",
+            "miss",
+            "blocks",
+            "blocked by",
+            "related to",
+            "supersedes",
+            "superseded by",
+            "duplicates",
+            "duplicated by",
+            "Every session (always)",
+            "Project and global (found by text)",
+            "By path (glob)",
+            "Started",
+            "Ended",
+            "Start tokens",
+            "Message tokens",
+            "Messages",
+            "Miss",
+            "Work to do.",
+            "Defects found.",
+            "Every item, filtered.",
+        ] {
+            all.push(k.to_owned());
+        }
+        let missing: Vec<&String> = all.iter().filter(|k| pt(k).is_none()).collect();
+        assert!(missing.is_empty(), "{missing:#?}");
+        // Same placeholders on both sides.
+        for k in &all {
+            let pt = pt(k).unwrap();
+            assert_eq!(k.matches("{}").count(), pt.matches("{}").count(), "{k}");
+        }
+    }
+
+    #[test]
+    fn templates_fill_in_order() {
+        set(Lang::En, "/".into());
+        assert_eq!(tf("{} of {}", &[&1, &"two"]), "1 of two");
+        assert_eq!(tf("none", &[&1]), "none");
+    }
+}

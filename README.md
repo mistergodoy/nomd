@@ -121,7 +121,8 @@ Merged branches, including merged-and-deleted ones, are detected from git.
   it answered, or the MCP tool or CLI command the agent called), why it came
   (signals, score), its tokens and what became of it. A Docs tab lists every
   command and MCP tool with a summary and, opened, its usage and arguments,
-  read from the binary's own definitions.
+  read from the binary's own definitions. Every page is also in Portuguese,
+  under `/pt/`, with a link to switch.
 - `nomd attach 12 screen.png`: an image (PNG, JPEG, GIF, WebP) for an item,
   copied into `files/` next to the database; the body names it as
   `![alt](name)`. The page shows it; the agent's context carries only the

@@ -19,7 +19,7 @@ use clap::{ArgAction, CommandFactory};
 use nomd_core::Store;
 use serde_json::Value;
 
-use super::{Query, Res, esc, inline_code, layout};
+use super::{Query, Res, esc, inline_code, layout, t, tf};
 
 pub(super) fn docs(store: &Store, q: &Query) -> Res {
     let open = q.flag("open");
@@ -30,35 +30,44 @@ pub(super) fn docs(store: &Store, q: &Query) -> Res {
     let mut c = String::new();
     let _ = write!(
         c,
-        "<p class=\"more\"><a href=\"#cli\">Command line</a> ({}) · \
-         <a href=\"#mcp\">MCP tools</a> ({}) · {}</p>",
+        "<p class=\"more\"><a href=\"#cli\">{}</a> ({}) · \
+         <a href=\"#mcp\">{}</a> ({}) · {}</p>",
+        t("Command line"),
         commands(&cli).len(),
+        t("MCP tools"),
         tools.len(),
         if open {
-            "<a href=\"/docs\">Collapse all</a>"
+            format!("<a href=\"/docs\">{}</a>", t("Collapse all"))
         } else {
-            "<a href=\"/docs?open=1\">Expand all</a>"
+            format!("<a href=\"/docs?open=1\">{}</a>", t("Expand all"))
         }
     );
 
-    c.push_str("<h2 id=\"cli\">Command line</h2>");
+    let _ = write!(c, "<h2 id=\"cli\">{}</h2>", t("Command line"));
     if let Some(db) = cli.get_arguments().find(|a| a.is_global_set()) {
         let _ = write!(
             c,
-            "<p class=\"note\">Every command also takes <code>{}</code>: {} ({}).</p>",
-            esc(&arg_name(db)),
-            paragraphs(&help_of(db)).join(" "),
-            arg_facts(db).join(" · ")
+            "<p class=\"note\">{}</p>",
+            tf(
+                "Every command also takes {}: {} ({}).",
+                &[
+                    &format!("<code>{}</code>", esc(&arg_name(db))),
+                    &paragraphs(&help_of(db)).join(" "),
+                    &arg_facts(db).join(" · ")
+                ]
+            )
         );
     }
     for (path, cmd) in commands(&cli) {
         c.push_str(&cli_entry(&path, cmd, open));
     }
 
-    c.push_str("<h2 id=\"mcp\">MCP tools</h2>");
-    c.push_str(
-        "<p class=\"note\">What the agent calls through <code>nomd mcp</code>; \
-         most have a command-line twin above.</p>",
+    let _ = write!(
+        c,
+        "<h2 id=\"mcp\">{}</h2><p class=\"note\">{}</p>",
+        t("MCP tools"),
+        t("What the agent calls through <code>nomd mcp</code>; \
+           most have a command-line twin above.")
     );
     for tool in &tools {
         c.push_str(&mcp_entry(tool, open));
@@ -66,9 +75,11 @@ pub(super) fn docs(store: &Store, q: &Query) -> Res {
 
     Ok(layout(
         store,
-        "Docs",
+        t("Docs"),
         "docs",
-        "Every command of this binary, read from its own definitions: click one for the details.",
+        t(
+            "Every command of this binary, read from its own definitions: click one for the details.",
+        ),
         &c,
     ))
 }
@@ -137,7 +148,7 @@ fn cli_entry(path: &[String], cmd: &clap::Command, open: bool) -> String {
         .filter(|c| !c.is_hide_set() && c.get_name() != "help")
         .collect();
     if !subs.is_empty() {
-        s.push_str("<p>Subcommands:</p><ul>");
+        let _ = write!(s, "<p>{}</p><ul>", t("Subcommands:"));
         for sub in subs {
             let mut p = path.to_vec();
             p.push(sub.get_name().to_owned());
@@ -167,11 +178,13 @@ fn cli_entry(path: &[String], cmd: &clap::Command, open: bool) -> String {
         })
         .collect();
     if args.is_empty() {
-        s.push_str("<p class=\"muted\">No arguments.</p>");
+        let _ = write!(s, "<p class=\"muted\">{}</p>", t("No arguments."));
     } else {
-        s.push_str(
-            "<table class=\"args\"><thead><tr><th>Argument</th><th>What it is</th></tr></thead><tbody>",
-        );
+        s.push_str(&format!(
+            "<table class=\"args\"><thead><tr><th>{}</th><th>{}</th></tr></thead><tbody>",
+            t("Argument"),
+            t("What it is")
+        ));
         for a in args {
             let facts = arg_facts(a);
             let facts = if facts.is_empty() {
@@ -231,11 +244,11 @@ fn help_of(a: &clap::Arg) -> String {
 fn arg_facts(a: &clap::Arg) -> Vec<String> {
     let mut facts = Vec::new();
     if a.is_required_set() {
-        facts.push("required".to_owned());
+        facts.push(t("required").to_owned());
     }
     let many = a.get_num_args().is_some_and(|n| n.max_values() > 1);
     if matches!(a.get_action(), ArgAction::Append) || many {
-        facts.push("repeatable".to_owned());
+        facts.push(t("repeatable").to_owned());
     }
     if takes_value(a) {
         let defaults: Vec<_> = a
@@ -244,7 +257,10 @@ fn arg_facts(a: &clap::Arg) -> Vec<String> {
             .map(|d| d.to_string_lossy().into_owned())
             .collect();
         if !defaults.is_empty() {
-            facts.push(format!("default <code>{}</code>", esc(&defaults.join(" "))));
+            facts.push(tf(
+                "default {}",
+                &[&format!("<code>{}</code>", esc(&defaults.join(" ")))],
+            ));
         }
         let values: Vec<_> = a
             .get_possible_values()
@@ -253,11 +269,14 @@ fn arg_facts(a: &clap::Arg) -> Vec<String> {
             .map(|v| format!("<code>{}</code>", esc(v.get_name())))
             .collect();
         if !values.is_empty() {
-            facts.push(format!("one of {}", values.join(", ")));
+            facts.push(tf("one of {}", &[&values.join(", ")]));
         }
     }
     if let Some(env) = a.get_env() {
-        facts.push(format!("env <code>{}</code>", esc(&env.to_string_lossy())));
+        facts.push(tf(
+            "environment variable {}",
+            &[&format!("<code>{}</code>", esc(&env.to_string_lossy()))],
+        ));
     }
     facts
 }
@@ -288,23 +307,35 @@ fn mcp_entry(tool: &rmcp::model::Tool, open: bool) -> String {
         .and_then(Value::as_object)
         .filter(|p| !p.is_empty());
     let Some(props) = props else {
-        s.push_str("<p class=\"muted\">No parameters.</p></details>");
+        let _ = write!(
+            s,
+            "<p class=\"muted\">{}</p></details>",
+            t("No parameters.")
+        );
         return s;
     };
-    s.push_str(
-        "<table class=\"args\"><thead><tr><th>Parameter</th><th>Type</th><th>What it is</th></tr></thead><tbody>",
-    );
+    s.push_str(&format!(
+        "<table class=\"args\"><thead><tr><th>{}</th><th>{}</th><th>{}</th></tr></thead><tbody>",
+        t("Parameter"),
+        t("Type"),
+        t("What it is")
+    ));
     for (name, p) in props {
         let help = p.get("description").and_then(Value::as_str).unwrap_or("");
         let mut facts = Vec::new();
         if required.contains(&name.as_str()) {
-            facts.push("required".to_owned());
+            facts.push(t("required").to_owned());
         }
         match p.get("default") {
             None | Some(Value::Null) => {}
             Some(Value::Array(a)) if a.is_empty() => {}
-            Some(Value::String(d)) => facts.push(format!("default <code>{}</code>", esc(d))),
-            Some(d) => facts.push(format!("default <code>{}</code>", esc(&d.to_string()))),
+            Some(Value::String(d)) => {
+                facts.push(tf("default {}", &[&format!("<code>{}</code>", esc(d))]))
+            }
+            Some(d) => facts.push(tf(
+                "default {}",
+                &[&format!("<code>{}</code>", esc(&d.to_string()))],
+            )),
         }
         let facts = if facts.is_empty() {
             String::new()
@@ -447,7 +478,7 @@ mod tests {
         assert!(body.contains("<code>-k, --kind &lt;KIND&gt;</code>"));
         assert!(body.contains("default <code>task</code>"));
         assert!(body.contains("one of <code>jev</code>, <code>claude</code>"));
-        assert!(body.contains("env <code>NOMD_DB</code>"));
+        assert!(body.contains("environment variable <code>NOMD_DB</code>"));
         // The global --db is said once, not in every table.
         assert_eq!(body.matches("--db").count(), 1);
         // MCP: parameters from the input schema.

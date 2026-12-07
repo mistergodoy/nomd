@@ -22,6 +22,10 @@
 //! texts (rules, handoffs) stay plain with line breaks kept. The context
 //! injected into the agent is never rendered: it carries the text.
 //!
+//! Every page also exists in Portuguese under `/pt/` (`/pt/items?kind=bug`),
+//! with a link in the menu to the same page in the other language: see
+//! [`i18n`].
+//!
 //! The menu has Start, Rules, Handoff, Sessions, Items, Topics and Docs; TODO and the
 //! kinds show as tabs under it on the item pages. Filters of `/items`:
 //! text (the search, by relevance), kind, status, priority, topic (an
@@ -61,6 +65,9 @@ use nomd_core::{
 };
 
 mod docs;
+mod i18n;
+
+use i18n::{Lang, t, tf};
 
 pub const DEFAULT_PORT: u16 = 7700;
 
@@ -290,6 +297,15 @@ impl Query {
     fn flag(&self, key: &str) -> bool {
         self.get(key).is_some_and(|v| v != "0")
     }
+
+    /// Back to a query string, every value kept (the language link).
+    fn encoded(&self) -> String {
+        self.0
+            .iter()
+            .map(|(k, v)| format!("{}={}", encode(k), encode(v)))
+            .collect::<Vec<_>>()
+            .join("&")
+    }
 }
 
 /// `application/x-www-form-urlencoded` decoding: `+` is a space, `%XX` a byte.
@@ -330,7 +346,18 @@ fn encode(s: &str) -> String {
 }
 
 pub fn route(store: &Store, path: &str, q: &Query) -> Page {
+    // `/pt/…`: the same page in Portuguese (#94).
+    let (lang, path) = match path.strip_prefix("/pt") {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => (Lang::Pt, rest),
+        _ => (Lang::En, path),
+    };
     let path = path.trim_end_matches('/');
+    let base = if path.is_empty() { "/" } else { path };
+    let here = match q.encoded() {
+        query if query.is_empty() => base.to_owned(),
+        query => format!("{base}?{query}"),
+    };
+    i18n::set(lang, here);
     if let Some(name) = path.strip_prefix("/files/") {
         return image(store, name);
     }
@@ -361,27 +388,30 @@ pub fn route(store: &Store, path: &str, q: &Query) -> Page {
             404,
             layout(
                 store,
-                "Not found",
+                t("Not found"),
                 "",
                 "",
-                &format!("<p>There is no item #{id}.</p>"),
+                &format!("<p>{}</p>", tf("There is no item #{}.", &[&id])),
             ),
         ),
         Err(Error::Invalid(msg)) if msg.is_empty() => Page::html(
             404,
             layout(
                 store,
-                "Not found",
+                t("Not found"),
                 "",
                 "",
-                &format!("<p>No page at <code>{}</code>.</p>", esc(path)),
+                &format!(
+                    "<p>{}</p>",
+                    tf("No page at {}.", &[&format!("<code>{}</code>", esc(path))])
+                ),
             ),
         ),
         Err(e) => Page::html(
             500,
             layout(
                 store,
-                "Error",
+                t("Error"),
                 "",
                 "",
                 &format!("<p class=\"error\">{}</p>", esc(&e.to_string())),
@@ -402,14 +432,16 @@ fn start(store: &Store) -> Res {
     // server's instructions. It lives in the binary, not in the database.
     let _ = write!(
         c,
-        "<section><h2>Usage guide</h2>\
+        "<section><h2>{}</h2>\
          <article class=\"card guide\"><div class=\"body\">{}</div></article>\
-         <p class=\"note\">Built into this nomd version, the same in every project: \
-         it opens every session and is the MCP server's instructions.</p></section>",
-        inline_code(&text(GUIDE))
+         <p class=\"note\">{}</p></section>",
+        t("Usage guide"),
+        inline_code(&text(GUIDE)),
+        t("Built into this nomd version, the same in every project: \
+           it opens every session and is the MCP server's instructions.")
     );
 
-    c.push_str("<section><h2>Project</h2>");
+    let _ = write!(c, "<section><h2>{}</h2>", t("Project"));
     match store.brief()? {
         Some(b) => {
             let _ = write!(
@@ -418,40 +450,53 @@ fn start(store: &Store) -> Res {
                 text(&b)
             );
         }
-        None => c.push_str(
-            "<p class=\"empty\">No project brief yet: <code>nomd brief --set \"…\"</code> \
-             or the MCP tool <code>set_brief</code>.</p>",
-        ),
+        None => {
+            let _ = write!(
+                c,
+                "<p class=\"empty\">{}</p>",
+                t("No project brief yet: <code>nomd brief --set \"…\"</code> \
+                   or the MCP tool <code>set_brief</code>.")
+            );
+        }
     }
     c.push_str("</section>");
 
-    c.push_str("<section><h2>Always-on rules</h2>");
+    let _ = write!(c, "<section><h2>{}</h2>", t("Always-on rules"));
     let always: Vec<Rule> = store
         .list_rules(false)?
         .into_iter()
         .filter(|r| r.always)
         .collect();
     if always.is_empty() {
-        c.push_str("<p class=\"empty\">No always-on rule.</p>");
+        let _ = write!(c, "<p class=\"empty\">{}</p>", t("No always-on rule."));
     }
     for r in &always {
         c.push_str(&rule_card(r));
     }
-    c.push_str("<p class=\"more\"><a href=\"/rules\">All rules →</a></p></section>");
+    let _ = write!(
+        c,
+        "<p class=\"more\"><a href=\"/rules\">{}</a></p></section>",
+        t("All rules →")
+    );
 
     let pending = store.pending_handoffs()?;
     let _ = write!(
         c,
-        "<section><h2>Pending handoffs <span class=\"count\">{}</span></h2>",
+        "<section><h2>{} <span class=\"count\">{}</span></h2>",
+        t("Pending handoffs"),
         pending.len()
     );
     if pending.is_empty() {
-        c.push_str("<p class=\"empty\">No pending handoff.</p>");
+        let _ = write!(c, "<p class=\"empty\">{}</p>", t("No pending handoff."));
     }
     for s in &pending {
         c.push_str(&session_card(s));
     }
-    c.push_str("<p class=\"more\"><a href=\"/handoff\">Earlier sessions →</a></p></section>");
+    let _ = write!(
+        c,
+        "<p class=\"more\"><a href=\"/handoff\">{}</a></p></section>",
+        t("Earlier sessions →")
+    );
     if !store.open_sessions()?.is_empty() {
         c.push_str(&open_sessions_section(store)?);
     }
@@ -462,9 +507,9 @@ fn start(store: &Store) -> Res {
         .filter(|i| i.status == Status::InProgress)
         .collect();
     // The agent gets one title line per item in these three lists (#92).
-    c.push_str("<section><h2>In progress</h2>");
+    let _ = write!(c, "<section><h2>{}</h2>", t("In progress"));
     if in_progress.is_empty() {
-        c.push_str("<p class=\"empty\">Nothing in progress.</p>");
+        let _ = write!(c, "<p class=\"empty\">{}</p>", t("Nothing in progress."));
     } else {
         c.push_str(&item_table(&in_progress, &tags, false));
     }
@@ -475,7 +520,7 @@ fn start(store: &Store) -> Res {
         .filter(|i| i.status == Status::Blocked)
         .collect();
     if !blocked.is_empty() {
-        c.push_str("<section><h2>Waiting on something outside</h2>");
+        let _ = write!(c, "<section><h2>{}</h2>", t("Waiting on something outside"));
         c.push_str(&item_table(&blocked, &tags, false));
         c.push_str("</section>");
     }
@@ -483,7 +528,8 @@ fn start(store: &Store) -> Res {
     let todo = store.todo()?;
     let _ = write!(
         c,
-        "<section><h2>TODO <span class=\"count\">{}</span></h2>",
+        "<section><h2>{} <span class=\"count\">{}</span></h2>",
+        t("TODO"),
         todo.len()
     );
     c.push_str(&item_table(&todo.iter().collect::<Vec<_>>(), &tags, false));
@@ -491,12 +537,14 @@ fn start(store: &Store) -> Res {
 
     Ok(layout(
         store,
-        "Start",
+        t("Start"),
         "start",
-        "What an agent gets when a session starts: the usage guide, the project brief, \
-         the always-on rules and the pending handoffs in full; the work in progress, what waits \
-         on something outside and the first to-do items (at least 5, most urgent, then oldest) \
-         as one title line each.",
+        t(
+            "What an agent gets when a session starts: the usage guide, the project brief, \
+             the always-on rules and the pending handoffs in full; the work in progress, what waits \
+             on something outside and the first to-do items (at least 5, most urgent, then oldest) \
+             as one title line each.",
+        ),
         &c,
     ))
 }
@@ -508,9 +556,11 @@ fn rules(store: &Store, q: &Query) -> Res {
     let _ = write!(
         c,
         "<form class=\"filters\" method=\"get\" action=\"/rules\">\
-         <label><input type=\"checkbox\" name=\"all\" value=\"1\"{}> Include inactive rules</label>\
-         <button>Apply</button></form>",
-        checked(all)
+         <label><input type=\"checkbox\" name=\"all\" value=\"1\"{}> {}</label>\
+         <button>{}</button></form>",
+        checked(all),
+        t("Include inactive rules"),
+        t("Apply")
     );
     // 0: always; 1: project and global, found by text; 2: by path.
     let group = |r: &Rule| match (r.always, r.scope.as_str()) {
@@ -530,7 +580,8 @@ fn rules(store: &Store, q: &Query) -> Res {
         }
         let _ = write!(
             c,
-            "<section><h2>{title} <span class=\"count\">{}</span></h2>",
+            "<section><h2>{} <span class=\"count\">{}</span></h2>",
+            t(title),
             rs.len()
         );
         for r in rs {
@@ -539,13 +590,13 @@ fn rules(store: &Store, q: &Query) -> Res {
         c.push_str("</section>");
     }
     if rules.is_empty() {
-        c.push_str("<p class=\"empty\">No rules.</p>");
+        let _ = write!(c, "<p class=\"empty\">{}</p>", t("No rules."));
     }
     Ok(layout(
         store,
-        "Rules",
+        t("Rules"),
         "rules",
-        "Standing instructions for the agent: what AGENTS.md and CLAUDE.md used to hold.",
+        t("Standing instructions for the agent: what AGENTS.md and CLAUDE.md used to hold."),
         &c,
     ))
 }
@@ -567,15 +618,22 @@ fn handoff(store: &Store, q: &Query) -> Res {
     c.push_str("<form class=\"filters\" method=\"get\" action=\"/handoff\">");
     c.push_str(&select(
         "branch",
-        "Branch",
-        "any",
+        t("Branch"),
+        t("any"),
         branch,
         branches.iter().map(|b| (*b, *b)),
     ));
     let _ = write!(
         c,
-        "<label>Show <input type=\"number\" name=\"limit\" min=\"1\" value=\"{limit}\"> sessions</label>\
-         <button>Apply</button> <a href=\"/handoff\">Clear</a></form>"
+        "<label>{}</label><button>{}</button> <a href=\"/handoff\">{}</a></form>",
+        tf(
+            "Show {} sessions",
+            &[&format!(
+                "<input type=\"number\" name=\"limit\" min=\"1\" value=\"{limit}\">"
+            )]
+        ),
+        t("Apply"),
+        t("Clear")
     );
     let on_branch = |s: &&Session| branch.is_none_or(|b| s.branch.as_deref() == Some(b));
     // Every pending one, whatever the limit: they are what comes next.
@@ -583,13 +641,16 @@ fn handoff(store: &Store, q: &Query) -> Res {
     let pending: Vec<&Session> = pending.iter().filter(on_branch).collect();
     let _ = write!(
         c,
-        "<section><h2>Pending <span class=\"count\">{}</span></h2>\
-         <p class=\"note\">Given at the start of every session until a session that received \
-         them records its own handoff, or they are closed (<code>nomd handoff --close N</code>).</p>",
-        pending.len()
+        "<section><h2>{} <span class=\"count\">{}</span></h2><p class=\"note\">{}</p>",
+        t("Pending"),
+        pending.len(),
+        t(
+            "Given at the start of every session until a session that received \
+           them records its own handoff, or they are closed (<code>nomd handoff --close N</code>)."
+        )
     );
     if pending.is_empty() {
-        c.push_str("<p class=\"empty\">No pending handoff.</p>");
+        let _ = write!(c, "<p class=\"empty\">{}</p>", t("No pending handoff."));
     }
     for s in pending {
         c.push_str(&session_card(s));
@@ -603,11 +664,16 @@ fn handoff(store: &Store, q: &Query) -> Res {
         .collect();
     let _ = write!(
         c,
-        "<section><h2>Taken over <span class=\"count\">{}</span></h2>",
+        "<section><h2>{} <span class=\"count\">{}</span></h2>",
+        t("Taken over"),
         taken.len()
     );
     if taken.is_empty() {
-        c.push_str("<p class=\"empty\">None among the sessions shown.</p>");
+        let _ = write!(
+            c,
+            "<p class=\"empty\">{}</p>",
+            t("None among the sessions shown.")
+        );
     }
     for s in taken {
         c.push_str(&session_card(s));
@@ -615,9 +681,9 @@ fn handoff(store: &Store, q: &Query) -> Res {
     c.push_str("</section>");
     Ok(layout(
         store,
-        "Handoff",
+        t("Handoff"),
         "handoff",
-        "What each session did and the next step, newest first: what HANDOFF.md used to hold.",
+        t("What each session did and the next step, newest first: what HANDOFF.md used to hold."),
         &c,
     ))
 }
@@ -625,14 +691,19 @@ fn handoff(store: &Store, q: &Query) -> Res {
 fn todo(store: &Store) -> Res {
     let tags = store.tags_by_item()?;
     let todo = store.todo()?;
-    let mut c = format!("<p class=\"count-line\">{} item(s)</p>", todo.len());
+    let mut c = format!(
+        "<p class=\"count-line\">{}</p>",
+        tf("{} item(s)", &[&todo.len()])
+    );
     c.push_str(&item_table(&todo.iter().collect::<Vec<_>>(), &tags, false));
     Ok(layout(
         store,
-        "TODO",
+        t("TODO"),
         "todo",
-        "What can be done now: open tasks, debts and bugs with no open blocker and \
-         no open child. The to-do list.",
+        t(
+            "What can be done now: open tasks, debts and bugs with no open blocker and \
+           no open child. The to-do list.",
+        ),
         &c,
     ))
 }
@@ -742,19 +813,22 @@ fn items(store: &Store, q: &Query) -> Res {
     c.push_str("<form class=\"filters\" method=\"get\" action=\"/items\">");
     let _ = write!(
         c,
-        "<label class=\"wide\">Text <input type=\"search\" name=\"q\" value=\"{}\" \
-         placeholder=\"words, prefix*, &quot;a phrase&quot;\"></label>",
-        esc(f.text.as_deref().unwrap_or(""))
+        "<label class=\"wide\">{} <input type=\"search\" name=\"q\" value=\"{}\" \
+         placeholder=\"{}\"></label>",
+        t("Text"),
+        esc(f.text.as_deref().unwrap_or("")),
+        t("words, prefix*, &quot;a phrase&quot;")
     );
-    c.push_str("<fieldset><legend>Kind</legend>");
+    let _ = write!(c, "<fieldset><legend>{}</legend>", t("Kind"));
     for k in Kind::ALL {
         let _ = write!(
             c,
-            "<label><input type=\"checkbox\" name=\"kind\" value=\"{k}\"{}> {k}</label>",
-            checked(f.kinds.contains(k))
+            "<label><input type=\"checkbox\" name=\"kind\" value=\"{k}\"{}> {}</label>",
+            checked(f.kinds.contains(k)),
+            kind_label(*k)
         );
     }
-    c.push_str("</fieldset><fieldset><legend>Status</legend>");
+    let _ = write!(c, "</fieldset><fieldset><legend>{}</legend>", t("Status"));
     for s in Status::ALL {
         let _ = write!(
             c,
@@ -763,7 +837,7 @@ fn items(store: &Store, q: &Query) -> Res {
             status_label(*s)
         );
     }
-    c.push_str("</fieldset><fieldset><legend>Priority</legend>");
+    let _ = write!(c, "</fieldset><fieldset><legend>{}</legend>", t("Priority"));
     for p in 0..=4u8 {
         let _ = write!(
             c,
@@ -780,37 +854,37 @@ fn items(store: &Store, q: &Query) -> Res {
     let in_use: BTreeSet<&String> = tags.values().flatten().collect();
     for t in in_use {
         if !topics.iter().any(|tp| &tp.name == t) {
-            tag_options.push((t.clone(), format!("{t} (not a topic)")));
+            tag_options.push((t.clone(), tf("{} (not a topic)", &[t])));
         }
     }
     c.push_str(&select(
         "tag",
-        "Topic",
-        "any",
+        t("Topic"),
+        t("any"),
         tag.as_deref(),
         tag_options.iter().map(|(v, l)| (v.as_str(), l.as_str())),
     ));
     c.push_str(&select(
         "branch",
-        "Branch",
-        "any",
+        t("Branch"),
+        t("any"),
         f.branch.as_deref(),
         all_branches.iter().map(|b| (b.as_str(), b.as_str())),
     ));
     let sorts = [
-        ("priority", "priority"),
-        ("updated", "last updated"),
-        ("created", "newest"),
+        ("priority", t("priority")),
+        ("updated", t("last updated")),
+        ("created", t("newest")),
         ("id", "id"),
     ];
     let default_sort = if f.text.is_some() {
-        "relevance"
+        t("relevance")
     } else {
-        "priority"
+        t("priority")
     };
     c.push_str(&select(
         "sort",
-        "Order",
+        t("Order"),
         default_sort,
         f.sort.as_deref(),
         sorts
@@ -819,13 +893,21 @@ fn items(store: &Store, q: &Query) -> Res {
     ));
     let _ = write!(
         c,
-        "<label><input type=\"checkbox\" name=\"closed\" value=\"1\"{}> Include closed</label>\
-         <label><input type=\"checkbox\" name=\"archived\" value=\"1\"{}> Include archived</label>\
-         <button>Filter</button> <a href=\"/items\">Clear</a></form>",
+        "<label><input type=\"checkbox\" name=\"closed\" value=\"1\"{}> {}</label>\
+         <label><input type=\"checkbox\" name=\"archived\" value=\"1\"{}> {}</label>\
+         <button>{}</button> <a href=\"/items\">{}</a></form>",
         checked(f.closed),
-        checked(f.archived)
+        t("Include closed"),
+        checked(f.archived),
+        t("Include archived"),
+        t("Filter"),
+        t("Clear")
     );
-    let _ = write!(c, "<p class=\"count-line\">{} item(s)</p>", found.len());
+    let _ = write!(
+        c,
+        "<p class=\"count-line\">{}</p>",
+        tf("{} item(s)", &[&found.len()])
+    );
     c.push_str(&item_table(&found.iter().collect::<Vec<_>>(), &tags, true));
 
     let (title, nav, intro) = match f.kinds.as_slice() {
@@ -848,16 +930,22 @@ fn items(store: &Store, q: &Query) -> Res {
         ),
         _ => ("Items", "items", "Every item, filtered."),
     };
-    Ok(layout(store, title, nav, intro, &c))
+    Ok(layout(store, t(title), nav, t(intro), &c))
 }
 
 fn topics(store: &Store) -> Res {
     let (version, topics) = store.list_topics()?;
     let mut c = format!(
-        "<p class=\"count-line\">{} topic(s) · topics_version {version}</p>",
-        topics.len()
+        "<p class=\"count-line\">{} · topics_version {version}</p>",
+        tf("{} topic(s)", &[&topics.len()])
     );
-    c.push_str("<table><thead><tr><th>Topic</th><th>What belongs under it</th><th>Aliases</th>");
+    let _ = write!(
+        c,
+        "<table><thead><tr><th>{}</th><th>{}</th><th>{}</th>",
+        t("Topic"),
+        t("What belongs under it"),
+        t("Aliases")
+    );
     for s in Status::ALL {
         let _ = write!(c, "<th class=\"num\">{}</th>", status_label(*s));
     }
@@ -868,9 +956,9 @@ fn topics(store: &Store) -> Res {
     c.push_str("</tbody></table>");
     Ok(layout(
         store,
-        "Topics",
+        t("Topics"),
         "topics",
-        "The project's vocabulary: the only values item tags take.",
+        t("The project's vocabulary: the only values item tags take."),
         &c,
     ))
 }
@@ -912,23 +1000,24 @@ fn item(store: &Store, id: i64) -> Res {
         i.priority
     );
     if i.archived {
-        c.push_str(" <span class=\"badge\">archived</span>");
+        let _ = write!(c, " <span class=\"badge\">{}</span>", t("archived"));
     }
     if i.permanent {
-        c.push_str(" <span class=\"badge\">permanent</span>");
+        let _ = write!(c, " <span class=\"badge\">{}</span>", t("permanent"));
     }
-    for t in &d.tags {
-        let _ = write!(c, " {}", tag_link(t));
+    for tag in &d.tags {
+        let _ = write!(c, " {}", tag_link(tag));
     }
     c.push_str("</div><dl class=\"facts\">");
     if let Some(r) = &i.blocked_reason {
-        let _ = write!(c, "<dt>Waiting on</dt><dd>{}</dd>", esc(r));
+        let _ = write!(c, "<dt>{}</dt><dd>{}</dd>", t("Waiting on"), esc(r));
     }
     if let Some(p) = i.parent_id {
         let title = store.get_item(p).map(|p| p.title).unwrap_or_default();
         let _ = write!(
             c,
-            "<dt>Parent</dt><dd><a href=\"/item/{p}\">#{p} {}</a></dd>",
+            "<dt>{}</dt><dd><a href=\"/item/{p}\">#{p} {}</a></dd>",
+            t("Parent"),
             esc(&title)
         );
     }
@@ -938,19 +1027,32 @@ fn item(store: &Store, id: i64) -> Res {
             .as_deref()
             .map(render::time)
             .unwrap_or_default();
-        let _ = write!(c, "<dt>Claimed by</dt><dd>{} {}</dd>", esc(cl), esc(&since));
+        let _ = write!(
+            c,
+            "<dt>{}</dt><dd>{} {}</dd>",
+            t("Claimed by"),
+            esc(cl),
+            esc(&since)
+        );
     }
     if let Some(b) = &i.origin_branch {
-        let _ = write!(c, "<dt>Created on</dt><dd>{}</dd>", esc(b));
+        let _ = write!(c, "<dt>{}</dt><dd>{}</dd>", t("Created on"), esc(b));
     }
     let _ = write!(
         c,
-        "<dt>Created</dt><dd>{}</dd><dt>Updated</dt><dd>{}</dd>",
+        "<dt>{}</dt><dd>{}</dd><dt>{}</dt><dd>{}</dd>",
+        t("Created"),
         esc(&render::time(&i.created_at)),
+        t("Updated"),
         esc(&render::time(&i.updated_at))
     );
     if let Some(cl) = &i.closed_at {
-        let _ = write!(c, "<dt>Closed</dt><dd>{}</dd>", esc(&render::time(cl)));
+        let _ = write!(
+            c,
+            "<dt>{}</dt><dd>{}</dd>",
+            t("Closed"),
+            esc(&render::time(cl))
+        );
     }
     c.push_str("</dl>");
 
@@ -958,7 +1060,9 @@ fn item(store: &Store, id: i64) -> Res {
         Some(b) => {
             let _ = write!(c, "<div class=\"md\">{}</div>", markdown(b));
         }
-        None => c.push_str("<p class=\"empty\">No body.</p>"),
+        None => {
+            let _ = write!(c, "<p class=\"empty\">{}</p>", t("No body."));
+        }
     }
 
     // Images the body does not show inline, below it.
@@ -970,7 +1074,7 @@ fn item(store: &Store, id: i64) -> Res {
         .map(|(_, v)| v)
         .collect();
     if !loose.is_empty() {
-        c.push_str("<section><h2>Images</h2>");
+        let _ = write!(c, "<section><h2>{}</h2>", t("Images"));
         for name in loose {
             let _ = write!(
                 c,
@@ -983,7 +1087,7 @@ fn item(store: &Store, id: i64) -> Res {
     }
 
     if !d.refs.is_empty() {
-        c.push_str("<section><h2>References</h2><ul>");
+        let _ = write!(c, "<section><h2>{}</h2><ul>", t("References"));
         for (kind, value) in &d.refs {
             let shown = if *kind == RefKind::Url
                 && (value.starts_with("https://") || value.starts_with("http://"))
@@ -1003,9 +1107,9 @@ fn item(store: &Store, id: i64) -> Res {
     }
 
     if !d.links.is_empty() {
-        c.push_str("<section><h2>Links</h2><ul>");
+        let _ = write!(c, "<section><h2>{}</h2><ul>", t("Links"));
         for l in &d.links {
-            let verb = match (l.kind, l.outgoing) {
+            let verb = t(match (l.kind, l.outgoing) {
                 (LinkKind::Blocks, true) => "blocks",
                 (LinkKind::Blocks, false) => "blocked by",
                 (LinkKind::Related, _) => "related to",
@@ -1013,7 +1117,7 @@ fn item(store: &Store, id: i64) -> Res {
                 (LinkKind::Supersedes, false) => "superseded by",
                 (LinkKind::Duplicates, true) => "duplicates",
                 (LinkKind::Duplicates, false) => "duplicated by",
-            };
+            });
             let _ = write!(
                 c,
                 "<li>{verb} <a href=\"/item/{0}\">#{0} {1}</a> {2}</li>",
@@ -1027,7 +1131,7 @@ fn item(store: &Store, id: i64) -> Res {
 
     if !d.children.is_empty() {
         let tags = store.tags_by_item()?;
-        c.push_str("<section><h2>Children</h2>");
+        let _ = write!(c, "<section><h2>{}</h2>", t("Children"));
         c.push_str(&item_table(
             &d.children.iter().collect::<Vec<_>>(),
             &tags,
@@ -1038,7 +1142,8 @@ fn item(store: &Store, id: i64) -> Res {
 
     let _ = write!(
         c,
-        "<section><h2>History <span class=\"count\">{}</span></h2>",
+        "<section><h2>{} <span class=\"count\">{}</span></h2>",
+        t("History"),
         d.events.len()
     );
     c.push_str(&event_table(&d.events));
@@ -1066,14 +1171,22 @@ fn sessions(store: &Store, q: &Query) -> Res {
     let stats = store.session_stats(limit)?;
     let mut c = format!(
         "<form class=\"filters\" method=\"get\" action=\"/sessions\">\
-         <label>Show <input type=\"number\" name=\"limit\" min=\"1\" value=\"{limit}\"> sessions</label>\
-         <button>Apply</button></form>"
+         <label>{}</label><button>{}</button></form>",
+        tf(
+            "Show {} sessions",
+            &[&format!(
+                "<input type=\"number\" name=\"limit\" min=\"1\" value=\"{limit}\">"
+            )]
+        ),
+        t("Apply")
     );
     if stats.is_empty() {
-        c.push_str(
-            "<p class=\"empty\">No session yet: they start with the hooks or the MCP server.</p>",
+        let _ = write!(
+            c,
+            "<p class=\"empty\">{}</p>",
+            t("No session yet: they start with the hooks or the MCP server.")
         );
-        return Ok(layout(store, "Sessions", "sessions", "", &c));
+        return Ok(layout(store, t("Sessions"), "sessions", "", &c));
     }
     let n = stats.len() as i64;
     let tokens: i64 = stats.iter().map(|s| s.tokens()).sum();
@@ -1088,26 +1201,49 @@ fn sessions(store: &Store, q: &Query) -> Res {
     );
     let _ = write!(
         c,
-        "<p class=\"count-line\">{n} session(s): ~{} tokens of context per session; of {given} \
-         items given, {hits} changed ({}%), {read} read ({}%), {noise} noise ({}%); {misses} \
-         looked up without being given.</p>",
-        tokens / n,
-        pct(hits),
-        pct(read),
-        pct(noise)
+        "<p class=\"count-line\">{}</p>",
+        tf(
+            "{} session(s): ~{} tokens of context per session; of {} items given, {} changed \
+             ({}%), {} read ({}%), {} noise ({}%); {} looked up without being given.",
+            &[
+                &n,
+                &(tokens / n),
+                &given,
+                &hits,
+                &pct(hits),
+                &read,
+                &pct(read),
+                &noise,
+                &pct(noise),
+                &misses
+            ]
+        )
     );
-    c.push_str(
-        "<table class=\"sessions\"><thead><tr><th class=\"num\">Session</th><th>Started</th>\
-         <th>Ended</th><th>Branch</th><th>Handoff</th><th class=\"num\">Start tokens</th>\
-         <th class=\"num\">Message tokens</th><th class=\"num\">Messages</th>\
-         <th class=\"num\">Items</th><th class=\"num\">Hit</th><th class=\"num\">Read</th>\
-         <th class=\"num\">Noise</th><th class=\"num\">Miss</th></tr></thead><tbody>",
-    );
+    c.push_str("<table class=\"sessions\"><thead><tr>");
+    for (label, num) in [
+        ("Session", true),
+        ("Started", false),
+        ("Ended", false),
+        ("Branch", false),
+        ("Handoff", false),
+        ("Start tokens", true),
+        ("Message tokens", true),
+        ("Messages", true),
+        ("Items", true),
+        ("Hit", true),
+        ("Read", true),
+        ("Noise", true),
+        ("Miss", true),
+    ] {
+        let class = if num { " class=\"num\"" } else { "" };
+        let _ = write!(c, "<th{class}>{}</th>", t(label));
+    }
+    c.push_str("</tr></thead><tbody>");
     for st in &stats {
         let s = store.get_session(st.session_id)?;
         let ended = match s.as_ref().and_then(|s| s.ended_at.as_deref()) {
             Some(e) => esc(&render::time(e)),
-            None => "<span class=\"badge st-open\">open</span>".to_owned(),
+            None => format!("<span class=\"badge st-open\">{}</span>", t("open")),
         };
         let handoff = s.as_ref().map_or_else(String::new, handoff_badge);
         let _ = write!(
@@ -1131,21 +1267,24 @@ fn sessions(store: &Store, q: &Query) -> Res {
         );
     }
     c.push_str("</tbody></table>");
-    let intro = "What each session was given and what became of it: hit (changed), read (pulled \
-                 with show), noise (never touched), miss (looked up without being given). \
-                 Tokens are estimated.";
-    Ok(layout(store, "Sessions", "sessions", intro, &c))
+    let intro = t(
+        "What each session was given and what became of it: hit (changed), read (pulled \
+         with show), noise (never touched), miss (looked up without being given). \
+         Tokens are estimated.",
+    );
+    Ok(layout(store, t("Sessions"), "sessions", intro, &c))
 }
 
 /// The handoff of a session in one badge: by the agent, automatic, none.
 fn handoff_badge(s: &Session) -> String {
     match (&s.summary, render::handoff_source(s)) {
-        (None, _) => "<span class=\"muted\">none</span>".to_owned(),
+        (None, _) => format!("<span class=\"muted\">{}</span>", t("none")),
         (Some(_), Some(src)) => format!(
-            "<span class=\"badge st-auto\" title=\"{}\">automatic</span>",
-            esc(src)
+            "<span class=\"badge st-auto\" title=\"{}\">{}</span>",
+            esc(src),
+            t("automatic")
         ),
-        (Some(_), None) => "<span class=\"badge st-done\">by the agent</span>".to_owned(),
+        (Some(_), None) => format!("<span class=\"badge st-done\">{}</span>", t("by the agent")),
     }
 }
 
@@ -1164,20 +1303,27 @@ fn session(store: &Store, id: i64) -> Res {
 
     let _ = write!(
         c,
-        "<section><h2>Numbers</h2><dl class=\"facts\">\
-         <dt>Context</dt><dd>~{} tokens: {} at start, {} over {} message(s)</dd>\
-         <dt>Items given</dt><dd>{}: {} hit, {} read, {} noise</dd>\
-         <dt>Missed</dt><dd>{}</dd></dl>",
-        st.tokens(),
-        st.start_tokens,
-        st.prompt_tokens,
-        st.prompts_with_context,
-        st.injected,
-        st.hits,
-        st.read,
-        st.noise,
+        "<section><h2>{}</h2><dl class=\"facts\">\
+         <dt>{}</dt><dd>{}</dd><dt>{}</dt><dd>{}</dd><dt>{}</dt><dd>{}</dd></dl>",
+        t("Numbers"),
+        t("Context"),
+        tf(
+            "~{} tokens: {} at start, {} over {} message(s)",
+            &[
+                &st.tokens(),
+                &st.start_tokens,
+                &st.prompt_tokens,
+                &st.prompts_with_context
+            ]
+        ),
+        t("Items given"),
+        tf(
+            "{}: {} hit, {} read, {} noise",
+            &[&st.injected, &st.hits, &st.read, &st.noise]
+        ),
+        t("Missed"),
         if st.missed.is_empty() {
-            "none".to_owned()
+            t("none").to_owned()
         } else {
             st.missed
                 .iter()
@@ -1187,17 +1333,23 @@ fn session(store: &Store, id: i64) -> Res {
         }
     );
     if st.by_signal.keys().any(Option::is_some) {
-        c.push_str(
-            "<table class=\"signals\"><thead><tr><th>Signal</th><th class=\"num\">Items</th>\
-             <th class=\"num\">Hit</th><th class=\"num\">Read</th><th class=\"num\">Noise</th>\
+        let _ = write!(
+            c,
+            "<table class=\"signals\"><thead><tr><th>{}</th><th class=\"num\">{}</th>\
+             <th class=\"num\">{}</th><th class=\"num\">{}</th><th class=\"num\">{}</th>\
              </tr></thead><tbody>",
+            t("Signal"),
+            t("Items"),
+            t("Hit"),
+            t("Read"),
+            t("Noise")
         );
         for (signal, o) in &st.by_signal {
             let _ = write!(
                 c,
                 "<tr><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td>\
                  <td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
-                signal.map_or("(not recorded)", |s| s.as_str()),
+                signal.map_or(t("(not recorded)"), |s| s.as_str()),
                 o.given,
                 o.hits,
                 o.read,
@@ -1211,18 +1363,22 @@ fn session(store: &Store, id: i64) -> Res {
     let log = store.injection_log(id)?;
     let _ = write!(
         c,
-        "<section><h2>Context history <span class=\"count\">{}</span></h2>\
-         <p class=\"note\">Every entry injected into this session, in order. How says what \
-         brought it: a hook (<code>SessionStart</code> with its source, <code>UserPromptSubmit</code> \
-         under the message it answered) or what the agent called (<code>MCP show</code>, \
-         <code>nomd show</code>, <code>MCP todo</code>, <code>nomd handoff</code>). What shows \
-         exactly the text that went in: a title line only, or the whole entry (open it to read). \
-         A title line does not count as given: it is neither hit nor noise. An item is not given \
-         twice in one context window; after a compaction the window starts over.</p>",
-        log.len()
+        "<section><h2>{} <span class=\"count\">{}</span></h2><p class=\"note\">{}</p>",
+        t("Context history"),
+        log.len(),
+        t(
+            "Every entry injected into this session, in order. How says what \
+           brought it: a hook (<code>SessionStart</code> with its source, <code>UserPromptSubmit</code> \
+           under the message it answered) or what the agent called (<code>MCP show</code>, \
+           <code>nomd show</code>, <code>MCP todo</code>, <code>MCP claim</code>, \
+           <code>nomd handoff</code>). What shows exactly the text that went in: a title line \
+           only, or the whole entry (open it to read). A title line does not count as given: it \
+           is neither hit nor noise. An item is not given twice in one context window; after a \
+           compaction the window starts over."
+        )
     );
     if log.is_empty() {
-        c.push_str("<p class=\"empty\">Nothing was injected.</p>");
+        let _ = write!(c, "<p class=\"empty\">{}</p>", t("Nothing was injected."));
     } else {
         let rules: BTreeMap<i64, Rule> = store
             .list_rules(true)?
@@ -1231,10 +1387,18 @@ fn session(store: &Store, id: i64) -> Res {
             .collect();
         let mut titles: BTreeMap<i64, String> = BTreeMap::new();
         let mut missed: BTreeSet<i64> = st.missed.iter().copied().collect();
-        c.push_str(
-            "<table class=\"context\"><thead><tr><th>When</th><th>How</th><th>What</th>\
-             <th>Signals</th><th class=\"num\">Score</th><th class=\"num\">Tokens</th>\
-             <th>Outcome</th></tr></thead><tbody>",
+        let _ = write!(
+            c,
+            "<table class=\"context\"><thead><tr><th>{}</th><th>{}</th><th>{}</th>\
+             <th>{}</th><th class=\"num\">{}</th><th class=\"num\">{}</th>\
+             <th>{}</th></tr></thead><tbody>",
+            t("When"),
+            t("How"),
+            t("What"),
+            t("Signals"),
+            t("Score"),
+            t("Tokens"),
+            t("Outcome")
         );
         let mut epoch = log[0].epoch;
         let mut message: Option<&str> = None;
@@ -1244,7 +1408,8 @@ fn session(store: &Store, id: i64) -> Res {
             if let Some(text) = m.filter(|_| m != message) {
                 let _ = write!(
                     c,
-                    "<tr class=\"message\"><td colspan=\"7\">Message: <q>{}</q></td></tr>",
+                    "<tr class=\"message\"><td colspan=\"7\">{}: <q>{}</q></td></tr>",
+                    t("Message"),
                     esc(text)
                 );
             }
@@ -1253,8 +1418,12 @@ fn session(store: &Store, id: i64) -> Res {
                 epoch = j.epoch;
                 let _ = write!(
                     c,
-                    "<tr class=\"reset\"><td colspan=\"7\">Context window {epoch}: the \
-                     conversation was compacted, everything may come again</td></tr>"
+                    "<tr class=\"reset\"><td colspan=\"7\">{}</td></tr>",
+                    tf(
+                        "Context window {}: the conversation was compacted, everything may \
+                         come again",
+                        &[&epoch]
+                    )
                 );
             }
             let what = what_cell(j, || match j.target_type.as_str() {
@@ -1275,7 +1444,7 @@ fn session(store: &Store, id: i64) -> Res {
                 }),
                 _ => String::new(),
             });
-            let badge = |o: &str| format!("<span class=\"badge oc-{o}\">{o}</span>");
+            let badge = |o: &'static str| format!("<span class=\"badge oc-{o}\">{}</span>", t(o));
             let outcome = match (j.target_type.as_str(), j.origin.as_str()) {
                 // A missed item, the first time the agent went for it.
                 ("item", "pulled") if missed.remove(&j.target_id) => badge("miss"),
@@ -1303,7 +1472,7 @@ fn session(store: &Store, id: i64) -> Res {
         c.push_str("</tbody></table>");
     }
     c.push_str("</section>");
-    Ok(layout(store, &format!("Session {id}"), "sessions", "", &c))
+    Ok(layout(store, &tf("Session {}", &[&id]), "sessions", "", &c))
 }
 
 /// The What cell of the context history: what the entry is about and
@@ -1313,30 +1482,38 @@ fn what_cell(j: &Injection, label: impl FnOnce() -> String) -> String {
     let id = j.target_id;
     let target = match j.target_type.as_str() {
         "item" => format!("<a href=\"/item/{id}\">#{id}</a>"),
-        "rule" => format!("rule R{id}"),
-        "session" => format!("handoff of <a href=\"/session/{id}\">session {id}</a>"),
+        "rule" => tf("rule R{}", &[&id]),
+        "session" => tf(
+            "handoff of {}",
+            &[&format!(
+                "<a href=\"/session/{id}\">{}</a>",
+                tf("session {}", &[&id])
+            )],
+        ),
         other => format!("{} {id}", esc(other)),
     };
     let Some(text) = j.text.as_deref() else {
         return format!(
-            "{target}{} <span class=\"muted\">(text not recorded)</span>",
-            label()
+            "{target}{} <span class=\"muted\">{}</span>",
+            label(),
+            t("(text not recorded)")
         );
     };
     let lines = text.lines().count();
     if j.title_only {
         format!(
-            "{target} <span class=\"muted\">title line only</span>\
+            "{target} <span class=\"muted\">{}</span>\
              <pre class=\"sent\">{}</pre>",
+            t("title line only"),
             esc(text)
         )
     } else if lines <= 1 {
         format!("{target}<pre class=\"sent\">{}</pre>", esc(text))
     } else {
         format!(
-            "{target} <span class=\"muted\">{lines} lines, {} characters</span>\
+            "{target} <span class=\"muted\">{}</span>\
              <details><summary><code>{}</code></summary><pre class=\"sent\">{}</pre></details>",
-            text.chars().count(),
+            tf("{} lines, {} characters", &[&lines, &text.chars().count()]),
             esc(text.lines().next().unwrap_or_default()),
             esc(text)
         )
@@ -1353,12 +1530,13 @@ fn how(j: &Injection) -> String {
     let guess = match (j.origin.as_str(), j.target_type.as_str()) {
         ("start", _) => "SessionStart",
         ("prompt", _) => "UserPromptSubmit",
-        ("pulled", "session") => "MCP todo or nomd handoff",
-        ("pulled", _) => "MCP show or nomd show",
+        ("pulled", "session") => t("MCP todo or nomd handoff"),
+        ("pulled", _) => t("MCP show or nomd show"),
         (other, _) => other,
     };
     format!(
-        "<span class=\"muted\" title=\"recorded before nomd kept the exact source\">{}</span>",
+        "<span class=\"muted\" title=\"{}\">{}</span>",
+        t("recorded before nomd kept the exact source"),
         esc(guess)
     )
 }
@@ -1389,27 +1567,37 @@ fn layout(store: &Store, title: &str, nav: &str, intro: &str, content: &str) -> 
     let mut out = String::with_capacity(content.len() + 4096);
     let _ = write!(
         out,
-        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+        "<!DOCTYPE html><html lang=\"{}\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
          <title>{} · nomd</title><style>{CSS}</style></head><body><header><nav>\
          <a class=\"brand\" href=\"/\">nomd</a>",
+        match i18n::lang() {
+            Lang::En => "en",
+            Lang::Pt => "pt-BR",
+        },
         esc(title)
     );
     for (key, href, label) in NAV {
         let active = *key == nav || (*key == "items" && in_items);
         let class = if active { " class=\"active\"" } else { "" };
-        let _ = write!(out, "<a href=\"{}\"{class}>{label}</a>", esc(href));
+        let _ = write!(out, "<a href=\"{}\"{class}>{}</a>", esc(href), t(label));
     }
-    out.push_str(
+    let _ = write!(
+        out,
         "<form method=\"get\" action=\"/items\" class=\"quick\">\
-         <input type=\"search\" name=\"q\" placeholder=\"Search items\" aria-label=\"Search items\">\
-         <input type=\"hidden\" name=\"closed\" value=\"1\"></form></nav>",
+         <input type=\"search\" name=\"q\" placeholder=\"{0}\" aria-label=\"{0}\">\
+         <input type=\"hidden\" name=\"closed\" value=\"1\"></form>{LANG_LINK}</nav>",
+        t("Search items")
     );
     if in_items {
-        out.push_str("<nav class=\"tabs\" aria-label=\"Item views\">");
+        let _ = write!(
+            out,
+            "<nav class=\"tabs\" aria-label=\"{}\">",
+            t("Item views")
+        );
         for (key, href, label) in ITEM_TABS {
             let class = if *key == nav { " class=\"active\"" } else { "" };
-            let _ = write!(out, "<a href=\"{}\"{class}>{label}</a>", esc(href));
+            let _ = write!(out, "<a href=\"{}\"{class}>{}</a>", esc(href), t(label));
         }
         out.push_str("</nav>");
     }
@@ -1422,24 +1610,49 @@ fn layout(store: &Store, title: &str, nav: &str, intro: &str, content: &str) -> 
     let db = store.connection().path().unwrap_or("(in memory)");
     let _ = write!(
         out,
-        "</main><footer>nomd web · read-only · {}</footer></body></html>",
+        "</main><footer>nomd web · {} · {}</footer></body></html>",
+        t("read-only"),
         esc(db)
     );
-    out
+    // Every link of the page stays in its language: the pages build them
+    // from `/`, and in Portuguese they move under `/pt/`. Database text is
+    // escaped, so these are only the page's own. Then the language link,
+    // which goes out of it.
+    if i18n::lang() == Lang::Pt {
+        out = out
+            .replace("href=\"/", "href=\"/pt/")
+            .replace("action=\"/", "action=\"/pt/");
+    }
+    let (href, code, name) = i18n::other();
+    out.replacen(
+        LANG_LINK,
+        &format!(
+            "<a class=\"lang\" href=\"{}\" hreflang=\"{code}\" lang=\"{code}\">{name}</a>",
+            esc(&href)
+        ),
+        1,
+    )
 }
+
+/// Where the language link goes in the menu (`layout`).
+const LANG_LINK: &str = "<!--lang-->";
 
 fn item_table(items: &[&Item], tags: &BTreeMap<i64, Vec<String>>, with_branch: bool) -> String {
     if items.is_empty() {
-        return "<p class=\"empty\">Nothing here.</p>".to_owned();
+        return format!("<p class=\"empty\">{}</p>", t("Nothing here."));
     }
-    let mut t = String::from(
-        "<table class=\"items\"><thead><tr><th>#</th><th>P</th><th>Kind</th><th>Status</th>\
-         <th>Title</th><th>Topics</th>",
+    let mut out = format!(
+        "<table class=\"items\"><thead><tr><th>#</th><th>P</th><th>{}</th><th>{}</th>\
+         <th>{}</th><th>{}</th>",
+        t("Kind"),
+        t("Status"),
+        t("Title"),
+        t("Topics")
     );
     if with_branch {
-        t.push_str("<th>Branch</th>");
+        let _ = write!(out, "<th>{}</th>", t("Branch"));
     }
-    t.push_str("<th>Updated</th></tr></thead><tbody>");
+    let _ = write!(out, "<th>{}</th></tr></thead><tbody>", t("Updated"));
     for i in items {
         let closed = if i.status.is_closed() {
             " class=\"closed\""
@@ -1447,7 +1660,7 @@ fn item_table(items: &[&Item], tags: &BTreeMap<i64, Vec<String>>, with_branch: b
             ""
         };
         let _ = write!(
-            t,
+            out,
             "<tr{closed}><td class=\"num\"><a href=\"/item/{0}\">#{0}</a></td><td>P{1}</td>\
              <td>{2}</td><td>{3}</td><td><a href=\"/item/{0}\">{4}</a>",
             i.id,
@@ -1457,55 +1670,69 @@ fn item_table(items: &[&Item], tags: &BTreeMap<i64, Vec<String>>, with_branch: b
             esc(&i.title)
         );
         if let Some(r) = &i.blocked_reason {
-            let _ = write!(t, "<div class=\"note\">waiting on: {}</div>", esc(r));
+            let _ = write!(
+                out,
+                "<div class=\"note\">{}</div>",
+                tf("waiting on: {}", &[&esc(r)])
+            );
         }
         if let Some(c) = &i.claimed_by {
-            let _ = write!(t, "<div class=\"note\">claimed by {}</div>", esc(c));
+            let _ = write!(
+                out,
+                "<div class=\"note\">{}</div>",
+                tf("claimed by {}", &[&esc(c)])
+            );
         }
         if i.archived {
-            t.push_str(" <span class=\"badge\">archived</span>");
+            let _ = write!(out, " <span class=\"badge\">{}</span>", t("archived"));
         }
-        t.push_str("</td><td>");
+        out.push_str("</td><td>");
         for tag in tags.get(&i.id).into_iter().flatten() {
-            t.push_str(&tag_link(tag));
-            t.push(' ');
+            out.push_str(&tag_link(tag));
+            out.push(' ');
         }
-        t.push_str("</td>");
+        out.push_str("</td>");
         if with_branch {
             let _ = write!(
-                t,
+                out,
                 "<td>{}</td>",
                 esc(i.origin_branch.as_deref().unwrap_or(""))
             );
         }
         let _ = write!(
-            t,
+            out,
             "<td class=\"when\">{}</td></tr>",
             esc(&render::time(&i.updated_at))
         );
     }
-    t.push_str("</tbody></table>");
-    t
+    out.push_str("</tbody></table>");
+    out
 }
 
 fn rule_card(r: &Rule) -> String {
     let mut flags = vec![format!("<span class=\"badge\">{}</span>", esc(&r.scope))];
     if r.always {
-        flags.push("<span class=\"badge\">always</span>".into());
+        flags.push(format!("<span class=\"badge\">{}</span>", t("always")));
     }
     if !r.active {
-        flags.push("<span class=\"badge st-discarded\">inactive</span>".into());
+        flags.push(format!(
+            "<span class=\"badge st-discarded\">{}</span>",
+            t("inactive")
+        ));
     }
     if let Some(b) = &r.origin_branch {
-        flags.push(format!("<span class=\"muted\">on {}</span>", esc(b)));
+        flags.push(format!(
+            "<span class=\"muted\">{}</span>",
+            tf("on {}", &[&esc(b)])
+        ));
     }
     let inactive = if r.active { "" } else { " inactive" };
     format!(
         "<article class=\"card rule{inactive}\"><header><strong>R{}</strong> {} \
-         <span class=\"muted\">updated {}</span></header><div class=\"body\">{}</div></article>",
+         <span class=\"muted\">{}</span></header><div class=\"body\">{}</div></article>",
         r.id,
         flags.join(" "),
-        esc(&render::time(&r.updated_at)),
+        tf("updated {}", &[&esc(&render::time(&r.updated_at))]),
         text(&r.text)
     )
 }
@@ -1513,27 +1740,39 @@ fn rule_card(r: &Rule) -> String {
 fn session_card(s: &Session) -> String {
     let pending = s.taken_over_at.is_none();
     let mut head = format!(
-        "<strong><a href=\"/session/{0}\">Session {0}</a></strong>",
-        s.id
+        "<strong><a href=\"/session/{}\">{}</a></strong>",
+        s.id,
+        tf("Session {}", &[&s.id])
     );
     match (&s.taken_over_at, s.taken_over_by) {
         (None, _) if s.ended_at.is_none() && s.summary.is_none() => {
-            head.push_str(" <span class=\"badge st-open\">open</span>")
+            let _ = write!(head, " <span class=\"badge st-open\">{}</span>", t("open"));
         }
-        (None, _) => head.push_str(" <span class=\"badge st-in_progress\">pending</span>"),
+        (None, _) => {
+            let _ = write!(
+                head,
+                " <span class=\"badge st-in_progress\">{}</span>",
+                t("pending")
+            );
+        }
         (Some(at), Some(by)) => {
             let _ = write!(
                 head,
-                " <span class=\"badge st-done\">taken over by <a href=\"#s-{by}\">session {by}</a> \
-                 {}</span>",
-                esc(&render::time(at))
+                " <span class=\"badge st-done\">{}</span>",
+                tf(
+                    "taken over by {} {}",
+                    &[
+                        &format!("<a href=\"#s-{by}\">{}</a>", tf("session {}", &[&by])),
+                        &esc(&render::time(at))
+                    ]
+                )
             );
         }
         (Some(at), None) => {
             let _ = write!(
                 head,
-                " <span class=\"badge st-done\">closed {}</span>",
-                esc(&render::time(at))
+                " <span class=\"badge st-done\">{}</span>",
+                tf("closed {}", &[&esc(&render::time(at))])
             );
         }
     }
@@ -1549,8 +1788,9 @@ fn session_card(s: &Session) -> String {
     if let Some(src) = render::handoff_source(s) {
         let _ = write!(
             head,
-            " <span class=\"badge st-auto\" title=\"{}\">automatic</span>",
-            esc(src)
+            " <span class=\"badge st-auto\" title=\"{}\">{}</span>",
+            esc(src),
+            t("automatic")
         );
     }
     if let Some(b) = &s.branch {
@@ -1569,10 +1809,20 @@ fn session_card(s: &Session) -> String {
         s.id
     );
     if let Some(sum) = &s.summary {
-        let _ = write!(out, "<h3>Done</h3><div class=\"body\">{}</div>", text(sum));
+        let _ = write!(
+            out,
+            "<h3>{}</h3><div class=\"body\">{}</div>",
+            t("Done"),
+            text(sum)
+        );
     }
     if let Some(n) = &s.next_step {
-        let _ = write!(out, "<h3>Next</h3><div class=\"body\">{}</div>", text(n));
+        let _ = write!(
+            out,
+            "<h3>{}</h3><div class=\"body\">{}</div>",
+            t("Next"),
+            text(n)
+        );
     }
     out.push_str("</article>");
     out
@@ -1586,9 +1836,10 @@ fn open_session_card(store: &Store, s: &Session) -> Res {
     let seen = s.activity_at.as_deref().unwrap_or(&s.started_at);
     let _ = write!(
         out,
-        "<h3>So far <span class=\"muted\">(nomd's draft, last seen {})</span></h3>\
+        "<h3>{} <span class=\"muted\">{}</span></h3>\
          <div class=\"body\">{}</div></article>",
-        esc(&render::time(seen)),
+        t("So far"),
+        tf("(nomd's draft, last seen {})", &[&esc(&render::time(seen))]),
         text(&d.summary())
     );
     Ok(out)
@@ -1599,13 +1850,16 @@ fn open_session_card(store: &Store, s: &Session) -> Res {
 fn open_sessions_section(store: &Store) -> Res {
     let open = store.open_sessions()?;
     let mut c = format!(
-        "<section><h2>Open sessions <span class=\"count\">{}</span></h2>\
-         <p class=\"note\">No handoff yet. One that ends without recording it gets an automatic \
-         handoff from this draft.</p>",
-        open.len()
+        "<section><h2>{} <span class=\"count\">{}</span></h2><p class=\"note\">{}</p>",
+        t("Open sessions"),
+        open.len(),
+        t(
+            "No handoff yet. One that ends without recording it gets an automatic \
+           handoff from this draft."
+        )
     );
     if open.is_empty() {
-        c.push_str("<p class=\"empty\">No open session.</p>");
+        let _ = write!(c, "<p class=\"empty\">{}</p>", t("No open session."));
     }
     for s in &open {
         c.push_str(&open_session_card(store, s)?);
@@ -1616,11 +1870,16 @@ fn open_sessions_section(store: &Store) -> Res {
 
 fn event_table(events: &[Event]) -> String {
     if events.is_empty() {
-        return "<p class=\"empty\">No events.</p>".to_owned();
+        return format!("<p class=\"empty\">{}</p>", t("No events."));
     }
-    let mut t = String::from(
-        "<table class=\"events\"><thead><tr><th>When</th><th>What</th><th>Change</th>\
-         <th>Session</th><th>Branch</th></tr></thead><tbody>",
+    let mut out = format!(
+        "<table class=\"events\"><thead><tr><th>{}</th><th>{}</th><th>{}</th>\
+         <th>{}</th><th>{}</th></tr></thead><tbody>",
+        t("When"),
+        t("What"),
+        t("Change"),
+        t("Session"),
+        t("Branch")
     );
     // Newest first, as a log is read.
     for e in events.iter().rev() {
@@ -1639,7 +1898,7 @@ fn event_table(events: &[Event]) -> String {
             None => format!("{} {}", esc(&e.target_type), esc(&e.action)),
         };
         let _ = write!(
-            t,
+            out,
             "<tr{reverted}><td class=\"when\">{}</td><td>{what}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
             esc(&render::time(&e.at)),
             change(e.old_value.as_deref(), e.new_value.as_deref()),
@@ -1647,8 +1906,8 @@ fn event_table(events: &[Event]) -> String {
             esc(e.branch.as_deref().unwrap_or(""))
         );
     }
-    t.push_str("</tbody></table>");
-    t
+    out.push_str("</tbody></table>");
+    out
 }
 
 fn change(old: Option<&str>, new: Option<&str>) -> String {
@@ -1657,7 +1916,7 @@ fn change(old: Option<&str>, new: Option<&str>) -> String {
     let side =
         |v: Option<&str>| v.map_or_else(|| "<span class=\"muted\">∅</span>".to_owned(), text);
     if long {
-        let mut s = String::from("<details><summary>long text changed</summary>");
+        let mut s = format!("<details><summary>{}</summary>", t("long text changed"));
         if let Some(o) = old {
             let _ = write!(s, "<div class=\"old body\">{}</div>", text(o));
         }
@@ -1705,16 +1964,21 @@ fn select<'a>(
     s
 }
 
-fn tag_link(t: &str) -> String {
+fn tag_link(tag: &str) -> String {
     format!(
         "<a class=\"tag\" href=\"/items?tag={}\">{}</a>",
-        encode(t),
-        esc(t)
+        encode(tag),
+        esc(tag)
     )
 }
 
 fn kind_badge(k: Kind) -> String {
-    format!("<span class=\"badge k-{k}\">{k}</span>")
+    format!("<span class=\"badge k-{k}\">{}</span>", kind_label(k))
+}
+
+/// The kind as shown; the value in URLs and forms stays `k.as_str()`.
+fn kind_label(k: Kind) -> &'static str {
+    t(k.as_str())
 }
 
 fn status_badge(s: Status) -> String {
@@ -1726,10 +1990,10 @@ fn status_badge(s: Status) -> String {
 }
 
 fn status_label(s: Status) -> &'static str {
-    match s {
+    t(match s {
         Status::InProgress => "in progress",
         s => s.as_str(),
-    }
+    })
 }
 
 fn checked(on: bool) -> &'static str {
@@ -2108,6 +2372,90 @@ mod tests {
     fn get(s: &Store, target: &str) -> Page {
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
         route(s, path, &Query::parse(query))
+    }
+
+    /// Every page in Portuguese (#94): no text of the page left without
+    /// a translation, links kept under /pt/, the way back to English.
+    #[test]
+    fn every_page_in_portuguese() {
+        let mut s = store();
+        // A bit of everything the pages show.
+        let blocked = s
+            .create_item(NewItem::new(Kind::Bug, "Waits for the vendor"))
+            .unwrap();
+        s.set_status(blocked, Status::Blocked, Some("the vendor"))
+            .unwrap();
+        s.set_status(1, Status::InProgress, None).unwrap();
+        s.link(2, LinkKind::Related, 1).unwrap();
+        s.link(blocked, LinkKind::Blocks, 1).unwrap();
+        s.claim(1, "session-9").unwrap();
+        s.create_rule("project", "Inactive one", false).unwrap();
+        s.set_rule_active(3, false).unwrap();
+        s.start_session(Some("ext-2")).unwrap();
+        s.set_context_via(Some("SessionStart startup".into()));
+        s.context_start(2500, &nomd_core::context::DEFAULT_COUNTER)
+            .unwrap();
+        s.context_prompt(
+            "fix #1 and the parser",
+            &[],
+            2000,
+            &nomd_core::context::DEFAULT_COUNTER,
+        )
+        .unwrap();
+        s.record_pull(2, "MCP show", "#2 decision").unwrap();
+        s.reset_context().unwrap();
+        s.context_start(2500, &nomd_core::context::DEFAULT_COUNTER)
+            .unwrap();
+        let sid = s.actor().session_id.unwrap();
+        for target in [
+            "/pt",
+            "/pt/rules?all=1",
+            "/pt/handoff",
+            "/pt/todo",
+            "/pt/items?closed=1&archived=1",
+            "/pt/items?kind=task",
+            "/pt/items?kind=bug",
+            "/pt/items?kind=debt",
+            "/pt/items?kind=decision",
+            "/pt/items?kind=note",
+            "/pt/items?q=parser",
+            "/pt/topics",
+            "/pt/sessions",
+            "/pt/session/1",
+            &format!("/pt/session/{sid}"),
+            "/pt/item/1",
+            "/pt/item/3",
+            "/pt/docs?open=1",
+            "/pt/nowhere",
+            "/pt/item/999",
+        ] {
+            let p = get(&s, target);
+            assert!(p.body.contains("<html lang=\"pt-BR\">"), "{target}");
+            // Only the language link leaves /pt/.
+            assert_eq!(
+                p.body.matches("href=\"/").count(),
+                p.body.matches("href=\"/pt/").count() + 1,
+                "{target}: a link out of /pt/"
+            );
+        }
+        assert_eq!(i18n::missing(), Vec::<String>::new());
+
+        let p = get(&s, "/pt/items?kind=task&closed=1");
+        assert!(p.body.contains("<a href=\"/pt/\">Início</a>"));
+        assert!(p.body.contains("action=\"/pt/items\""));
+        assert!(p.body.contains(
+            "<a class=\"lang\" href=\"/items?kind=task&amp;closed=1\" hreflang=\"en\" \
+             lang=\"en\">English</a>"
+        ));
+        // English is untouched, and links to the same page in Portuguese.
+        let p = get(&s, "/rules");
+        assert!(p.body.contains("<html lang=\"en\">") && p.body.contains(">Rules</a>"));
+        assert!(
+            p.body
+                .contains("<a class=\"lang\" href=\"/pt/rules\" hreflang=\"pt-BR\"")
+        );
+        assert!(get(&s, "/pt/").body.contains("<html lang=\"pt-BR\">"));
+        assert_eq!(get(&s, "/ptx").status, 404);
     }
 
     /// Table rows of an item list, by item id.
