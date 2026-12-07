@@ -41,6 +41,8 @@ pub struct Store {
     conn: Connection,
     actor: Actor,
     base_branch: Option<String>,
+    /// What brings the context built next (`injections.via`).
+    context_via: Option<String>,
 }
 
 /// Write access inside one transaction.
@@ -77,6 +79,7 @@ impl Store {
             conn,
             actor,
             base_branch,
+            context_via: None,
         })
     }
 
@@ -94,6 +97,17 @@ impl Store {
     pub fn set_location(&mut self, branch: Option<String>, worktree: Option<String>) {
         self.actor.branch = branch;
         self.actor.worktree = worktree;
+    }
+
+    /// Names what brings the context built from now on, recorded with each
+    /// injection (`injections.via`): the hook and its source, such as
+    /// `SessionStart startup` or `UserPromptSubmit`.
+    pub fn set_context_via(&mut self, via: Option<String>) {
+        self.context_via = via;
+    }
+
+    pub(crate) fn context_via(&self) -> Option<&str> {
+        self.context_via.as_deref()
     }
 
     /// Sets the session later events are recorded with (`None`: none).
@@ -161,6 +175,7 @@ impl Store {
             conn,
             actor,
             base_branch,
+            ..
         } = self;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if register_branch
@@ -1535,14 +1550,15 @@ impl Store {
     }
 
     /// Telemetry: the agent pulled an item it was not necessarily given
-    /// (a miss in [`crate::metrics`]). No-op without a session.
-    pub fn record_pull(&mut self, item_id: i64) -> Result<()> {
+    /// (a miss in [`crate::metrics`]). `via` is the tool or command that
+    /// read it (`MCP show`, `nomd show`). No-op without a session.
+    pub fn record_pull(&mut self, item_id: i64, via: &str) -> Result<()> {
         if let Some(sid) = self.actor.session_id {
             self.conn.execute(
-                "INSERT INTO injections(session_id, origin, target_type, target_id, epoch)
+                "INSERT INTO injections(session_id, origin, target_type, target_id, epoch, via)
                  VALUES (?1, 'pulled', 'item', ?2,
-                         (SELECT context_epoch FROM sessions WHERE id = ?1))",
-                params![sid, item_id],
+                         (SELECT context_epoch FROM sessions WHERE id = ?1), ?3)",
+                params![sid, item_id, via],
             )?;
         }
         Ok(())
@@ -1550,16 +1566,17 @@ impl Store {
 
     /// The session read these handoffs outside the start context (`todo`,
     /// `nomd handoff`): recording its own will take them over, as if they
-    /// had been injected. Telemetry; the metrics count items only.
-    /// No-op without a session.
-    pub fn record_handoffs_read(&mut self, ids: &[i64]) -> Result<()> {
+    /// had been injected. `via` is the tool or command that read them
+    /// (`MCP todo`, `nomd handoff`). Telemetry; the metrics count items
+    /// only. No-op without a session.
+    pub fn record_handoffs_read(&mut self, ids: &[i64], via: &str) -> Result<()> {
         if let Some(sid) = self.actor.session_id {
             for id in ids.iter().filter(|id| **id != sid) {
                 self.conn.execute(
-                    "INSERT INTO injections(session_id, origin, target_type, target_id, epoch)
+                    "INSERT INTO injections(session_id, origin, target_type, target_id, epoch, via)
                      VALUES (?1, 'pulled', 'session', ?2,
-                             (SELECT context_epoch FROM sessions WHERE id = ?1))",
-                    params![sid, id],
+                             (SELECT context_epoch FROM sessions WHERE id = ?1), ?3)",
+                    params![sid, id, via],
                 )?;
             }
         }

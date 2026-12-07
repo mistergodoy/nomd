@@ -505,7 +505,7 @@ impl Nomd {
                 out.push('\n');
             }
             // Read now: recording this session's handoff takes them over.
-            s.record_handoffs_read(&read)?;
+            s.record_handoffs_read(&read, "MCP todo")?;
             let open = s.open_sessions()?;
             if !open.is_empty() {
                 out.push_str("other open sessions:\n");
@@ -554,7 +554,7 @@ impl Nomd {
     fn show(&self, Parameters(p): Parameters<Show>) -> ToolResult {
         self.with(false, |s| {
             let detail = s.show(p.id)?;
-            s.record_pull(p.id)?;
+            s.record_pull(p.id, "MCP show")?;
             Ok(render::detail(&detail))
         })
     }

@@ -21,6 +21,7 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0009_handoff_commit.sql"),
     include_str!("../migrations/0010_image_refs.sql"),
     include_str!("../migrations/0011_todo_view.sql"),
+    include_str!("../migrations/0012_injection_via.sql"),
 ];
 
 /// Schema version this binary writes.

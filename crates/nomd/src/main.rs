@@ -529,7 +529,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Show { id } => {
             print!("{}", render::detail(&store.show(id)?));
             // Counts as a pull for the metrics, inside a session.
-            store.record_pull(id)?;
+            store.record_pull(id, "nomd show")?;
         }
         Command::Tag { id, add, remove } => {
             let mut changed = false;
@@ -712,7 +712,10 @@ fn run(cli: Cli) -> Result<()> {
                 print!("{}", render::handoff(s));
             }
             // Inside a session: recording its own takes these over.
-            store.record_handoffs_read(&pending.iter().map(|s| s.id).collect::<Vec<_>>())?;
+            store.record_handoffs_read(
+                &pending.iter().map(|s| s.id).collect::<Vec<_>>(),
+                "nomd handoff",
+            )?;
             let open = store.open_sessions()?;
             if !open.is_empty() {
                 println!("\nother open sessions (no handoff yet):");

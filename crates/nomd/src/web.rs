@@ -12,7 +12,7 @@
 //! | `/item/N` | — | the whole item and its event history (newest first; reverted ones struck through) |
 //! | `/topics` | — | topics with description, aliases and counts by status |
 //! | `/sessions` | `nomd stats` | every session that got context or wrote, newest first: tokens at start and by messages, items given and what became of them (hit, read, noise, miss), handoff by the agent or automatic |
-//! | `/session/N` | — | the session's handoff (or draft, if open), its numbers by signal, and the context history: every injection in order (start, message, pulled), with signals, score, tokens and outcome, and where a compaction started a new context window |
+//! | `/session/N` | — | the session's handoff (or draft, if open), its numbers by signal, and the context history: every injection in order, with what brought it (`SessionStart` and its source, `UserPromptSubmit` under the message, or `MCP show`, `nomd show`, `MCP todo`, `nomd handoff`), signals, score, tokens and outcome, and where a compaction started a new context window |
 //! | `/files/<name>` | — | an image attached to an item (`nomd attach`, see `nomd_core::images`); 404 for any name no item has |
 //!
 //! Item bodies are rendered from the Markdown agents already write in them
@@ -52,6 +52,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use nomd_core::context::GUIDE;
+use nomd_core::metrics::Injection;
 use nomd_core::topics::Topic;
 use nomd_core::{
     Error, Event, Item, ItemFilter, Kind, LinkKind, RefKind, Rule, Session, Status, Store, images,
@@ -1205,9 +1206,11 @@ fn session(store: &Store, id: i64) -> Res {
     let _ = write!(
         c,
         "<section><h2>Context history <span class=\"count\">{}</span></h2>\
-         <p class=\"note\">Every entry injected into this session, in order: at start, by a \
-         message, or pulled by the agent (<code>show</code>). An item is not given twice in one \
-         context window; after a compaction the window starts over.</p>",
+         <p class=\"note\">Every entry injected into this session, in order. How says what \
+         brought it: a hook (<code>SessionStart</code> with its source, <code>UserPromptSubmit</code> \
+         under the message it answered) or what the agent called (<code>MCP show</code>, \
+         <code>nomd show</code>, <code>MCP todo</code>, <code>nomd handoff</code>). An item is not \
+         given twice in one context window; after a compaction the window starts over.</p>",
         log.len()
     );
     if log.is_empty() {
@@ -1226,7 +1229,18 @@ fn session(store: &Store, id: i64) -> Res {
              <th>Outcome</th></tr></thead><tbody>",
         );
         let mut epoch = log[0].epoch;
+        let mut message: Option<&str> = None;
         for j in &log {
+            // The message a run of prompt entries answered, once above them.
+            let m = j.message.as_deref();
+            if let Some(text) = m.filter(|_| m != message) {
+                let _ = write!(
+                    c,
+                    "<tr class=\"message\"><td colspan=\"7\">Message: <q>{}</q></td></tr>",
+                    esc(text)
+                );
+            }
+            message = m;
             if j.epoch != epoch {
                 epoch = j.epoch;
                 let _ = write!(
@@ -1280,7 +1294,7 @@ fn session(store: &Store, id: i64) -> Res {
                 "<tr><td class=\"when\">{}</td><td>{}</td><td>{what}</td><td>{}</td>\
                  <td class=\"num\">{}</td><td class=\"num\">{}</td><td>{outcome}</td></tr>",
                 esc(&render::time(&j.at)),
-                esc(&j.origin),
+                how(j),
                 esc(&signals.join(", ")),
                 j.score.map_or_else(String::new, |s| format!("{s:.1}")),
                 j.tokens.map_or_else(String::new, |t| t.to_string()),
@@ -1290,6 +1304,26 @@ fn session(store: &Store, id: i64) -> Res {
     }
     c.push_str("</section>");
     Ok(layout(store, &format!("Session {id}"), "sessions", "", &c))
+}
+
+/// The How cell of the context history: what brought the entry. Entries
+/// recorded before nomd kept it get the hook, or the tools that could
+/// have pulled them, muted.
+fn how(j: &Injection) -> String {
+    if let Some(via) = &j.via {
+        return esc(via);
+    }
+    let guess = match (j.origin.as_str(), j.target_type.as_str()) {
+        ("start", _) => "SessionStart",
+        ("prompt", _) => "UserPromptSubmit",
+        ("pulled", "session") => "MCP todo or nomd handoff",
+        ("pulled", _) => "MCP show or nomd show",
+        (other, _) => other,
+    };
+    format!(
+        "<span class=\"muted\" title=\"recorded before nomd kept the exact source\">{}</span>",
+        esc(guess)
+    )
 }
 
 // ---------------------------------------------------------------- fragments
@@ -1987,6 +2021,7 @@ tr.closed td{opacity:.65}tr.reverted td{text-decoration:line-through;opacity:.6}
 .md img,figure img{max-width:100%;height:auto;border:1px solid var(--line);border-radius:6px}
 figure{margin:.5rem 0}figcaption{font-size:.8rem;color:var(--muted)}
 tr.reset td{background:var(--soft);color:var(--muted);font-size:.85rem}
+tr.message td{color:var(--muted);font-size:.85rem;padding-top:.6rem}
 .oc-hit{background:#e2f5e6;color:#1e6b31;border-color:#b9e3c3}.oc-read{background:#e7f0ff;color:#1d4fae;border-color:#c7dafc}.oc-noise{color:var(--muted)}.oc-miss{background:#ffe3e3;color:#a11d1d;border-color:#f5bcbc}
 table.signals{width:auto;margin-top:.5rem}
 main>.md{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:.75rem 1rem}
@@ -2176,7 +2211,7 @@ mod tests {
         s.context_prompt("look at #1", &[], 2000, &DEFAULT_COUNTER)
             .unwrap();
         s.set_status(1, Status::InProgress, None).unwrap();
-        s.record_pull(2).unwrap();
+        s.record_pull(2, "MCP show").unwrap();
 
         let list = get(&s, "/sessions");
         assert_eq!(list.status, 200);
@@ -2201,6 +2236,15 @@ mod tests {
         assert!(p.body.contains("cited"));
         assert!(p.body.contains("oc-hit"));
         assert!(p.body.contains("oc-miss"), "#2 pulled before given");
+        // How: the message above what it brought, the tool that pulled,
+        // and a muted guess where the source was not recorded.
+        assert!(p.body.contains("Message: <q>look at #1</q>"), "{}", p.body);
+        assert!(p.body.contains("<td>MCP show</td>"), "{}", p.body);
+        assert!(
+            p.body.contains("exact source\">SessionStart</span>"),
+            "{}",
+            p.body
+        );
         assert!(p.body.contains("Missed</dt><dd><a href=\"/item/2\">#2</a>"));
 
         assert_eq!(get(&s, "/session/999").status, 404);

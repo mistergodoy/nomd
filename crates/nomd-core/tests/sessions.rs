@@ -59,7 +59,7 @@ fn handoff_is_the_latest_session_with_a_summary() {
 fn pulls_are_recorded_only_with_a_session() {
     let mut s = store();
     let id = s.create_item(NewItem::new(Kind::Note, "n")).unwrap();
-    s.record_pull(id).unwrap();
+    s.record_pull(id, "MCP show").unwrap();
     let count = |s: &Store| -> i64 {
         s.connection()
             .query_row(
@@ -71,7 +71,7 @@ fn pulls_are_recorded_only_with_a_session() {
     };
     assert_eq!(count(&s), 0);
     s.ensure_session().unwrap();
-    s.record_pull(id).unwrap();
+    s.record_pull(id, "MCP show").unwrap();
     assert_eq!(count(&s), 1);
 }
 

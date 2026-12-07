@@ -100,7 +100,8 @@ impl Store {
     /// history the web page shows.
     pub fn injection_log(&self, id: i64) -> Result<Vec<Injection>> {
         let mut stmt = self.connection().prepare(
-            "SELECT id, origin, target_type, target_id, score, tokens, at, epoch, signals
+            "SELECT id, origin, target_type, target_id, score, tokens, at, epoch, signals,
+                    via, message
                FROM injections WHERE session_id = ?1 ORDER BY id",
         )?;
         let rows = stmt
@@ -120,6 +121,8 @@ impl Store {
                         .split(',')
                         .filter_map(Signal::parse)
                         .collect(),
+                    via: r.get(9)?,
+                    message: r.get(10)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -143,6 +146,13 @@ pub struct Injection {
     /// injected (compaction), and everything may come again.
     pub epoch: i64,
     pub signals: Vec<Signal>,
+    /// What exactly brought it: the hook and its source (`SessionStart
+    /// startup`, `UserPromptSubmit`) or the tool or command the agent used
+    /// (`MCP show`, `nomd show`, `MCP todo`, `nomd handoff`). `None` in
+    /// entries recorded before nomd kept it.
+    pub via: Option<String>,
+    /// For a message's entries: the start of that message.
+    pub message: Option<String>,
 }
 
 /// What became of one given item in a session.

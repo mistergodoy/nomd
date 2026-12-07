@@ -33,8 +33,8 @@ fn hits_reads_noise_and_misses() {
         },
     )
     .unwrap();
-    s.record_pull(read).unwrap();
-    s.record_pull(pulled).unwrap();
+    s.record_pull(read, "MCP show").unwrap();
+    s.record_pull(pulled, "MCP show").unwrap();
     s.set_status(changed, Status::InProgress, None).unwrap();
     s.create_item(NewItem::new(Kind::Note, "created here: not a miss"))
         .unwrap();

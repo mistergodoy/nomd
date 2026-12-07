@@ -146,6 +146,10 @@ fn handle(event: Event, db: Option<PathBuf>) -> Result<Option<String>> {
             let compact = input.source.as_deref() == Some("compact");
             let again = store.attach_session(session)?.is_some() && !compact;
             store.start_session(Some(session))?;
+            store.set_context_via(Some(match input.source.as_deref() {
+                Some(s) => format!("SessionStart {s}"),
+                None => "SessionStart".to_owned(),
+            }));
             if compact {
                 store.reset_context()?;
             }
@@ -176,6 +180,7 @@ fn handle(event: Event, db: Option<PathBuf>) -> Result<Option<String>> {
         }
         Event::Prompt => {
             store.start_session(Some(session))?;
+            store.set_context_via(Some("UserPromptSubmit".to_owned()));
             let prompt = input.prompt.unwrap_or_default();
             note(&mut store, Some(&prompt))?;
             let changed = git::changed_files(&cwd);

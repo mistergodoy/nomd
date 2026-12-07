@@ -132,6 +132,8 @@ const IN_PROGRESS: f64 = 0.5;
 const THRESHOLD: f64 = 2.0;
 
 const MAX_TERMS: usize = 48;
+/// How much of the message is kept with its injections (`injections.message`).
+const MESSAGE_CHARS: usize = 120;
 const TEXT_CANDIDATES: usize = 30;
 const BODY_CHARS: usize = 600;
 const INDEX_MAX: usize = 12;
@@ -303,6 +305,10 @@ struct Builder<'a> {
     conn: &'a Connection,
     counter: &'a dyn TokenCounter,
     origin: &'static str,
+    /// What brings this context ([`Store::set_context_via`]).
+    via: Option<String>,
+    /// The start of the message, for a prompt.
+    message: Option<String>,
     session: Option<(i64, i64)>,
     /// When the session's context epoch last advanced.
     reset_at: Option<String>,
@@ -342,6 +348,8 @@ impl<'a> Builder<'a> {
             conn: store.connection(),
             counter,
             origin,
+            via: store.context_via().map(str::to_owned),
+            message: None,
             session,
             reset_at,
             budget,
@@ -475,8 +483,8 @@ impl<'a> Builder<'a> {
             {
                 let mut stmt = tx.prepare(
                     "INSERT INTO injections(session_id, origin, target_type, target_id,
-                                            score, tokens, epoch, signals)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                                            score, tokens, epoch, signals, via, message)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 )?;
                 for (target, score, cost, signals) in &self.records {
                     let (kind, id) = target.parts();
@@ -488,7 +496,9 @@ impl<'a> Builder<'a> {
                         score,
                         *cost as i64,
                         epoch,
-                        signals
+                        signals,
+                        self.via,
+                        self.message
                     ])?;
                 }
             }
@@ -852,6 +862,7 @@ impl Store {
         }
 
         let mut b = Builder::new(self, counter, "prompt", budget)?;
+        b.message = Some(crate::draft::cut(prompt, MESSAGE_CHARS));
 
         // ---- relevance judge: entries only weak signals brought, that
         // would enter and the session has not been given yet.

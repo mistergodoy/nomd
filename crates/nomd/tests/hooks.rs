@@ -238,6 +238,30 @@ fn session_lifecycle() {
     let s = mcp.get_session(sid).unwrap().unwrap();
     assert!(s.ended_at.is_some());
     assert_eq!(mcp.get_item(id).unwrap().claimed_by, None, "claim released");
+
+    // Each entry says what brought it: the hook with its source, and the
+    // message a prompt entry answered.
+    let via: Vec<(String, Option<String>)> = mcp
+        .connection()
+        .prepare("SELECT via, message FROM injections WHERE session_id = ?1 ORDER BY id")
+        .unwrap()
+        .query_map([sid], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let first = |v: &str| via.iter().find(|(w, _)| w == v).cloned();
+    assert_eq!(
+        first("SessionStart startup"),
+        Some(("SessionStart startup".into(), None)),
+        "{via:?}"
+    );
+    assert_eq!(
+        first("UserPromptSubmit"),
+        Some(("UserPromptSubmit".into(), Some("look at #1".into()))),
+        "{via:?}"
+    );
+    assert!(first("SessionStart resume").is_some(), "{via:?}");
+    assert!(first("SessionStart compact").is_some(), "{via:?}");
 }
 
 #[test]
@@ -388,14 +412,18 @@ fn cli_run_by_the_agent_belongs_to_its_session() {
         (creator(1), creator(2), creator(3)),
         (None, Some(sid), None)
     );
-    let recorded: Vec<(String, i64)> = conn
-        .prepare("SELECT origin, target_id FROM injections WHERE session_id = ?1")
+    let recorded: Vec<(String, i64, String)> = conn
+        .prepare("SELECT origin, target_id, via FROM injections WHERE session_id = ?1")
         .unwrap()
-        .query_map([sid], |r| Ok((r.get(0)?, r.get(1)?)))
+        .query_map([sid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    assert_eq!(recorded, [("pulled".to_owned(), 1)], "show is a pull");
+    assert_eq!(
+        recorded,
+        [("pulled".to_owned(), 1, "nomd show".to_owned())],
+        "show is a pull"
+    );
 
     // The agent wrote through the CLI: Stop asks for the handoff.
     let stop = hook(d, &db, "stop", input.clone());
