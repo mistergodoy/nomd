@@ -22,8 +22,12 @@ impl Client {
     /// Started by Claude Code: its session id in the environment.
     fn spawn_as(db: &Path, session: Option<&str>) -> Self {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_nomd"));
+        // The user's own ~/.claude settings stay out of the test.
+        let home = db.parent().unwrap();
         cmd.env_remove("CLAUDE_CODE_SESSION_ID")
-            .env("NOMD_JUDGE", "off");
+            .env("NOMD_JUDGE", "off")
+            .env("USERPROFILE", home)
+            .env("HOME", home);
         if let Some(s) = session {
             cmd.env("CLAUDE_CODE_SESSION_ID", s);
         }
@@ -228,10 +232,7 @@ fn full_agent_flow_over_stdio() {
                "description": "Command line flags, exit codes and terminal output"}),
     );
     assert!(
-        created.starts_with(
-            "created topic cli
-note: the semantic check did not run"
-        ),
+        created.starts_with("created topic cli\nnote: the semantic check did not run"),
         "{created}"
     );
     assert_eq!(
@@ -442,6 +443,95 @@ fn ids_sent_as_text_are_accepted() {
     let err = c.refused("show", json!({"id": "two"}));
     assert!(err.contains("expected an item id"), "{err}");
     c.close();
+}
+
+/// With nomd's SessionStart hook installed, the guide comes with the start
+/// context: the server's instructions only point to it (#82).
+#[test]
+fn instructions_point_to_the_guide_when_the_start_hook_brings_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    drop(Store::open(&db, Actor::default()).unwrap());
+    std::fs::create_dir_all(dir.path().join(".claude")).unwrap();
+    std::fs::write(
+        dir.path().join(".claude").join("settings.local.json"),
+        r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"nomd hook session-start"}]}]}}"#,
+    )
+    .unwrap();
+
+    let mut c = Client::spawn(&db);
+    let init = c.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "nomd-test", "version": "0"}
+        }),
+    );
+    let text = init["result"]["instructions"].as_str().unwrap();
+    assert!(text.contains("opens every session"), "{init}");
+    assert!(!text.contains("record_session"), "the guide itself: {init}");
+    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    c.close();
+}
+
+/// `ready` right after the start context (#80): the brief and the handoffs
+/// the hook injected are not sent again, and are not recorded as read.
+#[test]
+fn ready_does_not_repeat_the_start_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let mut s = Store::open(&db, Actor::default()).unwrap();
+    s.set_brief("A parser for config files. Rust.").unwrap();
+    s.start_session(Some("cc-old")).unwrap();
+    s.record_session("did the parser", "write the hooks")
+        .unwrap();
+    let old = s.actor().session_id.unwrap();
+    s.end_session(None).unwrap();
+    // As the SessionStart hook does: the start context, recorded.
+    let new = s.start_session(Some("cc-new")).unwrap();
+    let start = s
+        .context_start(
+            nomd_core::context::START_BUDGET,
+            &nomd_core::context::DEFAULT_COUNTER,
+        )
+        .unwrap();
+    assert!(
+        start.text.contains("next: write the hooks"),
+        "{}",
+        start.text
+    );
+    drop(s);
+
+    let mut c = Client::spawn_as(&db, Some("cc-new"));
+    c.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "nomd-test", "version": "0"}
+        }),
+    );
+    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let ready = c.ok("ready", json!({}));
+    assert!(!ready.contains("A parser for config files"), "{ready}");
+    assert!(!ready.contains("write the hooks"), "{ready}");
+    assert!(
+        ready.contains(&format!("session {old}: already in this conversation")),
+        "{ready}"
+    );
+    c.close();
+
+    let s = Store::open(&db, Actor::default()).unwrap();
+    let pulled: i64 = s
+        .connection()
+        .query_row(
+            "SELECT count(*) FROM injections WHERE session_id = ?1 AND origin = 'pulled'",
+            [new],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(pulled, 0);
 }
 
 #[test]

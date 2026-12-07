@@ -2,7 +2,9 @@
 //!
 //! - `session-start`: opens (or resumes) the session under Claude Code's
 //!   `session_id` and injects the start context; after a compaction the
-//!   deduplication starts over.
+//!   deduplication starts over. A resume of a session that already started
+//!   keeps its conversation, so it gets only what is new
+//!   (`Store::context_resume`).
 //! - `prompt` (UserPromptSubmit): injects what the message points at. A
 //!   broken database blocks the message (exit 2) instead of letting the
 //!   agent work without its memory.
@@ -139,31 +141,30 @@ fn handle(event: Event, db: Option<PathBuf>) -> Result<Option<String>> {
 
     match event {
         Event::SessionStart => {
+            // The session started before and its conversation was not
+            // compacted (a resume): the first start is still in it.
+            let compact = input.source.as_deref() == Some("compact");
+            let again = store.attach_session(session)?.is_some() && !compact;
             store.start_session(Some(session))?;
-            if input.source.as_deref() == Some("compact") {
+            if compact {
                 store.reset_context()?;
             }
             note(&mut store, None)?;
             // First: it closes dead sessions, whose drafts become handoffs
             // this start then shows.
             let notes = maintenance(&mut store, &cwd);
-            let mut text = store.context_start(START_BUDGET, &DEFAULT_COUNTER)?.text;
+            let mut text = if again {
+                store.context_resume(START_BUDGET, &DEFAULT_COUNTER)?.text
+            } else {
+                store.context_start(START_BUDGET, &DEFAULT_COUNTER)?.text
+            };
             if !notes.is_empty() {
                 if text.is_empty() {
-                    text.push_str(
-                        "nomd:
-",
-                    );
+                    text.push_str("nomd:\n");
                 }
-                text.push_str(
-                    "## needs attention (nomd verify)
-",
-                );
+                text.push_str("## needs attention (nomd verify)\n");
                 for n in notes {
-                    text.push_str(&format!(
-                        "- {n}
-"
-                    ));
+                    text.push_str(&format!("- {n}\n"));
                 }
             }
             // Sessions that ended without a handoff and were never
@@ -299,6 +300,39 @@ conversation (/clear) or stop, and what is not recorded is lost.
    handoff is recorded and they can run /clear.
 ";
 
+/// Whether a hook group list (`hooks.<Event>`) runs `command`.
+fn has_command(groups: &[serde_json::Value], command: &str) -> bool {
+    groups.iter().any(|g| {
+        g["hooks"].as_array().is_some_and(|hs| {
+            hs.iter()
+                .any(|h| h["command"].as_str().is_some_and(|c| c.trim() == command))
+        })
+    })
+}
+
+/// Whether Claude Code runs nomd's SessionStart hook for the worktree at
+/// `root`: in its `.claude/settings.local.json` or `.claude/settings.json`
+/// (where `init --hooks` writes), or in the user's `~/.claude/settings.json`.
+/// The MCP server then leaves the guide to the start context (#82).
+pub fn start_hook_installed(root: &Path) -> bool {
+    let command = format!("nomd hook {}", Event::SessionStart.arg());
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from);
+    let files = [
+        Some(root.join(".claude").join("settings.local.json")),
+        Some(root.join(".claude").join("settings.json")),
+        home.map(|h| h.join(".claude").join("settings.json")),
+    ];
+    files.into_iter().flatten().any(|f| {
+        std::fs::read_to_string(&f)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|v| v["hooks"][Event::SessionStart.name()].as_array().cloned())
+            .is_some_and(|groups| has_command(&groups, &command))
+    })
+}
+
 /// Hook settings for Claude Code, merged into the JSON object `settings`.
 /// Existing nomd hooks are left alone; other hooks are kept. Returns how
 /// many events were added.
@@ -319,13 +353,7 @@ pub fn install(settings: &mut serde_json::Value) -> Result<usize> {
             .or_insert_with(|| json!([]))
             .as_array_mut()
             .with_context(|| format!("hooks.{} is not a JSON array", event.name()))?;
-        let present = groups.iter().any(|g| {
-            g["hooks"].as_array().is_some_and(|hs| {
-                hs.iter()
-                    .any(|h| h["command"].as_str().is_some_and(|c| c.trim() == command))
-            })
-        });
-        if !present {
+        if !has_command(groups, &command) {
             groups.push(json!({
                 "hooks": [{ "type": "command", "command": command, "timeout": 30 }]
             }));

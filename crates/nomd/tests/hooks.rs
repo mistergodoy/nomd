@@ -149,6 +149,7 @@ fn session_lifecycle() {
         &db,
         &["add", "Parser drops BOM", "--body", "seen on Windows files"],
     );
+    ok(d, &db, &["brief", "--set", "A parser for config files."]);
     let cwd = d.to_str().unwrap();
     let input = |extra: Value| {
         let mut v = json!({"session_id": "claude-1", "cwd": cwd});
@@ -161,6 +162,10 @@ fn session_lifecycle() {
     let start = hook(d, &db, "session-start", input(json!({"source": "startup"})));
     assert_eq!(start["hookSpecificOutput"]["hookEventName"], "SessionStart");
     assert!(context(&start).contains("Answer in Portuguese"), "{start}");
+    assert!(
+        context(&start).contains("A parser for config files"),
+        "{start}"
+    );
 
     let p = hook(d, &db, "prompt", input(json!({"prompt": "look at #1"})));
     assert_eq!(p["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit");
@@ -173,6 +178,24 @@ fn session_lifecycle() {
         hook(d, &db, "prompt", input(json!({"prompt": "look at #1"}))),
         Value::Null,
         "nothing new"
+    );
+
+    // A resume keeps the conversation (#83): the guide, the brief and what
+    // was given are not sent again; a rule added since is.
+    assert_eq!(
+        hook(d, &db, "session-start", input(json!({"source": "resume"}))),
+        Value::Null,
+        "resume: nothing new"
+    );
+    ok(d, &db, &["rule", "add", "Keep commits small", "--always"]);
+    let resumed = hook(d, &db, "session-start", input(json!({"source": "resume"})));
+    let r = context(&resumed);
+    assert!(r.contains("Keep commits small"), "{resumed}");
+    assert!(
+        !r.contains("Answer in Portuguese")
+            && !r.contains("A parser for config files")
+            && !r.contains("memory lives in the nomd database"),
+        "{resumed}"
     );
 
     // Nothing written yet: Stop lets the agent stop.
@@ -200,6 +223,10 @@ fn session_lifecycle() {
     // After a compaction the start context comes back in full.
     let again = hook(d, &db, "session-start", input(json!({"source": "compact"})));
     assert!(context(&again).contains("Answer in Portuguese"), "{again}");
+    assert!(
+        context(&again).contains("A parser for config files"),
+        "{again}"
+    );
 
     hook(
         d,

@@ -27,6 +27,8 @@ use serde::Deserialize;
 #[derive(Clone)]
 pub struct Nomd {
     state: Arc<Mutex<State>>,
+    /// The guide, or a pointer to it when the SessionStart hook brings it.
+    instructions: &'static str,
 }
 
 struct State {
@@ -48,8 +50,15 @@ fn parse_all<T: FromStr<Err = nomd_core::Error>>(items: &[String]) -> Result<Vec
 
 impl Nomd {
     pub fn new(store: Store, cwd: PathBuf) -> Self {
+        let root = nomd_core::git::info(&cwd).map_or_else(|| cwd.clone(), |g| g.toplevel);
+        let instructions = if crate::hook::start_hook_installed(&root) {
+            nomd_core::context::GUIDE_POINTER
+        } else {
+            nomd_core::context::GUIDE
+        };
         Self {
             state: Arc::new(Mutex::new(State { store, cwd })),
+            instructions,
         }
     }
 
@@ -89,10 +98,7 @@ impl Nomd {
 /// A result line plus, when the semantic check did not run, why.
 fn with_note(text: String, note: Option<String>) -> String {
     match note {
-        Some(n) => format!(
-            "{text}
-note: {n}"
-        ),
+        Some(n) => format!("{text}\nnote: {n}"),
         None => text,
     }
 }
@@ -472,21 +478,34 @@ impl Nomd {
     fn ready(&self) -> ToolResult {
         self.with(false, |s| {
             let mut out = String::new();
+            // What the start context already put in this conversation is
+            // not sent again: one line stands for it.
+            let started = s.start_context_given()?;
             if let Some(brief) = s.brief()? {
-                out.push_str("project:\n");
-                out.push_str(&brief);
-                out.push_str("\n\n");
+                if started {
+                    out.push_str("project: the brief given at the start of this session\n\n");
+                } else {
+                    out.push_str("project:\n");
+                    out.push_str(&brief);
+                    out.push_str("\n\n");
+                }
             }
             let pending = s.pending_handoffs()?;
+            let mut read = Vec::new();
             if !pending.is_empty() {
                 out.push_str("pending handoffs:\n");
                 for h in &pending {
-                    out.push_str(&render::handoff(h));
+                    if s.handoff_given(h.id)? {
+                        out.push_str(&format!("session {}: already in this conversation\n", h.id));
+                    } else {
+                        out.push_str(&render::handoff(h));
+                        read.push(h.id);
+                    }
                 }
                 out.push('\n');
             }
             // Read now: recording this session's handoff takes them over.
-            s.record_handoffs_read(&pending.iter().map(|h| h.id).collect::<Vec<_>>())?;
+            s.record_handoffs_read(&read)?;
             let open = s.open_sessions()?;
             if !open.is_empty() {
                 out.push_str("other open sessions:\n");
@@ -651,8 +670,9 @@ impl Nomd {
     }
 }
 
-// The instructions are the guide that also opens every session; the
-// macro takes a literal only, so get_info is written here.
+// The instructions are the guide that also opens every session, or a
+// pointer to it when the SessionStart hook brings it; the macro takes a
+// literal only, so get_info is written here.
 #[tool_handler]
 impl ServerHandler for Nomd {
     fn get_info(&self) -> rmcp::model::ServerConfig {
@@ -665,7 +685,7 @@ impl ServerHandler for Nomd {
             "nomd",
             env!("CARGO_PKG_VERSION"),
         ))
-        .with_instructions(nomd_core::context::GUIDE.to_string())
+        .with_instructions(self.instructions.to_string())
     }
 }
 

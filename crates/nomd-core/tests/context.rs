@@ -197,12 +197,26 @@ fn prompt_dedupes_until_the_item_changes_or_context_resets() {
     let mut s = store();
     let id = item(&mut s, Kind::Task, "Budget overflow index", None, &[]);
     // Created before the session: not by it.
-    s.ensure_session().unwrap();
+    s.start_session(Some("a")).unwrap();
     let q = format!("#{id}");
     assert!(prompt(&s, &q).contains("Budget overflow"));
     assert_eq!(prompt(&s, &q), "", "already injected");
 
+    // Changed by this session alone (#81): the agent made the change.
     age_injections(&s);
+    s.claim(id, "session-1").unwrap();
+    s.update_item(
+        id,
+        ItemPatch {
+            body: Some(Some("my own body".into())),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(prompt(&s, &q), "", "own change: not again");
+
+    // Changed by another session: injected again, then deduped.
+    s.start_session(Some("b")).unwrap();
     s.update_item(
         id,
         ItemPatch {
@@ -211,6 +225,7 @@ fn prompt_dedupes_until_the_item_changes_or_context_resets() {
         },
     )
     .unwrap();
+    s.start_session(Some("a")).unwrap();
     assert!(
         prompt(&s, &q).contains("now with a body"),
         "changed: injected again"

@@ -10,6 +10,11 @@
 //! ready P0/P1 items (one line each) and the count of the other ready
 //! items. The guide, the brief and the ready lines are the same in every
 //! session or only an index, so they are not recorded in `injections`.
+//! A resume in the same epoch (`Store::context_resume`) brings only the
+//! recorded parts not given yet: the conversation still has the rest.
+//! The MCP tool `ready` does not send again what this put in the
+//! conversation (`Store::start_context_given`, `Store::handoff_given`):
+//! a handoff left out for the budget still comes in full there.
 //!
 //! # Each prompt (`Store::context_prompt`, `PROMPT_BUDGET`)
 //!
@@ -49,7 +54,9 @@
 //! `sessions.context_epoch` starts at 0 and advances when the conversation
 //! loses what was injected (a compaction). Nothing already in `injections`
 //! for this session and epoch is injected again, unless the item or rule
-//! changed since (`updated_at`). What the agent pulled with `show` counts as
+//! changed since (`updated_at`) by another session or outside any: a
+//! change this session made itself (an update, a claim, a tag) is already
+//! in its conversation. What the agent pulled with `show` counts as
 //! seen. An item the session itself created in the current epoch, with no
 //! change from another session since, is not injected into it; a later
 //! compaction (`sessions.context_reset_at`) brings it back.
@@ -266,20 +273,31 @@ impl<'a> Builder<'a> {
         })
     }
 
-    /// Whether this session already got `target` in the current epoch, at
-    /// or after `changed_at` (its last change, when it has one), or wrote
-    /// it itself ([`Builder::created_here`]).
+    /// Whether this session already got `target` in the current epoch and
+    /// it has not changed since (`changed_at`, its last change, when it has
+    /// one), or wrote it itself ([`Builder::created_here`]). A change made
+    /// by this session alone does not count: the agent made it, so the
+    /// conversation has it (an update, a claim, a tag).
     fn already(&self, target: Target, changed_at: Option<&str>) -> Result<bool> {
         let Some((session, epoch)) = self.session else {
             return Ok(false);
         };
         let (kind, id) = target.parts();
+        // Events that change the target: its own (not its creation, which
+        // came before any injection), and for an item its tags and refs
+        // (`id:…`), which also move its `updated_at`.
         let given: bool = self.conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM injections
-                             WHERE session_id = ?1 AND epoch = ?2
-                               AND target_type = ?3 AND target_id = ?4
-                               AND (?5 IS NULL OR at >= ?5))",
-            params![session, epoch, kind, id, changed_at],
+            "SELECT EXISTS (SELECT 1 FROM injections i
+                             WHERE i.session_id = ?1 AND i.epoch = ?2
+                               AND i.target_type = ?3 AND i.target_id = ?4
+                               AND (?5 IS NULL OR i.at >= ?5 OR NOT EXISTS (
+                                    SELECT 1 FROM events e
+                                     WHERE e.at > i.at AND e.session_id IS NOT ?1
+                                       AND ((e.target_type = ?3 AND e.target_id = ?6 AND e.action <> 'create')
+                                         OR (?3 = 'item'
+                                             AND e.target_type IN ('tag', 'ref')
+                                             AND e.target_id LIKE ?6 || ':%')))))",
+            params![session, epoch, kind, id, changed_at, id.to_string()],
             |r| r.get(0),
         )?;
         Ok(given || (matches!(target, Target::Item(_)) && self.created_here(session, id)?))
@@ -402,9 +420,18 @@ impl<'a> Builder<'a> {
     }
 }
 
+/// The MCP server's instructions when nomd's SessionStart hook is
+/// installed: that hook already opens the session with [`GUIDE`], and
+/// Claude Code would put both in the conversation (#82).
+pub const GUIDE_POINTER: &str = "\
+nomd: this project's memory (brief, rules, tasks, bugs, decisions, notes, handoffs) lives in \
+the nomd database. Its usage guide opens every session, in the context the nomd hooks inject; \
+follow it. If that context is missing, call ready.";
+
 /// How to work with nomd: opens every session (SessionStart hook) and is
-/// the MCP server's instructions. One text in the binary, so it follows
-/// each nomd version in every project instead of aging in a database.
+/// the MCP server's instructions when that hook is not installed. One text
+/// in the binary, so it follows each nomd version in every project instead
+/// of aging in a database.
 pub const GUIDE: &str = "\
 nomd: this project's memory lives in the nomd database, not in markdown files: the project \
 brief, rules (what CLAUDE.md/AGENTS.md held), tasks, bugs, tech debt, decisions, notes and \
@@ -422,6 +449,8 @@ work also go in as tasks. A session that ends without one gets an automatic hand
 so): a lead to check, not a record.";
 
 const START_PREAMBLE: &str = GUIDE;
+
+const RESUME_PREAMBLE: &str = "nomd: new in the project database since this conversation's start:";
 
 const PROMPT_PREAMBLE: &str = "nomd: from the project database, relevant to this message:";
 
@@ -442,12 +471,62 @@ fn item_block(i: &Item) -> String {
 }
 
 impl Store {
+    /// Whether the actor's session got the start context (the brief
+    /// included) in its current epoch: a session opened by the SessionStart
+    /// hook (it has Claude Code's id), which injects it at every epoch's
+    /// start (startup, resume, clear, compaction). `ready` leaves out what
+    /// the conversation already has.
+    pub fn start_context_given(&self) -> Result<bool> {
+        let Some(id) = self.actor().session_id else {
+            return Ok(false);
+        };
+        Ok(self.connection().query_row(
+            "SELECT EXISTS (SELECT 1 FROM sessions WHERE id = ?1 AND external_id IS NOT NULL)",
+            [id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Whether the actor's session already has the handoff of session `id`
+    /// in its current epoch: injected at the start or read in full since.
+    pub fn handoff_given(&self, id: i64) -> Result<bool> {
+        let Some(session) = self.actor().session_id else {
+            return Ok(false);
+        };
+        Ok(self.connection().query_row(
+            "SELECT EXISTS (SELECT 1 FROM injections
+                             WHERE session_id = ?1 AND target_type = 'session'
+                               AND target_id = ?2
+                               AND epoch = (SELECT context_epoch FROM sessions WHERE id = ?1))",
+            params![session, id],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Context for the start of a session (SessionStart hook).
     pub fn context_start(&self, budget: usize, counter: &dyn TokenCounter) -> Result<Context> {
+        self.start_context(true, budget, counter)
+    }
+
+    /// Context for a session that starts again in the same epoch (a
+    /// resume): its conversation still has the first start, so only what
+    /// is recorded and new comes (rules, handoffs, items in progress), not
+    /// the guide, the brief, the open sessions or the ready lines. Empty
+    /// when nothing is new.
+    pub fn context_resume(&self, budget: usize, counter: &dyn TokenCounter) -> Result<Context> {
+        self.start_context(false, budget, counter)
+    }
+
+    fn start_context(
+        &self,
+        full: bool,
+        budget: usize,
+        counter: &dyn TokenCounter,
+    ) -> Result<Context> {
         let mut b = Builder::new(self, counter, "start", budget)?;
 
         // Not recorded: it is the same every session (like the guide).
-        if let Some(brief) = self.brief()? {
+        if full && let Some(brief) = self.brief()? {
             b.section("project");
             b.push(&brief, None, 0.0, &BTreeSet::new());
         }
@@ -488,10 +567,12 @@ impl Store {
 
         // Sessions running in parallel (or dead before SessionEnd): one
         // line each, not recorded; their work is not handed over yet.
-        b.section("other open sessions");
-        for s in self.open_sessions()? {
-            let d = self.draft(s.id)?;
-            b.push(&render::open_session(&s, &d), None, 0.0, &BTreeSet::new());
+        if full {
+            b.section("other open sessions");
+            for s in self.open_sessions()? {
+                let d = self.draft(s.id)?;
+                b.push(&render::open_session(&s, &d), None, 0.0, &BTreeSet::new());
+            }
         }
 
         b.section("in progress");
@@ -512,6 +593,10 @@ impl Store {
             ) {
                 b.index(render::item_line(i));
             }
+        }
+
+        if !full {
+            return b.finish(RESUME_PREAMBLE, false);
         }
 
         // Ready items are listed as an index (one line each, not recorded):
