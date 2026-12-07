@@ -274,6 +274,49 @@ fn what_the_session_created_is_not_given_back_to_it() {
 }
 
 #[test]
+fn a_rule_the_session_wrote_is_not_given_back_to_it() {
+    let mut s = store();
+    s.start_session(Some("a")).unwrap();
+    let r = s
+        .create_rule("project", "Commit without asking once CI is green", true)
+        .unwrap();
+    let t = prompt(&s, "next step");
+    assert!(
+        !t.contains("Commit without asking"),
+        "the agent wrote it: {t}"
+    );
+
+    // Another session switches it off and on: news to the first one.
+    s.start_session(Some("b")).unwrap();
+    s.set_rule_active(r, false).unwrap();
+    s.set_rule_active(r, true).unwrap();
+    s.start_session(Some("a")).unwrap();
+    let t = prompt(&s, "next step");
+    assert!(t.contains("Commit without asking"), "changed by b: {t}");
+
+    // Switched on by this session: it knows the rule as it is.
+    s.set_rule_active(r, false).unwrap();
+    s.reset_context().unwrap();
+    s.set_rule_active(r, true).unwrap();
+    s.connection()
+        .execute(
+            "UPDATE sessions SET context_reset_at = '2000-01-01T00:00:00Z'",
+            [],
+        )
+        .unwrap();
+    let t = prompt(&s, "next step");
+    assert!(
+        !t.contains("Commit without asking"),
+        "switched on here: {t}"
+    );
+
+    // A compaction after the write brings it back.
+    s.reset_context().unwrap();
+    let t = prompt(&s, "next step");
+    assert!(t.contains("Commit without asking"), "after compaction: {t}");
+}
+
+#[test]
 fn what_does_not_fit_goes_to_the_index() {
     let mut s = store();
     let long = "x".repeat(500);

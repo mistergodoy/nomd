@@ -70,9 +70,10 @@
 //! changed since (`updated_at`) by another session or outside any: a
 //! change this session made itself (an update, a claim, a tag) is already
 //! in its conversation. What the agent pulled with `show` counts as
-//! seen. An item the session itself created in the current epoch, with no
-//! change from another session since, is not injected into it; a later
-//! compaction (`sessions.context_reset_at`) brings it back.
+//! seen. An item the session itself created in the current epoch, or a
+//! rule it created or switched on or off there, with no change from
+//! another session since, is not injected into it; a later compaction
+//! (`sessions.context_reset_at`) brings it back.
 //!
 //! Every injection records the signals that brought it (`injections.signals`),
 //! which feeds the hit/read/noise/miss metrics per signal (`metrics.rs`).
@@ -355,7 +356,7 @@ impl<'a> Builder<'a> {
 
     /// Whether this session already got `target` in the current epoch and
     /// it has not changed since (`changed_at`, its last change, when it has
-    /// one), or wrote it itself ([`Builder::created_here`]). A change made
+    /// one), or wrote it itself ([`Builder::written_here`]). A change made
     /// by this session alone does not count: the agent made it, so the
     /// conversation has it (an update, a claim, a tag).
     fn already(&self, target: Target, changed_at: Option<&str>) -> Result<bool> {
@@ -380,25 +381,27 @@ impl<'a> Builder<'a> {
             params![session, epoch, kind, id, changed_at, id.to_string()],
             |r| r.get(0),
         )?;
-        Ok(given || (matches!(target, Target::Item(_)) && self.created_here(session, id)?))
+        Ok(given || self.written_here(session, target)?)
     }
 
-    /// An item this session created in its current epoch, changed since
-    /// only by this session: the agent wrote it, so it is in the
-    /// conversation already. A compaction after the creation puts it back
-    /// in play (strictly after: timestamps have 1 s resolution).
-    fn created_here(&self, session: i64, id: i64) -> Result<bool> {
+    /// An item this session created in its current epoch, or a rule it
+    /// created or switched on or off there (a rule changes no other way),
+    /// changed since only by this session: the agent wrote it, so it is in
+    /// the conversation already (#87). A compaction after the write puts
+    /// it back in play (strictly after: timestamps have 1 s resolution).
+    fn written_here(&self, session: i64, target: Target) -> Result<bool> {
+        let (kind, id) = target.parts();
         Ok(self.conn.query_row(
             "SELECT EXISTS (
                  SELECT 1 FROM events c
-                  WHERE c.target_type = 'item' AND c.target_id = ?2
-                    AND c.action = 'create' AND c.session_id = ?1
-                    AND (?3 IS NULL OR c.at > ?3)
+                  WHERE c.target_type = ?3 AND c.target_id = ?2
+                    AND (c.action = 'create' OR ?3 = 'rule') AND c.session_id = ?1
+                    AND (?4 IS NULL OR c.at > ?4)
                     AND NOT EXISTS (
                         SELECT 1 FROM events o
-                         WHERE o.target_type = 'item' AND o.target_id = ?2
+                         WHERE o.target_type = ?3 AND o.target_id = ?2
                            AND o.id > c.id AND o.session_id IS NOT ?1))",
-            params![session, id.to_string(), self.reset_at],
+            params![session, id.to_string(), kind, self.reset_at],
             |r| r.get(0),
         )?)
     }
