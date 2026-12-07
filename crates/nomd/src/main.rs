@@ -23,7 +23,7 @@ use nomd_core::{
     about = "Work tracking for AI coding agents, in SQLite instead of markdown"
 )]
 struct Cli {
-    /// Database file. Default: <git-common-dir>/nomd/state.db, or .nomd/state.db outside git.
+    /// Database file. Default: `<git-common-dir>/nomd/state.db`, or `.nomd/state.db` outside git.
     #[arg(long, env = "NOMD_DB", global = true)]
     db: Option<PathBuf>,
 

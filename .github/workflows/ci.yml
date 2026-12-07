@@ -29,6 +29,18 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
 
+  doc:
+    name: doc
+    runs-on: ubuntu-latest
+    env:
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Private items too: the modules' //! hold the technical reference.
+      - run: cargo doc --workspace --no-deps --document-private-items --locked
+
   msrv:
     name: msrv (1.89)
     runs-on: ubuntu-latest
