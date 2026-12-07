@@ -11,6 +11,8 @@
 //! | `/items?kind=…` | decisions, debts, notes… | the list filtered by kind |
 //! | `/item/N` | — | the whole item and its event history (newest first; reverted ones struck through) |
 //! | `/topics` | — | topics with description, aliases and counts by status |
+//! | `/sessions` | `nomd stats` | every session that got context or wrote, newest first: tokens at start and by messages, items given and what became of them (hit, read, noise, miss), handoff by the agent or automatic |
+//! | `/session/N` | — | the session's handoff (or draft, if open), its numbers by signal, and the context history: every injection in order (start, message, pulled), with signals, score, tokens and outcome, and where a compaction started a new context window |
 //! | `/files/<name>` | — | an image attached to an item (`nomd attach`, see `nomd_core::images`); 404 for any name no item has |
 //!
 //! Item bodies are rendered from the Markdown agents already write in them
@@ -19,7 +21,7 @@
 //! texts (rules, handoffs) stay plain with line breaks kept. The context
 //! injected into the agent is never rendered: it carries the text.
 //!
-//! The menu has Start, Rules, Handoff, Items and Topics; Ready and the
+//! The menu has Start, Rules, Handoff, Sessions, Items and Topics; Ready and the
 //! kinds show as tabs under it on the item pages. Filters of `/items`:
 //! text (the search, by relevance), kind, status, priority, topic (an
 //! alias finds it), origin branch, closed, archived and order. They are
@@ -335,13 +337,18 @@ pub fn route(store: &Store, path: &str, q: &Query) -> Page {
         "/ready" => ready(store),
         "/items" => items(store, q),
         "/topics" => topics(store),
-        _ => match path
-            .strip_prefix("/item/")
-            .and_then(|n| n.trim_start_matches('#').parse::<i64>().ok())
-        {
-            Some(id) => item(store, id),
-            None => Err(Error::Invalid(String::new())),
-        },
+        "/sessions" => sessions(store, q),
+        _ => {
+            let id = |prefix: &str| {
+                path.strip_prefix(prefix)
+                    .and_then(|n| n.trim_start_matches('#').parse::<i64>().ok())
+            };
+            match (id("/item/"), id("/session/")) {
+                (Some(id), _) => item(store, id),
+                (_, Some(id)) => session(store, id),
+                _ => Err(Error::Invalid(String::new())),
+            }
+        }
     };
     match result {
         Ok(body) => Page::html(200, body),
@@ -1039,6 +1046,252 @@ fn item(store: &Store, id: i64) -> Res {
     ))
 }
 
+/// How many sessions `/sessions` shows unless `limit` says otherwise.
+const SESSIONS_LIMIT: usize = 50;
+
+/// `/sessions`: every session that got context or wrote to the database,
+/// newest first, with what became of what it was given (`nomd stats`).
+fn sessions(store: &Store, q: &Query) -> Res {
+    let limit = q
+        .get("limit")
+        .and_then(|l| l.parse().ok())
+        .unwrap_or(SESSIONS_LIMIT);
+    let stats = store.session_stats(limit)?;
+    let mut c = format!(
+        "<form class=\"filters\" method=\"get\" action=\"/sessions\">\
+         <label>Show <input type=\"number\" name=\"limit\" min=\"1\" value=\"{limit}\"> sessions</label>\
+         <button>Apply</button></form>"
+    );
+    if stats.is_empty() {
+        c.push_str(
+            "<p class=\"empty\">No session yet: they start with the hooks or the MCP server.</p>",
+        );
+        return Ok(layout(store, "Sessions", "sessions", "", &c));
+    }
+    let n = stats.len() as i64;
+    let tokens: i64 = stats.iter().map(|s| s.tokens()).sum();
+    let given: i64 = stats.iter().map(|s| s.injected).sum();
+    let sum = |f: fn(&nomd_core::metrics::SessionStats) -> i64| stats.iter().map(f).sum::<i64>();
+    let pct = |x: i64| if given > 0 { x * 100 / given } else { 0 };
+    let (hits, read, noise, misses) = (
+        sum(|s| s.hits),
+        sum(|s| s.read),
+        sum(|s| s.noise),
+        sum(|s| s.misses),
+    );
+    let _ = write!(
+        c,
+        "<p class=\"count-line\">{n} session(s): ~{} tokens of context per session; of {given} \
+         items given, {hits} changed ({}%), {read} read ({}%), {noise} noise ({}%); {misses} \
+         looked up without being given.</p>",
+        tokens / n,
+        pct(hits),
+        pct(read),
+        pct(noise)
+    );
+    c.push_str(
+        "<table class=\"sessions\"><thead><tr><th class=\"num\">Session</th><th>Started</th>\
+         <th>Ended</th><th>Branch</th><th>Handoff</th><th class=\"num\">Start tokens</th>\
+         <th class=\"num\">Message tokens</th><th class=\"num\">Messages</th>\
+         <th class=\"num\">Items</th><th class=\"num\">Hit</th><th class=\"num\">Read</th>\
+         <th class=\"num\">Noise</th><th class=\"num\">Miss</th></tr></thead><tbody>",
+    );
+    for st in &stats {
+        let s = store.get_session(st.session_id)?;
+        let ended = match s.as_ref().and_then(|s| s.ended_at.as_deref()) {
+            Some(e) => esc(&render::time(e)),
+            None => "<span class=\"badge st-open\">open</span>".to_owned(),
+        };
+        let handoff = s.as_ref().map_or_else(String::new, handoff_badge);
+        let _ = write!(
+            c,
+            "<tr><td class=\"num\"><a href=\"/session/{0}\">{0}</a></td><td class=\"when\">{1}</td>\
+             <td class=\"when\">{ended}</td><td>{2}</td><td>{handoff}</td>\
+             <td class=\"num\">{3}</td><td class=\"num\">{4}</td><td class=\"num\">{5}</td>\
+             <td class=\"num\">{6}</td><td class=\"num\">{7}</td><td class=\"num\">{8}</td>\
+             <td class=\"num\">{9}</td><td class=\"num\">{10}</td></tr>",
+            st.session_id,
+            esc(&render::time(&st.started_at)),
+            esc(st.branch.as_deref().unwrap_or("")),
+            st.start_tokens,
+            st.prompt_tokens,
+            st.prompts_with_context,
+            st.injected,
+            st.hits,
+            st.read,
+            st.noise,
+            st.misses
+        );
+    }
+    c.push_str("</tbody></table>");
+    let intro = "What each session was given and what became of it: hit (changed), read (pulled \
+                 with show), noise (never touched), miss (looked up without being given). \
+                 Tokens are estimated.";
+    Ok(layout(store, "Sessions", "sessions", intro, &c))
+}
+
+/// The handoff of a session in one badge: by the agent, automatic, none.
+fn handoff_badge(s: &Session) -> String {
+    match (&s.summary, render::handoff_source(s)) {
+        (None, _) => "<span class=\"muted\">none</span>".to_owned(),
+        (Some(_), Some(src)) => format!(
+            "<span class=\"badge st-auto\" title=\"{}\">automatic</span>",
+            esc(src)
+        ),
+        (Some(_), None) => "<span class=\"badge st-done\">by the agent</span>".to_owned(),
+    }
+}
+
+/// `/session/N`: the session, its handoff, its numbers and every entry of
+/// context it got, in order.
+fn session(store: &Store, id: i64) -> Res {
+    let (Some(s), Some(st)) = (store.get_session(id)?, store.session_stat(id)?) else {
+        return Err(Error::Invalid(String::new()));
+    };
+    let mut c = String::new();
+    c.push_str(&if s.ended_at.is_none() && s.summary.is_none() {
+        open_session_card(store, &s)?
+    } else {
+        session_card(&s)
+    });
+
+    let _ = write!(
+        c,
+        "<section><h2>Numbers</h2><dl class=\"facts\">\
+         <dt>Context</dt><dd>~{} tokens: {} at start, {} over {} message(s)</dd>\
+         <dt>Items given</dt><dd>{}: {} hit, {} read, {} noise</dd>\
+         <dt>Missed</dt><dd>{}</dd></dl>",
+        st.tokens(),
+        st.start_tokens,
+        st.prompt_tokens,
+        st.prompts_with_context,
+        st.injected,
+        st.hits,
+        st.read,
+        st.noise,
+        if st.missed.is_empty() {
+            "none".to_owned()
+        } else {
+            st.missed
+                .iter()
+                .map(|i| format!("<a href=\"/item/{i}\">#{i}</a>"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    );
+    if st.by_signal.keys().any(Option::is_some) {
+        c.push_str(
+            "<table class=\"signals\"><thead><tr><th>Signal</th><th class=\"num\">Items</th>\
+             <th class=\"num\">Hit</th><th class=\"num\">Read</th><th class=\"num\">Noise</th>\
+             </tr></thead><tbody>",
+        );
+        for (signal, o) in &st.by_signal {
+            let _ = write!(
+                c,
+                "<tr><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td>\
+                 <td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
+                signal.map_or("(not recorded)", |s| s.as_str()),
+                o.given,
+                o.hits,
+                o.read,
+                o.noise
+            );
+        }
+        c.push_str("</tbody></table>");
+    }
+    c.push_str("</section>");
+
+    let log = store.injection_log(id)?;
+    let _ = write!(
+        c,
+        "<section><h2>Context history <span class=\"count\">{}</span></h2>\
+         <p class=\"note\">Every entry injected into this session, in order: at start, by a \
+         message, or pulled by the agent (<code>show</code>). An item is not given twice in one \
+         context window; after a compaction the window starts over.</p>",
+        log.len()
+    );
+    if log.is_empty() {
+        c.push_str("<p class=\"empty\">Nothing was injected.</p>");
+    } else {
+        let rules: BTreeMap<i64, Rule> = store
+            .list_rules(true)?
+            .into_iter()
+            .map(|r| (r.id, r))
+            .collect();
+        let mut titles: BTreeMap<i64, String> = BTreeMap::new();
+        let mut missed: BTreeSet<i64> = st.missed.iter().copied().collect();
+        c.push_str(
+            "<table class=\"context\"><thead><tr><th>When</th><th>How</th><th>What</th>\
+             <th>Signals</th><th class=\"num\">Score</th><th class=\"num\">Tokens</th>\
+             <th>Outcome</th></tr></thead><tbody>",
+        );
+        let mut epoch = log[0].epoch;
+        for j in &log {
+            if j.epoch != epoch {
+                epoch = j.epoch;
+                let _ = write!(
+                    c,
+                    "<tr class=\"reset\"><td colspan=\"7\">Context window {epoch}: the \
+                     conversation was compacted, everything may come again</td></tr>"
+                );
+            }
+            let what = match j.target_type.as_str() {
+                "item" => {
+                    let title = titles.entry(j.target_id).or_insert_with(|| {
+                        store
+                            .get_item(j.target_id)
+                            .map(|i| i.title)
+                            .unwrap_or_default()
+                    });
+                    format!(
+                        "<a href=\"/item/{0}\">#{0}</a> {1}",
+                        j.target_id,
+                        esc(title)
+                    )
+                }
+                "rule" => match rules.get(&j.target_id) {
+                    Some(r) => format!(
+                        "rule R{} <span class=\"muted\">{}</span>",
+                        r.id,
+                        esc(&nomd_core::draft::cut(&r.text, 90))
+                    ),
+                    None => format!("rule R{}", j.target_id),
+                },
+                "session" => format!(
+                    "handoff of <a href=\"/session/{0}\">session {0}</a>",
+                    j.target_id
+                ),
+                other => format!("{} {}", esc(other), j.target_id),
+            };
+            let badge = |o: &str| format!("<span class=\"badge oc-{o}\">{o}</span>");
+            let outcome = match (j.target_type.as_str(), j.origin.as_str()) {
+                // A missed item, the first time the agent went for it.
+                ("item", "pulled") if missed.remove(&j.target_id) => badge("miss"),
+                ("item", "pulled") => String::new(),
+                ("item", _) => st
+                    .outcomes
+                    .get(&j.target_id)
+                    .map_or_else(String::new, |o| badge(o.as_str())),
+                _ => String::new(),
+            };
+            let signals: Vec<&str> = j.signals.iter().map(|s| s.as_str()).collect();
+            let _ = write!(
+                c,
+                "<tr><td class=\"when\">{}</td><td>{}</td><td>{what}</td><td>{}</td>\
+                 <td class=\"num\">{}</td><td class=\"num\">{}</td><td>{outcome}</td></tr>",
+                esc(&render::time(&j.at)),
+                esc(&j.origin),
+                esc(&signals.join(", ")),
+                j.score.map_or_else(String::new, |s| format!("{s:.1}")),
+                j.tokens.map_or_else(String::new, |t| t.to_string()),
+            );
+        }
+        c.push_str("</tbody></table>");
+    }
+    c.push_str("</section>");
+    Ok(layout(store, &format!("Session {id}"), "sessions", "", &c))
+}
+
 // ---------------------------------------------------------------- fragments
 
 fn layout(store: &Store, title: &str, nav: &str, intro: &str, content: &str) -> String {
@@ -1046,6 +1299,7 @@ fn layout(store: &Store, title: &str, nav: &str, intro: &str, content: &str) -> 
         ("start", "/", "Start"),
         ("rules", "/rules", "Rules"),
         ("handoff", "/handoff", "Handoff"),
+        ("sessions", "/sessions", "Sessions"),
         ("items", "/items", "Items"),
         ("topics", "/topics", "Topics"),
     ];
@@ -1207,7 +1461,10 @@ fn rule_card(r: &Rule) -> String {
 
 fn session_card(s: &Session) -> String {
     let pending = s.taken_over_at.is_none();
-    let mut head = format!("<strong>Session {}</strong>", s.id);
+    let mut head = format!(
+        "<strong><a href=\"/session/{0}\">Session {0}</a></strong>",
+        s.id
+    );
     match (&s.taken_over_at, s.taken_over_by) {
         (None, _) if s.ended_at.is_none() && s.summary.is_none() => {
             head.push_str(" <span class=\"badge st-open\">open</span>")
@@ -1726,6 +1983,9 @@ tr.closed td{opacity:.65}tr.reverted td{text-decoration:line-through;opacity:.6}
 .md pre{background:var(--soft);padding:.5rem .75rem;border-radius:6px;overflow-x:auto}
 .md img,figure img{max-width:100%;height:auto;border:1px solid var(--line);border-radius:6px}
 figure{margin:.5rem 0}figcaption{font-size:.8rem;color:var(--muted)}
+tr.reset td{background:var(--soft);color:var(--muted);font-size:.85rem}
+.oc-hit{background:#e2f5e6;color:#1e6b31;border-color:#b9e3c3}.oc-read{background:#e7f0ff;color:#1d4fae;border-color:#c7dafc}.oc-noise{color:var(--muted)}.oc-miss{background:#ffe3e3;color:#a11d1d;border-color:#f5bcbc}
+table.signals{width:auto;margin-top:.5rem}
 main>.md{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:.75rem 1rem}
 .old{color:var(--muted)}
 .meta{display:flex;flex-wrap:wrap;gap:.35rem;margin:.25rem 0 .75rem}
@@ -1899,6 +2159,54 @@ mod tests {
         assert!(guide < body.find("A tracker for agents.").unwrap());
         assert!(body.contains("<code>record_session</code>"), "{body}");
         assert!(!body.contains("`record_session`"));
+    }
+
+    #[test]
+    fn sessions_and_their_context_history() {
+        use nomd_core::context::DEFAULT_COUNTER;
+        let mut s = store();
+        let sid = s.actor().session_id.unwrap();
+        // Start gives the always rule; a message citing #1 gives the item,
+        // the agent then changes it (hit) and pulls #2 before it was given
+        // (miss).
+        s.context_start(2500, &DEFAULT_COUNTER).unwrap();
+        s.context_prompt("look at #1", &[], 2000, &DEFAULT_COUNTER)
+            .unwrap();
+        s.set_status(1, Status::InProgress, None).unwrap();
+        s.record_pull(2).unwrap();
+
+        let list = get(&s, "/sessions");
+        assert_eq!(list.status, 200);
+        assert!(list.body.contains("class=\"active\">Sessions</a>"));
+        assert!(
+            list.body
+                .contains(&format!("<a href=\"/session/{sid}\">{sid}</a>")),
+            "{}",
+            list.body
+        );
+        assert!(list.body.contains("by the agent"));
+
+        let p = get(&s, &format!("/session/{sid}"));
+        assert_eq!(p.status, 200);
+        assert!(p.body.contains("Did the first part"), "the handoff");
+        assert!(p.body.contains("Context history"));
+        assert!(p.body.contains("rule R1"), "{}", p.body);
+        assert!(
+            p.body
+                .contains("<a href=\"/item/1\">#1</a> Write the &lt;parser&gt;")
+        );
+        assert!(p.body.contains("cited"));
+        assert!(p.body.contains("oc-hit"));
+        assert!(p.body.contains("oc-miss"), "#2 pulled before given");
+        assert!(p.body.contains("Missed</dt><dd><a href=\"/item/2\">#2</a>"));
+
+        assert_eq!(get(&s, "/session/999").status, 404);
+        // The handoff page links each session to its page.
+        assert!(
+            get(&s, "/handoff")
+                .body
+                .contains(&format!("<a href=\"/session/{sid}\">Session {sid}</a>"))
+        );
     }
 
     #[test]

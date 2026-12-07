@@ -19,6 +19,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::context::Signal;
+use rusqlite::{Connection, OptionalExtension};
+
 use crate::{Result, Store};
 
 /// What became of the items one signal brought.
@@ -48,6 +50,10 @@ pub struct SessionStats {
     pub misses: i64,
     /// Given items by signal.
     pub by_signal: BTreeMap<Option<Signal>, Outcome>,
+    /// What became of each given item.
+    pub outcomes: BTreeMap<i64, ItemOutcome>,
+    /// The missed items, by id.
+    pub missed: Vec<i64>,
 }
 
 impl SessionStats {
@@ -70,138 +76,227 @@ impl Store {
             )?
             .query_map([limit as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
+        sessions
+            .into_iter()
+            .map(|(sid, started_at, branch)| stats_of(conn, sid, started_at, branch))
+            .collect()
+    }
 
-        let mut out = Vec::new();
-        for (sid, started_at, branch) in sessions {
-            let mut s = SessionStats {
-                session_id: sid,
-                started_at,
-                branch,
-                ..SessionStats::default()
-            };
-            // Tokens and counts by origin.
-            let mut stmt = conn.prepare(
-                "SELECT origin, target_type, target_id, coalesce(tokens, 0), at, signals
-                   FROM injections WHERE session_id = ?1 ORDER BY id",
-            )?;
-            let rows = stmt
-                .query_map([sid], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, i64>(2)?,
-                        r.get::<_, i64>(3)?,
-                        r.get::<_, String>(4)?,
-                        r.get::<_, Option<String>>(5)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            // First time each item reached the session, given vs pulled,
-            // and the signals that first brought it.
-            let mut given: BTreeMap<i64, String> = BTreeMap::new();
-            let mut why: BTreeMap<i64, Vec<Option<Signal>>> = BTreeMap::new();
-            let mut pulled: BTreeMap<i64, String> = BTreeMap::new();
-            let mut prompt_times: BTreeSet<String> = BTreeSet::new();
-            for (origin, kind, id, tokens, at, signals) in rows {
-                match origin.as_str() {
-                    "start" => s.start_tokens += tokens,
-                    "prompt" => {
-                        s.prompt_tokens += tokens;
-                        prompt_times.insert(at.clone());
-                    }
-                    _ => {}
-                }
-                if kind == "rule" && origin != "pulled" {
-                    s.rules += 1;
-                }
-                if kind != "item" {
-                    continue;
-                }
-                if origin == "pulled" {
-                    pulled.entry(id).or_insert(at);
-                } else if let std::collections::btree_map::Entry::Vacant(slot) = given.entry(id) {
-                    slot.insert(at);
-                    let parsed: Vec<Option<Signal>> = signals
-                        .as_deref()
-                        .unwrap_or("")
+    /// Stats of session `id`; `None` if there is no such session.
+    pub fn session_stat(&self, id: i64) -> Result<Option<SessionStats>> {
+        let conn = self.connection();
+        let row: Option<(String, Option<String>)> = conn
+            .query_row(
+                "SELECT started_at, branch FROM sessions WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        row.map(|(started_at, branch)| stats_of(conn, id, started_at, branch))
+            .transpose()
+    }
+
+    /// Everything injected into session `id`, in order: the context
+    /// history the web page shows.
+    pub fn injection_log(&self, id: i64) -> Result<Vec<Injection>> {
+        let mut stmt = self.connection().prepare(
+            "SELECT id, origin, target_type, target_id, score, tokens, at, epoch, signals
+               FROM injections WHERE session_id = ?1 ORDER BY id",
+        )?;
+        let rows = stmt
+            .query_map([id], |r| {
+                Ok(Injection {
+                    id: r.get(0)?,
+                    origin: r.get(1)?,
+                    target_type: r.get(2)?,
+                    target_id: r.get(3)?,
+                    score: r.get(4)?,
+                    tokens: r.get(5)?,
+                    at: r.get(6)?,
+                    epoch: r.get(7)?,
+                    signals: r
+                        .get::<_, Option<String>>(8)?
+                        .unwrap_or_default()
                         .split(',')
                         .filter_map(Signal::parse)
-                        .map(Some)
-                        .collect();
-                    why.insert(
-                        id,
-                        if parsed.is_empty() {
-                            vec![None]
-                        } else {
-                            parsed
-                        },
-                    );
-                }
-            }
-            s.prompts_with_context = prompt_times.len() as i64;
-
-            // Items the session changed (first change), and created.
-            let mut changed: BTreeMap<i64, String> = BTreeMap::new();
-            let mut created: BTreeSet<i64> = BTreeSet::new();
-            let mut stmt = conn.prepare(
-                "SELECT target_id, action, at FROM events
-                  WHERE session_id = ?1 AND target_type = 'item' ORDER BY id",
-            )?;
-            let rows = stmt
-                .query_map([sid], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            for (id, action, at) in rows {
-                let Ok(id) = id.parse::<i64>() else { continue };
-                if action == "create" {
-                    created.insert(id);
-                }
-                changed.entry(id).or_insert(at);
-            }
-
-            s.injected = given.len() as i64;
-            for (id, at) in &given {
-                let outcome: fn(&mut Outcome) -> &mut i64 =
-                    if changed.get(id).is_some_and(|c| c >= at) {
-                        s.hits += 1;
-                        |o| &mut o.hits
-                    } else if pulled.contains_key(id) {
-                        s.read += 1;
-                        |o| &mut o.read
-                    } else {
-                        s.noise += 1;
-                        |o| &mut o.noise
-                    };
-                for signal in &why[id] {
-                    let o = s.by_signal.entry(*signal).or_default();
-                    o.given += 1;
-                    *outcome(o) += 1;
-                }
-            }
-            let looked_up: BTreeSet<i64> = pulled
-                .keys()
-                .chain(changed.keys())
-                .copied()
-                .filter(|id| !created.contains(id))
-                .collect();
-            for id in looked_up {
-                let first_use = [pulled.get(&id), changed.get(&id)]
-                    .into_iter()
-                    .flatten()
-                    .min()
-                    .cloned()
-                    .unwrap_or_default();
-                if given.get(&id).is_none_or(|g| *g > first_use) {
-                    s.misses += 1;
-                }
-            }
-            out.push(s);
-        }
-        Ok(out)
+                        .collect(),
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
     }
+}
+
+/// One entry of `injections`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Injection {
+    pub id: i64,
+    /// `start`, `prompt` or `pulled` (the agent asked for it).
+    pub origin: String,
+    /// `item`, `rule` or `session` (a handoff).
+    pub target_type: String,
+    pub target_id: i64,
+    pub score: Option<f64>,
+    pub tokens: Option<i64>,
+    pub at: String,
+    /// Context epoch: it changes when the conversation lost what was
+    /// injected (compaction), and everything may come again.
+    pub epoch: i64,
+    pub signals: Vec<Signal>,
+}
+
+/// What became of one given item in a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemOutcome {
+    Hit,
+    Read,
+    Noise,
+}
+
+impl ItemOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ItemOutcome::Hit => "hit",
+            ItemOutcome::Read => "read",
+            ItemOutcome::Noise => "noise",
+        }
+    }
+}
+
+fn stats_of(
+    conn: &Connection,
+    sid: i64,
+    started_at: String,
+    branch: Option<String>,
+) -> Result<SessionStats> {
+    let mut s = SessionStats {
+        session_id: sid,
+        started_at,
+        branch,
+        ..SessionStats::default()
+    };
+    // Tokens and counts by origin.
+    let mut stmt = conn.prepare(
+        "SELECT origin, target_type, target_id, coalesce(tokens, 0), at, signals
+                   FROM injections WHERE session_id = ?1 ORDER BY id",
+    )?;
+    let rows = stmt
+        .query_map([sid], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, Option<String>>(5)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    // First time each item reached the session, given vs pulled,
+    // and the signals that first brought it.
+    let mut given: BTreeMap<i64, String> = BTreeMap::new();
+    let mut why: BTreeMap<i64, Vec<Option<Signal>>> = BTreeMap::new();
+    let mut pulled: BTreeMap<i64, String> = BTreeMap::new();
+    let mut prompt_times: BTreeSet<String> = BTreeSet::new();
+    for (origin, kind, id, tokens, at, signals) in rows {
+        match origin.as_str() {
+            "start" => s.start_tokens += tokens,
+            "prompt" => {
+                s.prompt_tokens += tokens;
+                prompt_times.insert(at.clone());
+            }
+            _ => {}
+        }
+        if kind == "rule" && origin != "pulled" {
+            s.rules += 1;
+        }
+        if kind != "item" {
+            continue;
+        }
+        if origin == "pulled" {
+            pulled.entry(id).or_insert(at);
+        } else if let std::collections::btree_map::Entry::Vacant(slot) = given.entry(id) {
+            slot.insert(at);
+            let parsed: Vec<Option<Signal>> = signals
+                .as_deref()
+                .unwrap_or("")
+                .split(',')
+                .filter_map(Signal::parse)
+                .map(Some)
+                .collect();
+            why.insert(
+                id,
+                if parsed.is_empty() {
+                    vec![None]
+                } else {
+                    parsed
+                },
+            );
+        }
+    }
+    s.prompts_with_context = prompt_times.len() as i64;
+
+    // Items the session changed (first change), and created.
+    let mut changed: BTreeMap<i64, String> = BTreeMap::new();
+    let mut created: BTreeSet<i64> = BTreeSet::new();
+    let mut stmt = conn.prepare(
+        "SELECT target_id, action, at FROM events
+                  WHERE session_id = ?1 AND target_type = 'item' ORDER BY id",
+    )?;
+    let rows = stmt
+        .query_map([sid], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, action, at) in rows {
+        let Ok(id) = id.parse::<i64>() else { continue };
+        if action == "create" {
+            created.insert(id);
+        }
+        changed.entry(id).or_insert(at);
+    }
+
+    s.injected = given.len() as i64;
+    for (id, at) in &given {
+        let (kind, outcome): (ItemOutcome, fn(&mut Outcome) -> &mut i64) =
+            if changed.get(id).is_some_and(|c| c >= at) {
+                s.hits += 1;
+                (ItemOutcome::Hit, |o| &mut o.hits)
+            } else if pulled.contains_key(id) {
+                s.read += 1;
+                (ItemOutcome::Read, |o| &mut o.read)
+            } else {
+                s.noise += 1;
+                (ItemOutcome::Noise, |o| &mut o.noise)
+            };
+        s.outcomes.insert(*id, kind);
+        for signal in &why[id] {
+            let o = s.by_signal.entry(*signal).or_default();
+            o.given += 1;
+            *outcome(o) += 1;
+        }
+    }
+    let looked_up: BTreeSet<i64> = pulled
+        .keys()
+        .chain(changed.keys())
+        .copied()
+        .filter(|id| !created.contains(id))
+        .collect();
+    for id in looked_up {
+        let first_use = [pulled.get(&id), changed.get(&id)]
+            .into_iter()
+            .flatten()
+            .min()
+            .cloned()
+            .unwrap_or_default();
+        if given.get(&id).is_none_or(|g| *g > first_use) {
+            s.misses += 1;
+            s.missed.push(id);
+        }
+    }
+    Ok(s)
 }
