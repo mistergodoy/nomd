@@ -670,6 +670,12 @@ impl Nomd {
     }
 }
 
+/// Every tool this server offers (name, description, input schema), sorted
+/// by name: what `nomd web` documents.
+pub(crate) fn tools() -> Vec<rmcp::model::Tool> {
+    Nomd::tool_router().list_all()
+}
+
 // The instructions are the guide that also opens every session, or a
 // pointer to it when the SessionStart hook brings it; the macro takes a
 // literal only, so get_info is written here.

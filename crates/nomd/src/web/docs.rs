@@ -1,0 +1,473 @@
+//! `/docs`: every command of this binary, each with a short and a detailed
+//! explanation. Nothing here is written by hand: the command line comes from
+//! the clap definition (what `nomd --help` prints) and the MCP tools from the
+//! server's tool router (name, description, input schema), so the page says
+//! what the running binary does.
+//!
+//! Each command is a `<details>`: closed, its name and summary (the first
+//! paragraph of its help, or the first sentence of a tool's description);
+//! open, the whole text, the usage line and a table of arguments (help,
+//! default, accepted values, required, repeatable). `/docs?open=1` renders
+//! them all open, to read through or search with the browser. A command
+//! group (`rule`, `topic`, `branch`) lists its subcommands, which follow as
+//! entries of their own. Hidden commands (the hook entry points) are left
+//! out, and so is the global `--db`, said once at the top.
+
+use std::fmt::Write as _;
+
+use clap::{ArgAction, CommandFactory};
+use nomd_core::Store;
+use serde_json::Value;
+
+use super::{Query, Res, esc, inline_code, layout};
+
+pub(super) fn docs(store: &Store, q: &Query) -> Res {
+    let open = q.flag("open");
+    let mut cli = crate::Cli::command();
+    cli.build();
+    let tools = crate::mcp::tools();
+
+    let mut c = String::new();
+    let _ = write!(
+        c,
+        "<p class=\"more\"><a href=\"#cli\">Command line</a> ({}) · \
+         <a href=\"#mcp\">MCP tools</a> ({}) · {}</p>",
+        commands(&cli).len(),
+        tools.len(),
+        if open {
+            "<a href=\"/docs\">Collapse all</a>"
+        } else {
+            "<a href=\"/docs?open=1\">Expand all</a>"
+        }
+    );
+
+    c.push_str("<h2 id=\"cli\">Command line</h2>");
+    if let Some(db) = cli.get_arguments().find(|a| a.is_global_set()) {
+        let _ = write!(
+            c,
+            "<p class=\"note\">Every command also takes <code>{}</code>: {} ({}).</p>",
+            esc(&arg_name(db)),
+            paragraphs(&help_of(db)).join(" "),
+            arg_facts(db).join(" · ")
+        );
+    }
+    for (path, cmd) in commands(&cli) {
+        c.push_str(&cli_entry(&path, cmd, open));
+    }
+
+    c.push_str("<h2 id=\"mcp\">MCP tools</h2>");
+    c.push_str(
+        "<p class=\"note\">What the agent calls through <code>nomd mcp</code>; \
+         most have a command-line twin above.</p>",
+    );
+    for tool in &tools {
+        c.push_str(&mcp_entry(tool, open));
+    }
+
+    Ok(layout(
+        store,
+        "Docs",
+        "docs",
+        "Every command of this binary, read from its own definitions: click one for the details.",
+        &c,
+    ))
+}
+
+/// Visible commands in definition order, depth first, with their path
+/// (`["rule", "add"]`). The generated `help` subcommand is left out.
+fn commands(root: &clap::Command) -> Vec<(Vec<String>, &clap::Command)> {
+    fn walk<'a>(
+        cmd: &'a clap::Command,
+        path: &[String],
+        out: &mut Vec<(Vec<String>, &'a clap::Command)>,
+    ) {
+        for sub in cmd.get_subcommands() {
+            if sub.is_hide_set() || sub.get_name() == "help" {
+                continue;
+            }
+            let mut p = path.to_vec();
+            p.push(sub.get_name().to_owned());
+            out.push((p.clone(), sub));
+            walk(sub, &p, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, &[], &mut out);
+    out
+}
+
+fn anchor(prefix: &str, path: &[String]) -> String {
+    format!("{prefix}-{}", path.join("-"))
+}
+
+fn entry_head(id: &str, name: &str, summary: &str, open: bool) -> String {
+    format!(
+        "<details class=\"cmd\" id=\"{}\"{}><summary><code>{}</code> <span class=\"sum\">{}</span></summary>",
+        esc(id),
+        if open { " open" } else { "" },
+        esc(name),
+        summary
+    )
+}
+
+fn cli_entry(path: &[String], cmd: &clap::Command, open: bool) -> String {
+    let about = cmd.get_about().map(|s| s.to_string()).unwrap_or_default();
+    let summary = paragraphs(&about).into_iter().next().unwrap_or_default();
+    let mut s = entry_head(
+        &anchor("cli", path),
+        &format!("nomd {}", path.join(" ")),
+        &summary,
+        open,
+    );
+    // clap's long help starts with the summary (with its period); the
+    // detail shows only what comes after it.
+    if let Some(long) = cmd.get_long_about() {
+        let long = paragraphs(&long.to_string());
+        let skip = usize::from(
+            long.first()
+                .is_some_and(|p| p.trim_end_matches('.') == summary),
+        );
+        for p in &long[skip..] {
+            let _ = write!(s, "<p>{p}</p>");
+        }
+    }
+
+    let subs: Vec<_> = cmd
+        .get_subcommands()
+        .filter(|c| !c.is_hide_set() && c.get_name() != "help")
+        .collect();
+    if !subs.is_empty() {
+        s.push_str("<p>Subcommands:</p><ul>");
+        for sub in subs {
+            let mut p = path.to_vec();
+            p.push(sub.get_name().to_owned());
+            let about = sub.get_about().map(|a| a.to_string()).unwrap_or_default();
+            let _ = write!(
+                s,
+                "<li><a href=\"#{}\"><code>nomd {}</code></a> {}</li>",
+                esc(&anchor("cli", &p)),
+                esc(&p.join(" ")),
+                paragraphs(&about).into_iter().next().unwrap_or_default()
+            );
+        }
+        s.push_str("</ul></details>");
+        return s;
+    }
+
+    let usage = cmd.clone().render_usage().to_string();
+    let usage = usage.trim().trim_start_matches("Usage:").trim();
+    let _ = write!(s, "<p class=\"usage\"><code>{}</code></p>", esc(usage));
+
+    let args: Vec<_> = cmd
+        .get_arguments()
+        .filter(|a| {
+            !a.is_hide_set()
+                && !a.is_global_set()
+                && !matches!(a.get_id().as_str(), "help" | "version")
+        })
+        .collect();
+    if args.is_empty() {
+        s.push_str("<p class=\"muted\">No arguments.</p>");
+    } else {
+        s.push_str(
+            "<table class=\"args\"><thead><tr><th>Argument</th><th>What it is</th></tr></thead><tbody>",
+        );
+        for a in args {
+            let facts = arg_facts(a);
+            let facts = if facts.is_empty() {
+                String::new()
+            } else {
+                format!("<div class=\"note\">{}</div>", facts.join(" · "))
+            };
+            let _ = write!(
+                s,
+                "<tr><td><code>{}</code></td><td>{}{facts}</td></tr>",
+                esc(&arg_name(a)),
+                paragraphs(&help_of(a)).join("<br>"),
+            );
+        }
+        s.push_str("</tbody></table>");
+    }
+    s.push_str("</details>");
+    s
+}
+
+fn takes_value(a: &clap::Arg) -> bool {
+    a.get_action().takes_values()
+}
+
+/// `<TITLE>`, `-k, --kind <KIND>`, `--apply`.
+fn arg_name(a: &clap::Arg) -> String {
+    let value = a
+        .get_value_names()
+        .and_then(|v| v.first())
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| a.get_id().as_str().to_uppercase());
+    if a.is_positional() {
+        return format!("<{value}>");
+    }
+    let mut names = Vec::new();
+    if let Some(short) = a.get_short() {
+        names.push(format!("-{short}"));
+    }
+    if let Some(long) = a.get_long() {
+        names.push(format!("--{long}"));
+    }
+    let mut out = names.join(", ");
+    if takes_value(a) {
+        let _ = write!(out, " <{value}>");
+    }
+    out
+}
+
+fn help_of(a: &clap::Arg) -> String {
+    a.get_long_help()
+        .or_else(|| a.get_help())
+        .map(|h| h.to_string())
+        .unwrap_or_default()
+}
+
+/// Required, repeatable, default, accepted values and environment variable.
+fn arg_facts(a: &clap::Arg) -> Vec<String> {
+    let mut facts = Vec::new();
+    if a.is_required_set() {
+        facts.push("required".to_owned());
+    }
+    let many = a.get_num_args().is_some_and(|n| n.max_values() > 1);
+    if matches!(a.get_action(), ArgAction::Append) || many {
+        facts.push("repeatable".to_owned());
+    }
+    if takes_value(a) {
+        let defaults: Vec<_> = a
+            .get_default_values()
+            .iter()
+            .map(|d| d.to_string_lossy().into_owned())
+            .collect();
+        if !defaults.is_empty() {
+            facts.push(format!("default <code>{}</code>", esc(&defaults.join(" "))));
+        }
+        let values: Vec<_> = a
+            .get_possible_values()
+            .iter()
+            .filter(|v| !v.is_hide_set())
+            .map(|v| format!("<code>{}</code>", esc(v.get_name())))
+            .collect();
+        if !values.is_empty() {
+            facts.push(format!("one of {}", values.join(", ")));
+        }
+    }
+    if let Some(env) = a.get_env() {
+        facts.push(format!("env <code>{}</code>", esc(&env.to_string_lossy())));
+    }
+    facts
+}
+
+fn mcp_entry(tool: &rmcp::model::Tool, open: bool) -> String {
+    let description = tool.description.as_deref().unwrap_or_default();
+    let mut s = entry_head(
+        &format!("mcp-{}", tool.name),
+        &tool.name,
+        &esc_code(first_sentence(description).trim_end_matches('.')),
+        open,
+    );
+    if first_sentence(description).len() < description.trim().len() {
+        for p in paragraphs(description) {
+            let _ = write!(s, "<p>{p}</p>");
+        }
+    }
+
+    let required: Vec<&str> = tool
+        .input_schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|r| r.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let props = tool
+        .input_schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .filter(|p| !p.is_empty());
+    let Some(props) = props else {
+        s.push_str("<p class=\"muted\">No parameters.</p></details>");
+        return s;
+    };
+    s.push_str(
+        "<table class=\"args\"><thead><tr><th>Parameter</th><th>Type</th><th>What it is</th></tr></thead><tbody>",
+    );
+    for (name, p) in props {
+        let help = p.get("description").and_then(Value::as_str).unwrap_or("");
+        let mut facts = Vec::new();
+        if required.contains(&name.as_str()) {
+            facts.push("required".to_owned());
+        }
+        match p.get("default") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(a)) if a.is_empty() => {}
+            Some(Value::String(d)) => facts.push(format!("default <code>{}</code>", esc(d))),
+            Some(d) => facts.push(format!("default <code>{}</code>", esc(&d.to_string()))),
+        }
+        let facts = if facts.is_empty() {
+            String::new()
+        } else {
+            format!("<div class=\"note\">{}</div>", facts.join(" · "))
+        };
+        let _ = write!(
+            s,
+            "<tr><td><code>{}</code></td><td>{}</td><td>{}{facts}</td></tr>",
+            esc(name),
+            esc(&schema_type(p)),
+            paragraphs(help).join("<br>")
+        );
+    }
+    s.push_str("</tbody></table></details>");
+    s
+}
+
+/// `string`, `integer or null` → `integer`, `array of string`.
+fn schema_type(p: &Value) -> String {
+    fn types(v: &Value) -> Vec<String> {
+        match v.get("type") {
+            Some(Value::String(t)) => vec![t.clone()],
+            Some(Value::Array(a)) => a
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+            _ => v
+                .get("anyOf")
+                .or_else(|| v.get("oneOf"))
+                .and_then(Value::as_array)
+                .map(|alts| alts.iter().flat_map(types).collect())
+                .unwrap_or_default(),
+        }
+    }
+    let named: Vec<String> = types(p)
+        .into_iter()
+        .filter(|t| t != "null")
+        .map(|t| match (t.as_str(), p.get("items")) {
+            ("array", Some(items)) => match types(items).first() {
+                Some(inner) => format!("array of {inner}"),
+                None => t,
+            },
+            _ => t,
+        })
+        .collect();
+    if named.is_empty() {
+        "any".to_owned()
+    } else {
+        named.join(" or ")
+    }
+}
+
+/// Up to the first ". ", period included (the summary of a tool's
+/// description, shown without it like clap's).
+fn first_sentence(text: &str) -> &str {
+    let text = text.trim();
+    match text.find(". ") {
+        Some(i) => &text[..=i],
+        None => text,
+    }
+}
+
+fn esc_code(text: &str) -> String {
+    inline_code(&esc(text))
+}
+
+/// Help text as HTML paragraphs: blank lines split them, single line breaks
+/// (wrapped doc comments) become spaces, backticks become `<code>`.
+fn paragraphs(text: &str) -> Vec<String> {
+    text.split("\n\n")
+        .map(|p| p.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|p| !p.is_empty())
+        .map(|p| esc_code(&p))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Query, route};
+    use super::*;
+    use nomd_core::Actor;
+
+    fn page(target: &str) -> String {
+        let s = Store::open_in_memory(Actor::default()).unwrap();
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        let p = route(&s, path, &Query::parse(query));
+        assert_eq!(p.status, 200);
+        p.body
+    }
+
+    #[test]
+    fn lists_every_visible_command_and_tool() {
+        let body = page("/docs");
+        let mut cli = crate::Cli::command();
+        cli.build();
+        let all = commands(&cli);
+        assert!(all.len() > 20);
+        for (path, _) in &all {
+            assert!(
+                body.contains(&format!("id=\"{}\"", anchor("cli", path))),
+                "missing nomd {}",
+                path.join(" ")
+            );
+        }
+        // Groups bring their subcommands.
+        assert!(body.contains("id=\"cli-rule-add\""));
+        assert!(body.contains("<a href=\"#cli-topic-merge\"><code>nomd topic merge</code></a>"));
+        // Hidden entry points and the generated help stay out.
+        assert!(!body.contains("id=\"cli-hook\""));
+        assert!(!body.contains("id=\"cli-summarize-session\""));
+        assert!(!body.contains("id=\"cli-help\""));
+
+        let tools = crate::mcp::tools();
+        assert!(tools.len() > 15);
+        for t in &tools {
+            assert!(
+                body.contains(&format!("id=\"mcp-{}\"", t.name)),
+                "missing {}",
+                t.name
+            );
+        }
+    }
+
+    #[test]
+    fn details_hold_usage_arguments_and_parameters() {
+        let body = page("/docs");
+        // Short and detailed: the summary line, then the long help.
+        assert!(body.contains(
+            "<details class=\"cmd\" id=\"cli-search\"><summary><code>nomd search</code> \
+             <span class=\"sum\">Full-text search over titles and bodies</span></summary>\
+             <p>Words are matched by stem"
+        ));
+        assert!(body.contains(
+            "<span class=\"sum\">Move an item to open, in_progress, blocked (with reason), \
+             done or discarded</span></summary><table"
+        ));
+        assert!(body.contains("<code>word*</code> searches by prefix"));
+        assert!(body.contains("<code>-k, --kind &lt;KIND&gt;</code>"));
+        assert!(body.contains("default <code>task</code>"));
+        assert!(body.contains("one of <code>jev</code>, <code>claude</code>"));
+        assert!(body.contains("env <code>NOMD_DB</code>"));
+        // The global --db is said once, not in every table.
+        assert_eq!(body.matches("--db").count(), 1);
+        // MCP: parameters from the input schema.
+        assert!(body.contains("<td><code>status</code></td><td>string</td>"));
+        assert!(body.contains("<td><code>tags</code></td><td>array of string</td>"));
+        assert!(!body.contains("<details class=\"cmd\" id=\"cli-add\" open>"));
+        assert!(page("/docs?open=1").contains("<details class=\"cmd\" id=\"cli-add\" open>"));
+    }
+
+    #[test]
+    fn helpers() {
+        assert_eq!(first_sentence("One. Two."), "One.");
+        assert_eq!(first_sentence("Only one."), "Only one.");
+        assert_eq!(
+            paragraphs("a `b`\nc\n\nd <e>"),
+            vec!["a <code>b</code> c", "d &lt;e&gt;"]
+        );
+        let t: Value = serde_json::json!({"type": ["integer", "null"]});
+        assert_eq!(schema_type(&t), "integer");
+        let t: Value = serde_json::json!({"type": "array", "items": {"type": "string"}});
+        assert_eq!(schema_type(&t), "array of string");
+    }
+}

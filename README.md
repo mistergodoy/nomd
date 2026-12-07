@@ -119,7 +119,9 @@ Merged branches, including merged-and-deleted ones, are detected from git.
   and each session's page shows its context history: every entry injected,
   in order, with what brought it (the hook and its source, under the message
   it answered, or the MCP tool or CLI command the agent called), why it came
-  (signals, score), its tokens and what became of it.
+  (signals, score), its tokens and what became of it. A Docs tab lists every
+  command and MCP tool with a summary and, opened, its usage and arguments,
+  read from the binary's own definitions.
 - `nomd attach 12 screen.png`: an image (PNG, JPEG, GIF, WebP) for an item,
   copied into `files/` next to the database; the body names it as
   `![alt](name)`. The page shows it; the agent's context carries only the

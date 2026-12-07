@@ -13,6 +13,7 @@
 //! | `/topics` | — | topics with description, aliases and counts by status |
 //! | `/sessions` | `nomd stats` | every session that got context or wrote, newest first: tokens at start and by messages, items given and what became of them (hit, read, noise, miss), handoff by the agent or automatic |
 //! | `/session/N` | — | the session's handoff (or draft, if open), its numbers by signal, and the context history: every injection in order, with what brought it (`SessionStart` and its source, `UserPromptSubmit` under the message, or `MCP show`, `nomd show`, `MCP todo`, `nomd handoff`), signals, score, tokens and outcome, and where a compaction started a new context window |
+//! | `/docs` | `nomd --help` | every command (CLI and MCP tools), each with a summary and, opened, its details: read from the binary's own definitions, see [`docs`] |
 //! | `/files/<name>` | — | an image attached to an item (`nomd attach`, see `nomd_core::images`); 404 for any name no item has |
 //!
 //! Item bodies are rendered from the Markdown agents already write in them
@@ -21,7 +22,7 @@
 //! texts (rules, handoffs) stay plain with line breaks kept. The context
 //! injected into the agent is never rendered: it carries the text.
 //!
-//! The menu has Start, Rules, Handoff, Sessions, Items and Topics; TODO and the
+//! The menu has Start, Rules, Handoff, Sessions, Items, Topics and Docs; TODO and the
 //! kinds show as tabs under it on the item pages. Filters of `/items`:
 //! text (the search, by relevance), kind, status, priority, topic (an
 //! alias finds it), origin branch, closed, archived and order. They are
@@ -58,6 +59,8 @@ use nomd_core::{
     Error, Event, Item, ItemFilter, Kind, LinkKind, RefKind, Rule, Session, Status, Store, images,
     render,
 };
+
+mod docs;
 
 pub const DEFAULT_PORT: u16 = 7700;
 
@@ -339,6 +342,7 @@ pub fn route(store: &Store, path: &str, q: &Query) -> Page {
         "/items" => items(store, q),
         "/topics" => topics(store),
         "/sessions" => sessions(store, q),
+        "/docs" => docs::docs(store, q),
         _ => {
             let id = |prefix: &str| {
                 path.strip_prefix(prefix)
@@ -1368,6 +1372,7 @@ fn layout(store: &Store, title: &str, nav: &str, intro: &str, content: &str) -> 
         ("sessions", "/sessions", "Sessions"),
         ("items", "/items", "Items"),
         ("topics", "/topics", "Topics"),
+        ("docs", "/docs", "Docs"),
     ];
     // Views of the items: tabs under Items, not menu entries of their own.
     const ITEM_TABS: &[(&str, &str, &str)] = &[
@@ -2045,6 +2050,10 @@ input[type=checkbox]{padding:0}button{cursor:pointer;background:var(--accent);co
 input[type=number]{width:5em}
 code{font:.85em ui-monospace,Consolas,monospace;background:var(--soft);padding:0 .25rem;border-radius:4px}
 details summary{cursor:pointer;color:var(--muted)}
+details.cmd{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:.45rem .9rem;margin:.35rem 0}
+details.cmd>summary{color:var(--fg)}details.cmd>summary code{font-weight:600}details.cmd>summary .sum{color:var(--muted)}
+details.cmd[open]>summary{margin-bottom:.35rem}details.cmd p{margin:.4rem 0}details.cmd ul{margin:.25rem 0;padding-left:1.4rem}
+details.cmd:target{border-color:var(--accent)}details.cmd,h2[id]{scroll-margin-top:4.5rem}table.args{margin:.4rem 0}table.args td:first-child{white-space:nowrap}
 pre.sent{margin:.2rem 0 0;white-space:pre-wrap;overflow-wrap:anywhere;font:.8rem ui-monospace,Consolas,monospace;background:var(--soft);padding:.3rem .5rem;border-radius:4px}
 .error{color:#a11d1d}
 footer{max-width:1200px;margin:0 auto;padding:1rem;color:var(--muted);font-size:.8rem;border-top:1px solid var(--line)}
