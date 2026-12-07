@@ -6,8 +6,13 @@
 //! - `prompt` (UserPromptSubmit): injects what the message points at. A
 //!   broken database blocks the message (exit 2) instead of letting the
 //!   agent work without its memory.
-//! - `stop`: if the session wrote to the database after its last handoff,
-//!   asks the agent for `record_session` before stopping.
+//! - `stop`: if the session wrote to the database or committed (HEAD
+//!   moved) after its last handoff, asks the agent for `record_session`
+//!   before stopping. Claude Code has no hook before `/clear` in which the
+//!   agent can still act (its SessionEnd cannot block, and the model never
+//!   sees its output), so the handoff must already be current when a turn
+//!   ends; the `/handoff` skill that `init --hooks` installs asks for one
+//!   by hand.
 //! - `session-end`: closes the session (time, commit) and releases its
 //!   claims. Without a handoff, its draft becomes one, and a model is
 //!   started in the background to rewrite it from the transcript
@@ -187,7 +192,7 @@ fn handle(event: Event, db: Option<PathBuf>) -> Result<Option<String>> {
             Ok(Some(
                 json!({
                     "decision": "block",
-                    "reason": "nomd: this session changed the project database since its last                                handoff. Call the nomd tool record_session (what was done and the                                next step) before finishing; without the tool, run `nomd handoff                                --summary \"...\" --next \"...\"`. Do not write a handoff file.",
+                    "reason": "nomd: this session changed the project database or committed since                                its last handoff. Call the nomd tool record_session (what was done and the                                next step) before finishing; without the tool, run `nomd handoff                                --summary \"...\" --next \"...\"`. Do not write a handoff file.",
                 })
                 .to_string(),
             ))
@@ -264,6 +269,32 @@ fn context_output(event: Event, text: &str) -> Option<String> {
         .to_string()
     })
 }
+
+/// Where `init --hooks` writes the `/handoff` skill, under the worktree.
+pub const HANDOFF_SKILL_PATH: [&str; 4] = [".claude", "skills", "handoff", "SKILL.md"];
+
+/// The `/handoff` skill: the user asks for the handoff before a `/clear`,
+/// the one moment no hook gives the agent. Only the user invokes it.
+pub const HANDOFF_SKILL: &str = "\
+---
+name: handoff
+description: Record this session's nomd handoff now, before a /clear or a break.
+disable-model-invocation: true
+---
+
+Record this session's handoff in nomd now: the user is about to clear the
+conversation (/clear) or stop, and what is not recorded is lost.
+
+1. Call the nomd tool `record_session`: `summary` is what this session did,
+   decided and left unfinished; `next_step` is the concrete next step for
+   whoever continues. Include what is still open from the handoffs this
+   session received: recording takes them over. Without the tool, run
+   `nomd handoff --summary \"...\" --next \"...\"`.
+2. Next steps that are real work also go in as tasks (`search` first: no
+   duplicates).
+3. Do not write a handoff file. Then tell the user, in one line, that the
+   handoff is recorded and they can run /clear.
+";
 
 /// Hook settings for Claude Code, merged into the JSON object `settings`.
 /// Existing nomd hooks are left alone; other hooks are kept. Returns how

@@ -329,7 +329,9 @@ impl Writer<'_> {
             )?;
         }
         self.conn.execute(
-            "UPDATE sessions SET handoff_event = (SELECT max(id) FROM events) WHERE id = ?1",
+            "UPDATE sessions SET handoff_event = (SELECT max(id) FROM events),
+                    handoff_commit = commit_hash
+              WHERE id = ?1",
             [id],
         )?;
         Ok(())

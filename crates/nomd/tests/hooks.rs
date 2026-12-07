@@ -233,6 +233,75 @@ fn broken_database_blocks_the_prompt_only() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("nomd init"));
 }
 
+fn git(dir: &Path, args: &[&str]) {
+    let ok = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap()
+        .status
+        .success();
+    assert!(ok, "git {args:?}");
+}
+
+/// A /clear gives the agent no turn: the handoff must already be current,
+/// so a commit after it is asked for at the end of the turn, like a write.
+#[test]
+fn stop_asks_for_a_handoff_after_a_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    git(d, &["init", "-q", "-b", "main"]);
+    git(d, &["config", "user.name", "t"]);
+    git(d, &["config", "user.email", "t@example.invalid"]);
+    git(d, &["commit", "-q", "--allow-empty", "-m", "first"]);
+    ok(d, &db, &["init"]);
+    let input = json!({"session_id": "cc-commit", "cwd": d.to_str().unwrap()});
+    hook(d, &db, "session-start", input.clone());
+
+    // Files changed, nothing committed: no handoff asked for.
+    std::fs::write(d.join("a.txt"), "a\n").unwrap();
+    assert_eq!(hook(d, &db, "stop", input.clone()), Value::Null);
+
+    git(d, &["add", "-A"]);
+    git(d, &["commit", "-qm", "second"]);
+    let stop = hook(d, &db, "stop", input.clone());
+    assert_eq!(stop["decision"], "block", "{stop}");
+    assert!(stop["reason"].as_str().unwrap().contains("committed"));
+
+    // The agent records it (here through the CLI): HEAD is covered.
+    ok_as(
+        d,
+        &db,
+        &["handoff", "--summary", "did a", "--next", "do b"],
+        "cc-commit",
+    );
+    assert_eq!(hook(d, &db, "stop", input.clone()), Value::Null);
+
+    // Another commit asks again.
+    git(d, &["commit", "-q", "--allow-empty", "-m", "third"]);
+    assert_eq!(hook(d, &db, "stop", input.clone())["decision"], "block");
+}
+
+#[test]
+fn init_hooks_installs_the_handoff_skill_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    let skill = d.join(".claude/skills/handoff/SKILL.md");
+
+    assert!(ok(d, &db, &["init", "--hooks"]).contains("skill installed"));
+    let text = std::fs::read_to_string(&skill).unwrap();
+    assert!(text.starts_with("---\nname: handoff\n"), "{text}");
+    assert!(text.contains("disable-model-invocation: true"));
+    assert!(text.contains("record_session"));
+
+    // The user's own version is kept.
+    std::fs::write(&skill, "mine").unwrap();
+    assert!(!ok(d, &db, &["init", "--hooks"]).contains("skill installed"));
+    assert_eq!(std::fs::read_to_string(&skill).unwrap(), "mine");
+}
+
 #[test]
 fn auto_memory_choice_is_respected() {
     let dir = tempfile::tempdir().unwrap();

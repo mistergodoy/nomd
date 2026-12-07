@@ -36,7 +36,7 @@ enum Command {
     /// Create the database (shared by every worktree of the repository).
     Init {
         /// Also install the Claude Code hooks in .claude/settings.local.json
-        /// of this worktree.
+        /// of this worktree, and the /handoff skill in .claude/skills/.
         #[arg(long)]
         hooks: bool,
         /// With --hooks: leave Claude Code's auto memory on in this project
@@ -741,6 +741,7 @@ fn init(path: &Path, cwd: &Path, actor: Actor) -> Result<()> {
 /// (personal, not committed), keeping whatever else is there.
 fn install_hooks(cwd: &Path, no_auto_memory: bool) -> Result<()> {
     let root = git::info(cwd).map_or_else(|| cwd.to_path_buf(), |g| g.toplevel);
+    install_handoff_skill(&root)?;
     let path = root.join(".claude").join("settings.local.json");
     let mut settings: serde_json::Value = if path.is_file() {
         let raw = std::fs::read_to_string(&path)
@@ -779,6 +780,28 @@ fn install_hooks(cwd: &Path, no_auto_memory: bool) -> Result<()> {
     println!(
         "Claude Code reads MCP servers when a session starts: open a new session to get the \
          nomd tools (the hooks apply right away)"
+    );
+    Ok(())
+}
+
+/// Writes the `/handoff` skill under the worktree's `.claude/skills/`. An
+/// existing file is never overwritten: it may be the user's own skill, or
+/// one they edited.
+fn install_handoff_skill(root: &Path) -> Result<()> {
+    let path = hook::HANDOFF_SKILL_PATH
+        .iter()
+        .fold(root.to_path_buf(), |p, part| p.join(part));
+    if path.exists() {
+        return Ok(());
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    std::fs::write(&path, hook::HANDOFF_SKILL)
+        .with_context(|| format!("writing {}", path.display()))?;
+    println!(
+        "skill installed: {} (type /handoff before /clear to record the handoff)",
+        path.display()
     );
     Ok(())
 }

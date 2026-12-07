@@ -1288,8 +1288,10 @@ impl Store {
         })
     }
 
-    /// Whether the actor's session wrote something after its last handoff
-    /// (what the Stop hook asks a summary for).
+    /// Whether the actor's session wrote something, or committed, after its
+    /// last handoff (what the Stop hook asks a summary for). The commit is
+    /// the HEAD the hooks last saw (`commit_hash`), against the one at the
+    /// handoff, or at the start without one.
     pub fn needs_handoff(&self) -> Result<bool> {
         let Some(id) = self.actor.session_id else {
             return Ok(false);
@@ -1299,7 +1301,12 @@ impl Store {
                  SELECT 1 FROM events e
                   WHERE e.session_id = ?1
                     AND e.id > coalesce((SELECT handoff_event FROM sessions WHERE id = ?1), 0)
-                    AND e.target_type <> 'session')",
+                    AND e.target_type <> 'session')
+                 OR EXISTS (
+                 SELECT 1 FROM sessions
+                  WHERE id = ?1 AND commit_hash IS NOT NULL
+                    AND coalesce(handoff_commit, start_commit) IS NOT NULL
+                    AND commit_hash <> coalesce(handoff_commit, start_commit))",
             [id],
             |r| r.get(0),
         )?)
@@ -1344,6 +1351,12 @@ impl Store {
             return Err(Error::invalid("summary and next step are both required"));
         };
         let id = self.ensure_session()?;
+        // HEAD now: the Stop hook asks again once the session commits.
+        let head = self
+            .actor
+            .worktree
+            .as_deref()
+            .and_then(|w| crate::git::head_commit(Path::new(w)));
         self.write(|w| {
             let (old_summary, old_next): (Option<String>, Option<String>) = w.conn.query_row(
                 "SELECT summary, next_step FROM sessions WHERE id = ?1",
@@ -1394,8 +1407,10 @@ impl Store {
                 w.take_over(other, Some(id))?;
             }
             w.conn.execute(
-                "UPDATE sessions SET handoff_event = (SELECT max(id) FROM events) WHERE id = ?1",
-                [id],
+                "UPDATE sessions SET handoff_event = (SELECT max(id) FROM events),
+                        handoff_commit = coalesce(?2, commit_hash)
+                  WHERE id = ?1",
+                params![id, head],
             )?;
             Ok(id)
         })

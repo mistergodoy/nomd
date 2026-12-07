@@ -162,6 +162,29 @@ fn handoff_is_needed_only_after_writes() {
 }
 
 #[test]
+fn handoff_is_needed_after_a_commit() {
+    use nomd_core::draft::Activity;
+    let mut s = store();
+    s.start_session(Some("hook-1")).unwrap();
+    let at = |s: &mut Store, head: &str| {
+        s.note_activity(&Activity {
+            head: Some(head),
+            ..Activity::default()
+        })
+        .unwrap();
+    };
+    at(&mut s, "aaa");
+    assert!(!s.needs_handoff().unwrap(), "HEAD where it started");
+    at(&mut s, "bbb");
+    assert!(s.needs_handoff().unwrap(), "committed, no handoff yet");
+    // No git at the actor's worktree here: the HEAD the hooks last saw.
+    s.record_session("did x", "do y").unwrap();
+    assert!(!s.needs_handoff().unwrap());
+    at(&mut s, "ccc");
+    assert!(s.needs_handoff().unwrap());
+}
+
+#[test]
 fn mcp_process_joins_the_hook_session_of_its_worktree() {
     let path = tempfile::tempdir().unwrap();
     let db = path.path().join("state.db");
