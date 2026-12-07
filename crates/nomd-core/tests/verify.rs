@@ -146,3 +146,56 @@ fn stale_work_sessions_and_claims() {
     assert!(s.get_session(never).unwrap().unwrap().ended_at.is_some());
     assert!(s.get_session(current).unwrap().unwrap().ended_at.is_none());
 }
+
+#[test]
+fn sessions_whose_transcript_was_deleted_are_ended() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = |name: &str| tmp.path().join(name).to_string_lossy().replace('\'', "''");
+    std::fs::write(tmp.path().join("alive.jsonl"), "{}\n").unwrap();
+
+    let mut s = store();
+    let gone = s.start_session(Some("gone")).unwrap();
+    let alive = s.start_session(Some("alive")).unwrap();
+    let fresh = s.start_session(Some("fresh")).unwrap();
+    let no_prompt = s.start_session(Some("no-prompt")).unwrap();
+    let no_folder = s.start_session(Some("no-folder")).unwrap();
+    let relative = s.start_session(Some("relative")).unwrap();
+    let current = s.start_session(Some("current")).unwrap();
+    let quiet = "strftime('%Y-%m-%dT%H:%M:%SZ','now','-10 minutes')";
+    let now = "strftime('%Y-%m-%dT%H:%M:%SZ','now')";
+    for (id, transcript, prompt, at) in [
+        (gone, path("gone.jsonl"), "'x'", quiet),
+        (alive, path("alive.jsonl"), "'x'", quiet),
+        (fresh, path("fresh.jsonl"), "'x'", now),
+        (no_prompt, path("no-prompt.jsonl"), "NULL", quiet),
+        (no_folder, path("missing/x.jsonl"), "'x'", quiet),
+        (relative, "projects/x.jsonl".to_string(), "'x'", quiet),
+        (current, path("current.jsonl"), "'x'", quiet),
+    ] {
+        sql(
+            &s,
+            &format!(
+                "UPDATE sessions SET transcript = '{transcript}', last_prompt = {prompt},
+                        activity_at = {at} WHERE id = {id};"
+            ),
+        );
+    }
+
+    let f = s.verify(None, CHECK).unwrap();
+    let sessions = find(&f, "sessions").unwrap();
+    assert!(
+        sessions.message.contains("transcript was deleted"),
+        "{sessions:?}"
+    );
+    assert!(
+        sessions.message.ends_with(&format!(": {gone}")),
+        "{sessions:?}"
+    );
+
+    s.verify(None, FIX).unwrap();
+    let ended = |id| s.get_session(id).unwrap().unwrap().ended_at.is_some();
+    assert!(ended(gone));
+    for id in [alive, fresh, no_prompt, no_folder, relative, current] {
+        assert!(!ended(id), "session {id} is not judged dead");
+    }
+}

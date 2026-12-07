@@ -11,15 +11,24 @@
 //! Checks: `integrity_check` (`quick_check` with `--quick`),
 //! `foreign_key_check`, `integrity-check` of both FTS tables, stale
 //! `search_*` columns, cycles in `blocks` and `parent_id`, items
-//! `in_progress` untouched for 14+ days, sessions with no activity for more
-//! than a day, claims of ended sessions, claims 3+ days old, branches to
-//! resolve (`branch.rs`), branches written to after being resolved, and
-//! tags that are not topics. It fails only if an `error` is left.
+//! `in_progress` untouched for 14+ days, sessions never ended (no activity
+//! for more than a day, or their transcript deleted), claims of ended
+//! sessions, claims 3+ days old, branches to resolve (`branch.rs`),
+//! branches written to after being resolved, and tags that are not topics.
+//! It fails only if an `error` is left.
+//!
+//! A session ends at `SessionEnd`, which does not run when the desktop app
+//! quits: the app stops the CLI at once. Deleting the session afterwards
+//! removes its transcript, so an open session that had a prompt, has been
+//! quiet for a minute and whose transcript file is gone (its folder still
+//! there) is ended without waiting the day. A run with
+//! `--no-session-persistence` never writes the file: if it outlasts that
+//! minute without a hook, it is ended too, and its next prompt reopens it.
 //!
 //! With `fix`, only safe repairs are made: rebuilding the search index,
-//! ending sessions left open for more than a day (and releasing their
-//! claims), releasing claims of ended sessions, and marking branches the
-//! repository shows as merged. The rest is reported.
+//! ending those sessions (and releasing their claims), releasing claims of
+//! ended sessions, and marking branches the repository shows as merged. The
+//! rest is reported.
 //!
 //! At `SessionStart` the hook takes the daily backup and runs
 //! `verify --quick --fix`; what is left as a warning or error goes into the
@@ -71,8 +80,21 @@ const STALE_IN_PROGRESS_DAYS: i64 = 14;
 const STALE_CLAIM_DAYS: i64 = 3;
 const OPEN_SESSION_DAYS: i64 = 1;
 
+const GONE_TRANSCRIPT_MINUTES: i64 = 1;
+
 fn ago(days: i64) -> String {
     format!("strftime('%Y-%m-%dT%H:%M:%SZ','now','-{days} days')")
+}
+
+fn minutes_ago(minutes: i64) -> String {
+    format!("strftime('%Y-%m-%dT%H:%M:%SZ','now','-{minutes} minutes')")
+}
+
+/// The transcript was there and is not: an absolute path (one written on
+/// another system, such as a Windows path read from WSL, is not judged)
+/// whose folder still exists and the file does not.
+fn transcript_deleted(path: &Path) -> bool {
+    path.is_absolute() && path.parent().is_some_and(Path::is_dir) && !path.exists()
 }
 
 fn ids(v: &[i64]) -> String {
@@ -286,6 +308,44 @@ impl Store {
                     "{} session(s) quiet for a day and never ended (no SessionEnd): {}",
                     open.len(),
                     open.iter()
+                        .map(|i| i.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                fixed,
+            );
+        }
+        // Open, quiet for a moment, and its transcript is gone: the session
+        // was deleted (the desktop app removes the file) after it stopped
+        // without SessionEnd (the app quit). Only once it had a prompt, so
+        // the file had time to be written.
+        let candidates: Vec<(i64, String)> = self
+            .connection()
+            .prepare(&format!(
+                "SELECT id, transcript FROM sessions
+                  WHERE ended_at IS NULL AND transcript IS NOT NULL AND last_prompt IS NOT NULL
+                    AND coalesce(activity_at, started_at) < {}
+                    AND coalesce(activity_at, started_at) >= {}
+                    AND id IS NOT ?1 ORDER BY id",
+                minutes_ago(GONE_TRANSCRIPT_MINUTES),
+                ago(OPEN_SESSION_DAYS)
+            ))?
+            .query_map([current], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let gone: Vec<i64> = candidates
+            .into_iter()
+            .filter(|(_, t)| transcript_deleted(Path::new(t)))
+            .map(|(id, _)| id)
+            .collect();
+        if !gone.is_empty() {
+            let fixed = opts.fix && gone.iter().all(|&id| self.close_session(id, None).is_ok());
+            push(
+                Severity::Info,
+                "sessions",
+                format!(
+                    "{} session(s) never ended whose transcript was deleted: {}",
+                    gone.len(),
+                    gone.iter()
                         .map(|i| i.to_string())
                         .collect::<Vec<_>>()
                         .join(", ")
