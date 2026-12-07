@@ -129,6 +129,22 @@ mod flex {
     pub fn opt_id<'de, D: Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
         Option::<Raw>::deserialize(d)?.map(parse).transpose()
     }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+
+    /// A list of strings, also given as one string or null.
+    pub fn strings<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+        Ok(match Option::<OneOrMany>::deserialize(d)? {
+            None => Vec::new(),
+            Some(OneOrMany::One(s)) => vec![s],
+            Some(OneOrMany::Many(v)) => v,
+        })
+    }
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -234,9 +250,12 @@ pub struct ListItems {
     /// Filter by kind (task, debt, decision, note, bug).
     #[serde(default)]
     kind: Vec<String>,
-    /// A topic (or one of its aliases).
+    /// Topics (or their aliases): items with any of them.
+    #[serde(default, alias = "tag", deserialize_with = "flex::strings")]
+    tags: Vec<String>,
+    /// With tags: only items with every topic given.
     #[serde(default)]
-    tag: Option<String>,
+    all_tags: bool,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -290,6 +309,12 @@ pub struct Search {
     /// Default: 20.
     #[serde(default)]
     limit: Option<usize>,
+    /// Only items with any of these topics (or their aliases).
+    #[serde(default, alias = "tag", deserialize_with = "flex::strings")]
+    tags: Vec<String>,
+    /// With tags: only items with every topic given.
+    #[serde(default)]
+    all_tags: bool,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -477,12 +502,13 @@ impl Nomd {
         })
     }
 
-    #[tool(description = "List items by status, kind or tag (default: everything not closed).")]
+    #[tool(description = "List items by status, kind or topics (default: everything not closed).")]
     fn list_items(&self, Parameters(p): Parameters<ListItems>) -> ToolResult {
         let filter = ItemFilter {
             statuses: parse_all(&p.status)?,
             kinds: parse_all(&p.kind)?,
-            tag: p.tag,
+            tags: p.tags,
+            all_tags: p.all_tags,
             include_archived: false,
         };
         self.with(false, |s| Ok(render::item_list(&s.list_items(&filter)?)))
@@ -494,7 +520,7 @@ impl Nomd {
     fn search(&self, Parameters(p): Parameters<Search>) -> ToolResult {
         let limit = p.limit.unwrap_or(20).clamp(1, 100);
         self.with(false, |s| {
-            let hits = s.search(&p.query, limit)?;
+            let hits = s.search_tagged(&p.query, &p.tags, p.all_tags, limit)?;
             if hits.is_empty() {
                 return Ok("(no matches)\n".to_owned());
             }

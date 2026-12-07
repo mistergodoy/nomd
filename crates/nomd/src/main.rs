@@ -75,8 +75,12 @@ enum Command {
         /// Filter by kind (repeatable).
         #[arg(short, long)]
         kind: Vec<Kind>,
-        #[arg(long)]
-        tag: Option<String>,
+        /// Filter by topic (repeatable): items with any of them.
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        /// With --tag: only items with every topic given.
+        #[arg(long, requires = "tags")]
+        all_tags: bool,
         /// Every status, archived included.
         #[arg(long, conflicts_with = "status")]
         all: bool,
@@ -118,6 +122,12 @@ enum Command {
         query: Vec<String>,
         #[arg(short, long, default_value_t = 20)]
         limit: usize,
+        /// Only items with this topic (repeatable): any of them.
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        /// With --tag: only items with every topic given.
+        #[arg(long, requires = "tags")]
+        all_tags: bool,
     },
     /// Rules for the agent (what CLAUDE.md used to hold).
     Rule {
@@ -467,13 +477,15 @@ fn run(cli: Cli) -> Result<()> {
         Command::Ls {
             status,
             kind,
-            tag,
+            tags,
+            all_tags,
             all,
         } => {
             let filter = ItemFilter {
                 statuses: if all { Status::ALL.to_vec() } else { status },
                 kinds: kind,
-                tag,
+                tags,
+                all_tags,
                 include_archived: all,
             };
             print!("{}", render::item_list(&store.list_items(&filter)?));
@@ -514,8 +526,13 @@ fn run(cli: Cli) -> Result<()> {
             store.reindex()?;
             println!("search index rebuilt");
         }
-        Command::Search { query, limit } => {
-            let hits = store.search(&query.join(" "), limit)?;
+        Command::Search {
+            query,
+            limit,
+            tags,
+            all_tags,
+        } => {
+            let hits = store.search_tagged(&query.join(" "), &tags, all_tags, limit)?;
             if hits.is_empty() {
                 println!("(no matches)");
             }

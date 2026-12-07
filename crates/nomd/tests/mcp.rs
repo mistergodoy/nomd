@@ -258,6 +258,36 @@ note: the semantic check did not run"
         "updated #1"
     );
 
+    // Filters by topic: any of them by default, every one with all_tags;
+    // one topic may come as plain text under the old name `tag`.
+    c.ok("update_item", json!({"id": 2, "add_tags": ["cli"]}));
+    let parser = c.ok("list_items", json!({"tag": "parser"}));
+    assert!(
+        parser.contains("Write the parser") && !parser.contains("Ship"),
+        "{parser}"
+    );
+    let any = c.ok("list_items", json!({"tags": ["parser", "cli"]}));
+    assert!(
+        any.contains("Write the parser") && any.contains("Ship"),
+        "{any}"
+    );
+    let both = c.ok(
+        "list_items",
+        json!({"tags": ["parser", "cli"], "all_tags": true}),
+    );
+    assert!(
+        !both.contains("Write the parser") && !both.contains("Ship"),
+        "{both}"
+    );
+    assert!(
+        c.ok("search", json!({"query": "parser", "tag": "parser"}))
+            .contains("Write the parser")
+    );
+    assert_eq!(
+        c.ok("search", json!({"query": "parser", "tags": ["cli"]})),
+        "(no matches)\n"
+    );
+
     // Rules and handoff.
     assert_eq!(
         c.ok(

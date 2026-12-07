@@ -295,7 +295,7 @@ fn list_filters() {
 
     let tagged = s
         .list_items(&ItemFilter {
-            tag: Some("Sintaxe".into()),
+            tags: vec!["Sintaxe".into()],
             statuses: Status::ALL.to_vec(),
             ..Default::default()
         })

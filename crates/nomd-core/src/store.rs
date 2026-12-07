@@ -598,15 +598,8 @@ impl Store {
             );
             clauses.push(format!("i.kind IN ({p})"));
         }
-        if let Some(tag) = &filter.tag {
-            // An alias finds its topic; an unknown word, a tag from before topics.
-            let slug = crate::topics::slug(tag);
-            let tag =
-                crate::topics::lookup(&self.conn, &slug)?.unwrap_or_else(|| tag.trim().to_owned());
-            let p = placeholders(vec![tag], &mut values);
-            clauses.push(format!(
-                "EXISTS (SELECT 1 FROM tags t WHERE t.item_id = i.id AND t.name = {p})"
-            ));
+        if !filter.tags.is_empty() {
+            clauses.push(self.tag_clause(&filter.tags, filter.all_tags, &mut values)?);
         }
         if !filter.include_archived {
             clauses.push("i.archived = 0".into());
@@ -618,6 +611,35 @@ impl Store {
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), item_from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// SQL condition on item `i` for a tag filter, its values appended to
+    /// `values`: tagged with any of `tags`, or with every one of them if `all`.
+    /// An alias finds its topic, and an unknown word stays as written (a tag
+    /// from before topics); two spellings of one topic count once.
+    fn tag_clause(&self, tags: &[String], all: bool, values: &mut Vec<Value>) -> Result<String> {
+        let mut names = std::collections::BTreeSet::new();
+        for tag in tags {
+            let slug = crate::topics::slug(tag);
+            names.insert(
+                crate::topics::lookup(&self.conn, &slug)?.unwrap_or_else(|| tag.trim().to_owned()),
+            );
+        }
+        let wanted = names.len();
+        let first = values.len() + 1;
+        values.extend(names.into_iter().map(Value::Text));
+        let p = (first..=values.len())
+            .map(|n| format!("?{n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Ok(if all {
+            format!(
+                "(SELECT COUNT(DISTINCT t.name) FROM tags t \
+                 WHERE t.item_id = i.id AND t.name IN ({p})) = {wanted}"
+            )
+        } else {
+            format!("EXISTS (SELECT 1 FROM tags t WHERE t.item_id = i.id AND t.name IN ({p}))")
+        })
     }
 
     /// Tags of every item that has any, by item id, each list sorted.
@@ -731,18 +753,37 @@ impl Store {
     /// Full-text search over title and body, most relevant first.
     /// Includes closed and archived items.
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+        self.search_tagged(query, &[], false, limit)
+    }
+
+    /// [`Store::search`] over the items tagged with any of `tags` (topics or
+    /// their aliases), or with every one of them if `all`. Empty `tags`:
+    /// every item.
+    pub fn search_tagged(
+        &self,
+        query: &str,
+        tags: &[String],
+        all: bool,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>> {
         let Some(q) = fts_query(query) else {
             return Ok(Vec::new());
+        };
+        let mut values = vec![Value::Text(q), Value::Integer(limit as i64)];
+        let tag_clause = if tags.is_empty() {
+            String::new()
+        } else {
+            format!("AND {}", self.tag_clause(tags, all, &mut values)?)
         };
         let sql = format!(
             "SELECT {ITEM_COLUMNS}, bm25(items_fts, 10.0, 1.0) AS rank
                FROM items_fts JOIN items i ON i.id = items_fts.rowid
-              WHERE items_fts MATCH ?1
+              WHERE items_fts MATCH ?1 {tag_clause}
               ORDER BY rank, i.id
               LIMIT ?2"
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![q, limit as i64], |r| {
+        let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), |r| {
             Ok(SearchHit {
                 item: item_from_row(r)?,
                 score: -r.get::<_, f64>(16)?,

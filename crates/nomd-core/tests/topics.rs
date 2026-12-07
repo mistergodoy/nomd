@@ -313,7 +313,7 @@ fn tags_are_topics_or_their_aliases() {
 
     let found = s
         .list_items(&ItemFilter {
-            tag: Some("pesquisa".into()),
+            tags: vec!["pesquisa".into()],
             statuses: Status::ALL.to_vec(),
             ..Default::default()
         })
@@ -582,4 +582,54 @@ fn the_judge_checks_new_aliases_and_descriptions() {
     };
     let m = refused(s.update_topic("hooks", patch, &judge));
     assert!(m.contains("semantic") && m.contains("'busca'"), "{m}");
+}
+
+#[test]
+fn filters_take_several_topics_any_or_all() {
+    let mut s = seeded();
+    let item = |s: &mut Store, title: &str, tags: &[&str]| {
+        let mut n = NewItem::new(Kind::Task, title);
+        n.tags = tags.iter().map(|t| t.to_string()).collect();
+        s.create_item(n).unwrap()
+    };
+    let a = item(&mut s, "índice de busca", &["busca"]);
+    let b = item(&mut s, "busca dentro do hook", &["busca", "hooks"]);
+    let c = item(&mut s, "hook de parada", &["hooks"]);
+    item(&mut s, "sem assunto", &[]);
+
+    let ids = |s: &Store, tags: &[&str], all_tags: bool| {
+        s.list_items(&ItemFilter {
+            tags: tags.iter().map(|t| t.to_string()).collect(),
+            all_tags,
+            ..Default::default()
+        })
+        .unwrap()
+        .iter()
+        .map(|i| i.id)
+        .collect::<Vec<_>>()
+    };
+    let mut any = ids(&s, &["pesquisa", "hooks"], false);
+    any.sort();
+    assert_eq!(any, [a, b, c], "an alias finds its topic");
+    assert_eq!(ids(&s, &["pesquisa", "hooks"], true), [b]);
+    let mut same = ids(&s, &["busca", "Pesquisa"], true);
+    same.sort();
+    assert_eq!(same, [a, b], "two spellings of one topic count once");
+    assert!(ids(&s, &["busca", "nada"], true).is_empty());
+
+    let hits = |tags: &[&str], all: bool| {
+        let tags: Vec<String> = tags.iter().map(|t| t.to_string()).collect();
+        let mut v = s
+            .search_tagged("busca", &tags, all, 10)
+            .unwrap()
+            .iter()
+            .map(|h| h.item.id)
+            .collect::<Vec<_>>();
+        v.sort();
+        v
+    };
+    assert_eq!(hits(&[], false), [a, b]);
+    assert_eq!(hits(&["hooks"], false), [b]);
+    assert_eq!(hits(&["busca", "hooks"], true), [b]);
+    assert!(hits(&["nada"], false).is_empty());
 }

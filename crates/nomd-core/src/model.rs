@@ -170,7 +170,10 @@ pub struct ItemPatch {
 pub struct ItemFilter {
     pub statuses: Vec<Status>,
     pub kinds: Vec<Kind>,
-    pub tag: Option<String>,
+    /// Items tagged with any of these topics (or their aliases). Empty: no filter.
+    pub tags: Vec<String>,
+    /// With `tags`: only items tagged with every one of them.
+    pub all_tags: bool,
     pub include_archived: bool,
 }
 
