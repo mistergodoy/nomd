@@ -67,6 +67,21 @@
 //! to `INDEX_MAX`, then "… and N more"), so it can come in full with a
 //! later prompt.
 //!
+//! # Claiming an item (`Store::context_claim`, `CLAIM_BUDGET`)
+//!
+//! The MCP tool `claim` answers with the decisions and notes the work on
+//! the item needs (#97), one title line each, under a heading, after its
+//! confirmation. Candidates: linked either way (`CITED`, never judged),
+//! sharing a file reference (`CLAIM_SAME_FILE`) or a topic
+//! (`CLAIM_SAME_TOPIC` each), and the full-text match of the item's title
+//! and start of body, among decisions and notes only, as for a prompt.
+//! Those reaching `THRESHOLD` and not given to the session in this epoch
+//! (in full or as a title) go, but the linked ones, to the relevance judge
+//! as "Work on #N: title. body"; what it does not keep stays out, and if it
+//! fails the mechanical ranking stands. At most `CLAIM_MAX` lines. They
+//! are recorded as pulled title lines (`via` `MCP claim`): in the session's
+//! history, neither hit nor noise.
+//!
 //! # What is recorded
 //!
 //! Every entry about an item, rule or handoff goes to `injections` with the
@@ -150,6 +165,13 @@ const MESSAGE_CHARS: usize = 120;
 const TEXT_CANDIDATES: usize = 30;
 const BODY_CHARS: usize = 600;
 const INDEX_MAX: usize = 12;
+/// Claiming an item (#97): a decision or note sharing a file reference, or
+/// one topic, with it (a link counts `CITED`, text as for a prompt).
+const CLAIM_SAME_FILE: f64 = 4.0;
+const CLAIM_SAME_TOPIC: f64 = 0.75;
+/// Title lines a claim brings, at most, and their budget.
+const CLAIM_MAX: usize = 8;
+const CLAIM_BUDGET: usize = 600;
 /// To-do titles at the start of a session, at least (every P0/P1 if more).
 const START_TODO_MIN: usize = 5;
 /// At most this many items, and this many rules, go to the judge.
@@ -442,6 +464,22 @@ impl<'a> Builder<'a> {
         )?)
     }
 
+    /// Whether this session got `target`'s title line in the current epoch:
+    /// the conversation has it, so a claim does not list it again.
+    fn listed(&self, target: Target) -> Result<bool> {
+        let Some((session, epoch)) = self.session else {
+            return Ok(false);
+        };
+        let (kind, id) = target.parts();
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM injections
+                             WHERE session_id = ?1 AND epoch = ?2 AND target_type = ?3
+                               AND target_id = ?4 AND title_only = 1)",
+            params![session, epoch, kind, id],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Starts a section; its header is written with its first entry.
     fn section(&mut self, title: impl Into<String>) {
         self.section = Some(title.into());
@@ -541,7 +579,11 @@ impl<'a> Builder<'a> {
         if self.out.is_empty() && !always {
             return Ok(Context::default());
         }
-        let text = format!("{preamble}\n{}", self.out);
+        let text = if preamble.is_empty() {
+            std::mem::take(&mut self.out)
+        } else {
+            format!("{preamble}\n{}", self.out)
+        };
         let tokens = self.counter.tokens(&text);
         if let Some((session, epoch)) = self.session {
             let tx = self.conn.unchecked_transaction()?;
@@ -1102,6 +1144,166 @@ impl Store {
         }
 
         let mut ctx = b.finish(PROMPT_PREAMBLE, false)?;
+        ctx.judged = judged;
+        ctx.dropped = dropped;
+        ctx.judge_error = judge_error;
+        Ok(ctx)
+    }
+
+    /// Decisions and notes related to item `id`, which the agent just
+    /// claimed (MCP `claim`, #97): title lines under one heading, or an
+    /// empty context when there is none (see the module doc).
+    pub fn context_claim(
+        &self,
+        id: i64,
+        counter: &dyn TokenCounter,
+        judge: Option<&dyn RelevanceJudge>,
+    ) -> Result<Context> {
+        let conn = self.connection();
+        let item = self.get_item(id)?;
+        let mut scores: HashMap<i64, f64> = HashMap::new();
+        // Linked either way: never judged.
+        let mut linked: BTreeSet<i64> = BTreeSet::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT dst_id FROM links WHERE src_id = ?1
+                 UNION SELECT src_id FROM links WHERE dst_id = ?1",
+            )?;
+            for other in stmt.query_map([id], |r| r.get::<_, i64>(0))? {
+                let other = other?;
+                *scores.entry(other).or_default() += CITED;
+                linked.insert(other);
+            }
+        }
+        {
+            let mut stmt = conn.prepare(
+                "SELECT o.item_id FROM refs r
+                   JOIN refs o ON o.kind = 'file' AND o.value = r.value AND o.item_id <> r.item_id
+                  WHERE r.item_id = ?1 AND r.kind = 'file'",
+            )?;
+            for other in stmt.query_map([id], |r| r.get::<_, i64>(0))? {
+                *scores.entry(other?).or_default() += CLAIM_SAME_FILE;
+            }
+        }
+        {
+            let mut stmt = conn.prepare(
+                "SELECT o.item_id FROM tags t JOIN tags o ON o.name = t.name AND o.item_id <> t.item_id
+                  WHERE t.item_id = ?1",
+            )?;
+            for other in stmt.query_map([id], |r| r.get::<_, i64>(0))? {
+                *scores.entry(other?).or_default() += CLAIM_SAME_TOPIC;
+            }
+        }
+        let about = format!(
+            "{} {}",
+            item.title,
+            excerpt(item.body.as_deref().unwrap_or(""), JUDGE_BODY_CHARS)
+        );
+        let terms = terms(&about, MAX_TERMS);
+        if let Some(q) = any_of(&terms) {
+            // Among decisions and notes only, the item itself left out: it
+            // would be the best hit and squeeze every ratio.
+            let mut stmt = conn.prepare(
+                "SELECT i.id, bm25(items_fts, 10.0, 1.0), i.search_title, coalesce(i.search_body, ''),
+                        i.title
+                   FROM items_fts JOIN items i ON i.id = items_fts.rowid
+                  WHERE items_fts MATCH ?1 AND i.id <> ?3 AND i.kind IN ('decision', 'note')
+                  ORDER BY 2, i.id LIMIT ?2",
+            )?;
+            let hits = stmt
+                .query_map(params![q, TEXT_CANDIDATES as i64, id], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        -r.get::<_, f64>(1)?,
+                        format!("{} {}", r.get::<_, String>(2)?, r.get::<_, String>(3)?),
+                        name_terms(&r.get::<_, String>(4)?),
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (other, s) in text_scores(&terms, &hits) {
+                *scores.entry(other).or_default() += s;
+            }
+        }
+
+        let mut b = Builder::new(self, counter, "pulled", CLAIM_BUDGET)?;
+        b.via = Some("MCP claim".to_owned());
+        // Decisions and notes, live, that reach the threshold and this
+        // session has not seen in this context epoch, strongest first.
+        let mut ranked: Vec<(Item, f64)> = Vec::new();
+        for (other, s) in scores {
+            if s < THRESHOLD || other == id {
+                continue;
+            }
+            let Ok(i) = self.get_item(other) else {
+                continue;
+            };
+            if !matches!(i.kind, Kind::Decision | Kind::Note)
+                || i.archived
+                || i.status == Status::Discarded
+                || b.already(Target::Item(other), Some(&i.updated_at))?
+                || b.listed(Target::Item(other))?
+            {
+                continue;
+            }
+            ranked.push((i, s));
+        }
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.id.cmp(&b.0.id)));
+
+        let mut judged = Vec::new();
+        let mut dropped = Vec::new();
+        let mut judge_error = None;
+        if let Some(judge) = judge {
+            let candidates: Vec<Candidate> = ranked
+                .iter()
+                .filter(|(i, _)| !linked.contains(&i.id))
+                .take(JUDGE_MAX)
+                .map(|(i, _)| Candidate {
+                    key: format!("#{}", i.id),
+                    kind: i.kind.as_str().to_owned(),
+                    title: i.title.clone(),
+                    text: excerpt(i.body.as_deref().unwrap_or(""), JUDGE_BODY_CHARS),
+                })
+                .collect();
+            if !candidates.is_empty() {
+                // Asked as the user would: what does this work need?
+                let message = format!(
+                    "Work on #{id} ({}): {}. {}",
+                    item.kind.as_str(),
+                    item.title,
+                    excerpt(item.body.as_deref().unwrap_or(""), JUDGE_BODY_CHARS)
+                );
+                let handoff = self.latest_handoff()?;
+                let ask = RelevanceAsk {
+                    message: &message,
+                    handoff: handoff.as_deref(),
+                    candidates: &candidates,
+                };
+                match judge.relevant(&ask) {
+                    // Every weak entry it did not keep stays out, those
+                    // past the cap included.
+                    Ok(keep) => ranked.retain(|(i, _)| {
+                        let key = format!("#{}", i.id);
+                        let stays = linked.contains(&i.id) || keep.contains(&key);
+                        if !stays {
+                            dropped.push(key);
+                        }
+                        stays
+                    }),
+                    Err(e) => judge_error = Some(e),
+                }
+                judged = candidates.into_iter().map(|c| c.key).collect();
+            }
+        }
+
+        b.section(format!(
+            "decisions and notes related to #{id} (titles only: call show for details)"
+        ));
+        for (i, _) in ranked.iter().take(CLAIM_MAX) {
+            if !b.push_title(&render::item_line(i), Target::Item(i.id)) {
+                break;
+            }
+        }
+        let mut ctx = b.finish("", false)?;
         ctx.judged = judged;
         ctx.dropped = dropped;
         ctx.judge_error = judge_error;

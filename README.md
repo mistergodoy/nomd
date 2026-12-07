@@ -181,6 +181,11 @@ The agent gets 19 MCP tools:
 - rules: `list_rules`, `create_rule`, `set_rule_active`;
 - topics: `list_topics`, `create_topic`, `update_topic`, `merge_topic`.
 
+`claim` also answers with the decisions and notes the work on the item
+needs, one title line each: the ones linked to it, plus those sharing a file
+or topic with it or matching its text that the relevance judge keeps.
+`nomd context --claim N` previews the list.
+
 ## Compared with
 
 | | Markdown (Memory Bank, `CLAUDE.md`, `TODO.md`) | Beads (`bd`) | nomd |

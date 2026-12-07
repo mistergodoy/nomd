@@ -176,6 +176,10 @@ enum Command {
         /// start of a session.
         #[arg(long)]
         prompt: Option<String>,
+        /// What the MCP tool `claim` would list for this item: the related
+        /// decisions and notes (the item is not claimed).
+        #[arg(long, value_name = "ID", conflicts_with_all = ["prompt", "budget"])]
+        claim: Option<i64>,
         /// Token budget.
         #[arg(long)]
         budget: Option<usize>,
@@ -445,21 +449,41 @@ fn run(cli: Cli) -> Result<()> {
         Command::SummarizeSession { id } => println!("{}", summary::run(&mut store, &path, id)?),
         Command::Context {
             prompt,
+            claim,
             budget,
             judge,
         } => {
             use nomd_core::context::{DEFAULT_COUNTER, PROMPT_BUDGET, START_BUDGET};
+            let pick = |judge: Option<&str>| match judge {
+                None => relevance::from_env(),
+                Some("jev") => relevance::jev_from_env(None),
+                Some("claude") => relevance::claude_from_env(None),
+                _ => None,
+            };
+            if let Some(id) = claim {
+                let judge = pick(judge.as_deref());
+                let ctx = store.context_claim(id, &DEFAULT_COUNTER, judge.as_deref())?;
+                if let Some(e) = &ctx.judge_error {
+                    eprintln!("nomd: the relevance judge failed, nothing was left out: {e}");
+                } else if !ctx.dropped.is_empty() {
+                    eprintln!(
+                        "nomd: left out by the relevance judge: {}",
+                        ctx.dropped.join(" ")
+                    );
+                }
+                if ctx.text.is_empty() {
+                    println!("(no related decision or note)");
+                } else {
+                    print!("{}", ctx.text);
+                }
+                return Ok(());
+            }
             let ctx = match prompt {
                 Some(p) if judge.as_deref() == Some("compare") => {
                     return compare_judges(&store, &p, &cwd, budget.unwrap_or(PROMPT_BUDGET));
                 }
                 Some(p) => {
-                    let judge = match judge.as_deref() {
-                        None => relevance::from_env(),
-                        Some("jev") => relevance::jev_from_env(None),
-                        Some("claude") => relevance::claude_from_env(None),
-                        _ => None,
-                    };
+                    let judge = pick(judge.as_deref());
                     let ctx = store.context_prompt_with(
                         &p,
                         &git::changed_files(&cwd),

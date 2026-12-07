@@ -660,3 +660,114 @@ fn a_failing_judge_leaves_the_mechanical_selection() {
     assert!(quiet.asked.borrow().is_empty());
     assert!(ctx.judged.is_empty());
 }
+
+#[test]
+fn claim_lists_related_decisions_and_notes() {
+    // #97: linked, same file, text; only decisions and notes.
+    let mut s = store();
+    let task = item(
+        &mut s,
+        Kind::Task,
+        "Tokenizer for the grammar",
+        Some("Split source into tokens following the grammar rules."),
+        &["src/lexer.rs"],
+    );
+    let linked = item(
+        &mut s,
+        Kind::Decision,
+        "Hand-written parsers only",
+        None,
+        &[],
+    );
+    s.link(task, LinkKind::Related, linked).unwrap();
+    let same_file = item(
+        &mut s,
+        Kind::Decision,
+        "Lexer keeps byte offsets",
+        None,
+        &["src/lexer.rs"],
+    );
+    let by_text = item(
+        &mut s,
+        Kind::Note,
+        "Tokenizer grammar ambiguity found",
+        Some("The grammar has two token rules for the same input."),
+        &[],
+    );
+    item(&mut s, Kind::Decision, "Use SQLite for state", None, &[]);
+    item(
+        &mut s,
+        Kind::Task,
+        "Another task on the lexer",
+        None,
+        &["src/lexer.rs"],
+    );
+    let gone = item(
+        &mut s,
+        Kind::Decision,
+        "Old lexer choice",
+        None,
+        &["src/lexer.rs"],
+    );
+    s.set_status(gone, Status::Discarded, None).unwrap();
+
+    // Without a judge: the mechanical ranking, linked first.
+    let c = s.context_claim(task, &DEFAULT_COUNTER, None).unwrap();
+    let t = &c.text;
+    assert!(
+        t.starts_with(&format!(
+            "## decisions and notes related to #{task} (titles only: call show for details)\n#{linked}"
+        )),
+        "{t}"
+    );
+    for want in [same_file, by_text] {
+        assert!(t.contains(&format!("#{want} ")), "#{want} missing: {t}");
+    }
+    for title in ["SQLite", "Another task", "Old lexer"] {
+        assert!(!t.contains(title), "{title}: {t}");
+    }
+
+    // The judge decides on all but the linked one, asked as "Work on #N".
+    let judge = FakeJudge::new(&[format!("#{by_text}")], false);
+    let c = s
+        .context_claim(task, &DEFAULT_COUNTER, Some(&judge))
+        .unwrap();
+    let asked = judge.asked.borrow();
+    assert!(
+        asked[0]
+            .0
+            .starts_with(&format!("Work on #{task} (task): Tokenizer"))
+    );
+    assert!(!asked[0].2.contains(&format!("#{linked}")));
+    assert!(c.text.contains(&format!("#{linked} ")) && c.text.contains(&format!("#{by_text} ")));
+    assert!(!c.text.contains(&format!("#{same_file} ")), "{}", c.text);
+    assert_eq!(c.dropped, vec![format!("#{same_file}")]);
+    // A failing judge leaves the mechanical ranking.
+    let failing = FakeJudge::new(&[], true);
+    let c = s
+        .context_claim(task, &DEFAULT_COUNTER, Some(&failing))
+        .unwrap();
+    assert!(c.judge_error.is_some() && c.text.contains(&format!("#{same_file} ")));
+
+    // In a session: recorded as pulled title lines via MCP claim, and not
+    // listed again in the same epoch.
+    s.start_session(Some("a")).unwrap();
+    let first = s.context_claim(task, &DEFAULT_COUNTER, None).unwrap();
+    assert!(!first.text.is_empty());
+    let (n, via): (i64, String) = s
+        .connection()
+        .query_row(
+            "SELECT count(*), max(via) FROM injections
+              WHERE origin = 'pulled' AND title_only = 1 AND target_type = 'item'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((n, via.as_str()), (3, "MCP claim"));
+    assert!(
+        s.context_claim(task, &DEFAULT_COUNTER, None)
+            .unwrap()
+            .text
+            .is_empty()
+    );
+}

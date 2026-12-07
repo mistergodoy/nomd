@@ -457,7 +457,7 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Claim an item for this session before working on it (fails if another session holds it), or release it."
+        description = "Claim an item for this session before working on it (fails if another session holds it), or release it. A claim also lists, by title, the decisions and notes related to the item that this work needs (call show for one)."
     )]
     fn claim(&self, Parameters(p): Parameters<Claim>) -> ToolResult {
         self.with(true, |s| {
@@ -467,7 +467,16 @@ impl Nomd {
                 Ok(format!("#{} released", p.id))
             } else {
                 s.claim(p.id, &holder)?;
-                Ok(format!("#{} claimed by {holder}", p.id))
+                // The decisions and notes this work needs (#97). The claim
+                // stands whatever happens here.
+                let judge = crate::relevance::from_env();
+                let related = s
+                    .context_claim(p.id, &nomd_core::context::DEFAULT_COUNTER, judge.as_deref())
+                    .map(|c| c.text)
+                    .unwrap_or_default();
+                Ok(format!("#{} claimed by {holder}\n{related}", p.id)
+                    .trim_end()
+                    .to_owned())
             }
         })
     }
