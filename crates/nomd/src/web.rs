@@ -3,7 +3,7 @@
 //!
 //! | Page | Stands for | Content |
 //! |---|---|---|
-//! | `/` (Start) | what was read at start | brief, `always` rules, pending handoffs, open sessions, items in progress with body, items blocked from outside, ready |
+//! | `/` (Start) | what was read at start | the usage guide built into the binary, brief, `always` rules, pending handoffs, open sessions, items in progress with body, items blocked from outside, ready |
 //! | `/rules` | AGENTS.md / CLAUDE.md | rules grouped: always, `project`/`global`, by path; inactive ones marked |
 //! | `/handoff` | HANDOFF.md | pending handoffs (automatic ones marked), open sessions with their draft, taken-over ones; filter by branch |
 //! | `/items` | the rest | every item, filtered |
@@ -41,6 +41,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use nomd_core::context::GUIDE;
 use nomd_core::topics::Topic;
 use nomd_core::{
     Error, Event, Item, ItemFilter, Kind, LinkKind, RefKind, Rule, Session, Status, Store, render,
@@ -341,6 +342,17 @@ fn start(store: &Store) -> Res {
     let tags = store.tags_by_item()?;
     let mut c = String::new();
 
+    // The same text opens every session, before the brief, and is the MCP
+    // server's instructions. It lives in the binary, not in the database.
+    let _ = write!(
+        c,
+        "<section><h2>Usage guide</h2>\
+         <article class=\"card guide\"><div class=\"body\">{}</div></article>\
+         <p class=\"note\">Built into this nomd version, the same in every project: \
+         it opens every session and is the MCP server's instructions.</p></section>",
+        inline_code(&text(GUIDE))
+    );
+
     c.push_str("<section><h2>Project</h2>");
     match store.brief()? {
         Some(b) => {
@@ -425,8 +437,8 @@ fn start(store: &Store) -> Res {
         store,
         "Start",
         "start",
-        "What an agent gets when a session starts: the project brief, the always-on \
-         rules, the pending handoffs, the work in progress and what is ready.",
+        "What an agent gets when a session starts: the usage guide, the project brief, \
+         the always-on rules, the pending handoffs, the work in progress and what is ready.",
         &c,
     ))
 }
@@ -1396,6 +1408,27 @@ fn text(s: &str) -> String {
     out
 }
 
+/// Text already escaped by [`text`], with each pair of backticks turned
+/// into `<code>`. An unpaired backtick stays as it is.
+fn inline_code(html: &str) -> String {
+    let parts: Vec<&str> = html.split('`').collect();
+    let mut out = String::with_capacity(html.len());
+    for (i, part) in parts.iter().enumerate() {
+        let closed = i + 1 < parts.len();
+        match (i % 2, closed) {
+            (1, true) => {
+                let _ = write!(out, "<code>{part}</code>");
+            }
+            (1, false) => {
+                out.push('`');
+                out.push_str(part);
+            }
+            _ => out.push_str(part),
+        }
+    }
+    out
+}
+
 const CSS: &str = r#"
 :root{--bg:#fbfbfa;--fg:#1f2328;--muted:#6a737d;--line:#e3e3e0;--card:#fff;--accent:#2f6fde;--soft:#f1f3f5}
 @media (prefers-color-scheme:dark){:root{--bg:#17191c;--fg:#e6e6e3;--muted:#9aa1a9;--line:#30343a;--card:#1f2226;--accent:#6ea2ff;--soft:#262a30}}
@@ -1592,6 +1625,24 @@ mod tests {
         let body = get(&s, "/").body;
         let brief = body.find("A tracker for agents.").unwrap();
         assert!(brief < body.find("Answer in Portuguese").unwrap());
+    }
+
+    #[test]
+    fn start_shows_the_usage_guide_before_the_brief() {
+        let mut s = store();
+        s.set_brief("A tracker for agents.").unwrap();
+        let body = get(&s, "/").body;
+        let guide = body.find("Usage guide").unwrap();
+        assert!(guide < body.find("A tracker for agents.").unwrap());
+        assert!(body.contains("<code>record_session</code>"), "{body}");
+        assert!(!body.contains("`record_session`"));
+    }
+
+    #[test]
+    fn inline_code_pairs_backticks() {
+        assert_eq!(inline_code("a `b` c"), "a <code>b</code> c");
+        assert_eq!(inline_code("`x` and `y"), "<code>x</code> and `y");
+        assert_eq!(inline_code("none"), "none");
     }
 
     #[test]
