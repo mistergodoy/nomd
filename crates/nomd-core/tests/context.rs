@@ -61,6 +61,9 @@ fn start_brings_rules_handoff_and_work_in_progress_once() {
     )
     .unwrap();
     item(&mut s, Kind::Task, "Low priority chore", None, &[]);
+    let waiting = item(&mut s, Kind::Task, "Waiting for the API key", None, &[]);
+    s.set_status(waiting, Status::Blocked, Some("the vendor"))
+        .unwrap();
     s.start_session(Some("old")).unwrap();
     s.record_session("did the parser", "write the hooks")
         .unwrap();
@@ -71,19 +74,36 @@ fn start_brings_rules_handoff_and_work_in_progress_once() {
     assert!(t.contains("Always answer in Portuguese"), "{t}");
     assert!(!t.contains("Not an always rule"), "{t}");
     assert!(t.contains("next: write the hooks"), "{t}");
-    assert!(
-        t.contains("Hook installer") && t.contains("writes settings.local.json"),
-        "{t}"
-    );
+    // Items in progress, waiting and to do: the title line only (#92).
+    assert!(t.contains("Hook installer"), "{t}");
+    assert!(!t.contains("writes settings.local.json"), "{t}");
+    assert!(t.contains("Waiting for the API key"), "{t}");
     assert!(t.contains("Crash on empty prompt"), "{t}");
     assert!(!t.contains("Low priority chore"), "{t}");
-    assert!(t.contains("1 more to-do item"), "{t}");
-    assert_eq!(c.injected, 3, "rule, handoff, in-progress item");
+    assert!(t.contains("1 more item(s) to do"), "{t}");
+    assert_eq!(c.injected, 2, "rule and handoff in full");
 
-    // Same epoch: nothing recorded is repeated.
-    let again = s.context_start(START_BUDGET, &DEFAULT_COUNTER).unwrap();
-    assert!(!again.text.contains("Always answer"), "{}", again.text);
-    assert!(!again.text.contains("Hook installer"), "{}", again.text);
+    // The title lines are recorded with exactly what went in.
+    let (title_only, text): (bool, String) = s
+        .connection()
+        .query_row(
+            "SELECT title_only, text FROM injections WHERE target_type = 'item' AND target_id = ?1",
+            [wip],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert!(title_only);
+    assert!(text.starts_with(&format!("#{wip}")) && text.ends_with("Hook installer"));
+
+    // A title line does not count as given: a message about the item
+    // still brings its body.
+    let p = prompt(&s, &format!("continue #{wip}"));
+    assert!(p.contains("writes settings.local.json"), "{p}");
+
+    // A resume in the same epoch: nothing is repeated, the title lines
+    // included (the conversation still has them).
+    let again = s.context_resume(START_BUDGET, &DEFAULT_COUNTER).unwrap();
+    assert!(again.text.is_empty(), "{}", again.text);
 
     // After a compaction everything comes back.
     s.reset_context().unwrap();

@@ -457,12 +457,12 @@ fn start(store: &Store) -> Res {
         .iter()
         .filter(|i| i.status == Status::InProgress)
         .collect();
+    // The agent gets one title line per item in these three lists (#92).
     c.push_str("<section><h2>In progress</h2>");
     if in_progress.is_empty() {
         c.push_str("<p class=\"empty\">Nothing in progress.</p>");
-    }
-    for i in in_progress {
-        c.push_str(&item_card(i, &tags));
+    } else {
+        c.push_str(&item_table(&in_progress, &tags, false));
     }
     c.push_str("</section>");
 
@@ -490,7 +490,8 @@ fn start(store: &Store) -> Res {
         "Start",
         "start",
         "What an agent gets when a session starts: the usage guide, the project brief, \
-         the always-on rules, the pending handoffs, the work in progress and what is still to do.",
+         the always-on rules and the pending handoffs in full; the work in progress, what waits \
+         on something outside and what is still to do (P0/P1) as one title line each.",
         &c,
     ))
 }
@@ -1209,8 +1210,10 @@ fn session(store: &Store, id: i64) -> Res {
          <p class=\"note\">Every entry injected into this session, in order. How says what \
          brought it: a hook (<code>SessionStart</code> with its source, <code>UserPromptSubmit</code> \
          under the message it answered) or what the agent called (<code>MCP show</code>, \
-         <code>nomd show</code>, <code>MCP todo</code>, <code>nomd handoff</code>). An item is not \
-         given twice in one context window; after a compaction the window starts over.</p>",
+         <code>nomd show</code>, <code>MCP todo</code>, <code>nomd handoff</code>). What shows \
+         exactly the text that went in: a title line only, or the whole entry (open it to read). \
+         A title line does not count as given: it is neither hit nor noise. An item is not given \
+         twice in one context window; after a compaction the window starts over.</p>",
         log.len()
     );
     if log.is_empty() {
@@ -1249,7 +1252,7 @@ fn session(store: &Store, id: i64) -> Res {
                      conversation was compacted, everything may come again</td></tr>"
                 );
             }
-            let what = match j.target_type.as_str() {
+            let what = what_cell(j, || match j.target_type.as_str() {
                 "item" => {
                     let title = titles.entry(j.target_id).or_insert_with(|| {
                         store
@@ -1257,31 +1260,23 @@ fn session(store: &Store, id: i64) -> Res {
                             .map(|i| i.title)
                             .unwrap_or_default()
                     });
-                    format!(
-                        "<a href=\"/item/{0}\">#{0}</a> {1}",
-                        j.target_id,
-                        esc(title)
-                    )
+                    format!(" {}", esc(title))
                 }
-                "rule" => match rules.get(&j.target_id) {
-                    Some(r) => format!(
-                        "rule R{} <span class=\"muted\">{}</span>",
-                        r.id,
+                "rule" => rules.get(&j.target_id).map_or_else(String::new, |r| {
+                    format!(
+                        " <span class=\"muted\">{}</span>",
                         esc(&nomd_core::draft::cut(&r.text, 90))
-                    ),
-                    None => format!("rule R{}", j.target_id),
-                },
-                "session" => format!(
-                    "handoff of <a href=\"/session/{0}\">session {0}</a>",
-                    j.target_id
-                ),
-                other => format!("{} {}", esc(other), j.target_id),
-            };
+                    )
+                }),
+                _ => String::new(),
+            });
             let badge = |o: &str| format!("<span class=\"badge oc-{o}\">{o}</span>");
             let outcome = match (j.target_type.as_str(), j.origin.as_str()) {
                 // A missed item, the first time the agent went for it.
                 ("item", "pulled") if missed.remove(&j.target_id) => badge("miss"),
                 ("item", "pulled") => String::new(),
+                // A title line is not given: no outcome of its own.
+                ("item", _) if j.title_only => String::new(),
                 ("item", _) => st
                     .outcomes
                     .get(&j.target_id)
@@ -1304,6 +1299,43 @@ fn session(store: &Store, id: i64) -> Res {
     }
     c.push_str("</section>");
     Ok(layout(store, &format!("Session {id}"), "sessions", "", &c))
+}
+
+/// The What cell of the context history: what the entry is about and
+/// exactly the text that went into the conversation (#92). `label` gives
+/// the current title, for entries recorded before the text was kept.
+fn what_cell(j: &Injection, label: impl FnOnce() -> String) -> String {
+    let id = j.target_id;
+    let target = match j.target_type.as_str() {
+        "item" => format!("<a href=\"/item/{id}\">#{id}</a>"),
+        "rule" => format!("rule R{id}"),
+        "session" => format!("handoff of <a href=\"/session/{id}\">session {id}</a>"),
+        other => format!("{} {id}", esc(other)),
+    };
+    let Some(text) = j.text.as_deref() else {
+        return format!(
+            "{target}{} <span class=\"muted\">(text not recorded)</span>",
+            label()
+        );
+    };
+    let lines = text.lines().count();
+    if j.title_only {
+        format!(
+            "{target} <span class=\"muted\">title line only</span>\
+             <pre class=\"sent\">{}</pre>",
+            esc(text)
+        )
+    } else if lines <= 1 {
+        format!("{target}<pre class=\"sent\">{}</pre>", esc(text))
+    } else {
+        format!(
+            "{target} <span class=\"muted\">{lines} lines, {} characters</span>\
+             <details><summary><code>{}</code></summary><pre class=\"sent\">{}</pre></details>",
+            text.chars().count(),
+            esc(text.lines().next().unwrap_or_default()),
+            esc(text)
+        )
+    }
 }
 
 /// The How cell of the context history: what brought the entry. Entries
@@ -1448,30 +1480,6 @@ fn item_table(items: &[&Item], tags: &BTreeMap<i64, Vec<String>>, with_branch: b
     }
     t.push_str("</tbody></table>");
     t
-}
-
-fn item_card(i: &Item, tags: &BTreeMap<i64, Vec<String>>) -> String {
-    let mut c = format!(
-        "<article class=\"card\"><header><a href=\"/item/{0}\">#{0} {1}</a> {2} \
-         <span class=\"badge\">P{3}</span>",
-        i.id,
-        esc(&i.title),
-        kind_badge(i.kind),
-        i.priority
-    );
-    for t in tags.get(&i.id).into_iter().flatten() {
-        c.push(' ');
-        c.push_str(&tag_link(t));
-    }
-    if let Some(cl) = &i.claimed_by {
-        let _ = write!(c, " <span class=\"muted\">claimed by {}</span>", esc(cl));
-    }
-    c.push_str("</header>");
-    if let Some(b) = &i.body {
-        let _ = write!(c, "<div class=\"md\">{}</div>", markdown(b));
-    }
-    c.push_str("</article>");
-    c
 }
 
 fn rule_card(r: &Rule) -> String {
@@ -2037,6 +2045,7 @@ input[type=checkbox]{padding:0}button{cursor:pointer;background:var(--accent);co
 input[type=number]{width:5em}
 code{font:.85em ui-monospace,Consolas,monospace;background:var(--soft);padding:0 .25rem;border-radius:4px}
 details summary{cursor:pointer;color:var(--muted)}
+pre.sent{margin:.2rem 0 0;white-space:pre-wrap;overflow-wrap:anywhere;font:.8rem ui-monospace,Consolas,monospace;background:var(--soft);padding:.3rem .5rem;border-radius:4px}
 .error{color:#a11d1d}
 footer{max-width:1200px;margin:0 auto;padding:1rem;color:var(--muted);font-size:.8rem;border-top:1px solid var(--line)}
 "#;
@@ -2211,7 +2220,13 @@ mod tests {
         s.context_prompt("look at #1", &[], 2000, &DEFAULT_COUNTER)
             .unwrap();
         s.set_status(1, Status::InProgress, None).unwrap();
-        s.record_pull(2, "MCP show").unwrap();
+        s.record_pull(2, "MCP show", "").unwrap();
+        s.connection()
+            .execute(
+                "UPDATE injections SET text = NULL WHERE origin = 'pulled'",
+                [],
+            )
+            .unwrap();
 
         let list = get(&s, "/sessions");
         assert_eq!(list.status, 200);
@@ -2229,10 +2244,20 @@ mod tests {
         assert!(p.body.contains("Did the first part"), "the handoff");
         assert!(p.body.contains("Context history"));
         assert!(p.body.contains("rule R1"), "{}", p.body);
+        // What: exactly the text that went in.
+        // #1 is to do at P1: a title line at start, then in full for the
+        // message (two lines of body, folded).
         assert!(
+            p.body.contains(
+                "<a href=\"/item/1\">#1</a> <span class=\"muted\">title line only</span>\
+                 <pre class=\"sent\">#1"
+            ),
+            "{}",
             p.body
-                .contains("<a href=\"/item/1\">#1</a> Write the &lt;parser&gt;")
         );
+        assert!(p.body.contains("Write the &lt;parser&gt;</code></summary>"));
+        assert!(p.body.contains("Second line</pre></details>"));
+        assert!(p.body.contains("(text not recorded)"), "the empty pull");
         assert!(p.body.contains("cited"));
         assert!(p.body.contains("oc-hit"));
         assert!(p.body.contains("oc-miss"), "#2 pulled before given");

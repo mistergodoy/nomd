@@ -527,9 +527,10 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Todo => print!("{}", render::item_list(&store.todo()?)),
         Command::Show { id } => {
-            print!("{}", render::detail(&store.show(id)?));
+            let text = render::detail(&store.show(id)?);
+            print!("{text}");
             // Counts as a pull for the metrics, inside a session.
-            store.record_pull(id, "nomd show")?;
+            store.record_pull(id, "nomd show", &text)?;
         }
         Command::Tag { id, add, remove } => {
             let mut changed = false;

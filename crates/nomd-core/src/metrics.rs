@@ -9,8 +9,11 @@
 //!   given it first (it had to look for it). Items the session created are
 //!   not misses.
 //!
-//! Only start/prompt injections of items count; the index lines of to-do
-//! items at start are not recorded, so they are neither hits nor noise.
+//! Only start/prompt injections of items in full count. A title line
+//! (`injections.title_only`: the start's item lists, an index line) is
+//! neither hit nor noise, and an item the session got as a title before
+//! working on it is not a miss: it was pointed to, the agent pulled the rest
+//! (#92). Its tokens count.
 //!
 //! Each given item is also counted under every [`Signal`] of the injection
 //! that first brought it (`None`: recorded before signals were), so one
@@ -101,7 +104,7 @@ impl Store {
     pub fn injection_log(&self, id: i64) -> Result<Vec<Injection>> {
         let mut stmt = self.connection().prepare(
             "SELECT id, origin, target_type, target_id, score, tokens, at, epoch, signals,
-                    via, message
+                    via, message, text, title_only
                FROM injections WHERE session_id = ?1 ORDER BY id",
         )?;
         let rows = stmt
@@ -123,6 +126,8 @@ impl Store {
                         .collect(),
                     via: r.get(9)?,
                     message: r.get(10)?,
+                    text: r.get(11)?,
+                    title_only: r.get(12)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -153,6 +158,11 @@ pub struct Injection {
     pub via: Option<String>,
     /// For a message's entries: the start of that message.
     pub message: Option<String>,
+    /// Exactly what went into the conversation. `None` in entries recorded
+    /// before nomd kept it.
+    pub text: Option<String>,
+    /// Only the title line went in.
+    pub title_only: bool,
 }
 
 /// What became of one given item in a session.
@@ -187,7 +197,7 @@ fn stats_of(
     };
     // Tokens and counts by origin.
     let mut stmt = conn.prepare(
-        "SELECT origin, target_type, target_id, coalesce(tokens, 0), at, signals
+        "SELECT origin, target_type, target_id, coalesce(tokens, 0), at, signals, title_only
                    FROM injections WHERE session_id = ?1 ORDER BY id",
     )?;
     let rows = stmt
@@ -199,6 +209,7 @@ fn stats_of(
                 r.get::<_, i64>(3)?,
                 r.get::<_, String>(4)?,
                 r.get::<_, Option<String>>(5)?,
+                r.get::<_, bool>(6)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -207,8 +218,10 @@ fn stats_of(
     let mut given: BTreeMap<i64, String> = BTreeMap::new();
     let mut why: BTreeMap<i64, Vec<Option<Signal>>> = BTreeMap::new();
     let mut pulled: BTreeMap<i64, String> = BTreeMap::new();
+    // First time each item came as a title line only.
+    let mut listed: BTreeMap<i64, String> = BTreeMap::new();
     let mut prompt_times: BTreeSet<String> = BTreeSet::new();
-    for (origin, kind, id, tokens, at, signals) in rows {
+    for (origin, kind, id, tokens, at, signals, title_only) in rows {
         match origin.as_str() {
             "start" => s.start_tokens += tokens,
             "prompt" => {
@@ -217,13 +230,15 @@ fn stats_of(
             }
             _ => {}
         }
-        if kind == "rule" && origin != "pulled" {
+        if kind == "rule" && origin != "pulled" && !title_only {
             s.rules += 1;
         }
         if kind != "item" {
             continue;
         }
-        if origin == "pulled" {
+        if title_only {
+            listed.entry(id).or_insert(at);
+        } else if origin == "pulled" {
             pulled.entry(id).or_insert(at);
         } else if let std::collections::btree_map::Entry::Vacant(slot) = given.entry(id) {
             slot.insert(at);
@@ -303,7 +318,8 @@ fn stats_of(
             .min()
             .cloned()
             .unwrap_or_default();
-        if given.get(&id).is_none_or(|g| *g > first_use) {
+        let before = |m: &BTreeMap<i64, String>| m.get(&id).is_some_and(|g| *g <= first_use);
+        if !before(&given) && !before(&listed) {
             s.misses += 1;
             s.missed.push(id);
         }

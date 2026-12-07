@@ -1414,7 +1414,7 @@ impl Store {
                       WHERE s.id <> ?1 AND s.summary IS NOT NULL AND s.taken_over_at IS NULL
                         AND EXISTS (SELECT 1 FROM injections j
                                      WHERE j.session_id = ?1 AND j.target_type = 'session'
-                                       AND j.target_id = s.id)
+                                       AND j.target_id = s.id AND j.title_only = 0)
                       ORDER BY s.id",
                 )?
                 .query_map([id], |r| r.get(0))?
@@ -1552,13 +1552,13 @@ impl Store {
     /// Telemetry: the agent pulled an item it was not necessarily given
     /// (a miss in [`crate::metrics`]). `via` is the tool or command that
     /// read it (`MCP show`, `nomd show`). No-op without a session.
-    pub fn record_pull(&mut self, item_id: i64, via: &str) -> Result<()> {
+    pub fn record_pull(&mut self, item_id: i64, via: &str, text: &str) -> Result<()> {
         if let Some(sid) = self.actor.session_id {
             self.conn.execute(
-                "INSERT INTO injections(session_id, origin, target_type, target_id, epoch, via)
+                "INSERT INTO injections(session_id, origin, target_type, target_id, epoch, via, text)
                  VALUES (?1, 'pulled', 'item', ?2,
-                         (SELECT context_epoch FROM sessions WHERE id = ?1), ?3)",
-                params![sid, item_id, via],
+                         (SELECT context_epoch FROM sessions WHERE id = ?1), ?3, ?4)",
+                params![sid, item_id, via, text.trim_end()],
             )?;
         }
         Ok(())
@@ -1572,11 +1572,15 @@ impl Store {
     pub fn record_handoffs_read(&mut self, ids: &[i64], via: &str) -> Result<()> {
         if let Some(sid) = self.actor.session_id {
             for id in ids.iter().filter(|id| **id != sid) {
+                // What `todo` and `nomd handoff` printed.
+                let text = self
+                    .get_session(*id)?
+                    .map(|s| crate::render::handoff(&s).trim_end().to_owned());
                 self.conn.execute(
-                    "INSERT INTO injections(session_id, origin, target_type, target_id, epoch, via)
+                    "INSERT INTO injections(session_id, origin, target_type, target_id, epoch, via, text)
                      VALUES (?1, 'pulled', 'session', ?2,
-                             (SELECT context_epoch FROM sessions WHERE id = ?1), ?3)",
-                    params![sid, id, via],
+                             (SELECT context_epoch FROM sessions WHERE id = ?1), ?3, ?4)",
+                    params![sid, id, via, text],
                 )?;
             }
         }

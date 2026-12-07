@@ -6,12 +6,15 @@
 //!
 //! In this order: the usage guide (`GUIDE`), the project brief, the
 //! `always` rules, the pending handoffs (newest first), one line per other
-//! open session without a handoff, items in progress (with their body),
-//! to-do P0/P1 items (one line each) and the count of the other to-do
-//! items. The guide, the brief and the to-do lines are the same in every
-//! session or only an index, so they are not recorded in `injections`.
-//! A resume in the same epoch (`Store::context_resume`) brings only the
-//! recorded parts not given yet: the conversation still has the rest.
+//! open session without a handoff, then one title line per item in
+//! progress, waiting on something outside (`blocked`) and to do at P0/P1,
+//! and the count of the other to-do items. Those items come as titles only
+//! (#92): the agent calls `show` for one it needs, and a message about one
+//! still brings its body. The guide, the brief and the open sessions are
+//! not recorded in `injections`; the title lines are, as `title_only`
+//! (see below). A resume in the same epoch (`Store::context_resume`)
+//! brings only the rules and handoffs not given yet: the conversation
+//! still has the rest.
 //! The MCP tool `todo` does not send again what this put in the
 //! conversation (`Store::start_context_given`, `Store::handoff_given`):
 //! a handoff left out for the budget still comes in full there.
@@ -59,8 +62,16 @@
 //! `global`/`project` rules found by the search under the same criterion.
 //!
 //! What does not fit in the budget becomes an index line (title and id, up
-//! to `INDEX_MAX`, then "… and N more") and is **not** recorded, so it can
-//! come in full with a later prompt.
+//! to `INDEX_MAX`, then "… and N more"), so it can come in full with a
+//! later prompt.
+//!
+//! # What is recorded
+//!
+//! Every entry about an item, rule or handoff goes to `injections` with the
+//! exact text that went in (`injections.text`), which the session page
+//! shows. A title line (the start's item lists, an index line) is recorded
+//! with `title_only`: it does not count as given, so it neither blocks a
+//! later full injection nor counts as hit or noise (`metrics.rs`).
 //!
 //! # Deduplication by context epoch
 //!
@@ -316,9 +327,21 @@ struct Builder<'a> {
     used: usize,
     out: String,
     section: Option<&'static str>,
-    records: Vec<(Target, f64, usize, String)>,
-    index: Vec<String>,
+    records: Vec<Record>,
+    /// Title lines of what did not fit, with what each is about.
+    index: Vec<(String, Option<Target>)>,
     overflow: usize,
+}
+
+/// One row of `injections` to write: exactly the text that went in.
+struct Record {
+    target: Target,
+    score: f64,
+    tokens: usize,
+    signals: String,
+    text: String,
+    /// Only the title line went in (`injections.title_only`).
+    title_only: bool,
 }
 
 impl<'a> Builder<'a> {
@@ -379,6 +402,7 @@ impl<'a> Builder<'a> {
             "SELECT EXISTS (SELECT 1 FROM injections i
                              WHERE i.session_id = ?1 AND i.epoch = ?2
                                AND i.target_type = ?3 AND i.target_id = ?4
+                               AND i.title_only = 0
                                AND (?5 IS NULL OR i.at >= ?5 OR NOT EXISTS (
                                     SELECT 1 FROM events e
                                      WHERE e.at > i.at AND e.session_id IS NOT ?1
@@ -427,6 +451,23 @@ impl<'a> Builder<'a> {
         score: f64,
         signals: &BTreeSet<Signal>,
     ) -> bool {
+        self.add(text, target, score, signals, false)
+    }
+
+    /// Adds an entry's title line if it fits: recorded as `title_only`,
+    /// so the history shows it but the entry counts as not given.
+    fn push_title(&mut self, line: &str, target: Target) -> bool {
+        self.add(line, Some(target), 0.0, &BTreeSet::new(), true)
+    }
+
+    fn add(
+        &mut self,
+        text: &str,
+        target: Option<Target>,
+        score: f64,
+        signals: &BTreeSet<Signal>,
+        title_only: bool,
+    ) -> bool {
         let header = self
             .section
             .map(|s| format!("## {s}\n"))
@@ -442,16 +483,24 @@ impl<'a> Builder<'a> {
         }
         self.section = None;
         self.used += cost;
-        if let Some(t) = target {
-            self.records.push((t, score, cost, Signal::join(signals)));
+        if let Some(target) = target {
+            self.records.push(Record {
+                target,
+                score,
+                tokens: cost,
+                signals: Signal::join(signals),
+                text: text.trim_end().to_owned(),
+                title_only,
+            });
         }
         true
     }
 
-    /// Title line for what did not fit.
-    fn index(&mut self, line: String) {
+    /// Title line for what did not fit (`target`: what it is about, recorded
+    /// as `title_only` when the line goes out).
+    fn index(&mut self, line: String, target: Option<Target>) {
         if self.index.len() < INDEX_MAX {
-            self.index.push(line);
+            self.index.push((line, target));
         } else {
             self.overflow += 1;
         }
@@ -461,13 +510,24 @@ impl<'a> Builder<'a> {
     /// start of a session: the guide matters most in an empty project).
     fn finish(mut self, preamble: &str, always: bool) -> Result<Context> {
         let indexed = self.index.len() + self.overflow;
+        let full = self.records.iter().filter(|r| !r.title_only).count();
         if !self.index.is_empty() {
             let _ = writeln!(
                 self.out,
                 "## also relevant (titles only; call show for details)"
             );
-            for line in &self.index {
+            for (line, target) in std::mem::take(&mut self.index) {
                 let _ = writeln!(self.out, "{line}");
+                if let Some(target) = target {
+                    self.records.push(Record {
+                        target,
+                        score: 0.0,
+                        tokens: self.counter.tokens(&line),
+                        signals: String::new(),
+                        text: line,
+                        title_only: true,
+                    });
+                }
             }
             if self.overflow > 0 {
                 let _ = writeln!(self.out, "... and {} more", self.overflow);
@@ -483,22 +543,25 @@ impl<'a> Builder<'a> {
             {
                 let mut stmt = tx.prepare(
                     "INSERT INTO injections(session_id, origin, target_type, target_id,
-                                            score, tokens, epoch, signals, via, message)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                                            score, tokens, epoch, signals, via, message,
+                                            text, title_only)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 )?;
-                for (target, score, cost, signals) in &self.records {
-                    let (kind, id) = target.parts();
+                for r in &self.records {
+                    let (kind, id) = r.target.parts();
                     stmt.execute(params![
                         session,
                         self.origin,
                         kind,
                         id,
-                        score,
-                        *cost as i64,
+                        (!r.title_only).then_some(r.score),
+                        r.tokens as i64,
                         epoch,
-                        signals,
+                        (!r.signals.is_empty()).then_some(&r.signals),
                         self.via,
-                        self.message
+                        self.message,
+                        r.text,
+                        r.title_only
                     ])?;
                 }
             }
@@ -507,7 +570,7 @@ impl<'a> Builder<'a> {
         Ok(Context {
             text,
             tokens,
-            injected: self.records.len(),
+            injected: full,
             indexed,
             ..Context::default()
         })
@@ -590,7 +653,7 @@ impl Store {
         Ok(self.connection().query_row(
             "SELECT EXISTS (SELECT 1 FROM injections
                              WHERE session_id = ?1 AND target_type = 'session'
-                               AND target_id = ?2
+                               AND target_id = ?2 AND title_only = 0
                                AND epoch = (SELECT context_epoch FROM sessions WHERE id = ?1))",
             params![session, id],
             |r| r.get(0),
@@ -652,10 +715,10 @@ impl Store {
                 ALWAYS_RULE,
                 &BTreeSet::from([Signal::Handoff]),
             ) {
-                b.index(format!(
-                    "handoff of session {} (call todo to read it)",
-                    s.id
-                ));
+                b.index(
+                    format!("handoff of session {} (call todo to read it)", s.id),
+                    Some(t),
+                );
             }
         }
 
@@ -669,48 +732,51 @@ impl Store {
             }
         }
 
-        b.section("in progress");
-        let in_progress = self.list_items(&ItemFilter {
-            statuses: vec![Status::InProgress],
-            ..ItemFilter::default()
-        })?;
-        for i in &in_progress {
-            let t = Target::Item(i.id);
-            if b.already(t, Some(&i.updated_at))? {
-                continue;
-            }
-            if !b.push(
-                &item_block(i),
-                Some(t),
-                CITED,
-                &BTreeSet::from([Signal::InProgress]),
-            ) {
-                b.index(render::item_line(i));
-            }
-        }
-
         if !full {
             return b.finish(RESUME_PREAMBLE, false);
         }
 
-        // To-do items are listed as an index (one line each, not recorded):
-        // a prompt about one of them still brings its body.
-        b.section("todo (P0/P1)");
+        // Work in progress, waiting and to do: one title line each (#92).
+        // The agent calls show for an item it needs; a message about one
+        // still brings its body. Recorded as `title_only`.
+        let mut rest = 0;
+        let mut lines = |b: &mut Builder, section: &'static str, items: &[Item]| {
+            b.section(section);
+            for i in items {
+                if !b.push_title(&render::item_line(i), Target::Item(i.id)) {
+                    rest += 1;
+                }
+            }
+        };
+        let by_status = |status: Status| {
+            self.list_items(&ItemFilter {
+                statuses: vec![status],
+                ..ItemFilter::default()
+            })
+        };
+        lines(
+            &mut b,
+            "in progress (titles only: call show for an item's details)",
+            &by_status(Status::InProgress)?,
+        );
+        lines(
+            &mut b,
+            "waiting on something outside",
+            &by_status(Status::Blocked)?,
+        );
         let todo: Vec<Item> = self
             .todo()?
             .into_iter()
             .filter(|i| i.status != Status::InProgress)
             .collect();
-        let mut rest = 0;
-        for i in &todo {
-            if i.priority > 1 || !b.push(&render::item_line(i), None, 0.0, &BTreeSet::new()) {
-                rest += 1;
-            }
-        }
+        let (urgent, later): (Vec<Item>, Vec<Item>) =
+            todo.into_iter().partition(|i| i.priority <= 1);
+        lines(&mut b, "todo (P0/P1)", &urgent);
+        rest += later.len();
         if rest > 0 {
             b.section("todo");
             b.push(
-                &format!("{rest} more to-do item(s): call todo to list them"),
+                &format!("{rest} more item(s) to do: call todo to list them"),
                 None,
                 0.0,
                 &BTreeSet::new(),
@@ -1005,7 +1071,7 @@ impl Store {
             if !b.already(t, Some(&r.updated_at))?
                 && !b.push(&render::rule_line(r), Some(t), score, &rule_why[&id])
             {
-                b.index(render::rule_line(r));
+                b.index(render::rule_line(r), Some(t));
             }
         }
 
@@ -1017,7 +1083,7 @@ impl Store {
                 continue;
             }
             if !b.push(&item_block(i), Some(t), score, &why[&id]) {
-                b.index(render::item_line(i));
+                b.index(render::item_line(i), Some(t));
             }
         }
 

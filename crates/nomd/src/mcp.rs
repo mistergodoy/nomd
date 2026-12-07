@@ -553,9 +553,9 @@ impl Nomd {
     #[tool(description = "Show one item in full: body, children, links, files, tags and history.")]
     fn show(&self, Parameters(p): Parameters<Show>) -> ToolResult {
         self.with(false, |s| {
-            let detail = s.show(p.id)?;
-            s.record_pull(p.id, "MCP show")?;
-            Ok(render::detail(&detail))
+            let text = render::detail(&s.show(p.id)?);
+            s.record_pull(p.id, "MCP show", &text)?;
+            Ok(text)
         })
     }
 

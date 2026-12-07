@@ -12,6 +12,10 @@ fn hits_reads_noise_and_misses() {
     let pulled = new(&mut s, "pulled without being given");
     let changed = new(&mut s, "changed without being given");
     s.create_rule("project", "always rule", true).unwrap();
+    // P1: a title line at start (#92). Working on it is not a miss.
+    let mut n = NewItem::new(Kind::Task, "listed by title at start");
+    n.priority = 1;
+    let listed = s.create_item(n).unwrap();
 
     s.start_session(Some("claude-1")).unwrap();
     let start = s.context_start(START_BUDGET, &DEFAULT_COUNTER).unwrap();
@@ -33,9 +37,11 @@ fn hits_reads_noise_and_misses() {
         },
     )
     .unwrap();
-    s.record_pull(read, "MCP show").unwrap();
-    s.record_pull(pulled, "MCP show").unwrap();
+    s.record_pull(read, "MCP show", "").unwrap();
+    s.record_pull(pulled, "MCP show", "").unwrap();
     s.set_status(changed, Status::InProgress, None).unwrap();
+    s.record_pull(listed, "MCP show", "").unwrap();
+    s.set_status(listed, Status::InProgress, None).unwrap();
     s.create_item(NewItem::new(Kind::Note, "created here: not a miss"))
         .unwrap();
 
@@ -47,6 +53,8 @@ fn hits_reads_noise_and_misses() {
         (3, 1, 1, 1, 2),
         "{st:?}"
     );
+    assert!(!st.outcomes.contains_key(&listed), "{st:?}");
+    assert!(!st.missed.contains(&listed), "{st:?}");
     assert_eq!(
         st.by_signal.get(&Some(Signal::Cited)),
         Some(&Outcome {
