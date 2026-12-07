@@ -1,3 +1,4 @@
 /target
 /.nomd
 /.claude/settings.local.json
+/.claude/skills/handoff/

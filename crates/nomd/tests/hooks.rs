@@ -186,7 +186,9 @@ fn session_lifecycle() {
     mcp.claim(id, &session_holder(sid)).unwrap();
     let stop = hook(d, &db, "stop", input(json!({})));
     assert_eq!(stop["decision"], "block", "{stop}");
-    assert!(stop["reason"].as_str().unwrap().contains("record_session"));
+    let reason = stop["reason"].as_str().unwrap();
+    assert!(reason.contains("record_session"));
+    assert!(!reason.contains("  "), "runs of spaces in {reason:?}");
     assert_eq!(
         hook(d, &db, "stop", input(json!({"stop_hook_active": true}))),
         Value::Null,

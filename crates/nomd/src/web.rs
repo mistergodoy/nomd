@@ -1317,7 +1317,10 @@ fn layout(store: &Store, title: &str, nav: &str, intro: &str, content: &str) -> 
     let mut out = String::with_capacity(content.len() + 4096);
     let _ = write!(
         out,
-        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">         <title>{} · nomd</title><style>{CSS}</style></head><body><header><nav>         <a class=\"brand\" href=\"/\">nomd</a>",
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <title>{} · nomd</title><style>{CSS}</style></head><body><header><nav>\
+         <a class=\"brand\" href=\"/\">nomd</a>",
         esc(title)
     );
     for (key, href, label) in NAV {
