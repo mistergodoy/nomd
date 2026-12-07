@@ -79,8 +79,10 @@ fn start_brings_rules_handoff_and_work_in_progress_once() {
     assert!(!t.contains("writes settings.local.json"), "{t}");
     assert!(t.contains("Waiting for the API key"), "{t}");
     assert!(t.contains("Crash on empty prompt"), "{t}");
-    assert!(!t.contains("Low priority chore"), "{t}");
-    assert!(t.contains("1 more item(s) to do"), "{t}");
+    // Fewer than five to do: all of them, P2 included (#95).
+    assert!(t.contains("## todo (titles of all 2)"), "{t}");
+    assert!(t.contains("Low priority chore"), "{t}");
+    assert!(!t.contains("more item(s)"), "{t}");
     assert_eq!(c.injected, 2, "rule and handoff in full");
 
     // The title lines are recorded with exactly what went in.
@@ -110,6 +112,71 @@ fn start_brings_rules_handoff_and_work_in_progress_once() {
     let after = s.context_start(START_BUDGET, &DEFAULT_COUNTER).unwrap();
     assert!(after.text.contains("Always answer"), "{}", after.text);
     assert!(after.text.contains("Hook installer"), "{}", after.text);
+}
+
+fn with_priority(s: &mut Store, title: &str, priority: u8) -> i64 {
+    let id = item(s, Kind::Task, title, None, &[]);
+    s.update_item(
+        id,
+        ItemPatch {
+            priority: Some(priority),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    id
+}
+
+#[test]
+fn start_brings_the_first_five_to_do_titles_and_says_of_how_many() {
+    // #95: at least five, most urgent first, then oldest.
+    let mut s = store();
+    with_priority(&mut s, "Old P3 cleanup", 3);
+    for n in ["first", "second", "third", "fourth"] {
+        with_priority(&mut s, &format!("P2 {n}"), 2);
+    }
+    with_priority(&mut s, "Urgent P1", 1);
+    with_priority(&mut s, "Fire P0", 0);
+    s.start_session(Some("a")).unwrap();
+    let t = s
+        .context_start(START_BUDGET, &DEFAULT_COUNTER)
+        .unwrap()
+        .text;
+    assert!(
+        t.contains(
+            "## todo (titles of the 5/7 most relevant: most urgent, then oldest; \
+             call todo for the rest)"
+        ),
+        "{t}"
+    );
+    let order: Vec<usize> = ["Fire P0", "Urgent P1", "P2 first", "P2 second", "P2 third"]
+        .iter()
+        .map(|title| {
+            t.find(title)
+                .unwrap_or_else(|| panic!("{title} missing: {t}"))
+        })
+        .collect();
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "{t}");
+    assert!(!t.contains("P2 fourth"), "{t}");
+    assert!(!t.contains("Old P3 cleanup"), "{t}");
+
+    // More than five P0/P1: every one of them still comes.
+    let mut s = store();
+    for n in 0..7 {
+        with_priority(&mut s, &format!("Urgent number {n}"), 1);
+    }
+    with_priority(&mut s, "Later P2", 2);
+    s.start_session(Some("b")).unwrap();
+    let t = s
+        .context_start(START_BUDGET, &DEFAULT_COUNTER)
+        .unwrap()
+        .text;
+    assert!(
+        t.contains("## todo (titles of the 7/8 most relevant"),
+        "{t}"
+    );
+    assert!(t.contains("Urgent number 6"), "{t}");
+    assert!(!t.contains("Later P2"), "{t}");
 }
 
 #[test]

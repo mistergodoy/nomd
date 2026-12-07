@@ -7,10 +7,12 @@
 //! In this order: the usage guide (`GUIDE`), the project brief, the
 //! `always` rules, the pending handoffs (newest first), one line per other
 //! open session without a handoff, then one title line per item in
-//! progress, waiting on something outside (`blocked`) and to do at P0/P1,
-//! and the count of the other to-do items. Those items come as titles only
-//! (#92): the agent calls `show` for one it needs, and a message about one
-//! still brings its body. The guide, the brief and the open sessions are
+//! progress, waiting on something outside (`blocked`) and to do. The to-do
+//! list brings at least `START_TODO_MIN` items (every P0/P1 one if there
+//! are more), most urgent first, then oldest (the order of `Store::todo`),
+//! under a heading that says how many of how many (#95). Those items come
+//! as titles only (#92): the agent calls `show` for one it needs, and a
+//! message about one still brings its body. The guide, the brief and the open sessions are
 //! not recorded in `injections`; the title lines are, as `title_only`
 //! (see below). A resume in the same epoch (`Store::context_resume`)
 //! brings only the rules and handoffs not given yet: the conversation
@@ -148,6 +150,8 @@ const MESSAGE_CHARS: usize = 120;
 const TEXT_CANDIDATES: usize = 30;
 const BODY_CHARS: usize = 600;
 const INDEX_MAX: usize = 12;
+/// To-do titles at the start of a session, at least (every P0/P1 if more).
+const START_TODO_MIN: usize = 5;
 /// At most this many items, and this many rules, go to the judge.
 const JUDGE_MAX: usize = 12;
 const JUDGE_BODY_CHARS: usize = 400;
@@ -326,7 +330,7 @@ struct Builder<'a> {
     budget: usize,
     used: usize,
     out: String,
-    section: Option<&'static str>,
+    section: Option<String>,
     records: Vec<Record>,
     /// Title lines of what did not fit, with what each is about.
     index: Vec<(String, Option<Target>)>,
@@ -439,8 +443,8 @@ impl<'a> Builder<'a> {
     }
 
     /// Starts a section; its header is written with its first entry.
-    fn section(&mut self, title: &'static str) {
-        self.section = Some(title);
+    fn section(&mut self, title: impl Into<String>) {
+        self.section = Some(title.into());
     }
 
     /// Adds an entry if it fits. Returns whether it was added.
@@ -470,6 +474,7 @@ impl<'a> Builder<'a> {
     ) -> bool {
         let header = self
             .section
+            .as_ref()
             .map(|s| format!("## {s}\n"))
             .unwrap_or_default();
         let cost = self.counter.tokens(&header) + self.counter.tokens(text);
@@ -740,7 +745,7 @@ impl Store {
         // The agent calls show for an item it needs; a message about one
         // still brings its body. Recorded as `title_only`.
         let mut rest = 0;
-        let mut lines = |b: &mut Builder, section: &'static str, items: &[Item]| {
+        let mut lines = |b: &mut Builder, section: String, items: &[Item]| {
             b.section(section);
             for i in items {
                 if !b.push_title(&render::item_line(i), Target::Item(i.id)) {
@@ -756,12 +761,12 @@ impl Store {
         };
         lines(
             &mut b,
-            "in progress (titles only: call show for an item's details)",
+            "in progress (titles only: call show for an item's details)".into(),
             &by_status(Status::InProgress)?,
         );
         lines(
             &mut b,
-            "waiting on something outside",
+            "waiting on something outside".into(),
             &by_status(Status::Blocked)?,
         );
         let todo: Vec<Item> = self
@@ -769,14 +774,23 @@ impl Store {
             .into_iter()
             .filter(|i| i.status != Status::InProgress)
             .collect();
-        let (urgent, later): (Vec<Item>, Vec<Item>) =
-            todo.into_iter().partition(|i| i.priority <= 1);
-        lines(&mut b, "todo (P0/P1)", &urgent);
-        rest += later.len();
+        // Already most urgent first, then oldest (`Store::todo`, #95).
+        let urgent = todo.iter().take_while(|i| i.priority <= 1).count();
+        let shown = todo.len().min(START_TODO_MIN.max(urgent));
+        let heading = if shown == todo.len() {
+            format!("todo (titles of all {shown})")
+        } else {
+            format!(
+                "todo (titles of the {shown}/{} most relevant: most urgent, then oldest; \
+                 call todo for the rest)",
+                todo.len()
+            )
+        };
+        lines(&mut b, heading, &todo[..shown]);
         if rest > 0 {
-            b.section("todo");
+            b.section("left out");
             b.push(
-                &format!("{rest} more item(s) to do: call todo to list them"),
+                &format!("{rest} more item(s) did not fit the budget: call todo to list them"),
                 None,
                 0.0,
                 &BTreeSet::new(),

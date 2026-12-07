@@ -495,7 +495,8 @@ fn start(store: &Store) -> Res {
         "start",
         "What an agent gets when a session starts: the usage guide, the project brief, \
          the always-on rules and the pending handoffs in full; the work in progress, what waits \
-         on something outside and what is still to do (P0/P1) as one title line each.",
+         on something outside and the first to-do items (at least 5, most urgent, then oldest) \
+         as one title line each.",
         &c,
     ))
 }

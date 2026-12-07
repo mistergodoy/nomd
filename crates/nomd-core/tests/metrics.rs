@@ -9,8 +9,15 @@ fn hits_reads_noise_and_misses() {
     let hit = new(&mut s, "will be changed");
     let read = new(&mut s, "will be read");
     let noise = new(&mut s, "never touched");
-    let pulled = new(&mut s, "pulled without being given");
-    let changed = new(&mut s, "changed without being given");
+    // P4, behind five others: not even a title line at start (#95).
+    let low = |s: &mut Store, t: &str| {
+        let mut n = NewItem::new(Kind::Task, t);
+        n.priority = 4;
+        s.create_item(n).unwrap()
+    };
+    let pulled = low(&mut s, "pulled without being given");
+    let changed = low(&mut s, "changed without being given");
+    new(&mut s, "fifth title line at start, never touched");
     s.create_rule("project", "always rule", true).unwrap();
     // P1: a title line at start (#92). Working on it is not a miss.
     let mut n = NewItem::new(Kind::Task, "listed by title at start");
