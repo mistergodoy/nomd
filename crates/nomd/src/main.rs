@@ -181,6 +181,10 @@ enum Command {
     },
     /// Release an item's claim (whoever holds it).
     Release { id: i64 },
+    /// Attach an image (PNG, JPEG, GIF, WebP) to an item: copied into
+    /// files/ next to the database. Name it in the body as ![alt](name);
+    /// `nomd web` shows it.
+    Attach { id: i64, file: PathBuf },
     /// Check integrity, invariants and branches to resolve.
     Verify {
         /// Make the safe repairs (search index, sessions never ended,
@@ -621,6 +625,12 @@ fn run(cli: Cli) -> Result<()> {
         Command::Release { id } => {
             store.release(id, None)?;
             println!("#{id} released");
+        }
+        Command::Attach { id, file } => {
+            let name = store.attach_image(id, &file)?;
+            println!("#{id}: image {name}");
+            let alt = file.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
+            println!("in the body: ![{alt}]({name})");
         }
         Command::Verify { fix, quick } => admin::verify(&mut store, &cwd, fix, quick)?,
         Command::Branch { command } => match command {

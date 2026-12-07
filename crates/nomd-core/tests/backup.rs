@@ -15,16 +15,53 @@ fn backups_are_consistent_copies_and_rotate() {
         .query_row("SELECT title FROM items", [], |r| r.get(0))
         .unwrap();
     assert_eq!(title, "kept in the copy");
+    // Closed before the rotation may remove it (Windows refuses to delete
+    // an open file).
+    drop(copy);
 
     db::backup(s.connection(), "manual", 2).unwrap();
-    db::backup(s.connection(), "manual", 2).unwrap();
+    let newest = db::backup(s.connection(), "manual", 2).unwrap();
     let dir = db::backup_dir(s.connection()).unwrap();
-    assert_eq!(db::backups(&dir, "manual").unwrap().len(), 2, "rotated");
+    let kept = db::backups(&dir, "manual").unwrap();
+    assert_eq!(kept.len(), 2, "rotated");
+    assert_eq!(kept[0], newest, "newest first, even within one second");
+    assert!(!first.exists(), "the oldest went");
 
     assert!(db::daily_backup(s.connection()).unwrap().is_some());
     assert!(
         db::daily_backup(s.connection()).unwrap().is_none(),
         "one a day"
+    );
+}
+
+#[test]
+fn backups_sort_by_time_then_counter() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    for name in [
+        "pre-v9-20261207-010203.db",
+        "pre-v9-20261207-010203-2.db",
+        "pre-v9-20261207-010203-10.db",
+        "pre-v9-20261206-235959-3.db",
+        "pre-v9-20261207-010204.db",
+        "pre-v10-20261208-000000.db",
+    ] {
+        std::fs::write(d.join(name), "").unwrap();
+    }
+    let names: Vec<String> = db::backups(d, "pre-v9")
+        .unwrap()
+        .iter()
+        .map(|p| p.file_name().unwrap().to_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "pre-v9-20261207-010204.db",
+            "pre-v9-20261207-010203-10.db",
+            "pre-v9-20261207-010203-2.db",
+            "pre-v9-20261207-010203.db",
+            "pre-v9-20261206-235959-3.db",
+        ]
     );
 }
 

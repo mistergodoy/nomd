@@ -47,7 +47,7 @@ const STOPWORDS: &[&str] = &[
 ];
 
 /// Lowercase, without accents.
-fn fold(word: &str) -> String {
+pub(crate) fn fold(word: &str) -> String {
     word.to_lowercase()
         .nfd()
         .filter(|c| !is_combining_mark(*c))

@@ -12,6 +12,7 @@ pub mod draft;
 mod error;
 pub mod export;
 pub mod git;
+pub mod images;
 pub mod import;
 pub mod location;
 pub mod metrics;

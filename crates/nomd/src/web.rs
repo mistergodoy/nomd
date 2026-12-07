@@ -11,6 +11,13 @@
 //! | `/items?kind=…` | decisions, debts, notes… | the list filtered by kind |
 //! | `/item/N` | — | the whole item and its event history (newest first; reverted ones struck through) |
 //! | `/topics` | — | topics with description, aliases and counts by status |
+//! | `/files/<name>` | — | an image attached to an item (`nomd attach`, see `nomd_core::images`); 404 for any name no item has |
+//!
+//! Item bodies are rendered from the Markdown agents already write in them
+//! ([`markdown`]: paragraphs, lists, fences, headings, code, bold, http(s)
+//! links, `![alt](name)` for attached images), escaped throughout; other
+//! texts (rules, handoffs) stay plain with line breaks kept. The context
+//! injected into the agent is never rendered: it carries the text.
 //!
 //! The menu has Start, Rules, Handoff, Items and Topics; Ready and the
 //! kinds show as tabs under it on the item pages. Filters of `/items`:
@@ -30,7 +37,8 @@
 //! 10 s. Pages are HTML built here, with no JavaScript; filters are GET
 //! forms, so every view is a URL. Only `Host` `127.0.0.1:<port>` or
 //! `localhost:<port>` is served (DNS rebinding); all database text is
-//! escaped; responses carry a script-less `Content-Security-Policy`,
+//! escaped; responses carry a script-less `Content-Security-Policy`
+//! (images from this server only),
 //! `frame-ancestors 'none'`, `nosniff`, `no-referrer` and `no-store`.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -44,7 +52,8 @@ use anyhow::{Context, Result};
 use nomd_core::context::GUIDE;
 use nomd_core::topics::Topic;
 use nomd_core::{
-    Error, Event, Item, ItemFilter, Kind, LinkKind, RefKind, Rule, Session, Status, Store, render,
+    Error, Event, Item, ItemFilter, Kind, LinkKind, RefKind, Rule, Session, Status, Store, images,
+    render,
 };
 
 pub const DEFAULT_PORT: u16 = 7700;
@@ -157,26 +166,34 @@ fn write_page(mut out: &TcpStream, page: &Page, head: bool) -> std::io::Result<(
     } else {
         ""
     };
+    let (bytes, charset) = match &page.image {
+        Some(b) => (b.as_slice(), ""),
+        None => (page.body.as_bytes(), "; charset=utf-8"),
+    };
     let header = format!(
         "HTTP/1.1 {} {reason}\r\n\
-         Content-Type: {}; charset=utf-8\r\n\
+         Content-Type: {}{charset}\r\n\
          Content-Length: {}\r\n\
          {allow}\
          Cache-Control: no-store\r\n\
-         Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'\r\n\
+         Content-Security-Policy: {CSP}\r\n\
          X-Content-Type-Options: nosniff\r\n\
          Referrer-Policy: no-referrer\r\n\
          Connection: close\r\n\r\n",
         page.status,
         page.content_type,
-        page.body.len()
+        bytes.len()
     );
     out.write_all(header.as_bytes())?;
     if !head {
-        out.write_all(page.body.as_bytes())?;
+        out.write_all(bytes)?;
     }
     out.flush()
 }
+
+/// No scripts, no frames; styles inline and images from this server only.
+const CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; \
+                   form-action 'self'; frame-ancestors 'none'";
 
 // ------------------------------------------------------------------ routing
 
@@ -185,6 +202,8 @@ pub struct Page {
     pub status: u16,
     pub content_type: &'static str,
     pub body: String,
+    /// An attached image: sent in place of `body`.
+    pub image: Option<Vec<u8>>,
 }
 
 impl Page {
@@ -193,6 +212,7 @@ impl Page {
             status,
             content_type: "text/html",
             body,
+            image: None,
         }
     }
 
@@ -201,7 +221,28 @@ impl Page {
             status,
             content_type: "text/plain",
             body: format!("{text}\n"),
+            image: None,
         }
+    }
+}
+
+/// `/files/<name>`: an image attached to some item. Any other name, or a
+/// file gone from `files/`, is 404.
+fn image(store: &Store, name: &str) -> Page {
+    let found = store
+        .image_path(name)
+        .ok()
+        .flatten()
+        .zip(images::mime(name))
+        .and_then(|(path, mime)| std::fs::read(path).ok().map(|b| (b, mime)));
+    match found {
+        Some((bytes, mime)) => Page {
+            status: 200,
+            content_type: mime,
+            body: String::new(),
+            image: Some(bytes),
+        },
+        None => Page::plain(404, "no such image"),
     }
 }
 
@@ -284,6 +325,9 @@ fn encode(s: &str) -> String {
 
 pub fn route(store: &Store, path: &str, q: &Query) -> Page {
     let path = path.trim_end_matches('/');
+    if let Some(name) = path.strip_prefix("/files/") {
+        return image(store, name);
+    }
     let result = match path {
         "" => start(store),
         "/rules" => rules(store, q),
@@ -898,9 +942,30 @@ fn item(store: &Store, id: i64) -> Res {
 
     match &i.body {
         Some(b) => {
-            let _ = write!(c, "<div class=\"body\">{}</div>", text(b));
+            let _ = write!(c, "<div class=\"md\">{}</div>", markdown(b));
         }
         None => c.push_str("<p class=\"empty\">No body.</p>"),
+    }
+
+    // Images the body does not show inline, below it.
+    let body = i.body.as_deref().unwrap_or("");
+    let loose: Vec<&String> = d
+        .refs
+        .iter()
+        .filter(|(k, v)| *k == RefKind::Image && !body.contains(&format!("]({v})")))
+        .map(|(_, v)| v)
+        .collect();
+    if !loose.is_empty() {
+        c.push_str("<section><h2>Images</h2>");
+        for name in loose {
+            let _ = write!(
+                c,
+                "<figure><a href=\"/files/{0}\"><img src=\"/files/{0}\" alt=\"{0}\"></a>\
+                 <figcaption><code>{0}</code></figcaption></figure>",
+                esc(name)
+            );
+        }
+        c.push_str("</section>");
     }
 
     if !d.refs.is_empty() {
@@ -913,6 +978,8 @@ fn item(store: &Store, id: i64) -> Res {
                     "<a href=\"{0}\" rel=\"noreferrer noopener\">{0}</a>",
                     esc(value)
                 )
+            } else if *kind == RefKind::Image && images::is_stored_name(value) {
+                format!("<a href=\"/files/{0}\"><code>{0}</code></a>", esc(value))
             } else {
                 format!("<code>{}</code>", esc(value))
             };
@@ -1110,7 +1177,7 @@ fn item_card(i: &Item, tags: &BTreeMap<i64, Vec<String>>) -> String {
     }
     c.push_str("</header>");
     if let Some(b) = &i.body {
-        let _ = write!(c, "<div class=\"body\">{}</div>", text(b));
+        let _ = write!(c, "<div class=\"md\">{}</div>", markdown(b));
     }
     c.push_str("</article>");
     c
@@ -1429,6 +1496,196 @@ fn inline_code(html: &str) -> String {
     out
 }
 
+/// Item bodies as HTML: the Markdown agents and people already write in
+/// them, a small subset, everything escaped. Paragraphs keep their line
+/// breaks; `- `, `* ` and `1. ` lists (an indented line continues the
+/// item); ``` fences; `#`, `##` or `###` and a space start a heading; and
+/// [`inline`] inside. Anything else is plain text.
+fn markdown(src: &str) -> String {
+    let lines: Vec<&str> = src.lines().collect();
+    let mut out = String::new();
+    let mut para: Vec<&str> = Vec::new();
+    let flush = |para: &mut Vec<&str>, out: &mut String| {
+        if !para.is_empty() {
+            let _ = write!(out, "<p>{}</p>", inline_lines(&para.join("\n")));
+            para.clear();
+        }
+    };
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            flush(&mut para, &mut out);
+            let mut code = Vec::new();
+            i += 1;
+            while i < lines.len() && !lines[i].trim_start().starts_with("```") {
+                code.push(lines[i]);
+                i += 1;
+            }
+            i += 1;
+            let _ = write!(out, "<pre><code>{}</code></pre>", esc(&code.join("\n")));
+            continue;
+        }
+        if trimmed.is_empty() {
+            flush(&mut para, &mut out);
+            i += 1;
+            continue;
+        }
+        if let Some(h) = heading(line) {
+            flush(&mut para, &mut out);
+            let _ = write!(out, "<h4>{}</h4>", inline(h));
+            i += 1;
+            continue;
+        }
+        if let Some((ordered, first)) = list_item(line) {
+            flush(&mut para, &mut out);
+            let mut entries = vec![first.to_owned()];
+            i += 1;
+            while i < lines.len() {
+                let next = lines[i];
+                match list_item(next) {
+                    Some((o, text)) if o == ordered => entries.push(text.to_owned()),
+                    Some(_) => break,
+                    None if next.starts_with([' ', '\t']) && !next.trim().is_empty() => {
+                        let last = entries.last_mut().expect("one entry at least");
+                        last.push('\n');
+                        last.push_str(next.trim());
+                    }
+                    None => break,
+                }
+                i += 1;
+            }
+            let tag = if ordered { "ol" } else { "ul" };
+            let _ = write!(out, "<{tag}>");
+            for e in entries {
+                let _ = write!(out, "<li>{}</li>", inline_lines(&e));
+            }
+            let _ = write!(out, "</{tag}>");
+            continue;
+        }
+        para.push(line);
+        i += 1;
+    }
+    flush(&mut para, &mut out);
+    out
+}
+
+/// A heading line's text: `#` to `###` and a space (`#12` is a reference).
+fn heading(line: &str) -> Option<&str> {
+    let hashes = line.len() - line.trim_start_matches('#').len();
+    let rest = line[hashes..].strip_prefix(' ')?;
+    ((1..=3).contains(&hashes) && !rest.trim().is_empty()).then(|| rest.trim())
+}
+
+/// A list line at the margin: whether it is numbered, and its text.
+fn list_item(line: &str) -> Option<(bool, &str)> {
+    if let Some(rest) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+        return Some((false, rest));
+    }
+    let digits = line.len() - line.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    let rest = line[digits..].strip_prefix(". ")?;
+    (digits > 0).then_some((true, rest))
+}
+
+fn inline_lines(text: &str) -> String {
+    text.split('\n')
+        .map(inline)
+        .collect::<Vec<_>>()
+        .join("<br>")
+}
+
+/// One line of a body: escaped, with `` `code` ``, `**bold**`,
+/// `[text](https://…)`, `![alt](name)` for an image attached to an item
+/// (`nomd attach`), and `#N` linking to the item. A link goes only to
+/// http(s) and an image only to `/files/`; anything else stays as text.
+fn inline(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    let mut prev: Option<char> = None;
+    while let Some(c) = rest.chars().next() {
+        if c == '`'
+            && let Some(end) = rest[1..].find('`')
+            && end > 0
+        {
+            let _ = write!(out, "<code>{}</code>", esc(&rest[1..1 + end]));
+            rest = &rest[end + 2..];
+            prev = Some('`');
+            continue;
+        }
+        if c == '!'
+            && let Some((alt, target, len)) = link_parts(&rest[1..])
+        {
+            // Not an attached image (an outside address, a path): text.
+            if images::is_stored_name(target) {
+                let _ = write!(
+                    out,
+                    "<img src=\"/files/{}\" alt=\"{}\">",
+                    esc(target),
+                    esc(alt)
+                );
+            } else {
+                out.push_str(&esc(&rest[..1 + len]));
+            }
+            rest = &rest[1 + len..];
+            prev = Some(')');
+            continue;
+        }
+        if c == '['
+            && let Some((label, target, len)) = link_parts(rest)
+            && (target.starts_with("https://") || target.starts_with("http://"))
+            && !target.contains(char::is_whitespace)
+        {
+            let _ = write!(
+                out,
+                "<a href=\"{}\" rel=\"noreferrer noopener\">{}</a>",
+                esc(target),
+                inline(label)
+            );
+            rest = &rest[len..];
+            prev = Some(')');
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("**")
+            && let Some(end) = after.find("**")
+            && end > 0
+        {
+            let _ = write!(out, "<strong>{}</strong>", inline(&after[..end]));
+            rest = &after[end + 2..];
+            prev = Some('*');
+            continue;
+        }
+        if c == '#' && prev.is_none_or(|p| !p.is_alphanumeric()) {
+            let digits: String = rest[1..].chars().take_while(char::is_ascii_digit).collect();
+            if !digits.is_empty() {
+                let _ = write!(out, "<a href=\"/item/{digits}\">#{digits}</a>");
+                rest = &rest[1 + digits.len()..];
+                prev = Some('0');
+                continue;
+            }
+        }
+        out.push_str(&esc(&rest[..c.len_utf8()]));
+        prev = Some(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
+}
+
+/// `[label](target)` at the start of `s`: label, target and the length
+/// taken.
+fn link_parts(s: &str) -> Option<(&str, &str, usize)> {
+    let s2 = s.strip_prefix('[')?;
+    let close = s2.find("](")?;
+    let label = &s2[..close];
+    if label.contains(['[', ']']) {
+        return None;
+    }
+    let after = &s2[close + 2..];
+    let end = after.find(')')?;
+    let target = &after[..end];
+    (!label.is_empty() && !target.is_empty()).then_some((label, target, 1 + close + 2 + end + 1))
+}
+
 const CSS: &str = r#"
 :root{--bg:#fbfbfa;--fg:#1f2328;--muted:#6a737d;--line:#e3e3e0;--card:#fff;--accent:#2f6fde;--soft:#f1f3f5}
 @media (prefers-color-scheme:dark){:root{--bg:#17191c;--fg:#e6e6e3;--muted:#9aa1a9;--line:#30343a;--card:#1f2226;--accent:#6ea2ff;--soft:#262a30}}
@@ -1464,6 +1721,12 @@ tr.closed td{opacity:.65}tr.reverted td{text-decoration:line-through;opacity:.6}
 .card header{position:static;border:0;background:none}.card.pending{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}.badge a{color:inherit}
 .card.inactive{opacity:.6}
 .body{white-space:pre-wrap;overflow-wrap:anywhere;margin-top:.35rem}
+.md{overflow-wrap:anywhere;margin-top:.35rem}.md>:first-child{margin-top:0}.md>:last-child{margin-bottom:0}
+.md p{margin:.4rem 0}.md ul,.md ol{margin:.4rem 0;padding-left:1.4rem}.md h4{margin:.75rem 0 .25rem;font-size:1rem}
+.md pre{background:var(--soft);padding:.5rem .75rem;border-radius:6px;overflow-x:auto}
+.md img,figure img{max-width:100%;height:auto;border:1px solid var(--line);border-radius:6px}
+figure{margin:.5rem 0}figcaption{font-size:.8rem;color:var(--muted)}
+main>.md{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:.75rem 1rem}
 .old{color:var(--muted)}
 .meta{display:flex;flex-wrap:wrap;gap:.35rem;margin:.25rem 0 .75rem}
 dl.facts{display:grid;grid-template-columns:max-content 1fr;gap:.15rem 1rem;margin:0 0 1rem;font-size:.9rem}dl.facts dt{color:var(--muted)}dl.facts dd{margin:0}
@@ -1636,6 +1899,60 @@ mod tests {
         assert!(guide < body.find("A tracker for agents.").unwrap());
         assert!(body.contains("<code>record_session</code>"), "{body}");
         assert!(!body.contains("`record_session`"));
+    }
+
+    #[test]
+    fn markdown_subset() {
+        let html = markdown(
+            "Intro line\nsecond line\n\n- one `a<b`\n- two **bold**\n  continued\n\n\
+             1. first\n2. see #12\n\n## Why\n\n```\nlet x = \"<y>\";\n```\nend",
+        );
+        assert_eq!(
+            html,
+            "<p>Intro line<br>second line</p>\
+             <ul><li>one <code>a&lt;b</code></li><li>two <strong>bold</strong><br>continued</li></ul>\
+             <ol><li>first</li><li>see <a href=\"/item/12\">#12</a></li></ol>\
+             <h4>Why</h4>\
+             <pre><code>let x = &quot;&lt;y&gt;&quot;;</code></pre>\
+             <p>end</p>"
+        );
+    }
+
+    #[test]
+    fn markdown_links_and_images_stay_safe() {
+        assert_eq!(
+            inline("[site](https://example.com/a?b=1&c=2)"),
+            "<a href=\"https://example.com/a?b=1&amp;c=2\" rel=\"noreferrer noopener\">site</a>"
+        );
+        // Only http(s) links; anything else stays text.
+        assert_eq!(
+            inline("[x](javascript:alert(1))"),
+            "[x](javascript:alert(1))"
+        );
+        assert_eq!(
+            inline("![tela](00ff00ff00ff00ff-tela.png)"),
+            "<img src=\"/files/00ff00ff00ff00ff-tela.png\" alt=\"tela\">"
+        );
+        // An image only from files/: a path or an outside address is text.
+        assert_eq!(inline("![x](../state.db)"), "![x](../state.db)");
+        assert_eq!(
+            inline("![x](https://evil.example/a.png)"),
+            "![x](https://evil.example/a.png)"
+        );
+        assert_eq!(inline("<script>"), "&lt;script&gt;");
+        assert_eq!(inline("a#1 and #2"), "a#1 and <a href=\"/item/2\">#2</a>");
+        assert_eq!(inline("**"), "**");
+        assert_eq!(inline("# not a heading"), "# not a heading");
+        assert_eq!(heading("#12 is a reference"), None);
+        assert_eq!(heading("### Title"), Some("Title"));
+    }
+
+    #[test]
+    fn files_route_serves_only_attached_images() {
+        // In memory there is no files/ directory: every name is 404.
+        let s = store();
+        assert_eq!(get(&s, "/files/../state.db").status, 404);
+        assert_eq!(get(&s, "/files/00ff00ff00ff00ff-x.png").status, 404);
     }
 
     #[test]

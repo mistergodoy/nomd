@@ -19,6 +19,7 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0007_brief_handoffs.sql"),
     include_str!("../migrations/0008_session_draft.sql"),
     include_str!("../migrations/0009_handoff_commit.sql"),
+    include_str!("../migrations/0010_image_refs.sql"),
 ];
 
 /// Schema version this binary writes.
@@ -115,6 +116,15 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
     Ok(())
 }
 
+/// Images attached to items live next to the database, in `files/`.
+pub const FILES_DIR: &str = "files";
+
+/// Directory of the attached files of `conn`'s database (`None` in memory).
+pub fn files_dir(conn: &Connection) -> Option<PathBuf> {
+    let path = conn.path().filter(|p| !p.is_empty())?;
+    Some(Path::new(path).parent()?.join(FILES_DIR))
+}
+
 /// Backups live next to the database, in `backups/`.
 pub const BACKUP_DIR: &str = "backups";
 pub const DAILY_KEEP: usize = 7;
@@ -164,10 +174,26 @@ pub fn backups(dir: &Path, prefix: &str) -> Result<Vec<PathBuf>> {
                     .is_some_and(|n| n.starts_with(&start))
         })
         .collect();
-    // The time stamp sorts as text.
-    files.sort();
+    // By time stamp, then by the counter of backups in the same second.
+    // Not as text: `x-2.db` sorts before `x.db` ('-' < '.'), and `x-10`
+    // before `x-2`.
+    files.sort_by_cached_key(|p| backup_order(p, &start));
     files.reverse();
     Ok(files)
+}
+
+/// Sort key of a backup file: its time stamp and its counter (1 without).
+fn backup_order(path: &Path, start: &str) -> (String, u64) {
+    let rest = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.strip_prefix(start))
+        .unwrap_or_default();
+    // `<date>-<time>` or `<date>-<time>-<n>`.
+    match rest.rsplit_once('-') {
+        Some((stamp, n)) if stamp.contains('-') => (stamp.to_owned(), n.parse().unwrap_or(0)),
+        _ => (rest.to_owned(), 1),
+    }
 }
 
 fn rotate(dir: &Path, prefix: &str, keep: usize) -> Result<()> {

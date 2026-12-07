@@ -101,6 +101,8 @@ str_enum!(
         File => "file",
         Commit => "commit",
         Url => "url",
+        /// A file in `files/` next to the database (`Store::attach_image`).
+        Image => "image",
     }
 );
 

@@ -74,8 +74,7 @@ pub trait TokenCounter {
     fn tokens(&self, text: &str) -> usize;
 }
 
-/// `chars / ratio`, rounded up. About 3 characters per token is a cautious
-/// estimate for mixed Portuguese, English and code.
+/// `chars / ratio`, rounded up.
 #[derive(Debug, Clone, Copy)]
 pub struct CharRatio(pub f64);
 
@@ -85,7 +84,14 @@ impl TokenCounter for CharRatio {
     }
 }
 
-pub const DEFAULT_COUNTER: CharRatio = CharRatio(3.0);
+/// 2.2 characters per token, calibrated on 07/12/2026 against Claude's
+/// real count (Haiku, Sonnet and Opus gave the same numbers): the start
+/// context, two message contexts and an item came to 2.24 to 2.41
+/// characters per token, Rust code 2.40, the English README 2.81; 2.44
+/// over all. Portuguese tokenizes worse than English, and going over the
+/// budget is worse than staying under, so the ratio sits just under the
+/// lowest sample. The old 3.0 counted about 20% fewer tokens than real.
+pub const DEFAULT_COUNTER: CharRatio = CharRatio(2.2);
 pub const START_BUDGET: usize = 2500;
 pub const PROMPT_BUDGET: usize = 2000;
 

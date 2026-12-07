@@ -227,6 +227,22 @@ impl Store {
             );
         }
 
+        // ---- images whose file is gone from files/
+        let missing = self.missing_images()?;
+        if !missing.is_empty() {
+            let list: Vec<String> = missing.iter().map(|(i, n)| format!("#{i} {n}")).collect();
+            push(
+                Severity::Warning,
+                "images",
+                format!(
+                    "image references without their file in files/ (next to the database): {}. \
+                     Attach the image again (nomd attach) or copy the file back",
+                    list.join(", ")
+                ),
+                false,
+            );
+        }
+
         // ---- work that went quiet
         let quiet: Vec<i64> = self
             .connection()

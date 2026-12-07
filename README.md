@@ -100,7 +100,13 @@ Merged branches, including merged-and-deleted ones, are detected from git.
   diffing.
 - `nomd web`: a read-only page on `http://127.0.0.1:7700/` laid out like the
   files nomd replaces (rules, handoff, ready, decisions, debts, notes, topics),
-  with filters by kind, status, topic, priority, branch and text.
+  with filters by kind, status, topic, priority, branch and text. Item bodies
+  are rendered from Markdown (lists, code, bold, links, headings), with their
+  images.
+- `nomd attach 12 screen.png`: an image (PNG, JPEG, GIF, WebP) for an item,
+  copied into `files/` next to the database; the body names it as
+  `![alt](name)`. The page shows it; the agent's context carries only the
+  text. `files/` is not in the backups (stored files never change).
 - `nomd stats`: per session, tokens injected and what happened to each item
   given: **hit** (changed), **read** (pulled), **noise** (never touched), and
   **misses** (items the agent had to look up without being given them).
@@ -231,14 +237,24 @@ The main ones:
   rules and context, claimed a task and recorded its handoff cost US$ 0.014;
   the next one started from that handoff, and the `Stop` hook made it record
   its own before finishing, US$ 0.007, one extra turn.
-- **Fixed cost**: the MCP tool list is ~11 KB (~3.7k tokens) per session. The
+- **Fixed cost**: the MCP tool list is ~11 KB (~4k tokens) per session. The
   start context is capped at 2,500 tokens, each message at 2,000, and an
   unrelated message injects nothing.
-- **Pending**: hit / noise / miss rates from a month of real use, and the
-  comparison with the markdown files they replace (`nomd stats --baseline`).
-  They will be published here.
+- **Against the same memory in markdown** (this repository, 07/12/2026, real
+  token counts): the brief and rules as a CLAUDE.md, the 7 open tasks as a
+  TODO.md, the 33 decisions and 6 notes as DECISIONS.md and NOTES.md, and
+  the last handoff as a HANDOFF.md would cost **18,700 tokens** to load at
+  the start of every session, growing with every decision. nomd injected
+  **~4,100 tokens per session** over its first 13 sessions, start and every
+  message included (plus the fixed ~4k of the MCP tool list).
+- **Pending**: hit / noise / miss rates from a month of real use. They will
+  be published here.
 
-Token counts are estimated (characters / 3) behind a trait, to be calibrated.
+Token counts are estimated as characters / 2.2 behind a trait. Calibrated
+against Claude's real count (the same with Haiku, Sonnet and Opus): the
+Portuguese context nomd injects came to 2.24–2.41 characters per token, the
+English README to 2.81, so the estimate errs on the high side. The earlier
+characters / 3 counted about 20% too few.
 
 ## Building
 
