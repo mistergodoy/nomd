@@ -138,6 +138,11 @@ nomd branch discard feat-x     # simulação: o que seria revertido, mantido ou 
 nomd branch discard feat-x --yes
 ```
 
+Enquanto a branch não é mergeada nem descartada, todo item em que ela
+escreveu aparece com `[pending on <branch>]` onde quer que seja listado ou
+mostrado, em qualquer worktree, para o agente de outra branch não tomar esse
+estado como definitivo.
+
 Tarefas e dívidas criadas na branch são descartadas; status, claims e
 ligações que ela mudou são restaurados; notas, decisões, bugs, regras e itens
 marcados `--permanent` são mantidos (o conhecimento sobrevive à branch); um

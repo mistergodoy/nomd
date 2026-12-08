@@ -17,9 +17,24 @@ use crate::{Error, Result, db};
 /// SQL expression for "now" in the stored format.
 pub(crate) const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%SZ','now')";
 
+/// The columns [`item_from_row`] reads. The last one lists the active
+/// branches that wrote to the item (`Item::pending_on`, #148): never the
+/// base branch, and none while the base is unknown (`nullif` makes the
+/// comparison NULL for both).
 pub(crate) const ITEM_COLUMNS: &str = "i.id, i.kind, i.title, i.body, i.status, i.blocked_reason, \
     i.priority, i.parent_id, i.archived, i.permanent, i.origin_branch, i.claimed_by, \
-    i.claimed_at, i.created_at, i.updated_at, i.closed_at, i.due, i.every";
+    i.claimed_at, i.created_at, i.updated_at, i.closed_at, i.due, i.every, \
+    (SELECT group_concat(b.name, ',') FROM branches b \
+      WHERE b.state = 'active' \
+        AND b.name = (SELECT nullif(b.name, value) FROM meta WHERE key = 'base_branch') \
+        AND EXISTS (SELECT 1 FROM events e \
+        WHERE e.branch = b.name AND e.reverted_at IS NULL \
+          AND ((e.target_type = 'item' AND e.target_id = CAST(i.id AS TEXT)) \
+            OR (e.target_type IN ('tag', 'ref') AND e.target_id LIKE i.id || ':%'))))";
+
+/// How many columns [`ITEM_COLUMNS`] has: the index of the first one a
+/// query adds after them.
+pub(crate) const ITEM_COLUMN_COUNT: usize = 19;
 
 const ORDER: &str = "ORDER BY i.priority, i.created_at, i.id";
 
@@ -947,7 +962,7 @@ impl Store {
         let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), |r| {
             Ok(SearchHit {
                 item: item_from_row(r)?,
-                score: -r.get::<_, f64>(18)?,
+                score: -r.get::<_, f64>(ITEM_COLUMN_COUNT)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1204,6 +1219,10 @@ pub(crate) fn item_from_row(r: &Row<'_>) -> rusqlite::Result<Item> {
         closed_at: r.get(15)?,
         due: r.get(16)?,
         every: r.get(17)?,
+        pending_on: r
+            .get::<_, Option<String>>(18)?
+            .map(|s| s.split(',').map(str::to_owned).collect())
+            .unwrap_or_default(),
     })
 }
 

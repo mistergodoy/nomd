@@ -129,6 +129,10 @@ pub struct Item {
     pub due: Option<String>,
     /// Recurring: the due date moves this many days when reviewed.
     pub every: Option<i64>,
+    /// Active branches (not the base, not yet merged or discarded) that
+    /// wrote to the item: what it shows from them may still be reverted
+    /// (#148).
+    pub pending_on: Vec<String>,
 }
 
 /// Input for [`crate::Store::create_item`].

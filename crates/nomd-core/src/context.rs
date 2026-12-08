@@ -1246,7 +1246,10 @@ impl Store {
             crate::store::ITEM_COLUMNS
         ))?;
         let rows = stmt.query_map([days], |r| {
-            Ok((crate::store::item_from_row(r)?, r.get::<_, i64>(18)?))
+            Ok((
+                crate::store::item_from_row(r)?,
+                r.get::<_, i64>(crate::store::ITEM_COLUMN_COUNT)?,
+            ))
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }

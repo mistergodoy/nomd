@@ -36,6 +36,9 @@ pub fn item_line(i: &Item) -> String {
     if i.archived {
         line.push_str("  [archived]");
     }
+    if !i.pending_on.is_empty() {
+        let _ = write!(line, "  [pending on {}]", i.pending_on.join(", "));
+    }
     line
 }
 
@@ -187,6 +190,13 @@ pub fn detail_with(d: &ItemDetail, history: History) -> String {
     }
     if let Some(b) = &i.origin_branch {
         let _ = writeln!(out, "created on branch: {b}");
+    }
+    if !i.pending_on.is_empty() {
+        let _ = writeln!(
+            out,
+            "pending on branch: {} (changed there, not merged yet: a discard reverts it)",
+            i.pending_on.join(", ")
+        );
     }
     if i.permanent {
         let _ = writeln!(out, "permanent: kept if its branch is discarded");

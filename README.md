@@ -132,6 +132,10 @@ nomd branch discard feat-x     # dry run: what would be reverted, kept, or confl
 nomd branch discard feat-x --yes
 ```
 
+Until a branch is merged or discarded, every item it wrote to shows
+`[pending on <branch>]` wherever it is listed or shown, in every worktree,
+so another branch's agent does not take that state as final.
+
 Tasks and debt created on the branch are discarded; status, claims and links
 it changed are restored; notes, decisions, bugs, rules and items marked
 `--permanent` are kept (knowledge outlives the branch); a field that someone

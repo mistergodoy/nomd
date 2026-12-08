@@ -273,3 +273,43 @@ fn review_reads_the_repository() {
     );
     assert_eq!(verdict("merged-deleted"), Verdict::Merged { commit: tip });
 }
+
+/// What a branch not merged yet wrote shows marked with it everywhere an
+/// item is listed or shown (#148): another branch's agent must not take it
+/// as definitive. A merge or a discard takes the mark away.
+#[test]
+fn a_pending_branch_marks_what_it_changed() {
+    let mut s = store();
+    let a = task(&mut s, Kind::Task, "Made on main");
+    let b = task(&mut s, Kind::Task, "Only referenced on the branch");
+    let untouched = task(&mut s, Kind::Task, "Nobody touches it");
+    on(&mut s, "feat-a");
+    s.set_status(a, Status::InProgress, None).unwrap();
+    let c = task(&mut s, Kind::Task, "Made on the branch");
+    s.add_ref(b, nomd_core::RefKind::File, "src/parser.rs")
+        .unwrap();
+    on(&mut s, "feat-b");
+    s.set_status(a, Status::Blocked, Some("waits on the API"))
+        .unwrap();
+    on(&mut s, "main");
+
+    let item = |s: &Store, id: i64| s.get_item(id).unwrap();
+    assert_eq!(item(&s, a).pending_on, ["feat-a", "feat-b"]);
+    assert_eq!(item(&s, c).pending_on, ["feat-a"]);
+    assert!(item(&s, untouched).pending_on.is_empty());
+    assert_eq!(item(&s, b).pending_on, ["feat-a"], "a reference counts");
+    let line = nomd_core::render::item_line(&item(&s, a));
+    assert!(line.ends_with("[pending on feat-a, feat-b]"), "{line}");
+    let shown = nomd_core::render::detail(&s.show(c).unwrap());
+    assert!(shown.contains("pending on branch: feat-a"), "{shown}");
+    // Listed the same way.
+    let listed = s.list_items(&nomd_core::ItemFilter::default()).unwrap();
+    let la = listed.iter().find(|i| i.id == a).unwrap();
+    assert_eq!(la.pending_on, ["feat-a", "feat-b"]);
+
+    s.merge_branch("feat-a").unwrap();
+    assert_eq!(item(&s, a).pending_on, ["feat-b"]);
+    assert!(item(&s, c).pending_on.is_empty());
+    s.discard_branch("feat-b").unwrap();
+    assert!(item(&s, a).pending_on.is_empty());
+}
