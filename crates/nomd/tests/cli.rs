@@ -184,6 +184,21 @@ fn markdown_files_are_inventoried_archived_and_converted() {
     let start = ok(d, &db, &["context"]);
     assert!(start.contains("3 markdown file(s) archived"), "{start}");
 
+    // The skim and the category (#136): CLAUDE.md first, then by category.
+    assert!(ok(d, &db, &["md", "read", "3", "--skim"]).contains("not counted as read"));
+    ok(
+        d,
+        &db,
+        &["md", "classify", "3", "todo", "--summary", "the backlog"],
+    );
+    let ls = ok(d, &db, &["md", "ls"]);
+    assert!(
+        ls.contains("1. md #1   first") && ls.contains("2. md #3   todo"),
+        "{ls}"
+    );
+    let out = nomd(d, &db, &["md", "classify", "2", "epic", "--summary", "x"]);
+    assert!(!out.status.success());
+
     let part = ok(d, &db, &["md", "read", "1"]);
     assert!(part.contains("md #1 CLAUDE.md, part 1 of 1"), "{part}");
     assert!(part.contains("Answer in Portuguese."), "{part}");

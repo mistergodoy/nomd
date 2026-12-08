@@ -240,20 +240,36 @@ pub const CLI: &[Entry] = &[
     },
     Entry {
         name: "md ls",
-        pt: "Os arquivos arquivados: status, partes lidas, no que cada um virou",
+        pt: "Os arquivos arquivados, na ordem da conversão: categoria, partes lidas, no que cada um virou",
         examples: &[ex(
             "nomd md ls",
-            "How the conversion goes.",
-            "Como vai a conversão.",
+            "How the conversion goes, and what comes next.",
+            "Como vai a conversão, e o que vem a seguir.",
         )],
     },
     Entry {
         name: "md read",
         pt: "Mostra a parte N de um arquivo arquivado (conta como lida)",
+        examples: &[
+            ex(
+                "nomd md read 3 --part 2",
+                "The second part of md #3.",
+                "A segunda parte do md #3.",
+            ),
+            ex(
+                "nomd md read 5 --skim",
+                "Only its outline and opening, to classify it; not counted as read.",
+                "Só o sumário e o começo, para classificá-lo; não conta como lido.",
+            ),
+        ],
+    },
+    Entry {
+        name: "md classify",
+        pt: "Registra o assunto principal e um resumo de um arquivo arquivado; a categoria define a ordem da conversão",
         examples: &[ex(
-            "nomd md read 3 --part 2",
-            "The second part of md #3.",
-            "A segunda parte do md #3.",
+            r#"nomd md classify 5 decisions --summary "why the queue is in SQLite""#,
+            "Its category: rules, decisions, todo or other.",
+            "A categoria: rules, decisions, todo ou other.",
         )],
     },
     Entry {
@@ -593,15 +609,29 @@ pub const MCP: &[Entry] = &[
         examples: &[
             ex(
                 "{}",
-                "The archived files, and how to convert them.",
-                "Os arquivos arquivados, e como convertê-los.",
+                "The inventory in the order to convert, and how.",
+                "O inventário na ordem da conversão, e como fazê-la.",
             ),
             ex(
                 r#"{"id": 3, "part": 2}"#,
                 "The second part of md #3.",
                 "A segunda parte do md #3.",
             ),
+            ex(
+                r#"{"id": 5, "skim": true}"#,
+                "Outline and opening, to classify it; not counted as read.",
+                "Sumário e começo, para classificá-lo; não conta como lido.",
+            ),
         ],
+    },
+    Entry {
+        name: "md_classify",
+        pt: "Registra o que a leitura rápida de um markdown arquivado achou: a categoria, que ordena a conversão, e um resumo",
+        examples: &[ex(
+            r#"{"id": 5, "category": "todo", "summary": "the backlog of the 0.2 release"}"#,
+            "Converted after the rules and the decisions.",
+            "Convertido depois das regras e das decisões.",
+        )],
     },
     Entry {
         name: "md_done",

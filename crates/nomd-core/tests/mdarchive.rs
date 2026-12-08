@@ -242,3 +242,96 @@ fn inventory_archive_read_convert_and_put_back() {
         "{inv}"
     );
 }
+
+#[test]
+fn the_conversion_goes_agent_files_first_then_by_category() {
+    // #136.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    write(root, "AGENTS.md", "# Agents\n\nUse the CLI.\n");
+    write(root, "CLAUDE.md", "# Rules\n\n- Answer in Portuguese.\n");
+    write(root, "app/CLAUDE.md", "# App rules\n\n- Keep it small.\n");
+    write(root, "TODO.md", "# Backlog\n\n- [ ] Ship it.\n");
+    write(
+        root,
+        "docs/history.md",
+        "# History\n\n## Why SQLite\n\nOne file.\n\n```\n# not a heading\n```\n",
+    );
+    write(root, "notes.md", "# Style\n\n- Short commits.\n");
+    write(root, "guide.md", "# Guide\n\nFor people.\n");
+
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let archive = root.join(".git").join("nomd").join("archive");
+    let found = mdarchive::scan(&s, root, &[]).unwrap();
+    let rows = mdarchive::archive(&mut s, root, &archive, &found).unwrap();
+    let id = |p: &str| rows.iter().find(|r| r.path == p).unwrap().id;
+    let order = |s: &Store| -> Vec<String> {
+        let inv = mdarchive::inventory_text(&s.md_files(None).unwrap());
+        inv.lines()
+            .filter_map(|l| l.split_once(". md #"))
+            .map(|(_, rest)| rest.split_whitespace().nth(2).unwrap().to_owned())
+            .collect()
+    };
+
+    // The agent files first, those at the root before a folder's; the
+    // others wait for the skim.
+    assert_eq!(order(&s)[..3], ["AGENTS.md", "CLAUDE.md", "app/CLAUDE.md"]);
+    let line = s.md_pending_line().unwrap().unwrap();
+    assert!(line.contains("4 not classified yet"), "{line}");
+    assert!(line.contains("`md_read` without an id"), "{line}");
+
+    // The skim: outline (not what is inside a code block) and opening,
+    // nothing counted as read.
+    let skim = s.md_skim(&archive, id("docs/history.md")).unwrap();
+    assert!(skim.contains("## Why SQLite"), "{skim}");
+    assert!(!skim.contains("    8  # not a heading"), "{skim}");
+    assert!(skim.contains("not counted as read"), "{skim}");
+    assert!(
+        s.md_file(id("docs/history.md"))
+            .unwrap()
+            .parts_read
+            .is_empty()
+    );
+
+    // Classified: rules, decisions, todo, other, whatever the names say.
+    s.md_classify(id("TODO.md"), "todo", "the backlog").unwrap();
+    s.md_classify(id("docs/history.md"), "Decisions", "why\n SQLite")
+        .unwrap();
+    s.md_classify(id("notes.md"), "rules", "the commit style")
+        .unwrap();
+    s.md_classify(id("guide.md"), "other", "a user guide")
+        .unwrap();
+    assert!(s.md_classify(id("guide.md"), "epic", "x").is_err());
+    assert!(s.md_classify(id("guide.md"), "other", "  ").is_err());
+    assert_eq!(
+        order(&s),
+        [
+            "AGENTS.md",
+            "CLAUDE.md",
+            "app/CLAUDE.md",
+            "notes.md",
+            "docs/history.md",
+            "TODO.md",
+            "guide.md"
+        ]
+    );
+    let inv = mdarchive::inventory_text(&s.md_files(None).unwrap());
+    assert!(inv.contains("decisions   docs/history.md"), "{inv}");
+    assert!(inv.contains("why SQLite"), "{inv}");
+    assert!(
+        !s.md_pending_line()
+            .unwrap()
+            .unwrap()
+            .contains("not classified")
+    );
+
+    // The last part of a file says which comes next.
+    let end = s.md_part(&archive, id("AGENTS.md"), 1).unwrap();
+    assert!(end.contains("Next in the order: md #"), "{end}");
+    assert!(end.contains(" CLAUDE.md."), "{end}");
+    s.md_done(id("AGENTS.md"), "rule R1", false).unwrap();
+    assert!(s.md_classify(id("AGENTS.md"), "rules", "x").is_err());
+    let inv = mdarchive::inventory_text(&s.md_files(None).unwrap());
+    assert!(inv.contains("done:\n") && inv.contains("rule R1"), "{inv}");
+}

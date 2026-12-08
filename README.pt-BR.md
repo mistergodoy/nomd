@@ -301,7 +301,22 @@ arquivos esperam. Peça a conversão, por exemplo:
 
 > converte os arquivos markdown arquivados para o nomd
 
-Para cada arquivo, o agente:
+O agente lê primeiro o inventário (`md_read` sem id) e depois segue uma
+ordem fixa:
+
+1. os arquivos `AGENTS.md` e `CLAUDE.md`, em qualquer pasta, que dizem como o
+   projeto funciona e dão a base para o resto;
+2. um subagente dá uma lida rápida em cada um dos outros arquivos (o sumário
+   dos títulos e o começo, com `md_read` e `skim: true`) e registra com
+   `md_classify` um resumo de uma linha e o assunto principal: `rules`,
+   `decisions` (e notas), `todo` (tarefas, bugs, dívidas) ou `other`;
+3. os arquivos de regras permanentes;
+4. os de decisões e notas;
+5. os de trabalho a fazer;
+6. os demais.
+
+A categoria só ordena o trabalho: cada pedaço continua indo para onde
+pertence. Para cada arquivo, o agente:
 
 - lê em partes de cerca de 6.000 caracteres (`md_read`), cortadas entre
   parágrafos e nunca no meio de uma frase ou de um bloco de código, cada
@@ -321,7 +336,7 @@ o início de cada uma diz o que ainda espera.
 **5. Confira o resultado.**
 
 ```sh
-nomd md ls        # cada arquivo arquivado: status, partes lidas, no que virou
+nomd md ls        # cada arquivo arquivado, na ordem: categoria, partes lidas, no que virou
 nomd rule ls      # as regras
 nomd todo         # a lista do que fazer
 nomd web          # tudo isso no navegador
@@ -376,13 +391,14 @@ funciona do mesmo jeito para os itens abertos sobre aquele arquivo:
 nos 2.000 tokens da mensagem, o resto vem como linhas de título e o agente
 chama `show` para eles.
 
-O agente recebe 19 ferramentas MCP:
+O agente recebe 22 ferramentas MCP:
 
 - itens: `create_item`, `update_item`, `set_status`, `link`, `claim`,
   `todo`, `list_items`, `search`, `show`;
 - sessões e o brief: `record_session`, `close_handoff`, `set_brief`;
 - regras: `list_rules`, `create_rule`, `set_rule_active`;
-- assuntos: `list_topics`, `create_topic`, `update_topic`, `merge_topic`.
+- assuntos: `list_topics`, `create_topic`, `update_topic`, `merge_topic`;
+- a migração do markdown: `md_read`, `md_classify`, `md_done`.
 
 O `show` traz um item inteiro, sem o histórico; um item que a conversa já
 recebeu desde a última compactação ou `/clear` vem só com o que mudou desde

@@ -21,12 +21,20 @@
 //!    checked against its checksum there, and gets a row in `md_files`. A
 //!    duplicate is archived as converted, pointing at the first copy.
 //! 3. **Conversion, by the agent**: the start of the next session says
-//!    what is pending ([`Store::md_pending_line`]). The agent reads each
-//!    file in parts ([`Store::md_part`]), writes rules, items, the brief
-//!    or handoffs with the usual tools, and closes the file with
-//!    [`Store::md_done`]. What to do is decided by what the file says
-//!    ([`CONVERT_GUIDE`]). `md_done` refuses a file with parts not read,
-//!    unless forced. Files stay archived: one goes back
+//!    what is pending ([`Store::md_pending_line`]). The agent reads the
+//!    inventory first, then works in a fixed order (decision of the owner,
+//!    08/12/2026, #136; [`conversion_rank`]): the `AGENTS.md` and
+//!    `CLAUDE.md` files, which set how the project works; then a subagent
+//!    skims the others ([`Store::md_skim`]: outline and opening, not
+//!    counted as read) and records what each does and its main subject
+//!    ([`Store::md_classify`]); then the files of standing rules, of
+//!    decisions and notes, of work to do, and the others. Each file is read
+//!    in parts ([`Store::md_part`]), turned into rules, items, the brief or
+//!    handoffs with the usual tools, and closed with [`Store::md_done`].
+//!    What each piece becomes is decided by what it says
+//!    ([`CONVERT_GUIDE`]): the category only orders the work. `md_done`
+//!    refuses a file with parts not read, unless forced. Files stay
+//!    archived: one goes back
 //!    ([`Store::md_restore`]) only when the user asks (decision of the
 //!    owner, 08/12/2026), and a later scan leaves it where it is.
 //!
@@ -106,6 +114,44 @@ pub struct MdFile {
     pub duplicate_of: Option<i64>,
     pub done_at: Option<String>,
     pub note: Option<String>,
+    /// Its main subject, from the skim: one of [`CATEGORIES`].
+    pub category: Option<String>,
+    /// One line on what the file does, from the skim.
+    pub summary: Option<String>,
+}
+
+/// The categories a skim gives a file, in the order they are converted:
+/// standing instructions for the agent, decisions and notes, work to do
+/// (tasks, bugs, debts, next steps), anything else.
+pub const CATEGORIES: [&str; 4] = ["rules", "decisions", "todo", "other"];
+
+/// `AGENTS.md`, `CLAUDE.md` or `CLAUDE.local.md`, in any folder: converted
+/// before everything else, and not skimmed.
+pub fn is_agent_file(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
+    matches!(name.as_str(), "agents.md" | "claude.md" | "claude.local.md")
+}
+
+/// Where a file comes in the conversion (#136), lowest first: the agent
+/// files (0), then by category (1 to 4), then the files not skimmed yet
+/// (5). Ties go by folder depth, then id.
+pub fn conversion_rank(f: &MdFile) -> (usize, usize, i64) {
+    let rank = if is_agent_file(&f.path) {
+        0
+    } else {
+        f.category
+            .as_deref()
+            .and_then(|c| CATEGORIES.iter().position(|k| *k == c))
+            .map_or(CATEGORIES.len() + 1, |k| k + 1)
+    };
+    (rank, f.path.matches('/').count(), f.id)
+}
+
+/// The pending files in the order they are converted.
+fn queue(files: &[MdFile]) -> Vec<&MdFile> {
+    let mut q: Vec<&MdFile> = files.iter().filter(|f| f.status == "pending").collect();
+    q.sort_by_key(|f| conversion_rank(f));
+    q
 }
 
 fn is_markdown(path: &str) -> bool {
@@ -636,7 +682,7 @@ pub fn split_parts(text: &str, max: usize) -> Vec<Part> {
 // ------------------------------------------------------------ the store
 
 const MD_COLUMNS: &str = "id, path, sha256, bytes, lines, parts, archive_path, archived_at, \
-    status, parts_read, duplicate_of, done_at, note";
+    status, parts_read, duplicate_of, done_at, note, category, summary";
 
 fn md_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MdFile> {
     let read: String = r.get(9)?;
@@ -654,24 +700,41 @@ fn md_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MdFile> {
         duplicate_of: r.get(10)?,
         done_at: r.get(11)?,
         note: r.get(12)?,
+        category: r.get(13)?,
+        summary: r.get(14)?,
     })
 }
 
-/// How to convert, for the agent: said with the inventory and after the
-/// last part of a file.
+/// How to convert, for the agent: said with the inventory (#136).
 pub const CONVERT_GUIDE: &str = "\
-Judge each file by what it says, not by its name: a CLAUDE.md may hold a brief and decisions, \
-a README instructions for the agent, notes.md tasks. Read every part, then put each piece where \
-it belongs, `search` first so nothing is duplicated: a standing instruction for the agent, a \
-rule (`create_rule`; `always` only for what every session needs); what the project is, its \
-stack and where things are, the brief (`set_brief`, if it says more than the current one); \
-work to do, task, bug or debt items; a choice with its reason, a decision; a finding worth \
-keeping, a note; the next steps of an old handoff, tasks. Drop what is done, stale or already \
-in the database. Then close the file with `md_done` and a one-line note of what it became. \
+How to convert, in this order (the inventory above lists the pending files in it):
+1. The AGENTS.md and CLAUDE.md files first: they say how the project works, and the rest is \
+judged against them.
+2. Then classify the others, without converting them: launch one subagent (in Claude Code, \
+the Agent tool) that, for every pending file marked \"not skimmed\", calls `md_read` with \
+`skim: true` (its outline and opening, not counted as read) and records with `md_classify` a \
+one-line summary of what the file does and its main subject: `rules` (standing instructions \
+for the agent), `decisions` (choices with their reasons, findings, notes), `todo` (tasks, \
+bugs, debts, next steps) or `other`. Without subagents, skim them yourself.
+3. Convert the files of `rules`, then `decisions`, then `todo`, then `other`, in the \
+inventory's order.
+Each file: read every part (`md_read` with id and part), judge it by what it says, not by \
+its name or category, and put each piece where it belongs, `search` first so nothing is \
+duplicated: a standing instruction, a rule (`create_rule`; `always` only for what every \
+session needs); what the project is, its stack and where things are, the brief \
+(`set_brief`, if it says more than the current one); work to do, task, bug or debt items; a \
+choice with its reason, a decision; a finding worth keeping, a note; the next steps of an \
+old handoff, tasks. Drop what is done, stale or already in the database. Then close the \
+file with `md_done` and a one-line note of what it became.
 Every file stays archived, a README or a license too: never put one back on your own. When \
 a file looks needed where it was (a README, a license, docs a site is built from), say so to \
 the user once you are done; they ask for it back if they want it (`md_done` with \
 `keep: true`, or `nomd md restore ID`).";
+
+/// What comes after the last part of a file: how to close it, and the
+/// next file in the order.
+const FILE_DONE: &str = "Put each piece where it belongs (`search` first), \
+then `md_done` with a one-line note of what the file became.";
 
 impl Store {
     /// The archive of this store's database ([`archive_dir`]); refused
@@ -709,18 +772,7 @@ impl Store {
     /// must still match its checksum.
     pub fn md_part(&mut self, archive_root: &Path, id: i64, part: i64) -> Result<String> {
         let f = self.md_file(id)?;
-        let raw = std::fs::read(archive_root.join(&f.archive_path)).map_err(|e| {
-            Error::invalid(format!(
-                "md #{id}: cannot read its archived copy {}: {e}",
-                f.archive_path
-            ))
-        })?;
-        if sha256_hex(&raw) != f.sha256 {
-            return Err(Error::invalid(format!(
-                "md #{id}: the archived copy changed since it was archived (checksum)"
-            )));
-        }
-        let parts = split_parts(&String::from_utf8_lossy(&raw), PART_CHARS);
+        let parts = split_parts(&archived_text(archive_root, &f)?, PART_CHARS);
         let total = parts.len() as i64;
         let Some(p) = usize::try_from(part - 1).ok().and_then(|k| parts.get(k)) else {
             return Err(Error::invalid(format!(
@@ -759,8 +811,16 @@ impl Store {
             .map(|k| k.to_string())
             .collect();
         if unread.is_empty() {
+            let pending = self.md_files(Some("pending"))?;
+            let next = queue(&pending)
+                .into_iter()
+                .find(|n| n.id != id)
+                .map_or_else(
+                    || " It is the last file to convert.".to_owned(),
+                    |n| format!(" Next in the order: md #{} {}.", n.id, n.path),
+                );
             out.push_str(&format!(
-                "\n(end of md #{id}: every part read. {CONVERT_GUIDE})\n"
+                "\n(end of md #{id}: every part read. {FILE_DONE}{next})\n"
             ));
         } else {
             out.push_str(&format!(
@@ -769,6 +829,78 @@ impl Store {
             ));
         }
         Ok(out)
+    }
+
+    /// A skim of archived file `id`, to classify it before converting
+    /// (#136): its size, the outline of its headings and its opening.
+    /// Nothing counts as read.
+    pub fn md_skim(&self, archive_root: &Path, id: i64) -> Result<String> {
+        let f = self.md_file(id)?;
+        let text = archived_text(archive_root, &f)?;
+        let mut out = format!(
+            "md #{id} {} (skim: {} lines, {} part(s){}):\n",
+            f.path,
+            f.lines,
+            f.parts,
+            f.category
+                .as_deref()
+                .map(|c| format!(", classified {c}"))
+                .unwrap_or_default()
+        );
+        let heads = outline(&text);
+        if heads.is_empty() {
+            out.push_str("\noutline: no headings\n");
+        } else {
+            out.push_str("\noutline:\n");
+            for (line, h) in heads.iter().take(SKIM_HEADINGS) {
+                out.push_str(&format!("  {line:>5}  {h}\n"));
+            }
+            if heads.len() > SKIM_HEADINGS {
+                out.push_str(&format!("  ... {} more\n", heads.len() - SKIM_HEADINGS));
+            }
+        }
+        let opening = split_parts(&text, SKIM_CHARS)
+            .into_iter()
+            .next()
+            .map(|p| p.text)
+            .unwrap_or_default();
+        out.push_str("\nopening:\n\n");
+        out.push_str(&opening);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&format!(
+            "\n(skim only, not counted as read. Record it: `md_classify` id {id}, a category \
+             ({}) and a one-line summary of what the file does.)\n",
+            CATEGORIES.join(", ")
+        ));
+        Ok(out)
+    }
+
+    /// Records what the skim of pending file `id` found: its main subject
+    /// (one of [`CATEGORIES`]) and a one-line summary. Classifying again
+    /// replaces both.
+    pub fn md_classify(&mut self, id: i64, category: &str, summary: &str) -> Result<()> {
+        let f = self.md_file(id)?;
+        if f.status != "pending" {
+            return Err(Error::invalid(format!("md #{id} is already {}", f.status)));
+        }
+        let category = category.trim().to_lowercase();
+        if !CATEGORIES.contains(&category.as_str()) {
+            return Err(Error::invalid(format!(
+                "category {category:?}: one of {}",
+                CATEGORIES.join(", ")
+            )));
+        }
+        let summary = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+        if summary.is_empty() {
+            return Err(Error::invalid("say in a line what the file does"));
+        }
+        self.connection().execute(
+            "UPDATE md_files SET category = ?1, summary = ?2 WHERE id = ?3",
+            params![category, summary, id],
+        )?;
+        Ok(())
     }
 
     /// File `id` was converted: closed with `note` (what it became).
@@ -840,14 +972,15 @@ impl Store {
     }
 
     /// For the start of a session: the archived files still to convert,
-    /// in one line, or `None`.
+    /// in the order they are converted (#136), in one line, or `None`.
     pub fn md_pending_line(&self) -> Result<Option<String>> {
         let pending = self.md_files(Some("pending"))?;
         if pending.is_empty() {
             return Ok(None);
         }
+        let q = queue(&pending);
         const LISTED: usize = 6;
-        let mut names: Vec<String> = pending
+        let mut names: Vec<String> = q
             .iter()
             .take(LISTED)
             .map(|f| {
@@ -860,33 +993,77 @@ impl Store {
                 )
             })
             .collect();
-        if pending.len() > LISTED {
-            names.push(format!("{} more", pending.len() - LISTED));
+        if q.len() > LISTED {
+            names.push(format!("{} more", q.len() - LISTED));
         }
+        let unskimmed = q
+            .iter()
+            .filter(|f| !is_agent_file(&f.path) && f.category.is_none())
+            .count();
+        let unskimmed = if unskimmed == 0 {
+            String::new()
+        } else {
+            format!(" {unskimmed} not classified yet.")
+        };
         Ok(Some(format!(
             "{} markdown file(s) archived from the worktree wait to be converted into the \
-             database: {}. Read each with `md_read` (id and part; without an id, the list and \
-             how to convert), then `md_done`.\n",
-            pending.len(),
+             database: {}.{unskimmed} Start with `md_read` without an id: the inventory and \
+             the order (AGENTS.md and CLAUDE.md first, then a subagent classifies the rest); \
+             then read each file with `md_read` (id and part) and close it with `md_done`.\n",
+            q.len(),
             names.join(", ")
         )))
     }
 }
 
-/// The inventory as text, for `md_read` without an id and `nomd md ls`.
+/// Where a pending file stands in the order, for the inventory.
+fn step(f: &MdFile) -> &str {
+    if is_agent_file(&f.path) {
+        "first"
+    } else {
+        f.category.as_deref().unwrap_or("not skimmed")
+    }
+}
+
+/// The inventory as text, for `md_read` without an id and `nomd md ls`:
+/// the pending files in the order they are converted (#136), then the
+/// others.
 pub fn inventory_text(files: &[MdFile]) -> String {
     if files.is_empty() {
         return "(no markdown file archived: `nomd md scan` makes the inventory)\n".to_owned();
     }
     let mut out = String::new();
-    for f in files {
-        let read = if f.status == "pending" {
-            format!(", read {}/{}", f.parts_read.len(), f.parts)
-        } else {
-            String::new()
-        };
+    let pending = queue(files);
+    if !pending.is_empty() {
+        out.push_str("to convert, in this order:\n");
+    }
+    for (n, f) in pending.iter().enumerate() {
         out.push_str(&format!(
-            "md #{:<3} {:<9} {}  ({} lines, {} part(s){read}, sha256 {})",
+            "{:>3}. md #{:<3} {:<11} {}  ({} lines, {} part(s), read {}/{}, sha256 {})\n",
+            n + 1,
+            f.id,
+            step(f),
+            f.path,
+            f.lines,
+            f.parts,
+            f.parts_read.len(),
+            f.parts,
+            &f.sha256[..12]
+        ));
+        if let Some(s) = &f.summary {
+            out.push_str(&format!("                     {s}\n"));
+        }
+    }
+    let rest: Vec<&MdFile> = files.iter().filter(|f| f.status != "pending").collect();
+    if !rest.is_empty() {
+        if !pending.is_empty() {
+            out.push('\n');
+        }
+        out.push_str("done:\n");
+    }
+    for f in rest {
+        out.push_str(&format!(
+            "     md #{:<3} {:<11} {}  ({} lines, {} part(s), sha256 {})",
             f.id,
             f.status,
             f.path,
@@ -900,4 +1077,51 @@ pub fn inventory_text(files: &[MdFile]) -> String {
         out.push('\n');
     }
     out
+}
+
+/// The archived copy of `f`, checked against its checksum.
+fn archived_text(archive_root: &Path, f: &MdFile) -> Result<String> {
+    let raw = std::fs::read(archive_root.join(&f.archive_path)).map_err(|e| {
+        Error::invalid(format!(
+            "md #{}: cannot read its archived copy {}: {e}",
+            f.id, f.archive_path
+        ))
+    })?;
+    if sha256_hex(&raw) != f.sha256 {
+        return Err(Error::invalid(format!(
+            "md #{}: the archived copy changed since it was archived (checksum)",
+            f.id
+        )));
+    }
+    Ok(String::from_utf8_lossy(&raw).into_owned())
+}
+
+/// How many headings a skim lists, and about how many characters of the
+/// opening it shows.
+const SKIM_HEADINGS: usize = 40;
+const SKIM_CHARS: usize = 1500;
+
+/// The headings of a markdown text, outside code blocks, with their line
+/// numbers (1-based).
+fn outline(text: &str) -> Vec<(usize, String)> {
+    let mut fence: Option<&str> = None;
+    let mut heads = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let t = line.trim_start();
+        if let Some(f) = fence {
+            if t.starts_with(f) {
+                fence = None;
+            }
+            continue;
+        }
+        if t.starts_with("```") || t.starts_with("~~~") {
+            fence = Some(&t[..3]);
+            continue;
+        }
+        let level = t.chars().take_while(|c| *c == '#').count();
+        if (1..=6).contains(&level) && t[level..].starts_with(' ') {
+            heads.push((n + 1, t.trim_end().to_owned()));
+        }
+    }
+    heads
 }

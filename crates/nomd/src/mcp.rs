@@ -375,6 +375,22 @@ pub struct MdRead {
     /// Which part, from 1. Default: 1.
     #[serde(default)]
     part: Option<i64>,
+    /// With id: only the outline of its headings and its opening, to
+    /// classify it (`md_classify`); nothing counts as read.
+    #[serde(default)]
+    skim: bool,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct MdClassify {
+    #[serde(deserialize_with = "flex::id")]
+    id: i64,
+    /// The file's main subject: rules (standing instructions for the
+    /// agent), decisions (choices, findings, notes), todo (tasks, bugs,
+    /// debts, next steps) or other.
+    category: String,
+    /// One line: what the file does.
+    summary: String,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -659,7 +675,7 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Read the project's markdown files that `nomd md scan` archived out of the worktree, to convert them into the database. Without id: the list, and how to convert. With id: one part (part, from 1) of about 6 000 characters, cut between paragraphs, never inside a sentence."
+        description = "Read the project's markdown files that `nomd md scan` archived out of the worktree, to convert them into the database. Without id: the inventory in the order to convert, and how. With id: one part (part, from 1) of about 6 000 characters, cut between paragraphs, never inside a sentence; skim: true gives only its outline and opening, to classify it."
     )]
     fn md_read(&self, Parameters(p): Parameters<MdRead>) -> ToolResult {
         self.with(true, |s| match p.id {
@@ -670,8 +686,26 @@ impl Nomd {
             )),
             Some(id) => {
                 let dir = s.md_archive_dir()?;
-                s.md_part(&dir, id, p.part.unwrap_or(1))
+                if p.skim {
+                    s.md_skim(&dir, id)
+                } else {
+                    s.md_part(&dir, id, p.part.unwrap_or(1))
+                }
             }
+        })
+    }
+
+    #[tool(
+        description = "Record what the skim of an archived markdown file found, before converting it: its main subject (rules, decisions, todo or other), which sets the order of the conversion, and one line on what it does."
+    )]
+    fn md_classify(&self, Parameters(p): Parameters<MdClassify>) -> ToolResult {
+        self.with(true, |s| {
+            s.md_classify(p.id, &p.category, &p.summary)?;
+            Ok(format!(
+                "md #{}: {}",
+                p.id,
+                p.category.trim().to_lowercase()
+            ))
         })
     }
 

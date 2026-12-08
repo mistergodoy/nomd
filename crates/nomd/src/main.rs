@@ -377,6 +377,19 @@ enum MdCommand {
         id: i64,
         #[arg(long, default_value_t = 1)]
         part: i64,
+        /// Only its outline and opening, to classify it (not counted as read).
+        #[arg(long, conflicts_with = "part")]
+        skim: bool,
+    },
+    /// Record what an archived file is about, before converting it: its
+    /// category sets the order of the conversion.
+    Classify {
+        id: i64,
+        /// rules, decisions, todo or other.
+        category: String,
+        /// One line: what the file does.
+        #[arg(long)]
+        summary: String,
     },
     /// Close an archived file as converted, saying what it became.
     Done {
@@ -766,7 +779,21 @@ fn run(cli: Cli) -> Result<()> {
                 MdCommand::Ls => {
                     print!("{}", mdarchive::inventory_text(&store.md_files(None)?));
                 }
-                MdCommand::Read { id, part } => print!("{}", store.md_part(&archive, id, part)?),
+                MdCommand::Read { id, part, skim } => {
+                    if skim {
+                        print!("{}", store.md_skim(&archive, id)?);
+                    } else {
+                        print!("{}", store.md_part(&archive, id, part)?);
+                    }
+                }
+                MdCommand::Classify {
+                    id,
+                    category,
+                    summary,
+                } => {
+                    store.md_classify(id, &category, &summary)?;
+                    println!("md #{id}: {}", category.trim().to_lowercase());
+                }
                 MdCommand::Done { id, note, force } => {
                     store.md_done(id, &note, force)?;
                     println!("md #{id}: converted");

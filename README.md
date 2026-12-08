@@ -289,6 +289,21 @@ Ask for the conversion, for example:
 
 > convert the archived markdown files into nomd
 
+The agent first reads the inventory (`md_read` without an id), then works
+in a fixed order:
+
+1. the `AGENTS.md` and `CLAUDE.md` files, in any folder, which say how the
+   project works and set the frame for the rest;
+2. a subagent skims every other file (its outline and opening, with
+   `md_read` and `skim: true`) and records with `md_classify` a one-line
+   summary and its main subject: `rules`, `decisions` (and notes), `todo`
+   (tasks, bugs, debts) or `other`;
+3. the files of standing rules;
+4. those of decisions and notes;
+5. those of work to do;
+6. the others.
+
+The category only orders the work: each piece still goes where it belongs.
 For each file the agent:
 
 - reads it in parts of about 6,000 characters (`md_read`), cut between
@@ -309,7 +324,7 @@ of each says what is still waiting.
 **5. Check the result.**
 
 ```sh
-nomd md ls        # every archived file: status, parts read, what it became
+nomd md ls        # every archived file, in the order: category, parts read, what it became
 nomd rule ls      # the rules
 nomd todo         # the to-do list
 nomd web          # all of it in the browser
@@ -363,13 +378,14 @@ message works the same way for the open items about that file:
 in the message's 2,000 tokens, the rest come as title lines and the agent
 calls `show` for them.
 
-The agent gets 19 MCP tools:
+The agent gets 22 MCP tools:
 
 - items: `create_item`, `update_item`, `set_status`, `link`, `claim`,
   `todo`, `list_items`, `search`, `show`;
 - sessions and the brief: `record_session`, `close_handoff`, `set_brief`;
 - rules: `list_rules`, `create_rule`, `set_rule_active`;
-- topics: `list_topics`, `create_topic`, `update_topic`, `merge_topic`.
+- topics: `list_topics`, `create_topic`, `update_topic`, `merge_topic`;
+- the markdown migration: `md_read`, `md_classify`, `md_done`.
 
 `show` brings an item whole, without its history; an item the conversation
 already got since its last compaction or `/clear` comes as only what changed
