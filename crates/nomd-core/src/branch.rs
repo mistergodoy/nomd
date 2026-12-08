@@ -66,6 +66,10 @@
 //!   write. "Contained in the base" only counts if the last known commit
 //!   **went past** that point: a branch just created from the base is
 //!   contained in it and was not merged.
+//! - Nor does it count for a branch whose reflog shows no commit of its
+//!   own (`git::has_own_commits`, #185): merging the base into a branch
+//!   that has none is a fast-forward that leaves it inside the base, past
+//!   its start, without anything of it having been merged.
 //! - Last known commit: the branch tip if it exists; otherwise the
 //!   `commit_hash` of the last session that ended on it (written by
 //!   `SessionEnd`), and where HEAD was each time this worktree left the
@@ -795,8 +799,12 @@ impl Store {
                 }
             };
             let last = known.first().cloned();
+            // A branch that never had a commit of its own is inside the
+            // base after the base is merged into it, and not merged (#185).
+            let ref_name = renamed.as_deref().unwrap_or(&b.name);
+            let own = !exists || git::has_own_commits(dir, ref_name) != Some(false);
             let merged = known.iter().find(|c| {
-                Some(c.as_str()) != b.start_commit.as_deref()
+                own && Some(c.as_str()) != b.start_commit.as_deref()
                     && bases.iter().any(|base| git::is_ancestor(dir, c, base))
             });
             let verdict = match (merged, exists) {

@@ -357,3 +357,81 @@ fn writing_with_a_detached_head() {
     assert_eq!(pending(d, "3").as_deref(), Some("feat"));
     git(d, &["rebase", "--abort"]);
 }
+
+/// Whether `nomd branch ls` lists `name` as active.
+fn active(d: &Path, name: &str) -> bool {
+    ok(d, &["branch", "ls"])
+        .lines()
+        .any(|l| l.split_whitespace().next() == Some(name) && l.contains("active"))
+}
+
+/// #185: merges. Fast-forward and --no-ff of the branch into the base
+/// resolve it; a merge stopped on a conflict, or aborted, changes nothing;
+/// the base merged into the branch (bringing it up to date, even as a
+/// fast-forward) never makes it merged.
+#[test]
+fn merging_in_every_way() {
+    let tmp = repo();
+    let d = tmp.path();
+
+    // The base into a branch with no commit of its own: a fast-forward
+    // that leaves the branch inside the base, and not merged.
+    git(d, &["switch", "-q", "-c", "behind"]);
+    ok(d, &["add", "On behind"]); // #1
+    git(d, &["switch", "-q", "main"]);
+    commit(d, "b.txt");
+    git(d, &["switch", "-q", "behind"]);
+    git(d, &["merge", "-q", "main"]);
+    ok(d, &["verify", "--fix"]);
+    assert!(active(d, "behind"), "{}", ok(d, &["branch", "ls"]));
+    assert_eq!(pending(d, "1").as_deref(), Some("behind"));
+    // The base into a branch with commits: a merge commit on the branch.
+    commit(d, "c.txt");
+    git(d, &["switch", "-q", "main"]);
+    commit(d, "d.txt");
+    git(d, &["switch", "-q", "behind"]);
+    git(d, &["merge", "-q", "--no-edit", "main"]);
+    ok(d, &["verify", "--fix"]);
+    assert!(active(d, "behind"));
+
+    // Fast-forward into the base.
+    git(d, &["switch", "-q", "main"]);
+    git(d, &["merge", "-q", "--ff-only", "behind"]);
+    ok(d, &["verify", "--fix"]);
+    assert!(!active(d, "behind"));
+    assert_eq!(pending(d, "1"), None);
+
+    // --no-ff into the base.
+    git(d, &["switch", "-q", "-c", "noff"]);
+    ok(d, &["add", "On noff"]); // #2
+    commit(d, "e.txt");
+    git(d, &["switch", "-q", "main"]);
+    git(d, &["merge", "-q", "--no-ff", "--no-edit", "noff"]);
+    ok(d, &["verify", "--fix"]);
+    assert!(!active(d, "noff"));
+    assert_eq!(pending(d, "2"), None);
+
+    // A merge stopped on a conflict: HEAD stays on main, writes go there,
+    // and verify resolves nothing; abort changes nothing either.
+    git(d, &["switch", "-q", "-c", "clash"]);
+    ok(d, &["add", "On clash"]); // #3
+    std::fs::write(d.join("a.txt"), "clash").unwrap();
+    git(d, &["commit", "-qam", "clash"]);
+    git(d, &["switch", "-q", "main"]);
+    std::fs::write(d.join("a.txt"), "main").unwrap();
+    git(d, &["commit", "-qam", "main"]);
+    let merge = Command::new("git")
+        .args(["merge", "clash"])
+        .current_dir(d)
+        .output()
+        .unwrap();
+    assert!(!merge.status.success(), "the merge stops on the conflict");
+    ok(d, &["add", "During the merge"]); // #4
+    assert_eq!(pending(d, "4"), None);
+    ok(d, &["verify", "--fix"]);
+    assert!(active(d, "clash"));
+    git(d, &["merge", "--abort"]);
+    ok(d, &["verify", "--fix"]);
+    assert!(active(d, "clash"));
+    assert_eq!(pending(d, "3").as_deref(), Some("clash"));
+}

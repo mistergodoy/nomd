@@ -238,6 +238,35 @@ pub fn left_commits(dir: &Path, branch: &str) -> Vec<String> {
     out
 }
 
+/// Whether local branch `branch` ever had a commit of its own, by its
+/// reflog (#185): a commit, a merge commit, a cherry-pick, a revert, an
+/// applied patch. `Some(false)` when it only ever moved to commits made
+/// elsewhere (created, fast-forwarded, reset): the base merged into it
+/// as a fast-forward leaves it inside the base without it being merged.
+/// `None` without a reflog.
+pub fn has_own_commits(dir: &Path, branch: &str) -> Option<bool> {
+    let log = run(
+        dir,
+        &[
+            "reflog",
+            "show",
+            "--format=%gs",
+            &format!("refs/heads/{branch}"),
+            "--",
+        ],
+    )?;
+    if log.is_empty() {
+        return None;
+    }
+    Some(log.lines().any(|l| {
+        l.starts_with("commit")
+            || l.starts_with("cherry-pick")
+            || l.starts_with("revert")
+            || l.starts_with("am")
+            || l.contains("Merge made by")
+    }))
+}
+
 /// Whether commit `a` is contained in `b`.
 pub fn is_ancestor(dir: &Path, a: &str, b: &str) -> bool {
     Command::new("git")
