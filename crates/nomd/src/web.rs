@@ -1075,6 +1075,9 @@ fn item(store: &Store, id: i64) -> Res {
     if let Some(r) = &i.blocked_reason {
         let _ = write!(c, "<dt>{}</dt><dd>{}</dd>", t("Waiting on"), esc(r));
     }
+    if let Some(due) = due_text(i) {
+        let _ = write!(c, "<dt>{}</dt><dd>{due}</dd>", t("Due"));
+    }
     if let Some(p) = i.parent_id {
         let title = store.get_item(p).map(|p| p.title).unwrap_or_default();
         let _ = write!(
@@ -1590,6 +1593,15 @@ fn what_cell(j: &Injection, label: impl FnOnce() -> String) -> String {
     }
 }
 
+/// An item's due date, with its period if it recurs (#122).
+fn due_text(i: &Item) -> Option<String> {
+    let due = esc(i.due.as_deref()?);
+    Some(match i.every {
+        Some(n) => tf("{}, every {} days", &[&due, &n]),
+        None => due,
+    })
+}
+
 /// What a piece of text about no entry is (`Injection::piece`).
 fn piece_label(piece: &str) -> &'static str {
     match piece {
@@ -1600,6 +1612,7 @@ fn piece_label(piece: &str) -> &'static str {
         "open session" => t("open session"),
         "index" => t("index line"),
         "now" => t("current time"),
+        "due" => t("due dates"),
         "waiting" => t("waiting line"),
         "note" => t("note"),
         "verify" => t("nomd verify"),
@@ -1781,6 +1794,11 @@ fn item_table_noted(
         }
         if let Some(n) = notes.get(&i.id) {
             let _ = write!(out, "<div class=\"note\">{n}</div>");
+        }
+        if let Some(due) = due_text(i)
+            && !i.status.is_closed()
+        {
+            let _ = write!(out, "<div class=\"note\">{}</div>", tf("due: {}", &[&due]));
         }
         if let Some(c) = &i.claimed_by {
             let _ = write!(
@@ -3002,6 +3020,28 @@ mod tests {
         // In Portuguese too.
         let pt = get(&s, "/pt/todo").body;
         assert!(pt.contains("Esperando outro item"), "{pt}");
+    }
+
+    #[test]
+    fn due_dates_show_in_the_list_and_on_the_item() {
+        // #122.
+        let mut s = store();
+        let mut n = NewItem::new(Kind::Task, "Weekly review");
+        n.due = Some("2026-12-13".into());
+        n.every = Some(7);
+        let id = s.create_item(n).unwrap();
+        assert!(
+            get(&s, "/todo")
+                .body
+                .contains("due: 2026-12-13, every 7 days")
+        );
+        let page = get(&s, &format!("/item/{id}")).body;
+        assert!(
+            page.contains("<dt>Due</dt><dd>2026-12-13, every 7 days</dd>"),
+            "{page}"
+        );
+        let pt = get(&s, "/pt/todo").body;
+        assert!(pt.contains("prazo: 2026-12-13, a cada 7 dias"), "{pt}");
     }
 
     #[test]

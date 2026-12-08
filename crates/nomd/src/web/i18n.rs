@@ -340,6 +340,10 @@ pub fn pt(en: &str) -> Option<&'static str> {
         "Updated" => "Atualizado",
         "waiting on: {}" => "esperando: {}",
         "claimed by {}" => "pego por {}",
+        "due: {}" => "prazo: {}",
+        "{}, every {} days" => "{}, a cada {} dias",
+        "Due" => "Prazo",
+        "due dates" => "prazos",
         "waits on {}" => "espera {}",
         "open children: {}" => "filhos abertos: {}",
         "{} item(s) that will come into the list when what holds them is done: an open blocker (a blocks link) or an open child." => {

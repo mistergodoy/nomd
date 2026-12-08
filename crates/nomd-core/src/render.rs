@@ -39,6 +39,52 @@ pub fn item_line(i: &Item) -> String {
     line
 }
 
+/// ` (every N days)` for a recurring due date, else nothing.
+fn every(n: Option<i64>) -> String {
+    match n {
+        Some(1) => " (every day)".to_owned(),
+        Some(n) => format!(" (every {n} days)"),
+        None => String::new(),
+    }
+}
+
+/// Characters of a title in the due line.
+const DUE_TITLE_CHARS: usize = 60;
+
+/// The start's line of what is overdue or due soon (#122), each item with
+/// how many days from today (`days`, negative when overdue):
+/// `due: #2 Weekly review (every 7 days), today; #5 Publish, 2 days overdue`.
+/// Empty for no items.
+pub fn due_line(items: &[(Item, i64)]) -> String {
+    if items.is_empty() {
+        return String::new();
+    }
+    let entries: Vec<String> = items
+        .iter()
+        .map(|(i, days)| {
+            let when = match *days {
+                0 => "today".to_owned(),
+                1 => "tomorrow".to_owned(),
+                -1 => "1 day overdue".to_owned(),
+                d if d < 0 => format!("{} days overdue", -d),
+                d => format!("in {d} days"),
+            };
+            format!(
+                "#{} {}{}, {when}",
+                i.id,
+                crate::draft::cut(&i.title, DUE_TITLE_CHARS),
+                every(i.every)
+            )
+        })
+        .collect();
+    let mut line = format!("due: {}", entries.join("; "));
+    if items.iter().any(|(i, _)| i.every.is_some()) {
+        line.push_str(" (a recurring one, once reviewed: update_item reviewed)");
+    }
+    line.push('\n');
+    line
+}
+
 /// What an item waits on, for a title line: `waits on #3, #4; open child #9`.
 pub fn waits_on(w: &Waiting) -> String {
     let ids = |v: &[i64]| {
@@ -128,6 +174,9 @@ pub fn detail_with(d: &ItemDetail, history: History) -> String {
     );
     if let Some(r) = &i.blocked_reason {
         let _ = writeln!(out, "waiting on: {r}");
+    }
+    if let Some(due) = &i.due {
+        let _ = writeln!(out, "due: {due}{}", every(i.every));
     }
     if let Some(p) = i.parent_id {
         let _ = writeln!(out, "parent: #{p}");

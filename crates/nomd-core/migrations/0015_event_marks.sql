@@ -1,5 +1,5 @@
--- nomd schema, version 15: what came before a delivery, by event id; and
--- the PreCompact hook's instructions as a recorded piece.
+-- nomd schema, version 15: what came before a delivery, by event id; the
+-- PreCompact hook's instructions as a recorded piece; and a due date.
 -- Never edit this file after release: add a new migration instead.
 
 -- Times have one-second resolution, so a change made in the same second
@@ -41,3 +41,9 @@ CREATE INDEX injections_session ON injections(session_id, target_type, target_id
 CREATE INDEX injections_dedup ON injections(session_id, epoch, target_type, target_id);
 
 ALTER TABLE sessions ADD COLUMN context_reset_event INTEGER;
+
+-- An optional due date (YYYY-MM-DD, a calendar day) and, for recurring
+-- work such as a weekly review, its period in days (#122). The start of a
+-- session lists what is overdue or due within a few days.
+ALTER TABLE items ADD COLUMN due TEXT;
+ALTER TABLE items ADD COLUMN every INTEGER CHECK (every IS NULL OR every > 0);

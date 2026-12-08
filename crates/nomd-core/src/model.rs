@@ -125,6 +125,10 @@ pub struct Item {
     pub created_at: String,
     pub updated_at: String,
     pub closed_at: Option<String>,
+    /// Due date, a calendar day (`YYYY-MM-DD`).
+    pub due: Option<String>,
+    /// Recurring: the due date moves this many days when reviewed.
+    pub every: Option<i64>,
 }
 
 /// Input for [`crate::Store::create_item`].
@@ -138,6 +142,10 @@ pub struct NewItem {
     pub permanent: bool,
     pub refs: Vec<(RefKind, String)>,
     pub tags: Vec<String>,
+    /// Due date, `YYYY-MM-DD`.
+    pub due: Option<String>,
+    /// Period in days of a recurring due date (needs `due`).
+    pub every: Option<i64>,
 }
 
 impl NewItem {
@@ -151,6 +159,8 @@ impl NewItem {
             permanent: false,
             refs: Vec::new(),
             tags: Vec::new(),
+            due: None,
+            every: None,
         }
     }
 }
@@ -165,6 +175,10 @@ pub struct ItemPatch {
     pub priority: Option<u8>,
     pub parent_id: Option<Option<i64>>,
     pub permanent: Option<bool>,
+    /// `Some(None)` clears the due date (and the period with it).
+    pub due: Option<Option<String>>,
+    /// `Some(None)`: no longer recurring.
+    pub every: Option<Option<i64>>,
 }
 
 /// Filter for [`crate::Store::list_items`]. Empty `statuses` means "not closed".

@@ -463,3 +463,98 @@ fn show_leaves_the_history_out_unless_asked() {
     );
     assert!(!full.contains("characters cut"), "{full}");
 }
+
+/// A day `days` from today (local date), as stored: `YYYY-MM-DD`.
+fn day(s: &Store, days: i64) -> String {
+    s.connection()
+        .query_row(
+            "SELECT date('now', 'localtime', ?1 || ' days')",
+            [format!("{days:+}")],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn due_dates_recur_and_the_start_warns_of_them() {
+    // #122.
+    let mut s = store();
+    let mut n = NewItem::new(Kind::Task, "Weekly review");
+    n.due = Some(day(&s, -1));
+    n.every = Some(7);
+    let review = s.create_item(n).unwrap();
+    let mut n = NewItem::new(Kind::Task, "Renew the certificate");
+    n.due = Some(day(&s, 3));
+    let renew = s.create_item(n).unwrap();
+    let mut n = NewItem::new(Kind::Task, "Far away");
+    n.due = Some(day(&s, 10));
+    s.create_item(n).unwrap();
+
+    // Validation: a real day, and a period needs a date.
+    let mut n = NewItem::new(Kind::Task, "x");
+    n.due = Some("2026-02-30".into());
+    assert!(invalid(s.create_item(n)).contains("YYYY-MM-DD"));
+    let mut n = NewItem::new(Kind::Task, "x");
+    n.every = Some(7);
+    assert!(invalid(s.create_item(n)).contains("needs a due date"));
+    let mut n = NewItem::new(Kind::Task, "x");
+    n.due = Some(day(&s, 1));
+    n.every = Some(0);
+    assert!(invalid(s.create_item(n)).contains("1 or more"));
+    assert!(invalid(s.reviewed(renew)).contains("not recurring"));
+
+    // Overdue and within 3 days, soonest first; not the one 10 days out.
+    let soon: Vec<(i64, i64)> = s
+        .due_soon(3)
+        .unwrap()
+        .into_iter()
+        .map(|(i, d)| (i.id, d))
+        .collect();
+    assert_eq!(soon, vec![(review, -1), (renew, 3)]);
+    let start = s
+        .context_start(
+            nomd_core::context::START_BUDGET,
+            &nomd_core::context::DEFAULT_COUNTER,
+        )
+        .unwrap()
+        .text;
+    let line = start.lines().find(|l| l.starts_with("due: ")).unwrap();
+    assert_eq!(
+        line,
+        format!(
+            "due: #{review} Weekly review (every 7 days), 1 day overdue; \
+             #{renew} Renew the certificate, in 3 days \
+             (a recurring one, once reviewed: update_item reviewed)"
+        )
+    );
+
+    // Reviewed a day late: the schedule holds (due + 7, not today + 7).
+    assert_eq!(s.reviewed(review).unwrap(), day(&s, 6));
+    let show = nomd_core::render::detail(&s.show(review).unwrap());
+    assert!(
+        show.contains(&format!("due: {} (every 7 days)", day(&s, 6))),
+        "{show}"
+    );
+    // Done: no warning any more.
+    s.set_status(renew, Status::Done, None).unwrap();
+    assert!(s.due_soon(3).unwrap().is_empty());
+
+    // Clearing the date takes the period with it; the history has both.
+    s.update_item(
+        review,
+        ItemPatch {
+            due: Some(None),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let i = s.get_item(review).unwrap();
+    assert_eq!((i.due, i.every), (None, None));
+    let fields: Vec<String> = s
+        .item_events(review)
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| e.field)
+        .collect();
+    assert_eq!(fields, ["due", "due", "every"]);
+}

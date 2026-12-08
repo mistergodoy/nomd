@@ -106,3 +106,35 @@ fn basic_flow() {
     let out = nomd(d, &db, &["add", "x", "-k", "epic"]);
     assert!(!out.status.success());
 }
+
+#[test]
+fn due_dates_from_the_cli() {
+    // #122.
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    ok(d, &db, &["init"]);
+    ok(
+        d,
+        &db,
+        &[
+            "add",
+            "Weekly review",
+            "--due",
+            "2026-01-05",
+            "--every",
+            "7",
+        ],
+    );
+    assert!(ok(d, &db, &["show", "1"]).contains("due: 2026-01-05 (every 7 days)"));
+    // Long overdue: reviewed, it moves past today in steps of 7 days.
+    let out = ok(d, &db, &["due", "1", "--reviewed"]);
+    assert!(out.contains("reviewed, next due 20"), "{out}");
+    assert!(ok(d, &db, &["due", "1", "2030-01-01", "--every", "0"]).contains("due 2030-01-01"));
+    assert!(ok(d, &db, &["show", "1"]).contains("due: 2030-01-01\n"));
+    assert!(ok(d, &db, &["due", "1", "--clear"]).contains("no due date"));
+    let out = nomd(d, &db, &["due", "1", "--reviewed"]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not recurring"));
+    let out = nomd(d, &db, &["add", "x", "--every", "7"]);
+    assert!(!out.status.success(), "--every needs --due");
+}

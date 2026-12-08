@@ -15,7 +15,8 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, bail};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use nomd_core::{
-    Actor, ItemFilter, Kind, LinkKind, NewItem, RefKind, Status, Store, git, location, render,
+    Actor, ItemFilter, ItemPatch, Kind, LinkKind, NewItem, RefKind, Status, Store, git, location,
+    render,
 };
 
 #[derive(Parser)]
@@ -68,6 +69,14 @@ enum Command {
         /// Keep the item even if its branch is discarded.
         #[arg(long)]
         permanent: bool,
+        /// Due date, YYYY-MM-DD: the start of a session warns when it is
+        /// near or past.
+        #[arg(long)]
+        due: Option<String>,
+        /// Recurring: the due date moves this many days when reviewed
+        /// (`nomd due ID --reviewed`). Needs --due.
+        #[arg(long, requires = "due")]
+        every: Option<i64>,
     },
     /// List items (default: not closed, not archived).
     Ls {
@@ -121,6 +130,27 @@ enum Command {
         /// Tag to remove (repeatable), applied before --add.
         #[arg(long = "remove")]
         remove: Vec<String>,
+    },
+    /// Set, change or clear an item's due date, or mark a recurring one
+    /// reviewed: `nomd due 2 2026-12-13 --every 7`, `nomd due 2 --reviewed`.
+    ///
+    /// The start of a session lists what is overdue or due within 3 days.
+    /// A reviewed recurring item moves its due date by its period until it
+    /// is after today, so a late review keeps the schedule.
+    Due {
+        id: i64,
+        /// The due date, YYYY-MM-DD.
+        #[arg(conflicts_with_all = ["clear", "reviewed"])]
+        date: Option<String>,
+        /// Period in days (recurring); 0 makes it a one-off.
+        #[arg(long, conflicts_with_all = ["clear", "reviewed"])]
+        every: Option<i64>,
+        /// Remove the due date (and the period).
+        #[arg(long, conflicts_with = "reviewed")]
+        clear: bool,
+        /// A recurring item was reviewed: move its due date on.
+        #[arg(long)]
+        reviewed: bool,
     },
     /// Change an item's status.
     Status {
@@ -546,8 +576,12 @@ fn run(cli: Cli) -> Result<()> {
             files,
             tags,
             permanent,
+            due,
+            every,
         } => {
             let mut new = NewItem::new(kind, title);
+            new.due = due;
+            new.every = every;
             new.priority = priority;
             new.body = body;
             new.parent_id = parent;
@@ -556,6 +590,40 @@ fn run(cli: Cli) -> Result<()> {
             new.tags = tags;
             let id = store.create_item(new)?;
             println!("created #{id}");
+        }
+        Command::Due {
+            id,
+            date,
+            every,
+            clear,
+            reviewed,
+        } => {
+            if reviewed {
+                let next = store.reviewed(id)?;
+                println!("#{id}: reviewed, next due {next}");
+            } else {
+                if !clear && date.is_none() && every.is_none() {
+                    anyhow::bail!("give a date, --every, --clear or --reviewed");
+                }
+                let patch = ItemPatch {
+                    due: if clear { Some(None) } else { date.map(Some) },
+                    every: every.map(|n| Some(n).filter(|n| *n != 0)),
+                    ..Default::default()
+                };
+                if store.update_item(id, patch)? {
+                    let i = store.get_item(id)?;
+                    match &i.due {
+                        Some(d) => println!(
+                            "#{id}: due {d}{}",
+                            i.every
+                                .map_or(String::new(), |n| format!(", every {n} days"))
+                        ),
+                        None => println!("#{id}: no due date"),
+                    }
+                } else {
+                    println!("#{id}: nothing changed");
+                }
+            }
         }
         Command::Ls {
             status,

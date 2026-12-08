@@ -189,6 +189,8 @@ fn field_value(i: &Item, field: &str) -> Option<String> {
         "blocked_reason" => i.blocked_reason.clone(),
         "claimed_by" => i.claimed_by.clone(),
         "archived" => Some(flag(i.archived)),
+        "due" => i.due.clone(),
+        "every" => i.every.map(|n| n.to_string()),
         _ => None,
     }
 }
@@ -392,6 +394,8 @@ fn restore_item(w: &Writer<'_>, id: i64, changes: &[&FieldChange]) -> Result<()>
             "blocked_reason" => next.blocked_reason = to.map(str::to_owned),
             "claimed_by" => next.claimed_by = to.map(str::to_owned),
             "archived" => next.archived = to == Some("1"),
+            "due" => next.due = to.map(str::to_owned),
+            "every" => next.every = to.map(str::parse).transpose().map_err(|_| bad())?,
             _ => return Err(bad()),
         }
     }
@@ -415,6 +419,7 @@ fn restore_item(w: &Writer<'_>, id: i64, changes: &[&FieldChange]) -> Result<()>
             "UPDATE items SET kind = ?1, title = ?2, body = ?3, priority = ?4, parent_id = ?5,
                     permanent = ?6, status = ?7, blocked_reason = ?8, claimed_by = ?9,
                     archived = ?10, search_title = ?11, search_body = ?12,
+                    due = ?14, every = ?15,
                     closed_at = {closed_at}, claimed_at = {claimed_at}, updated_at = {NOW}
               WHERE id = ?13"
         ),
@@ -431,7 +436,9 @@ fn restore_item(w: &Writer<'_>, id: i64, changes: &[&FieldChange]) -> Result<()>
             next.archived,
             search_text(&next.title),
             next.body.as_deref().map(search_text),
-            id
+            id,
+            next.due,
+            next.every
         ],
     )?;
     for c in changes {

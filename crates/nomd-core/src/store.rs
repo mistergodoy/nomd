@@ -19,7 +19,7 @@ pub(crate) const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%SZ','now')";
 
 pub(crate) const ITEM_COLUMNS: &str = "i.id, i.kind, i.title, i.body, i.status, i.blocked_reason, \
     i.priority, i.parent_id, i.archived, i.permanent, i.origin_branch, i.claimed_by, \
-    i.claimed_at, i.created_at, i.updated_at, i.closed_at";
+    i.claimed_at, i.created_at, i.updated_at, i.closed_at, i.due, i.every";
 
 const ORDER: &str = "ORDER BY i.priority, i.created_at, i.id";
 
@@ -212,6 +212,12 @@ impl Store {
         let title = clean_title(&new.title)?;
         check_priority(new.priority)?;
         let body = clean_opt(new.body.as_deref());
+        let due = new
+            .due
+            .as_deref()
+            .map(|d| check_due(&self.conn, d))
+            .transpose()?;
+        check_every(due.as_deref(), new.every)?;
         self.write(|w| {
             if let Some(p) = new.parent_id {
                 let parent = get_item(w.conn, p)?;
@@ -224,8 +230,8 @@ impl Store {
             }
             w.conn.execute(
                 "INSERT INTO items(kind, title, body, priority, parent_id, permanent,
-                                   origin_branch, search_title, search_body)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                                   origin_branch, search_title, search_body, due, every)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     new.kind,
                     title,
@@ -236,6 +242,8 @@ impl Store {
                     w.actor.branch,
                     search_text(title),
                     body.map(search_text),
+                    due,
+                    new.every,
                 ],
             )?;
             let id = w.conn.last_insert_rowid();
@@ -256,9 +264,34 @@ impl Store {
         if let Some(p) = patch.priority {
             check_priority(p)?;
         }
+        let new_due = match &patch.due {
+            Some(Some(d)) => Some(Some(check_due(&self.conn, d)?)),
+            other => other.clone(),
+        };
         self.write(|w| {
             let cur = get_item(w.conn, id)?;
             let mut changed = false;
+
+            // A due date cleared takes its period with it.
+            let due = new_due.clone().unwrap_or_else(|| cur.due.clone());
+            let every = match patch.every {
+                Some(e) => e,
+                None if due.is_none() => None,
+                None => cur.every,
+            };
+            check_every(due.as_deref(), every)?;
+            if due != cur.due {
+                w.set_field(id, "due", &due, cur.due.as_deref(), due.as_deref())?;
+                changed = true;
+            }
+            if every != cur.every {
+                let (old, new) = (
+                    cur.every.map(|n| n.to_string()),
+                    every.map(|n| n.to_string()),
+                );
+                w.set_field(id, "every", &every, old.as_deref(), new.as_deref())?;
+                changed = true;
+            }
 
             if let Some(kind) = patch.kind
                 && kind != cur.kind
@@ -334,6 +367,31 @@ impl Store {
                 w.touch(id)?;
             }
             Ok(changed)
+        })
+    }
+
+    /// A recurring item was reviewed: its due date moves by its period
+    /// until it is after today (local date), so a late review keeps the
+    /// schedule (#122). Returns the new due date.
+    pub fn reviewed(&mut self, id: i64) -> Result<String> {
+        self.write(|w| {
+            let cur = get_item(w.conn, id)?;
+            let (Some(due), Some(every)) = (cur.due.as_deref(), cur.every) else {
+                return Err(Error::invalid(format!(
+                    "#{id} is not recurring (no due date with a period): \
+                     set it done, or give it a new due date"
+                )));
+            };
+            let next: String = w.conn.query_row(
+                "SELECT date(?1, '+' || (?2 * MAX(1, CAST((julianday(date('now', 'localtime'))
+                                                          - julianday(?1)) / ?2 AS INTEGER) + 1))
+                                 || ' days')",
+                params![due, every],
+                |r| r.get(0),
+            )?;
+            w.set_field(id, "due", &next, Some(due), Some(&next))?;
+            w.touch(id)?;
+            Ok(next)
         })
     }
 
@@ -849,7 +907,7 @@ impl Store {
         let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), |r| {
             Ok(SearchHit {
                 item: item_from_row(r)?,
-                score: -r.get::<_, f64>(16)?,
+                score: -r.get::<_, f64>(18)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1049,6 +1107,32 @@ impl Writer<'_> {
     }
 }
 
+/// A due date as stored: a real calendar day written `YYYY-MM-DD`.
+fn check_due(conn: &Connection, due: &str) -> Result<String> {
+    let due = due.trim();
+    let ok: bool = conn.query_row("SELECT date(?1) IS ?1", [due], |r| r.get(0))?;
+    if ok {
+        Ok(due.to_owned())
+    } else {
+        Err(Error::invalid(format!(
+            "due date {due:?}: write a calendar day as YYYY-MM-DD"
+        )))
+    }
+}
+
+/// A period needs a due date to move, and is a positive number of days.
+fn check_every(due: Option<&str>, every: Option<i64>) -> Result<()> {
+    match every {
+        Some(n) if n <= 0 => Err(Error::invalid(format!(
+            "every {n}: the period is a number of days, 1 or more"
+        ))),
+        Some(_) if due.is_none() => Err(Error::invalid(
+            "every needs a due date: the first day it is due",
+        )),
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn get_item(conn: &Connection, id: i64) -> Result<Item> {
     conn.query_row(
         &format!("SELECT {ITEM_COLUMNS} FROM items i WHERE i.id = ?1"),
@@ -1077,6 +1161,8 @@ pub(crate) fn item_from_row(r: &Row<'_>) -> rusqlite::Result<Item> {
         created_at: r.get(13)?,
         updated_at: r.get(14)?,
         closed_at: r.get(15)?,
+        due: r.get(16)?,
+        every: r.get(17)?,
     })
 }
 

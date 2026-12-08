@@ -201,6 +201,12 @@ pub struct CreateItem {
     /// Keep the item even if the current branch is discarded (lessons learned).
     #[serde(default)]
     permanent: bool,
+    /// Due date, YYYY-MM-DD: the start of a session warns when it is near or past.
+    #[serde(default)]
+    due: Option<String>,
+    /// Recurring: days the due date moves when reviewed (needs due).
+    #[serde(default)]
+    every: Option<i64>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -235,6 +241,16 @@ pub struct UpdateItem {
     /// drop a tag that is not a topic.
     #[serde(default)]
     remove_tags: Vec<String>,
+    /// Due date, YYYY-MM-DD; an empty string clears it (and its period).
+    #[serde(default)]
+    due: Option<String>,
+    /// Recurring: days the due date moves when reviewed; 0 makes it a one-off.
+    #[serde(default)]
+    every: Option<i64>,
+    /// A recurring item was reviewed: its due date moves on by its period
+    /// (past today). Alone, not with due or every.
+    #[serde(default)]
+    reviewed: bool,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -431,12 +447,24 @@ impl Nomd {
         new.permanent = p.permanent;
         new.refs = p.files.into_iter().map(|f| (RefKind::File, f)).collect();
         new.tags = p.tags;
+        new.due = p.due.filter(|d| !d.trim().is_empty());
+        new.every = p.every;
         let id = self.with(true, |s| s.create_item(new))?;
         Ok(format!("created #{id}"))
     }
 
-    #[tool(description = "Change fields of an item, add file references, add or remove tags.")]
+    #[tool(
+        description = "Change fields of an item (due date and period included), add file references, add or remove tags; or mark a recurring item reviewed, which moves its due date on."
+    )]
     fn update_item(&self, Parameters(p): Parameters<UpdateItem>) -> ToolResult {
+        if p.reviewed {
+            if p.due.is_some() || p.every.is_some() {
+                return Err("reviewed moves the due date itself: not with due or every".into());
+            }
+            let id = p.id;
+            let next = self.with(true, |s| s.reviewed(id))?;
+            return Ok(format!("#{id}: reviewed, next due {next}"));
+        }
         let kind = p.kind.as_deref().map(parse::<Kind>).transpose()?;
         let parent_id = match (p.clear_parent, p.parent_id) {
             (true, Some(_)) => return Err("use either parent_id or clear_parent".into()),
@@ -450,6 +478,8 @@ impl Nomd {
             priority: p.priority,
             parent_id,
             permanent: p.permanent,
+            due: p.due.map(|d| Some(d).filter(|d| !d.trim().is_empty())),
+            every: p.every.map(|n| Some(n).filter(|n| *n != 0)),
         };
         let id = p.id;
         self.with(true, |s| {

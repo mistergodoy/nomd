@@ -67,6 +67,11 @@ pub const CLI: &[Entry] = &[
                 "A decision with its reason and a topic.",
                 "Uma decisão com o motivo e um assunto.",
             ),
+            ex(
+                r#"nomd add "Weekly review of the metrics" --due 2026-12-13 --every 7"#,
+                "Recurring: due on the 13th, then every 7 days once reviewed.",
+                "Recorrente: vence no dia 13, depois a cada 7 dias, quando revisado.",
+            ),
         ],
     },
     Entry {
@@ -128,6 +133,23 @@ pub const CLI: &[Entry] = &[
             "Retags item 3.",
             "Troca os assuntos do item 3.",
         )],
+    },
+    Entry {
+        name: "due",
+        pt: "Define, muda ou tira o prazo de um item, ou marca um recorrente como revisado",
+        examples: &[
+            ex(
+                "nomd due 12 2026-12-20",
+                "Due on 20 December: the start of a session warns 3 days before.",
+                "Vence em 20 de dezembro: o início da sessão avisa 3 dias antes.",
+            ),
+            ex(
+                "nomd due 2 --reviewed",
+                "A recurring item was reviewed: its due date moves on by its period.",
+                "Um item recorrente foi revisado: o prazo avança pelo período.",
+            ),
+            ex("nomd due 12 --clear", "No due date any more.", "Sem prazo."),
+        ],
     },
     Entry {
         name: "status",
@@ -489,12 +511,24 @@ pub const MCP: &[Entry] = &[
     },
     Entry {
         name: "update_item",
-        pt: "Muda campos de um item, acrescenta arquivos, põe ou tira assuntos",
-        examples: &[ex(
-            r#"{"id": 12, "priority": 0, "add_files": ["src/retry.rs"]}"#,
-            "Now P0, and about one more file.",
-            "Agora P0, e sobre mais um arquivo.",
-        )],
+        pt: "Muda campos de um item (prazo e período incluídos), acrescenta arquivos, põe ou tira assuntos; ou marca um recorrente como revisado",
+        examples: &[
+            ex(
+                r#"{"id": 12, "priority": 0, "add_files": ["src/retry.rs"]}"#,
+                "Now P0, and about one more file.",
+                "Agora P0, e sobre mais um arquivo.",
+            ),
+            ex(
+                r#"{"id": 2, "due": "2026-12-13", "every": 7}"#,
+                "Due on the 13th, then every 7 days: the start of a session warns 3 days before.",
+                "Vence no dia 13, depois a cada 7 dias: o início da sessão avisa 3 dias antes.",
+            ),
+            ex(
+                r#"{"id": 2, "reviewed": true}"#,
+                "The review is done: the due date moves on by its period.",
+                "A revisão foi feita: o prazo avança pelo período.",
+            ),
+        ],
     },
     Entry {
         name: "set_status",

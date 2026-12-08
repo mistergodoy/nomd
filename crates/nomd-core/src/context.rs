@@ -5,7 +5,8 @@
 //! # Start of a session (`Store::context_start`, `START_BUDGET`)
 //!
 //! In this order: the usage guide (`GUIDE`), the current time, local and
-//! UTC (`Store::now_line`, #119), the project brief, the
+//! UTC (`Store::now_line`, #119), one line of what is overdue or due
+//! within `DUE_WINDOW_DAYS` (`Store::due_soon`, #122), the project brief, the
 //! `always` rules, the pending handoffs (newest first, each with its age),
 //! one line per other
 //! open session without a handoff, then one title line per item in
@@ -217,6 +218,8 @@ const START_TODO_MIN: usize = 5;
 /// The title lines of the start of a session may go past its budget by up
 /// to this percent of it (#98).
 const START_TITLES_MAX: usize = 25;
+/// The start warns of what is due within this many days, or overdue (#122).
+const DUE_WINDOW_DAYS: i64 = 3;
 /// Items listed with their state in the PreCompact instructions (#129).
 const COMPACT_ITEMS_MAX: usize = 30;
 
@@ -1164,6 +1167,24 @@ impl Store {
         Ok(Some(out))
     }
 
+    /// Open items due within `days` days of today (local date) or overdue,
+    /// soonest first, each with its days from today (negative: overdue).
+    pub fn due_soon(&self, days: i64) -> Result<Vec<(Item, i64)>> {
+        let mut stmt = self.connection().prepare(&format!(
+            "SELECT {}, CAST(julianday(i.due) - julianday(date('now', 'localtime')) AS INTEGER)
+               FROM items i
+              WHERE i.due IS NOT NULL AND i.status NOT IN ('done', 'discarded')
+                AND i.archived = 0
+                AND i.due <= date('now', 'localtime', '+' || ?1 || ' days')
+              ORDER BY i.due, i.priority, i.id",
+            crate::store::ITEM_COLUMNS
+        ))?;
+        let rows = stmt.query_map([days], |r| {
+            Ok((crate::store::item_from_row(r)?, r.get::<_, i64>(18)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// The current time, local and UTC, for the start of a session (#119):
     /// the agent's host gives the date at most, and stored times are UTC.
     pub fn now_line(&self) -> Result<String> {
@@ -1224,6 +1245,11 @@ impl Store {
         // The time, first: the handoffs and items below are dated in UTC.
         if full {
             b.push_text(&self.now_line()?, "now");
+            // Then what is overdue or due soon (#122), one line.
+            let due = render::due_line(&self.due_soon(DUE_WINDOW_DAYS)?);
+            if !due.is_empty() {
+                b.push_text(&due, "due");
+            }
         }
 
         // Not recorded: it is the same every session (like the guide).

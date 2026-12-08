@@ -60,7 +60,9 @@ the selection is mechanical only.
   validates, writes and appends an event (who, which session, which branch).
 - **Items** are tasks, bugs, tech debt, decisions and notes, with status,
   priority, parent, `blocks` / `relates` links (cycles rejected), files they
-  are about, tags, and claims (which session is working on it).
+  are about, tags, claims (which session is working on it), and an optional
+  due date, recurring if given a period (`nomd due 2 2026-12-13 --every 7`;
+  once reviewed, `nomd due 2 --reviewed` moves it on and keeps the schedule).
   **Rules** replace `CLAUDE.md`: `always` rules go into every session, the
   others when they match. **Sessions** carry the handoff: what was done and the
   next step. A handoff stays pending until a session that received it records
@@ -77,7 +79,7 @@ Claude Code hooks run `nomd hook <event>`:
 
 | Hook | What nomd does |
 | --- | --- |
-| `SessionStart` | Opens the session; injects a short guide to working with nomd, the current time (local and UTC), the project brief, the `always` rules, the pending handoffs with their age, one line per other open session, what is in progress or waiting and since when, the to-do list (one line each) and which items wait on another one, all within 2,500 tokens. Daily backup and a quick integrity check; anything left goes into a "needs attention" section. |
+| `SessionStart` | Opens the session; injects a short guide to working with nomd, the current time (local and UTC) and what is overdue or due within 3 days, the project brief, the `always` rules, the pending handoffs with their age, one line per other open session, what is in progress or waiting and since when, the to-do list (one line each) and which items wait on another one, all within 2,500 tokens. Daily backup and a quick integrity check; anything left goes into a "needs attention" section. |
 | `UserPromptSubmit` | Scores items against the message: `#12` cited (100), a file path in the message (8), a file in the git diff (4), full-text match (up to 5), plus blockers, parents and priority. Injects what passes the threshold, up to 2,000 tokens, never the same item twice in a context window (it starts over after a compaction). What only a text match or the diff brought goes past a relevance judge first (below). A broken database blocks the message instead of letting the agent work blind. |
 | `Stop` | If the session changed the database or committed after its last handoff, asks the agent to call `record_session` before stopping. Once. Claude Code gives the agent no turn before a `/clear`, so the handoff has to be current when each turn ends. |
 | `PreCompact` | Before a compaction (manual or automatic), tells the summary which nomd items the conversation has, with each one's current state: name them by number with what the work needed, and do not rebuild them from older versions or the changes sent since. nomd sends them again after the compaction. |
