@@ -143,6 +143,23 @@ pub fn todo_list(items: &[Item], limit: Option<usize>) -> String {
     }
 }
 
+/// [`todo_list`] of a [`crate::TodoView`]: with a focus, a first line names
+/// it and a last one says how many items it left out (#167).
+pub fn todo_view(view: &crate::TodoView, limit: Option<usize>) -> String {
+    let list = todo_list(&view.items, limit);
+    if view.focus.is_empty() {
+        return list;
+    }
+    let mut out = format!("focus: {}\n{list}", view.focus.join(", "));
+    if view.outside > 0 {
+        out.push_str(&format!(
+            "outside the focus: {} more (todo with all topics lists them)\n",
+            view.outside
+        ));
+    }
+    out
+}
+
 /// Longest value of a field change the history shows, unless asked for
 /// the full history: an edited body would otherwise come twice, before and
 /// after, at every edit (#118).

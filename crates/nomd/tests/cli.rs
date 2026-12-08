@@ -309,3 +309,31 @@ fn a_development_build_does_not_migrate_the_database_it_found() {
     ok(d, &copy, &["ls"]);
     assert_eq!(version(&copy), nomd_core::db::schema_version());
 }
+
+/// #167: `todo --tag` and the worktree's focus.
+#[test]
+fn todo_by_topic_and_the_focus() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    ok(d, &db, &["init"]);
+    // `imported` is a topic every database has.
+    ok(d, &db, &["add", "From the old TODO", "--tag", "imported"]);
+    ok(d, &db, &["add", "New work"]);
+    let todo = ok(d, &db, &["todo", "--tag", "imported"]);
+    assert!(
+        todo.contains("From the old TODO") && !todo.contains("New work"),
+        "{todo}"
+    );
+    assert!(!nomd(d, &db, &["todo", "--tag", "nope"]).status.success());
+
+    assert_eq!(ok(d, &db, &["focus"]), "no focus: todo lists every topic\n");
+    assert_eq!(ok(d, &db, &["focus", "imported"]), "focus: imported\n");
+    let todo = ok(d, &db, &["todo"]);
+    assert!(todo.starts_with("focus: imported\n"), "{todo}");
+    assert!(!todo.contains("New work"), "{todo}");
+    assert!(todo.contains("outside the focus: 1 more"), "{todo}");
+    assert!(ok(d, &db, &["todo", "--all-topics"]).contains("New work"));
+    ok(d, &db, &["focus", "--clear"]);
+    assert!(ok(d, &db, &["todo"]).contains("New work"));
+}

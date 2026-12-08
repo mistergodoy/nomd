@@ -22,7 +22,12 @@
 //! list brings at least `START_TODO_MIN` items (every P0/P1 one if there
 //! are more), most urgent first, then oldest (the order of `Store::todo`),
 //! under a heading that says how many of how many (#95); `nomd web` shows
-//! the same list on its Start tab (`Store::start_todo`, #98).
+//! the same list on its Start tab (`Store::start_todo`, #98). A worktree
+//! with a focus (`Store::focus`, #167) lists only the items of its topics,
+//! names the focus in the heading and says how many it left out; rules,
+//! the brief and the handoffs have no topic and always come. The focus is
+//! chosen by whoever sets up the worktree, never inferred from a message
+//! (#75 still holds for the per-prompt injection).
 //!
 //! What was recorded is read whole (#172): the guide, the time, the brief,
 //! the `always` rules, the pending handoffs and the open sessions are
@@ -1026,11 +1031,13 @@ impl Store {
     /// oldest (`Store::todo`), cut at `START_TODO_MIN` or after the last
     /// P0/P1 item, whichever is later. `nomd web` shows the same (#98).
     pub fn start_todo(&self) -> Result<(Vec<Item>, usize)> {
-        let mut todo: Vec<Item> = self
+        let todo: Vec<Item> = self
             .todo()?
             .into_iter()
             .filter(|i| i.status != Status::InProgress)
             .collect();
+        // The worktree's focus (#167): only its topics.
+        let mut todo = self.with_topics(todo, &self.focus()?, false)?;
         let total = todo.len();
         let urgent = todo.iter().take_while(|i| i.priority <= 1).count();
         todo.truncate(START_TODO_MIN.max(urgent));
@@ -1056,11 +1063,17 @@ impl Store {
         };
         let (todo, total) = self.start_todo()?;
         let shown = todo.len();
+        let focus = self.focus()?;
+        let what = if focus.is_empty() {
+            "todo".to_owned()
+        } else {
+            format!("todo in this worktree's focus: {}", focus.join(", "))
+        };
         let heading = if shown == total {
-            format!("todo (titles of all {shown})")
+            format!("{what} (titles of all {shown})")
         } else {
             format!(
-                "todo (titles of the {shown}/{total} most relevant: most urgent, then oldest; \
+                "{what} (titles of the {shown}/{total} most relevant: most urgent, then oldest; \
                  call todo for the rest)"
             )
         };
@@ -1068,6 +1081,20 @@ impl Store {
             .iter()
             .map(|i| (Some(Target::Item(i.id)), render::item_line(i)))
             .collect();
+        if !focus.is_empty() {
+            let outside = self
+                .todo()?
+                .iter()
+                .filter(|i| i.status != Status::InProgress)
+                .count()
+                - total;
+            if outside > 0 {
+                todo.push((
+                    None,
+                    format!("outside the focus: {outside} more (todo with all topics lists them)"),
+                ));
+            }
+        }
         let waiting = render::waiting_line(&self.waiting_on_items()?);
         if !waiting.is_empty() {
             todo.push((None, waiting.trim_end().to_owned()));

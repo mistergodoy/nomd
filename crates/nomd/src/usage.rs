@@ -104,6 +104,33 @@ pub const CLI: &[Entry] = &[
                 "Only the next 3, and how many more there are (also -l 3).",
                 "Só as 3 próximas, e quantas mais há (também -l 3).",
             ),
+            ex(
+                "nomd todo 3 --tag contexto",
+                "The next 3 about one topic.",
+                "As 3 próximas de um assunto.",
+            ),
+            ex(
+                "nomd todo --all-topics",
+                "Everything, past this worktree's focus.",
+                "Tudo, além do foco desta worktree.",
+            ),
+        ],
+    },
+    Entry {
+        name: "focus",
+        pt: "O foco desta worktree: os assuntos que o todo e o início da sessão listam",
+        examples: &[
+            ex(
+                "nomd focus contexto busca",
+                "This worktree works on these topics: todo lists only their items.",
+                "Esta worktree trabalha nesses assuntos: o todo lista só os itens deles.",
+            ),
+            ex("nomd focus", "Shows the focus.", "Mostra o foco."),
+            ex(
+                "nomd focus --clear",
+                "Every topic again.",
+                "Todos os assuntos de novo.",
+            ),
         ],
     },
     Entry {
@@ -699,6 +726,11 @@ pub const MCP: &[Entry] = &[
                 r#"{"limit": 3}"#,
                 "Only the next 3 to-do items, and how many more there are.",
                 "Só as 3 próximas tarefas, e quantas mais há.",
+            ),
+            ex(
+                r#"{"limit": 3, "tags": ["contexto"]}"#,
+                "The next 3 about one topic.",
+                "As 3 próximas de um assunto.",
             ),
         ],
     },

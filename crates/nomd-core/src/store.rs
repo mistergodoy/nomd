@@ -41,6 +41,16 @@ const ORDER: &str = "ORDER BY i.priority, i.created_at, i.id";
 /// The brief is read at the start of every session (~700 tokens at most).
 pub const BRIEF_MAX_CHARS: usize = 2000;
 
+/// The to-do list as `todo` shows it ([`Store::todo_view`]).
+#[derive(Debug, Clone, Default)]
+pub struct TodoView {
+    pub items: Vec<Item>,
+    /// The worktree's focus, when it filtered the list.
+    pub focus: Vec<String>,
+    /// To-do items the focus left out.
+    pub outside: usize,
+}
+
 /// Who is writing: recorded on every event.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Actor {
@@ -833,6 +843,131 @@ impl Store {
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map([], item_from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// `items` with any of the topics `tags` (every one with `all`), names
+    /// or aliases. No tags: all of them.
+    pub fn with_topics(&self, items: Vec<Item>, tags: &[String], all: bool) -> Result<Vec<Item>> {
+        if tags.is_empty() {
+            return Ok(items);
+        }
+        let want: Vec<String> = tags
+            .iter()
+            .map(|t| crate::topics::resolve_tag(&self.conn, t))
+            .collect::<Result<_>>()?;
+        let by_item = self.tags_by_item()?;
+        Ok(items
+            .into_iter()
+            .filter(|i| {
+                let has = by_item.get(&i.id).map_or(&[][..], Vec::as_slice);
+                if all {
+                    want.iter().all(|w| has.contains(w))
+                } else {
+                    want.iter().any(|w| has.contains(w))
+                }
+            })
+            .collect())
+    }
+
+    /// The to-do list as `todo` shows it (#167): with `tags`, the items with
+    /// any of them (every one with `all_tags`); without, the items of this
+    /// worktree's focus ([`Store::focus`]) unless `all_topics`.
+    pub fn todo_view(&self, tags: &[String], all_tags: bool, all_topics: bool) -> Result<TodoView> {
+        let todo = self.todo()?;
+        if !tags.is_empty() {
+            return Ok(TodoView {
+                items: self.with_topics(todo, tags, all_tags)?,
+                focus: Vec::new(),
+                outside: 0,
+            });
+        }
+        let focus = if all_topics {
+            Vec::new()
+        } else {
+            self.focus()?
+        };
+        let total = todo.len();
+        let items = self.with_topics(todo, &focus, false)?;
+        let outside = total - items.len();
+        Ok(TodoView {
+            items,
+            focus,
+            outside,
+        })
+    }
+
+    fn focus_key(&self) -> String {
+        format!("focus:{}", self.actor.worktree.as_deref().unwrap_or(""))
+    }
+
+    /// The topics this worktree focuses on (#167): `todo` and the start of
+    /// a session list only their items, and say how many are left out.
+    /// Empty: no focus. A topic merged or gone since is dropped.
+    pub fn focus(&self) -> Result<Vec<String>> {
+        let value: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                [self.focus_key()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let mut out: Vec<String> = Vec::new();
+        for t in value.iter().flat_map(|v| v.split(',')) {
+            if let Ok(name) = crate::topics::resolve_tag(&self.conn, t)
+                && !out.contains(&name)
+            {
+                out.push(name);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Sets this worktree's focus to `topics` (names or aliases); none
+    /// clears it. Returns the topics, resolved.
+    pub fn set_focus(&mut self, topics: &[String]) -> Result<Vec<String>> {
+        let mut names: Vec<String> = Vec::new();
+        for t in topics {
+            let name = crate::topics::resolve_tag(&self.conn, t)?;
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        let key = self.focus_key();
+        let old: Option<String> = self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", [&key], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let new = (!names.is_empty()).then(|| names.join(","));
+        if old == new {
+            return Ok(names);
+        }
+        self.write(|w| {
+            match &new {
+                Some(v) => w.conn.execute(
+                    "INSERT INTO meta(key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    [&key, v],
+                )?,
+                None => w.conn.execute("DELETE FROM meta WHERE key = ?1", [&key])?,
+            };
+            let action = match (&old, &new) {
+                (None, _) => "create",
+                (_, None) => "delete",
+                _ => "update",
+            };
+            w.event(
+                "project",
+                "focus",
+                action,
+                Some(&key),
+                old.as_deref(),
+                new.as_deref(),
+            )
+        })?;
+        Ok(names)
     }
 
     /// The open tasks, debts and bugs left out of [`Store::todo`] because

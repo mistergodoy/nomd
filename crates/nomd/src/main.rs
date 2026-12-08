@@ -101,6 +101,10 @@ enum Command {
     /// Most urgent first, then oldest. `nomd todo 3` (or `-l 3`) lists only
     /// the next 3, and a line says how many more there are; the line of
     /// what waits on another item always comes whole.
+    ///
+    /// `--tag` keeps the items of some topics. Without it, a worktree with a
+    /// focus (`nomd focus`) lists only the items of its topics, and says
+    /// how many it left out; `--all-topics` lists everything.
     Todo {
         /// How many items to list (default: all).
         #[arg(value_name = "N", conflicts_with = "limit")]
@@ -108,6 +112,27 @@ enum Command {
         /// The same as N.
         #[arg(short, long, value_name = "N")]
         limit: Option<usize>,
+        /// Only items with this topic (repeatable): any of them.
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        /// With --tag: only items with every topic given.
+        #[arg(long, requires = "tags")]
+        all_tags: bool,
+        /// Ignore this worktree's focus.
+        #[arg(long, conflicts_with = "tags")]
+        all_topics: bool,
+    },
+    /// This worktree's focus: the topics `todo` and the start of a session
+    /// list (`nomd focus contexto busca`). No topic: show it.
+    ///
+    /// For a worktree, or an agent, dedicated to a subject. Rules, the brief
+    /// and the handoffs have no topic and always come.
+    Focus {
+        /// Topics (names or aliases).
+        topics: Vec<String>,
+        /// Remove the focus.
+        #[arg(long, conflicts_with = "topics")]
+        clear: bool,
     },
     /// Show an item with its links, references, tags and dates.
     ///
@@ -773,11 +798,32 @@ fn run(cli: Cli) -> Result<()> {
             };
             print!("{}", render::item_list(&store.list_items(&filter)?));
         }
-        Command::Todo { count, limit } => print!(
+        Command::Todo {
+            count,
+            limit,
+            tags,
+            all_tags,
+            all_topics,
+        } => print!(
             "{}{}",
-            render::todo_list(&store.todo()?, count.or(limit)),
+            render::todo_view(
+                &store.todo_view(&tags, all_tags, all_topics)?,
+                count.or(limit)
+            ),
             render::waiting_line(&store.waiting_on_items()?)
         ),
+        Command::Focus { topics, clear } => {
+            let focus = if clear || !topics.is_empty() {
+                store.set_focus(&topics)?
+            } else {
+                store.focus()?
+            };
+            if focus.is_empty() {
+                println!("no focus: todo lists every topic");
+            } else {
+                println!("focus: {}", focus.join(", "));
+            }
+        }
         Command::Show {
             id,
             history,

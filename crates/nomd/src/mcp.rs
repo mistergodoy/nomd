@@ -331,6 +331,16 @@ pub struct Todo {
     /// open sessions always come whole.
     #[serde(default, alias = "n", alias = "count")]
     limit: Option<usize>,
+    /// Only items with any of these topics (or their aliases).
+    #[serde(default, alias = "tag", deserialize_with = "flex::strings")]
+    tags: Vec<String>,
+    /// With tags: only items with every topic given.
+    #[serde(default)]
+    all_tags: bool,
+    /// Ignore the worktree's focus (`nomd focus`), which otherwise keeps
+    /// only its topics' items.
+    #[serde(default)]
+    all_topics: bool,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -638,7 +648,7 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Start here: the project brief, the handoffs not taken over yet, then the to-do list: the items that can be worked on now (no open blocker, no open child), most urgent first. limit: only the next N of them."
+        description = "Start here: the project brief, the handoffs not taken over yet, then the to-do list: the items that can be worked on now (no open blocker, no open child), most urgent first. limit: only the next N of them; tags: only some topics' items (a worktree with a focus lists only its topics unless all_topics)."
     )]
     fn todo(&self, Parameters(p): Parameters<Todo>) -> ToolResult {
         self.with(false, |s| {
@@ -681,7 +691,10 @@ impl Nomd {
                 out.push('\n');
             }
             out.push_str("todo:\n");
-            out.push_str(&render::todo_list(&s.todo()?, p.limit));
+            out.push_str(&render::todo_view(
+                &s.todo_view(&p.tags, p.all_tags, p.all_topics)?,
+                p.limit,
+            ));
             out.push_str(&render::waiting_line(&s.waiting_on_items()?));
             Ok(out)
         })

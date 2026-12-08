@@ -332,6 +332,16 @@ fn full_agent_flow_over_stdio() {
         c.ok("search", json!({"query": "parser", "tags": ["cli"]})),
         "(no matches)\n"
     );
+    // The to-do list by topic (#167).
+    let todo = c.ok("todo", json!({"tags": ["parser"]}));
+    assert!(
+        todo.contains("Write the parser") && !todo.contains("Ship"),
+        "{todo}"
+    );
+    assert!(
+        c.refused("todo", json!({"tag": "nope"}))
+            .contains("not a topic")
+    );
 
     // Rules and handoff.
     assert_eq!(
