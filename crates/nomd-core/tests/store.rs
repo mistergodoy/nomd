@@ -419,8 +419,8 @@ fn migrations_refuse_newer_schema_and_are_idempotent() {
 }
 
 #[test]
-fn show_cuts_long_values_of_the_history_unless_asked() {
-    use nomd_core::render::{HISTORY_VALUE_MAX, detail, detail_with};
+fn show_leaves_the_history_out_unless_asked() {
+    use nomd_core::render::{HISTORY_VALUE_MAX, History, detail, detail_with};
     let mut s = store();
     let id = task(&mut s, "Edited twice");
     let first = "first version ".repeat(20).trim_end().to_owned();
@@ -436,14 +436,27 @@ fn show_cuts_long_values_of_the_history_unless_asked() {
         .unwrap();
     }
     let d = s.show(id).unwrap();
-    // By default (#118): the start of each value and its length, once a
-    // note says they were cut.
-    let short = detail(&d);
+    // By default: the item and its current body, and one line saying how
+    // many changes there are.
+    let plain = detail(&d);
+    assert!(plain.contains(&second), "{plain}");
+    assert!(!plain.contains(&first), "{plain}");
+    assert!(
+        plain.ends_with(&format!(
+            "\nhistory: {} change(s), not shown (ask show for the history to see them)\n",
+            d.events.len()
+        )),
+        "{plain}"
+    );
+    assert_eq!(History::from_flags(false, false), History::Hidden);
+    // With the history (#118): the start of each long value and its
+    // length, once a note says they were cut.
+    let short = detail_with(&d, History::from_flags(true, false));
     assert!(!short.contains(&first), "{short}");
     assert!(short.contains(&format!("… ({} characters)", first.chars().count())));
     assert!(short.contains(&format!("values over {HISTORY_VALUE_MAX} characters cut")));
-    // Asked for, the whole history.
-    let full = detail_with(&d, true);
+    // The full history, every value whole; it implies the history.
+    let full = detail_with(&d, History::from_flags(false, true));
     assert!(
         full.contains(&format!("body: {first} -> {second}")),
         "{full}"

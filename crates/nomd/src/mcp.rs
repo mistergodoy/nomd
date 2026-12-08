@@ -351,8 +351,13 @@ pub struct Search {
 pub struct Show {
     #[serde(alias = "item", alias = "item_id", deserialize_with = "flex::id")]
     id: i64,
-    /// Show every value of the history whole. By default a value over 160
-    /// characters (an edited body, before and after) is cut.
+    /// Add the history: every change with when, branch, session, and the
+    /// value before and after (values over 160 characters cut). Off by
+    /// default: the item comes without it.
+    #[serde(default)]
+    history: bool,
+    /// The history with every value whole (an edited body, before and
+    /// after). Implies `history`.
     #[serde(default)]
     full_history: bool,
 }
@@ -589,11 +594,14 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Show one item in full: body, children, links, files, tags and history. The history says when each change was made (UTC), on which branch and by which session, with the value before and after: use it for when something changed, who changed it or what it was before."
+        description = "Show one item in full: body, children, links, files, tags and dates. With history: true, also every change: when it was made (UTC), on which branch, by which session, and the value before and after; ask for it for when something changed, who changed it or what it was before."
     )]
     fn show(&self, Parameters(p): Parameters<Show>) -> ToolResult {
         self.with(false, |s| {
-            let text = render::detail_with(&s.show(p.id)?, p.full_history);
+            let text = render::detail_with(
+                &s.show(p.id)?,
+                render::History::from_flags(p.history, p.full_history),
+            );
             s.record_pull(p.id, "MCP show", &text)?;
             Ok(text)
         })

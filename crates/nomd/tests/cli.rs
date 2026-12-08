@@ -90,8 +90,12 @@ fn basic_flow() {
 
     let show = ok(d, &db, &["show", "1"]);
     assert!(show.contains("file: src/parser.rs"), "{show}");
-    assert!(show.contains("status: open -> blocked"), "{show}");
     assert!(show.contains("this blocks #3"), "{show}");
+    // The history only when asked for.
+    assert!(!show.contains("status: open -> blocked"), "{show}");
+    assert!(show.contains("change(s), not shown"), "{show}");
+    let show = ok(d, &db, &["show", "1", "--history"]);
+    assert!(show.contains("status: open -> blocked"), "{show}");
 
     let hits = ok(d, &db, &["search", "parser"]);
     assert!(hits.contains("#1") && hits.contains("#2"), "{hits}");

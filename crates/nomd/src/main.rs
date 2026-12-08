@@ -89,15 +89,19 @@ enum Command {
     },
     /// The to-do list: what can be done now (no open blocker, no open child).
     Todo,
-    /// Show an item with its links, references, tags and history.
+    /// Show an item with its links, references, tags and dates.
     ///
-    /// The history lists every change: when, on which branch, by which
-    /// session (`s12`), and the value before and after. Values over 160
-    /// characters are cut unless `--full-history` is given.
+    /// The history is left out unless `--history` is given: then every
+    /// change, with when, on which branch, by which session (`s12`), and the
+    /// value before and after. Values over 160 characters are cut unless
+    /// `--full-history` is given.
     Show {
         id: i64,
-        /// Show every value of the history whole (an edited body, before
-        /// and after).
+        /// Add the history (long values cut).
+        #[arg(long)]
+        history: bool,
+        /// Add the history with every value whole (an edited body, before
+        /// and after). Implies --history.
         #[arg(long)]
         full_history: bool,
     },
@@ -567,8 +571,15 @@ fn run(cli: Cli) -> Result<()> {
             render::item_list(&store.todo()?),
             render::waiting_line(&store.waiting_on_items()?)
         ),
-        Command::Show { id, full_history } => {
-            let text = render::detail_with(&store.show(id)?, full_history);
+        Command::Show {
+            id,
+            history,
+            full_history,
+        } => {
+            let text = render::detail_with(
+                &store.show(id)?,
+                render::History::from_flags(history, full_history),
+            );
             print!("{text}");
             // Counts as a pull for the metrics, inside a session.
             store.record_pull(id, "nomd show", &text)?;

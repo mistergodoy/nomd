@@ -96,17 +96,22 @@ pub const CLI: &[Entry] = &[
     },
     Entry {
         name: "show",
-        pt: "Mostra um item com links, referências, assuntos e histórico",
+        pt: "Mostra um item com links, referências, assuntos e datas",
         examples: &[
             ex(
                 "nomd show 12",
-                "The whole item, with every change: when, branch, session, before and after.",
-                "O item inteiro, com cada mudança: quando, branch, sessão, antes e depois.",
+                "The whole item, without its history.",
+                "O item inteiro, sem o histórico.",
+            ),
+            ex(
+                "nomd show 12 --history",
+                "With every change: when, branch, session, before and after (long values cut).",
+                "Com cada mudança: quando, branch, sessão, antes e depois (valores longos cortados).",
             ),
             ex(
                 "nomd show 12 --full-history",
-                "The same, with long values of the history (an edited body) whole.",
-                "O mesmo, com os valores longos do histórico (um corpo editado) inteiros.",
+                "The history with long values (an edited body) whole.",
+                "O histórico com os valores longos (um corpo editado) inteiros.",
             ),
         ],
     },
@@ -545,12 +550,19 @@ pub const MCP: &[Entry] = &[
     },
     Entry {
         name: "show",
-        pt: "Mostra um item inteiro: corpo, filhos, links, arquivos, assuntos e histórico",
-        examples: &[ex(
-            r#"{"id": 12, "full_history": true}"#,
-            "When something changed, who changed it, and what it was before.",
-            "Quando algo mudou, quem mudou e o que era antes.",
-        )],
+        pt: "Mostra um item inteiro: corpo, filhos, links, arquivos, assuntos e datas; o histórico só quando pedido",
+        examples: &[
+            ex(
+                r#"{"id": 12}"#,
+                "The item, without its history.",
+                "O item, sem o histórico.",
+            ),
+            ex(
+                r#"{"id": 12, "history": true}"#,
+                "When something changed, who changed it, and what it was before.",
+                "Quando algo mudou, quem mudou e o que era antes.",
+            ),
+        ],
     },
     Entry {
         name: "record_session",

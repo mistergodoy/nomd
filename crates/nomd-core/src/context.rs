@@ -802,8 +802,8 @@ session handoffs. Use the nomd MCP tools; without them the `nomd` CLI does the s
 (`nomd --help`).
 - Start from what this context gives (or `todo`). `search` before creating an item: no duplicates.
 - This context fits a budget of 2500 tokens.
-- `show` an item for its body, dates and history: each change with when, branch, session, and \
-the value before and after.
+- `show` an item for its body and dates; add `history` for each change: when, branch, session, \
+and the value before and after.
 - `claim` an item before working on it and move it with `set_status` (`blocked` needs a \
 reason; one item waiting on another is a `blocks` link).
 - Record decisions, bugs, debts and notes as items as soon as they come up, tagged with one to \

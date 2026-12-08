@@ -266,10 +266,11 @@ The agent gets 19 MCP tools:
 - rules: `list_rules`, `create_rule`, `set_rule_active`;
 - topics: `list_topics`, `create_topic`, `update_topic`, `merge_topic`.
 
-`show` brings an item whole with its history: every change with its time
-(UTC), branch and session, and the value before and after (long values cut,
-`full_history` for all of them), so the agent can answer "when did this
-change?" or "what was it before?" from the database.
+`show` brings an item whole, without its history. With `history: true` it
+adds every change with its time (UTC), branch and session, and the value
+before and after (long values cut, `full_history` for all of them), so the
+agent can answer "when did this change?" or "what was it before?" from the
+database, and pays for the history only when it asks.
 
 `claim` also answers with the decisions and notes the work on the item
 needs, one title line each: the ones linked to it, plus those sharing a file

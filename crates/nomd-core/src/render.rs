@@ -80,20 +80,44 @@ pub fn item_list(items: &[Item]) -> String {
     items.iter().map(|i| item_line(i) + "\n").collect()
 }
 
-/// Longest value of a field change `detail` shows in the history, unless
-/// asked for the full history: an edited body would otherwise come twice,
-/// before and after, at every edit (#118).
+/// Longest value of a field change the history shows, unless asked for
+/// the full history: an edited body would otherwise come twice, before and
+/// after, at every edit (#118).
 pub const HISTORY_VALUE_MAX: usize = 160;
 
-/// The whole item, its history with long values cut ([`HISTORY_VALUE_MAX`]).
-pub fn detail(d: &ItemDetail) -> String {
-    detail_with(d, false)
+/// How much of an item's history [`detail_with`] shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum History {
+    /// Not shown: one line says how many changes there are and how to ask
+    /// for them. The default of `show`: most reads want the item, not how
+    /// it got there.
+    Hidden,
+    /// Every change, long values cut at [`HISTORY_VALUE_MAX`].
+    Cut,
+    /// Every change, every value whole.
+    Full,
 }
 
-/// The whole item; `full_history` shows every value of the history whole.
-/// Each change says when (UTC, or local time in the CLI), on which branch
-/// and by which session (`s12`).
-pub fn detail_with(d: &ItemDetail, full_history: bool) -> String {
+impl History {
+    /// From the two switches of `show`: `full` implies the history.
+    pub fn from_flags(history: bool, full: bool) -> Self {
+        match (history, full) {
+            (_, true) => History::Full,
+            (true, false) => History::Cut,
+            (false, false) => History::Hidden,
+        }
+    }
+}
+
+/// The whole item, without its history.
+pub fn detail(d: &ItemDetail) -> String {
+    detail_with(d, History::Hidden)
+}
+
+/// The whole item, with as much of its history as asked. Each change says
+/// when (UTC, or local time in the CLI), on which branch and by which
+/// session (`s12`).
+pub fn detail_with(d: &ItemDetail, history: History) -> String {
     let i = &d.item;
     let mut out = String::new();
     let _ = writeln!(out, "#{} {}", i.id, i.title);
@@ -161,13 +185,21 @@ pub fn detail_with(d: &ItemDetail, full_history: bool) -> String {
             let _ = writeln!(out, "  {k}: {v}");
         }
     }
+    if history == History::Hidden {
+        let _ = writeln!(
+            out,
+            "\nhistory: {} change(s), not shown (ask show for the history to see them)",
+            d.events.len()
+        );
+        return out;
+    }
     let _ = writeln!(out, "\nhistory:");
     let mut cut = false;
     for e in &d.events {
         let mut value = |v: Option<&str>| {
             let v = v.unwrap_or("-");
             match v.char_indices().nth(HISTORY_VALUE_MAX) {
-                Some((end, _)) if !full_history => {
+                Some((end, _)) if history == History::Cut => {
                     cut = true;
                     format!(
                         "{}… ({} characters)",
