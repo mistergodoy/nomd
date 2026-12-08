@@ -274,6 +274,7 @@ pub fn pt(en: &str) -> Option<&'static str> {
         "Stop hook request" => "pedido do hook Stop",
         "compaction instructions" => "instruções para a compactação",
         "MCP server instructions" => "instruções do servidor MCP",
+        "claim with nothing related" => "claim sem nada relacionado",
         "text" => "texto",
         "Nothing was injected." => "Nada foi injetado.",
         "When" => "Quando",

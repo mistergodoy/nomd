@@ -147,6 +147,22 @@ impl Nomd {
         f(store).map_err(|e| e.to_string())
     }
 
+    /// The decisions and notes the work on item `id` needs (#97), as
+    /// `claim` lists them, recorded as brought by `via`; empty when there
+    /// is none or they could not be worked out (the call stands anyway).
+    fn related(store: &Store, id: i64, via: &str) -> String {
+        let judge = crate::relevance::from_env();
+        store
+            .context_related(
+                id,
+                via,
+                &nomd_core::context::DEFAULT_COUNTER,
+                judge.as_deref(),
+            )
+            .map(|c| c.text)
+            .unwrap_or_default()
+    }
+
     fn holder(store: &Store) -> String {
         match store.actor().session_id {
             Some(id) => nomd_core::conversation_holder(id, store.actor().agent.as_deref()),
@@ -600,12 +616,25 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Move an item to open, in_progress, blocked (with reason), done or discarded."
+        description = "Move an item to open, in_progress, blocked (with reason), done or discarded. in_progress on an item no one holds also claims it for this session, with what claim brings."
     )]
     fn set_status(&self, Parameters(p): Parameters<SetStatus>) -> ToolResult {
         let status = parse::<Status>(&p.status)?;
-        self.with(true, |s| s.set_status(p.id, status, p.reason.as_deref()))?;
-        Ok(format!("#{} -> {status}", p.id))
+        self.with(true, |s| {
+            s.set_status(p.id, status, p.reason.as_deref())?;
+            let done = format!("#{} -> {status}", p.id);
+            // Starting work on a free item claims it, with what a claim
+            // brings (#175): work need not go through claim.
+            if status != Status::InProgress || s.get_item(p.id)?.claimed_by.is_some() {
+                return Ok(done);
+            }
+            let holder = Self::holder(s);
+            s.claim(p.id, &holder)?;
+            let related = Self::related(s, p.id, "MCP set_status");
+            Ok(format!("{done}, claimed by {holder}\n{related}")
+                .trim_end()
+                .to_owned())
+        })
     }
 
     #[tool(
@@ -623,7 +652,7 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Claim an item for this session before working on it (fails if another session holds it), or release it. A claim also lists, by title, the decisions and notes related to the item that this work needs (call show for one)."
+        description = "Claim an item for this session before working on it (fails if another session holds it), or release it. A claim also lists, by title, the decisions and notes related to the item that this work needs (call show for one), or says there is none new."
     )]
     fn claim(&self, Parameters(p): Parameters<Claim>) -> ToolResult {
         self.with(true, |s| {
@@ -633,13 +662,21 @@ impl Nomd {
                 Ok(format!("#{} released", p.id))
             } else {
                 s.claim(p.id, &holder)?;
-                // The decisions and notes this work needs (#97). The claim
-                // stands whatever happens here.
-                let judge = crate::relevance::from_env();
-                let related = s
-                    .context_claim(p.id, &nomd_core::context::DEFAULT_COUNTER, judge.as_deref())
-                    .map(|c| c.text)
-                    .unwrap_or_default();
+                let mut related = Self::related(s, p.id, "MCP claim");
+                if related.is_empty() {
+                    // Said and recorded (#175): a claim that brought
+                    // nothing is told apart from one never made.
+                    related =
+                        "no related decision or note that this conversation does not have already"
+                            .to_owned();
+                    let _ = s.record_text(
+                        "pulled",
+                        "claim",
+                        Some("MCP claim"),
+                        &format!("#{}: {related}", p.id),
+                        &nomd_core::context::DEFAULT_COUNTER,
+                    );
+                }
                 Ok(format!("#{} claimed by {holder}\n{related}", p.id)
                     .trim_end()
                     .to_owned())
@@ -782,18 +819,28 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Show one item in full: body, children, links, files, tags and dates. If this conversation already got the item (since its last compaction or /clear), only what changed since comes, or a line saying nothing did; full: true brings it whole again. With history: true, also every change: when it was made (UTC), on which branch, by which session, and the value before and after; ask for it for when something changed, who changed it or what it was before."
+        description = "Show one item in full: body, children, links, files, tags and dates; the first show of an open task, bug or debt this session has not claimed also lists, as claim does, its related decisions and notes. If this conversation already got the item (since its last compaction or /clear), only what changed since comes, or a line saying nothing did; full: true brings it whole again. With history: true, also every change: when it was made (UTC), on which branch, by which session, and the value before and after; ask for it for when something changed, who changed it or what it was before."
     )]
     fn show(&self, Parameters(p): Parameters<Show>) -> ToolResult {
         self.with(false, |s| {
+            // Asked before the item is recorded as given.
+            let brings = s.show_brings_related(p.id, &Self::holder(s))?;
             // Before the read: a change after it is not in the text.
             let mark = s.event_mark()?;
-            let text = s.show_text(
+            let mut text = s.show_text(
                 p.id,
                 render::History::from_flags(p.history, p.full_history),
                 p.full,
             )?;
             s.record_pull_seen(p.id, "MCP show", &text, mark)?;
+            // Work may start from a show, without a claim (#175): the
+            // first show of an open work item brings what a claim would.
+            if brings {
+                let related = Self::related(s, p.id, "MCP show");
+                if !related.is_empty() {
+                    text = format!("{}\n\n{related}", text.trim_end()) + "\n";
+                }
+            }
             Ok(text)
         })
     }

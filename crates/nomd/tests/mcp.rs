@@ -27,6 +27,7 @@ impl Client {
         let home = db.parent().unwrap();
         cmd.env_remove("CLAUDE_CODE_SESSION_ID")
             .env("NOMD_JUDGE", "off")
+            .env("NOMD_RELEVANCE", "off")
             .env("USERPROFILE", home)
             .env("HOME", home);
         if let Some(s) = session {
@@ -245,7 +246,8 @@ fn full_agent_flow_over_stdio() {
     c.ok("set_status", json!({"id": 3, "status": "discarded"}));
 
     // Claims carry the session.
-    assert_eq!(c.ok("claim", json!({"id": 1})), "#1 claimed by session-1");
+    let claimed = c.ok("claim", json!({"id": 1}));
+    assert!(claimed.starts_with("#1 claimed by session-1"), "{claimed}");
     c.ok("set_status", json!({"id": 1, "status": "in_progress"}));
     let shown = c.ok("show", json!({"id": 1}));
     assert!(shown.contains("claimed by: session-1"), "{shown}");
@@ -835,5 +837,78 @@ fn secrets_are_refused_without_echoing_them() {
     );
     assert!(err.contains("the next step"), "{err}");
     assert!(!err.contains("hunter22"), "{err}");
+    c.close();
+}
+
+/// #175: work may start from a show or a set_status, without a claim; both
+/// bring what a claim brings, once.
+#[test]
+fn show_and_starting_work_bring_the_related_decisions() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    drop(Store::open(&db, Actor::default()).unwrap());
+    let mut c = Client::spawn_as(&db, Some("conv-175"));
+    c.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "nomd-test", "version": "0"}
+        }),
+    );
+    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    c.ok(
+        "create_item",
+        json!({"title": "Fix the parser", "kind": "bug"}),
+    );
+    c.ok(
+        "create_item",
+        json!({"title": "Errors carry the line", "kind": "decision"}),
+    );
+    c.ok("link", json!({"src": 2, "kind": "related", "dst": 1}));
+    c.ok("create_item", json!({"title": "Speed up the lexer"}));
+    c.ok(
+        "create_item",
+        json!({"title": "Tokens are borrowed", "kind": "decision"}),
+    );
+    c.ok("link", json!({"src": 4, "kind": "related", "dst": 3}));
+    c.ok("create_item", json!({"title": "Write the docs"}));
+    c.close();
+
+    // Another conversation works on them: what one created is in its own.
+    let mut c = Client::spawn_as(&db, Some("conv-175b"));
+    c.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "nomd-test", "version": "0"}
+        }),
+    );
+    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    // A first show of an open bug lists its decisions, once.
+    let shown = c.ok("show", json!({"id": 1}));
+    assert!(
+        shown.contains("decisions and notes related to #1") && shown.contains("#2"),
+        "{shown}"
+    );
+    let again = c.ok("show", json!({"id": 1, "full": true}));
+    assert!(!again.contains("decisions and notes related"), "{again}");
+    // Not for a decision.
+    let decision = c.ok("show", json!({"id": 2}));
+    assert!(!decision.contains("related to"), "{decision}");
+
+    // Starting a free item claims it and lists what it needs.
+    let started = c.ok("set_status", json!({"id": 3, "status": "in_progress"}));
+    assert!(
+        started.starts_with("#3 -> in_progress, claimed by "),
+        "{started}"
+    );
+    assert!(started.contains("related to #3"), "{started}");
+
+    // A claim that brings nothing says so.
+    let claimed = c.ok("claim", json!({"id": 5}));
+    assert!(claimed.contains("no related decision or note"), "{claimed}");
     c.close();
 }

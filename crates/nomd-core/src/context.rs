@@ -123,7 +123,18 @@
 //! as "Work on #N: title. body"; what it does not keep stays out, and if it
 //! fails the mechanical ranking stands. At most `CLAIM_MAX` lines. They
 //! are recorded as pulled title lines (`via` `MCP claim`): in the session's
-//! history, neither hit nor noise.
+//! history, neither hit nor noise. A claim that brings none says so, and
+//! that line is recorded too (piece `claim`), so the history tells an
+//! empty claim from one never made.
+//!
+//! Work need not go through `claim` (#175): an agent may read the item
+//! with `show` and start. So the first `show` of an open task, bug or
+//! debt in a context epoch (`Store::show_brings_related`) brings the same
+//! list after the item (`via` `MCP show`), unless this conversation holds
+//! the claim; and `set_status in_progress` on an item no one holds claims
+//! it and brings the list (`via` `MCP set_status`). The same candidates
+//! and deduplication apply (`Store::context_related`): whatever the claim
+//! or an earlier show already listed is not listed again.
 //!
 //! # What is recorded
 //!
@@ -1839,6 +1850,31 @@ impl Store {
         counter: &dyn TokenCounter,
         judge: Option<&dyn RelevanceJudge>,
     ) -> Result<Context> {
+        self.context_related(id, "MCP claim", counter, judge)
+    }
+
+    /// Whether `show` of item `id` should bring its related decisions and
+    /// notes (#175): an open task, bug or debt that this conversation has
+    /// not got since its last compaction and that `holder` (this
+    /// conversation's claim name) does not hold, since a claim already
+    /// brought them.
+    pub fn show_brings_related(&self, id: i64, holder: &str) -> Result<bool> {
+        let item = self.get_item(id)?;
+        Ok(matches!(item.kind, Kind::Task | Kind::Bug | Kind::Debt)
+            && !matches!(item.status, Status::Done | Status::Discarded)
+            && item.claimed_by.as_deref() != Some(holder)
+            && self.item_given_at(id)?.is_none())
+    }
+
+    /// [`Store::context_claim`] for whatever brought it (`via`: `MCP
+    /// claim`, `MCP show`, `MCP set_status`), recorded under that name.
+    pub fn context_related(
+        &self,
+        id: i64,
+        via: &str,
+        counter: &dyn TokenCounter,
+        judge: Option<&dyn RelevanceJudge>,
+    ) -> Result<Context> {
         let mark = self.event_mark()?;
         let conn = self.connection();
         let item = self.get_item(id)?;
@@ -1907,7 +1943,7 @@ impl Store {
         }
 
         let mut b = Builder::new(self, counter, "pulled", CLAIM_BUDGET, mark, "")?;
-        b.via = Some("MCP claim".to_owned());
+        b.via = Some(via.to_owned());
         // Decisions and notes, live, that reach the threshold and this
         // session has not seen in this context epoch, strongest first.
         let mut ranked: Vec<(Item, f64)> = Vec::new();

@@ -534,8 +534,8 @@ mod tests {
              <p>Words are matched by stem"
         ));
         assert!(body.contains(
-            "<span class=\"sum\">Move an item to open, in_progress, blocked (with reason), \
-             done or discarded</span></summary><table"
+            "<span class=\"sum\">Link two items (src blocks/related/supersedes/duplicates dst), \
+             or remove a link</span></summary><table"
         ));
         assert!(body.contains("<code>word*</code> searches by prefix"));
         assert!(body.contains("<code>-k, --kind &lt;KIND&gt;</code>"));

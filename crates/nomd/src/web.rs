@@ -1620,6 +1620,7 @@ fn piece_label(piece: &str) -> &'static str {
         "stop" => t("Stop hook request"),
         "compact" => t("compaction instructions"),
         "instructions" => t("MCP server instructions"),
+        "claim" => t("claim with nothing related"),
         _ => t("text"),
     }
 }
