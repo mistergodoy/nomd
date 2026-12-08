@@ -23,6 +23,12 @@
 //! A session on a branch other than the base takes over only that
 //! branch's handoffs (`Store::record_session`, #149).
 //!
+//! With a detached HEAD (#184, `git::write_branch`) a write goes to the
+//! branch a rebase in progress is rewriting, or the one a bisect started
+//! from, since both come back to it. A plain checkout of a commit writes
+//! on `detached@<commit>`: a branch no ref will ever have, so its writes
+//! stay pending and verify asks whether to keep or revert them.
+//!
 //! Reverting never deletes: the undo writes its own events, and the
 //! branch's events get `reverted_at`.
 //!
@@ -53,6 +59,7 @@
 //! | worktree gone, branch exists | still pending (a PR may be open) |
 //! | branch renamed (`git branch -m`), new name merged | `merged`, automatically |
 //! | branch renamed, new name not merged | still pending, under the old name |
+//! | written with a detached HEAD (`detached@<commit>`) | **asks**: keep (`merged`) or revert (`discard`) |
 //! | branch gone and not contained in the base | **asks** (it may have been a squash merge, and reverting would undo work that landed) |
 //!
 //! - `branches.start_commit` keeps the worktree's HEAD at the branch's first

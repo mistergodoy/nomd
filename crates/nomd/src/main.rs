@@ -599,7 +599,8 @@ fn in_cargo_target(exe: &Path) -> bool {
 pub(crate) fn location_of(cwd: &Path) -> (Option<String>, Option<String>) {
     let git = git::info(cwd);
     (
-        git.as_ref().and_then(|g| g.branch.clone()),
+        // With a detached HEAD, the branch the write belongs to (#184).
+        git.as_ref().and_then(|g| git::write_branch(cwd, g)),
         git.as_ref().map(|g| g.toplevel.display().to_string()),
     )
 }

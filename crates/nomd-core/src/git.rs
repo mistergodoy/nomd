@@ -53,6 +53,50 @@ pub fn info(dir: &Path) -> Option<GitInfo> {
     })
 }
 
+/// Prefix of the branch name writes made with a detached HEAD take
+/// ([`write_branch`]).
+pub const DETACHED: &str = "detached@";
+
+/// The branch a write in `dir` belongs to (#184). The current branch;
+/// with a detached HEAD, the branch a rebase in progress is rewriting
+/// (`rebase-merge/head-name`, `rebase-apply/head-name`) or the one a
+/// bisect started from (`BISECT_START`), since both come back to it; a
+/// plain checkout of a commit gives `detached@<commit>`, a branch no ref
+/// will ever have: its writes stay pending until someone keeps them
+/// (`nomd branch merged`) or reverts them, never definitive in silence.
+/// `None` outside git or before the first commit.
+pub fn write_branch(dir: &Path, info: &GitInfo) -> Option<String> {
+    if let Some(b) = &info.branch {
+        return Some(b.clone());
+    }
+    let git_dir = PathBuf::from(run(dir, &["rev-parse", "--absolute-git-dir"])?);
+    let read = |p: &[&str]| {
+        let path = p.iter().fold(git_dir.clone(), |acc, s| acc.join(s));
+        std::fs::read_to_string(path)
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    };
+    for head_name in [
+        read(&["rebase-merge", "head-name"]),
+        read(&["rebase-apply", "head-name"]),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(b) = head_name.strip_prefix("refs/heads/") {
+            return Some(b.to_owned());
+        }
+    }
+    if let Some(start) = read(&["BISECT_START"])
+        && commit_of(dir, &format!("refs/heads/{start}")).is_some()
+    {
+        return Some(start);
+    }
+    let head = head_commit(dir)?;
+    Some(format!("{DETACHED}{}", &head[..head.len().min(10)]))
+}
+
 /// Every file of the worktree git knows or would add (tracked, and
 /// untracked but not ignored), relative to its root, with forward slashes.
 /// `None` outside git.

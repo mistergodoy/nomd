@@ -44,7 +44,7 @@ use std::path::Path;
 
 use crate::branch::Verdict;
 use crate::search::search_text;
-use crate::{Result, Store};
+use crate::{Result, Store, git};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Severity {
@@ -435,6 +435,17 @@ impl Store {
                              is merged (to discard them, discard both names: nomd branch \
                              discard {0}, then {to})",
                             b.name
+                        ),
+                        false,
+                    ),
+                    Verdict::Gone { .. } if b.name.starts_with(git::DETACHED) => push(
+                        Severity::Warning,
+                        "branches",
+                        format!(
+                            "{} pending event(s) were written with a detached HEAD ({}): \
+                             ask whether to keep them (nomd branch merged {2}) or revert \
+                             them (nomd branch discard {2})",
+                            b.events, b.name, b.name
                         ),
                         false,
                     ),

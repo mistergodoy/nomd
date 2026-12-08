@@ -291,3 +291,69 @@ fn deleting_merged_and_unmerged_branches() {
     );
     assert!(ok(d, &["show", "2"]).contains("status: open"), "reverted");
 }
+
+/// Output of a git command, trimmed.
+fn git_out(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+/// #184: a detached HEAD. A rebase stopped on a conflict and a bisect
+/// write on the branch they come back to; a plain checkout of a commit
+/// writes on `detached@<commit>`, pending until someone decides.
+#[test]
+fn writing_with_a_detached_head() {
+    let tmp = repo();
+    let d = tmp.path();
+    let first = git_out(d, &["rev-parse", "HEAD"]);
+    commit(d, "b.txt");
+    commit(d, "c.txt");
+
+    // A plain checkout of a commit.
+    git(d, &["checkout", "-q", &first]);
+    ok(d, &["add", "While detached"]); // #1
+    let pseudo = format!("detached@{}", &first[..10]);
+    assert_eq!(pending(d, "1").as_deref(), Some(pseudo.as_str()));
+    let report = ok(d, &["verify", "--fix"]);
+    assert!(
+        report.contains("written with a detached HEAD") && report.contains(&pseudo),
+        "{report}"
+    );
+    git(d, &["switch", "-q", "main"]);
+    ok(d, &["branch", "merged", &pseudo]);
+    assert_eq!(pending(d, "1"), None);
+
+    // A bisect over three commits: its writes belong to main, where
+    // `bisect reset` comes back.
+    git(d, &["bisect", "start"]);
+    git(d, &["bisect", "bad"]);
+    git(d, &["bisect", "good", &first]);
+    assert_eq!(git_out(d, &["branch", "--show-current"]), "");
+    ok(d, &["add", "Found while bisecting"]); // #2
+    assert_eq!(pending(d, "2"), None);
+    git(d, &["bisect", "reset"]);
+
+    // A rebase stopped on a conflict: its writes belong to the branch
+    // being rewritten.
+    git(d, &["switch", "-q", "-c", "feat"]);
+    std::fs::write(d.join("a.txt"), "feat").unwrap();
+    git(d, &["commit", "-qam", "feat"]);
+    git(d, &["switch", "-q", "main"]);
+    std::fs::write(d.join("a.txt"), "main").unwrap();
+    git(d, &["commit", "-qam", "main"]);
+    git(d, &["switch", "-q", "feat"]);
+    let rebase = Command::new("git")
+        .args(["rebase", "main"])
+        .current_dir(d)
+        .output()
+        .unwrap();
+    assert!(!rebase.status.success(), "the rebase stops on the conflict");
+    assert_eq!(git_out(d, &["branch", "--show-current"]), "");
+    ok(d, &["add", "During the rebase"]); // #3
+    assert_eq!(pending(d, "3").as_deref(), Some("feat"));
+    git(d, &["rebase", "--abort"]);
+}
