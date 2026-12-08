@@ -619,3 +619,46 @@ fn verify_closes_a_dead_session_and_its_draft_becomes_a_handoff() {
             .is_none()
     );
 }
+
+/// A session on a side branch takes over only that branch's handoffs: the
+/// base's work goes on there, and its next session must get the handoff
+/// (#149). A session on the base takes over whatever it received. A
+/// discarded branch gives back the handoffs from elsewhere it closed.
+#[test]
+fn a_side_branch_takes_over_only_its_own_handoffs() {
+    let mut s = store();
+    s.set_base_branch("main").unwrap();
+    start(&mut s, "a");
+    let a = s.record_session("did A on main", "do B").unwrap();
+
+    s.set_location(Some("feat".into()), Some("/wt/feat".into()));
+    assert!(start(&mut s, "b").contains("did A on main"));
+    let b = s.record_session("tried on feat", "go on on feat").unwrap();
+    assert_eq!(pending(&s), vec![b, a], "main's stays pending");
+
+    // The next one on feat carries on feat's, not main's.
+    start(&mut s, "c");
+    let c = s.record_session("more on feat", "merge feat").unwrap();
+    assert_eq!(pending(&s), vec![c, a]);
+    assert_eq!(s.get_session(b).unwrap().unwrap().taken_over_by, Some(c));
+
+    // Back on main: everything it received.
+    s.set_location(Some("main".into()), Some("/repo".into()));
+    start(&mut s, "d");
+    let d = s.record_session("merged feat", "release").unwrap();
+    assert_eq!(pending(&s), vec![d]);
+
+    // A session on a branch closes main's handoff by hand; the branch is
+    // discarded: the handoff is pending again. The branch's own stay.
+    s.set_location(Some("spike".into()), Some("/wt/spike".into()));
+    start(&mut s, "e");
+    s.close_handoff(d).unwrap();
+    let e = s.record_session("spiked", "drop it").unwrap();
+    assert_eq!(pending(&s), vec![e]);
+    s.set_location(Some("main".into()), Some("/repo".into()));
+    let plan = s.discard_plan("spike").unwrap();
+    assert_eq!(plan.handoffs, [d]);
+    s.discard_branch("spike").unwrap();
+    assert_eq!(pending(&s), vec![e, d]);
+    assert!(s.discard_plan("spike").is_err(), "already discarded");
+}

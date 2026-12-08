@@ -16,7 +16,12 @@
 //!   knowledge (notes, decisions, bugs, rules, `permanent` items) is kept
 //!   and listed for review. A field changed elsewhere after the branch
 //!   touched it is a conflict: reported, never overwritten. References and
-//!   tags are kept.
+//!   tags are kept. A handoff from elsewhere that a session of the branch
+//!   closed by hand (or took over, before #149) is pending again; the
+//!   branch's own chain of handoffs is kept.
+//!
+//! A session on a branch other than the base takes over only that
+//! branch's handoffs (`Store::record_session`, #149).
 //!
 //! Reverting never deletes: the undo writes its own events, and the
 //! branch's events get `reverted_at`.
@@ -117,6 +122,10 @@ pub struct DiscardPlan {
     pub kept_rules: Vec<(i64, String)>,
     /// What cannot be reverted without overwriting someone else's change.
     pub conflicts: Vec<String>,
+    /// Handoffs of sessions on other branches that a session of this one
+    /// took over or closed: pending again (#149).
+    pub handoffs: Vec<i64>,
+    handoff_events: Vec<i64>,
     /// Events each action reverts, to mark when it is applied.
     item_events: BTreeMap<i64, Vec<i64>>,
     link_events: Vec<(LinkChange, Vec<i64>)>,
@@ -132,6 +141,7 @@ impl DiscardPlan {
             && self.kept_items.is_empty()
             && self.kept_rules.is_empty()
             && self.conflicts.is_empty()
+            && self.handoffs.is_empty()
     }
 }
 
@@ -368,6 +378,30 @@ fn plan(conn: &Connection, branch: &str) -> Result<DiscardPlan> {
     {
         if let Ok(id) = e.target_id.parse() {
             p.kept_rules.push((id, e.new.clone().unwrap_or_default()));
+        }
+    }
+
+    // ---- handoffs from elsewhere this branch took over or closed: the
+    // work that carried them on is undone, so they are pending again. Only
+    // while they still stand as this branch left them; the branch's own
+    // chain of handoffs stays as it is.
+    for e in events
+        .iter()
+        .filter(|e| e.target_type == "session" && e.field.as_deref() == Some("taken_over"))
+    {
+        let Ok(id) = e.target_id.parse::<i64>() else {
+            continue;
+        };
+        let still: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sessions
+                             WHERE id = ?1 AND branch IS NOT ?2 AND taken_over_at IS NOT NULL
+                               AND coalesce(CAST(taken_over_by AS TEXT), 'closed') IS ?3)",
+            params![id, branch, e.new],
+            |r| r.get(0),
+        )?;
+        if still {
+            p.handoffs.push(id);
+            p.handoff_events.push(e.id);
         }
     }
     Ok(p)
@@ -654,6 +688,21 @@ impl Store {
             }
             p.conflicts.extend(link_failed);
             mark_reverted(w, &p.noop_events)?;
+            for id in &p.handoffs {
+                w.conn.execute(
+                    "UPDATE sessions SET taken_over_at = NULL, taken_over_by = NULL WHERE id = ?1",
+                    [id],
+                )?;
+                w.event(
+                    "session",
+                    &id.to_string(),
+                    "update",
+                    Some("taken_over"),
+                    None,
+                    Some("pending"),
+                )?;
+            }
+            mark_reverted(w, &p.handoff_events)?;
 
             resolve(w, name, "discarded")?;
             Ok(p)

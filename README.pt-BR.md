@@ -79,7 +79,8 @@ chave, a seleção é só mecânica.
   toda sessão, as outras quando combinam com a mensagem. **Sessões** levam o
   handoff: o que foi feito e o próximo passo. Um handoff fica pendente até que
   uma sessão que o recebeu grave o seu, então sessões em paralelo não escondem
-  os próximos passos umas das outras. Um **brief do projeto** curto (o que é o
+  os próximos passos umas das outras; uma sessão numa branch lateral só
+  assume os handoffs dessa branch. Um **brief do projeto** curto (o que é o
   projeto, a stack, onde fica cada coisa) abre toda sessão.
 - **Busca** que funciona em português e em inglês: sem acentos, plurais
   reduzidos, radicais do Snowball, sobre o FTS5 do SQLite com BM25. Sem

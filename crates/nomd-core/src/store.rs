@@ -1600,7 +1600,18 @@ impl Store {
                 )?;
             }
             // The pending handoffs this session received are carried on by
-            // the one it just recorded.
+            // the one it just recorded. On a branch other than the base,
+            // only those of the same branch (#149): a session on a side
+            // branch does not carry on the base's work, and the next
+            // session there must still get its handoff.
+            let base = w
+                .conn
+                .query_row(
+                    "SELECT value FROM meta WHERE key = 'base_branch'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?;
             let received: Vec<i64> = w
                 .conn
                 .prepare(
@@ -1609,9 +1620,10 @@ impl Store {
                         AND EXISTS (SELECT 1 FROM injections j
                                      WHERE j.session_id = ?1 AND j.target_type = 'session'
                                        AND j.target_id = s.id AND j.title_only = 0)
+                        AND (?2 IS NULL OR ?3 IS NULL OR ?2 = ?3 OR s.branch IS ?2)
                       ORDER BY s.id",
                 )?
-                .query_map([id], |r| r.get(0))?
+                .query_map(params![id, w.actor.branch, base], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
             for other in received {
                 w.take_over(other, Some(id))?;

@@ -75,7 +75,8 @@ the selection is mechanical only.
   others when they match. **Sessions** carry the handoff: what was done and the
   next step. A handoff stays pending until a session that received it records
   its own, so sessions running in parallel do not hide each other's next
-  steps. A short **project brief** (what the project is, its stack, where
+  steps; a session on a side branch takes over only that branch's handoffs.
+  A short **project brief** (what the project is, its stack, where
   things are) opens every session.
 - **Search** that works in Portuguese and English: accents removed, plurals
   folded, Snowball stems, over SQLite FTS5 with BM25. No custom tokenizer, so

@@ -121,6 +121,15 @@ fn print_plan(p: &DiscardPlan) {
             println!("  R{id}: {text}");
         }
     }
+    if !p.handoffs.is_empty() {
+        println!(
+            "handoffs pending again (taken over or closed on {}):",
+            p.branch
+        );
+        for id in &p.handoffs {
+            println!("  session {id}");
+        }
+    }
     if !p.conflicts.is_empty() {
         println!("conflicts (left as they are):");
         for c in &p.conflicts {
