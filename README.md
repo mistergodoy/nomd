@@ -43,6 +43,12 @@ the selection is mechanical only.
 > are what has been measured so far; the one-month pilot that tunes the
 > context weights is still running.
 
+> [!TIP]
+> **Already running on `CLAUDE.md`, `TODO.md` and other markdown files?**
+> After the [quick start](#quick-start-claude-code), follow
+> [Migrating from markdown to the database](#migrating-from-markdown-to-the-database):
+> the agent reads every file and moves what it says into the database.
+
 ## How it works
 
 ```
@@ -214,27 +220,9 @@ nomd context --prompt "fix the upload retry" # shows what the judge kept and dro
 cd your-repo
 nomd init --hooks                    # database + hooks in .claude/settings.local.json
 claude mcp add nomd -- nomd mcp      # the MCP tools for the agent
-nomd md scan                         # inventory: every .md git knows, checksum, what happens to it
-nomd md scan --apply                 # move them out of the agent's way; the next session converts them
 ```
 
-**A project already running on markdown.** `nomd md scan` lists every `.md`
-git knows in the worktree (tracked, or untracked and not ignored) with its
-size, lines, SHA-256 and what would happen to it. With `--apply` every one
-moves to the nomd archive, next to the database inside `.git`, README
-included: only Claude Code's own configuration (`.claude/skills`,
-`commands`, `agents`...) stays, and what `--exclude GLOB` names. Claude Code
-stops loading them, so the rules do not come twice. Each copy is checked
-against its checksum, and a file with the same content as another is
-archived once. Nothing is decided by a file's name, which can mislead: the
-next session is told, and the agent reads each file in parts of about 6,000
-characters, cut between paragraphs and never inside a sentence
-(`md_read`), judges it by what it says, and puts each piece where it
-belongs with the usual tools (rules, items, the brief). Files stay archived,
-a README too: the agent tells you which ones look needed where they were,
-and `nomd md restore ID` puts one back when you want it (later scans leave
-it). Tracked files show as deleted in `git status` until you commit. `nomd import-md` still converts by file name, mechanically, without
-moving anything.
+Already on markdown files? The next section moves them into the database.
 
 `init --hooks` also turns off Claude Code's auto memory in that project, so
 the database is the only memory (`--keep-auto-memory` to keep it), and adds
@@ -247,7 +235,98 @@ after `claude mcp add`, open a new session to get the tools. Without them the
 agent is told to use the CLI, which does the same, handoff included
 (`nomd handoff --summary "..." --next "..."`).
 
-Then work as usual. From the CLI:
+## Migrating from markdown to the database
+
+> [!IMPORTANT]
+> The migration is the agent's, by **content**, not by file name: a
+> `CLAUDE.md` may hold decisions, a `README` instructions for the agent, a
+> `notes.md` tasks. Every `.md` is archived (inside `.git`, never deleted)
+> and stays archived; you decide what comes back.
+
+**Before you start:** nomd installed, `nomd init --hooks` and
+`claude mcp add nomd -- nomd mcp` done (the [quick start](#quick-start-claude-code)),
+and nothing uncommitted in the worktree, so the archive shows clearly in
+`git status`.
+
+**1. Measure what the markdown costs today** (optional, to compare later):
+
+```sh
+nomd stats --baseline CLAUDE.md AGENTS.md TODO.md   # the files your sessions load
+```
+
+**2. See the plan.** Nothing moves yet:
+
+```sh
+nomd md scan
+```
+
+It lists every `.md` git knows in the worktree (tracked, or untracked and not
+ignored, subfolders included) with its lines, how many parts the agent will
+read it in, the start of its SHA-256 and what happens to it. Only Claude
+Code's own configuration stays (`.claude/skills`, `commands`, `agents`,
+`output-styles`, `plugins`). To keep more where it is:
+
+```sh
+nomd md scan --exclude "docs/site/**"
+```
+
+**3. Archive.**
+
+```sh
+nomd md scan --apply
+```
+
+Each file moves to `.git/nomd/archive/<first 12 of its SHA-256>/<its path>`
+and is checked against its checksum there (if the copy does not match, it
+goes back and the archive stops). A file with the same content as another is
+archived too, but the agent reads it only once. Claude Code stops loading them, so nothing comes twice. Tracked
+files now show as deleted in `git status`; the history still has them.
+
+**4. Open a new Claude Code session.** Its start says how many files wait.
+Ask for the conversion, for example:
+
+> convert the archived markdown files into nomd
+
+For each file the agent:
+
+- reads it in parts of about 6,000 characters (`md_read`), cut between
+  paragraphs and never inside a sentence or a code block, each part saying
+  the headings it falls under;
+- judges it by what it says and puts each piece where it belongs:
+  instructions become rules, what the project is goes into the brief, work to
+  do becomes tasks, bugs and debts, choices with their reason become
+  decisions, findings become notes; it searches first, so nothing is
+  duplicated, and drops what is done or stale;
+- closes it with a one-line note of what it became (`md_done`, refused while
+  a part is unread).
+
+At the end it tells you which files look needed where they were (a README,
+a license, docs). A large project can take more than one session: the start
+of each says what is still waiting.
+
+**5. Check the result.**
+
+```sh
+nomd md ls        # every archived file: status, parts read, what it became
+nomd rule ls      # the rules
+nomd todo         # the to-do list
+nomd web          # all of it in the browser
+```
+
+**6. Put back only what you want.** Files stay archived until you ask:
+
+```sh
+nomd md restore 4     # back where it was; later scans leave it
+```
+
+**7. Commit** the removal of the markdown files (and whatever you put back).
+
+`nomd import-md` is still there for a mechanical import by file name, without
+moving anything.
+
+## Working with nomd
+
+From the CLI:
 
 ```sh
 nomd add "Retry the upload on 503" -k bug -p 1 --file src/upload.rs
