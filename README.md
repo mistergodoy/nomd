@@ -357,6 +357,7 @@ From the CLI:
 nomd add "Retry the upload on 503" -k bug -p 1 --file src/upload.rs
 nomd link 3 blocks 5
 nomd todo                            # to do: no open blocker, no open child
+nomd todo 3                          # only the next 3, and how many more
 nomd rule add "Run cargo test before every commit" --always
 nomd handoff                         # pending handoffs: where sessions stopped
 nomd brief --set "..."               # the project brief read by every session

@@ -225,6 +225,24 @@ fn full_agent_flow_over_stdio() {
         "{todo}"
     );
     assert!(c.ok("search", json!({"query": "parsers"})).contains("#1"));
+    // A limit (#166): the next N, then how many more. Without arguments at
+    // all, as some clients call a tool, the whole list.
+    c.ok("create_item", json!({"title": "Write the docs"}));
+    let todo = c.ok("todo", json!({"limit": 1}));
+    assert!(
+        todo.contains("Write the parser") && !todo.contains("Write the docs"),
+        "{todo}"
+    );
+    assert!(todo.contains("... and 1 more\n"), "{todo}");
+    let resp = c.request("tools/call", json!({"name": "todo"}));
+    let all = resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        all.contains("Write the docs") && !all.contains("... and"),
+        "{resp}"
+    );
+    c.ok("set_status", json!({"id": 3, "status": "discarded"}));
 
     // Claims carry the session.
     assert_eq!(c.ok("claim", json!({"id": 1})), "#1 claimed by session-1");

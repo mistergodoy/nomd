@@ -129,6 +129,20 @@ pub fn item_list(items: &[Item]) -> String {
     items.iter().map(|i| item_line(i) + "\n").collect()
 }
 
+/// The to-do list cut to its first `limit` items (#166), in the order it
+/// came (most urgent, then oldest); "… and N more" says what was left out,
+/// as the context's index does. No limit, or 0, is the whole list.
+pub fn todo_list(items: &[Item], limit: Option<usize>) -> String {
+    match limit.filter(|&n| n > 0 && n < items.len()) {
+        Some(n) => format!(
+            "{}... and {} more\n",
+            item_list(&items[..n]),
+            items.len() - n
+        ),
+        None => item_list(items),
+    }
+}
+
 /// Longest value of a field change the history shows, unless asked for
 /// the full history: an edited body would otherwise come twice, before and
 /// after, at every edit (#118).

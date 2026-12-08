@@ -97,7 +97,18 @@ enum Command {
         all: bool,
     },
     /// The to-do list: what can be done now (no open blocker, no open child).
-    Todo,
+    ///
+    /// Most urgent first, then oldest. `nomd todo 3` (or `-l 3`) lists only
+    /// the next 3, and a line says how many more there are; the line of
+    /// what waits on another item always comes whole.
+    Todo {
+        /// How many items to list (default: all).
+        #[arg(value_name = "N", conflicts_with = "limit")]
+        count: Option<usize>,
+        /// The same as N.
+        #[arg(short, long, value_name = "N")]
+        limit: Option<usize>,
+    },
     /// Show an item with its links, references, tags and dates.
     ///
     /// Inside a session, an item the conversation already got (since its
@@ -708,9 +719,9 @@ fn run(cli: Cli) -> Result<()> {
             };
             print!("{}", render::item_list(&store.list_items(&filter)?));
         }
-        Command::Todo => print!(
+        Command::Todo { count, limit } => print!(
             "{}{}",
-            render::item_list(&store.todo()?),
+            render::todo_list(&store.todo()?, count.or(limit)),
             render::waiting_line(&store.waiting_on_items()?)
         ),
         Command::Show {

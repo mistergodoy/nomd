@@ -93,11 +93,18 @@ pub const CLI: &[Entry] = &[
     Entry {
         name: "todo",
         pt: "A lista A Fazer: o que dá para fazer agora (sem bloqueador aberto, sem filho aberto)",
-        examples: &[ex(
-            "nomd todo",
-            "Most urgent first, then oldest; a last line lists what waits on another item.",
-            "Mais urgente primeiro, depois mais antigo; uma última linha lista o que espera outro item.",
-        )],
+        examples: &[
+            ex(
+                "nomd todo",
+                "Most urgent first, then oldest; a last line lists what waits on another item.",
+                "Mais urgente primeiro, depois mais antigo; uma última linha lista o que espera outro item.",
+            ),
+            ex(
+                "nomd todo 3",
+                "Only the next 3, and how many more there are (also -l 3).",
+                "Só as 3 próximas, e quantas mais há (também -l 3).",
+            ),
+        ],
     },
     Entry {
         name: "show",
@@ -682,11 +689,18 @@ pub const MCP: &[Entry] = &[
     Entry {
         name: "todo",
         pt: "Comece aqui: o resumo do projeto, os handoffs pendentes e a lista A Fazer",
-        examples: &[ex(
-            "{}",
-            "What the start of the session would give, without repeating what it gave.",
-            "O que o início da sessão daria, sem repetir o que já deu.",
-        )],
+        examples: &[
+            ex(
+                "{}",
+                "What the start of the session would give, without repeating what it gave.",
+                "O que o início da sessão daria, sem repetir o que já deu.",
+            ),
+            ex(
+                r#"{"limit": 3}"#,
+                "Only the next 3 to-do items, and how many more there are.",
+                "Só as 3 próximas tarefas, e quantas mais há.",
+            ),
+        ],
     },
     Entry {
         name: "list_items",

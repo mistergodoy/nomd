@@ -88,6 +88,27 @@ fn basic_flow() {
     ok(d, &db, &["status", "1", "done"]);
     assert!(ok(d, &db, &["todo"]).contains("Ship it"));
 
+    // A limit (#166): only the next N, then how many more; positional or
+    // -l, the same. P1 comes before the older P2.
+    ok(d, &db, &["add", "Fix the crash", "-k", "bug", "-p", "1"]);
+    ok(d, &db, &["add", "Write the docs"]);
+    let todo = ok(d, &db, &["todo", "1"]);
+    assert_eq!(todo.lines().count(), 2, "{todo}");
+    assert!(todo.contains("Fix the crash"), "{todo}");
+    assert!(todo.ends_with("... and 2 more\n"), "{todo}");
+    assert_eq!(ok(d, &db, &["todo", "-l", "1"]), todo);
+    let todo = ok(d, &db, &["todo", "2"]);
+    assert!(
+        todo.contains("Ship it") && !todo.contains("Write the docs"),
+        "{todo}"
+    );
+    assert!(todo.ends_with("... and 1 more\n"), "{todo}");
+    // As many as there are, or more, or 0: the whole list, no line.
+    assert_eq!(ok(d, &db, &["todo", "3"]), ok(d, &db, &["todo"]));
+    assert_eq!(ok(d, &db, &["todo", "9"]), ok(d, &db, &["todo"]));
+    assert_eq!(ok(d, &db, &["todo", "0"]), ok(d, &db, &["todo"]));
+    assert!(!nomd(d, &db, &["todo", "1", "-l", "2"]).status.success());
+
     let show = ok(d, &db, &["show", "1"]);
     assert!(show.contains("file: src/parser.rs"), "{show}");
     assert!(show.contains("this blocks #3"), "{show}");

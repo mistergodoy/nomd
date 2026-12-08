@@ -320,6 +320,15 @@ pub struct Claim {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+pub struct Todo {
+    /// Only the next N to-do items, most urgent first; a line says how
+    /// many more there are. Default: all. The brief, the handoffs and the
+    /// open sessions always come whole.
+    #[serde(default, alias = "n", alias = "count")]
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
 pub struct ListItems {
     /// Filter by status (open, in_progress, blocked, done, discarded). Default: not closed.
     #[serde(default)]
@@ -624,9 +633,9 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Start here: the project brief, the handoffs not taken over yet, then the to-do list: the items that can be worked on now (no open blocker, no open child), most urgent first."
+        description = "Start here: the project brief, the handoffs not taken over yet, then the to-do list: the items that can be worked on now (no open blocker, no open child), most urgent first. limit: only the next N of them."
     )]
-    fn todo(&self) -> ToolResult {
+    fn todo(&self, Parameters(p): Parameters<Todo>) -> ToolResult {
         self.with(false, |s| {
             let mut out = String::new();
             // What the start context already put in this conversation is
@@ -667,7 +676,7 @@ impl Nomd {
                 out.push('\n');
             }
             out.push_str("todo:\n");
-            out.push_str(&render::item_list(&s.todo()?));
+            out.push_str(&render::todo_list(&s.todo()?, p.limit));
             out.push_str(&render::waiting_line(&s.waiting_on_items()?));
             Ok(out)
         })
