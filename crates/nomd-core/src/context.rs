@@ -649,12 +649,7 @@ brief, rules (what CLAUDE.md/AGENTS.md held), tasks, bugs, tech debt, decisions,
 session handoffs. Use the nomd MCP tools; without them the `nomd` CLI does the same \
 (`nomd --help`).
 - Start from what this context gives (or `todo`). `search` before creating an item: no duplicates.
-- This context fits a token budget. The rules and pending handoffs come in full; items in \
-progress, waiting and to do come as one title line each (`show` for the details). The to-do \
-list brings the most urgent first, then the oldest: at least 5 and every P0/P1, under a \
-heading that says how many of how many (`todo` lists them all). What did not fit is named \
-under \"also relevant\" or \"left out\". After this, each message brings only the items it \
-points to (`#N`, file paths, words of a title), in a smaller budget.
+- This context fits a budget of 2500 tokens.
 - `claim` an item before working on it and move it with `set_status` (`blocked` needs a \
 reason; one item waiting on another is a `blocks` link).
 - Record decisions, bugs, debts and notes as items as soon as they come up, tagged with one to \

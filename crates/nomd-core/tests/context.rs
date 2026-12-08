@@ -1,5 +1,5 @@
 use nomd_core::context::{
-    CharRatio, DEFAULT_COUNTER, PROMPT_BUDGET, RelevanceAsk, RelevanceJudge, START_BUDGET,
+    CharRatio, DEFAULT_COUNTER, GUIDE, PROMPT_BUDGET, RelevanceAsk, RelevanceJudge, START_BUDGET,
 };
 use nomd_core::{Actor, ItemPatch, Kind, LinkKind, NewItem, RefKind, Status, Store};
 
@@ -798,5 +798,14 @@ fn claim_lists_related_decisions_and_notes() {
             .unwrap()
             .text
             .is_empty()
+    );
+}
+
+#[test]
+fn the_guide_states_the_start_budget() {
+    // #101: the number is written in the text; it must follow the constant.
+    assert!(
+        GUIDE.contains(&format!("a budget of {START_BUDGET} tokens")),
+        "{GUIDE}"
     );
 }
