@@ -146,6 +146,55 @@ fn install_merges_into_existing_settings() {
     assert!(v["hooks"]["Stop"][1].get("matcher").is_none());
 }
 
+/// A message Claude Code writes itself (a subagent's report, a task's
+/// notification) reaches UserPromptSubmit like the user's, but picks no
+/// context and is not the session's last request (#147).
+#[test]
+fn an_automatic_message_gets_no_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    ok(d, &db, &["init"]);
+    ok(
+        d,
+        &db,
+        &["add", "Parser drops BOM", "--body", "seen on Windows"],
+    );
+    let cwd = d.to_str().unwrap();
+    let prompt = |text: &str| {
+        hook(
+            d,
+            &db,
+            "prompt",
+            json!({"session_id": "claude-1", "cwd": cwd, "prompt": text}),
+        )
+    };
+    let p = prompt("look at #1");
+    assert!(context(&p).contains("Parser drops BOM"), "{p}");
+    ok(
+        d,
+        &db,
+        &["add", "Lexer is slow", "--body", "seen on big files"],
+    );
+    for text in [
+        "<agent-message from=\"a1\">
+[Subagent hand-back] created #2, see #1</agent-message>",
+        "  <task-notification>
+<task-id>a1</task-id> #2 done</task-notification>",
+        "[SYSTEM NOTIFICATION - NOT USER INPUT] #2",
+    ] {
+        assert_eq!(prompt(text), Value::Null, "{text}");
+    }
+    let s = Store::open(&db, nomd_core::Actor::default()).unwrap();
+    let last: String = s
+        .connection()
+        .query_row("SELECT last_prompt FROM sessions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(last, "look at #1");
+    // The user's own message still gets it.
+    assert!(context(&prompt("and #2?")).contains("seen on big files"));
+}
+
 #[test]
 fn session_lifecycle() {
     let dir = tempfile::tempdir().unwrap();

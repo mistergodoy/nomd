@@ -7,7 +7,10 @@
 //!   (`Store::context_resume`).
 //! - `prompt` (UserPromptSubmit): injects what the message points at. A
 //!   broken database blocks the message (exit 2) instead of letting the
-//!   agent work without its memory.
+//!   agent work without its memory. A message Claude Code writes itself
+//!   (a subagent's report, a background task's notification: see
+//!   [`automatic`]) gets nothing and does not become the session's last
+//!   request (#147).
 //! - `stop`: if the session wrote to the database or committed (HEAD
 //!   moved) after its last handoff, asks the agent for `record_session`
 //!   before stopping. Claude Code has no hook before `/clear` in which the
@@ -234,6 +237,10 @@ fn handle(event: Event, db: Option<PathBuf>) -> Result<Option<String>> {
             store.start_session(Some(session))?;
             store.set_context_via(Some("UserPromptSubmit".to_owned()));
             let prompt = input.prompt.unwrap_or_default();
+            if automatic(&prompt) {
+                note(&mut store, None)?;
+                return Ok(None);
+            }
             note(&mut store, Some(&prompt))?;
             let changed = git::changed_files(&cwd);
             let judge = crate::relevance::from_env();
@@ -303,6 +310,26 @@ fn handle(event: Event, db: Option<PathBuf>) -> Result<Option<String>> {
             Ok(None)
         }
     }
+}
+
+/// How the messages Claude Code writes into the conversation by itself
+/// begin: a subagent's report, a background task's or another session's
+/// notification, a monitored pull request's event. They reach the
+/// UserPromptSubmit hook like a message from the user, but nobody wrote
+/// them: their text picks no context (it brought 2,600 tokens of noise
+/// with one subagent's report), and they are not the user's last request.
+const AUTOMATIC: [&str; 5] = [
+    "<agent-message",
+    "<task-notification>",
+    "[SYSTEM NOTIFICATION",
+    "<side-sessions-event>",
+    "<ci-monitor-event>",
+];
+
+/// Whether `prompt` is a message Claude Code wrote itself ([`AUTOMATIC`]).
+fn automatic(prompt: &str) -> bool {
+    let p = prompt.trim_start();
+    AUTOMATIC.iter().any(|a| p.starts_with(a))
 }
 
 /// What the Stop hook asks the agent, when it asks (recorded as the
