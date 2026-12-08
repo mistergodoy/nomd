@@ -2112,8 +2112,9 @@ fn inline_code(html: &str) -> String {
 /// Item bodies as HTML: the Markdown agents and people already write in
 /// them, a small subset, everything escaped. Paragraphs keep their line
 /// breaks; `- `, `* ` and `1. ` lists (an indented line continues the
-/// item); ``` fences; `#`, `##` or `###` and a space start a heading; and
-/// [`inline`] inside. Anything else is plain text.
+/// item); ``` fences; `#`, `##` or `###` and a space start a heading;
+/// GitHub-style tables ([`table_start`]); and [`inline`] inside. Anything
+/// else is plain text.
 fn markdown(src: &str) -> String {
     let lines: Vec<&str> = src.lines().collect();
     let mut out = String::new();
@@ -2143,6 +2144,17 @@ fn markdown(src: &str) -> String {
         if trimmed.is_empty() {
             flush(&mut para, &mut out);
             i += 1;
+            continue;
+        }
+        if let Some(aligns) = lines.get(i + 1).and_then(|next| table_start(line, next)) {
+            flush(&mut para, &mut out);
+            let mut rows = vec![table_cells(line)];
+            i += 2;
+            while i < lines.len() && !lines[i].trim().is_empty() && lines[i].contains('|') {
+                rows.push(table_cells(lines[i]));
+                i += 1;
+            }
+            out.push_str(&table_html(&rows, &aligns));
             continue;
         }
         if let Some(h) = heading(line) {
@@ -2181,6 +2193,97 @@ fn markdown(src: &str) -> String {
         i += 1;
     }
     flush(&mut para, &mut out);
+    out
+}
+
+/// Column alignment of a table, from its delimiter row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+/// A GitHub-style table starts with a header line holding a `|` and, right
+/// under it, a delimiter row with as many cells (`---`, `:--`, `--:`,
+/// `:-:`): the alignment of each column. Without that row, lines with `|`
+/// are plain text.
+fn table_start(header: &str, delimiter: &str) -> Option<Vec<Align>> {
+    if !header.contains('|') || !delimiter.contains('-') {
+        return None;
+    }
+    let aligns = table_cells(delimiter)
+        .iter()
+        .map(|c| {
+            let dashes = c.trim_start_matches(':').trim_end_matches(':');
+            if dashes.is_empty() || !dashes.chars().all(|ch| ch == '-') {
+                return None;
+            }
+            Some(match (c.starts_with(':'), c.ends_with(':')) {
+                (true, true) => Align::Center,
+                (false, true) => Align::Right,
+                _ => Align::Left,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (aligns.len() == table_cells(header).len()).then_some(aligns)
+}
+
+/// The cells of a table line: split on `|` outside backticks (`\|` is a
+/// literal bar), outer bars optional, each cell trimmed.
+fn table_cells(line: &str) -> Vec<String> {
+    let line = line.trim();
+    let line = line.strip_prefix('|').unwrap_or(line);
+    let line = match line.strip_suffix('|') {
+        Some(l) if !l.ends_with('\\') => l,
+        _ => line,
+    };
+    let mut cells = Vec::new();
+    let mut cell = String::new();
+    let mut in_code = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.peek() == Some(&'|') => {
+                cell.push('|');
+                chars.next();
+            }
+            '`' => {
+                in_code = !in_code;
+                cell.push(c);
+            }
+            '|' if !in_code => cells.push(std::mem::take(&mut cell).trim().to_owned()),
+            _ => cell.push(c),
+        }
+    }
+    cells.push(cell.trim().to_owned());
+    cells
+}
+
+/// The table: the first row as the header, every row cut or padded to the
+/// header's width, cells through [`inline`].
+fn table_html(rows: &[Vec<String>], aligns: &[Align]) -> String {
+    let mut out = String::from("<div class=\"md-table\"><table><thead><tr>");
+    let cell = |out: &mut String, tag: &str, text: &str, align: Align| {
+        let class = match align {
+            Align::Left => "",
+            Align::Center => " class=\"al-c\"",
+            Align::Right => " class=\"al-r\"",
+        };
+        let _ = write!(out, "<{tag}{class}>{}</{tag}>", inline(text));
+    };
+    for (j, &a) in aligns.iter().enumerate() {
+        cell(&mut out, "th", &rows[0][j], a);
+    }
+    out.push_str("</tr></thead><tbody>");
+    for row in &rows[1..] {
+        out.push_str("<tr>");
+        for (j, &a) in aligns.iter().enumerate() {
+            cell(&mut out, "td", row.get(j).map_or("", String::as_str), a);
+        }
+        out.push_str("</tr>");
+    }
+    out.push_str("</tbody></table></div>");
     out
 }
 
@@ -2337,6 +2440,7 @@ tr.closed td{opacity:.65}tr.reverted td{text-decoration:line-through;opacity:.6}
 .md{overflow-wrap:anywhere;margin-top:.35rem}.md>:first-child{margin-top:0}.md>:last-child{margin-bottom:0}
 .md p{margin:.4rem 0}.md ul,.md ol{margin:.4rem 0;padding-left:1.4rem}.md h4{margin:.75rem 0 .25rem;font-size:1rem}
 .md pre{background:var(--soft);padding:.5rem .75rem;border-radius:6px;overflow-x:auto}
+.md-table{overflow-x:auto;margin:.5rem 0}.md table{width:auto;min-width:50%}.md td,.md th{overflow-wrap:normal}.md .al-r{text-align:right}.md .al-c{text-align:center}
 .md img,figure img{max-width:100%;height:auto;border:1px solid var(--line);border-radius:6px}
 figure{margin:.5rem 0}figcaption{font-size:.8rem;color:var(--muted)}
 tr.reset td{background:var(--soft);color:var(--muted);font-size:.85rem}
@@ -2717,6 +2821,32 @@ mod tests {
              <pre><code>let x = &quot;&lt;y&gt;&quot;;</code></pre>\
              <p>end</p>"
         );
+    }
+
+    #[test]
+    fn markdown_tables() {
+        // The table of #106: empty first header cell, aligned columns.
+        let html = markdown(
+            "Resultado\n\n| | Jev | Haiku |\n|---|:--:|--:|\n| needed | 3 of 3 | 3 of 3 |\n\
+             | `a|b` and a\\|b | **29** |\nafter",
+        );
+        assert_eq!(
+            html,
+            "<p>Resultado</p>\
+             <div class=\"md-table\"><table><thead><tr><th></th><th class=\"al-c\">Jev</th>\
+             <th class=\"al-r\">Haiku</th></tr></thead><tbody>\
+             <tr><td>needed</td><td class=\"al-c\">3 of 3</td><td class=\"al-r\">3 of 3</td></tr>\
+             <tr><td><code>a|b</code> and a|b</td><td class=\"al-c\"><strong>29</strong></td>\
+             <td class=\"al-r\"></td></tr>\
+             </tbody></table></div><p>after</p>",
+            "a short row is padded; a bar in code or escaped is text; a line without | ends it"
+        );
+        // Without outer bars, too.
+        assert!(markdown("a | b\n--- | ---\n1 | 2").starts_with("<div class=\"md-table\">"));
+        // No delimiter row, or one with another width: plain text.
+        assert_eq!(markdown("a | b\nc | d"), "<p>a | b<br>c | d</p>");
+        assert_eq!(markdown("a | b\n---"), "<p>a | b<br>---</p>");
+        assert!(markdown("<b> | x\n-|-").contains("<th>&lt;b&gt;</th>"));
     }
 
     #[test]
