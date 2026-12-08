@@ -95,9 +95,10 @@ Os hooks do Claude Code rodam `nomd hook <evento>`:
 | `UserPromptSubmit` | Pontua os itens contra a mensagem: `#12` citado (100), caminho de arquivo na mensagem (8), arquivo no diff do git (4), busca de texto (até 5), mais bloqueios, pais e prioridade. Injeta o que passa do limiar, até 2.000 tokens, nunca o mesmo item duas vezes numa janela de contexto (recomeça depois de uma compactação). O que só a busca de texto ou o diff trouxe passa antes por um juiz de relevância (abaixo). Um banco quebrado bloqueia a mensagem em vez de deixar o agente trabalhar às cegas. |
 | `Stop` | Se a sessão mudou o banco ou commitou depois do último handoff, pede ao agente que chame `record_session` antes de parar. Uma vez. O Claude Code não dá um turno ao agente antes de um `/clear`, então o handoff precisa estar em dia ao fim de cada turno. |
 | `PreCompact` | Antes de uma compactação (manual ou automática), diz ao resumo quais itens do nomd a conversa tem, com o estado atual de cada um: citá-los pelo número com o que o trabalho precisava, sem reconstruí-los a partir de versões antigas ou das mudanças enviadas depois. O nomd os manda de novo depois da compactação. |
+| `PreToolUse` | Só para as ferramentas MCP do próprio nomd: quando quem chama é um subagente, registra qual. O subagente divide a sessão e o servidor MCP com o agente que o lançou, mas não a conversa; assim cada subagente recebe inteiros os itens que ainda não viu, mesmo que a conversa principal já os tenha. |
 | `SessionEnd` | Fecha a sessão com o commit em que ela terminou e libera os claims. Se ela não deixou handoff, o nomd escreve um a partir do rascunho da sessão (abaixo), e um modelo o reescreve a partir da transcrição, em segundo plano. |
 
-Todo hook também mantém um **rascunho** da sessão: a última mensagem do
+Todo hook, menos o `PreToolUse`, também mantém um **rascunho** da sessão: a última mensagem do
 usuário (cortada), os arquivos alterados, o commit e o que ela gravou no
 banco. Uma sessão que termina sem `record_session`, ou que morre, ainda deixa
 um handoff pendente, marcado como *automático*: primeiro a partir do

@@ -7,6 +7,7 @@ use nomd_core::{Actor, ItemPatch, Kind, LinkKind, NewItem, Status, Store};
 fn store() -> Store {
     let mut s = Store::open_in_memory(Actor {
         session_id: None,
+        agent: None,
         branch: Some("main".into()),
         worktree: Some("/repo".into()),
     })
@@ -208,6 +209,7 @@ fn review_reads_the_repository() {
         &db,
         Actor {
             session_id: None,
+            agent: None,
             branch: Some("main".into()),
             worktree: Some(wt.clone()),
         },

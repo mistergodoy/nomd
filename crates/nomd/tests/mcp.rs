@@ -87,6 +87,28 @@ impl Client {
         (result["isError"].as_bool().unwrap_or(false), text)
     }
 
+    /// Calls a tool as Claude Code does, with the call's id in `_meta`;
+    /// returns its text (the call must succeed).
+    fn ok_call(&mut self, tool: &str, args: Value, tool_use_id: &str) -> String {
+        let resp = self.request(
+            "tools/call",
+            json!({
+                "name": tool,
+                "arguments": args,
+                "_meta": {"claudecode/toolUseId": tool_use_id, "progressToken": 1}
+            }),
+        );
+        let result = &resp["result"];
+        assert!(
+            result.is_object() && !result["isError"].as_bool().unwrap_or(false),
+            "{tool}: {resp}"
+        );
+        result["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    }
+
     fn ok(&mut self, tool: &str, args: Value) -> String {
         let (err, text) = self.call(tool, args.clone());
         assert!(!err, "{tool}({args}) failed: {text}");
@@ -592,4 +614,132 @@ fn server_started_by_claude_code_joins_that_session() {
         )
         .unwrap();
     assert_eq!(by, Some(older));
+}
+
+/// A subagent shares the session and this server with the main
+/// conversation, not what it was given (#146): the PreToolUse hook records
+/// which subagent made a call, the server reads the call's id in `_meta`,
+/// and `show` gives each conversation the whole item the first time.
+#[test]
+fn a_subagent_gets_the_whole_item_the_main_conversation_already_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let mut s = Store::open(&db, Actor::default()).unwrap();
+    let id = s
+        .create_item(nomd_core::NewItem {
+            body: Some("the body only a full show has".into()),
+            ..nomd_core::NewItem::new(nomd_core::Kind::Task, "Retry the upload")
+        })
+        .unwrap();
+    s.start_session(Some("cc-main")).unwrap();
+    drop(s);
+    let pre_tool_use = |call: &str, agent: Option<&str>| {
+        let mut input = json!({
+            "session_id": "cc-main",
+            "hook_event_name": "PreToolUse",
+            "tool_name": "mcp__nomd__show",
+            "tool_use_id": call,
+        });
+        if let Some(a) = agent {
+            input["agent_id"] = json!(a);
+            input["agent_type"] = json!("general-purpose");
+        }
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_nomd"))
+            .args(["hook", "pre-tool-use"])
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env("NOMD_DB", &db)
+            .current_dir(dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success() && out.stdout.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    let mut c = Client::spawn_as(&db, Some("cc-main"));
+    c.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "nomd-test", "version": "0"}
+        }),
+    );
+    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let show = json!({"id": id});
+
+    // The main conversation gets it, then only that nothing changed.
+    pre_tool_use("tu-1", None);
+    assert!(
+        c.ok_call("show", show.clone(), "tu-1")
+            .contains("the body only")
+    );
+    pre_tool_use("tu-2", None);
+    assert!(
+        c.ok_call("show", show.clone(), "tu-2")
+            .contains("unchanged since")
+    );
+    // A subagent has not got it: whole, then unchanged for it.
+    pre_tool_use("tu-3", Some("agent-a"));
+    let sub = c.ok_call("show", show.clone(), "tu-3");
+    assert!(sub.contains("the body only"), "{sub}");
+    pre_tool_use("tu-4", Some("agent-a"));
+    assert!(
+        c.ok_call("show", show.clone(), "tu-4")
+            .contains("unchanged since")
+    );
+    // Another subagent has its own conversation too.
+    pre_tool_use("tu-5", Some("agent-b"));
+    assert!(
+        c.ok_call("show", show.clone(), "tu-5")
+            .contains("the body only")
+    );
+    // What a subagent writes is its own: the main conversation gets the
+    // change, the subagent does not get its own change back.
+    pre_tool_use("tu-6", Some("agent-a"));
+    c.ok_call(
+        "set_status",
+        json!({"id": id, "status": "in_progress"}),
+        "tu-6",
+    );
+    pre_tool_use("tu-7", None);
+    let main = c.ok_call("show", show.clone(), "tu-7");
+    assert!(main.contains("status: open -> in_progress"), "{main}");
+    c.close();
+
+    let s = Store::open(&db, Actor::default()).unwrap();
+    let agents: Vec<Option<String>> = s
+        .connection()
+        .prepare("SELECT agent FROM injections WHERE origin = 'pulled' ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let a = || Some("agent-a".to_owned());
+    assert_eq!(
+        agents,
+        [None, None, a(), a(), Some("agent-b".to_owned()), None]
+    );
+    let writer: Option<String> = s
+        .connection()
+        .query_row(
+            "SELECT agent FROM events WHERE field = 'status' ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(writer, a());
 }

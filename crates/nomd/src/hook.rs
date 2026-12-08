@@ -20,12 +20,19 @@
 //!   items the conversation has, with their current state, named instead
 //!   of rebuilt from a delivery and the changes after it (#128, #129).
 //!   Nothing for a session without such items.
+//! - `pre-tool-use` (PreToolUse, nomd's MCP tools only): when a subagent
+//!   makes the call, records which one (`agent_calls`, by Claude Code's
+//!   `tool_use_id`). A subagent shares the session and the MCP server with
+//!   the agent that started it, not its conversation; the MCP server
+//!   reads the call's id in its `_meta` and works in that subagent's
+//!   conversation: what it was given, what it wrote (#146). A call from
+//!   the main conversation carries no `agent_id` and records nothing.
 //! - `session-end`: closes the session (time, commit) and releases its
 //!   claims. Without a handoff, its draft becomes one, and a model is
 //!   started in the background to rewrite it from the transcript
 //!   (`summary.rs`).
 //!
-//! Every event also updates the session's draft (last message, changed
+//! Every event but `pre-tool-use` also updates the session's draft (last message, changed
 //! files, HEAD, transcript): what is left if it never records a handoff.
 //!
 //! Context goes out as `hookSpecificOutput.additionalContext`. Other
@@ -56,6 +63,7 @@ pub enum Event {
     Prompt,
     Stop,
     PreCompact,
+    PreToolUse,
     SessionEnd,
 }
 
@@ -66,6 +74,7 @@ impl Event {
             Event::Prompt => "UserPromptSubmit",
             Event::Stop => "Stop",
             Event::PreCompact => "PreCompact",
+            Event::PreToolUse => "PreToolUse",
             Event::SessionEnd => "SessionEnd",
         }
     }
@@ -77,18 +86,33 @@ impl Event {
             Event::Prompt => "prompt",
             Event::Stop => "stop",
             Event::PreCompact => "pre-compact",
+            Event::PreToolUse => "pre-tool-use",
             Event::SessionEnd => "session-end",
         }
     }
 
-    pub const ALL: [Event; 5] = [
+    /// The tools the hook runs for (the settings' `matcher`); `None`: the
+    /// event has no matcher.
+    fn matcher(self) -> Option<&'static str> {
+        match self {
+            Event::PreToolUse => Some(NOMD_TOOLS),
+            _ => None,
+        }
+    }
+
+    pub const ALL: [Event; 6] = [
         Event::SessionStart,
         Event::Prompt,
         Event::Stop,
         Event::PreCompact,
+        Event::PreToolUse,
         Event::SessionEnd,
     ];
 }
+
+/// The PreToolUse matcher: the tools of the MCP server registered as
+/// `nomd` (what `init` registers).
+const NOMD_TOOLS: &str = "mcp__nomd__.*";
 
 /// The fields nomd reads; Claude Code sends more.
 #[derive(Debug, Default, Deserialize)]
@@ -104,6 +128,11 @@ struct Input {
     stop_hook_active: bool,
     /// Claude Code's transcript (JSON lines).
     transcript_path: Option<String>,
+    /// PreToolUse: the call's id, which the MCP server gets in `_meta`.
+    tool_use_id: Option<String>,
+    /// Set when a subagent made the call (PreToolUse and other events).
+    agent_id: Option<String>,
+    agent_type: Option<String>,
 }
 
 pub fn run(event: Event, db: Option<PathBuf>) -> ExitCode {
@@ -139,6 +168,11 @@ fn handle(event: Event, db: Option<PathBuf>) -> Result<Option<String>> {
     let Some(session) = input.session_id.as_deref().filter(|s| !s.trim().is_empty()) else {
         bail!("hook input has no session_id");
     };
+    // A call from the main conversation: nothing to record, and no reason
+    // to open the database before every tool call.
+    if event == Event::PreToolUse && (input.agent_id.is_none() || input.tool_use_id.is_none()) {
+        return Ok(None);
+    }
     let (path, mut store) = open(&cwd, db)?;
     let transcript = input.transcript_path.as_deref();
     // What the hook sees goes into the session's draft.
@@ -248,6 +282,16 @@ fn handle(event: Event, db: Option<PathBuf>) -> Result<Option<String>> {
             )?;
             Ok(Some(text.trim_end().to_owned()))
         }
+        Event::PreToolUse => {
+            if store.attach_session(session)?.is_none() {
+                return Ok(None);
+            }
+            if let (Some(call), Some(agent)) = (&input.tool_use_id, &input.agent_id) {
+                store.record_agent_call(call, agent, input.agent_type.as_deref())?;
+            }
+            // No output: the call goes on as Claude Code would let it.
+            Ok(None)
+        }
         Event::SessionEnd => {
             if let Some(id) = store.attach_session(session)? {
                 note(&mut store, None)?;
@@ -309,6 +353,7 @@ fn open(cwd: &Path, db: Option<PathBuf>) -> Result<(PathBuf, Store)> {
     let (branch, worktree) = crate::location_of(cwd);
     let actor = Actor {
         session_id: None,
+        agent: None,
         branch,
         worktree,
     };
@@ -408,9 +453,13 @@ pub fn install(settings: &mut serde_json::Value) -> Result<usize> {
             .as_array_mut()
             .with_context(|| format!("hooks.{} is not a JSON array", event.name()))?;
         if !has_command(groups, &command) {
-            groups.push(json!({
+            let mut group = json!({
                 "hooks": [{ "type": "command", "command": command, "timeout": 30 }]
-            }));
+            });
+            if let Some(m) = event.matcher() {
+                group["matcher"] = json!(m);
+            }
+            groups.push(group);
             added += 1;
         }
     }

@@ -4,6 +4,7 @@ use nomd_core::{Actor, Kind, NewItem, Status, Store};
 fn store() -> Store {
     Store::open_in_memory(Actor {
         session_id: None,
+        agent: None,
         branch: Some("main".into()),
         worktree: Some("/repo".into()),
     })

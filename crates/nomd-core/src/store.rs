@@ -31,6 +31,10 @@ pub const BRIEF_MAX_CHARS: usize = 2000;
 pub struct Actor {
     /// Row in `sessions` (agent sessions; `None` for plain CLI use).
     pub session_id: Option<i64>,
+    /// The subagent of the session whose conversation this is: Claude
+    /// Code's `agent_id`; `None` for the session's main conversation
+    /// (#146). Recorded on every event and delivery.
+    pub agent: Option<String>,
     /// Git branch the write is made on.
     pub branch: Option<String>,
     /// Worktree root, recorded when a new branch is first seen.
@@ -113,6 +117,42 @@ impl Store {
     /// Sets the session later events are recorded with (`None`: none).
     pub fn set_session(&mut self, session_id: Option<i64>) {
         self.actor.session_id = session_id;
+    }
+
+    /// Sets the conversation of the session that reads and writes from now
+    /// on: a subagent's `agent_id`, or `None` for the main one (#146).
+    pub fn set_agent(&mut self, agent: Option<String>) {
+        self.actor.agent = agent;
+    }
+
+    /// Records that the nomd tool call `tool_use_id` comes from subagent
+    /// `agent_id` of the actor's session (the PreToolUse hook, #146).
+    pub fn record_agent_call(
+        &mut self,
+        tool_use_id: &str,
+        agent_id: &str,
+        agent_type: Option<&str>,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO agent_calls(tool_use_id, session_id, agent_id, agent_type)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![tool_use_id, self.actor.session_id, agent_id, agent_type],
+        )?;
+        Ok(())
+    }
+
+    /// The subagent that made the tool call `tool_use_id`, as the
+    /// PreToolUse hook recorded it; `None` for the main conversation (no
+    /// record: the hook records subagents only).
+    pub fn agent_of_call(&self, tool_use_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT agent_id FROM agent_calls WHERE tool_use_id = ?1",
+                [tool_use_id],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
     pub fn base_branch(&self) -> Option<&str> {
@@ -926,8 +966,8 @@ impl Writer<'_> {
     ) -> Result<()> {
         self.conn.execute(
             "INSERT INTO events(target_type, target_id, action, field, old_value, new_value,
-                                session_id, branch)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                                session_id, branch, agent)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 target_type,
                 target_id,
@@ -936,7 +976,8 @@ impl Writer<'_> {
                 old,
                 new,
                 self.actor.session_id,
-                self.actor.branch
+                self.actor.branch,
+                self.actor.agent
             ],
         )?;
         Ok(())
@@ -1704,10 +1745,10 @@ impl Store {
         if let Some(sid) = self.actor.session_id {
             self.conn.execute(
                 "INSERT INTO injections(session_id, origin, target_type, target_id, epoch, via, text,
-                                        seen_event)
+                                        seen_event, agent)
                  VALUES (?1, 'pulled', 'item', ?2,
-                         (SELECT context_epoch FROM sessions WHERE id = ?1), ?3, ?4, ?5)",
-                params![sid, item_id, via, text.trim_end(), mark],
+                         (SELECT context_epoch FROM sessions WHERE id = ?1), ?3, ?4, ?5, ?6)",
+                params![sid, item_id, via, text.trim_end(), mark, self.actor.agent],
             )?;
         }
         Ok(())
@@ -1735,10 +1776,11 @@ impl Store {
                     .get_session(*id)?
                     .map(|s| crate::render::handoff(&s).trim_end().to_owned());
                 self.conn.execute(
-                    "INSERT INTO injections(session_id, origin, target_type, target_id, epoch, via, text)
+                    "INSERT INTO injections(session_id, origin, target_type, target_id, epoch, via, text,
+                                            agent)
                      VALUES (?1, 'pulled', 'session', ?2,
-                             (SELECT context_epoch FROM sessions WHERE id = ?1), ?3, ?4)",
-                    params![sid, id, via, text],
+                             (SELECT context_epoch FROM sessions WHERE id = ?1), ?3, ?4, ?5)",
+                    params![sid, id, via, text, self.actor.agent],
                 )?;
             }
         }

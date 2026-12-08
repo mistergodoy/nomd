@@ -3,6 +3,7 @@ use nomd_core::{Actor, Error, Kind, NewItem, Store};
 fn store() -> Store {
     Store::open_in_memory(Actor {
         session_id: None,
+        agent: None,
         branch: Some("main".into()),
         worktree: Some("/repo".into()),
     })
@@ -190,6 +191,7 @@ fn mcp_process_joins_the_hook_session_of_its_worktree() {
     let db = path.path().join("state.db");
     let actor = |wt: &str| Actor {
         session_id: None,
+        agent: None,
         branch: Some("main".into()),
         worktree: Some(wt.into()),
     };

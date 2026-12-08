@@ -13,6 +13,15 @@
 //! check opens no session. Every event it writes carries that session, and
 //! the branch is read at each write, since it can change while the server
 //! runs.
+//!
+//! A subagent of Claude Code calls the same server, in the same session,
+//! but has a conversation of its own (#146). Claude Code sends each call's
+//! `tool_use_id` in `_meta` (`claudecode/toolUseId`), and nomd's
+//! PreToolUse hook records which subagent made it (`hook.rs`); the call
+//! then works in that subagent's conversation (`Actor::agent`): `show`
+//! gives it the whole item the first time even if the main conversation
+//! has it, and what it writes is its own. Without the hook, or for the
+//! main conversation, the call is the session's main conversation's.
 
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -23,6 +32,14 @@ use nomd_core::{ItemFilter, ItemPatch, Kind, LinkKind, NewItem, RefKind, Status,
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::{ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router};
 use serde::Deserialize;
+
+tokio::task_local! {
+    /// The `tool_use_id` of the tool call being served (from its `_meta`).
+    static CALL: Option<String>;
+}
+
+/// Where Claude Code puts the tool call's id in `_meta`.
+const TOOL_USE_ID: &str = "claudecode/toolUseId";
 
 #[derive(Clone)]
 pub struct Nomd {
@@ -36,8 +53,9 @@ pub struct Nomd {
 struct State {
     store: Store,
     cwd: PathBuf,
-    /// The session the instructions were last recorded for.
-    told: Option<i64>,
+    /// The conversation (session and subagent) the instructions were last
+    /// recorded for.
+    told: Option<(i64, Option<String>)>,
 }
 
 type ToolResult = Result<String, String>;
@@ -93,10 +111,20 @@ impl Nomd {
             store.join_open_session(&ext).map_err(|e| e.to_string())?;
         }
         store.ensure_session().map_err(|e| e.to_string())?;
+        // The conversation the call comes from: a subagent's, if the
+        // PreToolUse hook recorded it (#146).
+        let agent = match CALL.try_with(Clone::clone).ok().flatten() {
+            Some(call) => store.agent_of_call(&call).map_err(|e| e.to_string())?,
+            None => None,
+        };
+        store.set_agent(agent);
         // The instructions are in every conversation this server serves;
-        // recorded once per session, at its first call (#103).
-        let session = store.actor().session_id;
-        if session.is_some() && session != *told {
+        // recorded once per conversation, at its first call (#103).
+        let conv = store
+            .actor()
+            .session_id
+            .map(|id| (id, store.actor().agent.clone()));
+        if conv.is_some() && conv != *told {
             let err = |e: nomd_core::Error| e.to_string();
             if !store.has_text("instructions").map_err(err)? {
                 store
@@ -109,7 +137,7 @@ impl Nomd {
                     )
                     .map_err(err)?;
             }
-            *told = session;
+            *told = conv;
         }
         f(store).map_err(|e| e.to_string())
     }
@@ -865,6 +893,22 @@ pub(crate) fn tools() -> Vec<rmcp::model::Tool> {
 // literal only, so get_info is written here.
 #[tool_handler]
 impl ServerHandler for Nomd {
+    /// The router's call, run with the call's `tool_use_id` at hand
+    /// ([`CALL`]), so [`Nomd::with`] knows which conversation it is in.
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+        let call = context
+            .meta
+            .get(TOOL_USE_ID)
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        CALL.scope(call, Self::tool_router().call(tcc)).await
+    }
+
     fn get_info(&self) -> rmcp::model::ServerConfig {
         rmcp::model::ServerConfig::new(
             rmcp::model::ServerCapabilities::builder()

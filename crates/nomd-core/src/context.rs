@@ -115,6 +115,13 @@
 //!
 //! # Deduplication by context epoch
 //!
+//! A conversation is a session's main one or one of its subagents'
+//! (`Actor::agent`, `injections.agent` and `events.agent`; #146): a
+//! subagent shares the session but starts with nothing, so "given" and
+//! "written here" below go by session and conversation, and a change made
+//! in another conversation of the session counts as a change from
+//! elsewhere.
+//!
 //! `sessions.context_epoch` starts at 0 and advances when the conversation
 //! loses what was injected (a compaction). Nothing already in `injections`
 //! for this session and epoch is injected again, unless the item or rule
@@ -414,6 +421,9 @@ struct Builder<'a> {
     /// The start of the message, for a prompt.
     message: Option<String>,
     session: Option<(i64, i64)>,
+    /// The conversation of the session: a subagent's id, `None` for the
+    /// main one (#146).
+    agent: Option<String>,
     /// When the session's context epoch last advanced, and the last event
     /// before it (`None` for a reset recorded before that column).
     reset_at: Option<String>,
@@ -477,6 +487,7 @@ impl<'a> Builder<'a> {
             via: store.context_via().map(str::to_owned),
             message: None,
             session,
+            agent: store.actor().agent.clone(),
             reset_at,
             reset_event,
             seen_event,
@@ -505,7 +516,7 @@ impl<'a> Builder<'a> {
         // (`id:…`), which also move its `updated_at`.
         let given: bool = self.conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM injections i
-                             WHERE i.session_id = ?1 AND i.epoch = ?2
+                             WHERE i.session_id = ?1 AND i.epoch = ?2 AND i.agent IS ?7
                                AND i.target_type = ?3 AND i.target_id = ?4
                                AND i.title_only = 0
                                AND (?5 IS NULL OR (i.seen_event IS NULL AND i.at >= ?5)
@@ -513,12 +524,20 @@ impl<'a> Builder<'a> {
                                     SELECT 1 FROM events e
                                      WHERE (CASE WHEN i.seen_event IS NULL THEN e.at > i.at
                                                  ELSE e.id > i.seen_event END)
-                                       AND e.session_id IS NOT ?1
+                                       AND NOT (e.session_id IS ?1 AND e.agent IS ?7)
                                        AND ((e.target_type = ?3 AND e.target_id = ?6 AND e.action <> 'create')
                                          OR (?3 = 'item'
                                              AND e.target_type IN ('tag', 'ref')
                                              AND e.target_id LIKE ?6 || ':%')))))",
-            params![session, epoch, kind, id, changed_at, id.to_string()],
+            params![
+                session,
+                epoch,
+                kind,
+                id,
+                changed_at,
+                id.to_string(),
+                self.agent
+            ],
             |r| r.get(0),
         )?;
         Ok(given || self.written_here(session, target)?)
@@ -538,18 +557,21 @@ impl<'a> Builder<'a> {
                  SELECT 1 FROM events c
                   WHERE c.target_type = ?3 AND c.target_id = ?2
                     AND (c.action = 'create' OR ?3 = 'rule') AND c.session_id = ?1
+                    AND c.agent IS ?6
                     AND (CASE WHEN ?5 IS NOT NULL THEN c.id > ?5
                               ELSE ?4 IS NULL OR c.at > ?4 END)
                     AND NOT EXISTS (
                         SELECT 1 FROM events o
                          WHERE o.target_type = ?3 AND o.target_id = ?2
-                           AND o.id > c.id AND o.session_id IS NOT ?1))",
+                           AND o.id > c.id
+                           AND NOT (o.session_id IS ?1 AND o.agent IS ?6)))",
             params![
                 session,
                 id.to_string(),
                 kind,
                 self.reset_at,
-                self.reset_event
+                self.reset_event,
+                self.agent
             ],
             |r| r.get(0),
         )?)
@@ -565,8 +587,8 @@ impl<'a> Builder<'a> {
         Ok(self.conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM injections
                              WHERE session_id = ?1 AND epoch = ?2 AND target_type = ?3
-                               AND target_id = ?4 AND title_only = 1)",
-            params![session, epoch, kind, id],
+                               AND target_id = ?4 AND title_only = 1 AND agent IS ?5)",
+            params![session, epoch, kind, id, self.agent],
             |r| r.get(0),
         )?)
     }
@@ -736,7 +758,7 @@ impl<'a> Builder<'a> {
             for r in &self.records {
                 insert(
                     &tx,
-                    (session, epoch),
+                    (session, epoch, self.agent.as_deref()),
                     self.origin,
                     self.via.as_deref(),
                     self.message.as_deref(),
@@ -756,11 +778,12 @@ impl<'a> Builder<'a> {
     }
 }
 
-/// Writes one record to `injections` for `session` (its id and epoch),
+/// Writes one record to `injections` for the conversation `conv` (the
+/// session's id, its epoch and the subagent, `None` for the main one),
 /// read when `seen_event` was the last event.
 fn insert(
     conn: &Connection,
-    session: (i64, i64),
+    conv: (i64, i64, Option<&str>),
     origin: &str,
     via: Option<&str>,
     message: Option<&str>,
@@ -771,23 +794,24 @@ fn insert(
     conn.execute(
         "INSERT INTO injections(session_id, origin, target_type, target_id, score, tokens,
                                 epoch, signals, via, message, text, title_only, piece,
-                                seen_event)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                                seen_event, agent)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
         params![
-            session.0,
+            conv.0,
             origin,
             kind,
             id,
             r.score,
             r.tokens as i64,
-            session.1,
+            conv.1,
             (!r.signals.is_empty()).then_some(&r.signals),
             via,
             message,
             r.text,
             r.title_only,
             r.piece,
-            seen_event
+            seen_event,
+            conv.2
         ],
     )?;
     Ok(())
@@ -802,8 +826,9 @@ impl Store {
         };
         Ok(self.connection().query_row(
             "SELECT EXISTS (SELECT 1 FROM injections
-                             WHERE session_id = ?1 AND target_type = 'text' AND piece = ?2)",
-            params![id, piece],
+                             WHERE session_id = ?1 AND target_type = 'text' AND piece = ?2
+                               AND agent IS ?3)",
+            params![id, piece, self.actor().agent],
             |r| r.get(0),
         )?)
     }
@@ -837,7 +862,7 @@ impl Store {
         let via = via.or(self.context_via());
         insert(
             self.connection(),
-            (id, self.context_epoch()?),
+            (id, self.context_epoch()?, self.actor().agent.as_deref()),
             origin,
             via,
             None,
@@ -923,6 +948,10 @@ impl Store {
         let Some(id) = self.actor().session_id else {
             return Ok(false);
         };
+        // A subagent's conversation starts without it: no hook starts one.
+        if self.actor().agent.is_some() {
+            return Ok(false);
+        }
         Ok(self.connection().query_row(
             "SELECT EXISTS (SELECT 1 FROM sessions WHERE id = ?1 AND external_id IS NOT NULL)",
             [id],
@@ -939,9 +968,9 @@ impl Store {
         Ok(self.connection().query_row(
             "SELECT EXISTS (SELECT 1 FROM injections
                              WHERE session_id = ?1 AND target_type = 'session'
-                               AND target_id = ?2 AND title_only = 0
+                               AND target_id = ?2 AND title_only = 0 AND agent IS ?3
                                AND epoch = (SELECT context_epoch FROM sessions WHERE id = ?1))",
-            params![session, id],
+            params![session, id, self.actor().agent],
             |r| r.get(0),
         )?)
     }
@@ -1065,10 +1094,10 @@ impl Store {
             .query_row(
                 "SELECT at, seen_event FROM injections
                   WHERE session_id = ?1 AND target_type = 'item' AND target_id = ?2
-                    AND title_only = 0
+                    AND title_only = 0 AND agent IS ?3
                     AND epoch = (SELECT context_epoch FROM sessions WHERE id = ?1)
                   ORDER BY id DESC LIMIT 1",
-                params![session, id],
+                params![session, id, self.actor().agent],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?)
@@ -1135,17 +1164,17 @@ impl Store {
                           FROM sessions WHERE id = ?1),
                   had(id, at) AS (
                     SELECT i.target_id, i.at FROM injections i, s
-                     WHERE i.session_id = ?1 AND i.epoch = s.epoch
+                     WHERE i.session_id = ?1 AND i.epoch = s.epoch AND i.agent IS ?2
                        AND i.target_type = 'item' AND i.title_only = 0
                     UNION ALL
                     SELECT CAST(e.target_id AS INTEGER), e.at FROM events e, s
-                     WHERE e.session_id = ?1 AND e.target_type = 'item'
+                     WHERE e.session_id = ?1 AND e.agent IS ?2 AND e.target_type = 'item'
                        AND (CASE WHEN s.reset_event IS NOT NULL THEN e.id > s.reset_event
                                  ELSE s.reset_at IS NULL OR e.at > s.reset_at END))
              SELECT id FROM had GROUP BY id ORDER BY MAX(at) DESC, id DESC",
         )?;
         let ids = stmt
-            .query_map([session], |r| r.get::<_, i64>(0))?
+            .query_map(params![session, self.actor().agent], |r| r.get::<_, i64>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let items: Vec<Item> = ids
             .iter()

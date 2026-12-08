@@ -131,12 +131,19 @@ fn install_merges_into_existing_settings() {
         ("UserPromptSubmit", "prompt"),
         ("Stop", "stop"),
         ("PreCompact", "pre-compact"),
+        ("PreToolUse", "pre-tool-use"),
         ("SessionEnd", "session-end"),
     ] {
         let groups = v["hooks"][event].as_array().unwrap();
         let cmd = &groups.last().unwrap()["hooks"][0]["command"];
         assert_eq!(cmd, &json!(format!("nomd hook {arg}")), "{event}");
     }
+    // Only nomd's own tools: the hook records which subagent called (#146).
+    assert_eq!(
+        v["hooks"]["PreToolUse"][0]["matcher"],
+        json!("mcp__nomd__.*")
+    );
+    assert!(v["hooks"]["Stop"][1].get("matcher").is_none());
 }
 
 #[test]

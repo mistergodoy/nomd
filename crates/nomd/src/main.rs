@@ -522,6 +522,7 @@ fn run(cli: Cli) -> Result<()> {
     let (branch, worktree) = location_of(&cwd);
     let actor = Actor {
         session_id: None,
+        agent: None,
         branch,
         worktree,
     };

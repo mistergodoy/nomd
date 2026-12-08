@@ -6,6 +6,7 @@ use nomd_core::{Actor, ItemPatch, Kind, LinkKind, NewItem, RefKind, Status, Stor
 fn store() -> Store {
     Store::open_in_memory(Actor {
         session_id: None,
+        agent: None,
         branch: Some("main".into()),
         worktree: Some("/repo".into()),
     })

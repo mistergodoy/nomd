@@ -5,6 +5,7 @@ use nomd_core::{
 fn actor(branch: &str) -> Actor {
     Actor {
         session_id: None,
+        agent: None,
         branch: Some(branch.into()),
         worktree: None,
     }

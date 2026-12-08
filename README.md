@@ -91,9 +91,10 @@ Claude Code hooks run `nomd hook <event>`:
 | `UserPromptSubmit` | Scores items against the message: `#12` cited (100), a file path in the message (8), a file in the git diff (4), full-text match (up to 5), plus blockers, parents and priority. Injects what passes the threshold, up to 2,000 tokens, never the same item twice in a context window (it starts over after a compaction). What only a text match or the diff brought goes past a relevance judge first (below). A broken database blocks the message instead of letting the agent work blind. |
 | `Stop` | If the session changed the database or committed after its last handoff, asks the agent to call `record_session` before stopping. Once. Claude Code gives the agent no turn before a `/clear`, so the handoff has to be current when each turn ends. |
 | `PreCompact` | Before a compaction (manual or automatic), tells the summary which nomd items the conversation has, with each one's current state: name them by number with what the work needed, and do not rebuild them from older versions or the changes sent since. nomd sends them again after the compaction. |
+| `PreToolUse` | Only for nomd's own MCP tools: when a subagent makes the call, records which one. A subagent shares the session and the MCP server with the agent that started it, but not its conversation, so each subagent gets whole the items it has not seen yet, even if the main conversation has them. |
 | `SessionEnd` | Closes the session with the commit it ended on and releases its claims. If it left no handoff, nomd writes one from the session's draft (below), and a model rewrites it from the transcript in the background. |
 
-Every hook also keeps a **draft** of the session: the user's last message
+Every hook but `PreToolUse` also keeps a **draft** of the session: the user's last message
 (cut), the files changed, the commit, and what it wrote to the database. A
 session that ends without `record_session`, or dies, still leaves a pending
 handoff, marked *automatic*: first from the draft, then summarized by Haiku
