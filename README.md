@@ -1,6 +1,9 @@
 # nomd
 
-**Work tracking for AI coding agents, in SQLite instead of markdown.**
+**A context manager for AI coding agents.** nomd keeps a project's memory
+(rules, tasks, bugs, decisions, notes, handoffs) in one SQLite database and
+decides, message by message, what the agent gets to see, within a token
+budget.
 
 Coding agents keep their memory in markdown: `CLAUDE.md` / `AGENTS.md` for
 rules, `TODO.md` for tasks, `HANDOFF.md` or `progress.md` for "where I
@@ -14,11 +17,29 @@ database:
 - **no selection**: a file is loaded whole or not at all, so the context grows
   with the project, every session, whether it is relevant or not.
 
-nomd replaces those files with one SQLite database per repository, a CLI, an
-MCP server for the agent, and Claude Code hooks that inject **only what the
-current message points at**, within a token budget.
+Storing the memory is the easy half. The other half is choosing what goes
+into the conversation, and that is what nomd is built around:
 
-> Status: early (0.1). Built and used in its own repository. The numbers below
+- **it relates**: items link to each other (`blocks`, related, parent and
+  children) and to the files they are about, so "what can be done now" and
+  "what this change touches" are queries, not reading;
+- **it weighs**: a cited `#12`, a file path in the message, a file in the git
+  diff, a text match, priority, blockers and parents each score;
+- **it selects**: per message, what passes the bar goes in, up to 2,000
+  tokens (2,500 at session start), never twice in a context window; what
+  only words or the diff brought is checked first by a relevance judge;
+- **it remembers when**: every item, change, session and injection has its
+  time, its session and its branch, and every change keeps the value before
+  and after;
+- **it measures**: everything injected is recorded, with why it came and
+  whether the agent used it, so the selection can be tuned on numbers.
+
+nomd is a CLI, an MCP server for the agent and Claude Code hooks over that
+database. It works best with **TypeSafe AI's Jev** as the relevance judge
+(see [The relevance judge: Jev](#the-relevance-judge-jev)): without a key,
+the selection is mechanical only.
+
+> Status: early (0.3). Built and used in its own repository. The numbers below
 > are what has been measured so far; the one-month pilot that tunes the
 > context weights is still running.
 
@@ -56,7 +77,7 @@ Claude Code hooks run `nomd hook <event>`:
 
 | Hook | What nomd does |
 | --- | --- |
-| `SessionStart` | Opens the session; injects a short guide to working with nomd, the project brief, the `always` rules, the pending handoffs, one line per other open session, what is in progress, the to-do list (one line each), all within 2,500 tokens. Daily backup and a quick integrity check; anything left goes into a "needs attention" section. |
+| `SessionStart` | Opens the session; injects a short guide to working with nomd, the current time (local and UTC), the project brief, the `always` rules, the pending handoffs with their age, one line per other open session, what is in progress or waiting and since when, the to-do list (one line each) and which items wait on another one, all within 2,500 tokens. Daily backup and a quick integrity check; anything left goes into a "needs attention" section. |
 | `UserPromptSubmit` | Scores items against the message: `#12` cited (100), a file path in the message (8), a file in the git diff (4), full-text match (up to 5), plus blockers, parents and priority. Injects what passes the threshold, up to 2,000 tokens, never the same item twice in a context window (it starts over after a compaction). What only a text match or the diff brought goes past a relevance judge first (below). A broken database blocks the message instead of letting the agent work blind. |
 | `Stop` | If the session changed the database or committed after its last handoff, asks the agent to call `record_session` before stopping. Once. Claude Code gives the agent no turn before a `/clear`, so the handoff has to be current when each turn ends. |
 | `SessionEnd` | Closes the session with the commit it ended on and releases its claims. If it left no handoff, nomd writes one from the session's draft (below), and a model rewrites it from the transcript in the background. |
@@ -75,7 +96,8 @@ the entries only a text match or the git diff brought go to a **relevance
 judge** with the message and the newest handoff, and only those it says the
 agent needs are injected. A `#12` or a path the user wrote is never judged
 (see [Pointing the agent at an item](#pointing-the-agent-at-an-item-write-12)).
-By default the judge is TypeSafe AI's Jev (`TYPESAFE_API_KEY`), one yes/no
+By default the judge is TypeSafe AI's Jev (`TYPESAFE_API_KEY`, see
+[The relevance judge: Jev](#the-relevance-judge-jev)), one yes/no
 question per entry, kept from a probability of 0.6, about half a second a
 message (see [Numbers so far](#numbers-so-far)); `NOMD_RELEVANCE=claude`
 uses Haiku through the Claude Code CLI (3 to 6 seconds), and `off` keeps the
@@ -144,6 +166,45 @@ cargo install nomd
 or download a binary for Windows, Linux or macOS from the
 [releases](../../releases). Requires git on the `PATH` for branch tracking.
 
+### The relevance judge: Jev
+
+nomd is integrated first with **Jev**, TypeSafe AI's decision model: it
+does not write text, it answers yes/no questions about a content with a
+probability. nomd asks it one question per entry that only a text match or
+the git diff brought ("does the agent need this to answer this message?")
+and keeps the entries from 0.6. A cited `#12` and a path in the message
+never go to the judge.
+
+To turn it on, create an API key in your TypeSafe AI account
+([typesafe.ai](https://typesafe.ai)) and put it in the `TYPESAFE_API_KEY`
+environment variable of the user that runs Claude Code, then open a new
+session (the hooks read the environment when Claude Code starts):
+
+```sh
+setx TYPESAFE_API_KEY "<key>"                # Windows
+export TYPESAFE_API_KEY="<key>"              # Linux / macOS, in your shell profile
+nomd context --prompt "fix the upload retry" # shows what the judge kept and dropped
+```
+
+- **Without the key** nothing breaks: the selection is mechanical, and every
+  entry that a text match or the diff scored over the bar goes in, up to the
+  message budget. In the measurement below, Jev let 3 unneeded entries in
+  over 14 messages; without a judge, all 118 entries it read were
+  candidates. `NOMD_RELEVANCE=claude` uses Haiku through the Claude Code CLI
+  instead (3 to 6 seconds a message, and looser: 29 unneeded entries), and
+  `NOMD_RELEVANCE=off` turns the judge off.
+- **What leaves the machine**: the user's message, the newest handoff, and
+  the title and first 400 characters of each candidate entry, to
+  `api.typesafe.ai`. Nothing else from the database, and nothing when no
+  entry needs judging (most messages that cite `#12` or say "continue").
+- **Cost and time**: about US$ 0.04 per million input tokens, output free.
+  A message with 12 candidates is about 6,500 tokens, so about US$ 0.0003,
+  answered in 0.3 to 0.5 seconds. If Jev fails or takes over 15 seconds,
+  the message keeps the mechanical selection.
+- **Topics too**: `NOMD_JUDGE=jev` makes Jev the judge that compares a new
+  topic with the existing ones (by default it is Haiku through the Claude
+  Code CLI). Only topic names and descriptions go out.
+
 ## Quick start (Claude Code)
 
 ```sh
@@ -205,6 +266,11 @@ The agent gets 19 MCP tools:
 - rules: `list_rules`, `create_rule`, `set_rule_active`;
 - topics: `list_topics`, `create_topic`, `update_topic`, `merge_topic`.
 
+`show` brings an item whole with its history: every change with its time
+(UTC), branch and session, and the value before and after (long values cut,
+`full_history` for all of them), so the agent can answer "when did this
+change?" or "what was it before?" from the database.
+
 `claim` also answers with the decisions and notes the work on the item
 needs, one title line each: the ones linked to it, plus those sharing a file
 or topic with it or matching its text that the relevance judge keeps.
@@ -216,9 +282,10 @@ or topic with it or matching its text that the relevance judge keeps.
 | --- | --- | --- | --- |
 | Storage | Files in the repo | Dolt (versioned SQL) | One SQLite file inside `.git` |
 | Structure | Free text | Issues, dependency graph | Items, links, rules, sessions, events |
-| What reaches the agent | Whole files, every session | `bd prime` workflow context; the agent queries the rest | Scored per message, within a token budget, deduplicated |
+| What reaches the agent | Whole files, every session | `bd prime` workflow context; the agent queries the rest | Scored per message, checked by a relevance judge, within a token budget, deduplicated |
+| Dates and history | `git log` of the file | Issue timestamps and history | Every change with its time, session, branch, and the value before and after |
 | Branches | Whatever git does to the files | Dolt branches | Every write tagged; discarded branch reverted, with conflicts reported |
-| Measures its own context | No | No | Hits, noise and misses per session |
+| Measures its own context | No | No | Every injection recorded: hits, noise and misses per session |
 | Still needs `AGENTS.md` / `CLAUDE.md` | Is it | Yes | No: rules live in the database |
 | Weight | None | Dolt engine | One binary, bundled SQLite |
 
@@ -226,8 +293,10 @@ or topic with it or matching its text that the relevance judge keeps.
 get the split right, stable context versus volatile state, but keep both in
 markdown, read whole at the start of every session. **Beads** proved that an
 issue graph that says what can be done now is what agents need; it brings a
-versioned database engine to get branches. nomd aims at the middle: Beads' structure, in plain
-SQLite, plus context selection and a way to tell whether the selection worked.
+versioned database engine to get branches. nomd starts from the other end:
+the problem is not where the memory is kept but what reaches the agent, so
+it is a context manager first, with Beads' structure in plain SQLite
+underneath, and a way to tell whether the selection worked.
 Other MCP + SQLite memory servers exist (task-graph-mcp, sqlite-memory-mcp,
 Engram, among others); as far as we found in December 2026, none selects
 context per message within a budget, measures it, or reverts a discarded
@@ -250,8 +319,8 @@ The main ones:
   events).
 - **Topics instead of free tags**: the agent may add topics, but a new one
   must be read against the list, may not repeat a name, and is compared by
-  meaning with the existing ones by a small model (Haiku, run isolated), so
-  synonyms do not split the search.
+  meaning with the existing ones by a small model (Haiku run isolated, or
+  Jev with `NOMD_JUDGE=jev`), so synonyms do not split the search.
 - **Fail loudly where it matters**: a broken database blocks the prompt
   instead of letting the agent work without its memory; the other hooks
   report and carry on.

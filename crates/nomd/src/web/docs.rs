@@ -1,13 +1,16 @@
 //! `/docs`: every command of this binary, each with a short and a detailed
-//! explanation. Nothing here is written by hand: the command line comes from
-//! the clap definition (what `nomd --help` prints) and the MCP tools from the
+//! explanation and examples. The command line comes from the clap
+//! definition (what `nomd --help` prints) and the MCP tools from the
 //! server's tool router (name, description, input schema), so the page says
-//! what the running binary does.
+//! what the running binary does. The examples and the Portuguese summaries
+//! come from `usage.rs`, whose tests hold them to the same definitions
+//! (#115, #116); under `/pt/` the details and arguments stay in English,
+//! and a note at the top says so.
 //!
 //! Each command is a `<details>`: closed, its name and summary (the first
 //! paragraph of its help, or the first sentence of a tool's description);
-//! open, the whole text, the usage line and a table of arguments (help,
-//! default, accepted values, required, repeatable). `/docs?open=1` renders
+//! open, the whole text, the usage line, the examples and a table of
+//! arguments (help, default, accepted values, required, repeatable). `/docs?open=1` renders
 //! them all open, to read through or search with the browser. A command
 //! group (`rule`, `topic`, `branch`) lists its subcommands, which follow as
 //! entries of their own. Hidden commands (the hook entry points) are left
@@ -19,7 +22,9 @@ use clap::{ArgAction, CommandFactory};
 use nomd_core::Store;
 use serde_json::Value;
 
+use super::i18n::{self, Lang};
 use super::{Query, Res, esc, inline_code, layout, t, tf};
+use crate::usage::{self, Entry};
 
 pub(super) fn docs(store: &Store, q: &Query) -> Res {
     let open = q.flag("open");
@@ -43,6 +48,18 @@ pub(super) fn docs(store: &Store, q: &Query) -> Res {
         }
     );
 
+    if i18n::lang() == Lang::Pt {
+        // The summaries and examples are translated (`usage.rs`); the
+        // details come from the binary's definitions, in English (#115).
+        let _ = write!(
+            c,
+            "<p class=\"note\">{}</p>",
+            t(
+                "The summary and the examples of each command are translated; \
+                 its details and arguments are in English, as the binary defines them."
+            )
+        );
+    }
     let _ = write!(c, "<h2 id=\"cli\">{}</h2>", t("Command line"));
     if let Some(db) = cli.get_arguments().find(|a| a.is_global_set()) {
         let _ = write!(
@@ -124,10 +141,11 @@ fn entry_head(id: &str, name: &str, summary: &str, open: bool) -> String {
 fn cli_entry(path: &[String], cmd: &clap::Command, open: bool) -> String {
     let about = cmd.get_about().map(|s| s.to_string()).unwrap_or_default();
     let summary = paragraphs(&about).into_iter().next().unwrap_or_default();
+    let entry = usage::cli(&path.join(" "));
     let mut s = entry_head(
         &anchor("cli", path),
         &format!("nomd {}", path.join(" ")),
-        &summary,
+        &summary_in_lang(entry, &summary),
         open,
     );
     // clap's long help starts with the summary (with its period); the
@@ -165,9 +183,10 @@ fn cli_entry(path: &[String], cmd: &clap::Command, open: bool) -> String {
         return s;
     }
 
-    let usage = cmd.clone().render_usage().to_string();
-    let usage = usage.trim().trim_start_matches("Usage:").trim();
-    let _ = write!(s, "<p class=\"usage\"><code>{}</code></p>", esc(usage));
+    let usage_line = cmd.clone().render_usage().to_string();
+    let usage_line = usage_line.trim().trim_start_matches("Usage:").trim();
+    let _ = write!(s, "<p class=\"usage\"><code>{}</code></p>", esc(usage_line));
+    s.push_str(&examples(entry, None));
 
     let args: Vec<_> = cmd
         .get_arguments()
@@ -283,10 +302,14 @@ fn arg_facts(a: &clap::Arg) -> Vec<String> {
 
 fn mcp_entry(tool: &rmcp::model::Tool, open: bool) -> String {
     let description = tool.description.as_deref().unwrap_or_default();
+    let entry = usage::mcp(&tool.name);
     let mut s = entry_head(
         &format!("mcp-{}", tool.name),
         &tool.name,
-        &esc_code(first_sentence(description).trim_end_matches('.')),
+        &summary_in_lang(
+            entry,
+            &esc_code(first_sentence(description).trim_end_matches('.')),
+        ),
         open,
     );
     if first_sentence(description).len() < description.trim().len() {
@@ -307,11 +330,9 @@ fn mcp_entry(tool: &rmcp::model::Tool, open: bool) -> String {
         .and_then(Value::as_object)
         .filter(|p| !p.is_empty());
     let Some(props) = props else {
-        let _ = write!(
-            s,
-            "<p class=\"muted\">{}</p></details>",
-            t("No parameters.")
-        );
+        let _ = write!(s, "<p class=\"muted\">{}</p>", t("No parameters."));
+        s.push_str(&examples(entry, Some(&tool.name)));
+        s.push_str("</details>");
         return s;
     };
     s.push_str(&format!(
@@ -350,7 +371,49 @@ fn mcp_entry(tool: &rmcp::model::Tool, open: bool) -> String {
             paragraphs(help).join("<br>")
         );
     }
-    s.push_str("</tbody></table></details>");
+    s.push_str("</tbody></table>");
+    s.push_str(&examples(entry, Some(&tool.name)));
+    s.push_str("</details>");
+    s
+}
+
+/// The summary in the page's language: the definition's in English, the
+/// table's (`usage.rs`) in Portuguese.
+fn summary_in_lang(entry: Option<&Entry>, en: &str) -> String {
+    match (i18n::lang(), entry) {
+        (Lang::Pt, Some(e)) => esc_code(e.pt),
+        _ => en.to_owned(),
+    }
+}
+
+/// The examples of a command or tool (`usage.rs`, #116): the code, then
+/// what it does in the page's language. A tool's arguments are shown as the
+/// call: `create_item {"title": ...}`.
+fn examples(entry: Option<&Entry>, tool: Option<&str>) -> String {
+    let Some(e) = entry.filter(|e| !e.examples.is_empty()) else {
+        return String::new();
+    };
+    let mut s = format!(
+        "<p class=\"ex-title\">{}</p><dl class=\"examples\">",
+        t("Examples")
+    );
+    for x in e.examples {
+        let code = match tool {
+            Some(name) => format!("{name} {}", x.code),
+            None => x.code.to_owned(),
+        };
+        let what = match i18n::lang() {
+            Lang::En => x.en,
+            Lang::Pt => x.pt,
+        };
+        let _ = write!(
+            s,
+            "<dt><code>{}</code></dt><dd>{}</dd>",
+            esc(&code),
+            esc_code(what)
+        );
+    }
+    s.push_str("</dl>");
     s
 }
 
@@ -486,6 +549,37 @@ mod tests {
         assert!(body.contains("<td><code>tags</code></td><td>array of string</td>"));
         assert!(!body.contains("<details class=\"cmd\" id=\"cli-add\" open>"));
         assert!(page("/docs?open=1").contains("<details class=\"cmd\" id=\"cli-add\" open>"));
+    }
+
+    #[test]
+    fn examples_and_portuguese_summaries() {
+        let en = page("/docs");
+        // A command's examples, with what each does (#116).
+        assert!(en.contains(
+            "<dt><code>nomd link 3 blocks 5</code></dt>\
+             <dd>5 leaves the to-do list until 3 is done.</dd>"
+        ));
+        // A tool's, as the call.
+        assert!(en.contains(
+            "<code>set_status {&quot;id&quot;: 12, &quot;status&quot;: &quot;done&quot;}</code>"
+        ));
+        assert!(!en.contains("are in English, as the binary defines them"));
+
+        // In Portuguese (#115): the summary and the examples translated,
+        // the details in English, and a note that says so.
+        let s = Store::open_in_memory(Actor::default()).unwrap();
+        let pt = route(&s, "/pt/docs", &Query::parse("")).body;
+        assert!(
+            pt.contains("os detalhes e os argumentos estão em inglês"),
+            "{pt}"
+        );
+        assert!(pt.contains("<code>nomd link</code> <span class=\"sum\">Liga dois itens</span>"));
+        assert!(pt.contains("<dd>O 5 sai da lista A Fazer até o 3 terminar.</dd>"));
+        assert!(pt.contains("<span class=\"sum\">Move um item para open"));
+        assert!(
+            pt.contains("Words are matched by stem"),
+            "details stay in English"
+        );
     }
 
     #[test]

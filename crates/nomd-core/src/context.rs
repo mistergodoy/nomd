@@ -4,10 +4,18 @@
 //!
 //! # Start of a session (`Store::context_start`, `START_BUDGET`)
 //!
-//! In this order: the usage guide (`GUIDE`), the project brief, the
-//! `always` rules, the pending handoffs (newest first), one line per other
+//! In this order: the usage guide (`GUIDE`), the current time, local and
+//! UTC (`Store::now_line`, #119), the project brief, the
+//! `always` rules, the pending handoffs (newest first, each with its age),
+//! one line per other
 //! open session without a handoff, then one title line per item in
-//! progress, waiting on something outside (`blocked`) and to do. The to-do
+//! progress, waiting on something outside (`blocked`) and to do. The first
+//! two say since when and how long (`since 2026-12-06, 2 days`, from the
+//! last status change); the to-do list ends with one line for the items
+//! waiting on another item, which the list leaves out (#120:
+//! `Store::waiting_on_items`). Dates cost a few tokens a line, so the
+//! to-do lines and the per-prompt items go without, except decisions and
+//! notes, which say when they were recorded. The to-do
 //! list brings at least `START_TODO_MIN` items (every P0/P1 one if there
 //! are more), most urgent first, then oldest (the order of `Store::todo`),
 //! under a heading that says how many of how many (#95); `nomd web` shows
@@ -794,6 +802,8 @@ session handoffs. Use the nomd MCP tools; without them the `nomd` CLI does the s
 (`nomd --help`).
 - Start from what this context gives (or `todo`). `search` before creating an item: no duplicates.
 - This context fits a budget of 2500 tokens.
+- `show` an item for its body, dates and history: each change with when, branch, session, and \
+the value before and after.
 - `claim` an item before working on it and move it with `set_status` (`blocked` needs a \
 reason; one item waiting on another is a `blocks` link).
 - Record decisions, bugs, debts and notes as items as soon as they come up, tagged with one to \
@@ -810,9 +820,21 @@ const RESUME_PREAMBLE: &str = "nomd: new in the project database since this conv
 
 const PROMPT_PREAMBLE: &str = "nomd: from the project database, relevant to this message:";
 
-/// Item line plus its body, shortened.
+/// A title line of the start of a session, with the item it is about
+/// (`None` for a line about several, as the one of what waits on another).
+type TitleLine = (Option<Target>, String);
+
+/// Item line plus its body, shortened. A decision or a note says when it
+/// was recorded (#119): the agent can tell an old one from a new one.
 fn item_block(i: &Item) -> String {
     let mut out = render::item_line(i);
+    if matches!(i.kind, Kind::Decision | Kind::Note) {
+        let _ = write!(
+            out,
+            "  (recorded {})",
+            &i.created_at[..i.created_at.len().min(10)]
+        );
+    }
     if let Some(body) = i.body.as_deref().map(str::trim).filter(|b| !b.is_empty()) {
         let short: String = body.chars().take(BODY_CHARS).collect();
         let cut = short.len() < body.len();
@@ -876,14 +898,22 @@ impl Store {
         Ok((todo, total))
     }
 
-    /// The title sections of the start of a session, with their headings:
-    /// in progress, waiting on something outside, and `start_todo`.
-    fn start_titles(&self) -> Result<Vec<(String, Vec<Item>)>> {
-        let by_status = |status: Status| {
+    /// The title sections of the start of a session, with their headings
+    /// and lines: in progress and waiting on something outside, each line
+    /// with how long it has been so (#119), then `start_todo`, then one line
+    /// for the items waiting on another item (#120).
+    fn start_titles(&self) -> Result<Vec<(String, Vec<TitleLine>)>> {
+        let by_status = |status: Status| -> Result<Vec<TitleLine>> {
             self.list_items(&ItemFilter {
                 statuses: vec![status],
                 ..ItemFilter::default()
+            })?
+            .iter()
+            .map(|i| {
+                let line = format!("{}  ({})", render::item_line(i), self.status_since(i)?);
+                Ok((Some(Target::Item(i.id)), line))
             })
+            .collect()
         };
         let (todo, total) = self.start_todo()?;
         let shown = todo.len();
@@ -895,6 +925,14 @@ impl Store {
                  call todo for the rest)"
             )
         };
+        let mut todo: Vec<TitleLine> = todo
+            .iter()
+            .map(|i| (Some(Target::Item(i.id)), render::item_line(i)))
+            .collect();
+        let waiting = render::waiting_line(&self.waiting_on_items()?);
+        if !waiting.is_empty() {
+            todo.push((None, waiting.trim_end().to_owned()));
+        }
         Ok(vec![
             (
                 "in progress (titles only: call show for an item's details)".into(),
@@ -906,6 +944,59 @@ impl Store {
             ),
             (heading, todo),
         ])
+    }
+
+    /// When the item got its current status, and how long ago:
+    /// `since 2026-12-06, 2 days` (#119). From its last status change not
+    /// reverted, else its creation.
+    fn status_since(&self, i: &Item) -> Result<String> {
+        let at: String = self.connection().query_row(
+            "SELECT COALESCE((SELECT at FROM events
+                               WHERE target_type = 'item' AND target_id = ?1
+                                 AND field = 'status' AND reverted_at IS NULL
+                               ORDER BY id DESC LIMIT 1), ?2)",
+            params![i.id.to_string(), i.created_at],
+            |r| r.get(0),
+        )?;
+        Ok(format!(
+            "since {}, {}",
+            &at[..at.len().min(10)],
+            self.age(&at)?
+        ))
+    }
+
+    /// How long ago a stored time was, coarse: `under an hour`, `5 hours`,
+    /// `1 day`, `12 days`.
+    pub fn age(&self, at: &str) -> Result<String> {
+        let hours: f64 = self
+            .connection()
+            .query_row(
+                "SELECT (julianday('now') - julianday(?1)) * 24",
+                [at],
+                |r| r.get::<_, Option<f64>>(0),
+            )?
+            .unwrap_or(0.0);
+        Ok(match hours {
+            h if h < 1.0 => "under an hour".to_owned(),
+            h if h < 2.0 => "1 hour".to_owned(),
+            h if h < 24.0 => format!("{} hours", h as i64),
+            h if h < 48.0 => "1 day".to_owned(),
+            h => format!("{} days", (h / 24.0) as i64),
+        })
+    }
+
+    /// The current time, local and UTC, for the start of a session (#119):
+    /// the agent's host gives the date at most, and stored times are UTC.
+    pub fn now_line(&self) -> Result<String> {
+        let (local, utc): (String, String) = self.connection().query_row(
+            "SELECT strftime('%Y-%m-%d %H:%M', 'now', 'localtime'),
+                    strftime('%Y-%m-%dT%H:%MZ', 'now')",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(format!(
+            "now: {local} local time ({utc}); the times below are UTC"
+        ))
     }
 
     /// Context for the start of a session (SessionStart hook).
@@ -940,15 +1031,20 @@ impl Store {
         };
         let reserve = titles
             .iter()
-            .map(|(heading, items)| {
+            .map(|(heading, lines)| {
                 counter.tokens(&format!("## {heading}\n"))
-                    + items
+                    + lines
                         .iter()
-                        .map(|i| counter.tokens(&render::item_line(i)))
+                        .map(|(_, line)| counter.tokens(line))
                         .sum::<usize>()
             })
             .sum::<usize>()
             .min(budget * START_TITLES_MAX / 100);
+
+        // The time, first: the handoffs and items below are dated in UTC.
+        if full {
+            b.push_text(&self.now_line()?, "now");
+        }
 
         // Not recorded: it is the same every session (like the guide).
         if full && let Some(brief) = self.brief()? {
@@ -978,7 +1074,7 @@ impl Store {
                 continue;
             }
             if !b.push(
-                &render::handoff(&s),
+                &render::handoff_aged(&s, Some(&self.age(&s.started_at)?)),
                 t,
                 ALWAYS_RULE,
                 &BTreeSet::from([Signal::Handoff]),
@@ -1010,10 +1106,14 @@ impl Store {
         // (`reserve`) comes on top of what is used, if the budget is short.
         b.budget = b.budget.max(b.used + reserve);
         let mut rest = 0;
-        for (heading, items) in &titles {
+        for (heading, lines) in &titles {
             b.section(heading.clone());
-            for i in items {
-                if !b.push_title(&render::item_line(i), Target::Item(i.id)) {
+            for (target, line) in lines {
+                let added = match target {
+                    Some(t) => b.push_title(line, *t),
+                    None => b.push_text(line, "waiting"),
+                };
+                if !added {
                     rest += 1;
                 }
             }

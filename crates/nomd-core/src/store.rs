@@ -9,7 +9,7 @@ use rusqlite::{Connection, OptionalExtension, Row, ToSql, TransactionBehavior, p
 
 use crate::model::{
     Event, Item, ItemDetail, ItemFilter, ItemPatch, LinkInfo, LinkKind, NewItem, RefKind, Rule,
-    SearchHit, Session, Status,
+    SearchHit, Session, Status, Waiting,
 };
 use crate::search::{fts_query, search_text};
 use crate::{Error, Result, db};
@@ -677,6 +677,53 @@ impl Store {
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map([], item_from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The open tasks, debts and bugs left out of [`Store::todo`] because
+    /// they wait on another item: an open blocker or an open child (#120).
+    /// Most urgent first, then oldest, like the to-do list. Items in
+    /// progress are left out: they are listed as such everywhere.
+    pub fn waiting_on_items(&self) -> Result<Vec<Waiting>> {
+        let sql = format!(
+            "SELECT {ITEM_COLUMNS} FROM items i
+              WHERE i.kind IN ('task','debt','bug')
+                AND i.status = 'open'
+                AND i.archived = 0
+                AND i.id NOT IN (SELECT id FROM todo)
+             {ORDER}"
+        );
+        let items = {
+            let mut stmt = self.conn.prepare(&sql)?;
+            stmt.query_map([], item_from_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let ids = |sql: &str, id: i64| -> Result<Vec<i64>> {
+            let mut stmt = self.conn.prepare_cached(sql)?;
+            Ok(stmt
+                .query_map([id], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        };
+        items
+            .into_iter()
+            .map(|item| {
+                Ok(Waiting {
+                    blockers: ids(
+                        "SELECT b.id FROM links l JOIN items b ON b.id = l.src_id
+                          WHERE l.dst_id = ?1 AND l.kind = 'blocks'
+                            AND b.status NOT IN ('done','discarded')
+                          ORDER BY b.id",
+                        item.id,
+                    )?,
+                    children: ids(
+                        "SELECT id FROM items
+                          WHERE parent_id = ?1 AND status NOT IN ('done','discarded')
+                          ORDER BY id",
+                        item.id,
+                    )?,
+                    item,
+                })
+            })
+            .collect()
     }
 
     pub fn show(&self, id: i64) -> Result<ItemDetail> {

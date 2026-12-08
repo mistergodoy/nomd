@@ -1,7 +1,8 @@
 # nomd-core
 
-The library behind [nomd](https://crates.io/crates/nomd): work tracking for AI
-coding agents in SQLite instead of markdown files.
+The library behind [nomd](https://crates.io/crates/nomd), a context manager
+for AI coding agents: the project's memory in SQLite instead of markdown
+files, and the selection of what each message needs.
 
 It holds the schema and migrations, the single write path (one `BEGIN
 IMMEDIATE` transaction per operation, with an append-only event log), search

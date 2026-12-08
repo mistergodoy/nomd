@@ -215,6 +215,17 @@ pub struct ItemDetail {
     pub events: Vec<Event>,
 }
 
+/// A task, debt or bug that would be in the to-do list but waits on other
+/// items (#120): open `blocks` sources, or open children.
+#[derive(Debug, Clone)]
+pub struct Waiting {
+    pub item: Item,
+    /// Open items that block it (`src blocks item`).
+    pub blockers: Vec<i64>,
+    /// Its open children.
+    pub children: Vec<i64>,
+}
+
 /// Replaces CLAUDE.md: a standing instruction for the agent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rule {

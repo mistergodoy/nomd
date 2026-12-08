@@ -8,8 +8,9 @@
 //! English up in [`pt`]. The language is set per request in a thread-local,
 //! since each request is answered by one thread from start to end. What
 //! comes from the binary or the database stays as it is: item titles and
-//! bodies, rules, handoffs, the usage guide and the command help on the
-//! Docs page (written in English with the CLI and MCP).
+//! bodies, rules, handoffs, the usage guide and the details of the command
+//! help on the Docs page (written in English with the CLI and MCP; the
+//! summaries and examples there come translated from `usage.rs`).
 //!
 //! In tests, a text missing from [`pt`] is remembered (`missing`), and the
 //! test of the Portuguese pages fails on any; another test reads the
@@ -113,6 +114,9 @@ pub fn pt(en: &str) -> Option<&'static str> {
         "Search items" => "Buscar itens",
         "Item views" => "Visões dos itens",
         "read-only" => "só leitura",
+        "Waiting on another item" => "Esperando outro item",
+        "{} waiting on another item →" => "{} esperando outro item →",
+        "context manager for AI coding agents" => "gerenciador de contexto para agentes de IA",
 
         // Kinds, statuses, outcomes, links.
         "task" => "tarefa",
@@ -264,6 +268,8 @@ pub fn pt(en: &str) -> Option<&'static str> {
         "project brief" => "brief do projeto",
         "open session" => "sessão aberta",
         "index line" => "linha do índice",
+        "current time" => "hora atual",
+        "waiting line" => "linha dos que esperam outro item",
         "nomd verify" => "nomd verify",
         "Stop hook request" => "pedido do hook Stop",
         "MCP server instructions" => "instruções do servidor MCP",
@@ -333,6 +339,11 @@ pub fn pt(en: &str) -> Option<&'static str> {
         "Updated" => "Atualizado",
         "waiting on: {}" => "esperando: {}",
         "claimed by {}" => "pego por {}",
+        "waits on {}" => "espera {}",
+        "open children: {}" => "filhos abertos: {}",
+        "{} item(s) that will come into the list when what holds them is done: an open blocker (a blocks link) or an open child." => {
+            "{} item(ns) que entram na lista quando o que os segura terminar: um bloqueador aberto (link blocks) ou um filho aberto."
+        }
         "archived" => "arquivado",
         "permanent" => "permanente",
 
@@ -377,6 +388,12 @@ pub fn pt(en: &str) -> Option<&'static str> {
         }
         "Subcommands:" => "Subcomandos:",
         "No arguments." => "Sem argumentos.",
+        "Examples" => "Exemplos",
+        "The summary and the examples of each command are translated; \
+         its details and arguments are in English, as the binary defines them." => {
+            "O resumo e os exemplos de cada comando estão traduzidos; \
+         os detalhes e os argumentos estão em inglês, como o binário os define."
+        }
         "No parameters." => "Sem parâmetros.",
         "Argument" => "Argumento",
         "Parameter" => "Parâmetro",

@@ -5,7 +5,7 @@
 use std::fmt::Write as _;
 use std::sync::OnceLock;
 
-use crate::model::{Item, ItemDetail, Rule, Session};
+use crate::model::{Item, ItemDetail, Rule, Session, Waiting};
 
 static TIME_FORMAT: OnceLock<fn(&str) -> String> = OnceLock::new();
 
@@ -39,6 +39,40 @@ pub fn item_line(i: &Item) -> String {
     line
 }
 
+/// What an item waits on, for a title line: `waits on #3, #4; open child #9`.
+pub fn waits_on(w: &Waiting) -> String {
+    let ids = |v: &[i64]| {
+        v.iter()
+            .map(|i| format!("#{i}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut parts = Vec::new();
+    if !w.blockers.is_empty() {
+        parts.push(format!("waits on {}", ids(&w.blockers)));
+    }
+    match w.children.len() {
+        0 => {}
+        1 => parts.push(format!("open child {}", ids(&w.children))),
+        _ => parts.push(format!("open children {}", ids(&w.children))),
+    }
+    parts.join("; ")
+}
+
+/// One line for the items waiting on another item, after the to-do list:
+/// `waiting on another item: #111 (waits on #109, #110), #113 (waits on #112)`.
+/// Empty when there are none.
+pub fn waiting_line(waiting: &[Waiting]) -> String {
+    if waiting.is_empty() {
+        return String::new();
+    }
+    let list: Vec<String> = waiting
+        .iter()
+        .map(|w| format!("#{} ({})", w.item.id, waits_on(w)))
+        .collect();
+    format!("waiting on another item: {}\n", list.join(", "))
+}
+
 pub fn item_list(items: &[Item]) -> String {
     if items.is_empty() {
         return "(nothing)\n".to_owned();
@@ -46,7 +80,20 @@ pub fn item_list(items: &[Item]) -> String {
     items.iter().map(|i| item_line(i) + "\n").collect()
 }
 
+/// Longest value of a field change `detail` shows in the history, unless
+/// asked for the full history: an edited body would otherwise come twice,
+/// before and after, at every edit (#118).
+pub const HISTORY_VALUE_MAX: usize = 160;
+
+/// The whole item, its history with long values cut ([`HISTORY_VALUE_MAX`]).
 pub fn detail(d: &ItemDetail) -> String {
+    detail_with(d, false)
+}
+
+/// The whole item; `full_history` shows every value of the history whole.
+/// Each change says when (UTC, or local time in the CLI), on which branch
+/// and by which session (`s12`).
+pub fn detail_with(d: &ItemDetail, full_history: bool) -> String {
     let i = &d.item;
     let mut out = String::new();
     let _ = writeln!(out, "#{} {}", i.id, i.title);
@@ -115,13 +162,28 @@ pub fn detail(d: &ItemDetail) -> String {
         }
     }
     let _ = writeln!(out, "\nhistory:");
+    let mut cut = false;
     for e in &d.events {
+        let mut value = |v: Option<&str>| {
+            let v = v.unwrap_or("-");
+            match v.char_indices().nth(HISTORY_VALUE_MAX) {
+                Some((end, _)) if !full_history => {
+                    cut = true;
+                    format!(
+                        "{}… ({} characters)",
+                        v[..end].replace('\n', " "),
+                        v.chars().count()
+                    )
+                }
+                _ => v.to_owned(),
+            }
+        };
         let what = match (&e.field, e.target_type.as_str()) {
-            (Some(f), _) => format!(
-                "{f}: {} -> {}",
-                e.old_value.as_deref().unwrap_or("-"),
-                e.new_value.as_deref().unwrap_or("-")
-            ),
+            (Some(f), _) => {
+                let old = value(e.old_value.as_deref());
+                let new = value(e.new_value.as_deref());
+                format!("{f}: {old} -> {new}")
+            }
             (None, "item") => e.action.clone(),
             (None, t) => format!("{} {t} {}", e.action, e.target_id),
         };
@@ -130,7 +192,14 @@ pub fn detail(d: &ItemDetail) -> String {
             .as_deref()
             .map(|b| format!(" [{b}]"))
             .unwrap_or_default();
-        let _ = writeln!(out, "  {}{branch}  {what}", time(&e.at));
+        let session = e.session_id.map(|s| format!(" s{s}")).unwrap_or_default();
+        let _ = writeln!(out, "  {}{branch}{session}  {what}", time(&e.at));
+    }
+    if cut {
+        let _ = writeln!(
+            out,
+            "  (values over {HISTORY_VALUE_MAX} characters cut: ask for the full history to see them whole)"
+        );
     }
     out
 }
@@ -160,7 +229,14 @@ pub fn rule_list(rules: &[Rule]) -> String {
 
 /// The handoff left by a session: summary and next step.
 pub fn handoff(s: &Session) -> String {
+    handoff_aged(s, None)
+}
+
+/// The handoff with how long ago the session started (`2 days`), when
+/// known (#119): `session 20 (2026-12-07T22:59:24Z, 2 days ago on main)`.
+pub fn handoff_aged(s: &Session, age: Option<&str>) -> String {
     let mut out = String::new();
+    let age = age.map(|a| format!(", {a} ago")).unwrap_or_default();
     let branch = s
         .branch
         .as_deref()
@@ -168,7 +244,7 @@ pub fn handoff(s: &Session) -> String {
         .unwrap_or_default();
     let _ = writeln!(
         out,
-        "session {} ({}{branch}{})",
+        "session {} ({}{age}{branch}{})",
         s.id,
         time(&s.started_at),
         handoff_source(s)

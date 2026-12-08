@@ -3,11 +3,11 @@
 //!
 //! | Page | Stands for | Content |
 //! |---|---|---|
-//! | `/` (Start) | what was read at start | the usage guide built into the binary, brief, `always` rules, pending handoffs, open sessions, items in progress with body, items blocked from outside, the to-do list |
+//! | `/` (Start) | what was read at start | the usage guide built into the binary, brief, `always` rules, pending handoffs, open sessions, items in progress with body, items blocked from outside, the to-do list and how many wait on another item |
 //! | `/rules` | AGENTS.md / CLAUDE.md | rules grouped: always, `project`/`global`, by path; inactive ones marked |
 //! | `/handoff` | HANDOFF.md | pending handoffs (automatic ones marked), open sessions with their draft, taken-over ones; filter by branch |
 //! | `/items` | the rest | every item, filtered |
-//! | `/todo` | TODO.md | the `todo` view |
+//! | `/todo` | TODO.md | the `todo` view, then what waits on another item (an open blocker or child) with what holds it (#120) |
 //! | `/items?kind=…` | decisions, debts, notes… | the list filtered by kind |
 //! | `/item/N` | — | the whole item and its event history (newest first; reverted ones struck through) |
 //! | `/topics` | — | topics with description, aliases and counts by status |
@@ -549,6 +549,15 @@ fn start(store: &Store) -> Res {
             tf("All {} to-do items →", &[&total])
         );
     }
+    // The line the start of a session ends its to-do list with (#120).
+    let waiting = store.waiting_on_items()?;
+    if !waiting.is_empty() {
+        let _ = write!(
+            c,
+            "<p class=\"more\"><a href=\"/todo#waiting\">{}</a></p>",
+            tf("{} waiting on another item →", &[&waiting.len()])
+        );
+    }
     c.push_str("</section>");
 
     Ok(layout(
@@ -712,6 +721,44 @@ fn todo(store: &Store) -> Res {
         tf("{} item(s)", &[&todo.len()])
     );
     c.push_str(&item_table(&todo.iter().collect::<Vec<_>>(), &tags, false));
+
+    // What would be here but waits on another item (#120): listed with
+    // what holds it, so it is not invisible everywhere.
+    let waiting = store.waiting_on_items()?;
+    if !waiting.is_empty() {
+        let link = |ids: &[i64]| {
+            ids.iter()
+                .map(|i| format!("<a href=\"/item/{i}\">#{i}</a>"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let notes: BTreeMap<i64, String> = waiting
+            .iter()
+            .map(|w| {
+                let mut parts = Vec::new();
+                if !w.blockers.is_empty() {
+                    parts.push(tf("waits on {}", &[&link(&w.blockers)]));
+                }
+                if !w.children.is_empty() {
+                    parts.push(tf("open children: {}", &[&link(&w.children)]));
+                }
+                (w.item.id, parts.join(" · "))
+            })
+            .collect();
+        let items: Vec<&Item> = waiting.iter().map(|w| &w.item).collect();
+        let _ = write!(
+            c,
+            "<h2 id=\"waiting\">{}</h2><p class=\"note\">{}</p>",
+            t("Waiting on another item"),
+            tf(
+                "{} item(s) that will come into the list when what holds them is done: \
+                 an open blocker (a blocks link) or an open child.",
+                &[&waiting.len()]
+            )
+        );
+        c.push_str(&item_table_noted(&items, &tags, false, &notes));
+    }
+
     Ok(layout(
         store,
         t("TODO"),
@@ -1552,6 +1599,8 @@ fn piece_label(piece: &str) -> &'static str {
         "project" => t("project brief"),
         "open session" => t("open session"),
         "index" => t("index line"),
+        "now" => t("current time"),
+        "waiting" => t("waiting line"),
         "note" => t("note"),
         "verify" => t("nomd verify"),
         "stop" => t("Stop hook request"),
@@ -1651,7 +1700,8 @@ fn layout(store: &Store, title: &str, nav: &str, intro: &str, content: &str) -> 
     let db = store.connection().path().unwrap_or("(in memory)");
     let _ = write!(
         out,
-        "</main><footer>nomd web · {} · {}</footer></body></html>",
+        "</main><footer>nomd web · {} · {} · {}</footer></body></html>",
+        t("context manager for AI coding agents"),
         t("read-only"),
         esc(db)
     );
@@ -1679,6 +1729,16 @@ fn layout(store: &Store, title: &str, nav: &str, intro: &str, content: &str) -> 
 const LANG_LINK: &str = "<!--lang-->";
 
 fn item_table(items: &[&Item], tags: &BTreeMap<i64, Vec<String>>, with_branch: bool) -> String {
+    item_table_noted(items, tags, with_branch, &BTreeMap::new())
+}
+
+/// [`item_table`] with a note (HTML) under some titles, by item id.
+fn item_table_noted(
+    items: &[&Item],
+    tags: &BTreeMap<i64, Vec<String>>,
+    with_branch: bool,
+    notes: &BTreeMap<i64, String>,
+) -> String {
     if items.is_empty() {
         return format!("<p class=\"empty\">{}</p>", t("Nothing here."));
     }
@@ -1716,6 +1776,9 @@ fn item_table(items: &[&Item], tags: &BTreeMap<i64, Vec<String>>, with_branch: b
                 "<div class=\"note\">{}</div>",
                 tf("waiting on: {}", &[&esc(r)])
             );
+        }
+        if let Some(n) = notes.get(&i.id) {
+            let _ = write!(out, "<div class=\"note\">{n}</div>");
         }
         if let Some(c) = &i.claimed_by {
             let _ = write!(
@@ -2463,6 +2526,7 @@ details summary{cursor:pointer;color:var(--muted)}
 details.cmd{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:.45rem .9rem;margin:.35rem 0}
 details.cmd>summary{color:var(--fg)}details.cmd>summary code{font-weight:600}details.cmd>summary .sum{color:var(--muted)}
 details.cmd[open]>summary{margin-bottom:.35rem}details.cmd p{margin:.4rem 0}details.cmd ul{margin:.25rem 0;padding-left:1.4rem}
+details.cmd .ex-title{font-weight:600;margin-bottom:.2rem}dl.examples{margin:.2rem 0 .5rem}dl.examples dt{margin-top:.35rem}dl.examples dd{margin:.1rem 0 0 1.2rem;color:var(--muted)}
 details.cmd:target{border-color:var(--accent)}details.cmd,h2[id]{scroll-margin-top:4.5rem}table.args{margin:.4rem 0}table.args td:first-child{white-space:nowrap}
 pre.sent{margin:.2rem 0 0;white-space:pre-wrap;overflow-wrap:anywhere;font:.8rem ui-monospace,Consolas,monospace;background:var(--soft);padding:.3rem .5rem;border-radius:4px}
 .error{color:#a11d1d}
@@ -2911,6 +2975,31 @@ mod tests {
         assert_eq!(ids(&get(&s, "/items?branch=main")), vec![1, 2]);
         assert_eq!(ids(&get(&s, "/items?branch=feat")), Vec::<i64>::new());
         assert_eq!(ids(&get(&s, "/items?sort=id&closed=1")), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn todo_lists_what_waits_on_another_item() {
+        let mut s = store();
+        let first = s
+            .create_item(NewItem::new(Kind::Task, "Test the subagents"))
+            .unwrap();
+        let after = s
+            .create_item(NewItem::new(Kind::Task, "Write it up"))
+            .unwrap();
+        s.link(first, nomd_core::LinkKind::Blocks, after).unwrap();
+        let p = get(&s, "/todo");
+        // Not in the list, but in its own section, with what holds it (#120).
+        let (list, waiting) = p.body.split_once("<h2 id=\"waiting\">").unwrap();
+        assert!(list.contains("Test the subagents"));
+        assert!(!list.contains("Write it up"));
+        assert!(waiting.starts_with("Waiting on another item</h2>"));
+        assert!(waiting.contains("Write it up"));
+        assert!(waiting.contains(&format!("waits on <a href=\"/item/{first}\">#{first}</a>")));
+        // The Start tab points at it.
+        assert!(get(&s, "/").body.contains("1 waiting on another item →"));
+        // In Portuguese too.
+        let pt = get(&s, "/pt/todo").body;
+        assert!(pt.contains("Esperando outro item"), "{pt}");
     }
 
     #[test]

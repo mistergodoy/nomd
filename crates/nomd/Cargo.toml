@@ -1,6 +1,6 @@
 [package]
 name = "nomd"
-description = "Replace markdown memory/handoff files with a database for AI coding agents"
+description = "Context manager for AI coding agents: project memory in SQLite instead of markdown, and what each message needs, within a token budget"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

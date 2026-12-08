@@ -95,12 +95,12 @@ fn start_brings_rules_handoff_and_work_in_progress_once() {
         )
         .unwrap();
     assert!(title_only);
+    // With how long it has been in progress (#119).
     assert!(
         text.starts_with(&format!("#{wip}"))
-            && text.ends_with(
-                "Hook installer
-"
-            )
+            && text.contains("Hook installer  (since 20")
+            && text.ends_with(", under an hour)\n"),
+        "{text}"
     );
 
     // A title line does not count as given: a message about the item
@@ -838,4 +838,52 @@ fn the_guide_states_the_start_budget() {
         GUIDE.contains(&format!("a budget of {START_BUDGET} tokens")),
         "{GUIDE}"
     );
+}
+
+#[test]
+fn start_tells_the_time_and_how_long_things_have_been_so() {
+    let mut s = store();
+    let wip = item(&mut s, Kind::Task, "Pilot for a month", None, &[]);
+    s.set_status(wip, Status::InProgress, None).unwrap();
+    // Put in progress two days ago (#119). Events are append-only: the
+    // trigger goes, in this test's database only.
+    s.connection()
+        .execute_batch(
+            "DROP TRIGGER events_append_only;
+             UPDATE events SET at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-50 hours')
+              WHERE field = 'status';",
+        )
+        .unwrap();
+    let blocker = item(&mut s, Kind::Task, "Test the subagents", None, &[]);
+    let after = item(&mut s, Kind::Task, "Write it up", None, &[]);
+    s.link(blocker, LinkKind::Blocks, after).unwrap();
+    let decision = item(&mut s, Kind::Decision, "Jev is the judge", None, &[]);
+    s.start_session(Some("old")).unwrap();
+    s.record_session("did a", "do b").unwrap();
+
+    s.start_session(Some("new")).unwrap();
+    let t = s
+        .context_start(START_BUDGET, &DEFAULT_COUNTER)
+        .unwrap()
+        .text;
+    // The time right after the guide, local and UTC.
+    assert!(t.contains(&format!("{GUIDE}\nnow: 20")), "{t}");
+    assert!(t.contains(" local time (20"), "{t}");
+    // How long the item has been in progress, and the handoff's age.
+    assert!(t.contains("Pilot for a month  (since 20"), "{t}");
+    assert!(t.contains(", 2 days)"), "{t}");
+    assert!(t.contains(", under an hour ago on main)"), "{t}");
+    // An item waiting on another one is not in the to-do list, but a line
+    // says it exists and what holds it (#120).
+    assert!(
+        t.contains(&format!(
+            "waiting on another item: #{after} (waits on #{blocker})"
+        )),
+        "{t}"
+    );
+    assert!(!t.contains("Write it up"), "{t}");
+
+    // A decision brought by a message says when it was recorded.
+    let p = prompt(&s, &format!("is #{decision} still right?"));
+    assert!(p.contains("Jev is the judge  (recorded 20"), "{p}");
 }

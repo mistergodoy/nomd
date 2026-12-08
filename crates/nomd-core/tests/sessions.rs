@@ -347,7 +347,13 @@ fn the_start_of_a_session_opens_with_the_guide_and_the_brief() {
         .context_start(START_BUDGET, &DEFAULT_COUNTER)
         .unwrap()
         .text;
-    assert_eq!(empty.trim_end(), GUIDE);
+    // Then the time (#119), and nothing else.
+    let now = empty.strip_prefix(&format!("{GUIDE}\n")).unwrap();
+    assert!(
+        now.starts_with("now: ") && now.ends_with("; the times below are UTC\n"),
+        "{now}"
+    );
+    assert_eq!(now.lines().count(), 1, "{now}");
     s.create_rule("project", "Answer in Portuguese", true)
         .unwrap();
     s.set_brief("A tracker for agents.").unwrap();

@@ -351,6 +351,10 @@ pub struct Search {
 pub struct Show {
     #[serde(alias = "item", alias = "item_id", deserialize_with = "flex::id")]
     id: i64,
+    /// Show every value of the history whole. By default a value over 160
+    /// characters (an edited body, before and after) is cut.
+    #[serde(default)]
+    full_history: bool,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -531,7 +535,7 @@ impl Nomd {
                     if s.handoff_given(h.id)? {
                         out.push_str(&format!("session {}: already in this conversation\n", h.id));
                     } else {
-                        out.push_str(&render::handoff(h));
+                        out.push_str(&render::handoff_aged(h, Some(&s.age(&h.started_at)?)));
                         read.push(h.id);
                     }
                 }
@@ -550,6 +554,7 @@ impl Nomd {
             }
             out.push_str("todo:\n");
             out.push_str(&render::item_list(&s.todo()?));
+            out.push_str(&render::waiting_line(&s.waiting_on_items()?));
             Ok(out)
         })
     }
@@ -583,10 +588,12 @@ impl Nomd {
         })
     }
 
-    #[tool(description = "Show one item in full: body, children, links, files, tags and history.")]
+    #[tool(
+        description = "Show one item in full: body, children, links, files, tags and history. The history says when each change was made (UTC), on which branch and by which session, with the value before and after: use it for when something changed, who changed it or what it was before."
+    )]
     fn show(&self, Parameters(p): Parameters<Show>) -> ToolResult {
         self.with(false, |s| {
-            let text = render::detail(&s.show(p.id)?);
+            let text = render::detail_with(&s.show(p.id)?, p.full_history);
             s.record_pull(p.id, "MCP show", &text)?;
             Ok(text)
         })

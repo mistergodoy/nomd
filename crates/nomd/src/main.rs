@@ -6,13 +6,14 @@ mod judge;
 mod mcp;
 mod relevance;
 mod summary;
+mod usage;
 mod web;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use nomd_core::{
     Actor, ItemFilter, Kind, LinkKind, NewItem, RefKind, Status, Store, git, location, render,
 };
@@ -21,7 +22,7 @@ use nomd_core::{
 #[command(
     name = "nomd",
     version,
-    about = "Work tracking for AI coding agents, in SQLite instead of markdown"
+    about = "Context manager for AI coding agents: project memory in SQLite, selected per message"
 )]
 struct Cli {
     /// Database file. Default: `<git-common-dir>/nomd/state.db`, or `.nomd/state.db` outside git.
@@ -89,7 +90,17 @@ enum Command {
     /// The to-do list: what can be done now (no open blocker, no open child).
     Todo,
     /// Show an item with its links, references, tags and history.
-    Show { id: i64 },
+    ///
+    /// The history lists every change: when, on which branch, by which
+    /// session (`s12`), and the value before and after. Values over 160
+    /// characters are cut unless `--full-history` is given.
+    Show {
+        id: i64,
+        /// Show every value of the history whole (an edited body, before
+        /// and after).
+        #[arg(long)]
+        full_history: bool,
+    },
     /// Add or remove an item's tags: `nomd tag 3 --add busca --remove decisao`.
     Tag {
         id: i64,
@@ -359,7 +370,9 @@ fn parse_distinct(s: &str) -> Result<(String, String), String> {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    // The derive's parser, with each command's examples in its --help.
+    let cli = Cli::from_arg_matches(&usage::with_examples(Cli::command()).get_matches())
+        .unwrap_or_else(|e| e.exit());
     // Humans read local time; the hooks and the MCP server keep UTC.
     if !matches!(cli.command, Command::Hook { .. } | Command::Mcp) {
         render::set_time_format(admin::local_time);
@@ -549,9 +562,13 @@ fn run(cli: Cli) -> Result<()> {
             };
             print!("{}", render::item_list(&store.list_items(&filter)?));
         }
-        Command::Todo => print!("{}", render::item_list(&store.todo()?)),
-        Command::Show { id } => {
-            let text = render::detail(&store.show(id)?);
+        Command::Todo => print!(
+            "{}{}",
+            render::item_list(&store.todo()?),
+            render::waiting_line(&store.waiting_on_items()?)
+        ),
+        Command::Show { id, full_history } => {
+            let text = render::detail_with(&store.show(id)?, full_history);
             print!("{text}");
             // Counts as a pull for the metrics, inside a session.
             store.record_pull(id, "nomd show", &text)?;

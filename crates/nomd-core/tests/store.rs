@@ -417,3 +417,36 @@ fn migrations_refuse_newer_schema_and_are_idempotent() {
         Err(Error::SchemaTooNew { .. })
     ));
 }
+
+#[test]
+fn show_cuts_long_values_of_the_history_unless_asked() {
+    use nomd_core::render::{HISTORY_VALUE_MAX, detail, detail_with};
+    let mut s = store();
+    let id = task(&mut s, "Edited twice");
+    let first = "first version ".repeat(20).trim_end().to_owned();
+    let second = "second version ".repeat(20).trim_end().to_owned();
+    for body in [&first, &second] {
+        s.update_item(
+            id,
+            ItemPatch {
+                body: Some(Some(body.clone())),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    let d = s.show(id).unwrap();
+    // By default (#118): the start of each value and its length, once a
+    // note says they were cut.
+    let short = detail(&d);
+    assert!(!short.contains(&first), "{short}");
+    assert!(short.contains(&format!("… ({} characters)", first.chars().count())));
+    assert!(short.contains(&format!("values over {HISTORY_VALUE_MAX} characters cut")));
+    // Asked for, the whole history.
+    let full = detail_with(&d, true);
+    assert!(
+        full.contains(&format!("body: {first} -> {second}")),
+        "{full}"
+    );
+    assert!(!full.contains("characters cut"), "{full}");
+}

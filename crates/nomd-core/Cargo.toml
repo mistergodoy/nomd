@@ -1,6 +1,6 @@
 [package]
 name = "nomd-core"
-description = "Core of nomd: SQLite-backed work tracking for AI coding agents"
+description = "Core of nomd, a context manager for AI coding agents: project memory in SQLite and per-message context selection"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

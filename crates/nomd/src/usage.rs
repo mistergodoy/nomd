@@ -1,0 +1,838 @@
+//! What the Docs page (`web/docs.rs`) and `--help` add to the binary's own
+//! definitions: for every command and MCP tool, its summary in Portuguese
+//! (#115) and examples of use in English and Portuguese (#116).
+//!
+//! The rest of each command's text (details, arguments) is read from the
+//! clap definition and the tool router, in English, and is not repeated
+//! here: a second copy of every help text would drift. The summary is the
+//! line one scans, and the examples are what shows how a command is used.
+//!
+//! The tests hold this table to the binary: every visible command and tool
+//! has an entry with a summary and at least one example (a command group
+//! only its summary), no entry names something that does not exist, every
+//! command example parses with the real clap definition, and every tool
+//! example is a JSON object with the tool's required parameters and no
+//! unknown one. A new command or tool without its entry fails the build's
+//! tests.
+
+/// One example: the code, and what it does in each language.
+pub struct Example {
+    /// A command line starting with `nomd`, or a tool's JSON arguments.
+    pub code: &'static str,
+    pub en: &'static str,
+    pub pt: &'static str,
+}
+
+/// One command (by path, `rule add`) or tool (by name).
+pub struct Entry {
+    pub name: &'static str,
+    /// The summary in Portuguese; the English one is the definition's.
+    pub pt: &'static str,
+    pub examples: &'static [Example],
+}
+
+const fn ex(code: &'static str, en: &'static str, pt: &'static str) -> Example {
+    Example { code, en, pt }
+}
+
+/// The commands of the command line, by path.
+pub const CLI: &[Entry] = &[
+    Entry {
+        name: "init",
+        pt: "Cria o banco (compartilhado por todas as worktrees do repositório)",
+        examples: &[
+            ex(
+                "nomd init --hooks",
+                "Database plus the Claude Code hooks and the /handoff skill in this worktree.",
+                "O banco, mais os hooks do Claude Code e a skill /handoff nesta worktree.",
+            ),
+            ex(
+                "nomd init",
+                "Only the database, for use from the CLI or the MCP server.",
+                "Só o banco, para usar pela CLI ou pelo servidor MCP.",
+            ),
+        ],
+    },
+    Entry {
+        name: "add",
+        pt: "Cria um item",
+        examples: &[
+            ex(
+                r#"nomd add "Retry the upload on 503" -k bug -p 1 --file src/upload.rs"#,
+                "A P1 bug about a file: a message that names the file brings it.",
+                "Um bug P1 sobre um arquivo: uma mensagem que cita o arquivo traz o item.",
+            ),
+            ex(
+                r#"nomd add "Uploads go through a queue" -k decision --body "Why: ..." --tag upload"#,
+                "A decision with its reason and a topic.",
+                "Uma decisão com o motivo e um assunto.",
+            ),
+        ],
+    },
+    Entry {
+        name: "ls",
+        pt: "Lista itens (padrão: não fechados, não arquivados)",
+        examples: &[
+            ex(
+                "nomd ls -k decision",
+                "The open decisions.",
+                "As decisões em aberto.",
+            ),
+            ex(
+                "nomd ls -s blocked --tag upload",
+                "What waits on something outside, about one topic.",
+                "O que espera algo de fora, num assunto.",
+            ),
+        ],
+    },
+    Entry {
+        name: "todo",
+        pt: "A lista A Fazer: o que dá para fazer agora (sem bloqueador aberto, sem filho aberto)",
+        examples: &[ex(
+            "nomd todo",
+            "Most urgent first, then oldest; a last line lists what waits on another item.",
+            "Mais urgente primeiro, depois mais antigo; uma última linha lista o que espera outro item.",
+        )],
+    },
+    Entry {
+        name: "show",
+        pt: "Mostra um item com links, referências, assuntos e histórico",
+        examples: &[
+            ex(
+                "nomd show 12",
+                "The whole item, with every change: when, branch, session, before and after.",
+                "O item inteiro, com cada mudança: quando, branch, sessão, antes e depois.",
+            ),
+            ex(
+                "nomd show 12 --full-history",
+                "The same, with long values of the history (an edited body) whole.",
+                "O mesmo, com os valores longos do histórico (um corpo editado) inteiros.",
+            ),
+        ],
+    },
+    Entry {
+        name: "tag",
+        pt: "Põe ou tira assuntos de um item",
+        examples: &[ex(
+            "nomd tag 3 --add busca --remove decisao",
+            "Retags item 3.",
+            "Troca os assuntos do item 3.",
+        )],
+    },
+    Entry {
+        name: "status",
+        pt: "Muda o status de um item",
+        examples: &[
+            ex(
+                "nomd status 12 in_progress",
+                "Start on item 12.",
+                "Começa o item 12.",
+            ),
+            ex(
+                r#"nomd status 12 blocked --reason "the vendor's API key""#,
+                "Waiting on something outside the tracker: the reason is required.",
+                "Esperando algo de fora: o motivo é obrigatório.",
+            ),
+        ],
+    },
+    Entry {
+        name: "link",
+        pt: "Liga dois itens",
+        examples: &[
+            ex(
+                "nomd link 3 blocks 5",
+                "5 leaves the to-do list until 3 is done.",
+                "O 5 sai da lista A Fazer até o 3 terminar.",
+            ),
+            ex(
+                "nomd link 7 related 2",
+                "A related item: claiming one lists the other's decisions and notes.",
+                "Um item relacionado: o claim de um lista as decisões e notas do outro.",
+            ),
+        ],
+    },
+    Entry {
+        name: "unlink",
+        pt: "Remove um link",
+        examples: &[ex(
+            "nomd unlink 3 blocks 5",
+            "5 no longer waits on 3.",
+            "O 5 deixa de esperar o 3.",
+        )],
+    },
+    Entry {
+        name: "reindex",
+        pt: "Reconstrói o índice de busca (normalmente é automático)",
+        examples: &[ex(
+            "nomd reindex",
+            "After editing the database by hand in another SQLite tool.",
+            "Depois de editar o banco à mão em outra ferramenta SQLite.",
+        )],
+    },
+    Entry {
+        name: "search",
+        pt: "Busca de texto nos títulos e corpos",
+        examples: &[
+            ex(
+                "nomd search upload retries",
+                "Accents and plurals don't matter; closed items come too.",
+                "Acentos e plurais não importam; itens fechados também vêm.",
+            ),
+            ex(
+                r#"nomd search "relevance judge" --tag contexto -l 5"#,
+                "A phrase, in order, within one topic.",
+                "Uma frase, na ordem, dentro de um assunto.",
+            ),
+        ],
+    },
+    Entry {
+        name: "rule",
+        pt: "Regras para o agente (o que o CLAUDE.md guardava)",
+        examples: &[],
+    },
+    Entry {
+        name: "rule add",
+        pt: "Cria uma regra",
+        examples: &[
+            ex(
+                r#"nomd rule add "Run cargo test before every commit" --always"#,
+                "Goes into the start of every session.",
+                "Entra no início de toda sessão.",
+            ),
+            ex(
+                r#"nomd rule add "Parsers never panic" -s "src/parser/**""#,
+                "Comes when a message or the diff touches those paths.",
+                "Vem quando uma mensagem ou o diff toca esses caminhos.",
+            ),
+        ],
+    },
+    Entry {
+        name: "rule ls",
+        pt: "Lista as regras",
+        examples: &[ex(
+            "nomd rule ls --all",
+            "Deactivated ones included.",
+            "Com as desativadas.",
+        )],
+    },
+    Entry {
+        name: "rule off",
+        pt: "Desativa uma regra (regras nunca são apagadas)",
+        examples: &[ex("nomd rule off 4", "Rule R4 stops.", "A regra R4 para.")],
+    },
+    Entry {
+        name: "rule on",
+        pt: "Reativa uma regra",
+        examples: &[ex(
+            "nomd rule on 4",
+            "Rule R4 is back.",
+            "A regra R4 volta.",
+        )],
+    },
+    Entry {
+        name: "topic",
+        pt: "Os assuntos do projeto: os valores que as tags dos itens assumem",
+        examples: &[],
+    },
+    Entry {
+        name: "topic ls",
+        pt: "Lista os assuntos com descrição, sinônimos, contagem de itens e a versão que o `add` pede",
+        examples: &[ex(
+            "nomd topic ls",
+            "Read it before adding one: `add` asks for the version it prints.",
+            "Leia antes de criar um: o `add` pede a versão que ela mostra.",
+        )],
+    },
+    Entry {
+        name: "topic add",
+        pt: "Registra um assunto (recusado se for igual ou próximo de um existente)",
+        examples: &[ex(
+            r#"nomd topic add upload "Sending files: uploads, retries, multipart" --alias envio --seen 7"#,
+            "A new topic, after reading version 7 of the list.",
+            "Um assunto novo, depois de ler a versão 7 da lista.",
+        )],
+    },
+    Entry {
+        name: "topic update",
+        pt: "Muda a descrição ou os sinônimos de um assunto",
+        examples: &[ex(
+            "nomd topic update upload --alias uploads --seen 8",
+            "One more alias.",
+            "Mais um sinônimo.",
+        )],
+    },
+    Entry {
+        name: "topic merge",
+        pt: "Junta `from` em `into`: os itens passam, o nome vira sinônimo",
+        examples: &[ex(
+            "nomd topic merge envio upload",
+            "Items tagged envio move to upload.",
+            "Os itens com envio passam para upload.",
+        )],
+    },
+    Entry {
+        name: "handoff",
+        pt: "Mostra os handoffs pendentes; com --summary e --next, grava o desta sessão (o que a ferramenta MCP record_session faz), que assume os que ela recebeu",
+        examples: &[
+            ex(
+                "nomd handoff",
+                "Where the sessions stopped.",
+                "Onde as sessões pararam.",
+            ),
+            ex(
+                r#"nomd handoff --summary "Fixed #12; #14 half done" --next "Finish #14: the retry test""#,
+                "Records this session's handoff before /clear.",
+                "Grava o handoff desta sessão antes do /clear.",
+            ),
+            ex(
+                "nomd handoff --close 20",
+                "Session 20's next step was done or dropped.",
+                "O próximo passo da sessão 20 foi feito ou abandonado.",
+            ),
+        ],
+    },
+    Entry {
+        name: "brief",
+        pt: "Mostra o resumo do projeto (lido no início de toda sessão) ou o substitui",
+        examples: &[
+            ex("nomd brief", "Show it.", "Mostra o resumo."),
+            ex(
+                "nomd brief --file brief.txt",
+                "Replace it with a file's text.",
+                "Troca pelo texto de um arquivo.",
+            ),
+        ],
+    },
+    Entry {
+        name: "mcp",
+        pt: "Roda o servidor MCP no stdio (para `claude mcp add nomd -- nomd mcp`)",
+        examples: &[ex(
+            "nomd mcp",
+            "Started by Claude Code after `claude mcp add nomd -- nomd mcp`.",
+            "Iniciado pelo Claude Code depois de `claude mcp add nomd -- nomd mcp`.",
+        )],
+    },
+    Entry {
+        name: "context",
+        pt: "Mostra o contexto que os hooks injetariam (nada é gravado)",
+        examples: &[
+            ex(
+                "nomd context",
+                "What the start of a session gets.",
+                "O que o início de uma sessão recebe.",
+            ),
+            ex(
+                r#"nomd context --prompt "fix the upload retry" --judge compare"#,
+                "What a message would bring, and what Jev and Haiku each keep.",
+                "O que uma mensagem traria, e o que o Jev e o Haiku mantêm.",
+            ),
+            ex(
+                "nomd context --claim 12",
+                "The decisions and notes claiming #12 would list.",
+                "As decisões e notas que o claim do #12 listaria.",
+            ),
+        ],
+    },
+    Entry {
+        name: "release",
+        pt: "Solta o claim de um item (de quem quer que seja)",
+        examples: &[ex(
+            "nomd release 12",
+            "A session died holding #12.",
+            "Uma sessão morreu segurando o #12.",
+        )],
+    },
+    Entry {
+        name: "attach",
+        pt: "Anexa uma imagem (PNG, JPEG, GIF, WebP) a um item: copiada para files/ ao lado do banco. Cite no corpo como ![alt](nome); o `nomd web` mostra",
+        examples: &[ex(
+            "nomd attach 12 screen.png",
+            "The page shows it; the agent's context carries only the text.",
+            "A página mostra; o contexto do agente leva só o texto.",
+        )],
+    },
+    Entry {
+        name: "verify",
+        pt: "Confere integridade, invariantes e branches a resolver",
+        examples: &[
+            ex(
+                "nomd verify",
+                "Everything, reporting only.",
+                "Tudo, só relatando.",
+            ),
+            ex(
+                "nomd verify --fix",
+                "With the safe repairs.",
+                "Com os reparos seguros.",
+            ),
+        ],
+    },
+    Entry {
+        name: "branch",
+        pt: "Branches com escritas pendentes: listar, marcar como merged, descartar",
+        examples: &[],
+    },
+    Entry {
+        name: "branch ls",
+        pt: "As branches que o banco conhece e o que o repositório diz delas",
+        examples: &[ex(
+            "nomd branch ls",
+            "Each with its writes, and whether git says merged or gone.",
+            "Cada uma com suas escritas, e se o git diz merged ou sumida.",
+        )],
+    },
+    Entry {
+        name: "branch merged",
+        pt: "A branch foi incorporada: suas escritas ficam definitivas",
+        examples: &[ex(
+            "nomd branch merged feat-x",
+            "After a squash merge git cannot see.",
+            "Depois de um squash merge que o git não enxerga.",
+        )],
+    },
+    Entry {
+        name: "branch discard",
+        pt: "Desfaz o trabalho da branch (mostra o plano; --yes aplica)",
+        examples: &[
+            ex(
+                "nomd branch discard feat-x",
+                "Dry run: what would be reverted, kept, or conflicts.",
+                "Simulação: o que seria desfeito, mantido ou conflita.",
+            ),
+            ex("nomd branch discard feat-x --yes", "Do it.", "Aplica."),
+        ],
+    },
+    Entry {
+        name: "backup",
+        pt: "Cópia consistente do banco em backups/, ao lado dele",
+        examples: &[
+            ex("nomd backup", "A manual backup.", "Um backup manual."),
+            ex(
+                "nomd backup --list",
+                "The ones there are.",
+                "Os que existem.",
+            ),
+        ],
+    },
+    Entry {
+        name: "export",
+        pt: "O banco inteiro como texto determinístico (para ler e comparar)",
+        examples: &[ex(
+            "nomd export -o nomd.txt",
+            "Diff two of them to see what changed.",
+            "Compare dois para ver o que mudou.",
+        )],
+    },
+    Entry {
+        name: "import-md",
+        pt: "Importa arquivos no estilo TODO/HANDOFF/NOTES/CLAUDE.md (simulação por padrão)",
+        examples: &[
+            ex(
+                "nomd import-md .",
+                "What the project's markdown files would become.",
+                "No que os arquivos markdown do projeto virariam.",
+            ),
+            ex(
+                "nomd import-md TODO.md CLAUDE.md --apply",
+                "Import them (the files are never changed).",
+                "Importa (os arquivos nunca são alterados).",
+            ),
+        ],
+    },
+    Entry {
+        name: "stats",
+        pt: "Métricas de contexto por sessão: tokens injetados, acertos, ruído, faltas",
+        examples: &[
+            ex(
+                "nomd stats -l 5",
+                "The last 5 sessions.",
+                "As últimas 5 sessões.",
+            ),
+            ex(
+                "nomd stats --baseline CLAUDE.md TODO.md",
+                "Against what those files cost every session.",
+                "Contra o que esses arquivos custavam a cada sessão.",
+            ),
+        ],
+    },
+    Entry {
+        name: "web",
+        pt: "Página web local, só de leitura, sobre o banco (regras, handoff, A Fazer, itens com filtros, assuntos), em 127.0.0.1",
+        examples: &[ex(
+            "nomd web --port 7701",
+            "Open http://127.0.0.1:7701/ (in Portuguese under /pt/).",
+            "Abra http://127.0.0.1:7701/pt/ (em inglês sem o /pt/).",
+        )],
+    },
+];
+
+/// The MCP tools, by name; `code` is the arguments, in JSON.
+pub const MCP: &[Entry] = &[
+    Entry {
+        name: "create_item",
+        pt: "Cria um item: task, debt (dívida técnica), decision, note ou bug",
+        examples: &[ex(
+            r#"{"title": "Retry the upload on 503", "kind": "bug", "priority": 1, "files": ["src/upload.rs"], "tags": ["upload"]}"#,
+            "A P1 bug about a file, with a topic.",
+            "Um bug P1 sobre um arquivo, com um assunto.",
+        )],
+    },
+    Entry {
+        name: "update_item",
+        pt: "Muda campos de um item, acrescenta arquivos, põe ou tira assuntos",
+        examples: &[ex(
+            r#"{"id": 12, "priority": 0, "add_files": ["src/retry.rs"]}"#,
+            "Now P0, and about one more file.",
+            "Agora P0, e sobre mais um arquivo.",
+        )],
+    },
+    Entry {
+        name: "set_status",
+        pt: "Move um item para open, in_progress, blocked (com motivo), done ou discarded",
+        examples: &[
+            ex(r#"{"id": 12, "status": "done"}"#, "Finished.", "Terminado."),
+            ex(
+                r#"{"id": 12, "status": "blocked", "reason": "the vendor's API key"}"#,
+                "Waiting on something outside; another item is a blocks link instead.",
+                "Esperando algo de fora; outro item é um link blocks.",
+            ),
+        ],
+    },
+    Entry {
+        name: "link",
+        pt: "Liga dois itens (src blocks/related/supersedes/duplicates dst) ou remove o link",
+        examples: &[ex(
+            r#"{"src": 3, "kind": "blocks", "dst": 5}"#,
+            "5 leaves the to-do list until 3 is done.",
+            "O 5 sai da lista A Fazer até o 3 terminar.",
+        )],
+    },
+    Entry {
+        name: "claim",
+        pt: "Pega um item para esta sessão antes de trabalhar nele, ou o solta",
+        examples: &[ex(
+            r#"{"id": 12}"#,
+            "Answers with the decisions and notes the work needs, one title each.",
+            "Responde com as decisões e notas de que o trabalho precisa, um título cada.",
+        )],
+    },
+    Entry {
+        name: "todo",
+        pt: "Comece aqui: o resumo do projeto, os handoffs pendentes e a lista A Fazer",
+        examples: &[ex(
+            "{}",
+            "What the start of the session would give, without repeating what it gave.",
+            "O que o início da sessão daria, sem repetir o que já deu.",
+        )],
+    },
+    Entry {
+        name: "list_items",
+        pt: "Lista itens por status, tipo ou assunto (padrão: tudo o que não está fechado)",
+        examples: &[ex(
+            r#"{"kind": ["decision"], "tags": ["contexto"]}"#,
+            "The open decisions about one topic.",
+            "As decisões em aberto de um assunto.",
+        )],
+    },
+    Entry {
+        name: "search",
+        pt: "Busca de texto nos itens (fechados inclusive), mais relevantes primeiro",
+        examples: &[ex(
+            r#"{"query": "upload retr*", "limit": 5}"#,
+            "Search before creating an item: `word*` is a prefix.",
+            "Busque antes de criar um item: `palavra*` é prefixo.",
+        )],
+    },
+    Entry {
+        name: "show",
+        pt: "Mostra um item inteiro: corpo, filhos, links, arquivos, assuntos e histórico",
+        examples: &[ex(
+            r#"{"id": 12, "full_history": true}"#,
+            "When something changed, who changed it, and what it was before.",
+            "Quando algo mudou, quem mudou e o que era antes.",
+        )],
+    },
+    Entry {
+        name: "record_session",
+        pt: "Grava o handoff desta sessão: o que foi feito e o próximo passo",
+        examples: &[ex(
+            r#"{"summary": "Fixed #12; #14 half done", "next_step": "Finish #14: the retry test"}"#,
+            "Before ending: it takes over the handoffs this session received.",
+            "Antes de terminar: assume os handoffs que esta sessão recebeu.",
+        )],
+    },
+    Entry {
+        name: "close_handoff",
+        pt: "Fecha o handoff pendente de uma sessão cujo próximo passo foi feito ou abandonado",
+        examples: &[ex(
+            r#"{"id": 20}"#,
+            "Session 20's handoff stops coming at the start.",
+            "O handoff da sessão 20 deixa de vir no início.",
+        )],
+    },
+    Entry {
+        name: "set_brief",
+        pt: "Troca o resumo do projeto, lido no início de toda sessão",
+        examples: &[ex(
+            r#"{"text": "nomd: context manager for AI coding agents. Rust, two crates..."}"#,
+            "The whole brief: what the project is, its stack, where things are.",
+            "O resumo inteiro: o que é o projeto, a stack, onde fica cada coisa.",
+        )],
+    },
+    Entry {
+        name: "list_rules",
+        pt: "Lista as regras ativas (ou todas)",
+        examples: &[ex(
+            r#"{"include_inactive": true}"#,
+            "Deactivated ones included.",
+            "Com as desativadas.",
+        )],
+    },
+    Entry {
+        name: "create_rule",
+        pt: "Cria uma regra: uma instrução permanente para o agente",
+        examples: &[ex(
+            r#"{"text": "Run cargo test before every commit", "always": true}"#,
+            "Goes into the start of every session.",
+            "Entra no início de toda sessão.",
+        )],
+    },
+    Entry {
+        name: "set_rule_active",
+        pt: "Desativa ou reativa uma regra (regras nunca são apagadas)",
+        examples: &[ex(
+            r#"{"id": 4, "active": false}"#,
+            "Rule R4 stops.",
+            "A regra R4 para.",
+        )],
+    },
+    Entry {
+        name: "list_topics",
+        pt: "Lista os assuntos do projeto, com a versão que create_topic pede",
+        examples: &[ex(
+            "{}",
+            "Read before tagging an item or creating a topic.",
+            "Leia antes de pôr assunto num item ou criar um assunto.",
+        )],
+    },
+    Entry {
+        name: "create_topic",
+        pt: "Cria um assunto (recusado se for igual ou próximo de um existente)",
+        examples: &[ex(
+            r#"{"name": "upload", "description": "Sending files: uploads, retries, multipart", "seen_version": 7}"#,
+            "After reading version 7 of the list.",
+            "Depois de ler a versão 7 da lista.",
+        )],
+    },
+    Entry {
+        name: "update_topic",
+        pt: "Muda a descrição ou os sinônimos de um assunto",
+        examples: &[ex(
+            r#"{"name": "upload", "add_aliases": ["uploads"], "seen_version": 8}"#,
+            "One more alias.",
+            "Mais um sinônimo.",
+        )],
+    },
+    Entry {
+        name: "merge_topic",
+        pt: "Junta um assunto em outro: os itens passam, o nome vira sinônimo",
+        examples: &[ex(
+            r#"{"from": "envio", "into": "upload"}"#,
+            "Items tagged envio move to upload.",
+            "Os itens com envio passam para upload.",
+        )],
+    },
+];
+
+pub fn cli(path: &str) -> Option<&'static Entry> {
+    CLI.iter().find(|e| e.name == path)
+}
+
+pub fn mcp(name: &str) -> Option<&'static Entry> {
+    MCP.iter().find(|e| e.name == name)
+}
+
+/// The clap command with each subcommand's examples as its `after_help`,
+/// so `nomd add --help` shows them as the Docs page does.
+pub fn with_examples(cmd: clap::Command) -> clap::Command {
+    fn add(mut cmd: clap::Command, path: &str) -> clap::Command {
+        let names: Vec<String> = cmd
+            .get_subcommands()
+            .map(|s| s.get_name().to_owned())
+            .collect();
+        for name in names {
+            let p = if path.is_empty() {
+                name.clone()
+            } else {
+                format!("{path} {name}")
+            };
+            cmd = cmd.mut_subcommand(&name, |sub| {
+                let sub = add(sub, &p);
+                match cli(&p).filter(|e| !e.examples.is_empty()) {
+                    Some(e) => sub.after_help(help_text(e)),
+                    None => sub,
+                }
+            });
+        }
+        cmd
+    }
+    add(cmd, "")
+}
+
+/// `Examples:` and each one, code then what it does, for `--help`.
+fn help_text(e: &Entry) -> String {
+    let mut out = String::from("Examples:");
+    for x in e.examples {
+        out.push_str(&format!("\n  {}\n      {}", x.code, x.en));
+    }
+    out
+}
+
+/// Splits an example command line into its arguments: spaces separate,
+/// double quotes group (no escapes inside: the examples need none).
+#[cfg(test)]
+fn split(line: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let (mut quoted, mut any) = (false, false);
+    for c in line.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                any = true;
+            }
+            ' ' if !quoted => {
+                if any {
+                    args.push(std::mem::take(&mut cur));
+                    any = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                any = true;
+            }
+        }
+    }
+    if any {
+        args.push(cur);
+    }
+    args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+    use serde_json::Value;
+
+    /// Every visible command path, groups included.
+    fn paths() -> Vec<(String, bool)> {
+        fn walk(cmd: &clap::Command, path: &str, out: &mut Vec<(String, bool)>) {
+            for sub in cmd.get_subcommands() {
+                if sub.is_hide_set() || sub.get_name() == "help" {
+                    continue;
+                }
+                let p = if path.is_empty() {
+                    sub.get_name().to_owned()
+                } else {
+                    format!("{path} {}", sub.get_name())
+                };
+                let group = sub.get_subcommands().any(|s| s.get_name() != "help");
+                out.push((p.clone(), group));
+                walk(sub, &p, out);
+            }
+        }
+        let mut out = Vec::new();
+        walk(&crate::Cli::command(), "", &mut out);
+        out
+    }
+
+    #[test]
+    fn every_command_has_its_summary_and_examples() {
+        let paths = paths();
+        for (path, group) in &paths {
+            let e = cli(path).unwrap_or_else(|| panic!("no entry for nomd {path}"));
+            assert!(!e.pt.is_empty(), "nomd {path}: no Portuguese summary");
+            assert!(*group || !e.examples.is_empty(), "nomd {path}: no example");
+        }
+        for e in CLI {
+            assert!(
+                paths.iter().any(|(p, _)| p == e.name),
+                "entry for a command that does not exist: {}",
+                e.name
+            );
+        }
+    }
+
+    #[test]
+    fn every_command_example_parses() {
+        let cmd = with_examples(crate::Cli::command());
+        for e in CLI {
+            for x in e.examples {
+                let args = split(x.code);
+                assert_eq!(args[0], "nomd", "{}", x.code);
+                // The example runs the command it is listed under.
+                let words: Vec<&str> = e.name.split(' ').collect();
+                assert_eq!(&args[1..=words.len()], words.as_slice(), "{}", x.code);
+                if let Err(err) = cmd.clone().try_get_matches_from(&args) {
+                    panic!("{}: {err}", x.code);
+                }
+            }
+        }
+        assert_eq!(
+            split(r#"nomd add "a b" -k bug"#),
+            vec!["nomd", "add", "a b", "-k", "bug"]
+        );
+    }
+
+    #[test]
+    fn every_tool_has_its_summary_and_valid_examples() {
+        let tools = crate::mcp::tools();
+        for t in &tools {
+            let e = mcp(&t.name).unwrap_or_else(|| panic!("no entry for tool {}", t.name));
+            assert!(!e.pt.is_empty() && !e.examples.is_empty(), "{}", t.name);
+            let props = t.input_schema.get("properties").and_then(Value::as_object);
+            let required: Vec<&str> = t
+                .input_schema
+                .get("required")
+                .and_then(Value::as_array)
+                .map(|r| r.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            for x in e.examples {
+                let args: Value =
+                    serde_json::from_str(x.code).unwrap_or_else(|err| panic!("{}: {err}", x.code));
+                let args = args.as_object().expect("an object");
+                for k in args.keys() {
+                    assert!(
+                        props.is_some_and(|p| p.contains_key(k)),
+                        "{}: unknown parameter {k}",
+                        t.name
+                    );
+                }
+                for r in &required {
+                    assert!(args.contains_key(*r), "{}: missing {r}", t.name);
+                }
+            }
+        }
+        for e in MCP {
+            assert!(
+                tools.iter().any(|t| t.name == e.name),
+                "entry for a tool that does not exist: {}",
+                e.name
+            );
+        }
+    }
+
+    #[test]
+    fn help_shows_the_examples() {
+        let mut cmd = with_examples(crate::Cli::command());
+        let help = cmd
+            .find_subcommand_mut("rule")
+            .and_then(|r| r.find_subcommand_mut("add"))
+            .unwrap()
+            .render_help()
+            .to_string();
+        assert!(help.contains("Examples:"), "{help}");
+        assert!(help.contains("nomd rule add \"Run cargo test before every commit\" --always"));
+    }
+}
