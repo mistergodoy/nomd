@@ -158,6 +158,18 @@ pub fn run(event: Event, db: Option<PathBuf>) -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(None) => ExitCode::SUCCESS,
+        // A newer nomd migrated the database (#165): this one cannot read
+        // it, and blocking would stop the conversation until someone
+        // reinstalls. The message goes through, with a warning.
+        Err(e) if schema_too_new(&e) => {
+            eprintln!("nomd: {e:#}");
+            if matches!(event, Event::Prompt | Event::SessionStart)
+                && let Some(out) = context_output(event, OUTDATED)
+            {
+                println!("{out}");
+            }
+            ExitCode::SUCCESS
+        }
         Err(e) => {
             eprintln!("nomd: {e:#}");
             // Only UserPromptSubmit blocks on failure: better than letting
@@ -165,6 +177,21 @@ pub fn run(event: Event, db: Option<PathBuf>) -> ExitCode {
             ExitCode::from(if event == Event::Prompt { 2 } else { 1 })
         }
     }
+}
+
+/// What the agent reads when the database is newer than the hook's nomd.
+const OUTDATED: &str = "nomd: the project database was migrated by a newer nomd than the one \
+the hooks run, so the project's memory was not loaded for this message. Tell the user: \
+install the newer nomd (the same version that migrated the database) and restart the MCP \
+server (/mcp).";
+
+fn schema_too_new(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        matches!(
+            c.downcast_ref::<nomd_core::Error>(),
+            Some(nomd_core::Error::SchemaTooNew { .. })
+        )
+    })
 }
 
 fn handle(event: Event, db: Option<PathBuf>) -> Result<Option<String>> {
@@ -420,6 +447,7 @@ fn maintenance(store: &mut Store, cwd: &Path) -> Vec<String> {
 }
 
 fn open(cwd: &Path, db: Option<PathBuf>) -> Result<(PathBuf, Store)> {
+    let explicit = db.is_some();
     let path = match db {
         Some(p) if p.is_file() => p,
         Some(p) => bail!("{} does not exist; run `nomd init`", p.display()),
@@ -430,6 +458,7 @@ fn open(cwd: &Path, db: Option<PathBuf>) -> Result<(PathBuf, Store)> {
             )
         })?,
     };
+    crate::guard_migration(&path, explicit)?;
     let (branch, worktree) = crate::location_of(cwd);
     let actor = Actor {
         session_id: None,

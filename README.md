@@ -154,6 +154,11 @@ Merged branches, including merged-and-deleted ones, are detected from git.
   manual, 3 before each schema migration).
 - `nomd export`: the whole database as deterministic text, for reading and
   diffing.
+- Schema upgrades: a newer nomd migrates the database when it opens it, and
+  older binaries then refuse it. So the hooks warn instead of blocking your
+  messages when the database is newer than they are, and a running MCP
+  server refuses its calls until you restart it (`/mcp`) with the new
+  binary.
 - `nomd web`: a read-only page on `http://127.0.0.1:7700/` laid out like the
   files nomd replaces (rules, handoff, TODO, decisions, debts, notes, topics),
   with filters by kind, status, topic, priority, branch and text. Item bodies
@@ -540,6 +545,12 @@ server, hooks, web page). Each module's documentation explains how its part
 works: context selection in `context.rs`, branch reverting in `branch.rs`,
 checks in `verify.rs`, topics in `topics.rs`, the page in `web.rs`
 (`cargo doc --open`).
+
+A development build (a debug build, or one run from `target/`) does not
+migrate the database it finds by itself: once migrated, the installed nomd
+that your hooks run could no longer open it. Point it at a copy with `--db`
+or `NOMD_DB`, install the build first (`cargo install --path crates/nomd`),
+or set `NOMD_ALLOW_MIGRATE=1`.
 
 ## License
 

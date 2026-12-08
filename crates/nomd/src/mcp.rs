@@ -101,6 +101,11 @@ impl Nomd {
             .lock()
             .map_err(|_| "internal error: nomd state lock poisoned".to_owned())?;
         let State { store, cwd, told } = &mut *guard;
+        // A newer nomd may have migrated the database under this server
+        // (#165): nothing is read or written in a schema it does not know.
+        store.check_version().map_err(|e| {
+            format!("{e}. This MCP server is an older nomd than the database: restart it (/mcp) after installing the new nomd")
+        })?;
         if write {
             let (branch, worktree) = crate::location_of(cwd);
             store.set_location(branch, worktree);

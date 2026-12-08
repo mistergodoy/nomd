@@ -806,3 +806,26 @@ fn everything_a_hook_sends_is_recorded() {
         String::from_utf8_lossy(&out.stdout)
     );
 }
+
+/// #165: a database migrated by a newer nomd. The message hook warns and
+/// lets the message through instead of blocking the conversation; the
+/// start says the same; the others stay quiet.
+#[test]
+fn a_database_newer_than_the_hooks_warns_without_blocking() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    ok(d, &db, &["init"]);
+    {
+        let s = Store::open(&db, Actor::default()).unwrap();
+        s.connection()
+            .pragma_update(None, "user_version", nomd_core::db::schema_version() + 1)
+            .unwrap();
+    }
+    let input = json!({"session_id": "cc-1", "cwd": d, "prompt": "fix the parser"});
+    let prompt = hook(d, &db, "prompt", input.clone());
+    assert!(context(&prompt).contains("newer nomd"), "{prompt}");
+    let start = hook(d, &db, "session-start", input.clone());
+    assert!(context(&start).contains("newer nomd"), "{start}");
+    assert_eq!(hook(d, &db, "stop", input), Value::Null);
+}

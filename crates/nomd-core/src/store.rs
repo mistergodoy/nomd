@@ -102,6 +102,13 @@ impl Store {
         })
     }
 
+    /// Refuses to go on if a newer binary migrated the database since this
+    /// store opened it (see [`db::check_version`]): for long-running
+    /// processes, before every operation.
+    pub fn check_version(&self) -> Result<()> {
+        db::check_version(&self.conn)
+    }
+
     /// Read-only inspection (tests, diagnostics). Writes must go through `Store`.
     pub fn connection(&self) -> &Connection {
         &self.conn

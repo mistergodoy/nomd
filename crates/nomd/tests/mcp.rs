@@ -761,3 +761,34 @@ fn a_subagent_gets_the_whole_item_the_main_conversation_already_has() {
         .unwrap();
     assert_eq!(writer, a());
 }
+
+/// #165: a newer nomd migrates the database while this server runs. The
+/// server refuses every call instead of reading or writing a schema it
+/// does not know, and says to restart it.
+#[test]
+fn a_database_migrated_under_the_server_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    drop(Store::open(&db, Actor::default()).unwrap());
+    let mut c = Client::spawn(&db);
+    c.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "nomd-test", "version": "0"}
+        }),
+    );
+    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    c.ok("create_item", json!({"title": "Before"}));
+    {
+        let s = Store::open(&db, Actor::default()).unwrap();
+        s.connection()
+            .pragma_update(None, "user_version", nomd_core::db::schema_version() + 1)
+            .unwrap();
+    }
+    let refused = c.refused("create_item", json!({"title": "After"}));
+    assert!(refused.contains("restart it"), "{refused}");
+    assert!(c.refused("todo", json!({})).contains("newer than"));
+    c.close();
+}

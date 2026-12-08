@@ -237,3 +237,75 @@ fn markdown_files_are_inventoried_archived_and_converted() {
     );
     assert!(!ok(d, &db, &["context"]).contains("markdown file(s) archived"));
 }
+
+/// A database one schema version behind this binary.
+fn old_database(path: &Path) -> i64 {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let old = nomd_core::db::schema_version() - 1;
+    for sql in &nomd_core::db::MIGRATIONS[..old as usize] {
+        conn.execute_batch(sql).unwrap();
+    }
+    conn.pragma_update(None, "user_version", old).unwrap();
+    old
+}
+
+fn version(path: &Path) -> i64 {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    nomd_core::db::user_version(&conn).unwrap()
+}
+
+/// #165: the test binary is a development build. It does not migrate the
+/// database it finds by itself (the installed nomd would stop opening it),
+/// unless the database is given explicitly or NOMD_ALLOW_MIGRATE=1.
+#[test]
+fn a_development_build_does_not_migrate_the_database_it_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    // Outside git: the database found is .nomd/state.db.
+    let db = d.join(".nomd").join("state.db");
+    let old = old_database(&db);
+    let found = |env: &[(&str, &str)]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_nomd"));
+        cmd.env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("NOMD_DB")
+            .env_remove("NOMD_ALLOW_MIGRATE")
+            .env("NOMD_RELEVANCE", "off");
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        cmd.arg("ls").current_dir(d).output().unwrap()
+    };
+
+    let out = found(&[]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("development build"), "{err}");
+    assert!(err.contains("NOMD_ALLOW_MIGRATE=1"), "{err}");
+    assert_eq!(version(&db), old, "nothing migrated");
+    // Nor through init, which opens it too.
+    let out = Command::new(env!("CARGO_BIN_EXE_nomd"))
+        .env_remove("NOMD_DB")
+        .env_remove("NOMD_ALLOW_MIGRATE")
+        .arg("init")
+        .current_dir(d)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert_eq!(version(&db), old);
+
+    // Allowed: migrated.
+    let out = found(&[("NOMD_ALLOW_MIGRATE", "1")]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(version(&db), nomd_core::db::schema_version());
+
+    // Given explicitly (--db or NOMD_DB): migrated, as the tests do.
+    let copy = d.join("copy.db");
+    old_database(&copy);
+    ok(d, &copy, &["ls"]);
+    assert_eq!(version(&copy), nomd_core::db::schema_version());
+}

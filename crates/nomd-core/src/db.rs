@@ -1,4 +1,20 @@
 //! Opening the database and applying migrations.
+//!
+//! The schema version is SQLite's `user_version`; [`open`] brings it up to
+//! [`schema_version`], one transaction per migration, after a backup. A
+//! migrated database is closed to older binaries ([`Error::SchemaTooNew`]):
+//! the installed nomd that the hooks and the MCP server run stops opening
+//! it. So the binary guards what this module leaves open (#165):
+//!
+//! - a development build (debug, or run from a cargo `target/` directory)
+//!   does not migrate the database it found by itself, only one given with
+//!   `--db`/`NOMD_DB` or with `NOMD_ALLOW_MIGRATE=1` ([`pending_migration`]
+//!   tells it, without opening the database for writing);
+//! - the hooks, on a database newer than them, warn and let the message
+//!   through instead of blocking the conversation;
+//! - a long-running MCP server checks the version before every call
+//!   ([`check_version`]): a newer binary may have migrated the database
+//!   under it, and it must not write into a schema it does not know.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -104,6 +120,35 @@ fn configure(conn: &Connection) -> Result<()> {
 
 pub fn user_version(conn: &Connection) -> Result<i64> {
     Ok(conn.pragma_query_value(None, "user_version", |r| r.get(0))?)
+}
+
+/// The schema version of the database at `path` if opening it would
+/// migrate it (it has data and is older than this binary), read without
+/// opening it for writing. `None`: nothing would be migrated (current, new
+/// or newer: [`open`] refuses a newer one itself).
+pub fn pending_migration(path: &Path) -> Result<Option<i64>> {
+    use rusqlite::OpenFlags;
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    let found = user_version(&conn)?;
+    Ok((found > 0 && found < schema_version()).then_some(found))
+}
+
+/// Refuses a connection whose database a newer binary migrated after it
+/// was opened ([`Error::SchemaTooNew`]).
+pub fn check_version(conn: &Connection) -> Result<()> {
+    let found = user_version(conn)?;
+    let supported = schema_version();
+    if found > supported {
+        return Err(Error::SchemaTooNew { found, supported });
+    }
+    Ok(())
 }
 
 /// Applies pending migrations, each in its own transaction.

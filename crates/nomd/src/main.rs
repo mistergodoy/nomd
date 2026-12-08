@@ -519,6 +519,56 @@ pub(crate) fn claude_session() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Set to 1, a development build migrates the database it found by itself.
+pub(crate) const ALLOW_MIGRATE_ENV: &str = "NOMD_ALLOW_MIGRATE";
+
+/// A development build does not migrate the database it found by itself
+/// (#165): the installed nomd, which the hooks and the MCP server run,
+/// would stop opening it. A database given with `--db`/`NOMD_DB`
+/// (`explicit`), or `NOMD_ALLOW_MIGRATE=1`, lets it through.
+pub(crate) fn guard_migration(path: &Path, explicit: bool) -> Result<()> {
+    if explicit || std::env::var_os(ALLOW_MIGRATE_ENV).is_some_and(|v| v == "1") {
+        return Ok(());
+    }
+    let Some(exe) = dev_build() else {
+        return Ok(());
+    };
+    let Some(found) = nomd_core::db::pending_migration(path)
+        .with_context(|| format!("reading the schema version of {}", path.display()))?
+    else {
+        return Ok(());
+    };
+    bail!(
+        "this nomd is a development build ({}) and opening {} would migrate it from \
+         schema v{found} to v{}: after that, the installed nomd (the hooks, the MCP server) \
+         could no longer open it. Install this build first (`cargo install --path \
+         crates/nomd`), use a copy with --db, or set {ALLOW_MIGRATE_ENV}=1 to migrate anyway",
+        exe.display(),
+        path.display(),
+        nomd_core::db::schema_version()
+    )
+}
+
+/// The running executable, if it is a development build: compiled with
+/// debug assertions, or run from a cargo `target/` directory.
+fn dev_build() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok();
+    let from_target = exe.as_deref().is_some_and(in_cargo_target);
+    (cfg!(debug_assertions) || from_target).then(|| exe.unwrap_or_default())
+}
+
+/// `exe` lies under `target/{debug,release}` or `target/<triple>/{debug,release}`.
+fn in_cargo_target(exe: &Path) -> bool {
+    fn name(p: Option<&Path>) -> Option<&str> {
+        p?.file_name()?.to_str()
+    }
+    exe.ancestors().any(|a| {
+        matches!(name(Some(a)), Some("debug" | "release"))
+            && (name(a.parent()) == Some("target")
+                || name(a.parent().and_then(Path::parent)) == Some("target"))
+    })
+}
+
 /// Branch and worktree of `cwd`, as recorded on writes.
 pub(crate) fn location_of(cwd: &Path) -> (Option<String>, Option<String>) {
     let git = git::info(cwd);
@@ -543,7 +593,9 @@ fn run(cli: Cli) -> Result<()> {
         keep_auto_memory,
     } = cli.command
     {
+        let explicit = cli.db.is_some();
         let path = cli.db.unwrap_or_else(|| location::default_path(&cwd));
+        guard_migration(&path, explicit)?;
         init(&path, &cwd, actor)?;
         if hooks {
             install_hooks(&cwd, !keep_auto_memory)?;
@@ -551,6 +603,7 @@ fn run(cli: Cli) -> Result<()> {
         return Ok(());
     }
 
+    let explicit = cli.db.is_some();
     let path = match cli.db {
         Some(p) if p.is_file() => p,
         Some(p) => bail!("{} does not exist; run `nomd init`", p.display()),
@@ -562,6 +615,7 @@ fn run(cli: Cli) -> Result<()> {
             .with_context(|| format!("opening {} read-only", path.display()))?;
         return web::serve(store, port);
     }
+    guard_migration(&path, explicit)?;
     let mut store =
         Store::open(&path, actor).with_context(|| format!("opening {}", path.display()))?;
     // Run by the agent of a Claude Code session: what it writes and reads
@@ -1149,4 +1203,31 @@ fn compare_judges(store: &Store, prompt: &str, cwd: &Path, budget: usize) -> Res
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cargo_target_directories_are_development_builds() {
+        let dev = [
+            "/w/nomd/target/debug/nomd",
+            "/w/nomd/target/release/nomd",
+            "/w/nomd/target/x86_64-pc-windows-msvc/release/nomd.exe",
+            "/w/nomd/target/debug/deps/nomd-1234",
+        ];
+        for p in dev {
+            assert!(in_cargo_target(Path::new(p)), "{p}");
+        }
+        let installed = [
+            "/home/u/.cargo/bin/nomd",
+            "/usr/local/bin/nomd",
+            "/w/release/nomd",
+            "/w/debug/nomd",
+        ];
+        for p in installed {
+            assert!(!in_cargo_target(Path::new(p)), "{p}");
+        }
+    }
 }
