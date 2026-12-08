@@ -384,8 +384,8 @@ pub struct MdDone {
     /// One line: what the file became (rules, items #40-#52, the brief...).
     #[serde(default)]
     note: Option<String>,
-    /// Documentation for people, not memory for the agent: put it back
-    /// where it was in the worktree.
+    /// People or tools need the file where it was (a README, a license,
+    /// docs): put it back in the worktree, once what was memory is taken.
     #[serde(default)]
     keep: bool,
     /// Close it even with parts not read.
@@ -676,7 +676,7 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Close an archived markdown file once converted into the database, with a one-line note of what it became. keep: true puts back a file that is documentation for people. Refused while a part is unread, unless force."
+        description = "Close an archived markdown file once converted into the database, with a one-line note of what it became. keep: true puts back a file people or tools need where it was (a README, a license, docs), after taking what was memory from it. Refused while a part is unread, unless force."
     )]
     fn md_done(&self, Parameters(p): Parameters<MdDone>) -> ToolResult {
         let root = self.root.clone();

@@ -161,33 +161,39 @@ fn markdown_files_are_inventoried_archived_and_converted() {
     std::fs::write(d.join("README.md"), "# Project\n").unwrap();
     std::fs::write(d.join("CLAUDE.md"), "# Rules\n\n- Answer in Portuguese.\n").unwrap();
     std::fs::write(d.join("TODO.md"), "- [ ] Ship it\n").unwrap();
+    std::fs::create_dir_all(d.join(".claude/skills/x")).unwrap();
+    std::fs::write(d.join(".claude/skills/x/SKILL.md"), "a skill\n").unwrap();
     ok(d, &db, &["init"]);
 
     let plan = ok(d, &db, &["md", "scan"]);
     assert!(plan.contains("archive, to convert"), "{plan}");
-    assert!(plan.contains("keep: documentation for people"), "{plan}");
+    assert!(plan.contains("keep: Claude Code configuration"), "{plan}");
     assert!(plan.contains("nothing moved yet"), "{plan}");
     assert!(d.join("CLAUDE.md").exists());
 
+    // README too: the agent judges it by its content, not its name.
     let done = ok(d, &db, &["md", "scan", "--apply"]);
-    assert!(done.contains("moved 2 file(s)"), "{done}");
-    assert!(!d.join("CLAUDE.md").exists() && d.join("README.md").exists());
+    assert!(done.contains("moved 3 file(s)"), "{done}");
+    assert!(!d.join("CLAUDE.md").exists() && !d.join("README.md").exists());
+    assert!(d.join(".claude/skills/x/SKILL.md").exists());
     assert!(d.join("archive").is_dir());
     // Scanning again finds nothing new: the archive is skipped.
     assert!(ok(d, &db, &["md", "scan"]).contains("nothing to archive"));
 
     // The start tells the agent.
     let start = ok(d, &db, &["context"]);
-    assert!(start.contains("2 markdown file(s) archived"), "{start}");
+    assert!(start.contains("3 markdown file(s) archived"), "{start}");
 
     let part = ok(d, &db, &["md", "read", "1"]);
     assert!(part.contains("md #1 CLAUDE.md, part 1 of 1"), "{part}");
     assert!(part.contains("Answer in Portuguese."), "{part}");
     ok(d, &db, &["md", "done", "1", "--note", "rule R1"]);
-    let out = nomd(d, &db, &["md", "done", "2", "--note", "x"]);
+    let out = nomd(d, &db, &["md", "done", "3", "--note", "x"]);
     assert!(String::from_utf8_lossy(&out.stderr).contains("not read"));
-    assert!(ok(d, &db, &["md", "restore", "2"]).contains("put back at TODO.md"));
-    assert!(d.join("TODO.md").exists());
+    assert!(ok(d, &db, &["md", "restore", "2"]).contains("put back at README.md"));
+    assert!(d.join("README.md").exists());
+    ok(d, &db, &["md", "read", "3"]);
+    ok(d, &db, &["md", "done", "3", "--note", "task #1"]);
     let ls = ok(d, &db, &["md", "ls"]);
     assert!(
         ls.contains("converted") && ls.contains("rule R1") && ls.contains("restored"),

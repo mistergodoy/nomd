@@ -146,7 +146,8 @@ fn inventory_archive_read_convert_and_put_back() {
         action("docs/notes.md"),
         Action::Duplicate("docs/copy.md".into())
     );
-    assert!(matches!(action("README.md"), Action::Keep(_)));
+    // By content, not by name: a README goes too, the agent judges it.
+    assert_eq!(action("README.md"), Action::Archive);
     assert!(matches!(
         action(".claude/skills/x/SKILL.md"),
         Action::Keep(_)
@@ -161,8 +162,9 @@ fn inventory_archive_read_convert_and_put_back() {
     assert!(notes.parts > 1);
 
     let rows = mdarchive::archive(&mut s, root, &archive, &found).unwrap();
-    assert_eq!(rows.len(), 3);
-    assert!(!root.join("CLAUDE.md").exists() && root.join("README.md").exists());
+    assert_eq!(rows.len(), 4);
+    assert!(!root.join("CLAUDE.md").exists() && !root.join("README.md").exists());
+    assert!(root.join(".claude/skills/x/SKILL.md").exists());
     let claude = rows.iter().find(|r| r.path == "CLAUDE.md").unwrap();
     assert!(archive.join(&claude.archive_path).is_file());
     let copy = rows.iter().find(|r| r.path == "docs/copy.md").unwrap();
@@ -174,7 +176,7 @@ fn inventory_archive_read_convert_and_put_back() {
 
     // The start says what waits.
     let line = s.md_pending_line().unwrap().unwrap();
-    assert!(line.starts_with("2 markdown file(s)"), "{line}");
+    assert!(line.starts_with("3 markdown file(s)"), "{line}");
     assert!(
         line.contains(&format!("md #{} CLAUDE.md (1 part)", claude.id)),
         "{line}"
@@ -222,6 +224,10 @@ fn inventory_archive_read_convert_and_put_back() {
         "CLAUDE.md"
     );
     assert!(root.join("CLAUDE.md").is_file());
+    let readme = rows.iter().find(|r| r.path == "README.md").unwrap();
+    s.md_part(&archive, readme.id, 1).unwrap();
+    s.md_restore(root, &archive, readme.id, Some("for people"))
+        .unwrap();
     assert!(s.md_pending_line().unwrap().is_none());
     let again = mdarchive::scan(&s, root, &[]).unwrap();
     let c = again.iter().find(|f| f.path == "CLAUDE.md").unwrap();

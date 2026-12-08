@@ -1,19 +1,20 @@
 //! `nomd md`: the project's markdown files moved out of the agent's way,
 //! then converted into the database by the agent itself (#133).
 //!
-//! `nomd import-md` converts by file name, mechanically. A project already
-//! running on markdown has more than that: a `CLAUDE.md` that mixes rules,
-//! a brief and decisions, nested `CLAUDE.md`s, `.claude/rules/`, notes in
-//! `docs/`. And Claude Code keeps loading those files every session, so
-//! once imported the rules would come twice and drift apart. So:
+//! `nomd import-md` converts by file name, mechanically. But a name can
+//! mislead: a `CLAUDE.md` mixes rules, a brief and decisions, a `README`
+//! holds instructions for the agent, `notes.md` holds tasks. And Claude
+//! Code keeps loading those files every session, so once imported the
+//! rules would come twice and drift apart. So the migration is the
+//! agent's, by content, and nothing is decided by a file's name:
 //!
 //! 1. **Inventory** ([`scan`]): every `.md` git knows in the worktree
 //!    (tracked, or untracked and not ignored), with its size, lines and
-//!    SHA-256. Kept where they are: README-like files (README, CHANGELOG,
-//!    LICENSE, CONTRIBUTING, SECURITY...), `.github/`, Claude Code's own
-//!    configuration (`.claude/skills`, `commands`, `agents`,
-//!    `output-styles`, `plugins`), what `--exclude` names, and a file
-//!    restored on purpose before with the same content. A file whose
+//!    SHA-256. Every one is archived but Claude Code's own configuration
+//!    (`.claude/skills`, `commands`, `agents`, `output-styles`,
+//!    `plugins`), what `--exclude` names, and a file the agent put back
+//!    before with the same content. A README goes too: the agent reads
+//!    it and puts it back, after taking what was memory. A file whose
 //!    content is already in the inventory is a duplicate.
 //! 2. **Archive** ([`archive`]): each file to convert moves to
 //!    `<database dir>/archive/<first 12 of its SHA-256>/<its path>` (inside
@@ -24,9 +25,10 @@
 //!    what is pending ([`Store::md_pending_line`]). The agent reads each
 //!    file in parts ([`Store::md_part`]), writes rules, items, the brief
 //!    or handoffs with the usual tools, and closes the file with
-//!    [`Store::md_done`], or puts it back ([`Store::md_restore`]) when it is
-//!    documentation for people. `md_done` refuses a file with parts not
-//!    read, unless forced.
+//!    [`Store::md_done`], or puts it back ([`Store::md_restore`]) when
+//!    people or tools need it where it was (a README, a license, docs).
+//!    What to do is decided by what the file says ([`CONVERT_GUIDE`]).
+//!    `md_done` refuses a file with parts not read, unless forced.
 //!
 //! **Parts** ([`split_parts`]): a long file confuses the agent and costs a
 //! long tool result, so it is read in parts of about [`PART_CHARS`]
@@ -111,27 +113,12 @@ fn is_markdown(path: &str) -> bool {
     p.ends_with(".md") || p.ends_with(".markdown")
 }
 
-/// Why a file stays where it is, if it does whatever `--exclude` says.
+/// Why a file stays where it is whatever `--exclude` says: only Claude
+/// Code's own configuration, which it reads as such (a skill, a command,
+/// an agent), not as memory. Everything else is judged by its content,
+/// by the agent, never by its name (#133).
 fn kept_by_rule(path: &str) -> Option<&'static str> {
     let lower = path.to_lowercase();
-    let name = lower.rsplit('/').next().unwrap_or(&lower);
-    const PEOPLE: [&str; 9] = [
-        "readme",
-        "changelog",
-        "license",
-        "licence",
-        "contributing",
-        "code_of_conduct",
-        "security",
-        "citation",
-        "authors",
-    ];
-    if PEOPLE.iter().any(|p| name.starts_with(p)) {
-        return Some("documentation for people (README-like)");
-    }
-    if lower.starts_with(".github/") {
-        return Some("GitHub templates");
-    }
     const CLAUDE_CONFIG: [&str; 5] = [
         ".claude/skills/",
         ".claude/commands/",
@@ -139,10 +126,10 @@ fn kept_by_rule(path: &str) -> Option<&'static str> {
         ".claude/output-styles/",
         ".claude/plugins/",
     ];
-    if CLAUDE_CONFIG.iter().any(|c| lower.starts_with(c)) {
-        return Some("Claude Code configuration");
-    }
-    None
+    CLAUDE_CONFIG
+        .iter()
+        .any(|c| lower.starts_with(c))
+        .then_some("Claude Code configuration")
 }
 
 /// Lowercase hex SHA-256 of `bytes`.
@@ -673,14 +660,18 @@ fn md_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MdFile> {
 /// How to convert, for the agent: said with the inventory and after the
 /// last part of a file.
 pub const CONVERT_GUIDE: &str = "\
-Convert each file into the database with the usual tools, `search` first so nothing is \
-duplicated: standing instructions become rules (`create_rule`; `always` only for what every \
-session needs); what the project is, its stack and where things are, the brief (`set_brief`, \
-if it says more than the current one); tasks, bugs and tech debt to do, items; decisions with \
-their reason and notes worth keeping, decision and note items; the next steps of an old \
-handoff, tasks. Drop what is done, stale or already in the database. Then `md_done` with a \
-one-line note of what it became. A file that is documentation for people (a guide, API docs), \
-not memory for the agent, goes back where it was: `md_done` with `keep: true`.";
+Judge each file by what it says, not by its name: a CLAUDE.md may hold a brief and decisions, \
+a README instructions for the agent, notes.md tasks. Read every part, then put each piece where \
+it belongs, `search` first so nothing is duplicated: a standing instruction for the agent, a \
+rule (`create_rule`; `always` only for what every session needs); what the project is, its \
+stack and where things are, the brief (`set_brief`, if it says more than the current one); \
+work to do, task, bug or debt items; a choice with its reason, a decision; a finding worth \
+keeping, a note; the next steps of an old handoff, tasks. Drop what is done, stale or already \
+in the database. Then close the file with `md_done` and a one-line note of what it became. A \
+file people or tools need where it was (a README, a license, a changelog, contributing notes, \
+templates under .github/, docs a site is built from) goes back with `md_done` and \
+`keep: true`, after taking from it what was memory for the agent; do those first, the \
+project misses them while archived.";
 
 impl Store {
     /// The archive of this store's database ([`archive_dir`]); refused
