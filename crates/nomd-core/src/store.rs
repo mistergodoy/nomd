@@ -1397,7 +1397,8 @@ impl Store {
         if let Some(id) = self.actor.session_id {
             self.conn.execute(
                 "UPDATE sessions SET context_epoch = context_epoch + 1,
-                        context_reset_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
+                        context_reset_at = strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+                        context_reset_event = (SELECT COALESCE(MAX(id), 0) FROM events)
                   WHERE id = ?1",
                 [id],
             )?;
@@ -1600,15 +1601,39 @@ impl Store {
     /// (a miss in [`crate::metrics`]). `via` is the tool or command that
     /// read it (`MCP show`, `nomd show`). No-op without a session.
     pub fn record_pull(&mut self, item_id: i64, via: &str, text: &str) -> Result<()> {
+        let mark = self.event_mark()?;
+        self.record_pull_seen(item_id, via, text, mark)
+    }
+
+    /// [`Store::record_pull`] of a text read when `mark` was the last event
+    /// ([`Store::event_mark`], taken before the read): a change after it
+    /// is not in the text, even in the same second.
+    pub fn record_pull_seen(
+        &mut self,
+        item_id: i64,
+        via: &str,
+        text: &str,
+        mark: i64,
+    ) -> Result<()> {
         if let Some(sid) = self.actor.session_id {
             self.conn.execute(
-                "INSERT INTO injections(session_id, origin, target_type, target_id, epoch, via, text)
+                "INSERT INTO injections(session_id, origin, target_type, target_id, epoch, via, text,
+                                        seen_event)
                  VALUES (?1, 'pulled', 'item', ?2,
-                         (SELECT context_epoch FROM sessions WHERE id = ?1), ?3, ?4)",
-                params![sid, item_id, via, text.trim_end()],
+                         (SELECT context_epoch FROM sessions WHERE id = ?1), ?3, ?4, ?5)",
+                params![sid, item_id, via, text.trim_end(), mark],
             )?;
         }
         Ok(())
+    }
+
+    /// The id of the last event: everything up to it is what a read now
+    /// sees. Event ids follow the commit order and never tie, unlike the
+    /// times, which have one-second resolution.
+    pub fn event_mark(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0))?)
     }
 
     /// The session read these handoffs outside the start context (`todo`,

@@ -603,12 +603,14 @@ impl Nomd {
     )]
     fn show(&self, Parameters(p): Parameters<Show>) -> ToolResult {
         self.with(false, |s| {
+            // Before the read: a change after it is not in the text.
+            let mark = s.event_mark()?;
             let text = s.show_text(
                 p.id,
                 render::History::from_flags(p.history, p.full_history),
                 p.full,
             )?;
-            s.record_pull(p.id, "MCP show", &text)?;
+            s.record_pull_seen(p.id, "MCP show", &text, mark)?;
             Ok(text)
         })
     }

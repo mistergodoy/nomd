@@ -123,6 +123,14 @@
 //! another session since, is not injected into it; a later compaction
 //! (`sessions.context_reset_at`) brings it back.
 //!
+//! "Since" goes by event id, not by time: times have one-second
+//! resolution, and a change in the same second as a delivery could not be
+//! told before or after it. Each delivery records the last event that
+//! existed before its text was read (`injections.seen_event`, from
+//! `Store::event_mark`), and each compaction the last event before it
+//! (`sessions.context_reset_event`); event ids follow the commit order and
+//! never tie. Rows recorded before those columns compare by time.
+//!
 //! An item that did change since it was given in this epoch comes as its
 //! changes only (#128): the conversation still holds the old version, and
 //! nothing in Claude Code removes it (#127), so sending the whole item
@@ -388,8 +396,13 @@ struct Builder<'a> {
     /// The start of the message, for a prompt.
     message: Option<String>,
     session: Option<(i64, i64)>,
-    /// When the session's context epoch last advanced.
+    /// When the session's context epoch last advanced, and the last event
+    /// before it (`None` for a reset recorded before that column).
     reset_at: Option<String>,
+    reset_event: Option<i64>,
+    /// The last event when this context started reading
+    /// ([`Store::event_mark`]): a later one is not in its text.
+    seen_event: i64,
     budget: usize,
     used: usize,
     out: String,
@@ -421,22 +434,23 @@ impl<'a> Builder<'a> {
         counter: &'a dyn TokenCounter,
         origin: &'static str,
         budget: usize,
+        seen_event: i64,
     ) -> Result<Self> {
         let session = match store.actor().session_id {
             Some(id) => Some((id, store.context_epoch()?)),
             None => None,
         };
-        let reset_at = match session {
+        let (reset_at, reset_event) = match session {
             Some((id, _)) => store
                 .connection()
                 .query_row(
-                    "SELECT context_reset_at FROM sessions WHERE id = ?1",
+                    "SELECT context_reset_at, context_reset_event FROM sessions WHERE id = ?1",
                     [id],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?
-                .flatten(),
-            None => None,
+                .unwrap_or((None, None)),
+            None => (None, None),
         };
         Ok(Self {
             conn: store.connection(),
@@ -446,6 +460,8 @@ impl<'a> Builder<'a> {
             message: None,
             session,
             reset_at,
+            reset_event,
+            seen_event,
             budget,
             used: 0,
             out: String::new(),
@@ -474,9 +490,12 @@ impl<'a> Builder<'a> {
                              WHERE i.session_id = ?1 AND i.epoch = ?2
                                AND i.target_type = ?3 AND i.target_id = ?4
                                AND i.title_only = 0
-                               AND (?5 IS NULL OR i.at >= ?5 OR NOT EXISTS (
+                               AND (?5 IS NULL OR (i.seen_event IS NULL AND i.at >= ?5)
+                                    OR NOT EXISTS (
                                     SELECT 1 FROM events e
-                                     WHERE e.at > i.at AND e.session_id IS NOT ?1
+                                     WHERE (CASE WHEN i.seen_event IS NULL THEN e.at > i.at
+                                                 ELSE e.id > i.seen_event END)
+                                       AND e.session_id IS NOT ?1
                                        AND ((e.target_type = ?3 AND e.target_id = ?6 AND e.action <> 'create')
                                          OR (?3 = 'item'
                                              AND e.target_type IN ('tag', 'ref')
@@ -491,7 +510,9 @@ impl<'a> Builder<'a> {
     /// created or switched on or off there (a rule changes no other way),
     /// changed since only by this session: the agent wrote it, so it is in
     /// the conversation already (#87). A compaction after the write puts
-    /// it back in play (strictly after: timestamps have 1 s resolution).
+    /// it back in play: a write after the reset's last event, or, for a
+    /// reset recorded before that column, strictly after its time
+    /// (timestamps have 1 s resolution).
     fn written_here(&self, session: i64, target: Target) -> Result<bool> {
         let (kind, id) = target.parts();
         Ok(self.conn.query_row(
@@ -499,12 +520,19 @@ impl<'a> Builder<'a> {
                  SELECT 1 FROM events c
                   WHERE c.target_type = ?3 AND c.target_id = ?2
                     AND (c.action = 'create' OR ?3 = 'rule') AND c.session_id = ?1
-                    AND (?4 IS NULL OR c.at > ?4)
+                    AND (CASE WHEN ?5 IS NOT NULL THEN c.id > ?5
+                              ELSE ?4 IS NULL OR c.at > ?4 END)
                     AND NOT EXISTS (
                         SELECT 1 FROM events o
                          WHERE o.target_type = ?3 AND o.target_id = ?2
                            AND o.id > c.id AND o.session_id IS NOT ?1))",
-            params![session, id.to_string(), kind, self.reset_at],
+            params![
+                session,
+                id.to_string(),
+                kind,
+                self.reset_at,
+                self.reset_event
+            ],
             |r| r.get(0),
         )?)
     }
@@ -695,6 +723,7 @@ impl<'a> Builder<'a> {
                     self.via.as_deref(),
                     self.message.as_deref(),
                     r,
+                    self.seen_event,
                 )?;
             }
             tx.commit()?;
@@ -709,7 +738,8 @@ impl<'a> Builder<'a> {
     }
 }
 
-/// Writes one record to `injections` for `session` (its id and epoch).
+/// Writes one record to `injections` for `session` (its id and epoch),
+/// read when `seen_event` was the last event.
 fn insert(
     conn: &Connection,
     session: (i64, i64),
@@ -717,12 +747,14 @@ fn insert(
     via: Option<&str>,
     message: Option<&str>,
     r: &Record,
+    seen_event: i64,
 ) -> Result<()> {
     let (kind, id) = r.target.map_or(("text", 0), Target::parts);
     conn.execute(
         "INSERT INTO injections(session_id, origin, target_type, target_id, score, tokens,
-                                epoch, signals, via, message, text, title_only, piece)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                                epoch, signals, via, message, text, title_only, piece,
+                                seen_event)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             session.0,
             origin,
@@ -736,7 +768,8 @@ fn insert(
             message,
             r.text,
             r.title_only,
-            r.piece
+            r.piece,
+            seen_event
         ],
     )?;
     Ok(())
@@ -791,6 +824,7 @@ impl Store {
             via,
             None,
             &record,
+            self.event_mark()?,
         )
     }
 }
@@ -1000,30 +1034,43 @@ impl Store {
 
     /// When this session last got item `id` whole, or its changes, in its
     /// current context epoch: injected by a hook or pulled with `show`, not
-    /// as a title line. `None` without a session, and after a compaction or
-    /// a `/clear`, which start a new epoch: the conversation lost it (#128).
-    pub fn item_given_at(&self, id: i64) -> Result<Option<String>> {
+    /// as a title line. With the time comes the last event its text was
+    /// read after (`None` in a row recorded before that column). `None`
+    /// without a session, and after a compaction or a `/clear`, which start
+    /// a new epoch: the conversation lost it (#128).
+    pub fn item_given_at(&self, id: i64) -> Result<Option<(String, Option<i64>)>> {
         let Some(session) = self.actor().session_id else {
             return Ok(None);
         };
-        Ok(self.connection().query_row(
-            "SELECT MAX(at) FROM injections
-              WHERE session_id = ?1 AND target_type = 'item' AND target_id = ?2
-                AND title_only = 0
-                AND epoch = (SELECT context_epoch FROM sessions WHERE id = ?1)",
-            params![session, id],
-            |r| r.get(0),
-        )?)
+        Ok(self
+            .connection()
+            .query_row(
+                "SELECT at, seen_event FROM injections
+                  WHERE session_id = ?1 AND target_type = 'item' AND target_id = ?2
+                    AND title_only = 0
+                    AND epoch = (SELECT context_epoch FROM sessions WHERE id = ?1)
+                  ORDER BY id DESC LIMIT 1",
+                params![session, id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
     }
 
-    /// The item's events after `since` that change it (not its creation,
-    /// nor a reverted one), oldest first: what [`render::changes`] reads.
-    fn item_events_since(&self, id: i64, since: &str) -> Result<Vec<crate::Event>> {
+    /// The item's events after it was given (`seen`, the last event its
+    /// text was read after; else strictly after the time `since`) that
+    /// change it (not its creation, nor a reverted one), oldest first: what
+    /// [`render::changes`] reads.
+    fn item_events_since(
+        &self,
+        id: i64,
+        since: &str,
+        seen: Option<i64>,
+    ) -> Result<Vec<crate::Event>> {
         Ok(self
             .item_events(id)?
             .into_iter()
             .filter(|e| {
-                e.at.as_str() > since
+                seen.map_or(e.at.as_str() > since, |m| e.id > m)
                     && e.reverted_at.is_none()
                     && !(e.target_type == "item" && e.action == "create")
             })
@@ -1040,10 +1087,10 @@ impl Store {
         if full || history != render::History::Hidden {
             return Ok(render::detail_with(&d, history));
         }
-        let Some(since) = self.item_given_at(id)? else {
+        let Some((since, seen)) = self.item_given_at(id)? else {
             return Ok(render::detail(&d));
         };
-        let events = self.item_events_since(id, &since)?;
+        let events = self.item_events_since(id, &since, seen)?;
         Ok(render::changes(&d.item, &since, &events, None)
             .unwrap_or_else(|| render::unchanged(&d.item, &since))
             + "\n")
@@ -1083,7 +1130,8 @@ impl Store {
         budget: usize,
         counter: &dyn TokenCounter,
     ) -> Result<Context> {
-        let mut b = Builder::new(self, counter, "start", budget)?;
+        let mark = self.event_mark()?;
+        let mut b = Builder::new(self, counter, "start", budget, mark)?;
 
         // The title lines come last, but a long handoff must not push them
         // out, nor must they push out the handoff (#98): they get their own
@@ -1220,6 +1268,8 @@ impl Store {
         counter: &dyn TokenCounter,
         judge: Option<&dyn RelevanceJudge>,
     ) -> Result<Context> {
+        // Before anything is read: a change after it is not in this text.
+        let mark = self.event_mark()?;
         let conn = self.connection();
         let cited = cited_ids(prompt);
         let prompt_paths = paths_in(prompt);
@@ -1338,7 +1388,7 @@ impl Store {
             }
         }
 
-        let mut b = Builder::new(self, counter, "prompt", budget)?;
+        let mut b = Builder::new(self, counter, "prompt", budget, mark)?;
         b.message = Some(crate::draft::cut(prompt, MESSAGE_CHARS));
 
         // ---- relevance judge: entries only weak signals brought, that
@@ -1500,8 +1550,8 @@ impl Store {
             // Given whole in this epoch and changed since by someone else:
             // the conversation still has it, so only the changes (#128).
             let block = match self.item_given_at(id)? {
-                Some(since) => {
-                    let events = self.item_events_since(id, &since)?;
+                Some((since, seen)) => {
+                    let events = self.item_events_since(id, &since, seen)?;
                     match render::changes(i, &since, &events, Some(BODY_CHARS)) {
                         Some(changes) => changes,
                         None => continue,
@@ -1530,6 +1580,7 @@ impl Store {
         counter: &dyn TokenCounter,
         judge: Option<&dyn RelevanceJudge>,
     ) -> Result<Context> {
+        let mark = self.event_mark()?;
         let conn = self.connection();
         let item = self.get_item(id)?;
         let mut scores: HashMap<i64, f64> = HashMap::new();
@@ -1596,7 +1647,7 @@ impl Store {
             }
         }
 
-        let mut b = Builder::new(self, counter, "pulled", CLAIM_BUDGET)?;
+        let mut b = Builder::new(self, counter, "pulled", CLAIM_BUDGET, mark)?;
         b.via = Some("MCP claim".to_owned());
         // Decisions and notes, live, that reach the threshold and this
         // session has not seen in this context epoch, strongest first.

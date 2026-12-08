@@ -584,11 +584,12 @@ fn run(cli: Cli) -> Result<()> {
             full_history,
             full,
         } => {
+            let mark = store.event_mark()?;
             let text =
                 store.show_text(id, render::History::from_flags(history, full_history), full)?;
             print!("{text}");
             // Counts as a pull for the metrics, inside a session.
-            store.record_pull(id, "nomd show", &text)?;
+            store.record_pull_seen(id, "nomd show", &text, mark)?;
         }
         Command::Tag { id, add, remove } => {
             let mut changed = false;

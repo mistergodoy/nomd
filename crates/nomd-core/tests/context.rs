@@ -958,7 +958,8 @@ fn an_item_the_conversation_has_comes_as_its_changes_until_a_compaction() {
     s.start_session(Some("a")).unwrap();
     let p = prompt(&s, &format!("is #{id} done?"));
     assert!(p.contains("changed since you got it"), "{p}");
-    assert!(p.contains("status: open -> done"), "{p}");
+    // From what the full show gave, not from an older version.
+    assert!(p.contains("status: in_progress -> done"), "{p}");
     assert!(!p.contains("line one"), "{p}");
 
     // After a compaction the conversation lost it: whole again.
@@ -968,4 +969,46 @@ fn an_item_the_conversation_has_comes_as_its_changes_until_a_compaction() {
         whole.contains("line one") && !whole.contains("changed since"),
         "{whole}"
     );
+}
+
+/// What came before a delivery goes by event id, not by time: a change
+/// made in the same second as the delivery is still seen as after it, and
+/// what was written before a compaction in the same second as before it.
+#[test]
+fn a_change_in_the_same_second_as_the_delivery_is_not_lost() {
+    use nomd_core::render::History;
+    let mut s = store();
+    let id = item(&mut s, Kind::Task, "Retry the upload", Some("body"), &[]);
+    s.start_session(Some("a")).unwrap();
+    let show = |s: &mut Store| {
+        let mark = s.event_mark().unwrap();
+        let text = s.show_text(id, History::Hidden, false).unwrap();
+        s.record_pull_seen(id, "MCP show", &text, mark).unwrap();
+        text
+    };
+    assert!(show(&mut s).contains("body"));
+    // Same second (no aging): another session changes it.
+    s.start_session(Some("b")).unwrap();
+    s.set_status(id, Status::InProgress, None).unwrap();
+    s.start_session(Some("a")).unwrap();
+    let changes = show(&mut s);
+    assert!(changes.contains("status: open -> in_progress"), "{changes}");
+    // A message citing it after another same-second change.
+    s.start_session(Some("b")).unwrap();
+    s.set_status(id, Status::Done, None).unwrap();
+    s.start_session(Some("a")).unwrap();
+    let p = prompt(&s, &format!("is #{id} done?"));
+    assert!(p.contains("in_progress -> done"), "{p}");
+    // Nothing since: not again.
+    let p = prompt(&s, &format!("and #{id}?"));
+    assert!(!p.contains(&format!("#{id} Retry")), "{p}");
+
+    // Written before a compaction in the same second: it comes back;
+    // written after it: the conversation has it.
+    let before = item(&mut s, Kind::Note, "Written before", None, &[]);
+    s.reset_context().unwrap();
+    let after = item(&mut s, Kind::Note, "Written after", None, &[]);
+    let p = prompt(&s, &format!("about #{before} and #{after}"));
+    assert!(p.contains("Written before"), "{p}");
+    assert!(!p.contains("Written after"), "{p}");
 }
