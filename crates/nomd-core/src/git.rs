@@ -172,6 +172,28 @@ pub fn renames(dir: &Path) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Where HEAD was each time this worktree left `branch`, newest first
+/// (#183): in HEAD's reflog, the entry before each `checkout: moving from
+/// <branch> to …` (`git switch` writes the same). What a deleted branch
+/// had reached, when no session recorded it.
+pub fn left_commits(dir: &Path, branch: &str) -> Vec<String> {
+    let Some(log) = run(dir, &["reflog", "show", "--format=%H%x09%gs", "HEAD", "--"]) else {
+        return Vec::new();
+    };
+    let entries: Vec<(&str, &str)> = log.lines().filter_map(|l| l.split_once('\t')).collect();
+    let leaving = format!("checkout: moving from {branch} to ");
+    let mut out: Vec<String> = Vec::new();
+    for (i, (_, subject)) in entries.iter().enumerate() {
+        if subject.starts_with(&leaving)
+            && let Some((before, _)) = entries.get(i + 1)
+            && !out.iter().any(|c| c == before)
+        {
+            out.push((*before).to_owned());
+        }
+    }
+    out
+}
+
 /// Whether commit `a` is contained in `b`.
 pub fn is_ancestor(dir: &Path, a: &str, b: &str) -> bool {
     Command::new("git")

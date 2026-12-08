@@ -61,7 +61,13 @@
 //!   contained in it and was not merged.
 //! - Last known commit: the branch tip if it exists; otherwise the
 //!   `commit_hash` of the last session that ended on it (written by
-//!   `SessionEnd`), so a merged and deleted branch is still recognized.
+//!   `SessionEnd`), and where HEAD was each time this worktree left the
+//!   branch (its reflog's `checkout: moving from <branch>`, #183; closing
+//!   the desktop app runs no `SessionEnd`), so a merged and deleted branch
+//!   is still recognized. Any of them past `start_commit` and contained in
+//!   the base makes it merged. With none past it, it is gone and verify
+//!   asks: a branch deleted with nothing known after its start may have
+//!   been abandoned, and only a person can tell.
 //! - Base: the local branch and `origin/<base>`, if it exists.
 //! - A rename (#182) is read from the new branch's reflog, where `git
 //!   branch -m old new` writes "Branch: renamed refs/heads/old to
@@ -754,20 +760,35 @@ impl Store {
                 }
             }
             let exists = tip.is_some();
-            let last = match tip {
-                Some(t) => Some(t),
-                None => self
-                    .connection()
-                    .query_row(
-                        "SELECT commit_hash FROM sessions
-                          WHERE branch = ?1 AND commit_hash IS NOT NULL
-                          ORDER BY id DESC LIMIT 1",
-                        [&b.name],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .optional()?,
+            // What the branch is known to have reached: its tip; once it
+            // is gone, the commit of the last session that ended on it,
+            // then where HEAD was each time this worktree left it (#183:
+            // no SessionEnd when the app is closed).
+            let known: Vec<String> = match tip {
+                Some(t) => vec![t],
+                None => {
+                    let mut known: Vec<String> = self
+                        .connection()
+                        .query_row(
+                            "SELECT commit_hash FROM sessions
+                              WHERE branch = ?1 AND commit_hash IS NOT NULL
+                              ORDER BY id DESC LIMIT 1",
+                            [&b.name],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()?
+                        .into_iter()
+                        .collect();
+                    for c in git::left_commits(dir, &b.name) {
+                        if !known.contains(&c) {
+                            known.push(c);
+                        }
+                    }
+                    known
+                }
             };
-            let merged = last.as_ref().filter(|c| {
+            let last = known.first().cloned();
+            let merged = known.iter().find(|c| {
                 Some(c.as_str()) != b.start_commit.as_deref()
                     && bases.iter().any(|base| git::is_ancestor(dir, c, base))
             });

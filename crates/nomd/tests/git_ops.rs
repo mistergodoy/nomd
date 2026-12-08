@@ -180,3 +180,114 @@ fn renaming_a_branch_with_pending_writes() {
         "nothing discarded"
     );
 }
+
+/// Runs `nomd hook <event>` for Claude Code session `session`.
+fn hook(dir: &Path, event: &str, session: &str) {
+    use std::io::Write;
+    use std::process::Stdio;
+    let input = format!(
+        "{{\"session_id\": \"{session}\", \"cwd\": {:?}, \"reason\": \"other\"}}",
+        dir.to_str().unwrap()
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_nomd"))
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env_remove("NOMD_DB")
+        .env("NOMD_RELEVANCE", "off")
+        .env("NOMD_SUMMARY", "off")
+        .args(["hook", event])
+        .current_dir(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "hook {event}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A commit on the current branch.
+fn commit(d: &Path, file: &str) {
+    std::fs::write(d.join(file), file).unwrap();
+    git(d, &["add", "-A"]);
+    git(d, &["commit", "-qm", file]);
+}
+
+/// #183: deleting a branch. Merged and deleted (-d), it is still known as
+/// merged: by the commit of the last session that ended on it, or, with
+/// no session ended there, by where HEAD was when the worktree left it.
+/// Deleted unmerged (-D), verify asks, and a discard reverts the work but
+/// keeps the knowledge (#14).
+#[test]
+fn deleting_merged_and_unmerged_branches() {
+    let tmp = repo();
+    let d = tmp.path();
+
+    // 1. A session ended on the branch, then merged and deleted.
+    git(d, &["switch", "-q", "-c", "feat"]);
+    hook(d, "session-start", "cc-1");
+    ok(d, &["add", "On feat"]); // #1
+    commit(d, "b.txt");
+    hook(d, "session-end", "cc-1");
+    git(d, &["switch", "-q", "main"]);
+    git(d, &["merge", "-q", "--ff-only", "feat"]);
+    git(d, &["branch", "-q", "-d", "feat"]);
+    // Without reflogs, only the session's commit tells.
+    git(d, &["reflog", "expire", "--expire=now", "--all"]);
+    let report = ok(d, &["verify", "--fix"]);
+    assert!(report.contains("feat is merged"), "{report}");
+    assert_eq!(pending(d, "1"), None);
+
+    // 2. No session ended there (the app was closed): HEAD's reflog.
+    git(d, &["switch", "-q", "-c", "quick"]);
+    ok(d, &["add", "On quick"]); // #2
+    commit(d, "c.txt");
+    git(d, &["switch", "-q", "main"]);
+    git(d, &["merge", "-q", "--ff-only", "quick"]);
+    git(d, &["branch", "-q", "-d", "quick"]);
+    let report = ok(d, &["verify", "--fix"]);
+    assert!(report.contains("quick is merged"), "{report}");
+    assert_eq!(pending(d, "2"), None);
+
+    // 2b. Nothing known past its start (no commit on it): verify asks.
+    git(d, &["switch", "-q", "-c", "empty"]);
+    ok(d, &["add", "On empty"]); // #3
+    git(d, &["switch", "-q", "main"]);
+    git(d, &["branch", "-q", "-d", "empty"]);
+    let report = ok(d, &["verify", "--fix"]);
+    assert!(report.contains("empty is gone"), "{report}");
+    assert_eq!(pending(d, "3").as_deref(), Some("empty"));
+    ok(d, &["branch", "merged", "empty"]);
+
+    // 3. Deleted unmerged: verify asks; a discard reverts the task and
+    // keeps the decision.
+    git(d, &["switch", "-q", "-c", "spike"]);
+    ok(d, &["add", "Try a cache"]); // #4
+    ok(d, &["add", "-k", "decision", "Caches are per process"]); // #5
+    ok(d, &["status", "2", "in_progress"]);
+    commit(d, "d.txt");
+    git(d, &["switch", "-q", "main"]);
+    git(d, &["branch", "-q", "-D", "spike"]);
+    let report = ok(d, &["verify", "--fix"]);
+    assert!(report.contains("spike is gone"), "{report}");
+    assert!(
+        ok(d, &["show", "4"]).contains("status: open"),
+        "asked, not done"
+    );
+    ok(d, &["branch", "discard", "spike", "--yes"]);
+    assert!(ok(d, &["show", "4"]).contains("status: discarded"));
+    assert!(
+        ok(d, &["show", "5"]).contains("status: open"),
+        "knowledge kept"
+    );
+    assert!(ok(d, &["show", "2"]).contains("status: open"), "reverted");
+}
