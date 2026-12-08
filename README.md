@@ -75,7 +75,8 @@ the entries only a text match or the git diff brought go to a **relevance
 judge** with the message and the newest handoff, and only those it says the
 agent needs are injected. A `#12` or a path the user wrote is never judged.
 By default the judge is TypeSafe AI's Jev (`TYPESAFE_API_KEY`), one yes/no
-question per entry, about half a second a message; `NOMD_RELEVANCE=claude`
+question per entry, kept from a probability of 0.6, about half a second a
+message (see [Numbers so far](#numbers-so-far)); `NOMD_RELEVANCE=claude`
 uses Haiku through the Claude Code CLI (3 to 6 seconds), and `off` keeps the
 mechanical selection. If the judge fails or times out, nothing is left out.
 The message, the handoff and the start of each candidate go to that
@@ -273,6 +274,27 @@ The main ones:
   the start of every session, growing with every decision. nomd injected
   **~4,100 tokens per session** over its first 13 sessions, start and every
   message included (plus the fixed ~4k of the MCP tool list).
+- **Relevance judge, Jev against Haiku** (08/12/2026): 14 real messages
+  from the owner, each run against a copy of the database as it was when
+  the message was sent, so items created from a message don't show up in
+  its own context. Of the 118 entries sent to the judge, reading each one
+  found 3 that the agent needed and 3 debatable.
+
+  | | Jev (kept from 0.6) | Haiku |
+  |---|---|---|
+  | needed entries kept | 3 of 3 | 3 of 3 |
+  | debatable entries kept | 3 | 3 |
+  | unneeded entries let in | 3 | 29 |
+  | time per message | 0.3–0.5 s | 2.8–5.3 s |
+  | largest message context | ~1,650 tokens | ~2,100 tokens |
+
+  Haiku keeps what Jev keeps, plus most of the neighbouring subjects: 8 of
+  12 candidates on one message, and two entries on a bare "continuar". Jev
+  answers with a probability per entry, so its bar can be tuned; Haiku
+  returns a list. With Jev's earlier bar of 0.5, 7 to 9 unneeded entries got
+  in. Rewording the question, sending less or more of each entry, a
+  multiple-choice question and averaging questions did no better than Jev's
+  own spread between runs (about 0.05).
 - **Pending**: hit / noise / miss rates from a month of real use. They will
   be published here.
 
