@@ -525,14 +525,30 @@ fn start(store: &Store) -> Res {
         c.push_str("</section>");
     }
 
-    let todo = store.todo()?;
+    // The same selection the start of a session injects (#98).
+    let (todo, total) = store.start_todo()?;
+    let count = if todo.len() == total {
+        total.to_string()
+    } else {
+        format!("{}/{total}", todo.len())
+    };
     let _ = write!(
         c,
-        "<section><h2>{} <span class=\"count\">{}</span></h2>",
-        t("TODO"),
-        todo.len()
+        "<section><h2>{} <span class=\"count\">{count}</span></h2>",
+        t("TODO")
     );
-    c.push_str(&item_table(&todo.iter().collect::<Vec<_>>(), &tags, false));
+    if todo.is_empty() {
+        let _ = write!(c, "<p class=\"empty\">{}</p>", t("Nothing to do."));
+    } else {
+        c.push_str(&item_table(&todo.iter().collect::<Vec<_>>(), &tags, false));
+    }
+    if todo.len() < total {
+        let _ = write!(
+            c,
+            "<p class=\"more\"><a href=\"/todo\">{}</a></p>",
+            tf("All {} to-do items →", &[&total])
+        );
+    }
     c.push_str("</section>");
 
     Ok(layout(
@@ -2480,6 +2496,28 @@ mod tests {
         assert!(p.body.contains("Did the first part"));
         assert!(p.body.contains("Write the rest"));
         assert_eq!(ids(&p), vec![1]);
+    }
+
+    #[test]
+    fn start_lists_the_to_do_items_the_session_start_injects() {
+        let mut s = store();
+        // #1 (P1) is already to do; seven more P2, the last one in progress.
+        let more: Vec<i64> = (0..7)
+            .map(|n| {
+                s.create_item(NewItem::new(Kind::Task, format!("Step {n}")))
+                    .unwrap()
+            })
+            .collect();
+        s.set_status(more[6], Status::InProgress, None).unwrap();
+        let (shown, total) = s.start_todo().unwrap();
+        assert_eq!(total, 7);
+        let p = get(&s, "/");
+        assert!(p.body.contains("<span class=\"count\">5/7</span>"));
+        assert!(p.body.contains("All 7 to-do items →"));
+        let mut want = vec![more[6]];
+        want.extend(shown.iter().map(|i| i.id));
+        assert_eq!(ids(&p), want, "in progress first, then the same five");
+        assert_eq!(&want[1..], &[1, more[0], more[1], more[2], more[3]]);
     }
 
     #[test]

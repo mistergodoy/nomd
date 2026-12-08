@@ -180,6 +180,35 @@ fn start_brings_the_first_five_to_do_titles_and_says_of_how_many() {
 }
 
 #[test]
+fn a_long_handoff_does_not_push_out_the_to_do_titles() {
+    // #98: the handoff took the whole budget and the to-do list went
+    // without a word. Now both come.
+    let mut s = store();
+    with_priority(&mut s, "Small thing to do", 2);
+    s.start_session(Some("a")).unwrap();
+    let long = "Did a long piece of work on the parser. ".repeat(30);
+    s.record_session(&long, "Go on with the parser").unwrap();
+    s.start_session(Some("b")).unwrap();
+    let budget = 800;
+    let t = s.context_start(budget, &DEFAULT_COUNTER).unwrap().text;
+    assert!(
+        t.contains("Go on with the parser"),
+        "the handoff stays: {t}"
+    );
+    assert!(t.contains("## todo (titles of all 1)"), "{t}");
+    assert!(t.contains("Small thing to do"), "{t}");
+
+    // Past `START_TITLES_MAX`: the cut is said.
+    for n in 0..30 {
+        with_priority(&mut s, &format!("Urgent with a rather long title {n}"), 1);
+    }
+    s.start_session(Some("c")).unwrap();
+    let t = s.context_start(budget, &DEFAULT_COUNTER).unwrap().text;
+    assert!(t.contains("Go on with the parser"), "{t}");
+    assert!(t.contains("did not fit the budget: call todo"), "{t}");
+}
+
+#[test]
 fn prompt_selects_by_citation_path_and_text() {
     let mut s = store();
     let cited = item(&mut s, Kind::Task, "Old finished task", None, &[]);

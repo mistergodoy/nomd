@@ -162,6 +162,8 @@ pub fn pt(en: &str) -> Option<&'static str> {
         "Earlier sessions →" => "Sessões anteriores →",
         "In progress" => "Em andamento",
         "Nothing in progress." => "Nada em andamento.",
+        "Nothing to do." => "Nada a fazer.",
+        "All {} to-do items →" => "Todos os {} itens a fazer →",
         "Waiting on something outside" => "Esperando algo de fora",
 
         // Rules.

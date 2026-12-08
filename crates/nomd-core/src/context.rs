@@ -10,7 +10,11 @@
 //! progress, waiting on something outside (`blocked`) and to do. The to-do
 //! list brings at least `START_TODO_MIN` items (every P0/P1 one if there
 //! are more), most urgent first, then oldest (the order of `Store::todo`),
-//! under a heading that says how many of how many (#95). Those items come
+//! under a heading that says how many of how many (#95); `nomd web` shows
+//! the same list on its Start tab (`Store::start_todo`, #98). The title
+//! lines are not pushed out by a long handoff: they may go past the budget
+//! by up to `START_TITLES_MAX` percent of it, and a line says how many did
+//! not fit even then. Those items come
 //! as titles only (#92): the agent calls `show` for one it needs, and a
 //! message about one still brings its body. The guide, the brief and the open sessions are
 //! not recorded in `injections`; the title lines are, as `title_only`
@@ -174,6 +178,9 @@ const CLAIM_MAX: usize = 8;
 const CLAIM_BUDGET: usize = 600;
 /// To-do titles at the start of a session, at least (every P0/P1 if more).
 const START_TODO_MIN: usize = 5;
+/// The title lines of the start of a session may go past its budget by up
+/// to this percent of it (#98).
+const START_TITLES_MAX: usize = 25;
 /// At most this many items, and this many rules, go to the judge.
 const JUDGE_MAX: usize = 12;
 const JUDGE_BODY_CHARS: usize = 400;
@@ -707,6 +714,55 @@ impl Store {
         )?)
     }
 
+    /// The to-do items the start of a session lists as titles, and how
+    /// many there are in all (#95): the to-do list without the items in
+    /// progress (they have their own section), most urgent first, then
+    /// oldest (`Store::todo`), cut at `START_TODO_MIN` or after the last
+    /// P0/P1 item, whichever is later. `nomd web` shows the same (#98).
+    pub fn start_todo(&self) -> Result<(Vec<Item>, usize)> {
+        let mut todo: Vec<Item> = self
+            .todo()?
+            .into_iter()
+            .filter(|i| i.status != Status::InProgress)
+            .collect();
+        let total = todo.len();
+        let urgent = todo.iter().take_while(|i| i.priority <= 1).count();
+        todo.truncate(START_TODO_MIN.max(urgent));
+        Ok((todo, total))
+    }
+
+    /// The title sections of the start of a session, with their headings:
+    /// in progress, waiting on something outside, and `start_todo`.
+    fn start_titles(&self) -> Result<Vec<(String, Vec<Item>)>> {
+        let by_status = |status: Status| {
+            self.list_items(&ItemFilter {
+                statuses: vec![status],
+                ..ItemFilter::default()
+            })
+        };
+        let (todo, total) = self.start_todo()?;
+        let shown = todo.len();
+        let heading = if shown == total {
+            format!("todo (titles of all {shown})")
+        } else {
+            format!(
+                "todo (titles of the {shown}/{total} most relevant: most urgent, then oldest; \
+                 call todo for the rest)"
+            )
+        };
+        Ok(vec![
+            (
+                "in progress (titles only: call show for an item's details)".into(),
+                by_status(Status::InProgress)?,
+            ),
+            (
+                "waiting on something outside".into(),
+                by_status(Status::Blocked)?,
+            ),
+            (heading, todo),
+        ])
+    }
+
     /// Context for the start of a session (SessionStart hook).
     pub fn context_start(&self, budget: usize, counter: &dyn TokenCounter) -> Result<Context> {
         self.start_context(true, budget, counter)
@@ -728,6 +784,26 @@ impl Store {
         counter: &dyn TokenCounter,
     ) -> Result<Context> {
         let mut b = Builder::new(self, counter, "start", budget)?;
+
+        // The title lines come last, but a long handoff must not push them
+        // out, nor must they push out the handoff (#98): they get their own
+        // room, past the budget if need be, up to `START_TITLES_MAX` of it.
+        let titles = if full {
+            self.start_titles()?
+        } else {
+            Vec::new()
+        };
+        let reserve = titles
+            .iter()
+            .map(|(heading, items)| {
+                counter.tokens(&format!("## {heading}\n"))
+                    + items
+                        .iter()
+                        .map(|i| counter.tokens(&render::item_line(i)))
+                        .sum::<usize>()
+            })
+            .sum::<usize>()
+            .min(budget * START_TITLES_MAX / 100);
 
         // Not recorded: it is the same every session (like the guide).
         if full && let Some(brief) = self.brief()? {
@@ -785,58 +861,28 @@ impl Store {
 
         // Work in progress, waiting and to do: one title line each (#92).
         // The agent calls show for an item it needs; a message about one
-        // still brings its body. Recorded as `title_only`.
+        // still brings its body. Recorded as `title_only`. Their room
+        // (`reserve`) comes on top of what is used, if the budget is short.
+        b.budget = b.budget.max(b.used + reserve);
         let mut rest = 0;
-        let mut lines = |b: &mut Builder, section: String, items: &[Item]| {
-            b.section(section);
+        for (heading, items) in &titles {
+            b.section(heading.clone());
             for i in items {
                 if !b.push_title(&render::item_line(i), Target::Item(i.id)) {
                     rest += 1;
                 }
             }
-        };
-        let by_status = |status: Status| {
-            self.list_items(&ItemFilter {
-                statuses: vec![status],
-                ..ItemFilter::default()
-            })
-        };
-        lines(
-            &mut b,
-            "in progress (titles only: call show for an item's details)".into(),
-            &by_status(Status::InProgress)?,
-        );
-        lines(
-            &mut b,
-            "waiting on something outside".into(),
-            &by_status(Status::Blocked)?,
-        );
-        let todo: Vec<Item> = self
-            .todo()?
-            .into_iter()
-            .filter(|i| i.status != Status::InProgress)
-            .collect();
-        // Already most urgent first, then oldest (`Store::todo`, #95).
-        let urgent = todo.iter().take_while(|i| i.priority <= 1).count();
-        let shown = todo.len().min(START_TODO_MIN.max(urgent));
-        let heading = if shown == todo.len() {
-            format!("todo (titles of all {shown})")
-        } else {
-            format!(
-                "todo (titles of the {shown}/{} most relevant: most urgent, then oldest; \
-                 call todo for the rest)",
-                todo.len()
-            )
-        };
-        lines(&mut b, heading, &todo[..shown]);
+        }
         if rest > 0 {
+            // Always said, even past the budget: otherwise nothing tells
+            // the agent that the lists are cut.
+            let note =
+                format!("{rest} more item(s) did not fit the budget: call todo to list them");
             b.section("left out");
-            b.push(
-                &format!("{rest} more item(s) did not fit the budget: call todo to list them"),
-                None,
-                0.0,
-                &BTreeSet::new(),
-            );
+            b.budget = b
+                .budget
+                .max(b.used + counter.tokens("## left out\n") + counter.tokens(&note));
+            b.push(&note, None, 0.0, &BTreeSet::new());
         }
 
         b.finish(START_PREAMBLE, true)
