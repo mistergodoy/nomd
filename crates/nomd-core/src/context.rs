@@ -23,9 +23,9 @@
 //! are more), most urgent first, then oldest (the order of `Store::todo`),
 //! under a heading that says how many of how many (#95); `nomd web` shows
 //! the same list on its Start tab (`Store::start_todo`, #98). The title
-//! lines are not pushed out by a long handoff: they may go past the budget
-//! by up to `START_TITLES_MAX` percent of it, and a line says how many did
-//! not fit even then. Those items come
+//! lines are not pushed out by a long handoff: up to `START_TITLES_MAX`
+//! percent of the budget is kept for them before anything else goes in,
+//! and a line says how many did not fit even then. Those items come
 //! as titles only (#92): the agent calls `show` for one it needs, and a
 //! message about one still brings its body. The title lines are recorded
 //! as `title_only` (see below). A resume in the same epoch (`Store::context_resume`)
@@ -82,6 +82,11 @@
 //! What does not fit in the budget becomes an index line (title and id, up
 //! to `INDEX_MAX`, then "… and N more"), so it can come in full with a
 //! later prompt.
+//!
+//! The budget is the whole text's (#154): the preamble (the guide, at the
+//! start) counts from the beginning, and an index line goes in only while
+//! it fits. Only the lines that say a list was cut ("… and N more", "did
+//! not fit the budget") may go past it.
 //!
 //! # Claiming an item (`Store::context_claim`, `CLAIM_BUDGET`)
 //!
@@ -191,7 +196,7 @@ impl TokenCounter for CharRatio {
 /// budget is worse than staying under, so the ratio sits just under the
 /// lowest sample. The old 3.0 counted about 20% fewer tokens than real.
 pub const DEFAULT_COUNTER: CharRatio = CharRatio(2.2);
-pub const START_BUDGET: usize = 2500;
+pub const START_BUDGET: usize = 3500;
 pub const PROMPT_BUDGET: usize = 2000;
 
 // Scores (tuned in Phase 6 from the injection metrics).
@@ -433,6 +438,8 @@ struct Builder<'a> {
     seen_event: i64,
     budget: usize,
     used: usize,
+    /// Opens the text ([`Builder::finish`]); counted from the start (#154).
+    preamble: &'static str,
     out: String,
     section: Option<String>,
     records: Vec<Record>,
@@ -457,12 +464,16 @@ struct Record {
 }
 
 impl<'a> Builder<'a> {
+    /// `preamble` opens the text if anything goes in (or always, for
+    /// [`Builder::finish`]'s `always`); it counts against `budget` from
+    /// the start, like everything else in the text (#154).
     fn new(
         store: &'a Store,
         counter: &'a dyn TokenCounter,
         origin: &'static str,
         budget: usize,
         seen_event: i64,
+        preamble: &'static str,
     ) -> Result<Self> {
         let session = match store.actor().session_id {
             Some(id) => Some((id, store.context_epoch()?)),
@@ -492,7 +503,12 @@ impl<'a> Builder<'a> {
             reset_event,
             seen_event,
             budget,
-            used: 0,
+            used: if preamble.is_empty() {
+                0
+            } else {
+                counter.tokens(&format!("{preamble}\n"))
+            },
+            preamble,
             out: String::new(),
             section: None,
             records: Vec::new(),
@@ -687,16 +703,35 @@ impl<'a> Builder<'a> {
 
     /// `always`: the preamble goes out even with nothing under it (the
     /// start of a session: the guide matters most in an empty project).
-    fn finish(mut self, preamble: &str, always: bool) -> Result<Context> {
+    fn finish(mut self, always: bool) -> Result<Context> {
+        let preamble = self.preamble;
         let indexed = self.index.len() + self.overflow;
+        // The index lines that still fit the budget, with their heading;
+        // the rest is counted in "… and N more", which is said even past
+        // the budget: otherwise nothing tells the agent there was more.
+        let heading = "## also relevant (titles only; call show for details)\n";
+        let mut room = self
+            .budget
+            .saturating_sub(self.used + self.counter.tokens(heading));
+        let mut fit = 0;
+        for (line, _) in &self.index {
+            let cost = self.counter.tokens(&format!("{line}\n"));
+            if cost > room {
+                break;
+            }
+            room -= cost;
+            fit += 1;
+        }
+        self.overflow += self.index.len() - fit;
+        self.index.truncate(fit);
         let full = self
             .records
             .iter()
             .filter(|r| r.target.is_some() && !r.title_only)
             .count();
-        if !self.index.is_empty() {
+        if !self.index.is_empty() || self.overflow > 0 {
             self.emit(
-                "## also relevant (titles only; call show for details)\n".into(),
+                heading.into(),
                 None,
                 Some("heading"),
                 None,
@@ -890,7 +925,7 @@ brief, rules (what CLAUDE.md/AGENTS.md held), tasks, bugs, tech debt, decisions,
 session handoffs. Use the nomd MCP tools; without them the `nomd` CLI does the same \
 (`nomd --help`).
 - Start from what this context gives (or `todo`). `search` before creating an item: no duplicates.
-- This context fits a budget of 2500 tokens.
+- This context fits a budget of 3500 tokens.
 - `show` an item for its body and dates (one this conversation already has comes as what \
 changed since; `full` for all of it); add `history` for each change: when, branch, session, \
 and the value before and after.
@@ -1251,7 +1286,12 @@ impl Store {
         counter: &dyn TokenCounter,
     ) -> Result<Context> {
         let mark = self.event_mark()?;
-        let mut b = Builder::new(self, counter, "start", budget, mark)?;
+        let preamble = if full {
+            START_PREAMBLE
+        } else {
+            RESUME_PREAMBLE
+        };
+        let mut b = Builder::new(self, counter, "start", budget, mark, preamble)?;
 
         // The title lines come last, but a long handoff must not push them
         // out, nor must they push out the handoff (#98): they get their own
@@ -1272,6 +1312,9 @@ impl Store {
             })
             .sum::<usize>()
             .min(budget * START_TITLES_MAX / 100);
+        // What comes before the titles leaves their room (#98), inside the
+        // budget (#154).
+        b.budget = budget.saturating_sub(reserve);
 
         // The time, first: the handoffs and items below are dated in UTC.
         if full {
@@ -1338,14 +1381,14 @@ impl Store {
         }
 
         if !full {
-            return b.finish(RESUME_PREAMBLE, false);
+            return b.finish(false);
         }
 
         // Work in progress, waiting and to do: one title line each (#92).
         // The agent calls show for an item it needs; a message about one
         // still brings its body. Recorded as `title_only`. Their room
-        // (`reserve`) comes on top of what is used, if the budget is short.
-        b.budget = b.budget.max(b.used + reserve);
+        // (`reserve`) was kept out of what came before.
+        b.budget = budget;
         let mut rest = 0;
         for (heading, lines) in &titles {
             b.section(heading.clone());
@@ -1371,7 +1414,7 @@ impl Store {
             b.push_text(&note, "note");
         }
 
-        b.finish(START_PREAMBLE, true)
+        b.finish(true)
     }
 
     /// Context for one user message (UserPromptSubmit hook). `changed` are
@@ -1517,7 +1560,7 @@ impl Store {
             }
         }
 
-        let mut b = Builder::new(self, counter, "prompt", budget, mark)?;
+        let mut b = Builder::new(self, counter, "prompt", budget, mark, PROMPT_PREAMBLE)?;
         b.message = Some(crate::draft::cut(prompt, MESSAGE_CHARS));
 
         // ---- relevance judge: entries only weak signals brought, that
@@ -1693,7 +1736,7 @@ impl Store {
             }
         }
 
-        let mut ctx = b.finish(PROMPT_PREAMBLE, false)?;
+        let mut ctx = b.finish(false)?;
         ctx.judged = judged;
         ctx.dropped = dropped;
         ctx.judge_error = judge_error;
@@ -1776,7 +1819,7 @@ impl Store {
             }
         }
 
-        let mut b = Builder::new(self, counter, "pulled", CLAIM_BUDGET, mark)?;
+        let mut b = Builder::new(self, counter, "pulled", CLAIM_BUDGET, mark, "")?;
         b.via = Some("MCP claim".to_owned());
         // Decisions and notes, live, that reach the threshold and this
         // session has not seen in this context epoch, strongest first.
@@ -1854,7 +1897,7 @@ impl Store {
                 break;
             }
         }
-        let mut ctx = b.finish("", false)?;
+        let mut ctx = b.finish(false)?;
         ctx.judged = judged;
         ctx.dropped = dropped;
         ctx.judge_error = judge_error;

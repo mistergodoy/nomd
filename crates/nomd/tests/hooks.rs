@@ -177,10 +177,8 @@ fn an_automatic_message_gets_no_context() {
         &["add", "Lexer is slow", "--body", "seen on big files"],
     );
     for text in [
-        "<agent-message from=\"a1\">
-[Subagent hand-back] created #2, see #1</agent-message>",
-        "  <task-notification>
-<task-id>a1</task-id> #2 done</task-notification>",
+        "<agent-message from=\"a1\">\n[Subagent hand-back] created #2, see #1</agent-message>",
+        "  <task-notification>\n<task-id>a1</task-id> #2 done</task-notification>",
         "[SYSTEM NOTIFICATION - NOT USER INPUT] #2",
     ] {
         assert_eq!(prompt(text), Value::Null, "{text}");

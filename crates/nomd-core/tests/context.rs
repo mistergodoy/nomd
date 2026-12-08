@@ -1,5 +1,6 @@
 use nomd_core::context::{
     CharRatio, DEFAULT_COUNTER, GUIDE, PROMPT_BUDGET, RelevanceAsk, RelevanceJudge, START_BUDGET,
+    TokenCounter,
 };
 use nomd_core::{Actor, ItemPatch, Kind, LinkKind, NewItem, RefKind, Status, Store};
 
@@ -196,7 +197,9 @@ fn a_long_handoff_does_not_push_out_the_to_do_titles() {
     let long = "Did a long piece of work on the parser. ".repeat(30);
     s.record_session(&long, "Go on with the parser").unwrap();
     s.start_session(Some("b")).unwrap();
-    let budget = 800;
+    // The guide counts against the budget too, and so does the titles'
+    // room (#154): enough for the guide, the handoff and that room.
+    let budget = 1200 + DEFAULT_COUNTER.tokens(&format!("{GUIDE}\n"));
     let t = s.context_start(budget, &DEFAULT_COUNTER).unwrap().text;
     assert!(
         t.contains("Go on with the parser"),
@@ -1059,4 +1062,44 @@ fn the_compaction_gets_the_current_state_of_what_the_conversation_has() {
 
     s.reset_context().unwrap();
     assert!(s.compact_instructions().unwrap().is_none());
+}
+
+/// Everything in the text counts against the budget: the preamble and the
+/// index of what did not fit too (#154). Only the "… and N more" line may
+/// go past it, so the agent knows the list is cut.
+#[test]
+fn the_whole_context_fits_the_budget() {
+    let mut s = store();
+    let mut ids = Vec::new();
+    for n in 0..40 {
+        ids.push(item(
+            &mut s,
+            Kind::Task,
+            &format!("A task with a fairly long title, number {n}"),
+            Some(&"Some words of body to make each block cost. ".repeat(4)),
+            &[],
+        ));
+    }
+    s.start_session(Some("a")).unwrap();
+    let cites: String = ids.iter().map(|id| format!("#{id} ")).collect();
+    for budget in [200, 400, 900] {
+        let t = s
+            .context_prompt(&cites, &[], budget, &DEFAULT_COUNTER)
+            .unwrap()
+            .text;
+        let more = t
+            .lines()
+            .find(|l| l.starts_with("... and "))
+            .map_or(0, |l| DEFAULT_COUNTER.tokens(&format!("{l}\n")));
+        let used = DEFAULT_COUNTER.tokens(&t);
+        assert!(used <= budget + more, "{used} > {budget}: {t}");
+        assert!(t.contains("... and "), "the cut is said: {t}");
+    }
+    // The start too, guide included.
+    s.start_session(Some("b")).unwrap();
+    let t = s
+        .context_start(START_BUDGET, &DEFAULT_COUNTER)
+        .unwrap()
+        .text;
+    assert!(DEFAULT_COUNTER.tokens(&t) <= START_BUDGET, "{t}");
 }
