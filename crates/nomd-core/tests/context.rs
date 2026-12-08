@@ -1103,3 +1103,34 @@ fn the_whole_context_fits_the_budget() {
         .text;
     assert!(DEFAULT_COUNTER.tokens(&t) <= START_BUDGET, "{t}");
 }
+
+#[test]
+fn always_rules_and_the_brief_go_in_whole_past_the_budget() {
+    let mut s = store();
+    s.set_brief(&"The project brief, long enough to cost. ".repeat(40))
+        .unwrap();
+    let long = "Words of a standing instruction that the owner wants in every session. ".repeat(20);
+    let mut rules = Vec::new();
+    for n in 0..8 {
+        rules.push(
+            s.create_rule("project", &format!("Rule {n}: {long}"), true)
+                .unwrap(),
+        );
+    }
+    for n in 0..5 {
+        item(&mut s, Kind::Task, &format!("Task number {n}"), None, &[]);
+    }
+    s.start_session(Some("a")).unwrap();
+    let t = s
+        .context_start(START_BUDGET, &DEFAULT_COUNTER)
+        .unwrap()
+        .text;
+    assert!(
+        DEFAULT_COUNTER.tokens(&t) > START_BUDGET,
+        "past the budget: {t}"
+    );
+    assert!(t.contains("The project brief"), "{t}");
+    for n in 0..8 {
+        assert!(t.contains(&format!("Rule {n}: ")), "rule {n} is cut: {t}");
+    }
+}

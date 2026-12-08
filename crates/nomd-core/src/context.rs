@@ -86,7 +86,9 @@
 //! The budget is the whole text's (#154): the preamble (the guide, at the
 //! start) counts from the beginning, and an index line goes in only while
 //! it fits. Only the lines that say a list was cut ("… and N more", "did
-//! not fit the budget") may go past it.
+//! not fit the budget") may go past it, and, at the start, the brief and
+//! the `always` rules: they go in whole whatever they cost (#171), and
+//! what comes after them gets the room that is left.
 //!
 //! # Claiming an item (`Store::context_claim`, `CLAIM_BUDGET`)
 //!
@@ -623,6 +625,15 @@ impl<'a> Builder<'a> {
     /// note) if it fits, recorded as `piece`.
     fn push_text(&mut self, text: &str, piece: &'static str) -> bool {
         self.add(text, None, Some(piece), None, &BTreeSet::new(), false)
+    }
+
+    /// Runs `add` with no budget check: what it adds still counts as used,
+    /// so what comes after gets only the room that is left.
+    fn whole(&mut self, add: impl FnOnce(&mut Self) -> bool) -> bool {
+        let budget = std::mem::replace(&mut self.budget, usize::MAX);
+        let added = add(self);
+        self.budget = budget;
+        added
     }
 
     /// Adds an entry's title line if it fits: recorded as `title_only`,
@@ -1334,21 +1345,26 @@ impl Store {
         }
 
         // Not recorded: it is the same every session (like the guide).
+        // The brief and the always rules are what the owner said every
+        // session gets: they go in whole, past the budget if need be (#171),
+        // and what comes after them has the room that is left.
         if full && let Some(brief) = self.brief()? {
             b.section("project");
-            b.push_text(&brief, "project");
+            b.whole(|b| b.push_text(&brief, "project"));
         }
 
         b.section("rules");
         for r in self.list_rules(false)?.into_iter().filter(|r| r.always) {
             let t = Target::Rule(r.id);
             if !b.already(t, Some(&r.updated_at))? {
-                b.push(
-                    &render::rule_line(&r),
-                    t,
-                    ALWAYS_RULE,
-                    &BTreeSet::from([Signal::AlwaysRule]),
-                );
+                b.whole(|b| {
+                    b.push(
+                        &render::rule_line(&r),
+                        t,
+                        ALWAYS_RULE,
+                        &BTreeSet::from([Signal::AlwaysRule]),
+                    )
+                });
             }
         }
 
