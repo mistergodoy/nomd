@@ -12,10 +12,9 @@
 //!    (tracked, or untracked and not ignored), with its size, lines and
 //!    SHA-256. Every one is archived but Claude Code's own configuration
 //!    (`.claude/skills`, `commands`, `agents`, `output-styles`,
-//!    `plugins`), what `--exclude` names, and a file the agent put back
-//!    before with the same content. A README goes too: the agent reads
-//!    it and puts it back, after taking what was memory. A file whose
-//!    content is already in the inventory is a duplicate.
+//!    `plugins`), what `--exclude` names, and a file put back before
+//!    with the same content. A README goes too, and stays archived. A
+//!    file whose content is already in the inventory is a duplicate.
 //! 2. **Archive** ([`archive`]): each file to convert moves to
 //!    `<database dir>/archive/<first 12 of its SHA-256>/<its path>` (inside
 //!    `.git`, so out of the worktree and of what Claude Code loads), is
@@ -25,10 +24,11 @@
 //!    what is pending ([`Store::md_pending_line`]). The agent reads each
 //!    file in parts ([`Store::md_part`]), writes rules, items, the brief
 //!    or handoffs with the usual tools, and closes the file with
-//!    [`Store::md_done`], or puts it back ([`Store::md_restore`]) when
-//!    people or tools need it where it was (a README, a license, docs).
-//!    What to do is decided by what the file says ([`CONVERT_GUIDE`]).
-//!    `md_done` refuses a file with parts not read, unless forced.
+//!    [`Store::md_done`]. What to do is decided by what the file says
+//!    ([`CONVERT_GUIDE`]). `md_done` refuses a file with parts not read,
+//!    unless forced. Files stay archived: one goes back
+//!    ([`Store::md_restore`]) only when the user asks (decision of the
+//!    owner, 08/12/2026), and a later scan leaves it where it is.
 //!
 //! **Parts** ([`split_parts`]): a long file confuses the agent and costs a
 //! long tool result, so it is read in parts of about [`PART_CHARS`]
@@ -222,7 +222,7 @@ pub fn scan(store: &Store, root: &Path, exclude: &[String]) -> Result<Vec<Found>
             Action::Keep("--exclude".to_owned())
         } else if let Some((id, status)) = &known {
             if status == "restored" {
-                Action::Keep(format!("put back before as documentation (md #{id})"))
+                Action::Keep(format!("put back before (md #{id})"))
             } else {
                 Action::Duplicate(format!("md #{id}"))
             }
@@ -667,11 +667,11 @@ rule (`create_rule`; `always` only for what every session needs); what the proje
 stack and where things are, the brief (`set_brief`, if it says more than the current one); \
 work to do, task, bug or debt items; a choice with its reason, a decision; a finding worth \
 keeping, a note; the next steps of an old handoff, tasks. Drop what is done, stale or already \
-in the database. Then close the file with `md_done` and a one-line note of what it became. A \
-file people or tools need where it was (a README, a license, a changelog, contributing notes, \
-templates under .github/, docs a site is built from) goes back with `md_done` and \
-`keep: true`, after taking from it what was memory for the agent; do those first, the \
-project misses them while archived.";
+in the database. Then close the file with `md_done` and a one-line note of what it became. \
+Every file stays archived, a README or a license too: never put one back on your own. When \
+a file looks needed where it was (a README, a license, docs a site is built from), say so to \
+the user once you are done; they ask for it back if they want it (`md_done` with \
+`keep: true`, or `nomd md restore ID`).";
 
 impl Store {
     /// The archive of this store's database ([`archive_dir`]); refused

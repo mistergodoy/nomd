@@ -359,9 +359,9 @@ enum MdCommand {
     ///
     /// Every one moves to the archive with --apply, README included, but
     /// Claude Code's own configuration (.claude/skills, commands, agents...),
-    /// what --exclude names, and files the agent put back before. The next
-    /// session reads each by its content, not its name: it converts what is
-    /// memory into the database and puts back what people or tools need.
+    /// what --exclude names, and files put back before. The next session
+    /// reads each by its content, not its name, and converts it into the
+    /// database. Files stay archived: `nomd md restore` puts one back.
     Scan {
         /// Move the files to convert into the archive.
         #[arg(long)]
@@ -387,7 +387,7 @@ enum MdCommand {
         #[arg(long)]
         force: bool,
     },
-    /// Put an archived file back where it was (people or tools need it there).
+    /// Put an archived file back where it was, when the user wants it back.
     Restore {
         id: i64,
         #[arg(long)]

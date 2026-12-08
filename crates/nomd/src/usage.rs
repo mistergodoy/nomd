@@ -267,7 +267,7 @@ pub const CLI: &[Entry] = &[
     },
     Entry {
         name: "md restore",
-        pt: "Devolve um arquivo arquivado ao lugar (documentação para pessoas)",
+        pt: "Devolve um arquivo arquivado ao lugar, quando o usuário quer",
         examples: &[ex(
             "nomd md restore 4",
             "Back where it was; later scans keep it.",
@@ -605,7 +605,7 @@ pub const MCP: &[Entry] = &[
     },
     Entry {
         name: "md_done",
-        pt: "Fecha um markdown arquivado depois de convertido, ou o devolve (keep)",
+        pt: "Fecha um markdown arquivado depois de convertido; com keep, o devolve a pedido do usuário",
         examples: &[
             ex(
                 r#"{"id": 3, "note": "rules R6-R9, items #40-#44"}"#,
@@ -613,9 +613,9 @@ pub const MCP: &[Entry] = &[
                 "Convertido: no que virou, numa linha.",
             ),
             ex(
-                r#"{"id": 4, "keep": true, "note": "user guide"}"#,
-                "Documentation for people: back where it was.",
-                "Documentação para pessoas: volta ao lugar.",
+                r#"{"id": 4, "keep": true, "note": "the user wants it back"}"#,
+                "Only when the user asks: back where it was.",
+                "Só quando o usuário pede: volta ao lugar.",
             ),
         ],
     },

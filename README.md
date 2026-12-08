@@ -230,11 +230,10 @@ archived once. Nothing is decided by a file's name, which can mislead: the
 next session is told, and the agent reads each file in parts of about 6,000
 characters, cut between paragraphs and never inside a sentence
 (`md_read`), judges it by what it says, and puts each piece where it
-belongs with the usual tools (rules, items, the brief). A file that people or
-tools need where it was (a README, a license, docs) goes back after the
-agent takes what was memory from it (`md_done` with `keep`, or
-`nomd md restore ID`), and later scans leave it. Tracked files show as deleted in `git status` until you
-commit. `nomd import-md` still converts by file name, mechanically, without
+belongs with the usual tools (rules, items, the brief). Files stay archived,
+a README too: the agent tells you which ones look needed where they were,
+and `nomd md restore ID` puts one back when you want it (later scans leave
+it). Tracked files show as deleted in `git status` until you commit. `nomd import-md` still converts by file name, mechanically, without
 moving anything.
 
 `init --hooks` also turns off Claude Code's auto memory in that project, so
