@@ -896,6 +896,7 @@ impl Store {
         if summary.is_empty() {
             return Err(Error::invalid("say in a line what the file does"));
         }
+        crate::secrets::refuse("the summary", &summary)?;
         self.connection().execute(
             "UPDATE md_files SET category = ?1, summary = ?2 WHERE id = ?3",
             params![category, summary, id],
@@ -924,6 +925,7 @@ impl Store {
         if note.is_empty() {
             return Err(Error::invalid("say in a line what the file became"));
         }
+        crate::secrets::refuse("the note", note)?;
         self.connection().execute(
             "UPDATE md_files SET status = 'converted', note = ?1, session_id = ?2,
                     done_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
@@ -943,6 +945,7 @@ impl Store {
         id: i64,
         note: Option<&str>,
     ) -> Result<String> {
+        crate::secrets::refuse_opt("the note", note)?;
         let f = self.md_file(id)?;
         if f.status == "restored" {
             return Err(Error::invalid(format!("md #{id} was already put back")));

@@ -792,3 +792,38 @@ fn a_database_migrated_under_the_server_is_refused() {
     assert!(c.refused("todo", json!({})).contains("newer than"));
     c.close();
 }
+
+/// #169: a secret in what the agent writes is refused, without the value.
+#[test]
+fn secrets_are_refused_without_echoing_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    drop(Store::open(&db, Actor::default()).unwrap());
+    let mut c = Client::spawn(&db);
+    c.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "nomd-test", "version": "0"}
+        }),
+    );
+    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let token = "ghp_1234567890abcdefghijABCDEFGHIJ123456";
+    let err = c.refused(
+        "create_item",
+        json!({"title": "Deploy", "body": format!("push with {token}")}),
+    );
+    assert!(
+        err.contains("the body") && err.contains("GitHub token"),
+        "{err}"
+    );
+    assert!(!err.contains("ghp_"), "{err}");
+    let err = c.refused(
+        "record_session",
+        json!({"summary": "done", "next_step": "login with password=hunter22"}),
+    );
+    assert!(err.contains("the next step"), "{err}");
+    assert!(!err.contains("hunter22"), "{err}");
+    c.close();
+}

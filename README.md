@@ -154,6 +154,13 @@ Merged branches, including merged-and-deleted ones, are detected from git.
   manual, 3 before each schema migration).
 - `nomd export`: the whole database as deterministic text, for reading and
   diffing.
+- No secrets: keys, tokens and passwords (known formats such as `sk-`,
+  `ghp_` or AWS keys, `password=`-style assignments, private keys, long
+  random strings) are refused in what an agent writes, with an error that
+  names the field but never echoes the value, and masked as
+  `[secret: <kind>]` in what nomd captures (your messages, imported
+  markdown, the automatic handoff). `nomd verify` finds the ones an older
+  version stored.
 - Schema upgrades: a newer nomd migrates the database when it opens it, and
   older binaries then refuse it. So the hooks warn instead of blocking your
   messages when the database is newer than they are, and a running MCP

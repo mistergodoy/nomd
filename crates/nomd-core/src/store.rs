@@ -12,7 +12,7 @@ use crate::model::{
     SearchHit, Session, Status, Waiting,
 };
 use crate::search::{fts_query, search_text};
-use crate::{Error, Result, db};
+use crate::{Error, Result, db, secrets};
 
 /// SQL expression for "now" in the stored format.
 pub(crate) const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%SZ','now')";
@@ -283,6 +283,8 @@ impl Store {
         let title = clean_title(&new.title)?;
         check_priority(new.priority)?;
         let body = clean_opt(new.body.as_deref());
+        secrets::refuse("the title", title)?;
+        secrets::refuse_opt("the body", body)?;
         let due = new
             .due
             .as_deref()
@@ -332,6 +334,8 @@ impl Store {
     /// Applies the fields set in `patch`. Returns `false` when nothing changed.
     pub fn update_item(&mut self, id: i64, patch: ItemPatch) -> Result<bool> {
         let title = patch.title.as_deref().map(clean_title).transpose()?;
+        secrets::refuse_opt("the title", title)?;
+        secrets::refuse_opt("the body", patch.body.clone().flatten().as_deref())?;
         if let Some(p) = patch.priority {
             check_priority(p)?;
         }
@@ -470,6 +474,7 @@ impl Store {
     /// refuses one. Closing releases a claim; reopening unarchives.
     pub fn set_status(&mut self, id: i64, status: Status, reason: Option<&str>) -> Result<()> {
         let reason = clean_opt(reason);
+        secrets::refuse_opt("the reason", reason)?;
         match (status, reason) {
             (Status::Blocked, None) => {
                 return Err(Error::invalid(
@@ -1085,8 +1090,9 @@ impl Writer<'_> {
                 target_id,
                 action,
                 field,
-                old,
-                new,
+                // The history keeps no secret, even one stored before #169.
+                secrets::mask_opt(old),
+                secrets::mask_opt(new),
                 self.actor.session_id,
                 self.actor.branch,
                 self.actor.agent
@@ -1670,6 +1676,8 @@ impl Store {
         else {
             return Err(Error::invalid("summary and next step are both required"));
         };
+        secrets::refuse("the summary", summary)?;
+        secrets::refuse("the next step", next_step)?;
         let id = self.ensure_session()?;
         // HEAD now: the Stop hook asks again once the session commits.
         let head = self
@@ -1796,6 +1804,7 @@ impl Store {
     /// past [`START_BUDGET`](crate::context::START_BUDGET) (#172).
     pub fn set_brief(&mut self, text: &str) -> Result<bool> {
         let text = text.trim();
+        secrets::refuse("the brief", text)?;
         let chars = text.chars().count();
         if chars > BRIEF_MAX_CHARS {
             return Err(Error::invalid(format!(
@@ -1894,7 +1903,14 @@ impl Store {
                                         seen_event, agent)
                  VALUES (?1, 'pulled', 'item', ?2,
                          (SELECT context_epoch FROM sessions WHERE id = ?1), ?3, ?4, ?5, ?6)",
-                params![sid, item_id, via, text.trim_end(), mark, self.actor.agent],
+                params![
+                    sid,
+                    item_id,
+                    via,
+                    secrets::mask(text.trim_end()),
+                    mark,
+                    self.actor.agent
+                ],
             )?;
         }
         Ok(())
@@ -1926,7 +1942,13 @@ impl Store {
                                             agent)
                      VALUES (?1, 'pulled', 'session', ?2,
                              (SELECT context_epoch FROM sessions WHERE id = ?1), ?3, ?4, ?5)",
-                    params![sid, id, via, text, self.actor.agent],
+                    params![
+                        sid,
+                        id,
+                        via,
+                        secrets::mask_opt(text.as_deref()),
+                        self.actor.agent
+                    ],
                 )?;
             }
         }
@@ -1939,6 +1961,7 @@ impl Store {
         if scope.is_empty() || text.is_empty() {
             return Err(Error::invalid("rule scope and text are both required"));
         }
+        secrets::refuse("the rule", text)?;
         self.write(|w| {
             w.conn.execute(
                 "INSERT INTO rules(scope, text, always, origin_branch, search_text)

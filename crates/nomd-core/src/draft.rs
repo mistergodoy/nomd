@@ -305,6 +305,9 @@ impl Writer<'_> {
                 [id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )?;
+        // Made by nomd, not the agent: masked, never refused (#169).
+        let summary: &str = &crate::secrets::mask(summary);
+        let next_step: &str = &crate::secrets::mask(next_step);
         let (summary, next_step) = if source == "draft" || !taken_over {
             let room = START_BUDGET.saturating_sub(self.start_budget_used(Some(id))?);
             fit_handoff(summary, next_step, room)
@@ -438,9 +441,10 @@ impl Store {
         let Some(id) = self.actor().session_id else {
             return Ok(());
         };
+        // The user's message, which nomd cannot refuse: its secrets masked.
         let prompt = a
             .prompt
-            .map(|p| cut(p, PROMPT_CHARS))
+            .map(|p| cut(&crate::secrets::mask(p), PROMPT_CHARS))
             .filter(|p| !p.is_empty());
         let mut files: Vec<&str> = a.files.iter().map(String::as_str).collect();
         files.sort_unstable();

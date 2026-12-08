@@ -829,3 +829,48 @@ fn a_database_newer_than_the_hooks_warns_without_blocking() {
     assert!(context(&start).contains("newer nomd"), "{start}");
     assert_eq!(hook(d, &db, "stop", input), Value::Null);
 }
+
+/// #169: a key in the user's message is masked before it is stored (and
+/// before the relevance judge would see it); a key in `nomd add` is
+/// refused.
+#[test]
+fn a_secret_in_the_message_is_masked_and_in_an_item_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    ok(d, &db, &["init"]);
+    let token = "ghp_1234567890abcdefghijABCDEFGHIJ123456";
+    hook(
+        d,
+        &db,
+        "prompt",
+        json!({"session_id": "cc-1", "cwd": d, "prompt": format!("deploy with {token}")}),
+    );
+    let s = Store::open(&db, Actor::default()).unwrap();
+    let stored: i64 = s
+        .connection()
+        .query_row(
+            "SELECT (SELECT count(*) FROM sessions WHERE last_prompt LIKE '%ghp_%')
+                  + (SELECT count(*) FROM injections WHERE message LIKE '%ghp_%')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, 0);
+    let last: String = s
+        .connection()
+        .query_row("SELECT last_prompt FROM sessions", [], |r| r.get(0))
+        .unwrap();
+    assert!(last.contains("[secret: a GitHub token]"), "{last}");
+    drop(s);
+
+    let out = nomd(
+        d,
+        &db,
+        &["add", "Deploy", "--body", &format!("key {token}")],
+        "",
+    );
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("secret") && !err.contains("ghp_"), "{err}");
+}

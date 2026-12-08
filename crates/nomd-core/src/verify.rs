@@ -14,7 +14,11 @@
 //! `in_progress` untouched for 14+ days, sessions never ended (no activity
 //! for more than a day, or their transcript deleted), claims of ended
 //! sessions, claims 3+ days old, branches to resolve (`branch.rs`),
-//! branches written to after being resolved, and tags that are not topics.
+//! branches written to after being resolved, tags that are not topics, and
+//! keys, tokens or passwords stored before nomd refused them ([`crate::secrets`]):
+//! in what was written on purpose always, in the captured messages, injected
+//! texts and history only in the full run (`--fix` masks the first two; the
+//! history is append-only).
 //! It fails only if an `error` is left.
 //!
 //! A session ends at `SessionEnd`, which does not run when the desktop app
@@ -456,11 +460,146 @@ impl Store {
             );
         }
 
+        // ---- secrets stored before #169 (or written outside the core)
+        let written = self.secrets_written()?;
+        if !written.is_empty() {
+            push(
+                Severity::Warning,
+                "secrets",
+                format!(
+                    "possible key, token or password in {}: rewrite it without the value",
+                    written.join(", ")
+                ),
+                false,
+            );
+        }
+        // The captured text, larger: in the full run only (not at
+        // SessionStart).
+        if opts.full {
+            let captured = self.secrets_captured(opts.fix)?;
+            if captured > 0 {
+                push(
+                    Severity::Warning,
+                    "secrets",
+                    format!(
+                        "{captured} captured message(s) or injected text(s) hold a possible \
+                         secret{}",
+                        if opts.fix {
+                            ": masked"
+                        } else {
+                            "; nomd verify --fix masks them"
+                        }
+                    ),
+                    opts.fix,
+                );
+            }
+            let history: i64 = self.secrets_in_history()?;
+            if history > 0 {
+                push(
+                    Severity::Info,
+                    "secrets",
+                    format!(
+                        "{history} value(s) of the history hold a possible secret; the \
+                         history is append-only, so they stay (and in the backups)"
+                    ),
+                    false,
+                );
+            }
+        }
+
         if opts.fix {
             self.connection().execute_batch("PRAGMA optimize")?;
         }
         out.sort_by_key(|f| f.severity);
         Ok(out)
+    }
+
+    /// Where text written on purpose holds a secret: `item #12 body (a
+    /// GitHub token)`. Never the value.
+    fn secrets_written(&self) -> Result<Vec<String>> {
+        const SOURCES: &[&str] = &[
+            "SELECT 'item #' || id, 'title', title FROM items",
+            "SELECT 'item #' || id, 'body', body FROM items WHERE body IS NOT NULL",
+            "SELECT 'item #' || id, 'blocked reason', blocked_reason FROM items
+              WHERE blocked_reason IS NOT NULL",
+            "SELECT 'rule R' || id, 'text', text FROM rules",
+            "SELECT 'the brief', '', value FROM meta WHERE key = 'brief'",
+            "SELECT 'session ' || id, 'handoff', coalesce(summary, '') || char(10) ||
+                    coalesce(next_step, '')
+               FROM sessions WHERE summary IS NOT NULL OR next_step IS NOT NULL",
+            "SELECT 'topic ' || name, 'description', description FROM topics",
+            "SELECT 'md #' || id, 'summary and note', coalesce(summary, '') || char(10) ||
+                    coalesce(note, '')
+               FROM md_files",
+        ];
+        let mut out = Vec::new();
+        for sql in SOURCES {
+            let rows: Vec<(String, String, String)> = self
+                .connection()
+                .prepare(sql)?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            for (place, field, text) in rows {
+                if let Some(s) = crate::secrets::scan(&text).first() {
+                    let place = if field.is_empty() {
+                        place
+                    } else {
+                        format!("{place} {field}")
+                    };
+                    out.push(format!("{place} ({})", s.kind));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Captured messages and injected texts with a secret; masked with
+    /// `fix`. Returns how many.
+    fn secrets_captured(&self, fix: bool) -> Result<usize> {
+        let conn = self.connection();
+        let mut n = 0;
+        for (table, column) in [
+            ("injections", "message"),
+            ("injections", "text"),
+            ("sessions", "last_prompt"),
+        ] {
+            let rows: Vec<(i64, String)> = conn
+                .prepare(&format!(
+                    "SELECT rowid, {column} FROM {table} WHERE {column} IS NOT NULL"
+                ))?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            for (rowid, text) in rows {
+                if let std::borrow::Cow::Owned(masked) = crate::secrets::mask(&text) {
+                    n += 1;
+                    if fix {
+                        conn.execute(
+                            &format!("UPDATE {table} SET {column} = ?1 WHERE rowid = ?2"),
+                            rusqlite::params![masked, rowid],
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(n)
+    }
+
+    /// Values of the history (`events`) with a secret.
+    fn secrets_in_history(&self) -> Result<i64> {
+        let rows: Vec<(Option<String>, Option<String>)> = self
+            .connection()
+            .prepare(
+                "SELECT old_value, new_value FROM events
+                  WHERE old_value IS NOT NULL OR new_value IS NOT NULL",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows
+            .iter()
+            .flat_map(|(o, n)| [o, n])
+            .flatten()
+            .filter(|t| !crate::secrets::scan(t).is_empty())
+            .count() as i64)
     }
 
     /// Rows whose `search_*` columns differ from what the current

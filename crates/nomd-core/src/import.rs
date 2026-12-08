@@ -76,6 +76,34 @@ pub enum Entry {
     },
 }
 
+impl Entry {
+    /// The entry with every secret in its text masked (#169).
+    pub fn masked(&self) -> Entry {
+        let m = |t: &str| crate::secrets::mask(t).into_owned();
+        match self {
+            Entry::Item {
+                kind,
+                title,
+                body,
+                done,
+                parent,
+            } => Entry::Item {
+                kind: *kind,
+                title: m(title),
+                body: body.as_deref().map(m),
+                done: *done,
+                parent: *parent,
+            },
+            Entry::Rule { text } => Entry::Rule { text: m(text) },
+            Entry::Handoff { summary, next_step } => Entry::Handoff {
+                summary: m(summary),
+                next_step: m(next_step),
+            },
+            Entry::Brief { text } => Entry::Brief { text: m(text) },
+        }
+    }
+}
+
 const TITLE_MAX: usize = 120;
 
 fn heading(line: &str) -> Option<(usize, &str)> {
@@ -380,6 +408,10 @@ impl Store {
     /// Writes the entries of one file. `source` is recorded as a file
     /// reference of each item.
     pub fn import_entries(&mut self, source: &str, entries: &[Entry]) -> Result<ImportReport> {
+        // A markdown file may hold a key: it comes in masked (#169), not
+        // refused, or one secret would stop the whole import.
+        let entries: Vec<Entry> = entries.iter().map(Entry::masked).collect();
+        let entries = entries.as_slice();
         let mut report = ImportReport::default();
         let mut ids: Vec<Option<i64>> = vec![None; entries.len()];
         let mut to_close: Vec<i64> = Vec::new();

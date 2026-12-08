@@ -1,0 +1,204 @@
+//! #169: keys, tokens and passwords never go into the database. Written
+//! on purpose: refused, the value never echoed. Captured: masked.
+
+use nomd_core::draft::Activity;
+use nomd_core::import::Entry;
+use nomd_core::verify::VerifyOptions;
+use nomd_core::{Actor, ItemPatch, Kind, NewItem, Status, Store};
+
+const GH: &str = "ghp_1234567890abcdefghijABCDEFGHIJ123456";
+
+fn refused(r: nomd_core::Result<impl std::fmt::Debug>, field: &str) {
+    let err = r.expect_err("should be refused").to_string();
+    assert!(err.contains(field) && err.contains("secret"), "{err}");
+    assert!(!err.contains("ghp_") && !err.contains("hunter"), "{err}");
+}
+
+fn count(s: &Store, sql: &str) -> i64 {
+    s.connection().query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+#[test]
+fn what_is_written_on_purpose_is_refused() {
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let mut new = NewItem::new(Kind::Task, "Deploy");
+    new.body = Some(format!("use the token {GH}"));
+    refused(s.create_item(new), "the body");
+    refused(
+        s.create_item(NewItem::new(Kind::Note, "password=hunter22")),
+        "the title",
+    );
+    assert_eq!(count(&s, "SELECT count(*) FROM items"), 0);
+
+    let id = s.create_item(NewItem::new(Kind::Task, "Deploy")).unwrap();
+    refused(
+        s.update_item(
+            id,
+            ItemPatch {
+                body: Some(Some(format!("export GITHUB_TOKEN={GH}"))),
+                ..Default::default()
+            },
+        ),
+        "the body",
+    );
+    refused(
+        s.set_status(id, Status::Blocked, Some("waiting: senha: hunter2024")),
+        "the reason",
+    );
+    refused(
+        s.create_rule("project", &format!("Push with {GH}"), true),
+        "the rule",
+    );
+    refused(s.set_brief(&format!("A parser. Key {GH}")), "the brief");
+    s.start_session(Some("cc-1")).unwrap();
+    refused(
+        s.record_session("done", &format!("push with {GH}")),
+        "the next step",
+    );
+
+    // Talking about secrets is fine.
+    s.update_item(
+        id,
+        ItemPatch {
+            body: Some(Some(
+                "The token lives in $GITHUB_TOKEN; password=<from the vault>".to_owned(),
+            )),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        count(
+            &s,
+            "SELECT count(*) FROM events WHERE new_value LIKE '%ghp_%'"
+        ),
+        0
+    );
+}
+
+#[test]
+fn what_is_captured_is_masked() {
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    s.start_session(Some("cc-1")).unwrap();
+    // The user's message.
+    let prompt = format!("deploy with {GH} now");
+    s.note_activity(&Activity {
+        prompt: Some(&prompt),
+        files: &[],
+        head: None,
+        transcript: None,
+    })
+    .unwrap();
+    let last: String = s
+        .connection()
+        .query_row("SELECT last_prompt FROM sessions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(last, "deploy with [secret: a GitHub token] now");
+    // The context built for it.
+    s.context_prompt(&prompt, &[], 2000, &nomd_core::context::DEFAULT_COUNTER)
+        .unwrap();
+    assert_eq!(
+        count(
+            &s,
+            "SELECT count(*) FROM injections WHERE message LIKE '%ghp_%'"
+        ),
+        0
+    );
+
+    // An imported markdown file.
+    let report = s
+        .import_entries(
+            "NOTES.md",
+            &[
+                Entry::Item {
+                    kind: Kind::Note,
+                    title: "Deploy key".to_owned(),
+                    body: Some(format!("token {GH}")),
+                    done: false,
+                    parent: None,
+                },
+                Entry::Rule {
+                    text: "Connect with postgres://app:hunter22@db/app".to_owned(),
+                },
+            ],
+        )
+        .unwrap();
+    assert_eq!((report.items, report.rules), (1, 1));
+    let body: String = s
+        .connection()
+        .query_row("SELECT body FROM items", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(body, "token [secret: a GitHub token]");
+    assert_eq!(
+        count(
+            &s,
+            "SELECT count(*) FROM rules WHERE text LIKE '%hunter22%'"
+        ),
+        0
+    );
+}
+
+#[test]
+fn verify_finds_what_an_older_nomd_stored() {
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let id = s.create_item(NewItem::new(Kind::Task, "Deploy")).unwrap();
+    s.start_session(Some("cc-1")).unwrap();
+    // Written before #169, outside the checks.
+    s.connection()
+        .execute(
+            "UPDATE items SET body = ?1 WHERE id = ?2",
+            rusqlite::params![format!("token {GH}"), id],
+        )
+        .unwrap();
+    s.connection()
+        .execute(
+            "UPDATE sessions SET last_prompt = ?1",
+            [format!("use {GH}")],
+        )
+        .unwrap();
+
+    // The quick run (SessionStart): what was written on purpose only.
+    let quick = s
+        .verify(
+            None,
+            VerifyOptions {
+                full: false,
+                fix: true,
+            },
+        )
+        .unwrap();
+    let found: Vec<&str> = quick
+        .iter()
+        .filter(|f| f.check == "secrets")
+        .map(|f| f.message.as_str())
+        .collect();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0].contains(&format!("item #{id} body (a GitHub token)")),
+        "{found:?}"
+    );
+    assert!(!found[0].contains("ghp_"));
+
+    // The full run masks the captured message.
+    let full = s
+        .verify(
+            None,
+            VerifyOptions {
+                full: true,
+                fix: true,
+            },
+        )
+        .unwrap();
+    let captured = full
+        .iter()
+        .find(|f| f.check == "secrets" && f.message.contains("captured"))
+        .expect("captured message reported");
+    assert!(captured.fixed);
+    assert_eq!(
+        count(
+            &s,
+            "SELECT count(*) FROM sessions WHERE last_prompt LIKE '%ghp_%'"
+        ),
+        0
+    );
+}

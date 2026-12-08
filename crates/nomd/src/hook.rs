@@ -279,7 +279,9 @@ fn handle(event: Event, db: Option<PathBuf>) -> Result<Option<String>> {
         Event::Prompt => {
             store.start_session(Some(session))?;
             store.set_context_via(Some("UserPromptSubmit".to_owned()));
-            let prompt = input.prompt.unwrap_or_default();
+            // A key the user pasted goes nowhere from here: not into the
+            // database, not to the relevance judge (#169).
+            let prompt = nomd_core::secrets::mask(&input.prompt.unwrap_or_default()).into_owned();
             if automatic(&prompt) {
                 note(&mut store, None)?;
                 return Ok(None);

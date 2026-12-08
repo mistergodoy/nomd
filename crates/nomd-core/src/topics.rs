@@ -423,6 +423,7 @@ fn check_description(description: &str) -> Result<String> {
              what belongs under it (list its synonyms too: they help catch duplicates)"
         )));
     }
+    crate::secrets::refuse("the description", d)?;
     Ok(d.to_owned())
 }
 

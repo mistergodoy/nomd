@@ -20,6 +20,7 @@ pub mod metrics;
 mod model;
 pub mod render;
 pub mod search;
+pub mod secrets;
 mod store;
 pub mod topics;
 pub mod verify;

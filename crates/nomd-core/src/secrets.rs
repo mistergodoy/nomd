@@ -1,0 +1,566 @@
+//! Keys, tokens and passwords never go into the database (#169).
+//!
+//! The database stays out of git, but it is copied into backups and
+//! exports, and its text goes into other sessions' context and to the
+//! relevance judge (an external service). So the write path checks what
+//! comes in, with one detector ([`scan`]) and two policies:
+//!
+//! - **refuse** ([`refuse`]): text an agent or a person writes on purpose
+//!   (item title, body and blocked reason, rules, the brief, topics,
+//!   handoffs, notes on archived markdown files). The error names the field,
+//!   the kind of secret and where it starts, never the value, so the agent
+//!   can write it again without it;
+//! - **mask** ([`mask`]): text nomd captures and cannot send back (the
+//!   user's message, the injected context, the automatic handoff, the
+//!   values of the history, an imported markdown file). The secret is
+//!   replaced by `[secret: <kind>]`.
+//!
+//! `nomd verify` looks for secrets in what an older nomd already stored.
+//!
+//! What counts as a secret:
+//! - known formats, by prefix and shape: Anthropic and OpenAI-style `sk-`
+//!   keys, GitHub (`ghp_`, `github_pat_`...), GitLab, Slack, AWS access key
+//!   ids, Google API keys, Stripe, npm, PyPI, SendGrid, JWTs, PEM private
+//!   keys and passwords in URLs (`scheme://user:password@host`);
+//! - assignments to a secret-sounding name (`password=`, `senha:`,
+//!   `api_key=`, `GITHUB_TOKEN=`...). With `=` any real value counts; with
+//!   `:`, which prose uses too ("token: 3500", "senha: pede"), the value
+//!   needs letters and digits and 8 characters or more;
+//! - long random-looking strings: 40+ characters of base64 or base62 with
+//!   upper case, lower case and digits, and a high Shannon entropy.
+//!
+//! Not secrets: commit hashes, UUIDs and other hex strings (session ids,
+//! sha256), Claude Code's call and agent ids (`toolu_`, `msg_`, `agent_`),
+//! placeholders (`$TOKEN`, `<token>`, `***`, `${VAR}`) and text this module
+//! already masked.
+
+use std::borrow::Cow;
+
+use crate::{Error, Result};
+
+/// A secret found in a text: its byte range and what kind it looks like.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Secret {
+    pub start: usize,
+    pub end: usize,
+    pub kind: &'static str,
+}
+
+/// What a masked secret becomes: `[secret: <kind>]`.
+pub const MASK_PREFIX: &str = "[secret: ";
+
+/// Names whose value is a secret, compared lowercased with `-` as `_`;
+/// `x_token` and `x.token` count as `token`.
+const SECRET_NAMES: &[&str] = &[
+    "password",
+    "passwd",
+    "pwd",
+    "senha",
+    "secret",
+    "token",
+    "apikey",
+    "api_key",
+    "access_key",
+    "secret_key",
+    "private_key",
+    "client_secret",
+];
+
+/// Prefixes of ids that look random and are not secrets.
+const NOT_SECRET_PREFIXES: &[&str] = &["toolu_", "srvtoolu_", "msg_", "req_", "agent_"];
+
+/// Every secret in `text`, in order, without overlaps.
+pub fn scan(text: &str) -> Vec<Secret> {
+    let mut found = Vec::new();
+    private_keys(text, &mut found);
+    let toks = tokens(text);
+    for i in 0..toks.len() {
+        let (pos, tok) = toks[i];
+        if let Some((start, end)) = assignment(text, &toks, i) {
+            found.push(Secret {
+                start,
+                end,
+                kind: "a password or token assigned to a name",
+            });
+            continue;
+        }
+        let t = tok.trim_end_matches(['.', ':', '!', '?']);
+        if let Some((start, end)) = url_password(t) {
+            found.push(Secret {
+                start: pos + start,
+                end: pos + end,
+                kind: "a password in a URL",
+            });
+        } else if let Some(kind) = known(t) {
+            found.push(Secret {
+                start: pos,
+                end: pos + t.len(),
+                kind,
+            });
+        } else if random_looking(t) {
+            found.push(Secret {
+                start: pos,
+                end: pos + t.len(),
+                kind: "a long random-looking string",
+            });
+        }
+    }
+    found.sort_by_key(|s| (s.start, std::cmp::Reverse(s.end)));
+    let mut out: Vec<Secret> = Vec::with_capacity(found.len());
+    for s in found {
+        if out.last().is_none_or(|l| s.start >= l.end) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+/// `text` with every secret replaced by `[secret: <kind>]`.
+pub fn mask(text: &str) -> Cow<'_, str> {
+    let found = scan(text);
+    if found.is_empty() {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for s in found {
+        out.push_str(&text[at..s.start]);
+        out.push_str(MASK_PREFIX);
+        out.push_str(s.kind);
+        out.push(']');
+        at = s.end;
+    }
+    out.push_str(&text[at..]);
+    Cow::Owned(out)
+}
+
+/// [`mask`] for an optional text.
+pub fn mask_opt(text: Option<&str>) -> Option<Cow<'_, str>> {
+    text.map(mask)
+}
+
+/// Refuses `text` for `field` if it holds a secret, without echoing it.
+pub fn refuse(field: &str, text: &str) -> Result<()> {
+    let Some(s) = scan(text).into_iter().next() else {
+        return Ok(());
+    };
+    let at = text[..s.start].chars().count() + 1;
+    Err(Error::Invalid(format!(
+        "{field} looks like it holds a secret ({}, at character {at}): nomd does not store \
+         keys, tokens or passwords. Write it without the value: say where it lives (an \
+         environment variable, a secrets manager)",
+        s.kind
+    )))
+}
+
+/// [`refuse`] for an optional text.
+pub fn refuse_opt(field: &str, text: Option<&str>) -> Result<()> {
+    text.map_or(Ok(()), |t| refuse(field, t))
+}
+
+fn is_delim(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '"' | '\'' | '`' | '(' | ')' | '<' | '>' | '[' | ']' | '{' | '}' | ',' | ';' | '|'
+        )
+}
+
+/// Words of `text` with their byte offsets: runs between delimiters.
+fn tokens(text: &str) -> Vec<(usize, &str)> {
+    let mut out = Vec::new();
+    let mut start = None;
+    for (i, c) in text.char_indices() {
+        match (is_delim(c), start) {
+            (true, Some(s)) => {
+                out.push((s, &text[s..i]));
+                start = None;
+            }
+            (false, None) => start = Some(i),
+            _ => {}
+        }
+    }
+    if let Some(s) = start {
+        out.push((s, &text[s..]));
+    }
+    out
+}
+
+fn secret_name(key: &str) -> bool {
+    let key = key
+        .trim_start_matches(['-', '$', '@'])
+        .to_lowercase()
+        .replace('-', "_");
+    SECRET_NAMES.iter().any(|n| {
+        key == *n
+            || key
+                .strip_suffix(n)
+                .is_some_and(|rest| rest.ends_with('_') || rest.ends_with('.'))
+    })
+}
+
+fn placeholder(v: &str) -> bool {
+    let lower = v.to_lowercase();
+    v.starts_with(['$', '%', '<', '{', '*', '['])
+        || v.contains("...")
+        || v.contains('…')
+        || v.chars().all(|c| c == v.chars().next().unwrap_or(' '))
+        || matches!(
+            lower.as_str(),
+            "none" | "null" | "nil" | "true" | "false" | "redacted" | "changeme" | "example"
+        )
+        || lower.starts_with("your_")
+        || lower.starts_with("your-")
+        || lower.starts_with("env:")
+}
+
+/// Only spaces and quotes between a separator and its value: anything else
+/// (a comma, a closing backtick, a new line) means the value is not there.
+fn adjacent(gap: &str) -> bool {
+    gap.chars().all(|c| matches!(c, ' ' | '\t' | '"' | '\''))
+}
+
+/// The value of `name=value` or `name: value` starting at token `i`, if the
+/// name sounds secret and the value is real.
+fn assignment(text: &str, toks: &[(usize, &str)], i: usize) -> Option<(usize, usize)> {
+    let (pos, tok) = toks[i];
+    // `key=value` or `key:value` in one token.
+    if let Some(sep_at) = tok.find(['=', ':']) {
+        let (key, rest) = tok.split_at(sep_at);
+        let sep = rest.as_bytes()[0];
+        let value = &rest[1..];
+        if !key.is_empty() && secret_name(key) {
+            if !value.is_empty() {
+                // `password=:` or `senha:` followed by nothing of its own.
+                return value_span(pos + sep_at + 1, value, sep);
+            }
+            // `key=` then the value in the next token.
+            let (vpos, v) = *toks.get(i + 1)?;
+            if !adjacent(&text[pos + tok.len()..vpos]) {
+                return None;
+            }
+            return value_span(vpos, v, sep);
+        }
+        return None;
+    }
+    // `key = value`, `key : value`.
+    if secret_name(tok) {
+        let (spos, s) = *toks.get(i + 1)?;
+        if (s == "=" || s == ":") && adjacent(&text[pos + tok.len()..spos]) {
+            let (vpos, v) = *toks.get(i + 2)?;
+            if adjacent(&text[spos + 1..vpos]) {
+                return value_span(vpos, v, s.as_bytes()[0]);
+            }
+        }
+    }
+    None
+}
+
+fn value_span(pos: usize, value: &str, sep: u8) -> Option<(usize, usize)> {
+    let v = value.trim_end_matches([',', '.', ';']);
+    if v.is_empty() || v.ends_with([':', '=']) || placeholder(v) {
+        return None;
+    }
+    let real = if sep == b'=' {
+        v.chars().count() >= 4
+    } else {
+        v.chars().count() >= 8
+            && v.chars().any(char::is_alphabetic)
+            && v.chars().any(|c| c.is_ascii_digit())
+    };
+    real.then_some((pos, pos + v.len()))
+}
+
+fn tail_ok(rest: &str, min: usize) -> bool {
+    rest.len() >= min
+        && rest
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// The kind of a token in a known secret format.
+fn known(t: &str) -> Option<&'static str> {
+    let after = |p: &str| t.strip_prefix(p);
+    if let Some(r) = after("sk-ant-") {
+        return tail_ok(r, 20).then_some("an Anthropic API key");
+    }
+    if let Some(r) = after("sk-") {
+        return (tail_ok(r, 20) && r.chars().any(|c| c.is_ascii_digit()))
+            .then_some("an API key (sk-)");
+    }
+    for p in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"] {
+        if let Some(r) = after(p) {
+            return tail_ok(r, 30).then_some("a GitHub token");
+        }
+    }
+    if let Some(r) = after("glpat-") {
+        return tail_ok(r, 20).then_some("a GitLab token");
+    }
+    for p in ["xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-", "xapp-"] {
+        if let Some(r) = after(p) {
+            return tail_ok(r, 10).then_some("a Slack token");
+        }
+    }
+    for p in ["AKIA", "ASIA"] {
+        if let Some(r) = after(p) {
+            return (r.len() == 16
+                && r.chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()))
+            .then_some("an AWS access key");
+        }
+    }
+    if let Some(r) = after("AIza") {
+        return (r.len() == 35 && tail_ok(r, 35)).then_some("a Google API key");
+    }
+    for p in ["sk_live_", "rk_live_", "sk_test_", "rk_test_"] {
+        if let Some(r) = after(p) {
+            return tail_ok(r, 16).then_some("a Stripe key");
+        }
+    }
+    if let Some(r) = after("npm_") {
+        return (r.len() == 36 && tail_ok(r, 36)).then_some("an npm token");
+    }
+    if let Some(r) = after("pypi-") {
+        return tail_ok(r, 50).then_some("a PyPI token");
+    }
+    if let Some(r) = after("SG.") {
+        let parts: Vec<&str> = r.split('.').collect();
+        return (parts.len() == 2 && parts.iter().all(|p| tail_ok(p, 16)))
+            .then_some("a SendGrid key");
+    }
+    if t.starts_with("eyJ") {
+        let parts: Vec<&str> = t.split('.').collect();
+        return (parts.len() == 3 && t.len() >= 40 && parts.iter().all(|p| tail_ok(p, 10)))
+            .then_some("a JWT");
+    }
+    None
+}
+
+/// The password of `scheme://user:password@host`, as a byte range of `t`.
+fn url_password(t: &str) -> Option<(usize, usize)> {
+    let scheme_end = t.find("://")? + 3;
+    let rest = &t[scheme_end..];
+    let authority = &rest[..rest.find('/').unwrap_or(rest.len())];
+    let at = authority.rfind('@')?;
+    let colon = authority[..at].find(':')?;
+    let pass = &authority[colon + 1..at];
+    (!pass.is_empty() && !placeholder(pass)).then_some((scheme_end + colon + 1, scheme_end + at))
+}
+
+fn random_looking(t: &str) -> bool {
+    if t.len() < 40
+        || NOT_SECRET_PREFIXES.iter().any(|p| t.starts_with(p))
+        || !t
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '_' | '-'))
+        || t.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+    {
+        return false;
+    }
+    t.chars().any(|c| c.is_ascii_uppercase())
+        && t.chars().any(|c| c.is_ascii_lowercase())
+        && t.chars().any(|c| c.is_ascii_digit())
+        && entropy(t) >= 4.5
+}
+
+/// Shannon entropy of `t`, in bits per character.
+fn entropy(t: &str) -> f64 {
+    let mut counts = [0u32; 128];
+    for b in t.bytes() {
+        counts[(b & 0x7f) as usize] += 1;
+    }
+    let n = t.len() as f64;
+    counts
+        .iter()
+        .filter(|&&c| c > 0)
+        .map(|&c| {
+            let p = f64::from(c) / n;
+            -p * p.log2()
+        })
+        .sum()
+}
+
+/// PEM private keys: the header, then key material on the next line, up to
+/// the footer (or the end of the text).
+fn private_keys(text: &str, out: &mut Vec<Secret>) {
+    let mut from = 0;
+    while let Some(rel) = text[from..].find("-----BEGIN ") {
+        let start = from + rel;
+        let head_rest = &text[start + 11..];
+        let Some(dash) = head_rest.find("-----") else {
+            break;
+        };
+        let label = &head_rest[..dash];
+        let header_end = start + 11 + dash + 5;
+        from = header_end;
+        if !label.ends_with("PRIVATE KEY")
+            || !label.chars().all(|c| c.is_ascii_uppercase() || c == ' ')
+        {
+            continue;
+        }
+        let body = text[header_end..].trim_start_matches(['\r', '\n']);
+        let first = body.lines().next().unwrap_or("");
+        if first.len() < 20
+            || !first
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+/=".contains(c))
+        {
+            continue;
+        }
+        let end = text[header_end..]
+            .find("-----END ")
+            .and_then(|e| {
+                let footer = header_end + e;
+                text[footer + 9..].find("-----").map(|d| footer + 9 + d + 5)
+            })
+            .unwrap_or(text.len());
+        out.push(Secret {
+            start,
+            end,
+            kind: "a private key",
+        });
+        from = end;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kind(text: &str) -> Option<&'static str> {
+        scan(text).first().map(|s| s.kind)
+    }
+
+    const GH: &str = "ghp_1234567890abcdefghijABCDEFGHIJ123456";
+
+    #[test]
+    fn known_formats() {
+        let cases = [
+            (
+                "key sk-ant-api03-AbCdEf1234567890xyzXYZ-_abc here",
+                "Anthropic",
+            ),
+            ("OPENAI sk-proj-1234567890abcdefABCDEF", "sk-"),
+            (GH, "GitHub"),
+            (
+                "github_pat_11ABCDEFG0123456789_abcdefghijklmnopqrstuv",
+                "GitHub",
+            ),
+            ("glpat-abcdefghij1234567890", "GitLab"),
+            ("xoxb-123456789012-abcdefABCDEF", "Slack"),
+            ("AKIAIOSFODNN7EXAMPLE", "AWS"),
+            ("AIzaSyA1234567890abcdefghijklmnopqrstuv", "Google"),
+            ("sk_live_51H8abcdefghijklmnop", "Stripe"),
+            ("npm_abcdefghijklmnopqrstuvwxyz0123456789", "npm"),
+            (
+                "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+                "JWT",
+            ),
+            ("postgres://admin:hunter22@db.example.com/app", "URL"),
+        ];
+        for (text, want) in cases {
+            let k = kind(text).unwrap_or_else(|| panic!("not found in {text}"));
+            assert!(k.contains(want), "{text}: {k}");
+        }
+    }
+
+    #[test]
+    fn private_key_blocks() {
+        let pem = "before\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gun\nVTLw7onLRnrq0/IzW7yWR7QkrmBL7jTKEn5u+qKhbwKfBstIs+bMY2Zkp18gnTxK\n-----END RSA PRIVATE KEY-----\nafter";
+        let s = scan(pem);
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].kind, "a private key");
+        assert_eq!(mask(pem), "before\n[secret: a private key]\nafter");
+        // Talking about the format is not a key.
+        assert!(scan("-----BEGIN ... PRIVATE KEY-----").is_empty());
+        assert!(scan("-----BEGIN RSA PRIVATE KEY----- headers").is_empty());
+    }
+
+    #[test]
+    fn assignments() {
+        for text in [
+            "password=hunter22",
+            "export GITHUB_TOKEN=abcd1234",
+            "api_key: \"AbCd1234XyZ\"",
+            "senha: minhaSenha123",
+            "db.password = s3cr3tvalue",
+            "client-secret=qwerty12",
+            "NOMD_TOKEN='zzzz9999'",
+        ] {
+            assert_eq!(
+                kind(text),
+                Some("a password or token assigned to a name"),
+                "{text}"
+            );
+        }
+        for text in [
+            "token: 3500",
+            "tokens: 3500",
+            "sudo pede senha: pede a do dono",
+            "`password=`, `senha:`, `token=` e `api_key=`",
+            "password=$DB_PASSWORD",
+            "token=<your token>",
+            "password: ***",
+            "api_key=${API_KEY}",
+            "secret: the reason why",
+            "max_tokens=1024",
+            "senha:",
+        ] {
+            assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
+        }
+    }
+
+    #[test]
+    fn legitimate_ids_are_not_secrets() {
+        for text in [
+            "commit 3dcd1e8a5b7c9d0e1f2a3b4c5d6e7f8091a2b3c4 on main",
+            "sha256 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+            "session 6f1c2d3e-4b5a-6978-8a9b-0c1d2e3f4a5b",
+            "call toolu_01AbCdEfGhIjKlMnOpQrStUvWxYz0123456789",
+            "crates/nomd-core/migrations/0017_agents.sql",
+            "SessionStartHookAdditionalContextBudget",
+            "https://github.com/owner/repo/pull/12",
+            "ssh user@sd-server",
+            "sk-learn and sk-ant- are names",
+            "JWT eyJ... and the sk- prefix",
+        ] {
+            assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
+        }
+    }
+
+    #[test]
+    fn random_strings() {
+        let s = "the value Zx9Qm2Lp7Rt4Vb8Nc1Hy6Kd3Wf5Gs0Ja2Ue7Io4Pz is long";
+        assert_eq!(kind(s), Some("a long random-looking string"));
+    }
+
+    #[test]
+    fn mask_replaces_only_the_secret() {
+        let text = format!("use {GH} and password=hunter22, then go");
+        assert_eq!(
+            mask(&text),
+            "use [secret: a GitHub token] and password=[secret: a password or token assigned to a name], then go"
+        );
+        // Masked text is clean.
+        assert!(scan(&mask(&text)).is_empty());
+        assert!(matches!(mask("nothing here"), Cow::Borrowed(_)));
+        assert_eq!(
+            mask("postgres://admin:hunter22@db/app"),
+            "postgres://admin:[secret: a password in a URL]@db/app"
+        );
+    }
+
+    #[test]
+    fn refusal_names_the_field_never_the_value() {
+        let err = refuse("body", &format!("token {GH}"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("body") && err.contains("GitHub token"),
+            "{err}"
+        );
+        assert!(err.contains("at character 7"), "{err}");
+        assert!(!err.contains("ghp_"), "{err}");
+        assert!(refuse("body", "fine").is_ok());
+    }
+}
