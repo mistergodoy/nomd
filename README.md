@@ -116,8 +116,9 @@ Merged branches, including merged-and-deleted ones, are detected from git.
   with filters by kind, status, topic, priority, branch and text. Item bodies
   are rendered from Markdown (lists, code, bold, links, headings), with their
   images. A Sessions tab lists every session with the `nomd stats` numbers,
-  and each session's page shows its context history: every entry injected,
-  in order, with what brought it (the hook and its source, under the message
+  and each session's page shows its context history: everything nomd put
+  into the conversation, the usage guide, headings, the Stop hook's request
+  and the MCP server's instructions included, in order, with what brought it (the hook and its source, under the message
   it answered, or the MCP tool or CLI command the agent called), why it came
   (signals, score), its tokens and what became of it. A Docs tab lists every
   command and MCP tool with a summary and, opened, its usage and arguments,

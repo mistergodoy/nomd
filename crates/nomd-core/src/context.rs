@@ -16,9 +16,8 @@
 //! by up to `START_TITLES_MAX` percent of it, and a line says how many did
 //! not fit even then. Those items come
 //! as titles only (#92): the agent calls `show` for one it needs, and a
-//! message about one still brings its body. The guide, the brief and the open sessions are
-//! not recorded in `injections`; the title lines are, as `title_only`
-//! (see below). A resume in the same epoch (`Store::context_resume`)
+//! message about one still brings its body. The title lines are recorded
+//! as `title_only` (see below). A resume in the same epoch (`Store::context_resume`)
 //! brings only the rules and handoffs not given yet: the conversation
 //! still has the rest.
 //! The MCP tool `todo` does not send again what this put in the
@@ -88,9 +87,16 @@
 //!
 //! # What is recorded
 //!
-//! Every entry about an item, rule or handoff goes to `injections` with the
-//! exact text that went in (`injections.text`), which the session page
-//! shows. A title line (the start's item lists, an index line) is recorded
+//! Everything a context puts into the conversation goes to `injections`,
+//! in order, with the exact text that went in (`injections.text`), which
+//! the session page shows: the records of one context add up to its text
+//! (#103; `Builder::emit` is the one way into it). An entry about an item,
+//! rule or handoff names it; any other piece (the guide, a heading, the
+//! brief, an open session, a note) is `target_type = 'text'`, named by
+//! `injections.piece`. Text said outside a context (the start's `nomd
+//! verify` notes, the Stop hook's request, the MCP server's instructions)
+//! goes in through `Store::record_text`. Such pieces count as tokens in
+//! `nomd stats`, never as hit or noise, and never as given. A title line (the start's item lists, an index line) is recorded
 //! with `title_only`: it does not count as given, so it neither blocks a
 //! later full injection nor counts as hit or noise (`metrics.rs`).
 //!
@@ -366,10 +372,14 @@ struct Builder<'a> {
     overflow: usize,
 }
 
-/// One row of `injections` to write: exactly the text that went in.
+/// One row of `injections` to write: exactly the text that went in. The
+/// records of one context, in order, add up to its text (#103).
 struct Record {
-    target: Target,
-    score: f64,
+    /// What the entry is about; `None` for a piece of text of its own
+    /// (`injections.target_type = 'text'`), named by `piece`.
+    target: Option<Target>,
+    piece: Option<&'static str>,
+    score: Option<f64>,
     tokens: usize,
     signals: String,
     text: String,
@@ -493,27 +503,28 @@ impl<'a> Builder<'a> {
     }
 
     /// Adds an entry if it fits. Returns whether it was added.
-    fn push(
-        &mut self,
-        text: &str,
-        target: Option<Target>,
-        score: f64,
-        signals: &BTreeSet<Signal>,
-    ) -> bool {
-        self.add(text, target, score, signals, false)
+    fn push(&mut self, text: &str, target: Target, score: f64, signals: &BTreeSet<Signal>) -> bool {
+        self.add(text, Some(target), None, Some(score), signals, false)
+    }
+
+    /// Adds a piece of text about no entry (the brief, an open session, a
+    /// note) if it fits, recorded as `piece`.
+    fn push_text(&mut self, text: &str, piece: &'static str) -> bool {
+        self.add(text, None, Some(piece), None, &BTreeSet::new(), false)
     }
 
     /// Adds an entry's title line if it fits: recorded as `title_only`,
     /// so the history shows it but the entry counts as not given.
     fn push_title(&mut self, line: &str, target: Target) -> bool {
-        self.add(line, Some(target), 0.0, &BTreeSet::new(), true)
+        self.add(line, Some(target), None, None, &BTreeSet::new(), true)
     }
 
     fn add(
         &mut self,
         text: &str,
         target: Option<Target>,
-        score: f64,
+        piece: Option<&'static str>,
+        score: Option<f64>,
         signals: &BTreeSet<Signal>,
         title_only: bool,
     ) -> bool {
@@ -526,24 +537,46 @@ impl<'a> Builder<'a> {
         if self.used + cost > self.budget {
             return false;
         }
-        self.out.push_str(&header);
-        self.out.push_str(text);
+        if self.section.take().is_some() {
+            self.emit(header, None, Some("heading"), None, String::new(), false);
+        }
+        let mut text = text.to_owned();
         if !text.ends_with('\n') {
-            self.out.push('\n');
+            text.push('\n');
         }
-        self.section = None;
+        self.emit(
+            text,
+            target,
+            piece,
+            score,
+            Signal::join(signals),
+            title_only,
+        );
         self.used += cost;
-        if let Some(target) = target {
-            self.records.push(Record {
-                target,
-                score,
-                tokens: cost,
-                signals: Signal::join(signals),
-                text: text.trim_end().to_owned(),
-                title_only,
-            });
-        }
         true
+    }
+
+    /// The one way into the context's text: every piece goes out with its
+    /// record, so what is recorded is exactly what was said (#103).
+    fn emit(
+        &mut self,
+        text: String,
+        target: Option<Target>,
+        piece: Option<&'static str>,
+        score: Option<f64>,
+        signals: String,
+        title_only: bool,
+    ) {
+        self.out.push_str(&text);
+        self.records.push(Record {
+            target,
+            piece,
+            score: score.filter(|_| !title_only),
+            tokens: self.counter.tokens(&text),
+            signals,
+            text,
+            title_only,
+        });
     }
 
     /// Title line for what did not fit (`target`: what it is about, recorded
@@ -560,64 +593,81 @@ impl<'a> Builder<'a> {
     /// start of a session: the guide matters most in an empty project).
     fn finish(mut self, preamble: &str, always: bool) -> Result<Context> {
         let indexed = self.index.len() + self.overflow;
-        let full = self.records.iter().filter(|r| !r.title_only).count();
+        let full = self
+            .records
+            .iter()
+            .filter(|r| r.target.is_some() && !r.title_only)
+            .count();
         if !self.index.is_empty() {
-            let _ = writeln!(
-                self.out,
-                "## also relevant (titles only; call show for details)"
+            self.emit(
+                "## also relevant (titles only; call show for details)\n".into(),
+                None,
+                Some("heading"),
+                None,
+                String::new(),
+                false,
             );
             for (line, target) in std::mem::take(&mut self.index) {
-                let _ = writeln!(self.out, "{line}");
-                if let Some(target) = target {
-                    self.records.push(Record {
-                        target,
-                        score: 0.0,
-                        tokens: self.counter.tokens(&line),
-                        signals: String::new(),
-                        text: line,
-                        title_only: true,
-                    });
-                }
+                let piece = target.is_none().then_some("index");
+                self.emit(
+                    format!("{line}\n"),
+                    target,
+                    piece,
+                    None,
+                    String::new(),
+                    true,
+                );
             }
             if self.overflow > 0 {
-                let _ = writeln!(self.out, "... and {} more", self.overflow);
+                let more = format!("... and {} more\n", self.overflow);
+                self.emit(more, None, Some("index"), None, String::new(), false);
             }
         }
         if self.out.is_empty() && !always {
             return Ok(Context::default());
         }
-        let text = if preamble.is_empty() {
-            std::mem::take(&mut self.out)
-        } else {
-            format!("{preamble}\n{}", self.out)
-        };
+        if !preamble.is_empty() {
+            let piece = if preamble == GUIDE {
+                "guide"
+            } else {
+                "preamble"
+            };
+            let text = format!("{preamble}\n");
+            self.records.insert(
+                0,
+                Record {
+                    target: None,
+                    piece: Some(piece),
+                    score: None,
+                    tokens: self.counter.tokens(&text),
+                    signals: String::new(),
+                    text: text.clone(),
+                    title_only: false,
+                },
+            );
+            self.out.insert_str(0, &text);
+        }
+        let text = std::mem::take(&mut self.out);
+        debug_assert_eq!(
+            text,
+            self.records
+                .iter()
+                .map(|r| r.text.as_str())
+                .collect::<String>(),
+            "every piece of the context is recorded (#103)"
+        );
         let tokens = self.counter.tokens(&text);
         if let Some((session, epoch)) = self.session {
             let tx = self.conn.unchecked_transaction()?;
-            {
-                let mut stmt = tx.prepare(
-                    "INSERT INTO injections(session_id, origin, target_type, target_id,
-                                            score, tokens, epoch, signals, via, message,
-                                            text, title_only)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            for r in &self.records {
+                insert(
+                    &tx,
+                    (session, epoch),
+                    self.origin,
+                    self.via.as_deref(),
+                    self.message.as_deref(),
+                    r,
                 )?;
-                for r in &self.records {
-                    let (kind, id) = r.target.parts();
-                    stmt.execute(params![
-                        session,
-                        self.origin,
-                        kind,
-                        id,
-                        (!r.title_only).then_some(r.score),
-                        r.tokens as i64,
-                        epoch,
-                        (!r.signals.is_empty()).then_some(&r.signals),
-                        self.via,
-                        self.message,
-                        r.text,
-                        r.title_only
-                    ])?;
-                }
             }
             tx.commit()?;
         }
@@ -628,6 +678,92 @@ impl<'a> Builder<'a> {
             indexed,
             ..Context::default()
         })
+    }
+}
+
+/// Writes one record to `injections` for `session` (its id and epoch).
+fn insert(
+    conn: &Connection,
+    session: (i64, i64),
+    origin: &str,
+    via: Option<&str>,
+    message: Option<&str>,
+    r: &Record,
+) -> Result<()> {
+    let (kind, id) = r.target.map_or(("text", 0), Target::parts);
+    conn.execute(
+        "INSERT INTO injections(session_id, origin, target_type, target_id, score, tokens,
+                                epoch, signals, via, message, text, title_only, piece)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        params![
+            session.0,
+            origin,
+            kind,
+            id,
+            r.score,
+            r.tokens as i64,
+            session.1,
+            (!r.signals.is_empty()).then_some(&r.signals),
+            via,
+            message,
+            r.text,
+            r.title_only,
+            r.piece
+        ],
+    )?;
+    Ok(())
+}
+
+impl Store {
+    /// Whether this session has a recorded piece of text named `piece`
+    /// (`false` without a session).
+    pub fn has_text(&self, piece: &str) -> Result<bool> {
+        let Some(id) = self.actor().session_id else {
+            return Ok(false);
+        };
+        Ok(self.connection().query_row(
+            "SELECT EXISTS (SELECT 1 FROM injections
+                             WHERE session_id = ?1 AND target_type = 'text' AND piece = ?2)",
+            params![id, piece],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Records text that reaches the conversation outside a context built
+    /// here: the start's `nomd verify` notes, the Stop hook's request, the
+    /// MCP server's instructions (#103). `origin` is `start`, `prompt`,
+    /// `pulled` or `stop`; `piece` says what it is; `via` what brought it
+    /// (else the one set by [`Store::set_context_via`]). No-op without a
+    /// session.
+    pub fn record_text(
+        &self,
+        origin: &str,
+        piece: &'static str,
+        via: Option<&str>,
+        text: &str,
+        counter: &dyn TokenCounter,
+    ) -> Result<()> {
+        let Some(id) = self.actor().session_id else {
+            return Ok(());
+        };
+        let record = Record {
+            target: None,
+            piece: Some(piece),
+            score: None,
+            tokens: counter.tokens(text),
+            signals: String::new(),
+            text: text.to_owned(),
+            title_only: false,
+        };
+        let via = via.or(self.context_via());
+        insert(
+            self.connection(),
+            (id, self.context_epoch()?),
+            origin,
+            via,
+            None,
+            &record,
+        )
     }
 }
 
@@ -809,7 +945,7 @@ impl Store {
         // Not recorded: it is the same every session (like the guide).
         if full && let Some(brief) = self.brief()? {
             b.section("project");
-            b.push(&brief, None, 0.0, &BTreeSet::new());
+            b.push_text(&brief, "project");
         }
 
         b.section("rules");
@@ -818,7 +954,7 @@ impl Store {
             if !b.already(t, Some(&r.updated_at))? {
                 b.push(
                     &render::rule_line(&r),
-                    Some(t),
+                    t,
                     ALWAYS_RULE,
                     &BTreeSet::from([Signal::AlwaysRule]),
                 );
@@ -835,7 +971,7 @@ impl Store {
             }
             if !b.push(
                 &render::handoff(&s),
-                Some(t),
+                t,
                 ALWAYS_RULE,
                 &BTreeSet::from([Signal::Handoff]),
             ) {
@@ -852,7 +988,7 @@ impl Store {
             b.section("other open sessions");
             for s in self.open_sessions()? {
                 let d = self.draft(s.id)?;
-                b.push(&render::open_session(&s, &d), None, 0.0, &BTreeSet::new());
+                b.push_text(&render::open_session(&s, &d), "open session");
             }
         }
 
@@ -883,7 +1019,7 @@ impl Store {
             b.budget = b
                 .budget
                 .max(b.used + counter.tokens("## left out\n") + counter.tokens(&note));
-            b.push(&note, None, 0.0, &BTreeSet::new());
+            b.push_text(&note, "note");
         }
 
         b.finish(START_PREAMBLE, true)
@@ -1172,7 +1308,7 @@ impl Store {
             };
             let t = Target::Rule(id);
             if !b.already(t, Some(&r.updated_at))?
-                && !b.push(&render::rule_line(r), Some(t), score, &rule_why[&id])
+                && !b.push(&render::rule_line(r), t, score, &rule_why[&id])
             {
                 b.index(render::rule_line(r), Some(t));
             }
@@ -1185,7 +1321,7 @@ impl Store {
             if b.already(t, Some(&i.updated_at))? {
                 continue;
             }
-            if !b.push(&item_block(i), Some(t), score, &why[&id]) {
+            if !b.push(&item_block(i), t, score, &why[&id]) {
                 b.index(render::item_line(i), Some(t));
             }
         }

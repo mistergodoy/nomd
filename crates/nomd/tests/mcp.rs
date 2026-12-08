@@ -1,5 +1,6 @@
 //! Talks MCP (JSON-RPC over stdio) to `nomd mcp`, the way an agent host does.
 
+use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -389,6 +390,25 @@ fn full_agent_flow_over_stdio() {
         )
         .unwrap();
     assert_eq!(pulls, 1, "show records a pull");
+    // The server's instructions are in the conversation: recorded once
+    // for each session it served, at its first call there (#103).
+    let told: Vec<(i64, String, String)> = s
+        .connection()
+        .prepare(
+            "SELECT session_id, via, text FROM injections WHERE piece = 'instructions'
+              ORDER BY id",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let sessions: BTreeSet<i64> = told.iter().map(|t| t.0).collect();
+    assert!(!told.is_empty() && sessions.len() == told.len(), "{told:?}");
+    for (_, via, text) in &told {
+        assert_eq!(via, "MCP instructions");
+        assert!(text.starts_with("nomd: this project's memory"), "{text}");
+    }
 }
 
 #[test]

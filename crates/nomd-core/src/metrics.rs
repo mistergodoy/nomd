@@ -104,7 +104,7 @@ impl Store {
     pub fn injection_log(&self, id: i64) -> Result<Vec<Injection>> {
         let mut stmt = self.connection().prepare(
             "SELECT id, origin, target_type, target_id, score, tokens, at, epoch, signals,
-                    via, message, text, title_only
+                    via, message, text, title_only, piece
                FROM injections WHERE session_id = ?1 ORDER BY id",
         )?;
         let rows = stmt
@@ -128,6 +128,7 @@ impl Store {
                     message: r.get(10)?,
                     text: r.get(11)?,
                     title_only: r.get(12)?,
+                    piece: r.get(13)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -139,9 +140,11 @@ impl Store {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Injection {
     pub id: i64,
-    /// `start`, `prompt` or `pulled` (the agent asked for it).
+    /// `start`, `prompt`, `pulled` (the agent asked for it) or `stop`
+    /// (the Stop hook's request).
     pub origin: String,
-    /// `item`, `rule` or `session` (a handoff).
+    /// `item`, `rule`, `session` (a handoff) or `text`: a piece of the
+    /// context about no entry, named by `piece`.
     pub target_type: String,
     pub target_id: i64,
     pub score: Option<f64>,
@@ -163,6 +166,10 @@ pub struct Injection {
     pub text: Option<String>,
     /// Only the title line went in.
     pub title_only: bool,
+    /// For a `text` entry, what it is: `guide`, `preamble`, `heading`,
+    /// `project` (the brief), `open session`, `index`, `note`, `verify`,
+    /// `stop` or `instructions` (the MCP server's).
+    pub piece: Option<String>,
 }
 
 /// What became of one given item in a session.

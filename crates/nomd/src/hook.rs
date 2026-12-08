@@ -25,6 +25,12 @@
 //!
 //! Context goes out as `hookSpecificOutput.additionalContext`. Other
 //! failures exit 1: Claude Code shows them and carries on.
+//!
+//! Everything a hook sends the agent is recorded in `injections` first,
+//! so the session page shows exactly what reached it (#103): the context
+//! records itself as it is built, and what the hook adds (the `nomd
+//! verify` notes, the Stop request) goes through `Store::record_text`.
+//! A test checks that what each hook sent equals what it recorded.
 
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -163,13 +169,16 @@ fn handle(event: Event, db: Option<PathBuf>) -> Result<Option<String>> {
                 store.context_start(START_BUDGET, &DEFAULT_COUNTER)?.text
             };
             if !notes.is_empty() {
+                let mut more = String::new();
                 if text.is_empty() {
-                    text.push_str("nomd:\n");
+                    more.push_str("nomd:\n");
                 }
-                text.push_str("## needs attention (nomd verify)\n");
+                more.push_str("## needs attention (nomd verify)\n");
                 for n in notes {
-                    text.push_str(&format!("- {n}\n"));
+                    more.push_str(&format!("- {n}\n"));
                 }
+                store.record_text("start", "verify", None, &more, &DEFAULT_COUNTER)?;
+                text.push_str(&more);
             }
             // Sessions that ended without a handoff and were never
             // summarized (dead ones, or the summary did not start).
@@ -202,13 +211,11 @@ fn handle(event: Event, db: Option<PathBuf>) -> Result<Option<String>> {
             if input.stop_hook_active || !store.needs_handoff()? {
                 return Ok(None);
             }
+            store.record_text("stop", "stop", Some("Stop"), STOP_REASON, &DEFAULT_COUNTER)?;
             Ok(Some(
                 json!({
                     "decision": "block",
-                    "reason": "nomd: this session changed the project database or committed since \
-                               its last handoff. Call the nomd tool record_session (what was done and the \
-                               next step) before finishing; without the tool, run `nomd handoff \
-                               --summary \"...\" --next \"...\"`. Do not write a handoff file.",
+                    "reason": STOP_REASON,
                 })
                 .to_string(),
             ))
@@ -225,6 +232,13 @@ fn handle(event: Event, db: Option<PathBuf>) -> Result<Option<String>> {
         }
     }
 }
+
+/// What the Stop hook asks the agent, when it asks (recorded as the
+/// session's `stop` piece).
+const STOP_REASON: &str = "nomd: this session changed the project database or committed since \
+its last handoff. Call the nomd tool record_session (what was done and the next step) before \
+finishing; without the tool, run `nomd handoff --summary \"...\" --next \"...\"`. Do not write \
+a handoff file.";
 
 /// At session start: the daily backup, and a quick `verify --fix`. Returns
 /// what the agent should know (problems left, branches to ask about).

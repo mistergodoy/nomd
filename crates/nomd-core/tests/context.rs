@@ -95,7 +95,13 @@ fn start_brings_rules_handoff_and_work_in_progress_once() {
         )
         .unwrap();
     assert!(title_only);
-    assert!(text.starts_with(&format!("#{wip}")) && text.ends_with("Hook installer"));
+    assert!(
+        text.starts_with(&format!("#{wip}"))
+            && text.ends_with(
+                "Hook installer
+"
+            )
+    );
 
     // A title line does not count as given: a message about the item
     // still brings its body.
@@ -275,7 +281,10 @@ fn changed_files_and_path_rules() {
     assert!(c.text.contains("Parser drops BOM"), "{}", c.text);
     let signals: Vec<(String, String)> = s
         .connection()
-        .prepare("SELECT target_type, signals FROM injections ORDER BY target_type")
+        .prepare(
+            "SELECT target_type, signals FROM injections
+              WHERE target_type <> 'text' ORDER BY target_type",
+        )
         .unwrap()
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
         .unwrap()

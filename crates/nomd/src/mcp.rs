@@ -34,6 +34,8 @@ pub struct Nomd {
 struct State {
     store: Store,
     cwd: PathBuf,
+    /// The session the instructions were last recorded for.
+    told: Option<i64>,
 }
 
 type ToolResult = Result<String, String>;
@@ -57,7 +59,11 @@ impl Nomd {
             nomd_core::context::GUIDE
         };
         Self {
-            state: Arc::new(Mutex::new(State { store, cwd })),
+            state: Arc::new(Mutex::new(State {
+                store,
+                cwd,
+                told: None,
+            })),
             instructions,
         }
     }
@@ -73,7 +79,7 @@ impl Nomd {
             .state
             .lock()
             .map_err(|_| "internal error: nomd state lock poisoned".to_owned())?;
-        let State { store, cwd } = &mut *guard;
+        let State { store, cwd, told } = &mut *guard;
         if write {
             let (branch, worktree) = crate::location_of(cwd);
             store.set_location(branch, worktree);
@@ -84,6 +90,24 @@ impl Nomd {
             store.join_open_session(&ext).map_err(|e| e.to_string())?;
         }
         store.ensure_session().map_err(|e| e.to_string())?;
+        // The instructions are in every conversation this server serves;
+        // recorded once per session, at its first call (#103).
+        let session = store.actor().session_id;
+        if session.is_some() && session != *told {
+            let err = |e: nomd_core::Error| e.to_string();
+            if !store.has_text("instructions").map_err(err)? {
+                store
+                    .record_text(
+                        "start",
+                        "instructions",
+                        Some("MCP instructions"),
+                        self.instructions,
+                        &nomd_core::context::DEFAULT_COUNTER,
+                    )
+                    .map_err(err)?;
+            }
+            *told = session;
+        }
         f(store).map_err(|e| e.to_string())
     }
 

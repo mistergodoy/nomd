@@ -413,7 +413,10 @@ fn cli_run_by_the_agent_belongs_to_its_session() {
         (None, Some(sid), None)
     );
     let recorded: Vec<(String, i64, String)> = conn
-        .prepare("SELECT origin, target_id, via FROM injections WHERE session_id = ?1")
+        .prepare(
+            "SELECT origin, target_id, via FROM injections
+              WHERE session_id = ?1 AND target_type <> 'text'",
+        )
         .unwrap()
         .query_map([sid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .unwrap()
@@ -597,4 +600,74 @@ fn a_session_that_ends_without_a_handoff_gets_one_from_its_transcript() {
     let ctx = context(&next);
     assert!(ctx.contains("summarized from the transcript"), "{ctx}");
     assert!(ctx.contains("next: Ship it"), "{ctx}");
+}
+
+/// The text recorded in `injections` after row `after`, in order, and the
+/// last row id.
+fn recorded_since(db: &Path, after: i64) -> (String, i64) {
+    let store = Store::open(db, Actor::default()).unwrap();
+    store
+        .connection()
+        .query_row(
+            "SELECT coalesce(group_concat(text, ''), ''), coalesce(max(id), ?1)
+               FROM (SELECT id, text FROM injections WHERE id > ?1 ORDER BY id)",
+            [after],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+}
+
+#[test]
+fn everything_a_hook_sends_is_recorded() {
+    // #103: what reaches the agent and what the session page shows are
+    // the same text, piece by piece.
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    ok(d, &db, &["init"]);
+    ok(d, &db, &["rule", "add", "Answer in Portuguese", "--always"]);
+    ok(d, &db, &["brief", "--set", "A parser for config files."]);
+    ok(
+        d,
+        &db,
+        &["add", "Parser drops BOM", "--body", "seen on Windows files"],
+    );
+    ok(d, &db, &["add", "Write the docs", "--priority", "1"]);
+    let cwd = d.to_str().unwrap();
+    hook(
+        d,
+        &db,
+        "session-start",
+        json!({"session_id": "old", "cwd": cwd}),
+    );
+    ok_as(
+        d,
+        &db,
+        &["handoff", "--summary", "did a", "--next", "do b"],
+        "old",
+    );
+
+    let input = json!({"session_id": "new", "cwd": cwd});
+    let (_, mut last) = recorded_since(&db, 0);
+    let start = hook(d, &db, "session-start", input.clone());
+    let (text, id) = recorded_since(&db, last);
+    last = id;
+    assert!(context(&start).contains("do b"), "{start}");
+    assert_eq!(text, context(&start), "SessionStart");
+
+    let mut prompt = input.clone();
+    prompt["prompt"] = json!("look at #1, the parser drops the BOM");
+    let p = hook(d, &db, "prompt", prompt);
+    let (text, id) = recorded_since(&db, last);
+    last = id;
+    assert!(context(&p).contains("seen on Windows files"), "{p}");
+    assert_eq!(text, context(&p), "UserPromptSubmit");
+
+    ok_as(d, &db, &["add", "Found on the way"], "new");
+    let (_, id) = recorded_since(&db, last);
+    last = id;
+    let stop = hook(d, &db, "stop", input);
+    assert_eq!(stop["decision"], "block", "{stop}");
+    let (text, _) = recorded_since(&db, last);
+    assert_eq!(text, stop["reason"].as_str().unwrap(), "Stop");
 }

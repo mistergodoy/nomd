@@ -245,7 +245,7 @@ pub fn pt(en: &str) -> Option<&'static str> {
         "Signal" => "Sinal",
         "(not recorded)" => "(não gravado)",
         "Context history" => "Histórico de contexto",
-        "Every entry injected into this session, in order. How says what brought it: a hook (<code>SessionStart</code> with its source, <code>UserPromptSubmit</code> under the message it answered) or what the agent called (<code>MCP show</code>, <code>nomd show</code>, <code>MCP todo</code>, <code>MCP claim</code>, <code>nomd handoff</code>). What shows exactly the text that went in: a title line only, or the whole entry (open it to read). A title line does not count as given: it is neither hit nor noise. An item is not given twice in one context window; after a compaction the window starts over." => {
+        "Every entry injected into this session, in order. How says what brought it: a hook (<code>SessionStart</code> with its source, <code>UserPromptSubmit</code> under the message it answered) or what the agent called (<code>MCP show</code>, <code>nomd show</code>, <code>MCP todo</code>, <code>MCP claim</code>, <code>nomd handoff</code>). What shows exactly the text that went in: a title line only, or the whole entry (open it to read). A title line does not count as given: it is neither hit nor noise. An item is not given twice in one context window; after a compaction the window starts over. Everything nomd put into the conversation is here, in pieces that add up to exactly what each call sent: the usage guide, headings, notes, the <code>Stop</code> hook's request and the MCP server's instructions (recorded at the server's first call in the session) included." => {
             "Toda entrada injetada nesta sessão, em ordem. Como diz o que a trouxe: um hook \
              (<code>SessionStart</code> com a sua origem, <code>UserPromptSubmit</code> abaixo da \
              mensagem que respondeu) ou o que o agente chamou (<code>MCP show</code>, \
@@ -253,8 +253,21 @@ pub fn pt(en: &str) -> Option<&'static str> {
              <code>nomd handoff</code>). O quê mostra exatamente o texto que entrou: só uma linha \
              de título ou a entrada inteira (abra para ler). Uma linha de título não conta como \
              entregue: não é acerto nem ruído. Um item não é entregue duas vezes na mesma janela \
-             de contexto; depois de uma compactação, a janela recomeça."
+             de contexto; depois de uma compactação, a janela recomeça. Tudo o que o nomd pôs \
+             na conversa está aqui, em pedaços que somam exatamente o que cada chamada enviou: o \
+             guia de uso, os cabeçalhos, as notas, o pedido do hook <code>Stop</code> e as \
+             instruções do servidor MCP (gravadas na primeira chamada dele na sessão)."
         }
+        "usage guide" => "guia de uso",
+        "opening line" => "linha de abertura",
+        "heading" => "cabeçalho",
+        "project brief" => "brief do projeto",
+        "open session" => "sessão aberta",
+        "index line" => "linha do índice",
+        "nomd verify" => "nomd verify",
+        "Stop hook request" => "pedido do hook Stop",
+        "MCP server instructions" => "instruções do servidor MCP",
+        "text" => "texto",
         "Nothing was injected." => "Nada foi injetado.",
         "When" => "Quando",
         "How" => "Como",

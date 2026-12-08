@@ -75,7 +75,8 @@ fn hits_reads_noise_and_misses() {
     assert_eq!(st.by_signal.len(), 1, "{st:?}");
     assert_eq!(st.rules, 1);
     assert_eq!(st.prompts_with_context, 1);
-    assert!(st.start_tokens > 0 && st.start_tokens <= start.tokens as i64);
+    // Every piece of the start counts, the guide included (#103).
+    assert!(st.start_tokens >= start.tokens as i64, "{st:?}");
     assert!(st.prompt_tokens > 0);
 }
 

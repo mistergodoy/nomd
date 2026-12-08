@@ -12,7 +12,7 @@
 //! | `/item/N` | — | the whole item and its event history (newest first; reverted ones struck through) |
 //! | `/topics` | — | topics with description, aliases and counts by status |
 //! | `/sessions` | `nomd stats` | every session that got context or wrote, newest first: tokens at start and by messages, items given and what became of them (hit, read, noise, miss), handoff by the agent or automatic |
-//! | `/session/N` | — | the session's handoff (or draft, if open), its numbers by signal, and the context history: every injection in order, with what brought it (`SessionStart` and its source, `UserPromptSubmit` under the message, or `MCP show`, `nomd show`, `MCP todo`, `nomd handoff`), signals, score, tokens and outcome, and where a compaction started a new context window |
+//! | `/session/N` | — | the session's handoff (or draft, if open), its numbers by signal, and the context history: everything nomd put into the conversation, in order (the guide, headings, notes, the Stop request and the MCP instructions included, #103), with what brought it (`SessionStart` and its source, `UserPromptSubmit` under the message, or `MCP show`, `nomd show`, `MCP todo`, `nomd handoff`), signals, score, tokens and outcome, and where a compaction started a new context window |
 //! | `/docs` | `nomd --help` | every command (CLI and MCP tools), each with a summary and, opened, its details: read from the binary's own definitions, see [`docs`] |
 //! | `/files/<name>` | — | an image attached to an item (`nomd attach`, see `nomd_core::images`); 404 for any name no item has |
 //!
@@ -1390,7 +1390,10 @@ fn session(store: &Store, id: i64) -> Res {
            <code>nomd handoff</code>). What shows exactly the text that went in: a title line \
            only, or the whole entry (open it to read). A title line does not count as given: it \
            is neither hit nor noise. An item is not given twice in one context window; after a \
-           compaction the window starts over."
+           compaction the window starts over. Everything nomd put into the conversation is \
+           here, in pieces that add up to exactly what each call sent: the usage guide, \
+           headings, notes, the <code>Stop</code> hook's request and the MCP server's \
+           instructions (recorded at the server's first call in the session) included."
         )
     );
     if log.is_empty() {
@@ -1506,9 +1509,13 @@ fn what_cell(j: &Injection, label: impl FnOnce() -> String) -> String {
                 tf("session {}", &[&id])
             )],
         ),
+        "text" => format!(
+            "<span class=\"piece\">{}</span>",
+            piece_label(j.piece.as_deref().unwrap_or_default())
+        ),
         other => format!("{} {id}", esc(other)),
     };
-    let Some(text) = j.text.as_deref() else {
+    let Some(text) = j.text.as_deref().map(str::trim_end) else {
         return format!(
             "{target}{} <span class=\"muted\">{}</span>",
             label(),
@@ -1536,6 +1543,23 @@ fn what_cell(j: &Injection, label: impl FnOnce() -> String) -> String {
     }
 }
 
+/// What a piece of text about no entry is (`Injection::piece`).
+fn piece_label(piece: &str) -> &'static str {
+    match piece {
+        "guide" => t("usage guide"),
+        "preamble" => t("opening line"),
+        "heading" => t("heading"),
+        "project" => t("project brief"),
+        "open session" => t("open session"),
+        "index" => t("index line"),
+        "note" => t("note"),
+        "verify" => t("nomd verify"),
+        "stop" => t("Stop hook request"),
+        "instructions" => t("MCP server instructions"),
+        _ => t("text"),
+    }
+}
+
 /// The How cell of the context history: what brought the entry. Entries
 /// recorded before nomd kept it get the hook, or the tools that could
 /// have pulled them, muted.
@@ -1545,6 +1569,7 @@ fn how(j: &Injection) -> String {
     }
     let guess = match (j.origin.as_str(), j.target_type.as_str()) {
         ("start", _) => "SessionStart",
+        ("stop", _) => "Stop",
         ("prompt", _) => "UserPromptSubmit",
         ("pulled", "session") => t("MCP todo or nomd handoff"),
         ("pulled", _) => t("MCP show or nomd show"),

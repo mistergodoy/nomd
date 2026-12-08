@@ -23,6 +23,7 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0011_todo_view.sql"),
     include_str!("../migrations/0012_injection_via.sql"),
     include_str!("../migrations/0013_injection_text.sql"),
+    include_str!("../migrations/0014_injection_pieces.sql"),
 ];
 
 /// Schema version this binary writes.
