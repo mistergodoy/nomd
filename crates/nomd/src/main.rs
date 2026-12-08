@@ -630,7 +630,10 @@ fn run(cli: Cli) -> Result<()> {
             && found.starts_with(&repo.toplevel)
         {
             bail!(
-                "this project already has a database at {}, made before it was a git                  repository, and every nomd command still uses it. To move it where git                  projects keep it, stop the MCP server, move the folder {} to {}, and run                  `nomd init` again; or keep it with --db {}",
+                "this project already has a database at {}, made before it was a git \
+                 repository, and every nomd command still uses it. To move it where git \
+                 projects keep it, stop the MCP server, move the folder {} to {}, and run \
+                 `nomd init` again; or keep it with --db {}",
                 found.display(),
                 found
                     .parent()

@@ -74,7 +74,20 @@ fn start_brings_rules_handoff_and_work_in_progress_once() {
     let c = s.context_start(START_BUDGET, &DEFAULT_COUNTER).unwrap();
     let t = &c.text;
     assert!(t.contains("Always answer in Portuguese"), "{t}");
-    assert!(!t.contains("Not an always rule"), "{t}");
+    // A rule that is not `always`: one line in the index, not given (#170).
+    assert!(
+        t.contains("## other rules (the start of each: list_rules for the whole text; a message about one brings it)\nR2 (project): Not an always rule\n"),
+        "{t}"
+    );
+    let rule_title_only: bool = s
+        .connection()
+        .query_row(
+            "SELECT title_only FROM injections WHERE target_type = 'rule' AND target_id = 2",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(rule_title_only);
     assert!(t.contains("next: write the hooks"), "{t}");
     // Items in progress, waiting and to do: the title line only (#92).
     assert!(t.contains("Hook installer"), "{t}");
@@ -1148,4 +1161,67 @@ fn what_was_recorded_is_read_whole_whatever_the_budget() {
     assert!(t.contains(long.trim()), "{t}");
     assert!(t.contains("Go on with the parser"), "{t}");
     assert!(!t.contains("call todo to read it"), "{t}");
+}
+
+/// #170: a path-scoped rule keeps coming after the commit, while the
+/// commit is not pushed: its files count as changed for rules.
+#[test]
+fn a_path_rule_comes_for_files_committed_but_not_pushed() {
+    use std::process::Command;
+    let dir = tempfile::tempdir().unwrap();
+    let git = |cwd: &std::path::Path, args: &[&str]| {
+        let ok = Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "git {args:?}");
+    };
+    let remote = dir.path().join("remote.git");
+    std::fs::create_dir(&remote).unwrap();
+    git(&remote, &["init", "-q", "--bare"]);
+    git(
+        dir.path(),
+        &["clone", "-q", remote.to_str().unwrap(), "work"],
+    );
+    let work = dir.path().join("work");
+    std::fs::write(work.join("README"), "x").unwrap();
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "-q", "-m", "first"]);
+    git(&work, &["push", "-q", "origin", "HEAD:main"]);
+    git(&work, &["branch", "-q", "--set-upstream-to=origin/main"]);
+
+    let mut s = Store::open_in_memory(Actor {
+        worktree: Some(work.to_str().unwrap().to_owned()),
+        branch: Some("main".into()),
+        ..Actor::default()
+    })
+    .unwrap();
+    s.create_rule("migrations/**", "Never edit a pushed migration", false)
+        .unwrap();
+    let ask = |s: &Store| {
+        s.context_prompt("go on", &[], PROMPT_BUDGET, &DEFAULT_COUNTER)
+            .unwrap()
+            .text
+    };
+    assert!(!ask(&s).contains("Never edit a pushed migration"));
+
+    std::fs::create_dir(work.join("migrations")).unwrap();
+    std::fs::write(work.join("migrations").join("0002.sql"), "-- x").unwrap();
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "-q", "-m", "migration"]);
+    // Committed, clean worktree, not pushed: the rule still comes.
+    assert!(ask(&s).contains("Never edit a pushed migration"));
+    git(&work, &["push", "-q"]);
+    assert!(!ask(&s).contains("Never edit a pushed migration"));
 }

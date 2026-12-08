@@ -85,6 +85,25 @@ pub fn changed_files(dir: &Path) -> Vec<String> {
         .collect()
 }
 
+/// Files changed by the commits not yet in the upstream branch (`@{u}`):
+/// committed, but not pushed. Empty without an upstream or outside git.
+pub fn unpushed_files(dir: &Path) -> Vec<String> {
+    let Some(out) = run_raw(
+        dir,
+        &["log", "--name-only", "--format=", "@{upstream}..HEAD"],
+    ) else {
+        return Vec::new();
+    };
+    let mut files: Vec<String> = out
+        .lines()
+        .map(|l| l.trim().replace('\\', "/"))
+        .filter(|l| !l.is_empty())
+        .collect();
+    files.sort();
+    files.dedup();
+    files
+}
+
 /// Current commit, if any.
 pub fn head_commit(dir: &Path) -> Option<String> {
     run(dir, &["rev-parse", "HEAD"]).filter(|h| !h.is_empty())

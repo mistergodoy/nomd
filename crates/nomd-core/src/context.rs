@@ -89,6 +89,11 @@
 //! Rules per prompt: `always` rules not yet given, path-scoped rules whose
 //! glob matches a path in the prompt (8) or in the diff (4), and
 //! `global`/`project` rules found by the search under the same criterion.
+//! For rules, the diff includes the files of the commits not pushed yet
+//! (`git::unpushed_files`, #170): the work a rule is about does not end at
+//! the commit. The start lists every rule that is not `always` in one line
+//! (the start of its text, recorded as `title_only`), so it is known even
+//! when no message points at it.
 //!
 //! What does not fit in the budget becomes an index line (title and id, up
 //! to `INDEX_MAX`, then "… and N more"), so it can come in full with a
@@ -176,6 +181,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
+use std::path::Path;
 
 use globset::Glob;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -241,6 +247,9 @@ const CLAIM_SAME_TOPIC: f64 = 0.75;
 /// Title lines a claim brings, at most, and their budget.
 const CLAIM_MAX: usize = 8;
 const CLAIM_BUDGET: usize = 600;
+/// Characters of a rule that is not `always` in the start's index (#170).
+const RULE_INDEX_CHARS: usize = 100;
+
 /// To-do titles at the start of a session, at least (every P0/P1 if more).
 const START_TODO_MIN: usize = 5;
 /// The title lines of the start of a session get at least this percent of
@@ -1099,7 +1108,30 @@ impl Store {
         if !waiting.is_empty() {
             todo.push((None, waiting.trim_end().to_owned()));
         }
+        // Rules that are not `always` come whole only when a message points
+        // at them, which misses most of the moments they are for (#170): one
+        // line each at the start says they exist.
+        let rules: Vec<TitleLine> = self
+            .list_rules(false)?
+            .iter()
+            .filter(|r| !r.always)
+            .map(|r| {
+                let line = format!(
+                    "R{} ({}): {}",
+                    r.id,
+                    r.scope,
+                    crate::draft::cut(&r.text, RULE_INDEX_CHARS)
+                );
+                (Some(Target::Rule(r.id)), line)
+            })
+            .collect();
         Ok(vec![
+            (
+                "other rules (the start of each: list_rules for the whole text; a message about \
+                 one brings it)"
+                    .into(),
+                rules,
+            ),
             (
                 "in progress (titles only: call show for an item's details)".into(),
                 by_status(Status::InProgress)?,
@@ -1541,6 +1573,15 @@ impl Store {
         let mut rule_scores: HashMap<i64, f64> = HashMap::new();
         let mut rule_why: HashMap<i64, BTreeSet<Signal>> = HashMap::new();
         let rules = self.list_rules(false)?;
+        // A path-scoped rule is about the work, which does not end at the
+        // commit: the files of the commits not pushed yet count as changed
+        // for rules (#170), not for items (there would be too many).
+        let mut rule_changed: Vec<String> = changed.to_vec();
+        if rules.iter().any(|r| !r.always)
+            && let Some(w) = self.actor().worktree.as_deref()
+        {
+            rule_changed.extend(crate::git::unpushed_files(Path::new(w)));
+        }
         for r in &rules {
             if r.always {
                 rule_scores.insert(r.id, ALWAYS_RULE);
@@ -1551,7 +1592,7 @@ impl Store {
                 let m = glob.compile_matcher();
                 let s = if prompt_paths.iter().any(|p| m.is_match(p)) {
                     Some((PATH_IN_PROMPT, Signal::PathInPrompt))
-                } else if changed.iter().any(|p| m.is_match(normalize_path(p))) {
+                } else if rule_changed.iter().any(|p| m.is_match(normalize_path(p))) {
                     Some((PATH_CHANGED, Signal::PathChanged))
                 } else {
                     None
