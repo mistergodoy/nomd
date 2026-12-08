@@ -73,7 +73,8 @@ Words are a weak signal: "continuar" matches every item that says
 "continua", and two common words of the project match half the database. So
 the entries only a text match or the git diff brought go to a **relevance
 judge** with the message and the newest handoff, and only those it says the
-agent needs are injected. A `#12` or a path the user wrote is never judged.
+agent needs are injected. A `#12` or a path the user wrote is never judged
+(see [Pointing the agent at an item](#pointing-the-agent-at-an-item-write-12)).
 By default the judge is TypeSafe AI's Jev (`TYPESAFE_API_KEY`), one yes/no
 question per entry, kept from a probability of 0.6, about half a second a
 message (see [Numbers so far](#numbers-so-far)); `NOMD_RELEVANCE=claude`
@@ -175,6 +176,26 @@ nomd handoff                         # pending handoffs: where sessions stopped
 nomd brief --set "..."               # the project brief read by every session
 nomd handoff --summary "..." --next "..."   # record this session's
 ```
+
+### Pointing the agent at an item: write `#12`
+
+To bring an item into the conversation, write its number with `#` in your
+message: "let's work on #102", "do #94 and #97", "is #23 still right?". A
+cited item:
+
+- comes in full with that message, even if it is done, discarded or
+  archived;
+- never goes past the relevance judge: you asked for it;
+- is not sent again while the conversation still has it, unless another
+  session or you changed it since (after a compaction it comes back).
+
+A bare number is just text: in "task 93" or "work on 102", nomd sees the
+words, not the item, and the agent has to look it up. `#12`, `(#12)`,
+`#12,` and `[#12](...)` count; `abc#12` and `#12a` don't. A file path in the
+message works the same way for the open items about that file:
+`src/upload.rs` brings them without the judge. If the cited items don't fit
+in the message's 2,000 tokens, the rest come as title lines and the agent
+calls `show` for them.
 
 The agent gets 19 MCP tools:
 
