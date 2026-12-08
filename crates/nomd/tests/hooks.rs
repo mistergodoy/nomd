@@ -130,6 +130,7 @@ fn install_merges_into_existing_settings() {
         ("SessionStart", "session-start"),
         ("UserPromptSubmit", "prompt"),
         ("Stop", "stop"),
+        ("PreCompact", "pre-compact"),
         ("SessionEnd", "session-end"),
     ] {
         let groups = v["hooks"][event].as_array().unwrap();
@@ -666,8 +667,35 @@ fn everything_a_hook_sends_is_recorded() {
     ok_as(d, &db, &["add", "Found on the way"], "new");
     let (_, id) = recorded_since(&db, last);
     last = id;
-    let stop = hook(d, &db, "stop", input);
+    let stop = hook(d, &db, "stop", input.clone());
     assert_eq!(stop["decision"], "block", "{stop}");
-    let (text, _) = recorded_since(&db, last);
+    let (text, id) = recorded_since(&db, last);
+    last = id;
     assert_eq!(text, stop["reason"].as_str().unwrap(), "Stop");
+
+    // PreCompact (#129): plain stdout, the summary's instructions, with
+    // the items the conversation has: given (#1) or written by it (#3).
+    let out = nomd(d, &db, &["hook", "pre-compact"], &input.to_string());
+    assert!(out.status.success());
+    let compact = String::from_utf8(out.stdout).unwrap();
+    assert!(compact.contains("Current state:"), "{compact}");
+    assert!(compact.contains("Parser drops BOM"), "{compact}");
+    assert!(compact.contains("Found on the way"), "{compact}");
+    assert!(
+        !compact.contains("seen on Windows files"),
+        "no bodies: {compact}"
+    );
+    let (text, _) = recorded_since(&db, last);
+    assert_eq!(text, compact, "PreCompact");
+    // After the compaction the conversation has none of them: nothing.
+    let mut after = input.clone();
+    after["source"] = json!("compact");
+    hook(d, &db, "session-start", after);
+    let out = nomd(d, &db, &["hook", "pre-compact"], &input.to_string());
+    assert!(out.status.success());
+    assert!(
+        out.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
 }

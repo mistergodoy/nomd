@@ -217,6 +217,19 @@ const START_TODO_MIN: usize = 5;
 /// The title lines of the start of a session may go past its budget by up
 /// to this percent of it (#98).
 const START_TITLES_MAX: usize = 25;
+/// Items listed with their state in the PreCompact instructions (#129).
+const COMPACT_ITEMS_MAX: usize = 30;
+
+/// The start of the PreCompact instructions (#129); the item lines follow.
+const COMPACT_INSTRUCTIONS: &str = "\
+nomd: this conversation has items of the project's nomd database (#N). \
+The database keeps them whole, and nomd sends an item again after the \
+compaction when it is relevant. In the summary, name each item that \
+matters to the work by its number and title, with what the work needed \
+from it and its current state below. Do not copy item bodies, and do not \
+rebuild an item from the versions or the changes (\"changed since you got \
+it\") earlier in the conversation: they may be out of date. Current state:
+";
 /// At most this many items, and this many rules, go to the judge.
 const JUDGE_MAX: usize = 12;
 const JUDGE_BODY_CHARS: usize = 400;
@@ -792,8 +805,8 @@ impl Store {
 
     /// Records text that reaches the conversation outside a context built
     /// here: the start's `nomd verify` notes, the Stop hook's request, the
-    /// MCP server's instructions (#103). `origin` is `start`, `prompt`,
-    /// `pulled` or `stop`; `piece` says what it is; `via` what brought it
+    /// MCP server's instructions, the PreCompact hook's (#103). `origin` is
+    /// `start`, `prompt`, `pulled`, `stop` or `compact`; `piece` says what it is; `via` what brought it
     /// (else the one set by [`Store::set_context_via`]). No-op without a
     /// session.
     pub fn record_text(
@@ -1094,6 +1107,61 @@ impl Store {
         Ok(render::changes(&d.item, &since, &events, None)
             .unwrap_or_else(|| render::unchanged(&d.item, &since))
             + "\n")
+    }
+
+    /// What the PreCompact hook tells the compaction summary (#129): the
+    /// items this conversation has in its current epoch (given whole or as
+    /// changes, or written by this session), each as its current title
+    /// line, so the summary takes their state from here instead of
+    /// rebuilding it from a delivery and the changes after it (#128),
+    /// which lie in different parts of the conversation. The summary names
+    /// them; nomd sends them again after the compaction. `None` without a
+    /// session or without such items.
+    pub fn compact_instructions(&self) -> Result<Option<String>> {
+        let Some(session) = self.actor().session_id else {
+            return Ok(None);
+        };
+        let conn = self.connection();
+        // Most recent first: the last delivery, or the last write since the
+        // epoch began (by event id after a reset that recorded it).
+        let mut stmt = conn.prepare(
+            "WITH s AS (SELECT context_epoch AS epoch, context_reset_at AS reset_at,
+                               context_reset_event AS reset_event
+                          FROM sessions WHERE id = ?1),
+                  had(id, at) AS (
+                    SELECT i.target_id, i.at FROM injections i, s
+                     WHERE i.session_id = ?1 AND i.epoch = s.epoch
+                       AND i.target_type = 'item' AND i.title_only = 0
+                    UNION ALL
+                    SELECT CAST(e.target_id AS INTEGER), e.at FROM events e, s
+                     WHERE e.session_id = ?1 AND e.target_type = 'item'
+                       AND (CASE WHEN s.reset_event IS NOT NULL THEN e.id > s.reset_event
+                                 ELSE s.reset_at IS NULL OR e.at > s.reset_at END))
+             SELECT id FROM had GROUP BY id ORDER BY MAX(at) DESC, id DESC",
+        )?;
+        let ids = stmt
+            .query_map([session], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let items: Vec<Item> = ids
+            .iter()
+            .filter_map(|id| self.get_item(*id).ok())
+            .collect();
+        if items.is_empty() {
+            return Ok(None);
+        }
+        let mut out = String::from(COMPACT_INSTRUCTIONS);
+        for i in items.iter().take(COMPACT_ITEMS_MAX) {
+            out.push_str(&render::item_line(i));
+            out.push('\n');
+        }
+        if items.len() > COMPACT_ITEMS_MAX {
+            let _ = writeln!(
+                out,
+                "(and {} more, older: by number only, if the work needs them)",
+                items.len() - COMPACT_ITEMS_MAX
+            );
+        }
+        Ok(Some(out))
     }
 
     /// The current time, local and UTC, for the start of a session (#119):

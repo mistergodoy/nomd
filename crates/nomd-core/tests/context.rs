@@ -1012,3 +1012,50 @@ fn a_change_in_the_same_second_as_the_delivery_is_not_lost() {
     assert!(p.contains("Written before"), "{p}");
     assert!(!p.contains("Written after"), "{p}");
 }
+
+/// The PreCompact instructions (#129) carry each item's current state, so
+/// the summary does not rebuild it from a delivery and the changes after
+/// it (#128); after the compaction the conversation has none of them.
+#[test]
+fn the_compaction_gets_the_current_state_of_what_the_conversation_has() {
+    use nomd_core::render::History;
+    let mut s = store();
+    let id = item(
+        &mut s,
+        Kind::Task,
+        "Retry the upload",
+        Some("the body"),
+        &[],
+    );
+    let untouched = item(&mut s, Kind::Task, "Never mentioned", None, &[]);
+    s.start_session(Some("a")).unwrap();
+    assert!(
+        s.compact_instructions().unwrap().is_none(),
+        "nothing given yet"
+    );
+    let text = s.show_text(id, History::Hidden, false).unwrap();
+    s.record_pull(id, "MCP show", &text).unwrap();
+    s.start_session(Some("b")).unwrap();
+    s.set_status(id, Status::Done, None).unwrap();
+    s.start_session(Some("a")).unwrap();
+    let mine = item(&mut s, Kind::Note, "Found on the way", None, &[]);
+
+    let c = s.compact_instructions().unwrap().unwrap();
+    assert!(c.contains("do not rebuild an item"), "{c}");
+    let line = c.lines().find(|l| l.contains("Retry the upload")).unwrap();
+    assert!(line.contains("done"), "current state: {line}");
+    assert!(c.contains(&format!("#{mine}")), "written here: {c}");
+    assert!(
+        !c.contains("Never mentioned") && !c.contains(&format!("#{untouched} ")),
+        "{c}"
+    );
+    assert!(!c.contains("the body"), "no bodies: {c}");
+    // Most recent first.
+    assert!(
+        c.find("Found on the way").unwrap() < c.find("Retry the upload").unwrap(),
+        "{c}"
+    );
+
+    s.reset_context().unwrap();
+    assert!(s.compact_instructions().unwrap().is_none());
+}

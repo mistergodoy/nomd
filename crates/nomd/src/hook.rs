@@ -15,6 +15,11 @@
 //!   sees its output), so the handoff must already be current when a turn
 //!   ends; the `/handoff` skill that `init --hooks` installs asks for one
 //!   by hand.
+//! - `pre-compact` (PreCompact, manual or automatic): prints instructions
+//!   for the compaction summary, which Claude Code takes from stdout: the
+//!   items the conversation has, with their current state, named instead
+//!   of rebuilt from a delivery and the changes after it (#128, #129).
+//!   Nothing for a session without such items.
 //! - `session-end`: closes the session (time, commit) and releases its
 //!   claims. Without a handoff, its draft becomes one, and a model is
 //!   started in the background to rewrite it from the transcript
@@ -50,6 +55,7 @@ pub enum Event {
     SessionStart,
     Prompt,
     Stop,
+    PreCompact,
     SessionEnd,
 }
 
@@ -59,6 +65,7 @@ impl Event {
             Event::SessionStart => "SessionStart",
             Event::Prompt => "UserPromptSubmit",
             Event::Stop => "Stop",
+            Event::PreCompact => "PreCompact",
             Event::SessionEnd => "SessionEnd",
         }
     }
@@ -69,14 +76,16 @@ impl Event {
             Event::SessionStart => "session-start",
             Event::Prompt => "prompt",
             Event::Stop => "stop",
+            Event::PreCompact => "pre-compact",
             Event::SessionEnd => "session-end",
         }
     }
 
-    pub const ALL: [Event; 4] = [
+    pub const ALL: [Event; 5] = [
         Event::SessionStart,
         Event::Prompt,
         Event::Stop,
+        Event::PreCompact,
         Event::SessionEnd,
     ];
 }
@@ -219,6 +228,25 @@ fn handle(event: Event, db: Option<PathBuf>) -> Result<Option<String>> {
                 })
                 .to_string(),
             ))
+        }
+        Event::PreCompact => {
+            if store.attach_session(session)?.is_none() {
+                return Ok(None);
+            }
+            note(&mut store, None)?;
+            let Some(text) = store.compact_instructions()? else {
+                return Ok(None);
+            };
+            // Plain stdout: Claude Code adds it to the summary's
+            // instructions.
+            store.record_text(
+                "compact",
+                "compact",
+                Some("PreCompact"),
+                &text,
+                &DEFAULT_COUNTER,
+            )?;
+            Ok(Some(text.trim_end().to_owned()))
         }
         Event::SessionEnd => {
             if let Some(id) = store.attach_session(session)? {

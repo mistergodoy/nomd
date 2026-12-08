@@ -272,6 +272,7 @@ pub fn pt(en: &str) -> Option<&'static str> {
         "waiting line" => "linha dos que esperam outro item",
         "nomd verify" => "nomd verify",
         "Stop hook request" => "pedido do hook Stop",
+        "compaction instructions" => "instruções para a compactação",
         "MCP server instructions" => "instruções do servidor MCP",
         "text" => "texto",
         "Nothing was injected." => "Nada foi injetado.",

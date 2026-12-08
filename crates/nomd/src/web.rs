@@ -1604,6 +1604,7 @@ fn piece_label(piece: &str) -> &'static str {
         "note" => t("note"),
         "verify" => t("nomd verify"),
         "stop" => t("Stop hook request"),
+        "compact" => t("compaction instructions"),
         "instructions" => t("MCP server instructions"),
         _ => t("text"),
     }
@@ -1619,6 +1620,7 @@ fn how(j: &Injection) -> String {
     let guess = match (j.origin.as_str(), j.target_type.as_str()) {
         ("start", _) => "SessionStart",
         ("stop", _) => "Stop",
+        ("compact", _) => "PreCompact",
         ("prompt", _) => "UserPromptSubmit",
         ("pulled", "session") => t("MCP todo or nomd handoff"),
         ("pulled", _) => t("MCP show or nomd show"),
