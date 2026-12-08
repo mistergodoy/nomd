@@ -1225,3 +1225,34 @@ fn a_path_rule_comes_for_files_committed_but_not_pushed() {
     git(&work, &["push", "-q"]);
     assert!(!ask(&s).contains("Never edit a pushed migration"));
 }
+
+/// #174: a body is never cut. Up to `BODY_MAX_CHARS` it comes whole; past
+/// it, only the title line, not given, so `show` brings all of it (no
+/// `full`, no part of it twice).
+#[test]
+fn a_body_comes_whole_or_not_at_all() {
+    use nomd_core::render::History;
+    let mut s = store();
+    let medium = format!("start {} end of the medium body", "word ".repeat(250));
+    let long = format!("start {} end of the long body", "word ".repeat(900));
+    let m = item(&mut s, Kind::Task, "Medium body", Some(&medium), &[]);
+    let l = item(&mut s, Kind::Task, "Long body", Some(&long), &[]);
+    s.start_session(Some("a")).unwrap();
+    let t = prompt(&s, &format!("look at #{m} and #{l}"));
+    assert!(t.contains("end of the medium body"), "{t}");
+    assert!(!t.contains(" …"), "{t}");
+    let chars = long.chars().count();
+    assert!(
+        t.contains(&format!(
+            "Long body  (body of {chars} characters: show #{l} for it)"
+        )),
+        "{t}"
+    );
+    assert!(!t.contains("end of the long body"), "{t}");
+    // Shown afterwards: whole, without `full`.
+    let shown = s.show_text(l, History::Hidden, false).unwrap();
+    assert!(shown.contains("end of the long body"), "{shown}");
+    // The medium one was given whole: only what changed.
+    let shown = s.show_text(m, History::Hidden, false).unwrap();
+    assert!(!shown.contains("end of the medium body"), "{shown}");
+}

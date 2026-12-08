@@ -99,6 +99,11 @@
 //! to `INDEX_MAX`, then "… and N more"), so it can come in full with a
 //! later prompt.
 //!
+//! An item's body is never cut (#174): it comes whole, or, past
+//! `BODY_MAX_CHARS`, the item comes as its title line with the body's size,
+//! recorded as `title_only`, so `show` brings it whole. A body cut short
+//! made the agent call `show` with `full`, and its start came twice.
+//!
 //! The budget is the whole text's (#154): the preamble (the guide, at the
 //! start) counts from the beginning, and an index line goes in only while
 //! it fits. Only the lines that say a list was cut ("… and N more", "did
@@ -238,7 +243,10 @@ const MAX_TERMS: usize = 48;
 /// How much of the message is kept with its injections (`injections.message`).
 const MESSAGE_CHARS: usize = 120;
 const TEXT_CANDIDATES: usize = 30;
-const BODY_CHARS: usize = 600;
+/// An item's body comes whole up to this many characters; past it, only
+/// its title line, and `show` brings it (#174). A body cut short made the
+/// agent call `show` with `full`, and its start came twice.
+const BODY_MAX_CHARS: usize = 3000;
 const INDEX_MAX: usize = 12;
 /// Claiming an item (#97): a decision or note sharing a file reference, or
 /// one topic, with it (a link counts `CITED`, text as for a prompt).
@@ -973,9 +981,11 @@ const PROMPT_PREAMBLE: &str = "nomd: from the project database, relevant to this
 /// (`None` for a line about several, as the one of what waits on another).
 type TitleLine = (Option<Target>, String);
 
-/// Item line plus its body, shortened. A decision or a note says when it
-/// was recorded (#119): the agent can tell an old one from a new one.
-fn item_block(i: &Item) -> String {
+/// Item line plus its whole body, or `Err` with the title line alone when
+/// the body is longer than `BODY_MAX_CHARS` (#174). A decision or a note
+/// says when it was recorded (#119): the agent can tell an old one from a
+/// new one.
+fn item_block(i: &Item) -> std::result::Result<String, String> {
     let mut out = render::item_line(i);
     if matches!(i.kind, Kind::Decision | Kind::Note) {
         let _ = write!(
@@ -985,16 +995,16 @@ fn item_block(i: &Item) -> String {
         );
     }
     if let Some(body) = i.body.as_deref().map(str::trim).filter(|b| !b.is_empty()) {
-        let short: String = body.chars().take(BODY_CHARS).collect();
-        let cut = short.len() < body.len();
-        for line in short.lines() {
+        let chars = body.chars().count();
+        if chars > BODY_MAX_CHARS {
+            let _ = write!(out, "  (body of {chars} characters: show #{} for it)", i.id);
+            return Err(out);
+        }
+        for line in body.lines() {
             let _ = write!(out, "\n    {line}");
         }
-        if cut {
-            out.push_str(" …");
-        }
     }
-    out
+    Ok(out)
 }
 
 impl Store {
@@ -1790,12 +1800,23 @@ impl Store {
             let block = match self.item_given_at(id)? {
                 Some((since, seen)) => {
                     let events = self.item_events_since(id, &since, seen)?;
-                    match render::changes(i, &since, &events, Some(BODY_CHARS)) {
+                    // The new body whole, as the first one came (#174).
+                    match render::changes(i, &since, &events, None) {
                         Some(changes) => changes,
                         None => continue,
                     }
                 }
-                None => item_block(i),
+                None => match item_block(i) {
+                    Ok(block) => block,
+                    // Too long to come whole: the title line, recorded as
+                    // not given, so `show` brings all of it.
+                    Err(title) => {
+                        if !b.push_title(&title, t) {
+                            b.index(render::item_line(i), Some(t));
+                        }
+                        continue;
+                    }
+                },
             };
             if !b.push(&block, t, score, &why[&id]) {
                 b.index(render::item_line(i), Some(t));
