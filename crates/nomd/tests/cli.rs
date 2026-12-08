@@ -138,3 +138,60 @@ fn due_dates_from_the_cli() {
     let out = nomd(d, &db, &["add", "x", "--every", "7"]);
     assert!(!out.status.success(), "--every needs --due");
 }
+
+#[test]
+fn markdown_files_are_inventoried_archived_and_converted() {
+    // #133, end to end from the CLI.
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let git = |args: &[&str]| {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(d)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    };
+    git(&["init", "-q"]);
+    // The database inside the worktree: its archive is never scanned.
+    let db = d.join("state.db");
+    std::fs::write(d.join("README.md"), "# Project\n").unwrap();
+    std::fs::write(d.join("CLAUDE.md"), "# Rules\n\n- Answer in Portuguese.\n").unwrap();
+    std::fs::write(d.join("TODO.md"), "- [ ] Ship it\n").unwrap();
+    ok(d, &db, &["init"]);
+
+    let plan = ok(d, &db, &["md", "scan"]);
+    assert!(plan.contains("archive, to convert"), "{plan}");
+    assert!(plan.contains("keep: documentation for people"), "{plan}");
+    assert!(plan.contains("nothing moved yet"), "{plan}");
+    assert!(d.join("CLAUDE.md").exists());
+
+    let done = ok(d, &db, &["md", "scan", "--apply"]);
+    assert!(done.contains("moved 2 file(s)"), "{done}");
+    assert!(!d.join("CLAUDE.md").exists() && d.join("README.md").exists());
+    assert!(d.join("archive").is_dir());
+    // Scanning again finds nothing new: the archive is skipped.
+    assert!(ok(d, &db, &["md", "scan"]).contains("nothing to archive"));
+
+    // The start tells the agent.
+    let start = ok(d, &db, &["context"]);
+    assert!(start.contains("2 markdown file(s) archived"), "{start}");
+
+    let part = ok(d, &db, &["md", "read", "1"]);
+    assert!(part.contains("md #1 CLAUDE.md, part 1 of 1"), "{part}");
+    assert!(part.contains("Answer in Portuguese."), "{part}");
+    ok(d, &db, &["md", "done", "1", "--note", "rule R1"]);
+    let out = nomd(d, &db, &["md", "done", "2", "--note", "x"]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not read"));
+    assert!(ok(d, &db, &["md", "restore", "2"]).contains("put back at TODO.md"));
+    assert!(d.join("TODO.md").exists());
+    let ls = ok(d, &db, &["md", "ls"]);
+    assert!(
+        ls.contains("converted") && ls.contains("rule R1") && ls.contains("restored"),
+        "{ls}"
+    );
+    assert!(!ok(d, &db, &["context"]).contains("markdown file(s) archived"));
+}

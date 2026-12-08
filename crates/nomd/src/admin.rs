@@ -202,6 +202,69 @@ fn md_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
+/// `nomd md scan`: the inventory of the worktree's markdown files, and
+/// with `apply` the archive of those to convert (#133).
+pub fn md_scan(
+    store: &mut Store,
+    root: &Path,
+    archive: &Path,
+    exclude: &[String],
+    apply: bool,
+) -> Result<()> {
+    use nomd_core::mdarchive::{self, Action};
+    let found = mdarchive::scan(store, root, exclude)?;
+    if found.is_empty() {
+        println!("(no markdown files in {})", root.display());
+        return Ok(());
+    }
+    let width = found.iter().map(|f| f.path.len()).max().unwrap_or(4).max(4);
+    println!(
+        "{:<width$}  {:>6}  {:>5}  {:<12}  action",
+        "path", "lines", "parts", "sha256"
+    );
+    for f in &found {
+        let action = match &f.action {
+            Action::Archive => "archive, to convert".to_owned(),
+            Action::Duplicate(of) => format!("archive, duplicate of {of}"),
+            Action::Keep(why) => format!("keep: {why}"),
+        };
+        println!(
+            "{:<width$}  {:>6}  {:>5}  {:<12}  {action}",
+            f.path,
+            f.lines,
+            f.parts,
+            &f.sha256[..12]
+        );
+    }
+    let moving = found
+        .iter()
+        .filter(|f| !matches!(f.action, Action::Keep(_)))
+        .count();
+    if moving == 0 {
+        println!("\nnothing to archive.");
+        return Ok(());
+    }
+    if !apply {
+        println!(
+            "\nnothing moved yet: add --apply to move {moving} file(s) to {}. \
+             Keep one where it is with --exclude GLOB.",
+            archive.display()
+        );
+        return Ok(());
+    }
+    let rows = mdarchive::archive(store, root, archive, &found)?;
+    let pending = rows.iter().filter(|r| r.status == "pending").count();
+    println!(
+        "\nmoved {} file(s) to {} (each checked against its checksum); {pending} to convert.\n\
+         The next session is told and converts them, reading each in parts; `nomd md ls` \
+         follows it. Tracked files now show as deleted in `git status`: commit that once \
+         converted; `nomd md restore ID` puts one back.",
+        rows.len(),
+        archive.display()
+    );
+    Ok(())
+}
+
 pub fn import_md(store: &mut Store, paths: &[PathBuf], apply: bool) -> Result<()> {
     let files = md_files(paths)?;
     if files.is_empty() {

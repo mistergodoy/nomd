@@ -214,9 +214,26 @@ nomd context --prompt "fix the upload retry" # shows what the judge kept and dro
 cd your-repo
 nomd init --hooks                    # database + hooks in .claude/settings.local.json
 claude mcp add nomd -- nomd mcp      # the MCP tools for the agent
-nomd import-md .                     # dry run: what your TODO/HANDOFF/CLAUDE.md would become
-nomd import-md . --apply             # import it (the .md files are never changed)
+nomd md scan                         # inventory: every .md git knows, checksum, what happens to it
+nomd md scan --apply                 # move them out of the agent's way; the next session converts them
 ```
+
+**A project already running on markdown.** `nomd md scan` lists every `.md`
+git knows in the worktree (tracked, or untracked and not ignored) with its
+size, lines, SHA-256 and what would happen to it. README-like files,
+`.github/` and Claude Code's own configuration (`.claude/skills`,
+`commands`, `agents`...) stay; `--exclude GLOB` keeps more. With `--apply`
+the rest moves to the nomd archive, next to the database inside `.git`, so
+Claude Code stops loading it and the rules do not come twice. Each copy is
+checked against its checksum, and a file with the same content as another
+is archived once. The next session is told, and the agent converts each
+file with the usual tools (rules, items, the brief), reading it in parts of
+about 6,000 characters cut between paragraphs, never inside a sentence
+(`md_read`, `md_done`). A file that turns out to be documentation for people
+goes back where it was (`md_done` with `keep`, or `nomd md restore ID`), and
+later scans leave it. Tracked files show as deleted in `git status` until you
+commit. `nomd import-md` still converts by file name, mechanically, without
+moving anything.
 
 `init --hooks` also turns off Claude Code's auto memory in that project, so
 the database is the only memory (`--keep-auto-memory` to keep it), and adds

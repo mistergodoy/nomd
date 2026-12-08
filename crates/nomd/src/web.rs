@@ -1613,6 +1613,7 @@ fn piece_label(piece: &str) -> &'static str {
         "index" => t("index line"),
         "now" => t("current time"),
         "due" => t("due dates"),
+        "md" => t("markdown files to convert"),
         "waiting" => t("waiting line"),
         "note" => t("note"),
         "verify" => t("nomd verify"),

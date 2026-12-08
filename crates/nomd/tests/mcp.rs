@@ -153,6 +153,8 @@ fn full_agent_flow_over_stdio() {
             "list_items",
             "list_rules",
             "list_topics",
+            "md_done",
+            "md_read",
             "merge_topic",
             "record_session",
             "search",

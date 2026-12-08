@@ -218,6 +218,63 @@ pub const CLI: &[Entry] = &[
         ],
     },
     Entry {
+        name: "md",
+        pt: "Os arquivos markdown do projeto: inventário, arquivo fora do caminho do agente e conversão para o banco pelo agente",
+        examples: &[],
+    },
+    Entry {
+        name: "md scan",
+        pt: "Inventário dos markdown da worktree (simulação por padrão)",
+        examples: &[
+            ex(
+                "nomd md scan",
+                "Every .md git knows, with its checksum and what would happen to it.",
+                "Todo .md que o git conhece, com o checksum e o que aconteceria com ele.",
+            ),
+            ex(
+                r#"nomd md scan --apply --exclude "docs/**""#,
+                "Move the rest into the archive; the next session converts it.",
+                "Move o resto para o arquivo; a próxima sessão o converte.",
+            ),
+        ],
+    },
+    Entry {
+        name: "md ls",
+        pt: "Os arquivos arquivados: status, partes lidas, no que cada um virou",
+        examples: &[ex(
+            "nomd md ls",
+            "How the conversion goes.",
+            "Como vai a conversão.",
+        )],
+    },
+    Entry {
+        name: "md read",
+        pt: "Mostra a parte N de um arquivo arquivado (conta como lida)",
+        examples: &[ex(
+            "nomd md read 3 --part 2",
+            "The second part of md #3.",
+            "A segunda parte do md #3.",
+        )],
+    },
+    Entry {
+        name: "md done",
+        pt: "Fecha um arquivo arquivado como convertido, dizendo no que virou",
+        examples: &[ex(
+            r#"nomd md done 3 --note "rules R6-R9 and the brief""#,
+            "Converted; refused while a part is unread (--force).",
+            "Convertido; recusado enquanto houver parte não lida (--force).",
+        )],
+    },
+    Entry {
+        name: "md restore",
+        pt: "Devolve um arquivo arquivado ao lugar (documentação para pessoas)",
+        examples: &[ex(
+            "nomd md restore 4",
+            "Back where it was; later scans keep it.",
+            "De volta ao lugar; as varreduras seguintes o mantêm.",
+        )],
+    },
+    Entry {
         name: "rule",
         pt: "Regras para o agente (o que o CLAUDE.md guardava)",
         examples: &[],
@@ -527,6 +584,38 @@ pub const MCP: &[Entry] = &[
                 r#"{"id": 2, "reviewed": true}"#,
                 "The review is done: the due date moves on by its period.",
                 "A revisão foi feita: o prazo avança pelo período.",
+            ),
+        ],
+    },
+    Entry {
+        name: "md_read",
+        pt: "Lê os markdown que o `nomd md scan` arquivou, em partes, para convertê-los para o banco",
+        examples: &[
+            ex(
+                "{}",
+                "The archived files, and how to convert them.",
+                "Os arquivos arquivados, e como convertê-los.",
+            ),
+            ex(
+                r#"{"id": 3, "part": 2}"#,
+                "The second part of md #3.",
+                "A segunda parte do md #3.",
+            ),
+        ],
+    },
+    Entry {
+        name: "md_done",
+        pt: "Fecha um markdown arquivado depois de convertido, ou o devolve (keep)",
+        examples: &[
+            ex(
+                r#"{"id": 3, "note": "rules R6-R9, items #40-#44"}"#,
+                "Converted: what it became, in one line.",
+                "Convertido: no que virou, numa linha.",
+            ),
+            ex(
+                r#"{"id": 4, "keep": true, "note": "user guide"}"#,
+                "Documentation for people: back where it was.",
+                "Documentação para pessoas: volta ao lugar.",
             ),
         ],
     },

@@ -344,6 +344,7 @@ pub fn pt(en: &str) -> Option<&'static str> {
         "{}, every {} days" => "{}, a cada {} dias",
         "Due" => "Prazo",
         "due dates" => "prazos",
+        "markdown files to convert" => "arquivos markdown a converter",
         "waits on {}" => "espera {}",
         "open children: {}" => "filhos abertos: {}",
         "{} item(s) that will come into the list when what holds them is done: an open blocker (a blocks link) or an open child." => {

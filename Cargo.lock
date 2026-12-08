@@ -723,6 +723,7 @@ dependencies = [
  "globset",
  "rusqlite",
  "rust-stemmers",
+ "sha2",
  "tempfile",
  "thiserror",
  "unicode-normalization",

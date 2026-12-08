@@ -1,0 +1,912 @@
+//! `nomd md`: the project's markdown files moved out of the agent's way,
+//! then converted into the database by the agent itself (#133).
+//!
+//! `nomd import-md` converts by file name, mechanically. A project already
+//! running on markdown has more than that: a `CLAUDE.md` that mixes rules,
+//! a brief and decisions, nested `CLAUDE.md`s, `.claude/rules/`, notes in
+//! `docs/`. And Claude Code keeps loading those files every session, so
+//! once imported the rules would come twice and drift apart. So:
+//!
+//! 1. **Inventory** ([`scan`]): every `.md` git knows in the worktree
+//!    (tracked, or untracked and not ignored), with its size, lines and
+//!    SHA-256. Kept where they are: README-like files (README, CHANGELOG,
+//!    LICENSE, CONTRIBUTING, SECURITY...), `.github/`, Claude Code's own
+//!    configuration (`.claude/skills`, `commands`, `agents`,
+//!    `output-styles`, `plugins`), what `--exclude` names, and a file
+//!    restored on purpose before with the same content. A file whose
+//!    content is already in the inventory is a duplicate.
+//! 2. **Archive** ([`archive`]): each file to convert moves to
+//!    `<database dir>/archive/<first 12 of its SHA-256>/<its path>` (inside
+//!    `.git`, so out of the worktree and of what Claude Code loads), is
+//!    checked against its checksum there, and gets a row in `md_files`. A
+//!    duplicate is archived as converted, pointing at the first copy.
+//! 3. **Conversion, by the agent**: the start of the next session says
+//!    what is pending ([`Store::md_pending_line`]). The agent reads each
+//!    file in parts ([`Store::md_part`]), writes rules, items, the brief
+//!    or handoffs with the usual tools, and closes the file with
+//!    [`Store::md_done`], or puts it back ([`Store::md_restore`]) when it is
+//!    documentation for people. `md_done` refuses a file with parts not
+//!    read, unless forced.
+//!
+//! **Parts** ([`split_parts`]): a long file confuses the agent and costs a
+//! long tool result, so it is read in parts of about [`PART_CHARS`]
+//! characters. A part ends between blocks (a paragraph, a list, a code
+//! block, a heading), never inside a sentence: an oversized paragraph is
+//! split after a sentence ends, and a single sentence longer than a part
+//! stays whole. A code block is split only when it alone is longer than a
+//! part, and then between lines. A heading is never the last block of a
+//! part, and a part starts at a heading when it is already well filled.
+//! Each part says the headings it falls under. Joined, the parts are the
+//! file.
+
+use std::path::{Path, PathBuf};
+
+use rusqlite::{OptionalExtension, params};
+use sha2::{Digest, Sha256};
+
+use crate::{Error, Result, Store, git};
+
+/// About how many characters a part holds (~2 700 tokens).
+pub const PART_CHARS: usize = 6000;
+
+/// A part may exceed [`PART_CHARS`] to keep a sentence whole, up to this
+/// many times; past that (minified text, a table in one line) it is cut
+/// at a space.
+const HARD_FACTOR: usize = 4;
+
+/// Where the archive lives, next to the database file.
+pub fn archive_dir(db_path: &Path) -> PathBuf {
+    db_path
+        .parent()
+        .map_or_else(|| PathBuf::from("archive"), |d| d.join("archive"))
+}
+
+// ------------------------------------------------------------- inventory
+
+/// What `scan` decided for one file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// To archive and convert.
+    Archive,
+    /// Stays where it is, and why.
+    Keep(String),
+    /// Same content as another file: archived as converted.
+    Duplicate(String),
+}
+
+/// One markdown file of the worktree.
+#[derive(Debug, Clone)]
+pub struct Found {
+    /// Relative to the worktree root, with forward slashes.
+    pub path: String,
+    pub bytes: u64,
+    pub lines: usize,
+    pub sha256: String,
+    pub parts: usize,
+    pub action: Action,
+}
+
+/// One row of `md_files`.
+#[derive(Debug, Clone)]
+pub struct MdFile {
+    pub id: i64,
+    pub path: String,
+    pub sha256: String,
+    pub bytes: i64,
+    pub lines: i64,
+    pub parts: i64,
+    /// Relative to [`archive_dir`].
+    pub archive_path: String,
+    pub archived_at: String,
+    pub status: String,
+    /// Parts read so far (1-based).
+    pub parts_read: Vec<i64>,
+    pub duplicate_of: Option<i64>,
+    pub done_at: Option<String>,
+    pub note: Option<String>,
+}
+
+fn is_markdown(path: &str) -> bool {
+    let p = path.to_lowercase();
+    p.ends_with(".md") || p.ends_with(".markdown")
+}
+
+/// Why a file stays where it is, if it does whatever `--exclude` says.
+fn kept_by_rule(path: &str) -> Option<&'static str> {
+    let lower = path.to_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    const PEOPLE: [&str; 9] = [
+        "readme",
+        "changelog",
+        "license",
+        "licence",
+        "contributing",
+        "code_of_conduct",
+        "security",
+        "citation",
+        "authors",
+    ];
+    if PEOPLE.iter().any(|p| name.starts_with(p)) {
+        return Some("documentation for people (README-like)");
+    }
+    if lower.starts_with(".github/") {
+        return Some("GitHub templates");
+    }
+    const CLAUDE_CONFIG: [&str; 5] = [
+        ".claude/skills/",
+        ".claude/commands/",
+        ".claude/agents/",
+        ".claude/output-styles/",
+        ".claude/plugins/",
+    ];
+    if CLAUDE_CONFIG.iter().any(|c| lower.starts_with(c)) {
+        return Some("Claude Code configuration");
+    }
+    None
+}
+
+/// Lowercase hex SHA-256 of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Markdown files of the worktree at `root`: those git lists, or outside
+/// git every one under `root` but in hidden directories, `target` and
+/// `node_modules`.
+fn markdown_files(root: &Path) -> Result<Vec<String>> {
+    if let Some(files) = git::ls_files(root) {
+        return Ok(files
+            .into_iter()
+            .filter(|f| is_markdown(f) && root.join(f).is_file())
+            .collect());
+    }
+    let mut out = Vec::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let path = entry.path();
+            if path.is_dir() {
+                if !(name.starts_with('.') && name != ".claude")
+                    && name != "target"
+                    && name != "node_modules"
+                {
+                    dirs.push(path);
+                }
+            } else if is_markdown(&name)
+                && let Ok(rel) = path.strip_prefix(root)
+            {
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// The inventory of the worktree at `root` and what to do with each file
+/// (see the module docs). `exclude`: globs of paths to keep, relative to
+/// `root` (`docs/**`). Writes nothing.
+pub fn scan(store: &Store, root: &Path, exclude: &[String]) -> Result<Vec<Found>> {
+    let mut builder = globset::GlobSetBuilder::new();
+    for e in exclude {
+        let glob = globset::Glob::new(e.trim())
+            .map_err(|err| Error::invalid(format!("--exclude {e:?}: {err}")))?;
+        builder.add(glob);
+    }
+    let excluded = builder
+        .build()
+        .map_err(|err| Error::invalid(format!("--exclude: {err}")))?;
+    // The archive itself, when the database lives inside the worktree
+    // (`NOMD_DB`, or `.nomd/` outside git): never scanned again.
+    let inside: Option<String> = store
+        .md_archive_dir()
+        .ok()
+        .and_then(|a| {
+            let a = a.canonicalize().unwrap_or(a);
+            let r = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+            a.strip_prefix(&r).ok().map(Path::to_path_buf)
+        })
+        .map(|p| format!("{}/", p.to_string_lossy().replace('\\', "/")));
+    let mut seen: Vec<(String, String)> = Vec::new();
+    let mut out = Vec::new();
+    for path in markdown_files(root)? {
+        if inside.as_deref().is_some_and(|a| path.starts_with(a)) {
+            continue;
+        }
+        let raw = std::fs::read(root.join(&path))?;
+        let text = String::from_utf8_lossy(&raw);
+        let sha = sha256_hex(&raw);
+        let known: Option<(i64, String)> = store
+            .connection()
+            .query_row(
+                "SELECT id, status FROM md_files WHERE sha256 = ?1 ORDER BY id LIMIT 1",
+                [&sha],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let action = if let Some(why) = kept_by_rule(&path) {
+            Action::Keep(why.to_owned())
+        } else if excluded.is_match(&path) {
+            Action::Keep("--exclude".to_owned())
+        } else if let Some((id, status)) = &known {
+            if status == "restored" {
+                Action::Keep(format!("put back before as documentation (md #{id})"))
+            } else {
+                Action::Duplicate(format!("md #{id}"))
+            }
+        } else if let Some((first, _)) = seen.iter().find(|(_, s)| *s == sha) {
+            Action::Duplicate(first.clone())
+        } else {
+            Action::Archive
+        };
+        if action == Action::Archive {
+            seen.push((path.clone(), sha.clone()));
+        }
+        out.push(Found {
+            bytes: raw.len() as u64,
+            lines: text.lines().count(),
+            parts: split_parts(&text, PART_CHARS).len(),
+            path,
+            sha256: sha,
+            action,
+        });
+    }
+    Ok(out)
+}
+
+/// Moves the files `found` marks to archive into `archive_root` and
+/// records them (see the module docs). Returns the rows written, in order.
+/// A file whose copy does not match its checksum is put back and the
+/// archive stops there with an error.
+pub fn archive(
+    store: &mut Store,
+    root: &Path,
+    archive_root: &Path,
+    found: &[Found],
+) -> Result<Vec<MdFile>> {
+    let mut written = Vec::new();
+    for f in found {
+        let duplicate_of = match &f.action {
+            Action::Keep(_) => continue,
+            Action::Archive => None,
+            Action::Duplicate(of) => Some(match of.strip_prefix("md #") {
+                Some(id) => id.parse::<i64>().map_err(|_| Error::invalid(of.clone()))?,
+                None => written
+                    .iter()
+                    .find(|w: &&MdFile| w.path == *of)
+                    .map(|w| w.id)
+                    .ok_or_else(|| Error::invalid(format!("{}: {of} not archived", f.path)))?,
+            }),
+        };
+        let rel = format!("{}/{}", &f.sha256[..12], f.path);
+        let from = root.join(&f.path);
+        let to = archive_root.join(&rel);
+        if let Some(dir) = to.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        move_file(&from, &to)?;
+        if sha256_hex(&std::fs::read(&to)?) != f.sha256 {
+            move_file(&to, &from)?;
+            return Err(Error::invalid(format!(
+                "{}: the archived copy does not match its checksum; left in place",
+                f.path
+            )));
+        }
+        let session = store.actor().session_id;
+        let id = {
+            let conn = store.connection();
+            conn.execute(
+                "INSERT INTO md_files(path, sha256, bytes, lines, parts, archive_path, status,
+                                      duplicate_of, done_at, session_id, note)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6,
+                         CASE WHEN ?7 IS NULL THEN 'pending' ELSE 'converted' END, ?7,
+                         CASE WHEN ?7 IS NULL THEN NULL
+                              ELSE strftime('%Y-%m-%dT%H:%M:%SZ','now') END,
+                         ?8,
+                         CASE WHEN ?7 IS NULL THEN NULL ELSE 'same content as md #' || ?7 END)",
+                params![
+                    f.path,
+                    f.sha256,
+                    f.bytes as i64,
+                    f.lines as i64,
+                    f.parts as i64,
+                    rel,
+                    duplicate_of,
+                    session
+                ],
+            )?;
+            conn.last_insert_rowid()
+        };
+        written.push(store.md_file(id)?);
+    }
+    Ok(written)
+}
+
+/// Renames, or copies and removes across file systems.
+fn move_file(from: &Path, to: &Path) -> Result<()> {
+    if std::fs::rename(from, to).is_err() {
+        std::fs::copy(from, to)?;
+        std::fs::remove_file(from)?;
+    }
+    Ok(())
+}
+
+// ----------------------------------------------------------------- parts
+
+/// One part of a file, for reading in pieces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Part {
+    pub text: String,
+    /// 1-based, inclusive.
+    pub first_line: usize,
+    pub last_line: usize,
+    /// The headings in force where the part starts, outermost first.
+    pub under: Vec<String>,
+}
+
+/// A run of whole lines that a part never splits, unless it alone is
+/// longer than a part.
+#[derive(Debug, Clone)]
+struct Block {
+    text: String,
+    first_line: usize,
+    /// `Some(level)` for a heading line.
+    heading: Option<usize>,
+    code: bool,
+    /// Headings in force before this block.
+    under: Vec<String>,
+}
+
+impl Block {
+    fn chars(&self) -> usize {
+        self.text.chars().count()
+    }
+
+    fn lines(&self) -> usize {
+        self.text.lines().count().max(1)
+    }
+}
+
+/// `## Title` → `Some(2)`.
+fn heading_level(line: &str) -> Option<usize> {
+    let t = line.trim_start();
+    let level = t.chars().take_while(|c| *c == '#').count();
+    let rest = &t[level..];
+    (1..=6)
+        .contains(&level)
+        .then_some(level)
+        .filter(|_| rest.is_empty() || rest.starts_with(' '))
+}
+
+/// The fence a line opens or closes (```` ``` ```` or `~~~`, with its length).
+fn fence(line: &str) -> Option<(char, usize)> {
+    let t = line.trim_start();
+    let c = t.chars().next()?;
+    if c != '`' && c != '~' {
+        return None;
+    }
+    let n = t.chars().take_while(|x| *x == c).count();
+    (n >= 3).then_some((c, n))
+}
+
+/// The file as blocks: paragraphs and lists up to a blank line, code
+/// blocks whole, headings alone. Blank lines stay with the block before.
+fn blocks(text: &str) -> Vec<Block> {
+    let mut out: Vec<Block> = Vec::new();
+    let mut under: Vec<(usize, String)> = Vec::new();
+    let mut cur: Option<Block> = None;
+    let mut in_fence: Option<(char, usize)> = None;
+    let trail = |under: &[(usize, String)]| under.iter().map(|(_, h)| h.clone()).collect();
+    for (n, line) in text.split_inclusive('\n').enumerate() {
+        let line_no = n + 1;
+        let bare = line.trim_end_matches(['\n', '\r']);
+        if let Some((c, len)) = in_fence {
+            let b = cur.as_mut().expect("a fence is inside a block");
+            b.text.push_str(line);
+            if fence(bare).is_some_and(|(c2, l2)| c2 == c && l2 >= len)
+                && bare.trim().chars().all(|x| x == c)
+            {
+                in_fence = None;
+            }
+            continue;
+        }
+        let blank = bare.trim().is_empty();
+        if blank {
+            match cur.as_mut().or(out.last_mut()) {
+                Some(b) => b.text.push_str(line),
+                None => {
+                    cur = Some(Block {
+                        text: line.to_owned(),
+                        first_line: line_no,
+                        heading: None,
+                        code: false,
+                        under: Vec::new(),
+                    });
+                }
+            }
+            if let Some(b) = cur.take() {
+                out.push(b);
+            }
+            continue;
+        }
+        if let Some(level) = heading_level(bare) {
+            if let Some(b) = cur.take() {
+                out.push(b);
+            }
+            out.push(Block {
+                text: line.to_owned(),
+                first_line: line_no,
+                heading: Some(level),
+                code: false,
+                under: trail(&under),
+            });
+            under.retain(|(l, _)| *l < level);
+            under.push((level, bare.trim().to_owned()));
+            continue;
+        }
+        if let Some(f) = fence(bare) {
+            if let Some(b) = cur.take() {
+                out.push(b);
+            }
+            in_fence = Some(f);
+            cur = Some(Block {
+                text: line.to_owned(),
+                first_line: line_no,
+                heading: None,
+                code: true,
+                under: trail(&under),
+            });
+            continue;
+        }
+        match cur.as_mut() {
+            Some(b) if !b.code => b.text.push_str(line),
+            _ => {
+                if let Some(b) = cur.take() {
+                    out.push(b);
+                }
+                cur = Some(Block {
+                    text: line.to_owned(),
+                    first_line: line_no,
+                    heading: None,
+                    code: false,
+                    under: trail(&under),
+                });
+            }
+        }
+    }
+    if let Some(b) = cur.take() {
+        out.push(b);
+    }
+    out
+}
+
+/// Where a sentence ends inside `text`: byte offsets just past the end
+/// (after the punctuation and the whitespace that follows it), and at
+/// each line that starts a list item.
+fn sentence_ends(text: &str) -> Vec<usize> {
+    let mut ends = Vec::new();
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    for (k, &(i, c)) in chars.iter().enumerate() {
+        let next = chars.get(k + 1).map(|x| x.1);
+        if matches!(c, '.' | '!' | '?' | '…') && next.is_some_and(char::is_whitespace) {
+            // Past the punctuation and the whitespace after it.
+            let mut j = k + 1;
+            while let Some(&(_, w)) = chars.get(j) {
+                if !w.is_whitespace() {
+                    break;
+                }
+                j += 1;
+            }
+            ends.push(chars.get(j).map_or(text.len(), |x| x.0));
+        } else if c == '\n' {
+            let rest = &text[i + 1..];
+            let t = rest.trim_start();
+            let item = t.starts_with("- ")
+                || t.starts_with("* ")
+                || t.starts_with("+ ")
+                || t.split_once(". ")
+                    .is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|d| d.is_ascii_digit()));
+            if item {
+                ends.push(i + 1);
+            }
+        }
+    }
+    ends.sort_unstable();
+    ends.dedup();
+    ends.retain(|e| *e > 0 && *e < text.len());
+    ends
+}
+
+/// Cuts an oversized block into pieces of at most `max` characters where
+/// it can: a paragraph after a sentence ends (a sentence longer than
+/// `max` stays whole, up to [`HARD_FACTOR`] times it), a code block
+/// between lines.
+fn cut_block(b: &Block, max: usize) -> Vec<Block> {
+    let text = &b.text;
+    let cuts: Vec<usize> = if b.code {
+        text.match_indices('\n')
+            .map(|(i, _)| i + 1)
+            .filter(|c| *c < text.len())
+            .collect()
+    } else {
+        sentence_ends(text)
+    };
+    let len = |a: usize, z: usize| text[a..z].chars().count();
+    // Greedy: each piece runs to the last cut that keeps it within `max`;
+    // with no such cut, to the next one (a long sentence stays whole).
+    let mut bounds = vec![0];
+    let mut start = 0;
+    let mut prev: Option<usize> = None;
+    for &c in &cuts {
+        if len(start, c) > max
+            && let Some(p) = prev.filter(|p| *p > start)
+        {
+            bounds.push(p);
+            start = p;
+        }
+        prev = Some(c);
+    }
+    if len(start, text.len()) > max
+        && let Some(p) = prev.filter(|p| *p > start)
+    {
+        bounds.push(p);
+    }
+    bounds.push(text.len());
+    // A piece still far past the limit (no sentence end in it): at a space.
+    let mut fine = vec![0];
+    for w in bounds.windows(2) {
+        let (mut a, z) = (w[0], w[1]);
+        while len(a, z) > max * HARD_FACTOR {
+            let limit = text[a..z].char_indices().nth(max).map_or(z, |(i, _)| a + i);
+            let cut = text[a..limit]
+                .rfind(char::is_whitespace)
+                .map_or(limit, |i| a + i + 1);
+            fine.push(cut);
+            a = cut;
+        }
+        fine.push(z);
+    }
+    fine.dedup();
+    let mut line = b.first_line;
+    fine.windows(2)
+        .map(|w| {
+            let piece = text[w[0]..w[1]].to_owned();
+            let first_line = line;
+            line += piece.matches('\n').count();
+            Block {
+                text: piece,
+                first_line,
+                heading: None,
+                code: b.code,
+                under: b.under.clone(),
+            }
+        })
+        .collect()
+}
+
+/// `text` in parts of about `max` characters (see the module docs).
+/// Joined, the parts are `text`.
+pub fn split_parts(text: &str, max: usize) -> Vec<Part> {
+    let mut all: Vec<Block> = Vec::new();
+    for b in blocks(text) {
+        if b.chars() > max {
+            all.extend(cut_block(&b, max));
+        } else {
+            all.push(b);
+        }
+    }
+    let mut parts: Vec<Vec<Block>> = Vec::new();
+    let mut cur: Vec<Block> = Vec::new();
+    let mut size = 0;
+    for b in all {
+        let n = b.chars();
+        let full = size + n > max;
+        let section = b.heading.is_some_and(|l| l <= 2) && size * 10 >= max * 6;
+        if !cur.is_empty() && (full || section) {
+            // A heading never ends a part: it goes with what follows.
+            let mut carry = Vec::new();
+            while cur.last().is_some_and(|x| x.heading.is_some()) && cur.len() > 1 {
+                carry.insert(0, cur.pop().expect("checked"));
+            }
+            parts.push(std::mem::take(&mut cur));
+            size = carry.iter().map(Block::chars).sum();
+            cur = carry;
+        }
+        size += n;
+        cur.push(b);
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+    parts
+        .into_iter()
+        .map(|blocks| {
+            let first = &blocks[0];
+            let last = blocks.last().expect("a part has blocks");
+            let trailing_blank = last
+                .text
+                .lines()
+                .rev()
+                .take_while(|l| l.trim().is_empty())
+                .count();
+            Part {
+                first_line: first.first_line,
+                last_line: (last.first_line + last.lines() - 1)
+                    .saturating_sub(trailing_blank)
+                    .max(first.first_line),
+                under: first.under.clone(),
+                text: blocks.iter().map(|b| b.text.as_str()).collect(),
+            }
+        })
+        .collect()
+}
+
+// ------------------------------------------------------------ the store
+
+const MD_COLUMNS: &str = "id, path, sha256, bytes, lines, parts, archive_path, archived_at, \
+    status, parts_read, duplicate_of, done_at, note";
+
+fn md_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MdFile> {
+    let read: String = r.get(9)?;
+    Ok(MdFile {
+        id: r.get(0)?,
+        path: r.get(1)?,
+        sha256: r.get(2)?,
+        bytes: r.get(3)?,
+        lines: r.get(4)?,
+        parts: r.get(5)?,
+        archive_path: r.get(6)?,
+        archived_at: r.get(7)?,
+        status: r.get(8)?,
+        parts_read: read.split(',').filter_map(|p| p.parse().ok()).collect(),
+        duplicate_of: r.get(10)?,
+        done_at: r.get(11)?,
+        note: r.get(12)?,
+    })
+}
+
+/// How to convert, for the agent: said with the inventory and after the
+/// last part of a file.
+pub const CONVERT_GUIDE: &str = "\
+Convert each file into the database with the usual tools, `search` first so nothing is \
+duplicated: standing instructions become rules (`create_rule`; `always` only for what every \
+session needs); what the project is, its stack and where things are, the brief (`set_brief`, \
+if it says more than the current one); tasks, bugs and tech debt to do, items; decisions with \
+their reason and notes worth keeping, decision and note items; the next steps of an old \
+handoff, tasks. Drop what is done, stale or already in the database. Then `md_done` with a \
+one-line note of what it became. A file that is documentation for people (a guide, API docs), \
+not memory for the agent, goes back where it was: `md_done` with `keep: true`.";
+
+impl Store {
+    /// The archive of this store's database ([`archive_dir`]); refused
+    /// for a database in memory.
+    pub fn md_archive_dir(&self) -> Result<PathBuf> {
+        match self.connection().path() {
+            Some(p) if !p.is_empty() => Ok(archive_dir(Path::new(p))),
+            _ => Err(Error::invalid("the database is in memory: no archive")),
+        }
+    }
+
+    /// One archived file.
+    pub fn md_file(&self, id: i64) -> Result<MdFile> {
+        self.connection()
+            .query_row(
+                &format!("SELECT {MD_COLUMNS} FROM md_files WHERE id = ?1"),
+                [id],
+                md_from_row,
+            )
+            .optional()?
+            .ok_or_else(|| Error::invalid(format!("md #{id} is not in the inventory")))
+    }
+
+    /// The inventory: every file archived, or those with `status`.
+    pub fn md_files(&self, status: Option<&str>) -> Result<Vec<MdFile>> {
+        let mut stmt = self.connection().prepare(&format!(
+            "SELECT {MD_COLUMNS} FROM md_files WHERE ?1 IS NULL OR status = ?1 ORDER BY id"
+        ))?;
+        let rows = stmt.query_map([status], md_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Part `part` (1-based) of archived file `id`, with a header saying
+    /// where it is and what comes next; the part counts as read. The copy
+    /// must still match its checksum.
+    pub fn md_part(&mut self, archive_root: &Path, id: i64, part: i64) -> Result<String> {
+        let f = self.md_file(id)?;
+        let raw = std::fs::read(archive_root.join(&f.archive_path)).map_err(|e| {
+            Error::invalid(format!(
+                "md #{id}: cannot read its archived copy {}: {e}",
+                f.archive_path
+            ))
+        })?;
+        if sha256_hex(&raw) != f.sha256 {
+            return Err(Error::invalid(format!(
+                "md #{id}: the archived copy changed since it was archived (checksum)"
+            )));
+        }
+        let parts = split_parts(&String::from_utf8_lossy(&raw), PART_CHARS);
+        let total = parts.len() as i64;
+        let Some(p) = usize::try_from(part - 1).ok().and_then(|k| parts.get(k)) else {
+            return Err(Error::invalid(format!(
+                "md #{id} has {total} part(s); ask for 1 to {total}"
+            )));
+        };
+        let mut read = f.parts_read.clone();
+        if !read.contains(&part) {
+            read.push(part);
+            read.sort_unstable();
+            let list = read
+                .iter()
+                .map(i64::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            self.connection().execute(
+                "UPDATE md_files SET parts_read = ?1 WHERE id = ?2",
+                params![list, id],
+            )?;
+        }
+        let under = if p.under.is_empty() {
+            String::new()
+        } else {
+            format!("; under: {}", p.under.join(" > "))
+        };
+        let mut out = format!(
+            "md #{id} {}, part {part} of {total} (lines {}-{}{under}):\n\n",
+            f.path, p.first_line, p.last_line
+        );
+        out.push_str(&p.text);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        let unread: Vec<String> = (1..=total)
+            .filter(|k| !read.contains(k))
+            .map(|k| k.to_string())
+            .collect();
+        if unread.is_empty() {
+            out.push_str(&format!(
+                "\n(end of md #{id}: every part read. {CONVERT_GUIDE})\n"
+            ));
+        } else {
+            out.push_str(&format!(
+                "\n(md #{id}: part(s) {} not read yet)\n",
+                unread.join(", ")
+            ));
+        }
+        Ok(out)
+    }
+
+    /// File `id` was converted: closed with `note` (what it became).
+    /// Refused while some part is unread, unless `force`.
+    pub fn md_done(&mut self, id: i64, note: &str, force: bool) -> Result<()> {
+        let f = self.md_file(id)?;
+        if f.status != "pending" {
+            return Err(Error::invalid(format!("md #{id} is already {}", f.status)));
+        }
+        let unread: Vec<String> = (1..=f.parts)
+            .filter(|k| !f.parts_read.contains(k))
+            .map(|k| k.to_string())
+            .collect();
+        if !unread.is_empty() && !force {
+            return Err(Error::invalid(format!(
+                "md #{id}: part(s) {} not read; read them, or force",
+                unread.join(", ")
+            )));
+        }
+        let note = note.trim();
+        if note.is_empty() {
+            return Err(Error::invalid("say in a line what the file became"));
+        }
+        self.connection().execute(
+            "UPDATE md_files SET status = 'converted', note = ?1, session_id = ?2,
+                    done_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
+              WHERE id = ?3",
+            params![note, self.actor().session_id, id],
+        )?;
+        Ok(())
+    }
+
+    /// Puts archived file `id` back at its path in the worktree at `root`
+    /// (documentation for people, or a mistake). Refused if a file is
+    /// there now. Returns the path.
+    pub fn md_restore(
+        &mut self,
+        root: &Path,
+        archive_root: &Path,
+        id: i64,
+        note: Option<&str>,
+    ) -> Result<String> {
+        let f = self.md_file(id)?;
+        if f.status == "restored" {
+            return Err(Error::invalid(format!("md #{id} was already put back")));
+        }
+        let to = root.join(&f.path);
+        if to.exists() {
+            return Err(Error::invalid(format!(
+                "md #{id}: {} exists again; not overwritten",
+                f.path
+            )));
+        }
+        if let Some(dir) = to.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::copy(archive_root.join(&f.archive_path), &to)?;
+        self.connection().execute(
+            "UPDATE md_files SET status = 'restored', note = ?1, session_id = ?2,
+                    done_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
+              WHERE id = ?3",
+            params![
+                note.map(str::trim).filter(|n| !n.is_empty()),
+                self.actor().session_id,
+                id
+            ],
+        )?;
+        Ok(f.path)
+    }
+
+    /// For the start of a session: the archived files still to convert,
+    /// in one line, or `None`.
+    pub fn md_pending_line(&self) -> Result<Option<String>> {
+        let pending = self.md_files(Some("pending"))?;
+        if pending.is_empty() {
+            return Ok(None);
+        }
+        const LISTED: usize = 6;
+        let mut names: Vec<String> = pending
+            .iter()
+            .take(LISTED)
+            .map(|f| {
+                format!(
+                    "md #{} {} ({} part{})",
+                    f.id,
+                    f.path,
+                    f.parts,
+                    if f.parts == 1 { "" } else { "s" }
+                )
+            })
+            .collect();
+        if pending.len() > LISTED {
+            names.push(format!("{} more", pending.len() - LISTED));
+        }
+        Ok(Some(format!(
+            "{} markdown file(s) archived from the worktree wait to be converted into the \
+             database: {}. Read each with `md_read` (id and part; without an id, the list and \
+             how to convert), then `md_done`.\n",
+            pending.len(),
+            names.join(", ")
+        )))
+    }
+}
+
+/// The inventory as text, for `md_read` without an id and `nomd md ls`.
+pub fn inventory_text(files: &[MdFile]) -> String {
+    if files.is_empty() {
+        return "(no markdown file archived: `nomd md scan` makes the inventory)\n".to_owned();
+    }
+    let mut out = String::new();
+    for f in files {
+        let read = if f.status == "pending" {
+            format!(", read {}/{}", f.parts_read.len(), f.parts)
+        } else {
+            String::new()
+        };
+        out.push_str(&format!(
+            "md #{:<3} {:<9} {}  ({} lines, {} part(s){read}, sha256 {})",
+            f.id,
+            f.status,
+            f.path,
+            f.lines,
+            f.parts,
+            &f.sha256[..12]
+        ));
+        if let Some(n) = &f.note {
+            out.push_str(&format!("  {n}"));
+        }
+        out.push('\n');
+    }
+    out
+}

@@ -29,6 +29,8 @@ pub struct Nomd {
     state: Arc<Mutex<State>>,
     /// The guide, or a pointer to it when the SessionStart hook brings it.
     instructions: &'static str,
+    /// The worktree root: where an archived markdown file goes back.
+    root: PathBuf,
 }
 
 struct State {
@@ -65,6 +67,7 @@ impl Nomd {
                 told: None,
             })),
             instructions,
+            root,
         }
     }
 
@@ -364,6 +367,33 @@ pub struct Search {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+pub struct MdRead {
+    /// The archived file (md #N). Without it: the list of archived files
+    /// and how to convert them.
+    #[serde(default, deserialize_with = "flex::opt_id")]
+    id: Option<i64>,
+    /// Which part, from 1. Default: 1.
+    #[serde(default)]
+    part: Option<i64>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct MdDone {
+    #[serde(deserialize_with = "flex::id")]
+    id: i64,
+    /// One line: what the file became (rules, items #40-#52, the brief...).
+    #[serde(default)]
+    note: Option<String>,
+    /// Documentation for people, not memory for the agent: put it back
+    /// where it was in the worktree.
+    #[serde(default)]
+    keep: bool,
+    /// Close it even with parts not read.
+    #[serde(default)]
+    force: bool,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
 pub struct Show {
     #[serde(alias = "item", alias = "item_id", deserialize_with = "flex::id")]
     id: i64,
@@ -625,6 +655,40 @@ impl Nomd {
                 .iter()
                 .map(|h| render::item_line(&h.item) + "\n")
                 .collect())
+        })
+    }
+
+    #[tool(
+        description = "Read the project's markdown files that `nomd md scan` archived out of the worktree, to convert them into the database. Without id: the list, and how to convert. With id: one part (part, from 1) of about 6 000 characters, cut between paragraphs, never inside a sentence."
+    )]
+    fn md_read(&self, Parameters(p): Parameters<MdRead>) -> ToolResult {
+        self.with(true, |s| match p.id {
+            None => Ok(format!(
+                "{}\n{}\n",
+                nomd_core::mdarchive::inventory_text(&s.md_files(None)?),
+                nomd_core::mdarchive::CONVERT_GUIDE
+            )),
+            Some(id) => {
+                let dir = s.md_archive_dir()?;
+                s.md_part(&dir, id, p.part.unwrap_or(1))
+            }
+        })
+    }
+
+    #[tool(
+        description = "Close an archived markdown file once converted into the database, with a one-line note of what it became. keep: true puts back a file that is documentation for people. Refused while a part is unread, unless force."
+    )]
+    fn md_done(&self, Parameters(p): Parameters<MdDone>) -> ToolResult {
+        let root = self.root.clone();
+        self.with(true, |s| {
+            if p.keep {
+                let dir = s.md_archive_dir()?;
+                let path = s.md_restore(&root, &dir, p.id, p.note.as_deref())?;
+                Ok(format!("md #{}: put back at {path}", p.id))
+            } else {
+                s.md_done(p.id, p.note.as_deref().unwrap_or(""), p.force)?;
+                Ok(format!("md #{}: converted", p.id))
+            }
         })
     }
 

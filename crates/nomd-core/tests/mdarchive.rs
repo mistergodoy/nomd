@@ -1,0 +1,238 @@
+use std::path::Path;
+use std::process::Command;
+
+use nomd_core::mdarchive::{self, Action, PART_CHARS, split_parts};
+use nomd_core::{Actor, Store};
+
+/// A long document: sections with paragraphs of numbered sentences, a
+/// list, a code block with blank lines inside.
+fn document() -> String {
+    let mut doc = String::from("# Project notes\n\nIntro sentence one. Intro sentence two.\n\n");
+    let mut n = 0;
+    for section in 1..=6 {
+        doc.push_str(&format!("## Section {section}\n\n"));
+        for _ in 0..4 {
+            let mut para = String::new();
+            for _ in 0..12 {
+                n += 1;
+                para.push_str(&format!(
+                    "Sentence {n} says something about the parser and the queue. "
+                ));
+            }
+            doc.push_str(para.trim_end());
+            doc.push_str("\n\n");
+        }
+        doc.push_str("- first item of the list\n- second item of the list\n\n");
+        doc.push_str("```rust\nfn main() {\n\n    println!(\"hi\");\n}\n```\n\n");
+    }
+    doc
+}
+
+#[test]
+fn parts_join_back_to_the_file_and_never_cut_a_sentence() {
+    let doc = document();
+    let parts = split_parts(&doc, 1500);
+    assert!(parts.len() > 5, "{}", parts.len());
+    let joined: String = parts.iter().map(|p| p.text.as_str()).collect();
+    assert_eq!(joined, doc);
+    // Every sentence whole in one part.
+    for n in 1..=288 {
+        let s = format!("Sentence {n} says something about the parser and the queue.");
+        assert!(
+            parts.iter().any(|p| p.text.contains(&s)),
+            "sentence {n} was cut"
+        );
+    }
+    for p in &parts {
+        // The code block whole, and no part ends on a heading.
+        assert_eq!(p.text.matches("```").count() % 2, 0, "{}", p.text);
+        let last = p.text.trim_end().lines().last().unwrap();
+        assert!(!last.starts_with('#'), "ends on a heading: {last}");
+        assert!(p.text.chars().count() <= 1500 + 200, "{}", p.text.len());
+    }
+    // Line numbers follow each other, and the headings in force are said.
+    for w in parts.windows(2) {
+        assert!(w[1].first_line > w[0].last_line);
+    }
+    assert!(
+        parts
+            .iter()
+            .skip(1)
+            .any(|p| p.under.first().is_some_and(|h| h == "# Project notes"))
+    );
+}
+
+#[test]
+fn an_oversized_paragraph_breaks_after_a_sentence_and_a_long_sentence_stays_whole() {
+    let mut para = String::new();
+    for n in 1..=40 {
+        para.push_str(&format!(
+            "This is sentence number {n} of one long paragraph. "
+        ));
+    }
+    let long = format!("{} end.", "word ".repeat(150));
+    para.push_str(&long);
+    para.push('\n');
+    let parts = split_parts(&para, 300);
+    assert!(parts.len() > 3);
+    assert_eq!(
+        parts.iter().map(|p| p.text.as_str()).collect::<String>(),
+        para
+    );
+    for p in &parts[..parts.len() - 1] {
+        assert!(
+            p.text.trim_end().ends_with('.'),
+            "cut mid-sentence: {:?}",
+            p.text
+        );
+    }
+    assert!(
+        parts.iter().any(|p| p.text.contains(long.trim())),
+        "the long sentence whole"
+    );
+    // A file shorter than a part is one part.
+    assert_eq!(split_parts("# T\n\nshort.\n", PART_CHARS).len(), 1);
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let ok = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap()
+        .status
+        .success();
+    assert!(ok, "git {args:?}");
+}
+
+fn write(root: &Path, path: &str, text: &str) {
+    let p = root.join(path);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, text).unwrap();
+}
+
+#[test]
+fn inventory_archive_read_convert_and_put_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    write(root, ".gitignore", "ignored.md\n");
+    write(root, "README.md", "# The project\n");
+    write(
+        root,
+        "CLAUDE.md",
+        "# Rules\n\n- Run the tests before a commit.\n",
+    );
+    write(root, "docs/notes.md", &document());
+    write(root, "docs/copy.md", &document());
+    write(root, "docs/guide.md", "# User guide\n\nHow to use it.\n");
+    write(root, ".claude/skills/x/SKILL.md", "skill\n");
+    write(root, "ignored.md", "ignored\n");
+    write(root, "src/main.rs", "fn main() {}\n");
+
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let archive = root.join(".git").join("nomd").join("archive");
+    let found = mdarchive::scan(&s, root, &["docs/guide.md".to_owned()]).unwrap();
+    let action = |p: &str| {
+        found
+            .iter()
+            .find(|f| f.path == p)
+            .map(|f| f.action.clone())
+            .unwrap_or_else(|| panic!("{p} not found"))
+    };
+    assert_eq!(action("CLAUDE.md"), Action::Archive);
+    assert_eq!(action("docs/copy.md"), Action::Archive);
+    assert_eq!(
+        action("docs/notes.md"),
+        Action::Duplicate("docs/copy.md".into())
+    );
+    assert!(matches!(action("README.md"), Action::Keep(_)));
+    assert!(matches!(
+        action(".claude/skills/x/SKILL.md"),
+        Action::Keep(_)
+    ));
+    assert_eq!(action("docs/guide.md"), Action::Keep("--exclude".into()));
+    assert!(
+        found.iter().all(|f| f.path != "ignored.md"),
+        "ignored by git"
+    );
+    let notes = found.iter().find(|f| f.path == "docs/notes.md").unwrap();
+    assert_eq!(notes.sha256.len(), 64);
+    assert!(notes.parts > 1);
+
+    let rows = mdarchive::archive(&mut s, root, &archive, &found).unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(!root.join("CLAUDE.md").exists() && root.join("README.md").exists());
+    let claude = rows.iter().find(|r| r.path == "CLAUDE.md").unwrap();
+    assert!(archive.join(&claude.archive_path).is_file());
+    let copy = rows.iter().find(|r| r.path == "docs/copy.md").unwrap();
+    let dup = rows.iter().find(|r| r.path == "docs/notes.md").unwrap();
+    assert_eq!(
+        (dup.status.as_str(), dup.duplicate_of),
+        ("converted", Some(copy.id))
+    );
+
+    // The start says what waits.
+    let line = s.md_pending_line().unwrap().unwrap();
+    assert!(line.starts_with("2 markdown file(s)"), "{line}");
+    assert!(
+        line.contains(&format!("md #{} CLAUDE.md (1 part)", claude.id)),
+        "{line}"
+    );
+
+    // Read in parts; done refuses while a part is unread.
+    let first = s.md_part(&archive, copy.id, 1).unwrap();
+    assert!(
+        first.starts_with(&format!("md #{} docs/copy.md, part 1 of", copy.id)),
+        "{first}"
+    );
+    assert!(first.contains("not read yet"), "{first}");
+    let err = s
+        .md_done(copy.id, "notes into items", false)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not read"), "{err}");
+    for k in 2..=copy.parts {
+        let part = s.md_part(&archive, copy.id, k).unwrap();
+        if k == copy.parts {
+            assert!(part.contains("every part read"), "{part}");
+        }
+    }
+    s.md_done(copy.id, "notes into items", false).unwrap();
+    assert!(s.md_part(&archive, copy.id, copy.parts + 1).is_err());
+
+    // A changed copy is refused.
+    std::fs::write(archive.join(&claude.archive_path), "changed").unwrap();
+    assert!(
+        s.md_part(&archive, claude.id, 1)
+            .unwrap_err()
+            .to_string()
+            .contains("checksum")
+    );
+    std::fs::write(
+        archive.join(&claude.archive_path),
+        "# Rules\n\n- Run the tests before a commit.\n",
+    )
+    .unwrap();
+
+    // Put back: documentation for people. A later scan keeps it.
+    assert_eq!(
+        s.md_restore(root, &archive, claude.id, Some("kept"))
+            .unwrap(),
+        "CLAUDE.md"
+    );
+    assert!(root.join("CLAUDE.md").is_file());
+    assert!(s.md_pending_line().unwrap().is_none());
+    let again = mdarchive::scan(&s, root, &[]).unwrap();
+    let c = again.iter().find(|f| f.path == "CLAUDE.md").unwrap();
+    assert!(
+        matches!(&c.action, Action::Keep(why) if why.contains("put back")),
+        "{:?}",
+        c.action
+    );
+    let inv = mdarchive::inventory_text(&s.md_files(None).unwrap());
+    assert!(
+        inv.contains("restored") && inv.contains("converted"),
+        "{inv}"
+    );
+}

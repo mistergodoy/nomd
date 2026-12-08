@@ -1,5 +1,6 @@
 -- nomd schema, version 15: what came before a delivery, by event id; the
--- PreCompact hook's instructions as a recorded piece; and a due date.
+-- PreCompact hook's instructions as a recorded piece; a due date; and the
+-- inventory of the markdown files archived for conversion.
 -- Never edit this file after release: add a new migration instead.
 
 -- Times have one-second resolution, so a change made in the same second
@@ -47,3 +48,26 @@ ALTER TABLE sessions ADD COLUMN context_reset_event INTEGER;
 -- session lists what is overdue or due within a few days.
 ALTER TABLE items ADD COLUMN due TEXT;
 ALTER TABLE items ADD COLUMN every INTEGER CHECK (every IS NULL OR every > 0);
+
+-- The project's markdown files, moved out of the agent's way into the
+-- nomd archive (next to the database) and converted into the database by
+-- the agent (#133): what each was, its checksum, where its copy is, and
+-- how far the conversion went. Not audited data: no events.
+CREATE TABLE md_files (
+  id           INTEGER PRIMARY KEY,
+  path         TEXT NOT NULL,
+  sha256       TEXT NOT NULL,
+  bytes        INTEGER NOT NULL,
+  lines        INTEGER NOT NULL,
+  parts        INTEGER NOT NULL,
+  archive_path TEXT NOT NULL,
+  archived_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+  status       TEXT NOT NULL DEFAULT 'pending'
+                CHECK (status IN ('pending','converted','restored')),
+  parts_read   TEXT NOT NULL DEFAULT '',
+  duplicate_of INTEGER REFERENCES md_files(id),
+  done_at      TEXT,
+  session_id   INTEGER REFERENCES sessions(id),
+  note         TEXT
+);
+CREATE INDEX md_files_sha ON md_files(sha256);

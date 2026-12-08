@@ -6,7 +6,9 @@
 //!
 //! In this order: the usage guide (`GUIDE`), the current time, local and
 //! UTC (`Store::now_line`, #119), one line of what is overdue or due
-//! within `DUE_WINDOW_DAYS` (`Store::due_soon`, #122), the project brief, the
+//! within `DUE_WINDOW_DAYS` (`Store::due_soon`, #122), the markdown files
+//! archived and still to convert (`Store::md_pending_line`, #133), the
+//! project brief, the
 //! `always` rules, the pending handoffs (newest first, each with its age),
 //! one line per other
 //! open session without a handoff, then one title line per item in
@@ -1249,6 +1251,10 @@ impl Store {
             let due = render::due_line(&self.due_soon(DUE_WINDOW_DAYS)?);
             if !due.is_empty() {
                 b.push_text(&due, "due");
+            }
+            // Markdown files archived for conversion still waiting (#133).
+            if let Some(md) = self.md_pending_line()? {
+                b.push_text(&md, "md");
             }
         }
 

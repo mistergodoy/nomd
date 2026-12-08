@@ -15,6 +15,7 @@ pub mod git;
 pub mod images;
 pub mod import;
 pub mod location;
+pub mod mdarchive;
 pub mod metrics;
 mod model;
 pub mod render;

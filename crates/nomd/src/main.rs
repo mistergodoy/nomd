@@ -16,7 +16,7 @@ use anyhow::{Context, Result, bail};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use nomd_core::{
     Actor, ItemFilter, ItemPatch, Kind, LinkKind, NewItem, RefKind, Status, Store, git, location,
-    render,
+    mdarchive, render,
 };
 
 #[derive(Parser)]
@@ -187,6 +187,17 @@ enum Command {
         #[command(subcommand)]
         command: RuleCommand,
     },
+    /// The project's markdown files: inventory, archive out of the agent's
+    /// way, then conversion into the database by the agent.
+    ///
+    /// `nomd md scan` lists every .md git knows in the worktree, with its
+    /// checksum and what would happen to it; `--apply` moves the files to
+    /// convert into the nomd archive (next to the database, inside .git).
+    /// The next session is told and converts them, reading each in parts.
+    Md {
+        #[command(subcommand)]
+        command: MdCommand,
+    },
     /// The project's topics: the values item tags take.
     Topic {
         #[command(subcommand)]
@@ -339,6 +350,47 @@ enum BranchCommand {
         name: String,
         #[arg(long)]
         yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum MdCommand {
+    /// Inventory of the worktree's markdown files (dry run by default).
+    ///
+    /// Kept where they are: README-like files, .github/, Claude Code's own
+    /// configuration (.claude/skills, commands, agents...), what --exclude
+    /// names, and files put back before. The rest moves to the archive with
+    /// --apply; the next session converts it into the database.
+    Scan {
+        /// Move the files to convert into the archive.
+        #[arg(long)]
+        apply: bool,
+        /// Glob of paths to keep where they are (repeatable): `docs/**`.
+        #[arg(long)]
+        exclude: Vec<String>,
+    },
+    /// The archived files: status, parts read, what each became.
+    Ls,
+    /// Print part N of an archived file (it counts as read).
+    Read {
+        id: i64,
+        #[arg(long, default_value_t = 1)]
+        part: i64,
+    },
+    /// Close an archived file as converted, saying what it became.
+    Done {
+        id: i64,
+        #[arg(long)]
+        note: String,
+        /// Even with parts not read.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Put an archived file back where it was (documentation for people).
+    Restore {
+        id: i64,
+        #[arg(long)]
+        note: Option<String>,
     },
 }
 
@@ -701,6 +753,27 @@ fn run(cli: Cli) -> Result<()> {
             }
             for h in hits {
                 println!("{}", render::item_line(&h.item));
+            }
+        }
+        Command::Md { command } => {
+            let root = git::info(&cwd).map_or_else(|| cwd.clone(), |g| g.toplevel);
+            let archive = store.md_archive_dir()?;
+            match command {
+                MdCommand::Scan { apply, exclude } => {
+                    admin::md_scan(&mut store, &root, &archive, &exclude, apply)?;
+                }
+                MdCommand::Ls => {
+                    print!("{}", mdarchive::inventory_text(&store.md_files(None)?));
+                }
+                MdCommand::Read { id, part } => print!("{}", store.md_part(&archive, id, part)?),
+                MdCommand::Done { id, note, force } => {
+                    store.md_done(id, &note, force)?;
+                    println!("md #{id}: converted");
+                }
+                MdCommand::Restore { id, note } => {
+                    let path = store.md_restore(&root, &archive, id, note.as_deref())?;
+                    println!("md #{id}: put back at {path}");
+                }
             }
         }
         Command::Rule { command } => match command {

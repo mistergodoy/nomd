@@ -53,6 +53,21 @@ pub fn info(dir: &Path) -> Option<GitInfo> {
     })
 }
 
+/// Every file of the worktree git knows or would add (tracked, and
+/// untracked but not ignored), relative to its root, with forward slashes.
+/// `None` outside git.
+pub fn ls_files(dir: &Path) -> Option<Vec<String>> {
+    let out = run_raw(dir, &["ls-files", "-co", "--exclude-standard", "-z"])?;
+    let mut files: Vec<String> = out
+        .split('\0')
+        .filter(|f| !f.is_empty())
+        .map(str::to_owned)
+        .collect();
+    files.sort();
+    files.dedup();
+    Some(files)
+}
+
 /// Files changed in the worktree (modified, staged or untracked), relative to
 /// its root, with forward slashes. Empty outside git.
 pub fn changed_files(dir: &Path) -> Vec<String> {
