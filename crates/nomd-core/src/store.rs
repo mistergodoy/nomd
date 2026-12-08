@@ -1001,6 +1001,65 @@ impl Store {
 }
 
 impl Writer<'_> {
+    /// Tokens the start of a session reads whole from what was recorded:
+    /// the brief and the pending handoffs, as it shows them (#172), leaving
+    /// out session `skip`'s handoff.
+    pub(crate) fn start_budget_used(&self, skip: Option<i64>) -> Result<usize> {
+        use crate::context::{DEFAULT_COUNTER, TokenCounter};
+        let brief: Option<String> = self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = 'brief'", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let mut used = brief.map_or(0, |b| DEFAULT_COUNTER.tokens(&format!("{b}\n")));
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {SESSION_COLUMNS} FROM sessions
+              WHERE summary IS NOT NULL AND taken_over_at IS NULL AND id IS NOT ?1"
+        ))?;
+        for s in stmt.query_map([skip], session_from_row)? {
+            used += DEFAULT_COUNTER.tokens(&crate::render::handoff(&s?));
+        }
+        Ok(used)
+    }
+
+    /// Refuses the write (its transaction rolls back) if the brief and the
+    /// pending handoffs now go past [`START_BUDGET`](crate::context::START_BUDGET):
+    /// the start of every session reads them whole (#172). `what` names
+    /// what is being written, `own` the session writing its handoff.
+    pub(crate) fn within_start_budget(&self, what: &str, own: Option<i64>) -> Result<()> {
+        use crate::context::{DEFAULT_COUNTER, START_BUDGET};
+        let used = self.start_budget_used(None)?;
+        if used <= START_BUDGET {
+            return Ok(());
+        }
+        let over = used - START_BUDGET;
+        let others: Vec<String> = self
+            .conn
+            .prepare(
+                "SELECT id FROM sessions
+                  WHERE summary IS NOT NULL AND taken_over_at IS NULL AND id IS NOT ?1
+                  ORDER BY id",
+            )?
+            .query_map([own], |r| r.get::<_, i64>(0))?
+            .map(|id| id.map(|id| format!("session {id}")))
+            .collect::<rusqlite::Result<_>>()?;
+        let close = if others.is_empty() {
+            String::new()
+        } else {
+            format!(
+                ", or close with close_handoff the pending handoffs whose next step is done ({})",
+                others.join(", ")
+            )
+        };
+        Err(Error::invalid(format!(
+            "the brief and the pending handoffs would take {used} tokens, past the \
+             {START_BUDGET} the start of every session reads whole: shorten {what} by about \
+             {over} tokens (~{} characters){close}",
+            (over as f64 * DEFAULT_COUNTER.0).ceil() as usize
+        )))
+    }
+
     pub(crate) fn event(
         &self,
         target_type: &str,
@@ -1596,6 +1655,8 @@ impl Store {
 
     /// Records the handoff of the current session: what was done and what
     /// comes next. Replaces any previous summary of the same session.
+    /// Refused if the brief and the pending handoffs would then go past
+    /// [`START_BUDGET`](crate::context::START_BUDGET) (#172).
     pub fn record_session(&mut self, summary: &str, next_step: &str) -> Result<i64> {
         let (Some(summary), Some(next_step)) =
             (clean_opt(Some(summary)), clean_opt(Some(next_step)))
@@ -1670,6 +1731,7 @@ impl Store {
             for other in received {
                 w.take_over(other, Some(id))?;
             }
+            w.within_start_budget("this handoff", Some(id))?;
             w.conn.execute(
                 "UPDATE sessions SET handoff_event = (SELECT max(id) FROM events),
                         handoff_commit = coalesce(?2, commit_hash)
@@ -1723,7 +1785,8 @@ impl Store {
     }
 
     /// Replaces the brief (an empty text clears it). Returns `false` when
-    /// nothing changed.
+    /// nothing changed. Refused if it and the pending handoffs would go
+    /// past [`START_BUDGET`](crate::context::START_BUDGET) (#172).
     pub fn set_brief(&mut self, text: &str) -> Result<bool> {
         let text = text.trim();
         let chars = text.chars().count();
@@ -1748,6 +1811,9 @@ impl Store {
                 )?,
                 None => w.conn.execute("DELETE FROM meta WHERE key = 'brief'", [])?,
             };
+            if new.is_some() {
+                w.within_start_budget("the brief", None)?;
+            }
             let action = if old.is_none() { "create" } else { "update" };
             w.event(
                 "project",

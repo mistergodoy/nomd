@@ -30,7 +30,7 @@ conversa, e é em torno disso que o nomd foi construído:
   diff do git, uma coincidência de texto, a prioridade, os bloqueios e os
   pais, cada um pontua;
 - **seleciona**: a cada mensagem, o que passa do limiar entra, até 2.000
-  tokens (3.500 no início da sessão), nunca duas vezes na mesma janela de
+  tokens, nunca duas vezes na mesma janela de
   contexto; o que só as palavras ou o diff trouxeram passa antes por um juiz
   de relevância;
 - **lembra quando**: cada item, mudança, sessão e injeção tem a sua hora, a
@@ -92,7 +92,7 @@ Os hooks do Claude Code rodam `nomd hook <evento>`:
 
 | Hook | O que o nomd faz |
 | --- | --- |
-| `SessionStart` | Abre a sessão; injeta um guia curto de como trabalhar com o nomd, a hora atual (local e UTC) e o que está vencido ou vence em até 3 dias, o brief do projeto, as regras `always`, os handoffs pendentes com a idade de cada um, uma linha por outra sessão aberta, o que está em andamento ou esperando e desde quando, a lista do que fazer (uma linha cada) e quais itens esperam por outro, tudo dentro de 3.500 tokens, o guia incluído; o brief e as regras `always` entram sempre inteiros, mesmo passando disso, e o resto fica com o espaço que sobra. Backup diário e uma checagem rápida de integridade; o que sobrar vai para uma seção "precisa de atenção". |
+| `SessionStart` | Abre a sessão; injeta um guia curto de como trabalhar com o nomd, a hora atual (local e UTC) e o que está vencido ou vence em até 3 dias, o brief do projeto, as regras `always`, os handoffs pendentes com a idade de cada um, uma linha por outra sessão aberta, o que está em andamento ou esperando e desde quando, a lista do que fazer (uma linha cada) e quais itens esperam por outro, tudo inteiro: o brief e os handoffs pendentes dividem um orçamento de 3.500 tokens conferido na gravação (handoff ou brief que passaria dele é recusado, e o handoff automático é cortado até caber), então nada gravado é cortado na leitura; só as listas de títulos têm espaço próprio, e uma linha avisa quando são cortadas. Backup diário e uma checagem rápida de integridade; o que sobrar vai para uma seção "precisa de atenção". |
 | `UserPromptSubmit` | Pontua os itens contra a mensagem: `#12` citado (100), caminho de arquivo na mensagem (8), arquivo no diff do git (4), busca de texto (até 5), mais bloqueios, pais e prioridade. Injeta o que passa do limiar, até 2.000 tokens, nunca o mesmo item duas vezes numa janela de contexto (recomeça depois de uma compactação). O que só a busca de texto ou o diff trouxe passa antes por um juiz de relevância (abaixo). Um banco quebrado bloqueia a mensagem em vez de deixar o agente trabalhar às cegas. Mensagem que o próprio Claude Code escreve (o relatório de um subagente, a notificação de uma tarefa em segundo plano) não recebe nada. |
 | `Stop` | Se a sessão mudou o banco ou commitou depois do último handoff, pede ao agente que chame `record_session` antes de parar. Uma vez. O Claude Code não dá um turno ao agente antes de um `/clear`, então o handoff precisa estar em dia ao fim de cada turno. |
 | `PreCompact` | Antes de uma compactação (manual ou automática), diz ao resumo quais itens do nomd a conversa tem, com o estado atual de cada um: citá-los pelo número com o que o trabalho precisava, sem reconstruí-los a partir de versões antigas ou das mudanças enviadas depois. O nomd os manda de novo depois da compactação. |
@@ -505,8 +505,9 @@ módulo. As principais:
   seguinte partiu daquele handoff, e o hook `Stop` a fez gravar o seu antes de
   terminar, US$ 0,007, um turno a mais.
 - **Custo fixo**: a lista de ferramentas MCP tem ~11 KB (~4 mil tokens) por
-  sessão. O contexto de início tem teto de 3.500 tokens, cada mensagem de
-  2.000, e uma mensagem sem relação com nada não injeta nada.
+  sessão. O brief e os handoffs pendentes são limitados a 3.500 tokens na
+  gravação, cada mensagem recebe até 2.000, e uma mensagem sem relação com
+  nada não injeta nada.
 - **Contra a mesma memória em markdown** (este repositório, 07/12/2026,
   contagem real de tokens): o brief e as regras como um CLAUDE.md, as 7
   tarefas abertas como um TODO.md, as 33 decisões e 6 notas como DECISIONS.md

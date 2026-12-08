@@ -662,3 +662,63 @@ fn a_side_branch_takes_over_only_its_own_handoffs() {
     assert_eq!(pending(&s), vec![e, d]);
     assert!(s.discard_plan("spike").is_err(), "already discarded");
 }
+
+#[test]
+fn a_handoff_past_the_start_budget_is_refused_when_written() {
+    // #172: the start reads the brief and the pending handoffs whole, so
+    // their budget is checked when they are written.
+    let mut s = store();
+    start(&mut s, "a");
+    let long = "Worked on a long piece of the parser and wrote it all down. ".repeat(120);
+    let a = s.record_session(&long, "Go on with the parser").unwrap();
+    // A session that did not get it (in parallel): it stays pending.
+    s.start_session(Some("b")).unwrap();
+    let err = s
+        .record_session(&long, "And the lexer too")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("past the 3500"), "{err}");
+    assert!(
+        err.contains("close_handoff") && err.contains(&format!("session {a}")),
+        "{err}"
+    );
+    assert_eq!(pending(&s), vec![a], "nothing was recorded");
+    let b = s
+        .record_session("Short: lexer started", "Finish the lexer")
+        .unwrap();
+    assert_eq!(pending(&s), vec![b, a]);
+
+    // The brief shares the budget.
+    let err = s
+        .set_brief(&"The project brief, a long one. ".repeat(60))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("shorten the brief"), "{err}");
+    assert_eq!(s.brief().unwrap(), None);
+}
+
+#[test]
+fn an_automatic_handoff_is_cut_to_the_room_left() {
+    // #172: written when a session ends, it cannot be refused.
+    let mut s = store();
+    start(&mut s, "a");
+    let long = "Worked on a long piece of the parser and wrote it all down. ".repeat(120);
+    s.record_session(&long, "Go on with the parser").unwrap();
+    let sid = s.start_session(Some("claude-m")).unwrap();
+    s.note_activity(&nomd_core::draft::Activity {
+        transcript: Some("/tmp/t.jsonl"),
+        ..nomd_core::draft::Activity::default()
+    })
+    .unwrap();
+    s.create_item(NewItem::new(Kind::Task, "x")).unwrap();
+    s.end_session(None).unwrap();
+    s.take_summary_job(sid).unwrap().unwrap();
+    let summary = "The model summarized a long transcript at length. ".repeat(100);
+    assert!(s.set_model_handoff(sid, &summary, "Finish #1.").unwrap());
+    let h = s.get_session(sid).unwrap().unwrap();
+    let got = h.summary.unwrap();
+    assert!(got.ends_with('…'), "{got}");
+    assert!(got.chars().count() < summary.chars().count() / 2, "{got}");
+    assert!(got.chars().count() >= 200, "{got}");
+    assert_eq!(h.next_step.as_deref(), Some("Finish #1."));
+}

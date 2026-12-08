@@ -22,18 +22,24 @@
 //! list brings at least `START_TODO_MIN` items (every P0/P1 one if there
 //! are more), most urgent first, then oldest (the order of `Store::todo`),
 //! under a heading that says how many of how many (#95); `nomd web` shows
-//! the same list on its Start tab (`Store::start_todo`, #98). The title
-//! lines are not pushed out by a long handoff: up to `START_TITLES_MAX`
-//! percent of the budget is kept for them before anything else goes in,
-//! and a line says how many did not fit even then. Those items come
+//! the same list on its Start tab (`Store::start_todo`, #98).
+//!
+//! What was recorded is read whole (#172): the guide, the time, the brief,
+//! the `always` rules, the pending handoffs and the open sessions are
+//! never cut. `START_BUDGET` holds the brief and the pending handoffs
+//! together, and it is checked when they are written: `Store::set_brief`
+//! and `Store::record_session` refuse what would go past it, and the
+//! automatic handoff is cut to fit when written (`Writer::auto_handoff`).
+//! Only the title lines, a listing and not a record, have a room of their
+//! own: what the budget has left, and at least `START_TITLES_MAX` percent
+//! of it; a line says how many did not fit. Those items come
 //! as titles only (#92): the agent calls `show` for one it needs, and a
 //! message about one still brings its body. The title lines are recorded
 //! as `title_only` (see below). A resume in the same epoch (`Store::context_resume`)
 //! brings only the rules and handoffs not given yet: the conversation
 //! still has the rest.
 //! The MCP tool `todo` does not send again what this put in the
-//! conversation (`Store::start_context_given`, `Store::handoff_given`):
-//! a handoff left out for the budget still comes in full there.
+//! conversation (`Store::start_context_given`, `Store::handoff_given`).
 //!
 //! # Each prompt (`Store::context_prompt`, `PROMPT_BUDGET`)
 //!
@@ -86,9 +92,8 @@
 //! The budget is the whole text's (#154): the preamble (the guide, at the
 //! start) counts from the beginning, and an index line goes in only while
 //! it fits. Only the lines that say a list was cut ("… and N more", "did
-//! not fit the budget") may go past it, and, at the start, the brief and
-//! the `always` rules: they go in whole whatever they cost (#171), and
-//! what comes after them gets the room that is left.
+//! not fit the budget") may go past it. The start is different: what was
+//! recorded goes in whole there (#171, #172; see above).
 //!
 //! # Claiming an item (`Store::context_claim`, `CLAIM_BUDGET`)
 //!
@@ -198,6 +203,8 @@ impl TokenCounter for CharRatio {
 /// budget is worse than staying under, so the ratio sits just under the
 /// lowest sample. The old 3.0 counted about 20% fewer tokens than real.
 pub const DEFAULT_COUNTER: CharRatio = CharRatio(2.2);
+/// The brief and the pending handoffs together, as the start of a session
+/// shows them: checked when they are written, never cut when read (#172).
 pub const START_BUDGET: usize = 3500;
 pub const PROMPT_BUDGET: usize = 2000;
 
@@ -231,8 +238,8 @@ const CLAIM_MAX: usize = 8;
 const CLAIM_BUDGET: usize = 600;
 /// To-do titles at the start of a session, at least (every P0/P1 if more).
 const START_TODO_MIN: usize = 5;
-/// The title lines of the start of a session may go past its budget by up
-/// to this percent of it (#98).
+/// The title lines of the start of a session get at least this percent of
+/// its budget, past it if need be (#98).
 const START_TITLES_MAX: usize = 25;
 /// The start warns of what is due within this many days, or overdue (#122).
 const DUE_WINDOW_DAYS: i64 = 3;
@@ -627,15 +634,6 @@ impl<'a> Builder<'a> {
         self.add(text, None, Some(piece), None, &BTreeSet::new(), false)
     }
 
-    /// Runs `add` with no budget check: what it adds still counts as used,
-    /// so what comes after gets only the room that is left.
-    fn whole(&mut self, add: impl FnOnce(&mut Self) -> bool) -> bool {
-        let budget = std::mem::replace(&mut self.budget, usize::MAX);
-        let added = add(self);
-        self.budget = budget;
-        added
-    }
-
     /// Adds an entry's title line if it fits: recorded as `title_only`,
     /// so the history shows it but the entry counts as not given.
     fn push_title(&mut self, line: &str, target: Target) -> bool {
@@ -936,7 +934,8 @@ brief, rules (what CLAUDE.md/AGENTS.md held), tasks, bugs, tech debt, decisions,
 session handoffs. Use the nomd MCP tools; without them the `nomd` CLI does the same \
 (`nomd --help`).
 - Start from what this context gives (or `todo`). `search` before creating an item: no duplicates.
-- This context fits a budget of 3500 tokens.
+- The brief and the pending handoffs share a budget of 3500 tokens, checked when they are \
+written: what is recorded comes whole, so keep a handoff to what the next session needs.
 - `show` an item for its body and dates (one this conversation already has comes as what \
 changed since; `full` for all of it); add `history` for each change: when, branch, session, \
 and the value before and after.
@@ -1307,28 +1306,17 @@ impl Store {
         };
         let mut b = Builder::new(self, counter, "start", budget, mark, preamble)?;
 
-        // The title lines come last, but a long handoff must not push them
-        // out, nor must they push out the handoff (#98): they get their own
-        // room, past the budget if need be, up to `START_TITLES_MAX` of it.
+        // The title lines come last, with the room the budget has left and
+        // at least `START_TITLES_MAX` percent of it (#98).
         let titles = if full {
             self.start_titles()?
         } else {
             Vec::new()
         };
-        let reserve = titles
-            .iter()
-            .map(|(heading, lines)| {
-                counter.tokens(&format!("## {heading}\n"))
-                    + lines
-                        .iter()
-                        .map(|(_, line)| counter.tokens(line))
-                        .sum::<usize>()
-            })
-            .sum::<usize>()
-            .min(budget * START_TITLES_MAX / 100);
-        // What comes before the titles leaves their room (#98), inside the
-        // budget (#154).
-        b.budget = budget.saturating_sub(reserve);
+        // What comes before the titles was recorded, and what is recorded
+        // is read whole (#172): the brief and the pending handoffs were held
+        // to the budget when written, the rest is short.
+        b.budget = usize::MAX;
 
         // The time, first: the handoffs and items below are dated in UTC.
         if full {
@@ -1345,26 +1333,21 @@ impl Store {
         }
 
         // Not recorded: it is the same every session (like the guide).
-        // The brief and the always rules are what the owner said every
-        // session gets: they go in whole, past the budget if need be (#171),
-        // and what comes after them has the room that is left.
         if full && let Some(brief) = self.brief()? {
             b.section("project");
-            b.whole(|b| b.push_text(&brief, "project"));
+            b.push_text(&brief, "project");
         }
 
         b.section("rules");
         for r in self.list_rules(false)?.into_iter().filter(|r| r.always) {
             let t = Target::Rule(r.id);
             if !b.already(t, Some(&r.updated_at))? {
-                b.whole(|b| {
-                    b.push(
-                        &render::rule_line(&r),
-                        t,
-                        ALWAYS_RULE,
-                        &BTreeSet::from([Signal::AlwaysRule]),
-                    )
-                });
+                b.push(
+                    &render::rule_line(&r),
+                    t,
+                    ALWAYS_RULE,
+                    &BTreeSet::from([Signal::AlwaysRule]),
+                );
             }
         }
 
@@ -1376,17 +1359,12 @@ impl Store {
             if b.already(t, None)? {
                 continue;
             }
-            if !b.push(
+            b.push(
                 &render::handoff_aged(&s, Some(&self.age(&s.started_at)?)),
                 t,
                 ALWAYS_RULE,
                 &BTreeSet::from([Signal::Handoff]),
-            ) {
-                b.index(
-                    format!("handoff of session {} (call todo to read it)", s.id),
-                    Some(t),
-                );
-            }
+            );
         }
 
         // Sessions running in parallel (or dead before SessionEnd): one
@@ -1406,8 +1384,9 @@ impl Store {
         // Work in progress, waiting and to do: one title line each (#92).
         // The agent calls show for an item it needs; a message about one
         // still brings its body. Recorded as `title_only`. Their room
-        // (`reserve`) was kept out of what came before.
-        b.budget = budget;
+        // is what the budget has left, and at least `START_TITLES_MAX`
+        // percent of it.
+        b.budget = budget.max(b.used + budget * START_TITLES_MAX / 100);
         let mut rest = 0;
         for (heading, lines) in &titles {
             b.section(heading.clone());

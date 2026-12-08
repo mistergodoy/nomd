@@ -28,7 +28,7 @@ into the conversation, and that is what nomd is built around:
 - **it weighs**: a cited `#12`, a file path in the message, a file in the git
   diff, a text match, priority, blockers and parents each score;
 - **it selects**: per message, what passes the bar goes in, up to 2,000
-  tokens (3,500 at session start), never twice in a context window; what
+  tokens, never twice in a context window; what
   only words or the diff brought is checked first by a relevance judge;
 - **it remembers when**: every item, change, session and injection has its
   time, its session and its branch, and every change keeps the value before
@@ -88,7 +88,7 @@ Claude Code hooks run `nomd hook <event>`:
 
 | Hook | What nomd does |
 | --- | --- |
-| `SessionStart` | Opens the session; injects a short guide to working with nomd, the current time (local and UTC) and what is overdue or due within 3 days, the project brief, the `always` rules, the pending handoffs with their age, one line per other open session, what is in progress or waiting and since when, the to-do list (one line each) and which items wait on another one, all within 3,500 tokens, the guide included; the brief and the `always` rules always go in whole, even past that, and the rest gets the room left. Daily backup and a quick integrity check; anything left goes into a "needs attention" section. |
+| `SessionStart` | Opens the session; injects a short guide to working with nomd, the current time (local and UTC) and what is overdue or due within 3 days, the project brief, the `always` rules, the pending handoffs with their age, one line per other open session, what is in progress or waiting and since when, the to-do list (one line each) and which items wait on another one, all of it whole: the brief and the pending handoffs share a 3,500-token budget that is checked when they are written (a handoff or brief past it is refused, an automatic handoff is cut to fit), so nothing recorded is cut when read; only the title lists have a room of their own, and a line says when they are cut. Daily backup and a quick integrity check; anything left goes into a "needs attention" section. |
 | `UserPromptSubmit` | Scores items against the message: `#12` cited (100), a file path in the message (8), a file in the git diff (4), full-text match (up to 5), plus blockers, parents and priority. Injects what passes the threshold, up to 2,000 tokens, never the same item twice in a context window (it starts over after a compaction). What only a text match or the diff brought goes past a relevance judge first (below). A broken database blocks the message instead of letting the agent work blind. A message Claude Code writes itself (a subagent's report, a background task's notification) gets nothing. |
 | `Stop` | If the session changed the database or committed after its last handoff, asks the agent to call `record_session` before stopping. Once. Claude Code gives the agent no turn before a `/clear`, so the handoff has to be current when each turn ends. |
 | `PreCompact` | Before a compaction (manual or automatic), tells the summary which nomd items the conversation has, with each one's current state: name them by number with what the work needed, and do not rebuild them from older versions or the changes sent since. nomd sends them again after the compaction. |
@@ -487,8 +487,8 @@ The main ones:
   the next one started from that handoff, and the `Stop` hook made it record
   its own before finishing, US$ 0.007, one extra turn.
 - **Fixed cost**: the MCP tool list is ~11 KB (~4k tokens) per session. The
-  start context is capped at 3,500 tokens, each message at 2,000, and an
-  unrelated message injects nothing.
+  brief and the pending handoffs are held to 3,500 tokens when written, each
+  message gets up to 2,000, and an unrelated message injects nothing.
 - **Against the same memory in markdown** (this repository, 07/12/2026, real
   token counts): the brief and rules as a CLAUDE.md, the 7 open tasks as a
   TODO.md, the 33 decisions and 6 notes as DECISIONS.md and NOTES.md, and

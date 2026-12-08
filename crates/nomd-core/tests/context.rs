@@ -1134,3 +1134,18 @@ fn always_rules_and_the_brief_go_in_whole_past_the_budget() {
         assert!(t.contains(&format!("Rule {n}: ")), "rule {n} is cut: {t}");
     }
 }
+
+#[test]
+fn what_was_recorded_is_read_whole_whatever_the_budget() {
+    // #172: the budget is checked when the brief and the handoffs are
+    // written; the start never cuts them, even with a small `--budget`.
+    let mut s = store();
+    s.start_session(Some("a")).unwrap();
+    let long = "Did a long piece of work on the parser. ".repeat(40);
+    s.record_session(&long, "Go on with the parser").unwrap();
+    s.start_session(Some("b")).unwrap();
+    let t = s.context_start(300, &DEFAULT_COUNTER).unwrap().text;
+    assert!(t.contains(long.trim()), "{t}");
+    assert!(t.contains("Go on with the parser"), "{t}");
+    assert!(!t.contains("call todo to read it"), "{t}");
+}

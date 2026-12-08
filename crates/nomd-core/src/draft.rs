@@ -8,6 +8,7 @@ use std::fmt::Write as _;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::context::{DEFAULT_COUNTER, START_BUDGET, TokenCounter};
 use crate::model::Session;
 use crate::store::{NOW, SESSION_COLUMNS, Writer, session_from_row};
 use crate::{Result, Store, session_holder};
@@ -288,7 +289,9 @@ pub(crate) fn load(conn: &Connection, id: i64) -> Result<Draft> {
 impl Writer<'_> {
     /// Writes a handoff nomd made (`source` 'draft' or 'model'). One from
     /// the draft is pending again and will be asked of a model again; a
-    /// model's only rewrites it.
+    /// model's only rewrites it. Written when a session ends, it cannot be
+    /// refused like the agent's: it is cut to the room the brief and the
+    /// other pending handoffs leave in `START_BUDGET` (#172).
     pub(crate) fn auto_handoff(
         &self,
         id: i64,
@@ -296,11 +299,19 @@ impl Writer<'_> {
         next_step: &str,
         source: &str,
     ) -> Result<()> {
-        let (old_summary, old_next): (Option<String>, Option<String>) = self.conn.query_row(
-            "SELECT summary, next_step FROM sessions WHERE id = ?1",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
+        let (old_summary, old_next, taken_over): (Option<String>, Option<String>, bool) =
+            self.conn.query_row(
+                "SELECT summary, next_step, taken_over_at IS NOT NULL FROM sessions WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+        let (summary, next_step) = if source == "draft" || !taken_over {
+            let room = START_BUDGET.saturating_sub(self.start_budget_used(Some(id))?);
+            fit_handoff(summary, next_step, room)
+        } else {
+            (summary.to_owned(), next_step.to_owned())
+        };
+        let (summary, next_step) = (summary.as_str(), next_step.as_str());
         self.conn.execute(
             "UPDATE sessions SET summary = ?1, next_step = ?2, handoff_source = ?3,
                     taken_over_at = CASE WHEN ?3 = 'draft' THEN NULL ELSE taken_over_at END,
@@ -364,6 +375,38 @@ impl Writer<'_> {
         self.auto_handoff(id, &d.summary(), &d.next_step(), "draft")?;
         Ok(true)
     }
+}
+
+/// An automatic handoff cut to `room` tokens (#172): the next step keeps
+/// up to a third of it, the summary the rest, each at least
+/// `FIT_MIN_CHARS` (a handoff too short to say anything helps no one).
+fn fit_handoff(summary: &str, next: &str, room: usize) -> (String, String) {
+    // The header line ("session N (time on branch, automatic: …)").
+    const HEADER: usize = 60;
+    let cost = DEFAULT_COUNTER.tokens(&format!("done: {summary}\nnext: {next}\n")) + HEADER;
+    if cost <= room {
+        return (summary.to_owned(), next.to_owned());
+    }
+    // "done: ", "next: ", the line ends and the two "…".
+    let chars = ((room.saturating_sub(HEADER) as f64) * DEFAULT_COUNTER.0) as usize;
+    let chars = chars.saturating_sub(16);
+    let next_len = next.chars().count();
+    let next_max = next_len.min(chars / 3).max(FIT_MIN_CHARS.min(next_len));
+    let summary_max = chars.saturating_sub(next_max).max(FIT_MIN_CHARS);
+    (cut_chars(summary, summary_max), cut_chars(next, next_max))
+}
+
+/// What an automatic handoff keeps of each part at least, however full
+/// the budget is.
+const FIT_MIN_CHARS: usize = 200;
+
+fn cut_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let mut s: String = text.chars().take(max).collect();
+    s.push('…');
+    s
 }
 
 fn wrote_since_handoff(conn: &Connection, id: i64) -> Result<bool> {
