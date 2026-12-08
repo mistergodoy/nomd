@@ -1,5 +1,7 @@
 # nomd
 
+**English** · [Português (Brasil)](README.pt-BR.md)
+
 **A context manager for AI coding agents.** nomd keeps a project's memory
 (rules, tasks, bugs, decisions, notes, handoffs) in one SQLite database and
 decides, message by message, what the agent gets to see, within a token

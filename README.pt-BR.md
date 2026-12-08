@@ -1,0 +1,540 @@
+# nomd
+
+[English](README.md) · **Português (Brasil)**
+
+**Um gerenciador de contexto para agentes de IA que programam.** O nomd guarda
+a memória do projeto (regras, tarefas, bugs, decisões, notas, handoffs) num
+banco SQLite e decide, mensagem a mensagem, o que o agente vai ver, dentro de
+um orçamento de tokens.
+
+Os agentes guardam a memória em markdown: `CLAUDE.md` / `AGENTS.md` para as
+regras, `TODO.md` para as tarefas, `HANDOFF.md` ou `progress.md` para "onde
+parei", um arquivo de notas para decisões e dívida técnica. É usar `.txt` como
+banco de dados:
+
+- **sem esquema**: cada sessão escreve do seu jeito;
+- **sem integridade**: estados contraditórios, o mesmo item em três arquivos;
+- **sem consulta**: para saber o que está bloqueado, o agente lê tudo;
+- **sem atomicidade**: uma sessão que morre no meio deixa um arquivo pela
+  metade;
+- **sem seleção**: um arquivo entra inteiro ou não entra, então o contexto
+  cresce com o projeto, em toda sessão, seja relevante ou não.
+
+Guardar a memória é a metade fácil. A outra metade é escolher o que entra na
+conversa, e é em torno disso que o nomd foi construído:
+
+- **relaciona**: os itens se ligam entre si (`blocks`, relacionado, pai e
+  filhos) e aos arquivos de que tratam, então "o que dá para fazer agora" e
+  "o que esta mudança afeta" são consultas, não leitura;
+- **pesa**: um `#12` citado, um caminho de arquivo na mensagem, um arquivo no
+  diff do git, uma coincidência de texto, a prioridade, os bloqueios e os
+  pais, cada um pontua;
+- **seleciona**: a cada mensagem, o que passa do limiar entra, até 2.000
+  tokens (2.500 no início da sessão), nunca duas vezes na mesma janela de
+  contexto; o que só as palavras ou o diff trouxeram passa antes por um juiz
+  de relevância;
+- **lembra quando**: cada item, mudança, sessão e injeção tem a sua hora, a
+  sua sessão e a sua branch, e cada mudança guarda o valor de antes e o de
+  depois;
+- **mede**: tudo o que é injetado fica registrado, com o motivo de ter vindo
+  e se o agente usou, para a seleção ser ajustada com números.
+
+O nomd é uma CLI, um servidor MCP para o agente e hooks do Claude Code sobre
+esse banco. Funciona melhor com o **Jev, da TypeSafe AI**, como juiz de
+relevância (veja [O juiz de relevância: Jev](#o-juiz-de-relevância-jev)): sem
+chave, a seleção é só mecânica.
+
+> Estado: inicial (0.3). Construído e usado no próprio repositório. Os números
+> abaixo são o que foi medido até agora; o piloto de um mês que ajusta os
+> pesos do contexto ainda está em andamento.
+
+> [!TIP]
+> **Já usa `CLAUDE.md`, `TODO.md` e outros arquivos markdown?**
+> Depois do [início rápido](#início-rápido-claude-code), siga
+> [Migração do markdown para o banco](#migração-do-markdown-para-o-banco):
+> o agente lê cada arquivo e leva o que ele diz para o banco.
+
+## Como funciona
+
+```
+ agente ──MCP──▶ nomd mcp ─┐
+                           ├──▶ nomd-core ──▶ <git-common-dir>/nomd/state.db
+ você ────CLI──▶ nomd ─────┤                  (SQLite, WAL, FTS5)
+ Claude Code ─hooks──▶ nomd hook ─┘
+```
+
+- **Um banco por repositório**, em `<git-common-dir>/nomd/state.db`: dentro do
+  `.git`, compartilhado por todas as worktrees, nunca commitado. Fora do git:
+  `.nomd/state.db`. `--db` / `NOMD_DB` trocam o caminho.
+- **Um único caminho de escrita.** O agente nunca roda SQL. As ferramentas MCP
+  e a CLI chamam as mesmas operações do núcleo; cada uma é uma transação
+  `BEGIN IMMEDIATE` que valida, grava e acrescenta um evento (quem, qual
+  sessão, qual branch).
+- **Itens** são tarefas, bugs, dívida técnica, decisões e notas, com status,
+  prioridade, pai, ligações `blocks` / `relates` (ciclos recusados), arquivos
+  de que tratam, tags, claims (qual sessão está trabalhando nele) e um prazo
+  opcional, recorrente se tiver período (`nomd due 2 2026-12-13 --every 7`;
+  depois da revisão, `nomd due 2 --reviewed` avança o prazo e mantém a
+  recorrência). **Regras** substituem o `CLAUDE.md`: as `always` entram em
+  toda sessão, as outras quando combinam com a mensagem. **Sessões** levam o
+  handoff: o que foi feito e o próximo passo. Um handoff fica pendente até que
+  uma sessão que o recebeu grave o seu, então sessões em paralelo não escondem
+  os próximos passos umas das outras. Um **brief do projeto** curto (o que é o
+  projeto, a stack, onde fica cada coisa) abre toda sessão.
+- **Busca** que funciona em português e em inglês: sem acentos, plurais
+  reduzidos, radicais do Snowball, sobre o FTS5 do SQLite com BM25. Sem
+  tokenizador próprio, então o arquivo abre em qualquer ferramenta de SQLite.
+
+### Contexto selecionado a cada mensagem
+
+Os hooks do Claude Code rodam `nomd hook <evento>`:
+
+| Hook | O que o nomd faz |
+| --- | --- |
+| `SessionStart` | Abre a sessão; injeta um guia curto de como trabalhar com o nomd, a hora atual (local e UTC) e o que está vencido ou vence em até 3 dias, o brief do projeto, as regras `always`, os handoffs pendentes com a idade de cada um, uma linha por outra sessão aberta, o que está em andamento ou esperando e desde quando, a lista do que fazer (uma linha cada) e quais itens esperam por outro, tudo dentro de 2.500 tokens. Backup diário e uma checagem rápida de integridade; o que sobrar vai para uma seção "precisa de atenção". |
+| `UserPromptSubmit` | Pontua os itens contra a mensagem: `#12` citado (100), caminho de arquivo na mensagem (8), arquivo no diff do git (4), busca de texto (até 5), mais bloqueios, pais e prioridade. Injeta o que passa do limiar, até 2.000 tokens, nunca o mesmo item duas vezes numa janela de contexto (recomeça depois de uma compactação). O que só a busca de texto ou o diff trouxe passa antes por um juiz de relevância (abaixo). Um banco quebrado bloqueia a mensagem em vez de deixar o agente trabalhar às cegas. |
+| `Stop` | Se a sessão mudou o banco ou commitou depois do último handoff, pede ao agente que chame `record_session` antes de parar. Uma vez. O Claude Code não dá um turno ao agente antes de um `/clear`, então o handoff precisa estar em dia ao fim de cada turno. |
+| `PreCompact` | Antes de uma compactação (manual ou automática), diz ao resumo quais itens do nomd a conversa tem, com o estado atual de cada um: citá-los pelo número com o que o trabalho precisava, sem reconstruí-los a partir de versões antigas ou das mudanças enviadas depois. O nomd os manda de novo depois da compactação. |
+| `SessionEnd` | Fecha a sessão com o commit em que ela terminou e libera os claims. Se ela não deixou handoff, o nomd escreve um a partir do rascunho da sessão (abaixo), e um modelo o reescreve a partir da transcrição, em segundo plano. |
+
+Todo hook também mantém um **rascunho** da sessão: a última mensagem do
+usuário (cortada), os arquivos alterados, o commit e o que ela gravou no
+banco. Uma sessão que termina sem `record_session`, ou que morre, ainda deixa
+um handoff pendente, marcado como *automático*: primeiro a partir do
+rascunho, depois resumido pelo Haiku a partir da transcrição (cerca de
+US$ 0,01, fora da sessão; `NOMD_SUMMARY=off` fica só com o rascunho). Uma
+sessão que só respondeu perguntas não deixa nenhum.
+
+Palavras são um sinal fraco: "continuar" casa com todo item que diz
+"continua", e duas palavras comuns do projeto casam com metade do banco.
+Então as entradas que só a busca de texto ou o diff do git trouxeram vão para
+um **juiz de relevância**, com a mensagem e o handoff mais recente, e só as
+que ele diz que o agente precisa são injetadas. Um `#12` ou um caminho que o
+usuário escreveu nunca é julgado (veja
+[Apontando um item para o agente](#apontando-um-item-para-o-agente-escreva-12)).
+Por padrão o juiz é o Jev, da TypeSafe AI (`TYPESAFE_API_KEY`, veja
+[O juiz de relevância: Jev](#o-juiz-de-relevância-jev)), uma pergunta de sim
+ou não por entrada, aceitas a partir da probabilidade 0,6, cerca de meio
+segundo por mensagem (veja [Números até agora](#números-até-agora));
+`NOMD_RELEVANCE=claude` usa o Haiku pela CLI do Claude Code (3 a 6 segundos),
+e `off` mantém a seleção mecânica. Se o juiz falha ou estoura o tempo, nada
+fica de fora. A mensagem, o handoff e o começo de cada candidata vão para
+esse provedor.
+
+`nomd context --prompt "<mensagem>"` mostra o que uma mensagem injetaria, sem
+gravar nada; `--judge compare` mostra o que o Jev e o Haiku aceitam cada um, e
+quanto tempo levaram.
+
+### Branches e worktrees
+
+Toda escrita grava a sua branch. Quando uma branch é mergeada, as escritas
+dela simplesmente ficam. Quando ela é **descartada**, o trabalho dela é
+revertido no banco também:
+
+```
+nomd branch ls                 # branches com escritas, e se o git diz merged / gone
+nomd branch discard feat-x     # simulação: o que seria revertido, mantido ou daria conflito
+nomd branch discard feat-x --yes
+```
+
+Tarefas e dívidas criadas na branch são descartadas; status, claims e
+ligações que ela mudou são restaurados; notas, decisões, bugs, regras e itens
+marcados `--permanent` são mantidos (o conhecimento sobrevive à branch); um
+campo que alguém mudou em outro lugar depois disso é relatado como conflito e
+não é tocado. Branches mergeadas, inclusive as mergeadas e apagadas, são
+detectadas pelo git.
+
+### Mantendo o banco saudável
+
+- `nomd verify [--fix] [--quick]`: integridade do SQLite, chaves
+  estrangeiras, consistência do FTS, colunas de busca desatualizadas, ciclos
+  de dependência, claims e sessões abandonados, branches a resolver.
+- `nomd backup`: cópias consistentes com `VACUUM INTO`, em rodízio (7
+  diárias, 10 manuais, 3 antes de cada migração de esquema).
+- `nomd export`: o banco inteiro como texto determinístico, para ler e
+  comparar.
+- `nomd web`: uma página só de leitura em `http://127.0.0.1:7700/`, organizada
+  como os arquivos que o nomd substitui (regras, handoff, TODO, decisões,
+  dívidas, notas, assuntos), com filtros por tipo, status, assunto,
+  prioridade, branch e texto. O corpo dos itens é renderizado a partir de
+  Markdown (listas, código, negrito, links, títulos), com as imagens. Uma aba
+  Sessões lista cada sessão com os números do `nomd stats`, e a página de cada
+  sessão mostra o histórico de contexto: tudo o que o nomd pôs na conversa,
+  inclusive o guia de uso, os cabeçalhos, o pedido do hook Stop e as
+  instruções do servidor MCP, em ordem, com o que trouxe cada coisa (o hook e
+  a origem, sob a mensagem que respondeu, ou a ferramenta MCP ou o comando da
+  CLI que o agente chamou), por que veio (sinais, pontuação), os tokens e o
+  que foi feito dela. Uma aba Docs lista cada comando e ferramenta MCP com um
+  resumo e, aberto, o uso e os argumentos, lidos das próprias definições do
+  binário. Toda página também existe em português, em `/pt/`, com um link
+  para trocar.
+- `nomd attach 12 tela.png`: uma imagem (PNG, JPEG, GIF, WebP) para um item,
+  copiada para `files/` ao lado do banco; o corpo a cita como
+  `![alt](nome)`. A página a mostra; o contexto do agente leva só o texto.
+  `files/` não entra nos backups (arquivos guardados nunca mudam).
+- `nomd stats`: por sessão, os tokens injetados e o destino de cada item
+  entregue: **hit** (alterado), **read** (puxado), **noise** (nunca tocado) e
+  **misses** (itens que o agente teve de buscar sem tê-los recebido).
+  `--baseline CLAUDE.md TODO.md` estima quanto os arquivos markdown custam.
+
+## Instalação
+
+```sh
+cargo install nomd
+```
+
+ou baixe um binário para Windows, Linux ou macOS nas
+[releases](../../releases). Precisa do git no `PATH` para acompanhar as
+branches.
+
+### O juiz de relevância: Jev
+
+O nomd é integrado primeiro com o **Jev**, o modelo de decisão da TypeSafe AI:
+ele não escreve texto, responde perguntas de sim ou não sobre um conteúdo com
+uma probabilidade. O nomd faz uma pergunta por entrada que só a busca de texto
+ou o diff do git trouxe ("o agente precisa disto para responder a esta
+mensagem?") e aceita as entradas a partir de 0,6. Um `#12` citado e um caminho
+na mensagem nunca vão para o juiz.
+
+Para ativar, crie uma chave de API na sua conta da TypeSafe AI
+([typesafe.ai](https://typesafe.ai)) e ponha na variável de ambiente
+`TYPESAFE_API_KEY` do usuário que roda o Claude Code; depois abra uma sessão
+nova (os hooks leem o ambiente quando o Claude Code inicia):
+
+```sh
+setx TYPESAFE_API_KEY "<chave>"              # Windows
+export TYPESAFE_API_KEY="<chave>"            # Linux / macOS, no perfil do shell
+nomd context --prompt "fix the upload retry" # mostra o que o juiz aceitou e recusou
+```
+
+- **Sem a chave** nada quebra: a seleção é mecânica, e toda entrada que a
+  busca de texto ou o diff pontuou acima do limiar entra, até o orçamento da
+  mensagem. Na medição abaixo, o Jev deixou entrar 3 entradas desnecessárias
+  em 14 mensagens; sem juiz, todas as 118 entradas que ele leu seriam
+  candidatas. `NOMD_RELEVANCE=claude` usa o Haiku pela CLI do Claude Code
+  (3 a 6 segundos por mensagem, e mais frouxo: 29 entradas desnecessárias), e
+  `NOMD_RELEVANCE=off` desliga o juiz.
+- **O que sai da máquina**: a mensagem do usuário, o handoff mais recente, e o
+  título e os primeiros 400 caracteres de cada entrada candidata, para
+  `api.typesafe.ai`. Nada mais do banco, e nada quando nenhuma entrada precisa
+  de julgamento (a maioria das mensagens que citam `#12` ou dizem
+  "continua").
+- **Custo e tempo**: cerca de US$ 0,04 por milhão de tokens de entrada, saída
+  grátis. Uma mensagem com 12 candidatas dá cerca de 6.500 tokens, ou seja,
+  uns US$ 0,0003, respondida em 0,3 a 0,5 segundo. Se o Jev falha ou passa de
+  15 segundos, a mensagem fica com a seleção mecânica.
+- **Assuntos também**: `NOMD_JUDGE=jev` faz do Jev o juiz que compara um
+  assunto novo com os existentes (por padrão é o Haiku pela CLI do Claude
+  Code). Só os nomes e as descrições dos assuntos saem.
+
+## Início rápido (Claude Code)
+
+```sh
+cd seu-repo
+nomd init --hooks                    # banco + hooks em .claude/settings.local.json
+claude mcp add nomd -- nomd mcp      # as ferramentas MCP para o agente
+```
+
+Já usa arquivos markdown? A próxima seção leva o conteúdo deles para o banco.
+
+O `init --hooks` também desliga a memória automática do Claude Code naquele
+projeto, para o banco ser a única memória (`--keep-auto-memory` a mantém), e
+acrescenta uma skill `/handoff` em `.claude/skills/handoff/`: digite
+`/handoff` antes do `/clear` e o agente grava o handoff enquanto ainda tem o
+contexto. Um arquivo que já exista ali nunca é sobrescrito.
+
+O Claude Code lê os servidores MCP quando a sessão começa, e os hooks na hora:
+depois do `claude mcp add`, abra uma sessão nova para ter as ferramentas. Sem
+elas, o agente é orientado a usar a CLI, que faz o mesmo, handoff inclusive
+(`nomd handoff --summary "..." --next "..."`).
+
+## Migração do markdown para o banco
+
+> [!IMPORTANT]
+> A migração é feita pelo agente, pelo **conteúdo**, não pelo nome do
+> arquivo: um `CLAUDE.md` pode ter decisões, um `README` instruções para o
+> agente, um `notes.md` tarefas. Todo `.md` é arquivado (dentro do `.git`,
+> nunca apagado) e continua arquivado; você decide o que volta.
+
+**Antes de começar:** nomd instalado, `nomd init --hooks` e
+`claude mcp add nomd -- nomd mcp` feitos (o [início rápido](#início-rápido-claude-code)),
+e nada por commitar na worktree, para o arquivamento aparecer com clareza no
+`git status`.
+
+**1. Meça quanto o markdown custa hoje** (opcional, para comparar depois):
+
+```sh
+nomd stats --baseline CLAUDE.md AGENTS.md TODO.md   # os arquivos que as sessões carregam
+```
+
+**2. Veja o plano.** Nada se move ainda:
+
+```sh
+nomd md scan
+```
+
+Ele lista cada `.md` que o git conhece na worktree (versionado, ou não
+versionado e não ignorado, subpastas incluídas) com as linhas, em quantas
+partes o agente vai lê-lo, o começo do SHA-256 e o que vai acontecer com ele.
+Só a configuração do próprio Claude Code fica (`.claude/skills`, `commands`,
+`agents`, `output-styles`, `plugins`). Para manter mais coisa onde está:
+
+```sh
+nomd md scan --exclude "docs/site/**"
+```
+
+**3. Arquive.**
+
+```sh
+nomd md scan --apply
+```
+
+Cada arquivo vai para `.git/nomd/archive/<12 primeiros do SHA-256>/<caminho>`
+e é conferido pelo checksum lá (se a cópia não bate, ele volta e o
+arquivamento para). Um arquivo com o mesmo conteúdo de outro também é
+arquivado, mas o agente o lê uma vez só. O Claude Code deixa de carregá-los,
+então nada vem em dobro. Os arquivos versionados aparecem como apagados no
+`git status`; o histórico ainda os tem.
+
+**4. Abra uma sessão nova do Claude Code.** O início dela diz quantos
+arquivos esperam. Peça a conversão, por exemplo:
+
+> converte os arquivos markdown arquivados para o nomd
+
+Para cada arquivo, o agente:
+
+- lê em partes de cerca de 6.000 caracteres (`md_read`), cortadas entre
+  parágrafos e nunca no meio de uma frase ou de um bloco de código, cada
+  parte dizendo sob quais títulos está;
+- julga pelo que o arquivo diz e põe cada pedaço no lugar certo: instruções
+  viram regras, o que é o projeto vai para o brief, trabalho a fazer vira
+  tarefas, bugs e dívidas, escolhas com o motivo viram decisões, achados
+  viram notas; ele busca antes, para não duplicar, e descarta o que já está
+  feito ou desatualizado;
+- fecha o arquivo com uma nota de uma linha dizendo no que ele virou
+  (`md_done`, recusado enquanto houver parte não lida).
+
+No fim, ele diz quais arquivos parecem fazer falta onde estavam (um README,
+uma licença, documentação). Um projeto grande pode levar mais de uma sessão:
+o início de cada uma diz o que ainda espera.
+
+**5. Confira o resultado.**
+
+```sh
+nomd md ls        # cada arquivo arquivado: status, partes lidas, no que virou
+nomd rule ls      # as regras
+nomd todo         # a lista do que fazer
+nomd web          # tudo isso no navegador
+```
+
+**6. Traga de volta só o que quiser.** Os arquivos ficam arquivados até você
+pedir:
+
+```sh
+nomd md restore 4     # volta para onde estava; os próximos scans o deixam em paz
+```
+
+**7. Commite** a remoção dos arquivos markdown (e o que você trouxe de volta).
+
+O `nomd import-md` continua disponível para uma importação mecânica, pelo nome
+do arquivo, sem mover nada.
+
+## Trabalhando com o nomd
+
+Pela CLI:
+
+```sh
+nomd add "Repetir o upload no 503" -k bug -p 1 --file src/upload.rs
+nomd link 3 blocks 5
+nomd todo                            # a fazer: sem bloqueio aberto, sem filho aberto
+nomd rule add "Rodar cargo test antes de todo commit" --always
+nomd handoff                         # handoffs pendentes: onde as sessões pararam
+nomd brief --set "..."               # o brief do projeto, lido por toda sessão
+nomd handoff --summary "..." --next "..."   # grava o desta sessão
+```
+
+### Apontando um item para o agente: escreva `#12`
+
+Para trazer um item para a conversa, escreva o número dele com `#` na
+mensagem: "vamos trabalhar no #102", "faz o #94 e o #97", "o #23 ainda está
+certo?". Um item citado:
+
+- vem inteiro com aquela mensagem, mesmo se estiver concluído, descartado ou
+  arquivado;
+- nunca passa pelo juiz de relevância: você pediu por ele;
+- não é mandado de novo enquanto a conversa ainda o tem; se outra sessão o
+  mudou nesse meio-tempo, só as mudanças vêm (os campos que mudaram, o corpo
+  como diff de linhas), já que a versão antiga ainda está na conversa e nada
+  consegue tirá-la de lá. Depois de uma compactação ou de um `/clear`, ele
+  volta a vir inteiro.
+
+Um número solto é só texto: em "tarefa 93" ou "trabalha no 102", o nomd vê as
+palavras, não o item, e o agente tem de buscá-lo. `#12`, `(#12)`, `#12,` e
+`[#12](...)` contam; `abc#12` e `#12a` não. Um caminho de arquivo na mensagem
+funciona do mesmo jeito para os itens abertos sobre aquele arquivo:
+`src/upload.rs` os traz sem passar pelo juiz. Se os itens citados não cabem
+nos 2.000 tokens da mensagem, o resto vem como linhas de título e o agente
+chama `show` para eles.
+
+O agente recebe 19 ferramentas MCP:
+
+- itens: `create_item`, `update_item`, `set_status`, `link`, `claim`,
+  `todo`, `list_items`, `search`, `show`;
+- sessões e o brief: `record_session`, `close_handoff`, `set_brief`;
+- regras: `list_rules`, `create_rule`, `set_rule_active`;
+- assuntos: `list_topics`, `create_topic`, `update_topic`, `merge_topic`.
+
+O `show` traz um item inteiro, sem o histórico; um item que a conversa já
+recebeu desde a última compactação ou `/clear` vem só com o que mudou desde
+então, ou com uma linha dizendo que nada mudou (`full: true` para vir
+inteiro). Com `history: true`, acrescenta cada mudança com a hora (UTC), a
+branch e a sessão, e o valor de antes e o de depois (valores longos cortados,
+`full_history` para todos inteiros), para o agente responder "quando isso
+mudou?" ou "o que era antes?" pelo banco, pagando pelo histórico só quando
+pede.
+
+O `claim` também responde com as decisões e notas de que o trabalho no item
+precisa, uma linha de título cada: as ligadas a ele, mais as que dividem um
+arquivo ou assunto com ele ou combinam com o texto dele e que o juiz de
+relevância aceita. `nomd context --claim N` mostra a lista antes.
+
+## Comparado com
+
+| | Markdown (Memory Bank, `CLAUDE.md`, `TODO.md`) | Beads (`bd`) | nomd |
+| --- | --- | --- | --- |
+| Armazenamento | Arquivos no repositório | Dolt (SQL versionado) | Um arquivo SQLite dentro do `.git` |
+| Estrutura | Texto livre | Issues, grafo de dependências | Itens, ligações, regras, sessões, eventos |
+| O que chega ao agente | Arquivos inteiros, em toda sessão | Contexto de fluxo do `bd prime`; o agente consulta o resto | Pontuado a cada mensagem, conferido por um juiz de relevância, dentro de um orçamento de tokens, sem repetição |
+| Datas e histórico | `git log` do arquivo | Datas e histórico das issues | Cada mudança com a hora, a sessão, a branch e o valor de antes e o de depois |
+| Branches | O que o git fizer com os arquivos | Branches do Dolt | Toda escrita marcada; branch descartada revertida, com conflitos relatados |
+| Mede o próprio contexto | Não | Não | Toda injeção registrada: hits, ruído e misses por sessão |
+| Ainda precisa de `AGENTS.md` / `CLAUDE.md` | É ele | Sim | Não: as regras ficam no banco |
+| Peso | Nenhum | Motor do Dolt | Um binário, SQLite embutido |
+
+O **Memory Bank** (Cline, Roo, Cursor, Copilot) e os layouts guiados por
+especificação (Kiro) acertam na divisão, contexto estável de um lado e estado
+volátil do outro, mas guardam os dois em markdown, lidos inteiros no início de
+toda sessão. O **Beads** provou que um grafo de issues que diz o que dá para
+fazer agora é o que os agentes precisam; ele traz um motor de banco
+versionado para ter branches. O nomd parte da outra ponta: o problema não é
+onde a memória fica, mas o que chega ao agente, então ele é antes de tudo um
+gerenciador de contexto, com a estrutura do Beads em SQLite puro por baixo, e
+um jeito de saber se a seleção funcionou. Existem outros servidores de
+memória MCP + SQLite (task-graph-mcp, sqlite-memory-mcp, Engram, entre
+outros); até onde encontramos em dezembro de 2026, nenhum seleciona contexto
+a cada mensagem dentro de um orçamento, mede isso ou reverte o trabalho de
+uma branch descartada.
+
+## Escolhas de projeto
+
+Cada escolha, com os motivos e o que foi medido, é um item `decision` no
+próprio banco do nomd; como cada parte funciona está na documentação do seu
+módulo. As principais:
+
+- **SQLite com FTS5, embutido**: um arquivo, ACID, sem servidor, sem SQLite do
+  sistema. O PostgreSQL perdeu na busca (abaixo) e precisa de servidor; o
+  Dolt traria um motor inteiro para ter branches, que o nomd tira do seu log
+  de eventos.
+- **Colunas de busca preenchidas pelo Rust**, sem tokenizador FTS5 próprio:
+  nada de FFI `unsafe`, e o banco ainda abre em qualquer ferramenta de SQLite.
+- **Um único caminho de escrita**: o agente nunca roda SQL; toda escrita
+  valida, grava e registra um evento numa transação, e o esquema recusa
+  estados inválidos por conta própria (checks, triggers, nenhum `DELETE` de
+  itens ou eventos).
+- **Assuntos em vez de tags livres**: o agente pode criar assuntos, mas um
+  novo precisa ser lido contra a lista, não pode repetir um nome e é
+  comparado pelo sentido com os existentes por um modelo pequeno (Haiku
+  rodando isolado, ou o Jev com `NOMD_JUDGE=jev`), para sinônimos não
+  dividirem a busca.
+- **Falhar alto onde importa**: um banco quebrado bloqueia o prompt em vez de
+  deixar o agente trabalhar sem memória; os outros hooks relatam e seguem.
+- **Handoffs que não se perdem**: um fica pendente até que uma sessão que o
+  recebeu grave o seu, e uma sessão que esquece ou morre ganha um a partir do
+  rascunho.
+- **O guia de uso vem no binário**, não no banco, então todo projeto recebe o
+  guia da versão instalada.
+- **O `verify` não precisa de rede**: uma branch que sumiu sem ser mergeada é
+  uma pergunta para o usuário, não um palpite (pode ter sido um squash
+  merge).
+
+### Concessões
+
+- As regras deixam de aparecer em diffs do git: `nomd export` dá o banco
+  inteiro como texto determinístico.
+- Editar à mão passa pela CLI (ou `nomd web` para ler).
+- Um agente ou uma pessoa sem o binário não vê nada: um `AGENTS.md` de uma
+  linha apontando para `nomd context` ajuda, se precisar.
+- O banco fica fora do git, então não viaja sozinho entre máquinas;
+  sincronização está fora do escopo por enquanto.
+
+## Números até agora
+
+- **Busca, contra a busca textual do PostgreSQL 18**: 10 documentos, 21
+  consultas no vocabulário do projeto (com e sem acento, plurais, termos
+  técnicos em inglês em texto em português). Config `portuguese` 5/21;
+  `unaccent` + Snowball 8/21; Hunspell pt_BR + Snowball 12/21; **nomd
+  21/21**. Fomos nós que montamos o conjunto de teste, então ele favorece
+  este uso.
+- **Sessões reais do Claude Code (Haiku)**: uma sessão que leu as regras e o
+  contexto injetados, pegou uma tarefa e gravou o handoff custou US$ 0,014; a
+  seguinte partiu daquele handoff, e o hook `Stop` a fez gravar o seu antes de
+  terminar, US$ 0,007, um turno a mais.
+- **Custo fixo**: a lista de ferramentas MCP tem ~11 KB (~4 mil tokens) por
+  sessão. O contexto de início tem teto de 2.500 tokens, cada mensagem de
+  2.000, e uma mensagem sem relação com nada não injeta nada.
+- **Contra a mesma memória em markdown** (este repositório, 07/12/2026,
+  contagem real de tokens): o brief e as regras como um CLAUDE.md, as 7
+  tarefas abertas como um TODO.md, as 33 decisões e 6 notas como DECISIONS.md
+  e NOTES.md, e o último handoff como um HANDOFF.md custariam **18.700
+  tokens** para carregar no início de toda sessão, crescendo a cada decisão.
+  O nomd injetou **~4.100 tokens por sessão** nas suas 13 primeiras sessões,
+  início e todas as mensagens incluídos (mais os ~4 mil fixos da lista de
+  ferramentas MCP).
+- **Juiz de relevância, Jev contra Haiku** (08/12/2026): 14 mensagens reais do
+  dono, cada uma rodada contra uma cópia do banco como estava quando a
+  mensagem foi enviada, para os itens criados a partir de uma mensagem não
+  aparecerem no contexto dela mesma. Das 118 entradas mandadas ao juiz, a
+  leitura de cada uma achou 3 de que o agente precisava e 3 discutíveis.
+
+  | | Jev (aceita a partir de 0,6) | Haiku |
+  |---|---|---|
+  | entradas necessárias aceitas | 3 de 3 | 3 de 3 |
+  | entradas discutíveis aceitas | 3 | 3 |
+  | entradas desnecessárias que entraram | 3 | 29 |
+  | tempo por mensagem | 0,3–0,5 s | 2,8–5,3 s |
+  | maior contexto de uma mensagem | ~1.650 tokens | ~2.100 tokens |
+
+  O Haiku aceita o que o Jev aceita e mais a maior parte dos assuntos
+  vizinhos: 8 de 12 candidatas numa mensagem, e duas entradas num simples
+  "continuar". O Jev responde com uma probabilidade por entrada, então o
+  limiar dele pode ser ajustado; o Haiku devolve uma lista. Com o limiar
+  anterior do Jev, 0,5, entravam de 7 a 9 entradas desnecessárias. Reescrever
+  a pergunta, mandar menos ou mais de cada entrada, uma pergunta de múltipla
+  escolha e a média de várias perguntas não foram melhores que a própria
+  variação do Jev entre execuções (cerca de 0,05).
+- **Pendente**: as taxas de hit / ruído / miss de um mês de uso real. Serão
+  publicadas aqui.
+
+As contagens de tokens são estimadas como caracteres / 2,2, atrás de um
+trait. Calibrada contra a contagem real do Claude (a mesma com Haiku, Sonnet
+e Opus): o contexto em português que o nomd injeta deu 2,24–2,41 caracteres
+por token, o README em inglês 2,81, então a estimativa erra para mais. A
+anterior, caracteres / 3, contava cerca de 20% a menos.
+
+## Compilando
+
+```sh
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+Rust 1.89 ou mais novo. `crates/nomd-core` é a biblioteca (esquema,
+migrações, operações, busca, contexto, branches); `crates/nomd` é o binário
+(CLI, servidor MCP, hooks, página web). A documentação de cada módulo explica
+como a sua parte funciona: a seleção de contexto em `context.rs`, a reversão
+de branches em `branch.rs`, as checagens em `verify.rs`, os assuntos em
+`topics.rs`, a página em `web.rs` (`cargo doc --open`).
+
+## Licença
+
+MIT OR Apache-2.0, à sua escolha.
