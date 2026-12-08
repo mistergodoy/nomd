@@ -620,6 +620,28 @@ fn run(cli: Cli) -> Result<()> {
     {
         let explicit = cli.db.is_some();
         let path = cli.db.unwrap_or_else(|| location::default_path(&cwd));
+        // A database made before this folder became a git repository
+        // (`.nomd/state.db`) is still the one every command finds: a second
+        // one in the git directory would split the memory in two (#194).
+        if !explicit
+            && !path.is_file()
+            && let Some(repo) = git::info(&cwd)
+            && let Some(found) = location::find(&cwd)
+            && found.starts_with(&repo.toplevel)
+        {
+            bail!(
+                "this project already has a database at {}, made before it was a git                  repository, and every nomd command still uses it. To move it where git                  projects keep it, stop the MCP server, move the folder {} to {}, and run                  `nomd init` again; or keep it with --db {}",
+                found.display(),
+                found
+                    .parent()
+                    .map_or_else(|| found.clone(), Path::to_path_buf)
+                    .display(),
+                path.parent()
+                    .map_or_else(|| path.clone(), Path::to_path_buf)
+                    .display(),
+                found.display()
+            );
+        }
         guard_migration(&path, explicit)?;
         init(&path, &cwd, actor)?;
         if hooks {

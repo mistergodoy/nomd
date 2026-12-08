@@ -337,3 +337,39 @@ fn todo_by_topic_and_the_focus() {
     ok(d, &db, &["focus", "--clear"]);
     assert!(ok(d, &db, &["todo"]).contains("New work"));
 }
+
+/// #194: `git init` in a project that used `.nomd/state.db`: `nomd init`
+/// does not make a second database in the git directory.
+#[test]
+fn init_after_git_init_keeps_the_one_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_nomd"))
+            .env_remove("NOMD_DB")
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .args(args)
+            .current_dir(d)
+            .output()
+            .unwrap()
+    };
+    assert!(run(&["init"]).status.success());
+    assert!(d.join(".nomd").join("state.db").is_file());
+    assert!(run(&["add", "Before git"]).status.success());
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(d)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let out = run(&["init"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("already has a database"), "{err}");
+    assert!(!d.join(".git").join("nomd").exists());
+    // Every command still finds it.
+    let ls = run(&["ls"]);
+    assert!(String::from_utf8_lossy(&ls.stdout).contains("Before git"));
+}

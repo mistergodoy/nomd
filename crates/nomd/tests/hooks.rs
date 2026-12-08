@@ -874,3 +874,45 @@ fn a_secret_in_the_message_is_masked_and_in_an_item_refused() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("secret") && !err.contains("ghp_"), "{err}");
 }
+
+/// #194: hooks with no database (a fresh clone of a project whose
+/// versioned settings install them) warn and let the message through.
+#[test]
+fn hooks_without_a_database_do_not_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let run = |event: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_nomd"))
+            .env_remove("NOMD_DB")
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .args(["hook", event])
+            .current_dir(d)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(
+                json!({"session_id": "cc-1", "cwd": d, "prompt": "hi"})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let out = run("prompt");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(context(&v).contains("no nomd database yet"), "{v}");
+    let out = run("stop");
+    assert!(out.status.success());
+    assert!(out.stdout.is_empty());
+}

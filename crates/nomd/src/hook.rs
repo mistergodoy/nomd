@@ -161,15 +161,11 @@ pub fn run(event: Event, db: Option<PathBuf>) -> ExitCode {
         // A newer nomd migrated the database (#165): this one cannot read
         // it, and blocking would stop the conversation until someone
         // reinstalls. The message goes through, with a warning.
-        Err(e) if schema_too_new(&e) => {
-            eprintln!("nomd: {e:#}");
-            if matches!(event, Event::Prompt | Event::SessionStart)
-                && let Some(out) = context_output(event, OUTDATED)
-            {
-                println!("{out}");
-            }
-            ExitCode::SUCCESS
-        }
+        Err(e) if schema_too_new(&e) => warn(event, &e, OUTDATED),
+        // Hooks without a database: a fresh clone of a project whose
+        // versioned settings install them (#194). Blocking every message
+        // until someone runs init would be worse than a warning.
+        Err(e) if e.downcast_ref::<NoDatabase>().is_some() => warn(event, &e, NO_DATABASE),
         Err(e) => {
             eprintln!("nomd: {e:#}");
             // Only UserPromptSubmit blocks on failure: better than letting
@@ -178,6 +174,37 @@ pub fn run(event: Event, db: Option<PathBuf>) -> ExitCode {
         }
     }
 }
+
+/// The message goes through: the error on stderr, and for the message and
+/// the start, `text` for the agent.
+fn warn(event: Event, e: &anyhow::Error, text: &str) -> ExitCode {
+    eprintln!("nomd: {e:#}");
+    if matches!(event, Event::Prompt | Event::SessionStart)
+        && let Some(out) = context_output(event, text)
+    {
+        println!("{out}");
+    }
+    ExitCode::SUCCESS
+}
+
+/// No database where the hook looked (not given with --db/NOMD_DB).
+#[derive(Debug)]
+struct NoDatabase(PathBuf);
+
+impl std::fmt::Display for NoDatabase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "no nomd database for {}; run `nomd init` (or remove the nomd hooks)",
+            self.0.display()
+        )
+    }
+}
+
+impl std::error::Error for NoDatabase {}
+
+/// What the agent reads when the hooks find no database.
+const NO_DATABASE: &str = "nomd: this project has nomd hooks but no nomd database yet (a fresh clone, or one never initialized), so there is no project memory for this message. Tell the user: run `nomd init` in the repository to start it, or remove the nomd hooks.";
 
 /// What the agent reads when the database is newer than the hook's nomd.
 const OUTDATED: &str = "nomd: the project database was migrated by a newer nomd than the one \
@@ -453,12 +480,7 @@ fn open(cwd: &Path, db: Option<PathBuf>) -> Result<(PathBuf, Store)> {
     let path = match db {
         Some(p) if p.is_file() => p,
         Some(p) => bail!("{} does not exist; run `nomd init`", p.display()),
-        None => location::find(cwd).with_context(|| {
-            format!(
-                "no nomd database for {}; run `nomd init` (or remove the nomd hooks)",
-                cwd.display()
-            )
-        })?,
+        None => location::find(cwd).ok_or_else(|| NoDatabase(cwd.to_owned()))?,
     };
     crate::guard_migration(&path, explicit)?;
     let (branch, worktree) = crate::location_of(cwd);
