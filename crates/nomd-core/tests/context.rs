@@ -887,3 +887,85 @@ fn start_tells_the_time_and_how_long_things_have_been_so() {
     let p = prompt(&s, &format!("is #{decision} still right?"));
     assert!(p.contains("Jev is the judge  (recorded 20"), "{p}");
 }
+
+#[test]
+fn an_item_the_conversation_has_comes_as_its_changes_until_a_compaction() {
+    use nomd_core::render::History;
+    let mut s = store();
+    let id = item(
+        &mut s,
+        Kind::Task,
+        "Retry the upload",
+        Some("line one\nline two\nline three"),
+        &[],
+    );
+    let other = item(&mut s, Kind::Task, "Ship it", None, &[]);
+    s.start_session(Some("a")).unwrap();
+    let show = |s: &mut Store, full: bool| {
+        let text = s.show_text(id, History::Hidden, full).unwrap();
+        s.record_pull(id, "MCP show", &text).unwrap();
+        text
+    };
+
+    // First show: whole. Again, unchanged: one line (#128).
+    assert!(show(&mut s, false).contains("line two"));
+    let again = show(&mut s, false);
+    assert!(again.starts_with(&format!(
+        "#{id} Retry the upload: unchanged since you got it"
+    )));
+    assert!(!again.contains("line one"), "{again}");
+
+    // Another session changes it: only the changes come.
+    age_injections(&s);
+    s.start_session(Some("b")).unwrap();
+    let b = s.actor().session_id.unwrap();
+    s.set_status(id, Status::InProgress, None).unwrap();
+    s.update_item(
+        id,
+        ItemPatch {
+            body: Some(Some("line one\nline 2\nline three".into())),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    s.link(id, LinkKind::Blocks, other).unwrap();
+    s.start_session(Some("a")).unwrap();
+    let changes = show(&mut s, false);
+    assert!(changes.contains("changed since you got it"), "{changes}");
+    assert!(
+        changes.contains(&format!("status: open -> in_progress (s{b})")),
+        "{changes}"
+    );
+    assert!(
+        changes.contains("    - line two\n    + line 2"),
+        "{changes}"
+    );
+    assert!(
+        !changes.contains("line one"),
+        "unchanged lines stay out: {changes}"
+    );
+    assert!(
+        changes.contains(&format!("links: +this blocks #{other}")),
+        "{changes}"
+    );
+    // Asked for, the whole item.
+    assert!(show(&mut s, true).contains("line one"));
+
+    // A message citing it after another change: the change only.
+    age_injections(&s);
+    s.start_session(Some("b")).unwrap();
+    s.set_status(id, Status::Done, None).unwrap();
+    s.start_session(Some("a")).unwrap();
+    let p = prompt(&s, &format!("is #{id} done?"));
+    assert!(p.contains("changed since you got it"), "{p}");
+    assert!(p.contains("status: open -> done"), "{p}");
+    assert!(!p.contains("line one"), "{p}");
+
+    // After a compaction the conversation lost it: whole again.
+    s.reset_context().unwrap();
+    let whole = show(&mut s, false);
+    assert!(
+        whole.contains("line one") && !whole.contains("changed since"),
+        "{whole}"
+    );
+}

@@ -360,6 +360,11 @@ pub struct Show {
     /// after). Implies `history`.
     #[serde(default)]
     full_history: bool,
+    /// The whole item even if this conversation already has it. By default,
+    /// an item already shown or injected since the last compaction or /clear
+    /// comes as only what changed since, or a line saying nothing did.
+    #[serde(default)]
+    full: bool,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -594,14 +599,15 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Show one item in full: body, children, links, files, tags and dates. With history: true, also every change: when it was made (UTC), on which branch, by which session, and the value before and after; ask for it for when something changed, who changed it or what it was before."
+        description = "Show one item in full: body, children, links, files, tags and dates. If this conversation already got the item (since its last compaction or /clear), only what changed since comes, or a line saying nothing did; full: true brings it whole again. With history: true, also every change: when it was made (UTC), on which branch, by which session, and the value before and after; ask for it for when something changed, who changed it or what it was before."
     )]
     fn show(&self, Parameters(p): Parameters<Show>) -> ToolResult {
         self.with(false, |s| {
-            let text = render::detail_with(
-                &s.show(p.id)?,
+            let text = s.show_text(
+                p.id,
                 render::History::from_flags(p.history, p.full_history),
-            );
+                p.full,
+            )?;
             s.record_pull(p.id, "MCP show", &text)?;
             Ok(text)
         })

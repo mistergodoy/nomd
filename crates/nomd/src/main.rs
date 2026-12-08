@@ -91,6 +91,10 @@ enum Command {
     Todo,
     /// Show an item with its links, references, tags and dates.
     ///
+    /// Inside a session, an item the conversation already got (since its
+    /// last compaction or /clear) comes as only what changed since, or a
+    /// line saying nothing did; `--full` brings it whole again.
+    ///
     /// The history is left out unless `--history` is given: then every
     /// change, with when, on which branch, by which session (`s12`), and the
     /// value before and after. Values over 160 characters are cut unless
@@ -104,6 +108,9 @@ enum Command {
         /// and after). Implies --history.
         #[arg(long)]
         full_history: bool,
+        /// The whole item, even if this conversation already has it.
+        #[arg(long)]
+        full: bool,
     },
     /// Add or remove an item's tags: `nomd tag 3 --add busca --remove decisao`.
     Tag {
@@ -575,11 +582,10 @@ fn run(cli: Cli) -> Result<()> {
             id,
             history,
             full_history,
+            full,
         } => {
-            let text = render::detail_with(
-                &store.show(id)?,
-                render::History::from_flags(history, full_history),
-            );
+            let text =
+                store.show_text(id, render::History::from_flags(history, full_history), full)?;
             print!("{text}");
             // Counts as a pull for the metrics, inside a session.
             store.record_pull(id, "nomd show", &text)?;

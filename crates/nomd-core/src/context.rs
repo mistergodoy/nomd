@@ -123,6 +123,18 @@
 //! another session since, is not injected into it; a later compaction
 //! (`sessions.context_reset_at`) brings it back.
 //!
+//! An item that did change since it was given in this epoch comes as its
+//! changes only (#128): the conversation still holds the old version, and
+//! nothing in Claude Code removes it (#127), so sending the whole item
+//! again would leave two versions in it. `render::changes` writes the
+//! fields from their first old value to their last new one, the body as a
+//! line diff, and the tags, files and links added or removed, from the
+//! events after the last time it was given (`Store::item_given_at`). `show`
+//! does the same (`Store::show_text`): an item the conversation has comes
+//! as its changes, or one line saying nothing changed, unless the full
+//! item or its history is asked for. After a compaction or a `/clear` the
+//! epoch is new, nothing counts as given, and the item comes whole.
+//!
 //! Every injection records the signals that brought it (`injections.signals`),
 //! which feeds the hit/read/noise/miss metrics per signal (`metrics.rs`).
 //! The weights here are tuned from those numbers.
@@ -802,7 +814,8 @@ session handoffs. Use the nomd MCP tools; without them the `nomd` CLI does the s
 (`nomd --help`).
 - Start from what this context gives (or `todo`). `search` before creating an item: no duplicates.
 - This context fits a budget of 2500 tokens.
-- `show` an item for its body and dates; add `history` for each change: when, branch, session, \
+- `show` an item for its body and dates (one this conversation already has comes as what \
+changed since; `full` for all of it); add `history` for each change: when, branch, session, \
 and the value before and after.
 - `claim` an item before working on it and move it with `set_status` (`blocked` needs a \
 reason; one item waiting on another is a `blocks` link).
@@ -983,6 +996,57 @@ impl Store {
             h if h < 48.0 => "1 day".to_owned(),
             h => format!("{} days", (h / 24.0) as i64),
         })
+    }
+
+    /// When this session last got item `id` whole, or its changes, in its
+    /// current context epoch: injected by a hook or pulled with `show`, not
+    /// as a title line. `None` without a session, and after a compaction or
+    /// a `/clear`, which start a new epoch: the conversation lost it (#128).
+    pub fn item_given_at(&self, id: i64) -> Result<Option<String>> {
+        let Some(session) = self.actor().session_id else {
+            return Ok(None);
+        };
+        Ok(self.connection().query_row(
+            "SELECT MAX(at) FROM injections
+              WHERE session_id = ?1 AND target_type = 'item' AND target_id = ?2
+                AND title_only = 0
+                AND epoch = (SELECT context_epoch FROM sessions WHERE id = ?1)",
+            params![session, id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// The item's events after `since` that change it (not its creation,
+    /// nor a reverted one), oldest first: what [`render::changes`] reads.
+    fn item_events_since(&self, id: i64, since: &str) -> Result<Vec<crate::Event>> {
+        Ok(self
+            .item_events(id)?
+            .into_iter()
+            .filter(|e| {
+                e.at.as_str() > since
+                    && e.reverted_at.is_none()
+                    && !(e.target_type == "item" && e.action == "create")
+            })
+            .collect())
+    }
+
+    /// What `show` answers (#128). The whole item ([`render::detail_with`])
+    /// when the history or the full item is asked for, without a session,
+    /// or when this conversation has not got it since its last compaction
+    /// or `/clear`. Otherwise it still has it, so only what changed since
+    /// ([`render::changes`]), or one line that nothing did.
+    pub fn show_text(&self, id: i64, history: render::History, full: bool) -> Result<String> {
+        let d = self.show(id)?;
+        if full || history != render::History::Hidden {
+            return Ok(render::detail_with(&d, history));
+        }
+        let Some(since) = self.item_given_at(id)? else {
+            return Ok(render::detail(&d));
+        };
+        let events = self.item_events_since(id, &since)?;
+        Ok(render::changes(&d.item, &since, &events, None)
+            .unwrap_or_else(|| render::unchanged(&d.item, &since))
+            + "\n")
     }
 
     /// The current time, local and UTC, for the start of a session (#119):
@@ -1433,7 +1497,19 @@ impl Store {
             if b.already(t, Some(&i.updated_at))? {
                 continue;
             }
-            if !b.push(&item_block(i), t, score, &why[&id]) {
+            // Given whole in this epoch and changed since by someone else:
+            // the conversation still has it, so only the changes (#128).
+            let block = match self.item_given_at(id)? {
+                Some(since) => {
+                    let events = self.item_events_since(id, &since)?;
+                    match render::changes(i, &since, &events, Some(BODY_CHARS)) {
+                        Some(changes) => changes,
+                        None => continue,
+                    }
+                }
+                None => item_block(i),
+            };
+            if !b.push(&block, t, score, &why[&id]) {
                 b.index(render::item_line(i), Some(t));
             }
         }

@@ -100,8 +100,8 @@ pub const CLI: &[Entry] = &[
         examples: &[
             ex(
                 "nomd show 12",
-                "The whole item, without its history.",
-                "O item inteiro, sem o histórico.",
+                "The whole item without its history (in a session that already got it, what changed).",
+                "O item inteiro, sem o histórico (numa sessão que já o recebeu, o que mudou).",
             ),
             ex(
                 "nomd show 12 --history",
@@ -112,6 +112,11 @@ pub const CLI: &[Entry] = &[
                 "nomd show 12 --full-history",
                 "The history with long values (an edited body) whole.",
                 "O histórico com os valores longos (um corpo editado) inteiros.",
+            ),
+            ex(
+                "nomd show 12 --full",
+                "Whole again, though this session already got it since its last compaction.",
+                "Inteiro de novo, mesmo que esta sessão já o tenha recebido desde a última compactação.",
             ),
         ],
     },
@@ -554,13 +559,18 @@ pub const MCP: &[Entry] = &[
         examples: &[
             ex(
                 r#"{"id": 12}"#,
-                "The item, without its history.",
-                "O item, sem o histórico.",
+                "The item without its history; if this conversation already has it, only what changed since.",
+                "O item sem o histórico; se a conversa já o tem, só o que mudou desde então.",
             ),
             ex(
                 r#"{"id": 12, "history": true}"#,
                 "When something changed, who changed it, and what it was before.",
                 "Quando algo mudou, quem mudou e o que era antes.",
+            ),
+            ex(
+                r#"{"id": 12, "full": true}"#,
+                "Whole again: by default an item this conversation already has comes as its changes.",
+                "Inteiro de novo: por padrão, um item que a conversa já tem vem só com o que mudou.",
             ),
         ],
     },

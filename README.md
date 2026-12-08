@@ -247,8 +247,11 @@ cited item:
 - comes in full with that message, even if it is done, discarded or
   archived;
 - never goes past the relevance judge: you asked for it;
-- is not sent again while the conversation still has it, unless another
-  session or you changed it since (after a compaction it comes back).
+- is not sent again while the conversation still has it; if another
+  session changed it since, only the changes come (the fields that
+  changed, the body as a line diff), since the old version is still in the
+  conversation and nothing can take it out. After a compaction or a
+  `/clear` it comes whole again.
 
 A bare number is just text: in "task 93" or "work on 102", nomd sees the
 words, not the item, and the agent has to look it up. `#12`, `(#12)`,
@@ -266,7 +269,9 @@ The agent gets 19 MCP tools:
 - rules: `list_rules`, `create_rule`, `set_rule_active`;
 - topics: `list_topics`, `create_topic`, `update_topic`, `merge_topic`.
 
-`show` brings an item whole, without its history. With `history: true` it
+`show` brings an item whole, without its history; an item the conversation
+already got since its last compaction or `/clear` comes as only what changed
+since, or a line saying nothing did (`full: true` for all of it). With `history: true` it
 adds every change with its time (UTC), branch and session, and the value
 before and after (long values cut, `full_history` for all of them), so the
 agent can answer "when did this change?" or "what was it before?" from the

@@ -5,7 +5,7 @@
 use std::fmt::Write as _;
 use std::sync::OnceLock;
 
-use crate::model::{Item, ItemDetail, Rule, Session, Waiting};
+use crate::model::{Event, Item, ItemDetail, Rule, Session, Waiting};
 
 static TIME_FORMAT: OnceLock<fn(&str) -> String> = OnceLock::new();
 
@@ -234,6 +234,171 @@ pub fn detail_with(d: &ItemDetail, history: History) -> String {
         );
     }
     out
+}
+
+/// A field's net change in [`changes`]: its name, its first old value, its
+/// last new one, and the session that made the last change.
+type FieldChange = (String, Option<String>, Option<String>, Option<i64>);
+
+/// What changed in an item since the conversation got it (#128), from the
+/// events after that (`events`, oldest first, the item's own creation left
+/// out): each field from its first old value to its last new one, the body
+/// as a line diff (or whole, when the diff would be longer), and the tags,
+/// files and links added or removed. `None` when nothing changed in the end
+/// (a change and its undo). `body_max` cuts the body part, for a message's
+/// context.
+pub fn changes(i: &Item, since: &str, events: &[Event], body_max: Option<usize>) -> Option<String> {
+    let id = i.id.to_string();
+    // Fields: first old, last new, and who changed it last.
+    let mut fields: Vec<FieldChange> = Vec::new();
+    // Tags, files and links: net count of adds minus removes, in order.
+    let mut sets: Vec<(&'static str, String, i32)> = Vec::new();
+    for e in events {
+        match (e.target_type.as_str(), &e.field) {
+            ("item", Some(f)) => match fields.iter_mut().find(|(n, ..)| n == f) {
+                Some(entry) => {
+                    entry.2 = e.new_value.clone();
+                    entry.3 = e.session_id;
+                }
+                None => fields.push((
+                    f.clone(),
+                    e.old_value.clone(),
+                    e.new_value.clone(),
+                    e.session_id,
+                )),
+            },
+            (kind @ ("tag" | "ref" | "link"), _) => {
+                let name = match kind {
+                    "link" => {
+                        let mut p = e.target_id.splitn(3, ':');
+                        let (src, dst, k) = (p.next(), p.next(), p.next());
+                        match (src, dst, k) {
+                            (Some(s), Some(d), Some(k)) if s == id => format!("this {k} #{d}"),
+                            (Some(s), Some(_), Some(k)) => format!("#{s} {k} this"),
+                            _ => e.target_id.clone(),
+                        }
+                    }
+                    _ => e
+                        .target_id
+                        .strip_prefix(&format!("{id}:"))
+                        .unwrap_or(&e.target_id)
+                        .to_owned(),
+                };
+                let label = match kind {
+                    "tag" => "tags",
+                    "ref" => "files",
+                    _ => "links",
+                };
+                let step = match e.action.as_str() {
+                    "create" => 1,
+                    "delete" => -1,
+                    _ => 0,
+                };
+                match sets.iter_mut().find(|(l, n, _)| *l == label && *n == name) {
+                    Some(entry) => entry.2 += step,
+                    None => sets.push((label, name, step)),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut lines = Vec::new();
+    for (field, old, new, session) in &fields {
+        if old == new {
+            continue;
+        }
+        let by = session.map(|s| format!(" (s{s})")).unwrap_or_default();
+        if field == "body" {
+            let body = body_change(old.as_deref().unwrap_or(""), new.as_deref().unwrap_or(""));
+            let body = match body_max {
+                Some(max) => match body.char_indices().nth(max) {
+                    Some((end, _)) => format!("{} …", &body[..end]),
+                    None => body,
+                },
+                None => body,
+            };
+            lines.push(format!("  body{by}:\n{body}"));
+        } else {
+            lines.push(format!(
+                "  {field}: {} -> {}{by}",
+                old.as_deref().unwrap_or("-"),
+                new.as_deref().unwrap_or("-")
+            ));
+        }
+    }
+    for label in ["tags", "files", "links"] {
+        let parts: Vec<String> = sets
+            .iter()
+            .filter(|(l, _, n)| *l == label && *n != 0)
+            .map(|(_, name, n)| format!("{}{name}", if *n > 0 { "+" } else { "-" }))
+            .collect();
+        if !parts.is_empty() {
+            lines.push(format!("  {label}: {}", parts.join(", ")));
+        }
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "#{} {}\n  changed since you got it ({}); only the changes, the rest is as you have it:\n{}",
+        i.id,
+        i.title,
+        time(since),
+        lines.join("\n")
+    ))
+}
+
+/// The line `show` answers for an item the conversation has and that did
+/// not change since (#128).
+pub fn unchanged(i: &Item, since: &str) -> String {
+    format!(
+        "#{} {}: unchanged since you got it ({}); this conversation still has it \
+         (ask show for the full item to get it again)",
+        i.id,
+        i.title,
+        time(since)
+    )
+}
+
+/// A body's change: its lines removed (`-`) and added (`+`), in order, from
+/// a longest common subsequence of lines; the new body whole when that is
+/// shorter.
+fn body_change(old: &str, new: &str) -> String {
+    let a: Vec<&str> = old.lines().collect();
+    let b: Vec<&str> = new.lines().collect();
+    // lcs[i][j]: common lines of a[i..] and b[j..].
+    let mut lcs = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for i in (0..a.len()).rev() {
+        for j in (0..b.len()).rev() {
+            lcs[i][j] = if a[i] == b[j] {
+                lcs[i + 1][j + 1] + 1
+            } else {
+                lcs[i + 1][j].max(lcs[i][j + 1])
+            };
+        }
+    }
+    let mut diff = String::new();
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() || j < b.len() {
+        if i < a.len() && j < b.len() && a[i] == b[j] {
+            i += 1;
+            j += 1;
+        } else if i < a.len() && (j == b.len() || lcs[i + 1][j] >= lcs[i][j + 1]) {
+            // Removed before added, as a diff reads.
+            let _ = writeln!(diff, "    - {}", a[i]);
+            i += 1;
+        } else {
+            let _ = writeln!(diff, "    + {}", b[j]);
+            j += 1;
+        }
+    }
+    let whole: String = b.iter().map(|l| format!("    {l}\n")).collect();
+    if whole.len() < diff.len() {
+        format!("    (rewritten; the new body:)\n{}", whole.trim_end())
+    } else {
+        diff.trim_end().to_owned()
+    }
 }
 
 pub fn rule_line(r: &Rule) -> String {
