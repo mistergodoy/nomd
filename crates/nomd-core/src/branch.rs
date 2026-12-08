@@ -51,6 +51,8 @@
 //! |---|---|
 //! | branch contained in the base | `merged`, automatically |
 //! | worktree gone, branch exists | still pending (a PR may be open) |
+//! | branch renamed (`git branch -m`), new name merged | `merged`, automatically |
+//! | branch renamed, new name not merged | still pending, under the old name |
 //! | branch gone and not contained in the base | **asks** (it may have been a squash merge, and reverting would undo work that landed) |
 //!
 //! - `branches.start_commit` keeps the worktree's HEAD at the branch's first
@@ -61,6 +63,15 @@
 //!   `commit_hash` of the last session that ended on it (written by
 //!   `SessionEnd`), so a merged and deleted branch is still recognized.
 //! - Base: the local branch and `origin/<base>`, if it exists.
+//! - A rename (#182) is read from the new branch's reflog, where `git
+//!   branch -m old new` writes "Branch: renamed refs/heads/old to
+//!   refs/heads/new" (`git::renames`): the old name's record follows the
+//!   new branch's tip, and the new name, at its first write, starts
+//!   tracking where the old one started (`branches.start_commit`), not at
+//!   its HEAD then. The two records stay apart (events keep the branch
+//!   they were written on): merging resolves both, and discarding the new
+//!   one leaves the old one to discard by its own name. Without a reflog
+//!   (expired or turned off) the old name is gone and verify asks.
 //! - The state of the PR on GitHub is not consulted: verify runs at the
 //!   start of every session and must not depend on the network.
 
@@ -153,6 +164,10 @@ pub enum Verdict {
     Merged { commit: String },
     /// The branch exists and is not merged: still pending (maybe an open PR).
     Pending,
+    /// The branch was renamed (`git branch -m`, #182): its writes stay
+    /// pending under the old name, following the branch it became, which
+    /// exists and is not merged.
+    Renamed { to: String },
     /// The branch is gone and not contained in the base. Maybe a squash
     /// merge, maybe abandoned: only a person can tell.
     Gone { last_commit: Option<String> },
@@ -719,12 +734,25 @@ impl Store {
             .filter_map(|b| git::commit_of(dir, &b))
             .collect();
         let mut out = Vec::new();
+        // Read once, and only if some branch is gone.
+        let mut renames: Option<Vec<(String, String)>> = None;
         for b in self
             .list_branches()?
             .into_iter()
             .filter(|b| b.state == "active")
         {
-            let tip = git::commit_of(dir, &format!("refs/heads/{}", b.name));
+            let mut tip = git::commit_of(dir, &format!("refs/heads/{}", b.name));
+            // Gone under its name, maybe renamed: it is the branch it
+            // became, and asking whether to discard it would revert live
+            // work.
+            let mut renamed = None;
+            if tip.is_none() {
+                let renames = renames.get_or_insert_with(|| git::renames(dir));
+                if let Some((_, to)) = renames.iter().find(|(old, _)| *old == b.name) {
+                    tip = git::commit_of(dir, &format!("refs/heads/{to}"));
+                    renamed = Some(to.clone());
+                }
+            }
             let exists = tip.is_some();
             let last = match tip {
                 Some(t) => Some(t),
@@ -745,7 +773,10 @@ impl Store {
             });
             let verdict = match (merged, exists) {
                 (Some(c), _) => Verdict::Merged { commit: c.clone() },
-                (None, true) => Verdict::Pending,
+                (None, true) => match renamed {
+                    Some(to) => Verdict::Renamed { to },
+                    None => Verdict::Pending,
+                },
                 (None, false) => Verdict::Gone { last_commit: last },
             };
             out.push((b, verdict));

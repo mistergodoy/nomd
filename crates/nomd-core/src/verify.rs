@@ -427,13 +427,24 @@ impl Store {
                         );
                     }
                     Verdict::Pending => {}
+                    Verdict::Renamed { to } => push(
+                        Severity::Info,
+                        "branches",
+                        format!(
+                            "{} was renamed to {to}: its writes stay pending until {to} \
+                             is merged (to discard them, discard both names: nomd branch \
+                             discard {0}, then {to})",
+                            b.name
+                        ),
+                        false,
+                    ),
                     Verdict::Gone { .. } => push(
                         Severity::Warning,
                         "branches",
                         format!(
-                            "{} is gone and not contained in the base: squash-merged or \
-                             abandoned? Ask, then run nomd branch merged {0} or \
-                             nomd branch discard {0}",
+                            "{} is gone and not contained in the base: squash-merged, \
+                             renamed without a reflog, or abandoned? Ask, then run nomd \
+                             branch merged {0} or nomd branch discard {0}",
                             b.name
                         ),
                         false,

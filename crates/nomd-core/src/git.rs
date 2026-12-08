@@ -123,6 +123,55 @@ pub fn commit_of(dir: &Path, rev: &str) -> Option<String> {
     .filter(|c| !c.is_empty())
 }
 
+/// The names local branch `branch` had before, oldest first, from its
+/// reflog (#182): `git branch -m old new` moves the reflog to the new
+/// name and writes "Branch: renamed refs/heads/old to refs/heads/new" in
+/// it. Empty without a reflog (expired, or `core.logAllRefUpdates` off).
+pub fn renamed_from(dir: &Path, branch: &str) -> Vec<String> {
+    let Some(log) = run(
+        dir,
+        &[
+            "reflog",
+            "show",
+            "--format=%gs",
+            &format!("refs/heads/{branch}"),
+            "--",
+        ],
+    ) else {
+        return Vec::new();
+    };
+    // Newest first in the reflog.
+    let mut names: Vec<String> = log
+        .lines()
+        .filter_map(|l| l.strip_prefix("Branch: renamed refs/heads/"))
+        .filter_map(|l| l.split_once(" to refs/heads/"))
+        .map(|(old, _)| old.to_owned())
+        .filter(|old| old != branch)
+        .collect();
+    names.reverse();
+    names.dedup();
+    names
+}
+
+/// Local branches by the names they had before (#182): old name →
+/// current one, from each branch's reflog ([`renamed_from`]).
+pub fn renames(dir: &Path) -> Vec<(String, String)> {
+    let Some(list) = run(
+        dir,
+        &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+    ) else {
+        return Vec::new();
+    };
+    list.lines()
+        .filter(|b| !b.is_empty())
+        .flat_map(|b| {
+            renamed_from(dir, b)
+                .into_iter()
+                .map(move |old| (old, b.to_owned()))
+        })
+        .collect()
+}
+
 /// Whether commit `a` is contained in `b`.
 pub fn is_ancestor(dir: &Path, a: &str, b: &str) -> bool {
     Command::new("git")

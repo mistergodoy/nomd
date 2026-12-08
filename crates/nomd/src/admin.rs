@@ -61,14 +61,16 @@ pub fn branches(store: &Store, cwd: &Path) -> Result<()> {
             .find(|(r, _)| r.name == b.name)
             .map(|(_, v)| match v {
                 Verdict::Merged { .. } => {
-                    "  → merged in the repository: nomd verify --fix marks it"
+                    "  → merged in the repository: nomd verify --fix marks it".to_owned()
                 }
-                Verdict::Pending => "",
+                Verdict::Pending => String::new(),
+                Verdict::Renamed { to } => format!("  → renamed to {to}: follows it"),
                 Verdict::Gone { .. } => {
                     "  → gone and not merged: squash-merged or abandoned? merged | discard"
+                        .to_owned()
                 }
             })
-            .unwrap_or("");
+            .unwrap_or_default();
         let when = b
             .resolved_at
             .as_deref()

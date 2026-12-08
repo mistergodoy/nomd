@@ -273,10 +273,30 @@ impl Store {
                 |r| r.get(0),
             )?;
             if !known {
-                let start = actor
-                    .worktree
-                    .as_deref()
-                    .and_then(|w| crate::git::head_commit(Path::new(w)));
+                let dir = actor.worktree.as_deref().map(Path::new);
+                // A renamed branch (#182) keeps tracking from where its
+                // old name started: its HEAD now may be past the base.
+                let inherited = match dir {
+                    Some(d) => {
+                        let mut found = None;
+                        for old in crate::git::renamed_from(d, b) {
+                            found = tx
+                                .query_row(
+                                    "SELECT start_commit FROM branches WHERE name = ?1",
+                                    [&old],
+                                    |r| r.get::<_, Option<String>>(0),
+                                )
+                                .optional()?
+                                .flatten();
+                            if found.is_some() {
+                                break;
+                            }
+                        }
+                        found
+                    }
+                    None => None,
+                };
+                let start = inherited.or_else(|| dir.and_then(crate::git::head_commit));
                 tx.execute(
                     "INSERT INTO branches(name, worktree, start_commit) VALUES (?1, ?2, ?3)",
                     params![b, actor.worktree, start],

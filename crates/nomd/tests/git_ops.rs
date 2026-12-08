@@ -127,3 +127,56 @@ fn switching_branches_mid_session() {
     assert_eq!(pending(d, "1"), None);
     assert_eq!(pending(d, "3").as_deref(), Some("fix"));
 }
+
+/// #182: `git branch -m` with pending writes. The old name is gone, but
+/// the new branch's reflog says it was renamed: verify follows it instead
+/// of asking to discard live work, and the new name starts tracking where
+/// the old one did.
+#[test]
+fn renaming_a_branch_with_pending_writes() {
+    let tmp = repo();
+    let d = tmp.path();
+    git(d, &["switch", "-q", "-c", "feat"]);
+    ok(d, &["add", "On feat"]); // #1
+    std::fs::write(d.join("b.txt"), "b").unwrap();
+    git(d, &["add", "-A"]);
+    git(d, &["commit", "-qm", "b"]);
+    git(d, &["branch", "-m", "feat", "feat2"]);
+
+    let report = ok(d, &["verify", "--fix"]);
+    assert!(
+        report.contains("feat was renamed to feat2") && !report.contains("is gone"),
+        "{report}"
+    );
+    assert_eq!(pending(d, "1").as_deref(), Some("feat"));
+    let ls = ok(d, &["branch", "ls"]);
+    assert!(ls.contains("renamed to feat2"), "{ls}");
+
+    // Written under the new name, after the commit: tracking starts where
+    // feat started, so a merge with no new commit still counts.
+    ok(d, &["add", "On feat2"]); // #2
+    assert_eq!(pending(d, "2").as_deref(), Some("feat2"));
+    git(d, &["switch", "-q", "main"]);
+    git(d, &["merge", "-q", "--ff-only", "feat2"]);
+    ok(d, &["verify", "--fix"]);
+    assert_eq!(pending(d, "1"), None);
+    assert_eq!(pending(d, "2"), None);
+
+    // -M over an existing name, then deleted unmerged: verify asks.
+    git(d, &["switch", "-q", "-c", "spike"]);
+    ok(d, &["status", "1", "in_progress"]);
+    std::fs::write(d.join("c.txt"), "c").unwrap();
+    git(d, &["add", "-A"]);
+    git(d, &["commit", "-qm", "c"]);
+    git(d, &["branch", "-M", "spike", "spike2"]);
+    git(d, &["switch", "-q", "main"]);
+    let report = ok(d, &["verify", "--fix"]);
+    assert!(report.contains("spike was renamed to spike2"), "{report}");
+    git(d, &["branch", "-q", "-D", "spike2"]);
+    let report = ok(d, &["verify", "--fix"]);
+    assert!(report.contains("spike is gone"), "{report}");
+    assert!(
+        ok(d, &["show", "1"]).contains("in_progress"),
+        "nothing discarded"
+    );
+}
