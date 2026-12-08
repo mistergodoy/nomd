@@ -8,7 +8,7 @@
 //!
 //! `NOMD_RELEVANCE` picks it:
 //! - unset or `jev`: TypeSafe AI's Jev (`TYPESAFE_API_KEY`, as the topic
-//!   judge): one `noul` (yes/no) question per entry, kept from 0.5. Without
+//!   judge): one `noul` (yes/no) question per entry, kept from 0.6. Without
 //!   the key, no judge;
 //! - `claude` or `haiku`: the Claude Code CLI, isolated as the topic judge
 //!   (`judge.rs`), model `haiku`;
@@ -36,8 +36,15 @@ const CLAUDE_MODEL: &str = "haiku";
 /// The hook waits for this, every message: short.
 const JEV_TIMEOUT: Duration = Duration::from_secs(15);
 const CLAUDE_TIMEOUT: Duration = Duration::from_secs(40);
-/// Probability from which Jev's "yes" keeps an entry.
-const KEEP_MIN: f64 = 0.5;
+/// Probability from which Jev's "yes" keeps an entry. Measured on
+/// 08/12/2026 (#102) with 14 real messages, each against the database as
+/// it was when it was sent (118 candidates, 3 needed): from 0.5, 7 to 9
+/// unneeded entries went in; from 0.6, 2 to 4, and the 3 needed ones
+/// (0.65 to 0.84) stayed, in all 8 runs. Jev's answers vary by about 0.05
+/// between runs, so a higher bar would cut needed ones. Other questions,
+/// a state without the handoff or the other entries, a `choice` question,
+/// averages of questions and longer bodies did no better than that spread.
+const KEEP_MIN: f64 = 0.6;
 
 const RULES: &str = "The state holds a user's message to a coding agent, the newest session \
 handoff of the project (what the conversation is probably continuing) and entries from the \
@@ -228,7 +235,7 @@ mod tests {
     }
 
     #[test]
-    fn jev_asks_one_question_per_entry_and_keeps_from_half() {
+    fn jev_asks_one_question_per_entry_and_keeps_from_keep_min() {
         let c = candidates();
         let ask = RelevanceAsk {
             message: "continuar",
@@ -248,7 +255,7 @@ mod tests {
                 .ends_with("R3 (rule): Commitar sem perguntar")
         );
 
-        let answer = json!({"answers": {"needed_0": {"noul": 0.12}, "needed_1": {"noul": 0.5}}});
+        let answer = json!({"answers": {"needed_0": {"noul": 0.59}, "needed_1": {"noul": 0.6}}});
         assert_eq!(jev_parse(&answer, &c).unwrap(), ["R3"]);
         assert!(jev_parse(&json!({"answers": {"needed_0": {"noul": 0.9}}}), &c).is_err());
     }

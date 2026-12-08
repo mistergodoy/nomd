@@ -638,6 +638,17 @@ fn relevance_judge_decides_only_on_weak_entries() {
     assert_eq!(gone, want);
     assert_eq!(ctx.judge_error, None);
     drop(asked);
+    let signals = |id: i64| -> String {
+        s.connection()
+            .query_row(
+                "SELECT signals FROM injections WHERE target_type = 'item' AND target_id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(signals(kept), "text,judged", "what the judge kept says so");
+    assert_eq!(signals(cited), "cited", "a #N is never judged");
 
     // Given already: not judged again, and nothing to ask.
     let again = FakeJudge::new(&[], false);
@@ -670,6 +681,7 @@ fn a_failing_judge_leaves_the_mechanical_selection() {
         None,
         &[],
     );
+    s.ensure_session().unwrap();
     let judge = FakeJudge::new(&[], true);
     let ctx = s
         .context_prompt_with(
@@ -683,6 +695,15 @@ fn a_failing_judge_leaves_the_mechanical_selection() {
     assert_eq!(ctx.judge_error.as_deref(), Some("no answer"));
     assert!(ctx.dropped.is_empty());
     assert!(ctx.text.contains("Sessões compartilhadas"), "{}", ctx.text);
+    let signals: String = s
+        .connection()
+        .query_row(
+            "SELECT signals FROM injections WHERE target_type = 'item'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(signals, "text", "not judged: no `judged` signal");
 
     // Nothing weak: the judge is not called.
     let quiet = FakeJudge::new(&[], false);

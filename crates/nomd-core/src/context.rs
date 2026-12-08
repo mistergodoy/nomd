@@ -57,7 +57,9 @@
 //! yet, go to a judge with the message and the newest handoff (up to
 //! `JUDGE_MAX` items and as many rules, strongest first). When it answers,
 //! every weak entry it did not keep stays out, those past the cap included;
-//! blockers and parents then come only for what is left. A `#N` or a path
+//! blockers and parents then come only for what is left. What it keeps
+//! goes in with the `judged` signal too, so the metrics split the judge's
+//! hits and noise from entries that went in without one. A `#N` or a path
 //! the user wrote is never judged. If the judge fails, the mechanical
 //! selection stands (`Context::judge_error`). The binary picks the judge
 //! (`relevance.rs` in the `nomd` crate).
@@ -290,10 +292,14 @@ pub enum Signal {
     Handoff,
     /// At start: item in progress.
     InProgress,
+    /// The relevance judge kept it (with the weak signals that brought it).
+    /// Entries with only weak signals and no `judged` went in without a
+    /// judge, or because it failed.
+    Judged,
 }
 
 impl Signal {
-    pub const ALL: [Signal; 9] = [
+    pub const ALL: [Signal; 10] = [
         Signal::Cited,
         Signal::PathInPrompt,
         Signal::PathChanged,
@@ -303,6 +309,7 @@ impl Signal {
         Signal::AlwaysRule,
         Signal::Handoff,
         Signal::InProgress,
+        Signal::Judged,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -316,6 +323,7 @@ impl Signal {
             Signal::AlwaysRule => "always_rule",
             Signal::Handoff => "handoff",
             Signal::InProgress => "in_progress",
+            Signal::Judged => "judged",
         }
     }
 
@@ -1235,14 +1243,18 @@ impl Store {
                     Ok(keep) => {
                         for (id, _) in weak_items {
                             let key = format!("#{id}");
-                            if !keep.contains(&key) {
+                            if keep.contains(&key) {
+                                why.entry(id).or_default().insert(Signal::Judged);
+                            } else {
                                 scores.remove(&id);
                                 dropped.push(key);
                             }
                         }
                         for (id, _) in weak_rules {
                             let key = format!("R{id}");
-                            if !keep.contains(&key) {
+                            if keep.contains(&key) {
+                                rule_why.entry(id).or_default().insert(Signal::Judged);
+                            } else {
                                 rule_scores.remove(&id);
                                 dropped.push(key);
                             }
