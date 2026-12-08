@@ -1629,7 +1629,16 @@ fn piece_label(piece: &str) -> &'static str {
 /// have pulled them, muted.
 fn how(j: &Injection) -> String {
     if let Some(via) = &j.via {
-        return esc(via);
+        // A subagent's entry says whose it is (#150).
+        return match &j.agent {
+            Some(a) => format!(
+                "{} <span class=\"muted\">({} {})</span>",
+                esc(via),
+                t("subagent"),
+                esc(a)
+            ),
+            None => esc(via),
+        };
     }
     let guess = match (j.origin.as_str(), j.target_type.as_str()) {
         ("start", _) => "SessionStart",

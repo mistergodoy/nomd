@@ -132,6 +132,8 @@ fn install_merges_into_existing_settings() {
         ("Stop", "stop"),
         ("PreCompact", "pre-compact"),
         ("PreToolUse", "pre-tool-use"),
+        ("SubagentStart", "subagent-start"),
+        ("SubagentStop", "subagent-stop"),
         ("SessionEnd", "session-end"),
     ] {
         let groups = v["hooks"][event].as_array().unwrap();
@@ -191,6 +193,57 @@ fn an_automatic_message_gets_no_context() {
     assert_eq!(last, "look at #1");
     // The user's own message still gets it.
     assert!(context(&prompt("and #2?")).contains("seen on big files"));
+}
+
+/// A subagent's conversation starts with the subagent guide, recorded as
+/// its own; when it stops, its claims go (#150).
+#[test]
+fn a_subagent_gets_its_guide_and_its_claims_end_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    ok(d, &db, &["init"]);
+    ok(d, &db, &["add", "Parser drops BOM"]);
+    let cwd = d.to_str().unwrap();
+    hook(
+        d,
+        &db,
+        "session-start",
+        json!({"session_id": "claude-1", "cwd": cwd, "source": "startup"}),
+    );
+    let sub = json!({"session_id": "claude-1", "cwd": cwd, "agent_id": "agent-1",
+                     "agent_type": "general-purpose"});
+    let out = hook(d, &db, "subagent-start", sub.clone());
+    assert_eq!(out["hookSpecificOutput"]["hookEventName"], "SubagentStart");
+    assert!(context(&out).contains("You are a subagent"), "{out}");
+    // Without an agent id (never sent so): nothing.
+    assert_eq!(
+        hook(
+            d,
+            &db,
+            "subagent-start",
+            json!({"session_id": "claude-1", "cwd": cwd})
+        ),
+        Value::Null
+    );
+
+    let mut s = Store::open(&db, Actor::default()).unwrap();
+    let (sid, agent): (i64, Option<String>) = s
+        .connection()
+        .query_row(
+            "SELECT session_id, agent FROM injections WHERE via = 'SubagentStart'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(agent.as_deref(), Some("agent-1"));
+    s.claim(1, &nomd_core::conversation_holder(sid, Some("agent-1")))
+        .unwrap();
+    drop(s);
+
+    assert_eq!(hook(d, &db, "subagent-stop", sub), Value::Null);
+    let s = Store::open(&db, Actor::default()).unwrap();
+    assert_eq!(s.get_item(1).unwrap().claimed_by, None);
 }
 
 #[test]

@@ -30,6 +30,11 @@
 //!   reads the call's id in its `_meta` and works in that subagent's
 //!   conversation: what it was given, what it wrote (#146). A call from
 //!   the main conversation carries no `agent_id` and records nothing.
+//! - `subagent-start` (SubagentStart): a subagent's conversation starts
+//!   without the session's context; it gets a short guide to nomd as a
+//!   subagent ([`SUBAGENT_GUIDE`], #150), recorded in its conversation.
+//! - `subagent-stop` (SubagentStop): releases the claims the subagent
+//!   still holds (`session-N/<agent_id>`, #150).
 //! - `session-end`: closes the session (time, commit) and releases its
 //!   claims. Without a handoff, its draft becomes one, and a model is
 //!   started in the background to rewrite it from the transcript
@@ -67,6 +72,8 @@ pub enum Event {
     Stop,
     PreCompact,
     PreToolUse,
+    SubagentStart,
+    SubagentStop,
     SessionEnd,
 }
 
@@ -78,6 +85,8 @@ impl Event {
             Event::Stop => "Stop",
             Event::PreCompact => "PreCompact",
             Event::PreToolUse => "PreToolUse",
+            Event::SubagentStart => "SubagentStart",
+            Event::SubagentStop => "SubagentStop",
             Event::SessionEnd => "SessionEnd",
         }
     }
@@ -90,6 +99,8 @@ impl Event {
             Event::Stop => "stop",
             Event::PreCompact => "pre-compact",
             Event::PreToolUse => "pre-tool-use",
+            Event::SubagentStart => "subagent-start",
+            Event::SubagentStop => "subagent-stop",
             Event::SessionEnd => "session-end",
         }
     }
@@ -103,12 +114,14 @@ impl Event {
         }
     }
 
-    pub const ALL: [Event; 6] = [
+    pub const ALL: [Event; 8] = [
         Event::SessionStart,
         Event::Prompt,
         Event::Stop,
         Event::PreCompact,
         Event::PreToolUse,
+        Event::SubagentStart,
+        Event::SubagentStop,
         Event::SessionEnd,
     ];
 }
@@ -174,6 +187,9 @@ fn handle(event: Event, db: Option<PathBuf>) -> Result<Option<String>> {
     // A call from the main conversation: nothing to record, and no reason
     // to open the database before every tool call.
     if event == Event::PreToolUse && (input.agent_id.is_none() || input.tool_use_id.is_none()) {
+        return Ok(None);
+    }
+    if matches!(event, Event::SubagentStart | Event::SubagentStop) && input.agent_id.is_none() {
         return Ok(None);
     }
     let (path, mut store) = open(&cwd, db)?;
@@ -299,6 +315,29 @@ fn handle(event: Event, db: Option<PathBuf>) -> Result<Option<String>> {
             // No output: the call goes on as Claude Code would let it.
             Ok(None)
         }
+        Event::SubagentStart => {
+            if store.attach_session(session)?.is_none() {
+                return Ok(None);
+            }
+            store.set_agent(input.agent_id.clone());
+            store.record_text(
+                "start",
+                "guide",
+                Some("SubagentStart"),
+                SUBAGENT_GUIDE,
+                &DEFAULT_COUNTER,
+            )?;
+            Ok(context_output(event, SUBAGENT_GUIDE))
+        }
+        Event::SubagentStop => {
+            if store.attach_session(session)?.is_none() {
+                return Ok(None);
+            }
+            if let Some(agent) = &input.agent_id {
+                store.end_agent(agent)?;
+            }
+            Ok(None)
+        }
         Event::SessionEnd => {
             if let Some(id) = store.attach_session(session)? {
                 note(&mut store, None)?;
@@ -331,6 +370,20 @@ fn automatic(prompt: &str) -> bool {
     let p = prompt.trim_start();
     AUTOMATIC.iter().any(|a| p.starts_with(a))
 }
+
+/// What a subagent's conversation starts with (#150): where the memory
+/// is, and what differs for a subagent. Short: a subagent often lives for
+/// one task, and the agent that started it says what the task needs.
+pub const SUBAGENT_GUIDE: &str = "\
+nomd: this project's memory (tasks, bugs, debts, decisions, notes, rules) lives in the nomd \
+database. Use the nomd MCP tools (without them, the `nomd` CLI). You are a subagent: this \
+conversation starts without the session's nomd context.
+- `show` an item for its body; `search` before creating one: no duplicates.
+- `claim` an item before changing it: another subagent may be working on it.
+- Record what you find as items (bug, debt, decision, note), tagged with one to three of the \
+project's topics (`list_topics`).
+- Do not call `record_session`: the agent that started you records the session's handoff. \
+Never write TODO.md, NOTES.md or similar files.";
 
 /// What the Stop hook asks the agent, when it asks (recorded as the
 /// session's `stop` piece).

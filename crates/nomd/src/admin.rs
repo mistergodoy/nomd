@@ -370,6 +370,15 @@ pub fn stats(store: &Store, limit: usize, baseline: &[PathBuf]) -> Result<()> {
             noise,
             pct(noise),
         );
+        // Subagents get no context: their share stays apart (#150).
+        let subagents = sum(|s| s.subagents);
+        if subagents > 0 {
+            println!(
+                "subagents: {subagents} (not in the numbers above), ~{} tokens, {} item(s) pulled",
+                sum(|s| s.subagent_tokens),
+                sum(|s| s.subagent_pulls),
+            );
+        }
 
         // By signal: an item brought by two signals counts under both.
         let mut by_signal: std::collections::BTreeMap<_, nomd_core::metrics::Outcome> =

@@ -266,7 +266,9 @@ pub(crate) fn load(conn: &Connection, id: i64) -> Result<Draft> {
         .collect();
     let closed: Vec<i64> = closed.into_iter().collect();
     let claimed: Vec<i64> = conn
-        .prepare("SELECT id FROM items WHERE claimed_by = ?1 ORDER BY id")?
+        .prepare(
+            "SELECT id FROM items WHERE claimed_by = ?1 OR claimed_by LIKE ?1 || '/%' ORDER BY id",
+        )?
         .query_map([session_holder(id)], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     Ok(Draft {

@@ -18,6 +18,13 @@
 //! Each given item is also counted under every [`Signal`] of the injection
 //! that first brought it (`None`: recorded before signals were), so one
 //! item with two signals counts under both.
+//!
+//! Subagents (#150): the context goes to the session's main conversation,
+//! so the measures are its own. A change any conversation of the session
+//! made counts for a hit (the main one may hand the work to a subagent);
+//! what a subagent pulled or changed is neither a read nor a miss, since a
+//! subagent gets no context to miss. Their share is counted apart
+//! (`subagents`, `subagent_tokens`, `subagent_pulls`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -57,6 +64,11 @@ pub struct SessionStats {
     pub outcomes: BTreeMap<i64, ItemOutcome>,
     /// The missed items, by id.
     pub missed: Vec<i64>,
+    /// Subagents of the session that used nomd, the tokens that reached
+    /// them (the guide, what they pulled) and how many items they pulled.
+    pub subagents: i64,
+    pub subagent_tokens: i64,
+    pub subagent_pulls: i64,
 }
 
 impl SessionStats {
@@ -104,7 +116,7 @@ impl Store {
     pub fn injection_log(&self, id: i64) -> Result<Vec<Injection>> {
         let mut stmt = self.connection().prepare(
             "SELECT id, origin, target_type, target_id, score, tokens, at, epoch, signals,
-                    via, message, text, title_only, piece
+                    via, message, text, title_only, piece, agent
                FROM injections WHERE session_id = ?1 ORDER BY id",
         )?;
         let rows = stmt
@@ -129,6 +141,7 @@ impl Store {
                     text: r.get(11)?,
                     title_only: r.get(12)?,
                     piece: r.get(13)?,
+                    agent: r.get(14)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -170,6 +183,9 @@ pub struct Injection {
     /// `project` (the brief), `open session`, `index`, `note`, `verify`,
     /// `stop` or `instructions` (the MCP server's).
     pub piece: Option<String>,
+    /// The subagent whose conversation it reached; `None` for the main
+    /// one (#146).
+    pub agent: Option<String>,
 }
 
 /// What became of one given item in a session.
@@ -204,22 +220,40 @@ fn stats_of(
     };
     // Tokens and counts by origin.
     let mut stmt = conn.prepare(
-        "SELECT origin, target_type, target_id, coalesce(tokens, 0), at, signals, title_only
+        "SELECT origin, target_type, target_id, coalesce(tokens, 0), at, signals, title_only,
+                agent
                    FROM injections WHERE session_id = ?1 ORDER BY id",
     )?;
-    let rows = stmt
+    let all = stmt
         .query_map([sid], |r| {
             Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, Option<String>>(5)?,
-                r.get::<_, bool>(6)?,
+                (
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, bool>(6)?,
+                ),
+                r.get::<_, Option<String>>(7)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut agents: BTreeSet<String> = BTreeSet::new();
+    let mut rows = Vec::new();
+    for (row, agent) in all {
+        match agent {
+            Some(a) => {
+                s.subagent_tokens += row.3;
+                if row.0 == "pulled" && row.1 == "item" {
+                    s.subagent_pulls += 1;
+                }
+                agents.insert(a);
+            }
+            None => rows.push(row),
+        }
+    }
     // First time each item reached the session, given vs pulled,
     // and the signals that first brought it.
     let mut given: BTreeMap<i64, String> = BTreeMap::new();
@@ -268,11 +302,13 @@ fn stats_of(
     }
     s.prompts_with_context = prompt_times.len() as i64;
 
-    // Items the session changed (first change), and created.
+    // Items the session changed (first change: by any conversation, and by
+    // the main one), and created.
     let mut changed: BTreeMap<i64, String> = BTreeMap::new();
+    let mut changed_here: BTreeMap<i64, String> = BTreeMap::new();
     let mut created: BTreeSet<i64> = BTreeSet::new();
     let mut stmt = conn.prepare(
-        "SELECT target_id, action, at FROM events
+        "SELECT target_id, action, at, agent FROM events
                   WHERE session_id = ?1 AND target_type = 'item' ORDER BY id",
     )?;
     let rows = stmt
@@ -281,16 +317,26 @@ fn stats_of(
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (id, action, at) in rows {
+    for (id, action, at, agent) in rows {
         let Ok(id) = id.parse::<i64>() else { continue };
         if action == "create" {
             created.insert(id);
         }
+        match agent {
+            Some(a) => {
+                agents.insert(a);
+            }
+            None => {
+                changed_here.entry(id).or_insert_with(|| at.clone());
+            }
+        }
         changed.entry(id).or_insert(at);
     }
+    s.subagents = agents.len() as i64;
 
     s.injected = given.len() as i64;
     for (id, at) in &given {
@@ -314,12 +360,12 @@ fn stats_of(
     }
     let looked_up: BTreeSet<i64> = pulled
         .keys()
-        .chain(changed.keys())
+        .chain(changed_here.keys())
         .copied()
         .filter(|id| !created.contains(id))
         .collect();
     for id in looked_up {
-        let first_use = [pulled.get(&id), changed.get(&id)]
+        let first_use = [pulled.get(&id), changed_here.get(&id)]
             .into_iter()
             .flatten()
             .min()

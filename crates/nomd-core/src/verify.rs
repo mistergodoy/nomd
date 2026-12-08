@@ -360,6 +360,7 @@ impl Store {
             .prepare(
                 "SELECT i.id, i.claimed_by FROM items i JOIN sessions s
                     ON i.claimed_by = 'session-' || s.id
+                    OR i.claimed_by LIKE 'session-' || s.id || '/%'
                  WHERE s.ended_at IS NOT NULL ORDER BY i.id",
             )?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?

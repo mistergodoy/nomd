@@ -97,6 +97,8 @@ Os hooks do Claude Code rodam `nomd hook <evento>`:
 | `Stop` | Se a sessão mudou o banco ou commitou depois do último handoff, pede ao agente que chame `record_session` antes de parar. Uma vez. O Claude Code não dá um turno ao agente antes de um `/clear`, então o handoff precisa estar em dia ao fim de cada turno. |
 | `PreCompact` | Antes de uma compactação (manual ou automática), diz ao resumo quais itens do nomd a conversa tem, com o estado atual de cada um: citá-los pelo número com o que o trabalho precisava, sem reconstruí-los a partir de versões antigas ou das mudanças enviadas depois. O nomd os manda de novo depois da compactação. |
 | `PreToolUse` | Só para as ferramentas MCP do próprio nomd: quando quem chama é um subagente, registra qual. O subagente divide a sessão e o servidor MCP com o agente que o lançou, mas não a conversa; assim cada subagente recebe inteiros os itens que ainda não viu, mesmo que a conversa principal já os tenha. |
+| `SubagentStart` | Dá ao subagente um guia curto do nomd: a conversa dele começa sem o contexto da sessão, ele faz claim do que muda e deixa o handoff para o agente que o lançou. |
+| `SubagentStop` | Libera os claims que o subagente ainda segura. Um subagente faz claim como `session-N/<agente>`, então dois subagentes da mesma sessão não pegam o item um do outro; o `nomd stats` conta os subagentes à parte. |
 | `SessionEnd` | Fecha a sessão com o commit em que ela terminou e libera os claims. Se ela não deixou handoff, o nomd escreve um a partir do rascunho da sessão (abaixo), e um modelo o reescreve a partir da transcrição, em segundo plano. |
 
 Todo hook, menos o `PreToolUse`, também mantém um **rascunho** da sessão: a última mensagem do

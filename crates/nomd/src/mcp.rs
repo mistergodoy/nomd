@@ -144,7 +144,7 @@ impl Nomd {
 
     fn holder(store: &Store) -> String {
         match store.actor().session_id {
-            Some(id) => nomd_core::session_holder(id),
+            Some(id) => nomd_core::conversation_holder(id, store.actor().agent.as_deref()),
             None => "mcp".to_owned(),
         }
     }

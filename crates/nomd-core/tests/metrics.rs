@@ -86,3 +86,40 @@ fn sessions_without_activity_are_left_out() {
     s.start_session(Some("idle")).unwrap();
     assert!(s.session_stats(10).unwrap().is_empty());
 }
+
+/// A subagent gets no context: what it pulls is not a miss of the session,
+/// its tokens stay apart, and its change to an item the main conversation
+/// was given still makes that a hit (the work was handed to it) (#150).
+#[test]
+fn a_subagent_is_counted_apart() {
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let given = s.create_item(NewItem::new(Kind::Task, "given")).unwrap();
+    let mut n = NewItem::new(Kind::Task, "only the subagent reads it");
+    n.priority = 4;
+    let other = s.create_item(n).unwrap();
+    let sid = s.start_session(Some("claude-1")).unwrap();
+    s.context_prompt(&format!("#{given}"), &[], PROMPT_BUDGET, &DEFAULT_COUNTER)
+        .unwrap();
+
+    s.set_agent(Some("agent-1".into()));
+    s.record_text(
+        "start",
+        "guide",
+        Some("SubagentStart"),
+        "a guide",
+        &DEFAULT_COUNTER,
+    )
+    .unwrap();
+    s.record_pull(other, "MCP show", "the item").unwrap();
+    s.set_status(given, Status::InProgress, None).unwrap();
+    s.set_agent(None);
+
+    let st = s.session_stat(sid).unwrap().unwrap();
+    assert_eq!((st.injected, st.hits, st.misses), (1, 1, 0), "{st:?}");
+    assert_eq!((st.subagents, st.subagent_pulls), (1, 1));
+    assert!(st.subagent_tokens > 0);
+    assert_eq!(
+        st.start_tokens, 0,
+        "the subagent's guide is not the session's start"
+    );
+}

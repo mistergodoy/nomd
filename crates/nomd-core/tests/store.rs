@@ -559,3 +559,56 @@ fn due_dates_recur_and_the_start_warns_of_them() {
         .collect();
     assert_eq!(fields, ["due", "due", "every"]);
 }
+
+/// Claims by conversation (#150): two subagents of a session keep off each
+/// other's items; a subagent works under its main conversation's claim;
+/// the main one takes back a claim of its own subagent; the end of a
+/// subagent, or of the session, releases them.
+#[test]
+fn subagents_claim_apart_from_each_other() {
+    use nomd_core::conversation_holder as holder;
+    let mut s = store();
+    let a = task(&mut s, "first");
+    let b = task(&mut s, "second");
+    let sid = s.start_session(Some("cc")).unwrap();
+    let (main, one, two) = (
+        holder(sid, None),
+        holder(sid, Some("agent-1")),
+        holder(sid, Some("agent-2")),
+    );
+    assert_eq!(one, format!("session-{sid}/agent-1"));
+
+    s.claim(a, &one).unwrap();
+    assert!(invalid(s.claim(a, &two)).contains("claimed by"));
+    assert!(invalid(s.release(a, Some(&two))).contains("claimed by"));
+    // The main conversation takes it back.
+    s.claim(a, &main).unwrap();
+    assert_eq!(
+        s.get_item(a).unwrap().claimed_by.as_deref(),
+        Some(main.as_str())
+    );
+    // Its subagents work under it.
+    s.claim(a, &two).unwrap();
+    assert_eq!(
+        s.get_item(a).unwrap().claimed_by.as_deref(),
+        Some(main.as_str())
+    );
+
+    // The end of a subagent releases its claims only.
+    s.claim(b, &one).unwrap();
+    s.end_agent("agent-2").unwrap();
+    assert_eq!(
+        s.get_item(b).unwrap().claimed_by.as_deref(),
+        Some(one.as_str())
+    );
+    s.end_agent("agent-1").unwrap();
+    assert_eq!(s.get_item(b).unwrap().claimed_by, None);
+
+    // The main one releases a subagent's claim; the session's end, all.
+    s.claim(b, &two).unwrap();
+    s.release(b, Some(&main)).unwrap();
+    s.claim(b, &two).unwrap();
+    s.end_session(None).unwrap();
+    assert_eq!(s.get_item(a).unwrap().claimed_by, None);
+    assert_eq!(s.get_item(b).unwrap().claimed_by, None);
+}

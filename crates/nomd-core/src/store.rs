@@ -140,6 +140,15 @@ impl Store {
         self.actor.agent = agent;
     }
 
+    /// A subagent of the actor's session finished: its claims go (#150).
+    pub fn end_agent(&mut self, agent_id: &str) -> Result<()> {
+        let Some(id) = self.actor.session_id else {
+            return Ok(());
+        };
+        let holder = conversation_holder(id, Some(agent_id));
+        self.write(|w| w.release_claims(&holder))
+    }
+
     /// Records that the nomd tool call `tool_use_id` comes from subagent
     /// `agent_id` of the actor's session (the PreToolUse hook, #146).
     pub fn record_agent_call(
@@ -626,21 +635,43 @@ impl Store {
             let cur = get_item(w.conn, id)?;
             match cur.claimed_by.as_deref() {
                 Some(holder) if holder == by => Ok(()),
+                // A subagent works for its session's main conversation: the
+                // main one's claim covers it (#150).
+                Some(holder) if by.split_once('/').is_some_and(|(s, _)| s == holder) => Ok(()),
+                // The main conversation takes back its own subagent's claim.
+                Some(holder) if holder.split_once('/').is_some_and(|(s, _)| s == by) => {
+                    w.conn.execute(
+                        &format!(
+                            "UPDATE items SET claimed_by = ?1, updated_at = {NOW} WHERE id = ?2"
+                        ),
+                        params![by, id],
+                    )?;
+                    w.event(
+                        "item",
+                        &id.to_string(),
+                        "update",
+                        Some("claimed_by"),
+                        Some(holder),
+                        Some(by),
+                    )
+                }
                 Some(holder) => Err(Error::invalid(format!("item {id} is claimed by {holder}"))),
                 None => Err(Error::invalid(format!("item {id} is {}", cur.status))),
             }
         })
     }
 
-    /// Releases a claim. With `by`, only that holder's claim is released.
+    /// Releases a claim. With `by`, only that holder's claim is released
+    /// (or, for a session's main conversation, one of its subagents').
     pub fn release(&mut self, id: i64, by: Option<&str>) -> Result<()> {
         self.write(|w| {
             let cur = get_item(w.conn, id)?;
             let Some(holder) = cur.claimed_by.as_deref() else {
                 return Err(Error::invalid(format!("item {id} is not claimed")));
             };
-            if let Some(by) = by
-                && by.trim() != holder
+            if let Some(by) = by.map(str::trim)
+                && by != holder
+                && holder.split_once('/').is_none_or(|(s, _)| s != by)
             {
                 return Err(Error::invalid(format!(
                     "item {id} is claimed by {holder}, not {by}"
@@ -1020,11 +1051,12 @@ impl Writer<'_> {
         )
     }
 
-    /// Releases every claim held by `holder`.
+    /// Releases every claim held by `holder`, and by its subagents
+    /// (`holder/…`) when it is a session.
     pub(crate) fn release_claims(&self, holder: &str) -> Result<()> {
         let claimed: Vec<i64> = self
             .conn
-            .prepare("SELECT id FROM items WHERE claimed_by = ?1")?
+            .prepare("SELECT id FROM items WHERE claimed_by = ?1 OR claimed_by LIKE ?1 || '/%'")?
             .query_map([holder], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         for item in claimed {
@@ -1287,6 +1319,16 @@ fn check_priority(p: u8) -> Result<()> {
 /// Claim holder name of a session (what the MCP server claims items as).
 pub fn session_holder(session_id: i64) -> String {
     format!("session-{session_id}")
+}
+
+/// Claim holder name of a session's conversation: the session's for the
+/// main one, `session-N/<agent_id>` for a subagent's (#150), so two
+/// subagents of one session keep off each other's items.
+pub fn conversation_holder(session_id: i64, agent: Option<&str>) -> String {
+    match agent {
+        Some(a) => format!("session-{session_id}/{a}"),
+        None => session_holder(session_id),
+    }
 }
 
 fn flag(b: bool) -> &'static str {

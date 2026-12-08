@@ -294,6 +294,7 @@ pub fn pt(en: &str) -> Option<&'static str> {
         "{} lines, {} characters" => "{} linhas, {} caracteres",
         "MCP todo or nomd handoff" => "MCP todo ou nomd handoff",
         "MCP show or nomd show" => "MCP show ou nomd show",
+        "subagent" => "subagente",
         "recorded before nomd kept the exact source" => {
             "gravado antes de o nomd guardar a origem exata"
         }
