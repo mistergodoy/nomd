@@ -867,7 +867,12 @@ fn items(store: &Store, q: &Query) -> Res {
         }
         Some("id") => found.sort_by_key(|i| i.id),
         Some("priority") => found.sort_by(|a, b| {
-            (a.priority, &a.created_at, a.id).cmp(&(b.priority, &b.created_at, b.id))
+            (a.priority, a.kind.rank(), &a.created_at, a.id).cmp(&(
+                b.priority,
+                b.kind.rank(),
+                &b.created_at,
+                b.id,
+            ))
         }),
         _ => {} // search: relevance; otherwise already by priority
     }

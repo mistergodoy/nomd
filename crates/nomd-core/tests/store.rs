@@ -612,3 +612,29 @@ fn subagents_claim_apart_from_each_other() {
     assert_eq!(s.get_item(a).unwrap().claimed_by, None);
     assert_eq!(s.get_item(b).unwrap().claimed_by, None);
 }
+
+/// #178: priority first; inside one, bugs, then debts, then tasks; then
+/// the oldest. A kind never lifts an item over a more urgent priority.
+#[test]
+fn todo_orders_by_priority_then_kind_then_age() {
+    let mut s = store();
+    let mut new = |kind: Kind, title: &str, priority: u8| {
+        let mut n = NewItem::new(kind, title);
+        n.priority = priority;
+        s.create_item(n).unwrap()
+    };
+    let task = new(Kind::Task, "old task", 2);
+    let debt = new(Kind::Debt, "debt", 2);
+    let bug = new(Kind::Bug, "bug", 2);
+    let urgent = new(Kind::Task, "urgent task", 1);
+    let low_bug = new(Kind::Bug, "low bug", 3);
+    assert_eq!(todo_ids(&s), vec![urgent, bug, debt, task, low_bug]);
+    assert_eq!(
+        s.list_items(&ItemFilter::default())
+            .unwrap()
+            .iter()
+            .map(|i| i.id)
+            .collect::<Vec<_>>(),
+        vec![urgent, bug, debt, task, low_bug]
+    );
+}

@@ -98,7 +98,8 @@ enum Command {
     },
     /// The to-do list: what can be done now (no open blocker, no open child).
     ///
-    /// Most urgent first, then oldest. `nomd todo 3` (or `-l 3`) lists only
+    /// Most urgent first (by priority; inside one, bugs, then debts, then
+    /// tasks), then oldest. `nomd todo 3` (or `-l 3`) lists only
     /// the next 3, and a line says how many more there are; the line of
     /// what waits on another item always comes whole.
     ///

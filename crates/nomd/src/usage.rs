@@ -96,8 +96,8 @@ pub const CLI: &[Entry] = &[
         examples: &[
             ex(
                 "nomd todo",
-                "Most urgent first, then oldest; a last line lists what waits on another item.",
-                "Mais urgente primeiro, depois mais antigo; uma última linha lista o que espera outro item.",
+                "Most urgent first (at the same priority bugs, then debts, then tasks), then oldest; a last line lists what waits on another item.",
+                "Mais urgente primeiro (na mesma prioridade, bugs, depois dívidas, depois tasks), depois mais antigo; uma última linha lista o que espera outro item.",
             ),
             ex(
                 "nomd todo 3",

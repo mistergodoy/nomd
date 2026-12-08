@@ -80,6 +80,20 @@ str_enum!(
     }
 );
 
+impl Kind {
+    /// The tiebreak inside one priority (#178): a bug before a debt, a
+    /// debt before a task, then the rest. The SQL of the same order is
+    /// `store::ORDER`.
+    pub fn rank(self) -> u8 {
+        match self {
+            Kind::Bug => 0,
+            Kind::Debt => 1,
+            Kind::Task => 2,
+            Kind::Decision | Kind::Note => 3,
+        }
+    }
+}
+
 impl Status {
     pub fn is_closed(self) -> bool {
         matches!(self, Status::Done | Status::Discarded)

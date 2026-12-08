@@ -36,7 +36,11 @@ pub(crate) const ITEM_COLUMNS: &str = "i.id, i.kind, i.title, i.body, i.status, 
 /// query adds after them.
 pub(crate) const ITEM_COLUMN_COUNT: usize = 19;
 
-const ORDER: &str = "ORDER BY i.priority, i.created_at, i.id";
+/// Most urgent first (#178): by priority; inside one, bugs, then debts,
+/// then tasks, then the rest (`Kind::rank`); then the oldest.
+const ORDER: &str = "ORDER BY i.priority, \
+     CASE i.kind WHEN 'bug' THEN 0 WHEN 'debt' THEN 1 WHEN 'task' THEN 2 ELSE 3 END, \
+     i.created_at, i.id";
 
 /// The brief is read at the start of every session (~700 tokens at most).
 pub const BRIEF_MAX_CHARS: usize = 2000;
