@@ -629,7 +629,14 @@ fn run(cli: Cli) -> Result<()> {
             && !path.is_file()
             && let Some(repo) = git::info(&cwd)
             && let Some(found) = location::find(&cwd)
-            && found.starts_with(&repo.toplevel)
+            // Canonical: on Windows the folder may come as a short 8.3
+            // name (RUNNER~1 on GitHub's runners) and git's toplevel as
+            // the long one.
+            && let (Ok(found_c), Ok(top_c)) = (
+                std::fs::canonicalize(&found),
+                std::fs::canonicalize(&repo.toplevel),
+            )
+            && found_c.starts_with(&top_c)
         {
             bail!(
                 "this project already has a database at {}, made before it was a git \

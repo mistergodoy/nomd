@@ -365,7 +365,11 @@ fn init_after_git_init_keeps_the_one_database() {
             .success()
     );
     let out = run(&["init"]);
-    assert!(!out.status.success());
+    assert!(
+        !out.status.success(),
+        "a second database was made: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("already has a database"), "{err}");
     assert!(!d.join(".git").join("nomd").exists());
