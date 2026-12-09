@@ -267,6 +267,85 @@ pub fn has_own_commits(dir: &Path, branch: &str) -> Option<bool> {
     }))
 }
 
+/// How many of the base's commits [`landed_in`] compares a squash with.
+const SQUASH_SEARCH: usize = 500;
+
+/// Where the work from `start` to `tip` landed in `base` without being
+/// merged (#186), by content, without the network: a commit of the base
+/// whose patch is the branch's whole diff (a squash merge, local or on
+/// GitHub), or, when every commit of the branch has an equivalent in the
+/// base (`git cherry`: a rebase merge or cherry-picks), the base itself.
+/// `None` when the branch has no commit past `start` or nothing matches
+/// exactly; a squash with conflicts resolved differently is not found.
+pub fn landed_in(dir: &Path, start: &str, tip: &str, base: &str) -> Option<String> {
+    let cherry = run(dir, &["cherry", base, tip, start])?;
+    let own: Vec<&str> = cherry.lines().filter(|l| !l.is_empty()).collect();
+    if own.is_empty() {
+        return None;
+    }
+    if own.iter().all(|l| l.starts_with("- ")) {
+        return commit_of(dir, base);
+    }
+    let diff = run_raw(dir, &["diff", "--no-color", "--no-ext-diff", start, tip])?;
+    let wanted = patch_ids(dir, &diff)?.into_iter().next()?.0;
+    let log = run_raw(
+        dir,
+        &[
+            "log",
+            "-p",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-merges",
+            &format!("--max-count={SQUASH_SEARCH}"),
+            &format!("{start}..{base}"),
+        ],
+    )?;
+    patch_ids(dir, &log)?
+        .into_iter()
+        .find(|(id, _)| *id == wanted)
+        .map(|(_, commit)| commit)
+}
+
+/// `git patch-id --stable` of `patches`: (patch id, commit) pairs, the
+/// commit all zeros for a bare diff.
+fn patch_ids(dir: &Path, patches: &str) -> Option<Vec<(String, String)>> {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    if patches.trim().is_empty() {
+        return None;
+    }
+    let mut child = Command::new("git")
+        .args(["patch-id", "--stable"])
+        .current_dir(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    // Written from another thread: a large input would fill the pipe
+    // while git waits for us to read its output.
+    let mut stdin = child.stdin.take()?;
+    let input = patches.to_owned();
+    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+    let out = child.wait_with_output().ok()?;
+    writer.join().ok()?.ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.split_once(' '))
+            .map(|(id, commit)| (id.to_owned(), commit.to_owned()))
+            .collect(),
+    )
+}
+
+/// The best common ancestor of `a` and `b`.
+pub fn merge_base(dir: &Path, a: &str, b: &str) -> Option<String> {
+    run(dir, &["merge-base", a, b]).filter(|c| !c.is_empty())
+}
+
 /// Whether commit `a` is contained in `b`.
 pub fn is_ancestor(dir: &Path, a: &str, b: &str) -> bool {
     Command::new("git")

@@ -63,6 +63,9 @@ pub fn branches(store: &Store, cwd: &Path) -> Result<()> {
                 Verdict::Merged { .. } => {
                     "  → merged in the repository: nomd verify --fix marks it".to_owned()
                 }
+                Verdict::Landed { .. } => {
+                    "  → squash- or rebase-merged: nomd verify --fix marks it".to_owned()
+                }
                 Verdict::Pending => String::new(),
                 Verdict::Renamed { to } => format!("  → renamed to {to}: follows it"),
                 Verdict::Gone { .. } => {

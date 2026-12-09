@@ -435,3 +435,70 @@ fn merging_in_every_way() {
     assert!(active(d, "clash"));
     assert_eq!(pending(d, "3").as_deref(), Some("clash"));
 }
+
+/// #186: a squash merge (local or GitHub's) and a rebase merge leave no
+/// commit of the branch in the base's history. Its work is found there by
+/// content, without the network; what does not match exactly still asks.
+#[test]
+fn squash_and_rebase_merges() {
+    let tmp = repo();
+    let d = tmp.path();
+
+    // Squash, the branch kept: merged by content.
+    git(d, &["switch", "-q", "-c", "squashed"]);
+    ok(d, &["add", "On squashed"]); // #1
+    commit(d, "b.txt");
+    commit(d, "c.txt");
+    git(d, &["switch", "-q", "main"]);
+    commit(d, "unrelated.txt");
+    git(d, &["merge", "-q", "--squash", "squashed"]);
+    git(d, &["commit", "-qm", "squashed (#1)"]);
+    let report = ok(d, &["verify", "--fix"]);
+    assert!(
+        report.contains("squashed's work is in the base by content"),
+        "{report}"
+    );
+    assert_eq!(pending(d, "1"), None);
+
+    // Squash, then the branch deleted (GitHub's "Squash and merge" and
+    // "delete branch"): the last known commit is enough.
+    git(d, &["switch", "-q", "-c", "gone"]);
+    ok(d, &["add", "On gone"]); // #2
+    commit(d, "d.txt");
+    git(d, &["switch", "-q", "main"]);
+    git(d, &["merge", "-q", "--squash", "gone"]);
+    git(d, &["commit", "-qm", "gone (#2)"]);
+    git(d, &["branch", "-q", "-D", "gone"]);
+    let report = ok(d, &["verify", "--fix"]);
+    assert!(report.contains("gone's work is in the base"), "{report}");
+    assert_eq!(pending(d, "2"), None);
+
+    // A rebase merge: each commit again on the base, with new hashes.
+    git(d, &["switch", "-q", "-c", "rebased"]);
+    ok(d, &["add", "On rebased"]); // #3
+    commit(d, "e.txt");
+    commit(d, "f.txt");
+    let tip = git_out(d, &["rev-parse", "HEAD"]);
+    git(d, &["switch", "-q", "main"]);
+    commit(d, "g.txt");
+    git(d, &["cherry-pick", "main..rebased"]);
+    assert!(!git_out(d, &["branch", "--contains", &tip]).contains("main"));
+    let report = ok(d, &["verify", "--fix"]);
+    assert!(report.contains("rebased's work is in the base"), "{report}");
+    assert_eq!(pending(d, "3"), None);
+
+    // A squash whose content differs (a conflict resolved otherwise): no
+    // proof, so the deleted branch is a question.
+    git(d, &["switch", "-q", "-c", "differs"]);
+    ok(d, &["add", "On differs"]); // #4
+    commit(d, "h.txt");
+    git(d, &["switch", "-q", "main"]);
+    git(d, &["merge", "-q", "--squash", "differs"]);
+    std::fs::write(d.join("h.txt"), "changed while merging").unwrap();
+    git(d, &["add", "-A"]);
+    git(d, &["commit", "-qm", "differs, edited"]);
+    git(d, &["branch", "-q", "-D", "differs"]);
+    let report = ok(d, &["verify", "--fix"]);
+    assert!(report.contains("differs is gone"), "{report}");
+    assert_eq!(pending(d, "4").as_deref(), Some("differs"));
+}

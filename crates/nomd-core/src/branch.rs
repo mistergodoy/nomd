@@ -60,6 +60,7 @@
 //! | branch renamed (`git branch -m`), new name merged | `merged`, automatically |
 //! | branch renamed, new name not merged | still pending, under the old name |
 //! | written with a detached HEAD (`detached@<commit>`) | **asks**: keep (`merged`) or revert (`discard`) |
+//! | its work in the base by content (squash or rebase merge, #186) | `merged`, automatically |
 //! | branch gone and not contained in the base | **asks** (it may have been a squash merge, and reverting would undo work that landed) |
 //!
 //! - `branches.start_commit` keeps the worktree's HEAD at the branch's first
@@ -89,6 +90,15 @@
 //!   they were written on): merging resolves both, and discarding the new
 //!   one leaves the old one to discard by its own name. Without a reflog
 //!   (expired or turned off) the old name is gone and verify asks.
+//! - A squash merge (local, or GitHub's "Squash and merge") or a rebase
+//!   merge leaves no commit of the branch in the base's history. Without
+//!   the network, `git::landed_in` looks for its work by content, from
+//!   the branch's tip (or last known commit): every commit of it with an
+//!   equivalent in the base (`git cherry`), or one commit of the base
+//!   (among its last 500 since the branch's start) whose patch id is that
+//!   of the branch's whole diff since `start_commit`. An exact match is
+//!   merged; anything less (a squash whose conflicts changed the diff)
+//!   stays a question.
 //! - The state of the PR on GitHub is not consulted: verify runs at the
 //!   start of every session and must not depend on the network.
 
@@ -181,6 +191,11 @@ pub enum Verdict {
     Merged { commit: String },
     /// The branch exists and is not merged: still pending (maybe an open PR).
     Pending,
+    /// Not in the base's history, but its work is, by content (#186): a
+    /// commit of the base holds the branch's whole diff (a squash merge,
+    /// local or on GitHub), or every commit of it has an equivalent there
+    /// (a rebase merge). Resolved as merged.
+    Landed { commit: String },
     /// The branch was renamed (`git branch -m`, #182): its writes stay
     /// pending under the old name, following the branch it became, which
     /// exists and is not merged.
@@ -807,8 +822,22 @@ impl Store {
                 own && Some(c.as_str()) != b.start_commit.as_deref()
                     && bases.iter().any(|base| git::is_ancestor(dir, c, base))
             });
+            // Not merged by history: maybe by content (#186).
+            let landed = match (merged, known.first()) {
+                (None, Some(tip)) if own => bases.iter().find_map(|base| {
+                    let start = b
+                        .start_commit
+                        .clone()
+                        .or_else(|| git::merge_base(dir, tip, base))?;
+                    git::landed_in(dir, &start, tip, base)
+                }),
+                _ => None,
+            };
             let verdict = match (merged, exists) {
                 (Some(c), _) => Verdict::Merged { commit: c.clone() },
+                (None, _) if landed.is_some() => Verdict::Landed {
+                    commit: landed.unwrap_or_default(),
+                },
                 (None, true) => match renamed {
                     Some(to) => Verdict::Renamed { to },
                     None => Verdict::Pending,

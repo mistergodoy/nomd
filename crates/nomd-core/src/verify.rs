@@ -426,6 +426,20 @@ impl Store {
                             fixed,
                         );
                     }
+                    Verdict::Landed { commit } => {
+                        let fixed = opts.fix && self.merge_branch(&b.name).is_ok();
+                        push(
+                            Severity::Info,
+                            "branches",
+                            format!(
+                                "{}'s work is in the base by content (squash or rebase \
+                                 merge, at {})",
+                                b.name,
+                                &commit[..commit.len().min(10)]
+                            ),
+                            fixed,
+                        );
+                    }
                     Verdict::Pending => {}
                     Verdict::Renamed { to } => push(
                         Severity::Info,
