@@ -238,19 +238,23 @@ pub fn left_commits(dir: &Path, branch: &str) -> Vec<String> {
     out
 }
 
-/// Whether local branch `branch` ever had a commit of its own, by its
-/// reflog (#185): a commit, a merge commit, a cherry-pick, a revert, an
-/// applied patch. `Some(false)` when it only ever moved to commits made
-/// elsewhere (created, fast-forwarded, reset): the base merged into it
-/// as a fast-forward leaves it inside the base without it being merged.
-/// `None` without a reflog.
-pub fn has_own_commits(dir: &Path, branch: &str) -> Option<bool> {
+/// Whether local branch `branch`, between `start` and `tip`, holds a
+/// commit made on it, by its reflog (#185, #187): a commit (amended or
+/// not), a merge commit, a cherry-pick, a revert, an applied patch, or
+/// one a rebase of it rewrote (the reflog's
+/// `rebase (finish): refs/heads/<branch> onto <base>`: the commits from
+/// that base to the new tip). `Some(false)`
+/// when it only moved to commits made elsewhere (the base merged into it
+/// as a fast-forward) or its own were all dropped (a rebase that drops
+/// them, a reset): it is then inside the base without anything of it
+/// having been merged. `None` without a reflog.
+pub fn has_own_commits(dir: &Path, branch: &str, start: &str, tip: &str) -> Option<bool> {
     let log = run(
         dir,
         &[
             "reflog",
             "show",
-            "--format=%gs",
+            "--format=%H%x09%gs",
             &format!("refs/heads/{branch}"),
             "--",
         ],
@@ -258,13 +262,27 @@ pub fn has_own_commits(dir: &Path, branch: &str) -> Option<bool> {
     if log.is_empty() {
         return None;
     }
-    Some(log.lines().any(|l| {
-        l.starts_with("commit")
-            || l.starts_with("cherry-pick")
-            || l.starts_with("revert")
-            || l.starts_with("am")
-            || l.contains("Merge made by")
-    }))
+    let mut own: Vec<String> = Vec::new();
+    for (commit, subject) in log.lines().filter_map(|l| l.split_once('\t')) {
+        if subject.starts_with("commit")
+            || subject.starts_with("cherry-pick")
+            || subject.starts_with("revert")
+            || subject.starts_with("am")
+            || subject.contains("Merge made by")
+        {
+            own.push(commit.to_owned());
+        } else if subject.contains("(finish): refs/heads/")
+            && let Some((_, onto)) = subject.rsplit_once(" onto ")
+            && let Some(list) = run(dir, &["rev-list", &format!("{onto}..{commit}")])
+        {
+            own.extend(list.lines().map(str::to_owned));
+        }
+    }
+    if own.is_empty() {
+        return Some(false);
+    }
+    let range = run(dir, &["rev-list", &format!("{start}..{tip}")])?;
+    Some(range.lines().any(|c| own.iter().any(|o| o == c)))
 }
 
 /// How many of the base's commits [`landed_in`] compares a squash with.

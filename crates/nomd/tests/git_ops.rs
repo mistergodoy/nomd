@@ -502,3 +502,135 @@ fn squash_and_rebase_merges() {
     assert!(report.contains("differs is gone"), "{report}");
     assert_eq!(pending(d, "4").as_deref(), Some("differs"));
 }
+
+/// Runs git with `GIT_SEQUENCE_EDITOR` set to a sed script over the todo
+/// list of an interactive rebase.
+fn git_interactive(dir: &Path, sed: &str, args: &[&str]) {
+    let out = Command::new("git")
+        .args(args)
+        .env("GIT_SEQUENCE_EDITOR", format!("sed -i -e '{sed}'"))
+        .env("GIT_EDITOR", "true")
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// #187: rebases rewrite the branch's commits; the start of tracking and
+/// the sessions' commits are no longer in it. A merge after a simple
+/// rebase, an interactive one (squash, fixup, reword, drop) or --onto is
+/// still recognized; one that drops every commit does not make it
+/// merged; an aborted one changes nothing.
+#[test]
+fn rebasing_a_branch() {
+    let tmp = repo();
+    let d = tmp.path();
+
+    // Simple rebase, then a fast-forward merge.
+    git(d, &["switch", "-q", "-c", "simple"]);
+    ok(d, &["add", "On simple"]); // #1
+    commit(d, "b.txt");
+    git(d, &["switch", "-q", "main"]);
+    commit(d, "c.txt");
+    git(d, &["switch", "-q", "simple"]);
+    git(d, &["rebase", "-q", "main"]);
+    ok(d, &["verify", "--fix"]);
+    assert!(active(d, "simple"), "rebased, not merged");
+    git(d, &["switch", "-q", "main"]);
+    git(d, &["merge", "-q", "--ff-only", "simple"]);
+    ok(d, &["verify", "--fix"]);
+    assert!(!active(d, "simple"));
+    assert_eq!(pending(d, "1"), None);
+
+    // Interactive: squash, fixup, reword, drop, then merged.
+    git(d, &["switch", "-q", "-c", "inter"]);
+    ok(d, &["add", "On inter"]); // #2
+    for f in ["d.txt", "e.txt", "f.txt", "g.txt", "h.txt"] {
+        commit(d, f);
+    }
+    git_interactive(
+        d,
+        "2s/^pick/squash/;3s/^pick/fixup/;4s/^pick/reword/;5s/^pick/drop/",
+        &["rebase", "-q", "-i", "main"],
+    );
+    ok(d, &["verify", "--fix"]);
+    assert!(active(d, "inter"));
+    git(d, &["switch", "-q", "main"]);
+    git(d, &["merge", "-q", "--no-ff", "--no-edit", "inter"]);
+    ok(d, &["verify", "--fix"]);
+    assert!(!active(d, "inter"));
+    assert_eq!(pending(d, "2"), None);
+
+    // --onto: the branch's own commits moved from one base to another.
+    git(d, &["switch", "-q", "-c", "topic"]);
+    commit(d, "i.txt");
+    git(d, &["switch", "-q", "-c", "onto"]);
+    ok(d, &["add", "On onto"]); // #3
+    commit(d, "j.txt");
+    git(d, &["rebase", "-q", "--onto", "main", "topic", "onto"]);
+    ok(d, &["verify", "--fix"]);
+    assert!(active(d, "onto"));
+    git(d, &["switch", "-q", "main"]);
+    git(d, &["merge", "-q", "--ff-only", "onto"]);
+    ok(d, &["verify", "--fix"]);
+    assert!(!active(d, "onto"));
+    assert_eq!(pending(d, "3"), None);
+
+    // The last session ended before the rebase: its commit is no longer
+    // in the branch. Rebased, merged, deleted, with no reflog left: the
+    // old commit's patches are in the base (#186).
+    git(d, &["switch", "-q", "-c", "old"]);
+    hook(d, "session-start", "cc-old");
+    ok(d, &["add", "On old"]); // #4
+    commit(d, "k.txt");
+    hook(d, "session-end", "cc-old");
+    git(d, &["switch", "-q", "main"]);
+    commit(d, "l.txt");
+    git(d, &["switch", "-q", "old"]);
+    git(d, &["rebase", "-q", "main"]);
+    git(d, &["switch", "-q", "main"]);
+    git(d, &["merge", "-q", "--ff-only", "old"]);
+    git(d, &["branch", "-q", "-d", "old"]);
+    git(d, &["reflog", "expire", "--expire=now", "--all"]);
+    let report = ok(d, &["verify", "--fix"]);
+    assert!(report.contains("old's work is in the base"), "{report}");
+    assert_eq!(pending(d, "4"), None);
+
+    // A rebase that drops every commit of the branch leaves it inside
+    // the base, past its start: not merged.
+    git(d, &["switch", "-q", "-c", "dropped"]);
+    ok(d, &["add", "On dropped"]); // #5
+    commit(d, "m.txt");
+    git(d, &["switch", "-q", "main"]);
+    commit(d, "n.txt");
+    git(d, &["switch", "-q", "dropped"]);
+    git_interactive(d, "1s/^pick/drop/", &["rebase", "-q", "-i", "main"]);
+    git(d, &["switch", "-q", "main"]);
+    ok(d, &["verify", "--fix"]);
+    assert!(active(d, "dropped"), "{}", ok(d, &["branch", "ls"]));
+    assert_eq!(pending(d, "5").as_deref(), Some("dropped"));
+
+    // Aborted: nothing changes.
+    git(d, &["switch", "-q", "-c", "aborted"]);
+    ok(d, &["add", "On aborted"]); // #6
+    std::fs::write(d.join("a.txt"), "aborted").unwrap();
+    git(d, &["commit", "-qam", "aborted"]);
+    git(d, &["switch", "-q", "main"]);
+    std::fs::write(d.join("a.txt"), "main again").unwrap();
+    git(d, &["commit", "-qam", "main again"]);
+    git(d, &["switch", "-q", "aborted"]);
+    let rebase = Command::new("git")
+        .args(["rebase", "main"])
+        .current_dir(d)
+        .output()
+        .unwrap();
+    assert!(!rebase.status.success());
+    git(d, &["rebase", "--abort"]);
+    ok(d, &["verify", "--fix"]);
+    assert!(active(d, "aborted"));
+    assert_eq!(pending(d, "6").as_deref(), Some("aborted"));
+}
