@@ -23,6 +23,9 @@
 //! history, append-only by a trigger, the trigger is dropped and created
 //! again around the masking, in one transaction, #177; older backups keep
 //! the values).
+//! In the full run, file references of open items whose file is gone:
+//! one renamed by `git mv`, staged or committed, is moved to the new path
+//! with `--fix`; one removed is only reported (#197).
 //! It fails only if an `error` is left.
 //!
 //! A session ends at `SessionEnd`, which does not run when the desktop app
@@ -140,6 +143,70 @@ impl Store {
     /// worktree now on it (unless that one has a focus of its own);
     /// otherwise it is dropped. A session left open in a worktree removed
     /// (`git worktree remove`, the folder deleted) is ended.
+    fn check_file_refs(
+        &mut self,
+        repo: &Path,
+        fix: bool,
+        push: &mut impl FnMut(Severity, &'static str, String, bool),
+    ) -> Result<()> {
+        let Some(root) = git::info(repo).map(|g| g.toplevel) else {
+            return Ok(());
+        };
+        let refs: Vec<(i64, String)> = self
+            .connection()
+            .prepare(
+                "SELECT r.item_id, r.value FROM refs r JOIN items i ON i.id = r.item_id
+                  WHERE r.kind = 'file' AND i.status NOT IN ('done','discarded')
+                  ORDER BY r.item_id, r.value",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut moved = Vec::new();
+        let mut gone = Vec::new();
+        for (id, path) in refs {
+            if root.join(&path).exists() {
+                continue;
+            }
+            match git::renamed_to(&root, &path).filter(|n| root.join(n).exists()) {
+                Some(new) => {
+                    if fix {
+                        self.move_file_ref(id, &path, &new)?;
+                    }
+                    moved.push(format!("#{id} {path} -> {new}"));
+                }
+                None => gone.push(format!("#{id} {path}")),
+            }
+        }
+        if !moved.is_empty() {
+            push(
+                Severity::Warning,
+                "files",
+                format!(
+                    "file reference(s) to a renamed file: {}{}",
+                    moved.join(", "),
+                    if fix {
+                        ": moved"
+                    } else {
+                        "; nomd verify --fix moves them"
+                    }
+                ),
+                fix,
+            );
+        }
+        if !gone.is_empty() {
+            push(
+                Severity::Info,
+                "files",
+                format!(
+                    "open item(s) name file(s) no longer in the worktree: {}",
+                    gone.join(", ")
+                ),
+                false,
+            );
+        }
+        Ok(())
+    }
+
     fn check_worktrees(
         &mut self,
         repo: &Path,
@@ -522,6 +589,13 @@ impl Store {
         // ---- worktrees gone (#192): moved, removed or deleted by hand.
         if let Some(repo) = repo {
             self.check_worktrees(repo, opts.fix, &mut push)?;
+        }
+
+        // ---- file references to paths gone (#197): a `git mv` is
+        // followed (with --fix), a `git rm` only reported. Full run only:
+        // one git call per missing path.
+        if let (Some(repo), true) = (repo, opts.full) {
+            self.check_file_refs(repo, opts.fix, &mut push)?;
         }
 
         // ---- branches

@@ -853,6 +853,29 @@ impl Store {
         })
     }
 
+    /// Moves a file reference to the file's new path (#197, a rename):
+    /// the new one added, the old one removed, both in the history.
+    pub fn move_file_ref(&mut self, id: i64, from: &str, to: &str) -> Result<()> {
+        self.write(|w| {
+            w.add_ref(id, RefKind::File, to)?;
+            let n = w.conn.execute(
+                "DELETE FROM refs WHERE item_id = ?1 AND kind = 'file' AND value = ?2",
+                params![id, from],
+            )?;
+            if n == 1 {
+                w.event(
+                    "ref",
+                    &format!("{id}:file:{from}"),
+                    "delete",
+                    None,
+                    Some(from),
+                    None,
+                )?;
+            }
+            Ok(())
+        })
+    }
+
     /// Returns whether the tag is new.
     pub fn add_tag(&mut self, id: i64, tag: &str) -> Result<bool> {
         self.write(|w| {

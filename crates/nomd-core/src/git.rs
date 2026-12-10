@@ -112,6 +112,49 @@ pub fn ls_files(dir: &Path) -> Option<Vec<String>> {
     Some(files)
 }
 
+/// Where the file `path` (relative to the root) went by `git mv` (#197):
+/// a rename against HEAD (staged or not), else the latest committed rename
+/// of it, followed while the new name is gone too. `None` when git knows
+/// no rename of it (deleted, or never there).
+pub fn renamed_to(dir: &Path, path: &str) -> Option<String> {
+    let mut path = path.to_owned();
+    let mut found = None;
+    for _ in 0..10 {
+        let pending = run(dir, &["diff", "-M", "--name-status", "HEAD"]);
+        let committed = || {
+            run(
+                dir,
+                &[
+                    "log",
+                    "-M",
+                    "--diff-filter=R",
+                    "--name-status",
+                    "--format=",
+                    "--full-diff",
+                    "--",
+                    &path,
+                ],
+            )
+        };
+        let next = [pending, committed()]
+            .into_iter()
+            .flatten()
+            .find_map(|out| {
+                out.lines().find_map(|l| {
+                    let mut f = l.split('\t');
+                    let (status, old, new) = (f.next()?, f.next()?, f.next()?);
+                    (status.starts_with('R') && old == path).then(|| new.to_owned())
+                })
+            })?;
+        found = Some(next.clone());
+        if dir.join(&next).exists() {
+            break;
+        }
+        path = next;
+    }
+    found
+}
+
 /// Files changed in the worktree (modified, staged or untracked), relative to
 /// its root, with forward slashes. Empty outside git.
 pub fn changed_files(dir: &Path) -> Vec<String> {

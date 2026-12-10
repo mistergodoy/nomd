@@ -1222,3 +1222,55 @@ fn submodules_and_sparse_checkout() {
     assert!(plan.contains("keep/TODO.md"), "{plan}");
     assert!(!plan.contains("away/TODO.md"), "{plan}");
 }
+
+/// #197: files that items name, moved or removed. `git mv` (staged or
+/// committed) is followed by `verify --fix`, which moves the reference;
+/// `git rm` is only reported, for open items. `git clean -fdx` leaves the
+/// database (in .git) and the md archive (in .git/nomd) alone.
+#[test]
+fn moving_and_removing_files_items_name() {
+    let tmp = repo();
+    let d = tmp.path();
+    for f in ["old.rs", "staged.rs", "gone.rs"] {
+        std::fs::write(d.join(f), "x").unwrap();
+    }
+    git(d, &["add", "-A"]);
+    git(d, &["commit", "-qm", "files"]);
+    ok(d, &["add", "Rename the module", "--file", "old.rs"]); // #1
+    ok(d, &["add", "Staged move", "--file", "staged.rs"]); // #2
+    ok(d, &["add", "Dropped", "--file", "gone.rs"]); // #3
+
+    std::fs::create_dir(d.join("src")).unwrap();
+    git(d, &["mv", "old.rs", "src/new.rs"]);
+    git(d, &["commit", "-qm", "move"]);
+    git(d, &["mv", "staged.rs", "moved.rs"]);
+    git(d, &["rm", "-q", "gone.rs"]);
+    git(d, &["commit", "-qm", "rm", "--", "gone.rs"]);
+
+    let report = ok(d, &["verify"]);
+    assert!(report.contains("#1 old.rs -> src/new.rs"), "{report}");
+    assert!(report.contains("#2 staged.rs -> moved.rs"), "{report}");
+    assert!(
+        report.contains("no longer in the worktree: #3 gone.rs"),
+        "{report}"
+    );
+    ok(d, &["verify", "--fix"]);
+    let one = ok(d, &["show", "1", "--full"]);
+    assert!(
+        one.contains("file: src/new.rs") && !one.contains("old.rs"),
+        "{one}"
+    );
+    assert!(ok(d, &["show", "2", "--full"]).contains("file: moved.rs"));
+    assert!(
+        ok(d, &["show", "3", "--full"]).contains("file: gone.rs"),
+        "kept"
+    );
+    let again = ok(d, &["verify"]);
+    assert!(!again.contains("renamed file"), "{again}");
+
+    // git clean -fdx: nothing of nomd is in the worktree.
+    std::fs::write(d.join("junk.tmp"), "x").unwrap();
+    git(d, &["clean", "-q", "-fdx"]);
+    assert!(d.join(".git/nomd/state.db").is_file());
+    assert!(ok(d, &["show", "1"]).contains("Rename the module"));
+}
