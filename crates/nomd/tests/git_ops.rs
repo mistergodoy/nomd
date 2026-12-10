@@ -181,8 +181,8 @@ fn renaming_a_branch_with_pending_writes() {
     );
 }
 
-/// Runs `nomd hook <event>` for Claude Code session `session`.
-fn hook(dir: &Path, event: &str, session: &str) {
+/// Runs `nomd hook <event>` for Claude Code session `session`: its output.
+fn hook(dir: &Path, event: &str, session: &str) -> String {
     use std::io::Write;
     use std::process::Stdio;
     let input = format!(
@@ -213,6 +213,7 @@ fn hook(dir: &Path, event: &str, session: &str) {
         "hook {event}: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    String::from_utf8(out.stdout).unwrap()
 }
 
 /// A commit on the current branch.
@@ -848,4 +849,38 @@ fn resetting_and_restoring() {
         "{handoff}"
     );
     assert!(!handoff.contains("commits:"), "{handoff}");
+}
+
+/// #190: `git commit --amend` after the handoff rewrites the commit it
+/// names: the Stop hook does not ask for the handoff again for that (a new
+/// commit still makes it ask). Commits gone with `git gc` do not break
+/// verify.
+#[test]
+fn amending_the_commit_of_the_handoff() {
+    let tmp = repo();
+    let d = tmp.path();
+    hook(d, "session-start", "cc-a");
+    commit(d, "b.txt");
+    let asks = |d: &Path| hook(d, "stop", "cc-a").contains("record_session");
+    assert!(asks(d), "committed, no handoff yet");
+    ok(d, &["handoff", "--summary", "committed b", "--next", "c"]);
+    assert!(!asks(d), "the handoff names the commit");
+
+    git(d, &["commit", "-q", "--amend", "-m", "b, reworded"]);
+    assert!(!asks(d), "amended: the same commit, rewritten");
+    git(d, &["commit", "-q", "--amend", "--no-edit"]);
+    assert!(!asks(d), "amended twice");
+
+    commit(d, "c.txt");
+    assert!(asks(d), "a new commit");
+    ok(
+        d,
+        &["handoff", "--summary", "committed b and c", "--next", "d"],
+    );
+    hook(d, "session-end", "cc-a");
+
+    // The commits the session saw before the amends are gone after gc.
+    git(d, &["reflog", "expire", "--expire=now", "--all"]);
+    git(d, &["gc", "-q", "--prune=now"]);
+    ok(d, &["verify"]);
 }

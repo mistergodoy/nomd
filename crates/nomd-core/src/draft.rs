@@ -2,6 +2,12 @@
 //! message, the files it changed, the commit) plus what it wrote to the
 //! database. A session that ends without a handoff, or dies, leaves one
 //! made from it, which `nomd summarize-session` may then rewrite.
+//!
+//! The files are what `git status` shows at each hook, so `git restore`
+//! and `git reset` are followed (#189). The Stop hook asks for the handoff
+//! again when HEAD moved past the commit it names; a `git commit --amend`
+//! of that commit rewrites it, and the handoff follows it
+//! (`Store::note_amend`, #190).
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -466,6 +472,23 @@ impl Store {
             ),
             params![prompt, files, head, transcript, id],
         )?;
+        Ok(())
+    }
+
+    /// HEAD is `head`, made by `git commit --amend` from each of `amended`
+    /// in turn (newest first, `git::amended_from`): if the handoff named one
+    /// of them, it names `head` now (#190). The commit was rewritten, not
+    /// added: the Stop hook does not ask for the handoff again for it.
+    pub fn note_amend(&mut self, head: &str, amended: &[String]) -> Result<()> {
+        let Some(id) = self.actor().session_id else {
+            return Ok(());
+        };
+        for old in amended {
+            self.connection().execute(
+                "UPDATE sessions SET handoff_commit = ?1 WHERE id = ?2 AND handoff_commit = ?3",
+                params![head, id, old],
+            )?;
+        }
         Ok(())
     }
 

@@ -238,6 +238,38 @@ pub fn left_commits(dir: &Path, branch: &str) -> Vec<String> {
     out
 }
 
+/// The commits HEAD was rewritten from by `git commit --amend`, newest
+/// first (#190): the run of `commit (amend)` entries at the top of HEAD's
+/// reflog, each one's previous commit. Empty if the last move of HEAD was
+/// not an amend, or without a reflog.
+pub fn amended_from(dir: &Path) -> Vec<String> {
+    let Some(log) = run(
+        dir,
+        &[
+            "reflog",
+            "show",
+            "--format=%H%x09%gs",
+            "-n",
+            "50",
+            "HEAD",
+            "--",
+        ],
+    ) else {
+        return Vec::new();
+    };
+    let entries: Vec<(&str, &str)> = log.lines().filter_map(|l| l.split_once('\t')).collect();
+    let mut out = Vec::new();
+    for (i, (_, subject)) in entries.iter().enumerate() {
+        if !subject.starts_with("commit (amend)") {
+            break;
+        }
+        if let Some((before, _)) = entries.get(i + 1) {
+            out.push((*before).to_owned());
+        }
+    }
+    out
+}
+
 /// Whether local branch `branch`, between `start` and `tip`, holds a
 /// commit made on it, by its reflog (#185, #187): a commit (amended or
 /// not), a merge commit, a cherry-pick, a revert, an applied patch, or

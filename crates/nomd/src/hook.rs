@@ -258,6 +258,9 @@ fn handle(event: Event, db: Option<PathBuf>) -> Result<Option<String>> {
             head: head.as_deref(),
             transcript,
         })?;
+        if let Some(h) = &head {
+            store.note_amend(h, &git::amended_from(&cwd))?;
+        }
         Ok(())
     };
 
