@@ -112,8 +112,11 @@
 //!   (#188); part of it leaves the branch pending. Commits that came into
 //!   the branch by cherry-pick (its reflog) are not its work: a branch
 //!   holding only a fix taken from the base is not merged by it.
-//! - A merge reverted afterwards (`git revert -m 1`) leaves the branch
-//!   merged (#188): the revert is new work on the base, and what the
+//! - A branch reset to the base (`git reset --hard <base>`, #189) is inside
+//!   it past its start, but its reflog shows no commit of its own in that
+//!   range: still pending.
+//! - A merge reverted afterwards (`git revert -m 1`), or the base reset
+//!   to before it (#189), leaves the branch merged (#188): the revert is new work on the base, and what the
 //!   branch recorded (a bug found, a decision, a task done) is not taken
 //!   back. Whoever reverts reopens what needs reopening.
 //! - The state of the PR on GitHub is not consulted: verify runs at the

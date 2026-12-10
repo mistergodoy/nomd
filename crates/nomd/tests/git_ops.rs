@@ -790,3 +790,62 @@ fn writing_on_a_branch_after_it_was_merged() {
     assert!(ok(d, &["show", "2"]).contains("status: discarded"));
     assert!(ok(d, &["show", "1"]).contains("status: open"));
 }
+
+/// #189: resets and restore. A branch reset to the base (past where it
+/// started) is inside the base with nothing of it merged: still pending. A
+/// base reset to before a merge already resolved leaves the branch merged
+/// (as a reverted merge does, #217). The draft handoff follows what `git
+/// status` shows at each hook: a restored file leaves it, a `reset --soft`
+/// brings the commit's files back as changes and the commits go.
+#[test]
+fn resetting_and_restoring() {
+    let tmp = repo();
+    let d = tmp.path();
+
+    // The branch reset --hard to the base, which moved on meanwhile.
+    git(d, &["switch", "-q", "-c", "redo"]);
+    ok(d, &["add", "On redo"]); // #1
+    commit(d, "b.txt");
+    git(d, &["switch", "-q", "main"]);
+    commit(d, "c.txt");
+    git(d, &["switch", "-q", "redo"]);
+    git(d, &["reset", "-q", "--hard", "main"]);
+    git(d, &["switch", "-q", "main"]);
+    ok(d, &["verify", "--fix"]);
+    assert!(active(d, "redo"), "{}", ok(d, &["branch", "ls"]));
+    assert_eq!(pending(d, "1").as_deref(), Some("redo"));
+
+    // The base reset to before a merge already resolved: still merged.
+    git(d, &["switch", "-q", "-c", "kept"]);
+    ok(d, &["add", "On kept"]); // #2
+    commit(d, "d.txt");
+    git(d, &["switch", "-q", "main"]);
+    let before = git_out(d, &["rev-parse", "HEAD"]);
+    git(d, &["merge", "-q", "--no-ff", "--no-edit", "kept"]);
+    ok(d, &["verify", "--fix"]);
+    assert!(!active(d, "kept"));
+    git(d, &["reset", "-q", "--hard", &before]);
+    ok(d, &["verify", "--fix"]);
+    assert!(!active(d, "kept"));
+    assert_eq!(pending(d, "2"), None);
+
+    // The draft: files changed, then restored; a commit undone by
+    // reset --soft.
+    hook(d, "session-start", "cc-r");
+    std::fs::write(d.join("a.txt"), "changed").unwrap();
+    std::fs::write(d.join("scratch.txt"), "x").unwrap();
+    hook(d, "stop", "cc-r");
+    git(d, &["restore", "a.txt"]);
+    std::fs::remove_file(d.join("scratch.txt")).unwrap();
+    commit(d, "e.txt");
+    hook(d, "stop", "cc-r");
+    git(d, &["reset", "-q", "--soft", "HEAD~1"]);
+    hook(d, "session-end", "cc-r");
+    let handoff = ok(d, &["handoff"]);
+    assert!(handoff.contains("e.txt"), "{handoff}");
+    assert!(
+        !handoff.contains("a.txt") && !handoff.contains("scratch.txt"),
+        "{handoff}"
+    );
+    assert!(!handoff.contains("commits:"), "{handoff}");
+}
