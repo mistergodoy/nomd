@@ -634,3 +634,116 @@ fn rebasing_a_branch() {
     assert!(active(d, "aborted"));
     assert_eq!(pending(d, "6").as_deref(), Some("aborted"));
 }
+
+/// #188: commits copied as patches. Cherry-picking only part of a branch
+/// leaves it pending; all of it, by `git am` or by `git apply` and one
+/// commit, is its work in the base by content (#186). A branch whose only
+/// commit was cherry-picked into it from elsewhere has no work of its own
+/// in the base. A merge reverted later (`git revert -m 1`) stays merged:
+/// nomd does not take back what was recorded (decision in #188).
+#[test]
+fn cherry_picks_patches_and_reverted_merges() {
+    let tmp = repo();
+    let d = tmp.path();
+    let patches = tempfile::tempdir().unwrap();
+
+    // Part of the branch cherry-picked into the base: still pending.
+    git(d, &["switch", "-q", "-c", "part"]);
+    ok(d, &["add", "On part"]); // #1
+    commit(d, "b.txt");
+    let first = git_out(d, &["rev-parse", "HEAD"]);
+    commit(d, "c.txt");
+    git(d, &["switch", "-q", "main"]);
+    git(d, &["cherry-pick", &first]);
+    ok(d, &["verify", "--fix"]);
+    assert!(active(d, "part"), "{}", ok(d, &["branch", "ls"]));
+    assert_eq!(pending(d, "1").as_deref(), Some("part"));
+
+    // The whole branch by `git am`: merged by content.
+    git(d, &["switch", "-q", "-c", "mailed"]);
+    ok(d, &["add", "On mailed"]); // #2
+    commit(d, "d.txt");
+    commit(d, "e.txt");
+    git(d, &["switch", "-q", "main"]);
+    commit(d, "unrelated.txt");
+    let out = patches.path().join("mailed");
+    git(
+        d,
+        &[
+            "format-patch",
+            "-q",
+            "-o",
+            out.to_str().unwrap(),
+            "main..mailed",
+        ],
+    );
+    let mut files: Vec<_> = std::fs::read_dir(&out)
+        .unwrap()
+        .map(|e| e.unwrap().path().to_str().unwrap().to_owned())
+        .collect();
+    files.sort();
+    let mut am = vec!["am", "-q"];
+    am.extend(files.iter().map(String::as_str));
+    git(d, &am);
+    let report = ok(d, &["verify", "--fix"]);
+    assert!(report.contains("mailed's work is in the base"), "{report}");
+    assert_eq!(pending(d, "2"), None);
+
+    // The whole branch by `git apply` and one commit: a squash by content.
+    git(d, &["switch", "-q", "-c", "applied"]);
+    ok(d, &["add", "On applied"]); // #3
+    commit(d, "f.txt");
+    commit(d, "g.txt");
+    git(d, &["switch", "-q", "main"]);
+    let diff = patches.path().join("applied.diff");
+    let out = Command::new("git")
+        .args(["diff", "--binary", "main...applied"])
+        .current_dir(d)
+        .output()
+        .unwrap();
+    std::fs::write(&diff, out.stdout).unwrap();
+    git(d, &["apply", diff.to_str().unwrap()]);
+    git(d, &["add", "-A"]);
+    git(d, &["commit", "-qm", "applied by hand"]);
+    let report = ok(d, &["verify", "--fix"]);
+    assert!(report.contains("applied's work is in the base"), "{report}");
+    assert_eq!(pending(d, "3"), None);
+
+    // A fix from the base cherry-picked into a branch with nothing else:
+    // the copy is in the base, but none of the branch's work is.
+    git(d, &["switch", "-q", "-c", "port"]);
+    ok(d, &["add", "On port"]); // #4
+    git(d, &["switch", "-q", "main"]);
+    commit(d, "h0.txt");
+    commit(d, "h.txt");
+    let fix = git_out(d, &["rev-parse", "HEAD"]);
+    git(d, &["switch", "-q", "port"]);
+    git(d, &["cherry-pick", &fix]);
+    git(d, &["switch", "-q", "main"]);
+    let report = ok(d, &["verify", "--fix"]);
+    assert!(active(d, "port"), "{report}");
+    assert_eq!(pending(d, "4").as_deref(), Some("port"));
+    // With work of its own as well, merged as usual.
+    git(d, &["switch", "-q", "port"]);
+    commit(d, "i.txt");
+    git(d, &["switch", "-q", "main"]);
+    git(d, &["merge", "-q", "--no-ff", "--no-edit", "port"]);
+    ok(d, &["verify", "--fix"]);
+    assert!(!active(d, "port"));
+    assert_eq!(pending(d, "4"), None);
+
+    // A merge reverted before verify saw it: merged, and what the branch
+    // recorded (a task done) stays as it was.
+    git(d, &["switch", "-q", "-c", "undone"]);
+    ok(d, &["add", "On undone"]); // #5
+    ok(d, &["status", "5", "done"]);
+    commit(d, "j.txt");
+    git(d, &["switch", "-q", "main"]);
+    git(d, &["merge", "-q", "--no-ff", "--no-edit", "undone"]);
+    git(d, &["revert", "--no-edit", "-m", "1", "HEAD"]);
+    assert!(!d.join("j.txt").exists(), "the code is gone");
+    ok(d, &["verify", "--fix"]);
+    assert!(!active(d, "undone"));
+    assert_eq!(pending(d, "5"), None);
+    assert!(ok(d, &["show", "5"]).contains("status: done"));
+}

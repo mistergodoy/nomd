@@ -295,10 +295,26 @@ const SQUASH_SEARCH: usize = 500;
 /// base (`git cherry`: a rebase merge or cherry-picks), the base itself.
 /// `None` when the branch has no commit past `start` or nothing matches
 /// exactly; a squash with conflicts resolved differently is not found.
-pub fn landed_in(dir: &Path, start: &str, tip: &str, base: &str) -> Option<String> {
+/// Also `None` when every commit past `start` came into local branch
+/// `branch` by cherry-pick, by its reflog (#188): a fix taken from the
+/// base is in the base, but none of the branch's work is.
+pub fn landed_in(
+    dir: &Path,
+    branch: Option<&str>,
+    start: &str,
+    tip: &str,
+    base: &str,
+) -> Option<String> {
     let cherry = run(dir, &["cherry", base, tip, start])?;
     let own: Vec<&str> = cherry.lines().filter(|l| !l.is_empty()).collect();
     if own.is_empty() {
+        return None;
+    }
+    let picked = branch.map(|b| picked_into(dir, b)).unwrap_or_default();
+    if own
+        .iter()
+        .all(|l| l.get(2..).is_some_and(|c| picked.iter().any(|p| p == c)))
+    {
         return None;
     }
     if own.iter().all(|l| l.starts_with("- ")) {
@@ -322,6 +338,27 @@ pub fn landed_in(dir: &Path, start: &str, tip: &str, base: &str) -> Option<Strin
         .into_iter()
         .find(|(id, _)| *id == wanted)
         .map(|(_, commit)| commit)
+}
+
+/// The commits a cherry-pick made on local branch `branch`, by its reflog
+/// (`cherry-pick: …`); empty without one.
+fn picked_into(dir: &Path, branch: &str) -> Vec<String> {
+    run(
+        dir,
+        &[
+            "reflog",
+            "show",
+            "--format=%H%x09%gs",
+            &format!("refs/heads/{branch}"),
+            "--",
+        ],
+    )
+    .unwrap_or_default()
+    .lines()
+    .filter_map(|l| l.split_once('\t'))
+    .filter(|(_, subject)| subject.starts_with("cherry-pick"))
+    .map(|(commit, _)| commit.to_owned())
+    .collect()
 }
 
 /// `git patch-id --stable` of `patches`: (patch id, commit) pairs, the

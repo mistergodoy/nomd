@@ -100,7 +100,15 @@
 //!   (among its last 500 since the branch's start) whose patch id is that
 //!   of the branch's whole diff since `start_commit`. An exact match is
 //!   merged; anything less (a squash whose conflicts changed the diff)
-//!   stays a question.
+//!   stays a question. Cherry-picking or `git am` of every commit of the
+//!   branch, or `git apply` of its whole diff in one commit, is the same
+//!   (#188); part of it leaves the branch pending. Commits that came into
+//!   the branch by cherry-pick (its reflog) are not its work: a branch
+//!   holding only a fix taken from the base is not merged by it.
+//! - A merge reverted afterwards (`git revert -m 1`) leaves the branch
+//!   merged (#188): the revert is new work on the base, and what the
+//!   branch recorded (a bug found, a decision, a task done) is not taken
+//!   back. Whoever reverts reopens what needs reopening.
 //! - The state of the PR on GitHub is not consulted: verify runs at the
 //!   start of every session and must not depend on the network.
 
@@ -837,7 +845,7 @@ impl Store {
                         .start_commit
                         .clone()
                         .or_else(|| git::merge_base(dir, tip, base))?;
-                    git::landed_in(dir, &start, tip, base)
+                    git::landed_in(dir, exists.then_some(ref_name), &start, tip, base)
                 }),
                 _ => None,
             };
