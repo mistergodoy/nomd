@@ -312,6 +312,10 @@ fn handle(event: Event, db: Option<PathBuf>) -> Result<Option<String>> {
             // A key the user pasted goes nowhere from here: not into the
             // database, not to the relevance judge (#169).
             let prompt = nomd_core::secrets::mask(&input.prompt.unwrap_or_default()).into_owned();
+            // HEAD moved while the session was idle: not its commit (#222).
+            if let Some(h) = git::head_commit(&cwd) {
+                store.note_turn_start(&h)?;
+            }
             if automatic(&prompt) {
                 note(&mut store, None)?;
                 return Ok(None);

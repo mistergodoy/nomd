@@ -884,3 +884,42 @@ fn amending_the_commit_of_the_handoff() {
     git(d, &["gc", "-q", "--prune=now"]);
     ok(d, &["verify"]);
 }
+
+/// #222: two sessions in one folder. A commit made while a session is idle
+/// (between its turns) is someone else's: its Stop does not ask for the
+/// handoff again for it. A commit during its own turn still makes it ask.
+#[test]
+fn a_commit_made_while_the_session_is_idle_is_not_its_own() {
+    let tmp = repo();
+    let d = tmp.path();
+    let asks = |d: &Path| hook(d, "stop", "cc-a").contains("record_session");
+    hook(d, "session-start", "cc-a");
+    hook(d, "prompt", "cc-a");
+    commit(d, "a2.txt");
+    assert!(asks(d), "committed, no handoff yet");
+    ok(
+        d,
+        &["handoff", "--summary", "committed a2", "--next", "go on"],
+    );
+    assert!(!asks(d));
+
+    // Another session (or the person) commits between this one's turns.
+    commit(d, "b.txt");
+    hook(d, "prompt", "cc-a");
+    assert!(!asks(d), "not this session's commit");
+
+    // Its own commit, in a turn.
+    hook(d, "prompt", "cc-a");
+    commit(d, "c.txt");
+    assert!(asks(d), "committed during its turn");
+
+    // A session that has not committed yet: an idle-time commit is not
+    // its own either.
+    hook(d, "session-start", "cc-b");
+    let asks_b = |d: &Path| hook(d, "stop", "cc-b").contains("record_session");
+    hook(d, "prompt", "cc-b");
+    assert!(!asks_b(d), "nothing done");
+    commit(d, "e.txt");
+    hook(d, "prompt", "cc-b");
+    assert!(!asks_b(d), "the commit came while it was idle");
+}

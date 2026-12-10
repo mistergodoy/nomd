@@ -7,7 +7,10 @@
 //! and `git reset` are followed (#189). The Stop hook asks for the handoff
 //! again when HEAD moved past the commit it names; a `git commit --amend`
 //! of that commit rewrites it, and the handoff follows it
-//! (`Store::note_amend`, #190).
+//! (`Store::note_amend`, #190). HEAD that moved while the session was
+//! idle, between its turns, was moved by someone else (another session in
+//! the same folder, the person): it is not the session's commit and does
+//! not make the Stop hook ask (`Store::note_turn_start`, #222).
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -489,6 +492,29 @@ impl Store {
                 params![head, id, old],
             )?;
         }
+        Ok(())
+    }
+
+    /// A turn of the session starts (UserPromptSubmit) with HEAD at `head`
+    /// (#222). If HEAD moved since the session's last hook, it moved while
+    /// the session was idle: another session in the same folder, or the
+    /// person, committed. Not the session's work, so a handoff that was up
+    /// to date (or a session that had not committed yet) now counts from
+    /// `head`, and the Stop hook does not ask for the handoff for it. Call
+    /// it before [`Store::note_activity`], which records the new HEAD.
+    pub fn note_turn_start(&mut self, head: &str) -> Result<()> {
+        let Some(id) = self.actor().session_id else {
+            return Ok(());
+        };
+        self.connection().execute(
+            "UPDATE sessions
+                SET handoff_commit = CASE WHEN handoff_commit = commit_hash THEN ?1
+                                          ELSE handoff_commit END,
+                    start_commit = CASE WHEN handoff_commit IS NULL AND start_commit = commit_hash
+                                        THEN ?1 ELSE start_commit END
+              WHERE id = ?2 AND commit_hash IS NOT NULL AND commit_hash <> ?1",
+            params![head, id],
+        )?;
         Ok(())
     }
 
