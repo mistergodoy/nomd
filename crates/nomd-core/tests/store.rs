@@ -1062,7 +1062,8 @@ fn due_dates_are_days_in_the_database() {
 }
 
 /// Migrating to schema 18 moves the decisions and notes closed as done
-/// back to open (they still hold), in the history.
+/// back to open (they still hold), or to discarded when another item
+/// supersedes them (they no longer do), in the history.
 #[test]
 fn migrating_opens_the_knowledge_closed_as_done() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1077,7 +1078,10 @@ fn migrating_opens_the_knowledge_closed_as_done() {
             "INSERT INTO items(id, kind, title, status, closed_at, archived, search_title) VALUES
                (1, 'decision', 'Use X', 'done', '2026-12-01T00:00:00Z', 1, 'use x'),
                (2, 'note', 'Old', 'discarded', '2026-12-01T00:00:00Z', 0, 'old'),
-               (3, 'task', 'Done', 'done', '2026-12-01T00:00:00Z', 0, 'done');",
+               (3, 'task', 'Done', 'done', '2026-12-01T00:00:00Z', 0, 'done'),
+               (4, 'note', 'Measured A', 'done', '2026-12-01T00:00:00Z', 0, 'measured a'),
+               (5, 'decision', 'Do B instead', 'open', NULL, 0, 'do b instead');
+             INSERT INTO links(src_id, dst_id, kind) VALUES (5, 4, 'supersedes');",
         )
         .unwrap();
     }
@@ -1089,6 +1093,12 @@ fn migrating_opens_the_knowledge_closed_as_done() {
     );
     assert_eq!(s.get_item(2).unwrap().status, Status::Discarded);
     assert_eq!(s.get_item(3).unwrap().status, Status::Done);
+    let four = s.get_item(4).unwrap();
+    assert_eq!(
+        (four.status, four.closed_at.as_deref()),
+        (Status::Discarded, Some("2026-12-01T00:00:00Z"))
+    );
+    assert_eq!(s.get_item(5).unwrap().status, Status::Open);
     let fields: Vec<_> = s
         .item_events(1)
         .unwrap()

@@ -54,7 +54,7 @@ END;
 
 -- ---- State consistency (the owner's audit, 10/12/2026). The rules
 -- below were checked against the real database first: nothing in it
--- breaks them but the five decisions and notes moved to open here.
+-- breaks them but the decisions and notes closed as done, moved here.
 -- Like the ones above, they step aside while a branch discard restores.
 
 -- #230: decisions and notes stay open while they hold, so they are not
@@ -106,19 +106,32 @@ WHERE i.kind IN ('task','debt','bug')
       AND c.status NOT IN ('done','discarded'));
 
 -- A decision or note is open while it holds and discarded when it no
--- longer does: never in progress, blocked or done (rule 1). The ones
--- closed as done before still hold: back to open, in the history.
+-- longer does: never in progress, blocked or done (rule 1). Of the ones
+-- left in another status, what another item supersedes no longer holds:
+-- discarded (rule 5 on the past). The rest still holds: back to open.
+-- Both in the history.
+CREATE TEMP TABLE knowledge_fix AS
+SELECT i.id, i.status, i.archived,
+       CASE WHEN EXISTS (SELECT 1 FROM links l
+                          WHERE l.dst_id = i.id AND l.kind = 'supersedes')
+            THEN 'discarded' ELSE 'open' END AS target
+  FROM items i
+ WHERE i.kind IN ('decision','note') AND i.status NOT IN ('open','discarded');
 INSERT INTO events(target_type, target_id, action, field, old_value, new_value)
-SELECT 'item', CAST(id AS TEXT), 'update', 'status', status, 'open'
-  FROM items WHERE kind IN ('decision','note') AND status NOT IN ('open','discarded');
+SELECT 'item', CAST(id AS TEXT), 'update', 'status', status, target FROM knowledge_fix;
 INSERT INTO events(target_type, target_id, action, field, old_value, new_value)
 SELECT 'item', CAST(id AS TEXT), 'update', 'archived', '1', '0'
-  FROM items WHERE kind IN ('decision','note') AND status NOT IN ('open','discarded')
-   AND archived = 1;
+  FROM knowledge_fix WHERE target = 'open' AND archived = 1;
+UPDATE items SET status = 'discarded', blocked_reason = NULL,
+                 closed_at = coalesce(closed_at, strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+                 claimed_by = NULL, claimed_at = NULL,
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
+ WHERE id IN (SELECT id FROM knowledge_fix WHERE target = 'discarded');
 UPDATE items SET status = 'open', blocked_reason = NULL, closed_at = NULL, archived = 0,
                  claimed_by = NULL, claimed_at = NULL,
                  updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
- WHERE kind IN ('decision','note') AND status NOT IN ('open','discarded');
+ WHERE id IN (SELECT id FROM knowledge_fix WHERE target = 'open');
+DROP TABLE knowledge_fix;
 
 CREATE TRIGGER items_knowledge_status BEFORE UPDATE OF status, kind ON items
 WHEN NEW.kind IN ('decision','note') AND NEW.status NOT IN ('open','discarded')
