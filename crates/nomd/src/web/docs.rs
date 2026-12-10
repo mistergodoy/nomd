@@ -560,9 +560,7 @@ mod tests {
              <dd>5 leaves the to-do list until 3 is done.</dd>"
         ));
         // A tool's, as the call.
-        assert!(en.contains(
-            "<code>set_status {&quot;id&quot;: 12, &quot;status&quot;: &quot;done&quot;}</code>"
-        ));
+        assert!(en.contains("<code>start {&quot;id&quot;: 12}</code>"));
         assert!(!en.contains("are in English, as the binary defines them"));
 
         // In Portuguese (#115): the summary and the examples translated,

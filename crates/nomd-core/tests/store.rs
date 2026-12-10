@@ -260,6 +260,54 @@ fn decisions_and_notes_are_not_claimed() {
     }
 }
 
+/// #215: `start` claims and moves to in_progress in one step (the next
+/// to-do item by default); done on work says what was done.
+#[test]
+fn starting_and_finishing_work() {
+    let mut s = store();
+    let low = s
+        .create_item(NewItem {
+            priority: 3,
+            ..NewItem::new(Kind::Task, "Later")
+        })
+        .unwrap();
+    let urgent = s
+        .create_item(NewItem {
+            priority: 0,
+            ..NewItem::new(Kind::Bug, "Now")
+        })
+        .unwrap();
+    assert_eq!(s.start_item(None, "session-1").unwrap(), urgent);
+    let i = s.get_item(urgent).unwrap();
+    assert_eq!(i.status, Status::InProgress);
+    assert_eq!(i.claimed_by.as_deref(), Some("session-1"));
+    // Another holder cannot start it; the same one again is fine.
+    assert!(invalid(s.start_item(Some(urgent), "session-2")).contains("claimed by"));
+    s.start_item(Some(urgent), "session-1").unwrap();
+    // The next one is the other item now.
+    assert_eq!(s.start_item(None, "session-2").unwrap(), low);
+
+    let e = invalid(s.finish_item(urgent, None));
+    assert!(e.contains("needs a summary"), "{e}");
+    invalid(s.finish_item(urgent, Some("  ")));
+    s.finish_item(urgent, Some("Fixed the parser (abc1234, src/parse.rs)"))
+        .unwrap();
+    let i = s.get_item(urgent).unwrap();
+    assert_eq!(i.status, Status::Done);
+    assert_eq!(
+        i.body.as_deref(),
+        Some("Done: Fixed the parser (abc1234, src/parse.rs)")
+    );
+    // A decision closes without one.
+    let d = s
+        .create_item(NewItem::new(Kind::Decision, "Use X"))
+        .unwrap();
+    s.finish_item(d, None).unwrap();
+    // Nothing left to do.
+    s.finish_item(low, Some("Done later")).unwrap();
+    assert!(invalid(s.start_item(None, "session-1")).contains("nothing to do"));
+}
+
 #[test]
 fn claim_is_atomic_across_connections() {
     let dir = tempfile::tempdir().unwrap();

@@ -980,9 +980,10 @@ written: what is recorded comes whole, so keep a handoff to what the next sessio
 - `show` an item for its body and dates (one this conversation already has comes as what \
 changed since; `full` for all of it); add `history` for each change: when, branch, session, \
 and the value before and after.
-- `claim` a task, bug or debt before working on it and move it with `set_status` (`blocked` \
-needs a reason; one item waiting on another is a `blocks` link). Decisions and notes are \
-not claimed.
+- Begin work with `start` (the next to-do item, or one by id): it claims it and moves it to \
+`in_progress` in one step. Close it with `set_status` `done` and a `summary` of what was done \
+(what was fixed or implemented, commits, files). `blocked` needs a reason; one item waiting \
+on another is a `blocks` link. Decisions and notes are not claimed.
 - Record decisions, bugs, debts and notes as items as soon as they come up, tagged with one to \
 three of the project's topics (`list_topics`). Standing instructions are rules (`create_rule`).
 - Never write TODO.md, HANDOFF.md, NOTES.md, CLAUDE.md or similar files.

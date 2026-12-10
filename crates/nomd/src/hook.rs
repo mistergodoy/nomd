@@ -442,7 +442,7 @@ nomd: this project's memory (tasks, bugs, debts, decisions, notes, rules) lives 
 database. Use the nomd MCP tools (without them, the `nomd` CLI). You are a subagent: this \
 conversation starts without the session's nomd context.
 - `show` an item for its body; `search` before creating one: no duplicates.
-- `claim` an item before changing it: another subagent may be working on it.
+- `start` an item (or `claim` it) before changing it: another subagent may be working on it.
 - Record what you find as items (bug, debt, decision, note), tagged with one to three of the \
 project's topics (`list_topics`).
 - Do not call `record_session`: the agent that started you records the session's handoff. \

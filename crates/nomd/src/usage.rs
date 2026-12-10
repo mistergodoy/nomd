@@ -199,6 +199,23 @@ pub const CLI: &[Entry] = &[
                 "Waiting on something outside the tracker: the reason is required.",
                 "Esperando algo de fora: o motivo é obrigatório.",
             ),
+            ex(
+                r#"nomd status 12 done --summary "Fixed the parser (abc1234, src/parse.rs)""#,
+                "Done, saying what was done: required on work inside an agent's session.",
+                "Pronto, dizendo o que foi feito: obrigatório em trabalho na sessão de um agente.",
+            ),
+        ],
+    },
+    Entry {
+        name: "start",
+        pt: "Começa o trabalho: o item dado ou o próximo da lista A Fazer, com claim e in_progress",
+        examples: &[
+            ex(
+                "nomd start",
+                "The next to-do item no other session holds.",
+                "O próximo item da lista A Fazer que nenhuma outra sessão segura.",
+            ),
+            ex("nomd start 12", "Item 12.", "O item 12."),
         ],
     },
     Entry {
@@ -685,9 +702,13 @@ pub const MCP: &[Entry] = &[
     },
     Entry {
         name: "set_status",
-        pt: "Move um item para open, in_progress, blocked (com motivo), done ou discarded",
+        pt: "Move um item para open, in_progress, blocked (com motivo), done (com resumo) ou discarded",
         examples: &[
-            ex(r#"{"id": 12, "status": "done"}"#, "Finished.", "Terminado."),
+            ex(
+                r#"{"id": 12, "status": "done", "summary": "Fixed the parser (abc1234, src/parse.rs)"}"#,
+                "Finished, with what was done: required on a task, bug or debt.",
+                "Terminado, com o que foi feito: obrigatório em task, bug ou dívida.",
+            ),
             ex(
                 r#"{"id": 12, "status": "blocked", "reason": "the vendor's API key"}"#,
                 "Waiting on something outside; another item is a blocks link instead.",
@@ -703,6 +724,18 @@ pub const MCP: &[Entry] = &[
             "5 leaves the to-do list until 3 is done.",
             "O 5 sai da lista A Fazer até o 3 terminar.",
         )],
+    },
+    Entry {
+        name: "start",
+        pt: "Começa o trabalho: o item dado ou o próximo da lista A Fazer, com claim e in_progress",
+        examples: &[
+            ex(
+                "{}",
+                "The next to-do item, claimed and in progress, shown whole.",
+                "O próximo item da lista A Fazer, com claim e em andamento, mostrado inteiro.",
+            ),
+            ex(r#"{"id": 12}"#, "Item 12.", "O item 12."),
+        ],
     },
     Entry {
         name: "claim",

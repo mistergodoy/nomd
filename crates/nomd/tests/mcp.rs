@@ -186,6 +186,7 @@ fn full_agent_flow_over_stdio() {
             "set_rule_active",
             "set_status",
             "show",
+            "start",
             "todo",
             "update_item",
             "update_topic"
@@ -244,6 +245,29 @@ fn full_agent_flow_over_stdio() {
         "{resp}"
     );
     c.ok("set_status", json!({"id": 3, "status": "discarded"}));
+
+    // start (#215): the item given, claimed and in progress, shown whole;
+    // done on work needs a summary, which ends up in the body.
+    let id = c.ok("create_item", json!({"title": "Short job"}));
+    let id: i64 = id.trim_start_matches("created #").trim().parse().unwrap();
+    let started = c.ok("start", json!({"id": id}));
+    assert!(
+        started.starts_with(&format!("#{id} -> in_progress, claimed by session-1")),
+        "{started}"
+    );
+    assert!(started.contains("Short job"), "{started}");
+    assert!(
+        c.refused("set_status", json!({"id": id, "status": "done"}))
+            .contains("needs a summary")
+    );
+    c.ok(
+        "set_status",
+        json!({"id": id, "status": "done", "summary": "Did it (abc1234)"}),
+    );
+    assert!(
+        c.ok("show", json!({"id": id, "full": true}))
+            .contains("Done: Did it (abc1234)")
+    );
 
     // Claims carry the session.
     let claimed = c.ok("claim", json!({"id": 1}));

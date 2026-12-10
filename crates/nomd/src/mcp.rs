@@ -315,6 +315,18 @@ pub struct SetStatus {
     /// tracker. Blocking by another item is a `blocks` link instead.
     #[serde(default)]
     reason: Option<String>,
+    /// Required for done on a task, bug or debt (and only with done): what
+    /// was done, fixed or implemented, with commits and files. Added to the
+    /// item's body under a `Done:` line.
+    #[serde(default)]
+    summary: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct Start {
+    /// The item to start; default: the first of the to-do list.
+    #[serde(default, deserialize_with = "flex::opt_id")]
+    id: Option<i64>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -616,12 +628,21 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Move an item to open, in_progress, blocked (with reason), done or discarded. in_progress on an item no one holds also claims it for this session, with what claim brings. Refused on an item another session holds: its status is that session's."
+        description = "Move an item to open, in_progress, blocked (with reason), done (with a summary of what was done, required on a task, bug or debt) or discarded. in_progress on an item no one holds also claims it for this session, with what claim brings. Refused on an item another session holds: its status is that session's."
     )]
     fn set_status(&self, Parameters(p): Parameters<SetStatus>) -> ToolResult {
         let status = parse::<Status>(&p.status)?;
         self.with(true, |s| {
-            s.set_status(p.id, status, p.reason.as_deref())?;
+            // Done says what was done (#215): required on work items.
+            if status == Status::Done && p.reason.is_none() {
+                s.finish_item(p.id, p.summary.as_deref())?;
+            } else if p.summary.is_some() {
+                return Err(nomd_core::Error::Invalid(
+                    "a summary is only accepted with status done".into(),
+                ));
+            } else {
+                s.set_status(p.id, status, p.reason.as_deref())?;
+            }
             let done = format!("#{} -> {status}", p.id);
             // Starting work on a free item claims it, with what a claim
             // brings (#175): work need not go through claim.
@@ -653,6 +674,25 @@ impl Nomd {
             self.with(true, |s| s.link(p.src, kind, p.dst))?;
             Ok(format!("#{} {kind} #{}", p.src, p.dst))
         }
+    }
+
+    #[tool(
+        description = "Start work: the item given, or the first of the to-do list (the next one). Claims it for this session and moves it to in_progress in one step, then shows it whole with the decisions and notes related to it. Fails if another session holds it."
+    )]
+    fn start(&self, Parameters(p): Parameters<Start>) -> ToolResult {
+        self.with(true, |s| {
+            let holder = Self::holder(s);
+            let id = s.start_item(p.id, &holder)?;
+            let mark = s.event_mark()?;
+            let text = s.show_text(id, render::History::from_flags(false, false), true)?;
+            s.record_pull_seen(id, "MCP start", &text, mark)?;
+            let related = Self::related(s, id, "MCP start");
+            Ok(
+                format!("#{id} -> in_progress, claimed by {holder}\n\n{text}\n{related}")
+                    .trim_end()
+                    .to_owned(),
+            )
+        })
     }
 
     #[tool(

@@ -753,6 +753,64 @@ impl Store {
         })
     }
 
+    /// Starts work on an item (#215): `id`, or the first of the to-do
+    /// list (the worktree's focus applies) that no other holder has. Claims it for `by` and moves it
+    /// to in_progress. Returns its id.
+    pub fn start_item(&mut self, id: Option<i64>, by: &str) -> Result<i64> {
+        let id = match id {
+            Some(id) => id,
+            None => self
+                .todo_view(&[], false, false)?
+                .items
+                .iter()
+                // What another conversation holds is its work.
+                .find(|i| i.claimed_by.as_deref().is_none_or(|h| h == by))
+                .map(|i| i.id)
+                .ok_or_else(|| {
+                    Error::invalid(
+                        "nothing to do: the to-do list is empty, or other sessions hold \
+                         what is in it",
+                    )
+                })?,
+        };
+        self.claim(id, by)?;
+        if self.get_item(id)?.status != Status::InProgress {
+            self.set_status(id, Status::InProgress, None)?;
+        }
+        Ok(id)
+    }
+
+    /// Closes an item as done with what was done (#215): `summary` (what
+    /// was implemented or fixed, commits, files) is added to the body under
+    /// a `Done:` line, so the item says how it ended. Required on a task,
+    /// bug or debt; a decision or note may close without one.
+    pub fn finish_item(&mut self, id: i64, summary: Option<&str>) -> Result<()> {
+        let summary = clean_opt(summary);
+        let Some(summary) = summary else {
+            if matches!(self.get_item(id)?.kind, Kind::Task | Kind::Bug | Kind::Debt) {
+                return Err(Error::invalid(
+                    "done on a task, bug or debt needs a summary: what was done, fixed or \
+                     implemented, with commits and files",
+                ));
+            }
+            return self.set_status(id, Status::Done, None);
+        };
+        secrets::refuse("the summary", summary)?;
+        self.set_status(id, Status::Done, None)?;
+        let body = match self.get_item(id)?.body {
+            Some(b) if !b.trim().is_empty() => format!("{}\n\nDone: {summary}", b.trim_end()),
+            _ => format!("Done: {summary}"),
+        };
+        self.update_item(
+            id,
+            ItemPatch {
+                body: Some(Some(body)),
+                ..ItemPatch::default()
+            },
+        )?;
+        Ok(())
+    }
+
     /// Releases a claim. With `by`, only that holder's claim is released
     /// (or, for a session's main conversation, one of its subagents').
     pub fn release(&mut self, id: i64, by: Option<&str>) -> Result<()> {

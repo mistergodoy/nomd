@@ -196,7 +196,15 @@ enum Command {
         /// Required for `blocked`: what the item is waiting on.
         #[arg(long)]
         reason: Option<String>,
+        /// With `done`: what was done, fixed or implemented (commits,
+        /// files), added to the body. Required on a task, bug or debt
+        /// inside an agent's session.
+        #[arg(long)]
+        summary: Option<String>,
     },
+    /// Start work: the item given, or the first of the to-do list. Claims
+    /// it and moves it to in_progress, then shows it.
+    Start { id: Option<i64> },
     /// Link two items: `nomd link 3 blocks 5`.
     Link { src: i64, kind: LinkKind, dst: i64 },
     /// Remove a link: `nomd unlink 3 blocks 5`.
@@ -513,7 +521,21 @@ fn parse_distinct(s: &str) -> Result<(String, String), String> {
         .ok_or_else(|| format!("expected topic=reason, got {s:?}"))
 }
 
+/// Stack for the command's thread. `run` is one match over every command,
+/// and a debug build gives it a frame near the 1 MiB main thread of
+/// Windows: adding a command overflowed it (#215).
+const STACK: usize = 8 * 1024 * 1024;
+
 fn main() -> ExitCode {
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(main_on_big_stack)
+        .expect("the command's thread")
+        .join()
+        .unwrap_or(ExitCode::FAILURE)
+}
+
+fn main_on_big_stack() -> ExitCode {
     // The derive's parser, with each command's examples in its --help.
     let cli = Cli::from_arg_matches(&usage::with_examples(Cli::command()).get_matches())
         .unwrap_or_else(|e| e.exit());
@@ -531,6 +553,22 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `nomd start` (#215): claims the item and moves it to in_progress, then
+/// shows it. Out of `run`, whose frame is already large.
+fn start(store: &mut Store, id: Option<i64>) -> Result<()> {
+    let holder = match store.actor().session_id {
+        Some(sid) => nomd_core::conversation_holder(sid, store.actor().agent.as_deref()),
+        None => "cli".to_owned(),
+    };
+    let id = store.start_item(id, &holder)?;
+    println!("#{id} -> in_progress, claimed by {holder}\n");
+    let mark = store.event_mark()?;
+    let text = store.show_text(id, render::History::from_flags(false, false), true)?;
+    print!("{text}");
+    store.record_pull_seen(id, "nomd start", &text, mark)?;
+    Ok(())
 }
 
 /// Claude Code puts its session id in the environment of the commands its
@@ -885,10 +923,27 @@ fn run(cli: Cli) -> Result<()> {
                 println!("#{id}: nothing changed");
             }
         }
-        Command::Status { id, status, reason } => {
-            store.set_status(id, status, reason.as_deref())?;
+        Command::Status {
+            id,
+            status,
+            reason,
+            summary,
+        } => {
+            // An agent says what was done (#215); a person may close
+            // without it.
+            if status == Status::Done
+                && reason.is_none()
+                && (summary.is_some() || store.actor().session_id.is_some())
+            {
+                store.finish_item(id, summary.as_deref())?;
+            } else if summary.is_some() {
+                anyhow::bail!("--summary is only accepted with done");
+            } else {
+                store.set_status(id, status, reason.as_deref())?;
+            }
             println!("#{id} -> {status}");
         }
+        Command::Start { id } => start(&mut store, id)?,
         Command::Link { src, kind, dst } => {
             store.link(src, kind, dst)?;
             println!("#{src} {kind} #{dst}");
