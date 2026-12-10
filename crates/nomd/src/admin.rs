@@ -318,11 +318,13 @@ pub fn stats(store: &Store, limit: usize, baseline: &[PathBuf]) -> Result<()> {
         println!("(no sessions with context yet)");
     } else {
         println!(
-            "{:>7}  {:<16}  {:>6} {:>6}  {:>7}  {:>5} {:>4} {:>4} {:>5} {:>4}",
+            "{:>7}  {:<16}  {:>6} {:>6} {:>6} {:>5}  {:>7}  {:>5} {:>4} {:>4} {:>5} {:>4}",
             "session",
             "started",
             "start",
             "prompt",
+            "pulled",
+            "other",
             "prompts",
             "items",
             "hit",
@@ -332,11 +334,13 @@ pub fn stats(store: &Store, limit: usize, baseline: &[PathBuf]) -> Result<()> {
         );
         for s in &sessions {
             println!(
-                "{:>7}  {:<16}  {:>6} {:>6}  {:>7}  {:>5} {:>4} {:>4} {:>5} {:>4}",
+                "{:>7}  {:<16}  {:>6} {:>6} {:>6} {:>5}  {:>7}  {:>5} {:>4} {:>4} {:>5} {:>4}",
                 s.session_id,
                 render::time(&s.started_at),
                 s.start_tokens,
                 s.prompt_tokens,
+                s.pulled_tokens,
+                s.other_tokens,
                 s.prompts_with_context,
                 s.injected,
                 s.hits,
@@ -364,7 +368,7 @@ pub fn stats(store: &Store, limit: usize, baseline: &[PathBuf]) -> Result<()> {
             }
         };
         println!(
-            "\n{} session(s): ~{:.0} tokens injected per session; of {injected} items given, \
+            "\n{} session(s): ~{:.0} tokens of context per session; of {injected} items given, \
              {} changed ({}), {} read ({}), {} noise ({}); {misses} looked up without being given",
             sessions.len(),
             sum(|s| s.tokens()) as f64 / n,

@@ -11,7 +11,7 @@
 //! | `/items?kind=…` | decisions, debts, notes… | the list filtered by kind |
 //! | `/item/N` | — | the whole item and its event history (newest first; reverted ones struck through) |
 //! | `/topics` | — | topics with description, aliases and counts by status |
-//! | `/sessions` | `nomd stats` | every session that got context or wrote, newest first: tokens at start and by messages, items given and what became of them (hit, read, noise, miss), handoff by the agent or automatic |
+//! | `/sessions` | `nomd stats` | every session that got context or wrote, newest first: tokens at start, by messages, pulled by the agent and from the Stop hook and compactions (their sum is the history's, #212), items given and what became of them (hit, read, noise, miss), handoff by the agent or automatic |
 //! | `/session/N` | — | the session's handoff (or draft, if open), its numbers by signal, and the context history: everything nomd put into the conversation, in order (the guide, headings, notes, the Stop request and the MCP instructions included, #103), with what brought it (`SessionStart` and its source, `UserPromptSubmit` under the message, or `MCP show`, `nomd show`, `MCP todo`, `nomd handoff`), signals, score, tokens and outcome, and where a compaction started a new context window |
 //! | `/docs` | `nomd --help` | every command (CLI and MCP tools), each with a summary and, opened, its details: read from the binary's own definitions, see [`docs`] |
 //! | `/files/<name>` | — | an image attached to an item (`nomd attach`, see `nomd_core::images`); 404 for any name no item has |
@@ -1299,6 +1299,8 @@ fn sessions(store: &Store, q: &Query) -> Res {
         ("Handoff", false),
         ("Start tokens", true),
         ("Message tokens", true),
+        ("Pulled tokens", true),
+        ("Other tokens", true),
         ("Messages", true),
         ("Items", true),
         ("Hit", true),
@@ -1323,12 +1325,15 @@ fn sessions(store: &Store, q: &Query) -> Res {
              <td class=\"when\">{ended}</td><td>{2}</td><td>{handoff}</td>\
              <td class=\"num\">{3}</td><td class=\"num\">{4}</td><td class=\"num\">{5}</td>\
              <td class=\"num\">{6}</td><td class=\"num\">{7}</td><td class=\"num\">{8}</td>\
-             <td class=\"num\">{9}</td><td class=\"num\">{10}</td></tr>",
+             <td class=\"num\">{9}</td><td class=\"num\">{10}</td>\
+             <td class=\"num\">{11}</td><td class=\"num\">{12}</td></tr>",
             st.session_id,
             esc(&render::time(&st.started_at)),
             esc(st.branch.as_deref().unwrap_or("")),
             st.start_tokens,
             st.prompt_tokens,
+            st.pulled_tokens,
+            st.other_tokens,
             st.prompts_with_context,
             st.injected,
             st.hits,
@@ -1378,15 +1383,25 @@ fn session(store: &Store, id: i64) -> Res {
          <dt>{}</dt><dd>{}</dd><dt>{}</dt><dd>{}</dd><dt>{}</dt><dd>{}</dd></dl>",
         t("Numbers"),
         t("Context"),
-        tf(
-            "~{} tokens: {} at start, {} over {} message(s)",
-            &[
-                &st.tokens(),
-                &st.start_tokens,
-                &st.prompt_tokens,
-                &st.prompts_with_context
-            ]
-        ),
+        {
+            // The sum of the history's lines (#212), subagents' included.
+            let mut line = tf(
+                "~{} tokens: {} at start, {} over {} message(s), {} pulled by the agent, {} \
+                 from the Stop hook and compactions",
+                &[
+                    &(st.tokens() + st.subagent_tokens),
+                    &st.start_tokens,
+                    &st.prompt_tokens,
+                    &st.prompts_with_context,
+                    &st.pulled_tokens,
+                    &st.other_tokens,
+                ],
+            );
+            if st.subagent_tokens > 0 {
+                line.push_str(&tf("; {} to subagents", &[&st.subagent_tokens]));
+            }
+            line
+        },
         t("Items given"),
         tf(
             "{}: {} hit, {} read, {} noise",

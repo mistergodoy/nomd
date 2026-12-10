@@ -233,6 +233,8 @@ pub fn pt(en: &str) -> Option<&'static str> {
         "Ended" => "Fim",
         "Start tokens" => "Tokens no início",
         "Message tokens" => "Tokens nas mensagens",
+        "Pulled tokens" => "Tokens pedidos",
+        "Other tokens" => "Outros tokens",
         "Messages" => "Mensagens",
         "Hit" => "Acerto",
         "Read" => "Lido",
@@ -240,9 +242,11 @@ pub fn pt(en: &str) -> Option<&'static str> {
         "Miss" => "Falta",
         "Numbers" => "Números",
         "Context" => "Contexto",
-        "~{} tokens: {} at start, {} over {} message(s)" => {
-            "~{} tokens: {} no início, {} em {} mensagem(ns)"
+        "~{} tokens: {} at start, {} over {} message(s), {} pulled by the agent, {} from the Stop hook and compactions" => {
+            "~{} tokens: {} no início, {} em {} mensagem(ns), {} pedidos pelo agente, {} do hook \
+             Stop e das compactações"
         }
+        "; {} to subagents" => "; {} para subagentes",
         "Items given" => "Itens entregues",
         "{}: {} hit, {} read, {} noise" => "{}: {} acerto(s), {} lido(s), {} ruído",
         "Missed" => "Faltas",
@@ -523,6 +527,8 @@ mod tests {
             "Ended",
             "Start tokens",
             "Message tokens",
+            "Pulled tokens",
+            "Other tokens",
             "Messages",
             "Miss",
             "Work to do.",

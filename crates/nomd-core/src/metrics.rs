@@ -25,6 +25,12 @@
 //! what a subagent pulled or changed is neither a read nor a miss, since a
 //! subagent gets no context to miss. Their share is counted apart
 //! (`subagents`, `subagent_tokens`, `subagent_pulls`).
+//!
+//! Tokens (#212): the total is every entry of the main conversation, what
+//! the agent pulled (`show`, `todo`, `claim`) and the Stop and compaction
+//! pieces included, so it is the sum of the context history's lines. An
+//! entry recorded without tokens (pulls before #212) counts what its kept
+//! text weighs ([`entry_tokens`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -50,6 +56,10 @@ pub struct SessionStats {
     /// Tokens injected at start and by prompts (rules, handoff, items).
     pub start_tokens: i64,
     pub prompt_tokens: i64,
+    /// Tokens of what the agent pulled (`show`, `todo`, `claim`…).
+    pub pulled_tokens: i64,
+    /// Tokens of the Stop hook's requests and of compactions.
+    pub other_tokens: i64,
     pub prompts_with_context: i64,
     pub rules: i64,
     /// Distinct items injected.
@@ -72,8 +82,10 @@ pub struct SessionStats {
 }
 
 impl SessionStats {
+    /// Every token that reached the main conversation: the sum of its
+    /// lines in the context history.
     pub fn tokens(&self) -> i64 {
-        self.start_tokens + self.prompt_tokens
+        self.start_tokens + self.prompt_tokens + self.pulled_tokens + self.other_tokens
     }
 }
 
@@ -127,7 +139,7 @@ impl Store {
                     target_type: r.get(2)?,
                     target_id: r.get(3)?,
                     score: r.get(4)?,
-                    tokens: r.get(5)?,
+                    tokens: entry_tokens(r.get(5)?, r.get::<_, Option<String>>(11)?.as_deref()),
                     at: r.get(6)?,
                     epoch: r.get(7)?,
                     signals: r
@@ -147,6 +159,17 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
+}
+
+/// The tokens of an entry: as recorded, or, for one recorded without them
+/// (pulls before #212), what its kept text weighs. `None` when neither is
+/// known.
+pub fn entry_tokens(tokens: Option<i64>, text: Option<&str>) -> Option<i64> {
+    use crate::context::{DEFAULT_COUNTER, TokenCounter};
+    tokens.or_else(|| {
+        text.filter(|t| !t.trim().is_empty())
+            .map(|t| DEFAULT_COUNTER.tokens(t) as i64)
+    })
 }
 
 /// One entry of `injections`.
@@ -220,9 +243,8 @@ fn stats_of(
     };
     // Tokens and counts by origin.
     let mut stmt = conn.prepare(
-        "SELECT origin, target_type, target_id, coalesce(tokens, 0), at, signals, title_only,
-                agent
-                   FROM injections WHERE session_id = ?1 ORDER BY id",
+        "SELECT origin, target_type, target_id, tokens, at, signals, title_only, agent, text
+           FROM injections WHERE session_id = ?1 ORDER BY id",
     )?;
     let all = stmt
         .query_map([sid], |r| {
@@ -231,7 +253,7 @@ fn stats_of(
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, i64>(2)?,
-                    r.get::<_, i64>(3)?,
+                    entry_tokens(r.get(3)?, r.get::<_, Option<String>>(8)?.as_deref()).unwrap_or(0),
                     r.get::<_, String>(4)?,
                     r.get::<_, Option<String>>(5)?,
                     r.get::<_, bool>(6)?,
@@ -269,7 +291,8 @@ fn stats_of(
                 s.prompt_tokens += tokens;
                 prompt_times.insert(at.clone());
             }
-            _ => {}
+            "pulled" => s.pulled_tokens += tokens,
+            _ => s.other_tokens += tokens,
         }
         if kind == "rule" && origin != "pulled" && !title_only {
             s.rules += 1;

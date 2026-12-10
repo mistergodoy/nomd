@@ -2087,18 +2087,20 @@ impl Store {
         mark: i64,
     ) -> Result<()> {
         if let Some(sid) = self.actor.session_id {
+            let text = secrets::mask(text.trim_end());
             self.conn.execute(
                 "INSERT INTO injections(session_id, origin, target_type, target_id, epoch, via, text,
-                                        seen_event, agent)
+                                        seen_event, agent, tokens)
                  VALUES (?1, 'pulled', 'item', ?2,
-                         (SELECT context_epoch FROM sessions WHERE id = ?1), ?3, ?4, ?5, ?6)",
+                         (SELECT context_epoch FROM sessions WHERE id = ?1), ?3, ?4, ?5, ?6, ?7)",
                 params![
                     sid,
                     item_id,
                     via,
-                    secrets::mask(text.trim_end()),
+                    text,
                     mark,
-                    self.actor.agent
+                    self.actor.agent,
+                    crate::metrics::entry_tokens(None, Some(text.as_ref()))
                 ],
             )?;
         }
@@ -2126,17 +2128,19 @@ impl Store {
                 let text = self
                     .get_session(*id)?
                     .map(|s| crate::render::handoff(&s).trim_end().to_owned());
+                let text = secrets::mask_opt(text.as_deref());
                 self.conn.execute(
                     "INSERT INTO injections(session_id, origin, target_type, target_id, epoch, via, text,
-                                            agent)
+                                            agent, tokens)
                      VALUES (?1, 'pulled', 'session', ?2,
-                             (SELECT context_epoch FROM sessions WHERE id = ?1), ?3, ?4, ?5)",
+                             (SELECT context_epoch FROM sessions WHERE id = ?1), ?3, ?4, ?5, ?6)",
                     params![
                         sid,
                         id,
                         via,
-                        secrets::mask_opt(text.as_deref()),
-                        self.actor.agent
+                        text,
+                        self.actor.agent,
+                        crate::metrics::entry_tokens(None, text.as_deref())
                     ],
                 )?;
             }

@@ -123,3 +123,53 @@ fn a_subagent_is_counted_apart() {
         "the subagent's guide is not the session's start"
     );
 }
+
+/// #212: every line of the context history has tokens (pulls of `show`
+/// and `todo` included, and old pulls recorded without them, by their kept
+/// text), and the session's total is the sum of its lines.
+#[test]
+fn the_total_is_the_sum_of_the_history_lines() {
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let id = s.create_item(NewItem::new(Kind::Task, "given")).unwrap();
+    let sid = s.start_session(Some("claude-1")).unwrap();
+    s.context_start(START_BUDGET, &DEFAULT_COUNTER).unwrap();
+    s.context_prompt(&format!("#{id}"), &[], PROMPT_BUDGET, &DEFAULT_COUNTER)
+        .unwrap();
+    s.record_pull(id, "MCP show", "#1 task: given\nstatus: open")
+        .unwrap();
+    s.record_text(
+        "stop",
+        "stop",
+        Some("Stop"),
+        "record a handoff",
+        &DEFAULT_COUNTER,
+    )
+    .unwrap();
+    // A handoff read with `todo`.
+    let other = s.start_session(Some("claude-0")).unwrap();
+    s.record_session("did a", "do b").unwrap();
+    s.set_session(Some(sid));
+    s.record_handoffs_read(&[other], "MCP todo").unwrap();
+    // A pull recorded before #212: no tokens, its text kept.
+    s.record_pull(id, "nomd show", "#1 task: given, again")
+        .unwrap();
+    s.connection()
+        .execute(
+            "UPDATE injections SET tokens = NULL WHERE id = (SELECT max(id) FROM injections)",
+            [],
+        )
+        .unwrap();
+
+    let log = s.injection_log(sid).unwrap();
+    for j in &log {
+        assert!(j.tokens.is_some_and(|t| t > 0), "{j:?}");
+    }
+    let st = s.session_stat(sid).unwrap().unwrap();
+    let sum: i64 = log.iter().filter_map(|j| j.tokens).sum();
+    assert_eq!(st.tokens(), sum, "{st:?}");
+    assert!(st.pulled_tokens > 0 && st.other_tokens > 0, "{st:?}");
+    // The same total in every session listing.
+    let listed = s.session_stats(10).unwrap();
+    let row = listed.iter().find(|r| r.session_id == sid).unwrap();
+    assert_eq!(row.tokens(), sum);
+}
