@@ -169,6 +169,15 @@ pub const CLI: &[Entry] = &[
         )],
     },
     Entry {
+        name: "file",
+        pt: "Põe ou tira referências de arquivo de um item",
+        examples: &[ex(
+            "nomd file 3 --add src/retry.rs --remove docs/DESIGN.md",
+            "Item 3 is about src/retry.rs, no longer about docs/DESIGN.md.",
+            "O item 3 passa a ser sobre src/retry.rs, e não mais sobre docs/DESIGN.md.",
+        )],
+    },
+    Entry {
         name: "due",
         pt: "Define, muda ou tira o prazo de um item, ou marca um recorrente como revisado",
         examples: &[
@@ -656,12 +665,17 @@ pub const MCP: &[Entry] = &[
     },
     Entry {
         name: "update_item",
-        pt: "Muda campos de um item (prazo e período incluídos), acrescenta arquivos, põe ou tira assuntos; ou marca um recorrente como revisado",
+        pt: "Muda campos de um item (prazo e período incluídos), põe ou tira arquivos e assuntos; ou marca um recorrente como revisado",
         examples: &[
             ex(
                 r#"{"id": 12, "priority": 0, "add_files": ["src/retry.rs"]}"#,
                 "Now P0, and about one more file.",
                 "Agora P0, e sobre mais um arquivo.",
+            ),
+            ex(
+                r#"{"id": 2, "remove_files": ["docs/DESIGN.md"]}"#,
+                "No longer about a file that is gone.",
+                "Deixa de ser sobre um arquivo que não existe mais.",
             ),
             ex(
                 r#"{"id": 2, "due": "2026-12-13", "every": 7}"#,

@@ -168,6 +168,18 @@ enum Command {
         #[arg(long = "remove")]
         remove: Vec<String>,
     },
+    /// Add or remove an item's file references:
+    /// `nomd file 3 --add src/retry.rs --remove docs/DESIGN.md`.
+    File {
+        id: i64,
+        /// Repository-relative path to add (repeatable).
+        #[arg(long = "add")]
+        add: Vec<String>,
+        /// Reference to remove (repeatable), as `show` lists it; applied
+        /// before --add.
+        #[arg(long = "remove")]
+        remove: Vec<String>,
+    },
     /// Set, change or clear an item's due date, or mark a recurring one
     /// reviewed: `nomd due 2 2026-12-13 --every 7`, `nomd due 2 --reviewed`.
     ///
@@ -937,6 +949,20 @@ fn run(cli: Cli) -> Result<()> {
             }
             for t in &add {
                 changed |= store.add_tag(id, t)?;
+            }
+            if changed {
+                println!("updated #{id}");
+            } else {
+                println!("#{id}: nothing changed");
+            }
+        }
+        Command::File { id, add, remove } => {
+            let mut changed = false;
+            for f in &remove {
+                changed |= store.remove_ref(id, RefKind::File, f)?;
+            }
+            for f in &add {
+                changed |= store.add_ref(id, RefKind::File, f)?;
             }
             if changed {
                 println!("updated #{id}");

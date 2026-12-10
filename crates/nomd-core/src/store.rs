@@ -994,21 +994,17 @@ impl Store {
     pub fn move_file_ref(&mut self, id: i64, from: &str, to: &str) -> Result<()> {
         self.write(|w| {
             w.add_ref(id, RefKind::File, to)?;
-            let n = w.conn.execute(
-                "DELETE FROM refs WHERE item_id = ?1 AND kind = 'file' AND value = ?2",
-                params![id, from],
-            )?;
-            if n == 1 {
-                w.event(
-                    "ref",
-                    &format!("{id}:file:{from}"),
-                    "delete",
-                    None,
-                    Some(from),
-                    None,
-                )?;
-            }
+            w.remove_ref(id, RefKind::File, from)?;
             Ok(())
+        })
+    }
+
+    /// Returns whether the item had the reference; the removal goes to the
+    /// history like any other change.
+    pub fn remove_ref(&mut self, id: i64, kind: RefKind, value: &str) -> Result<bool> {
+        self.write(|w| {
+            get_item(w.conn, id)?;
+            w.remove_ref(id, kind, value)
         })
     }
 
@@ -1653,6 +1649,26 @@ impl Writer<'_> {
                 None,
                 None,
                 Some(value),
+            )?;
+        }
+        Ok(n == 1)
+    }
+
+    /// Returns whether the item had the reference.
+    fn remove_ref(&self, id: i64, kind: RefKind, value: &str) -> Result<bool> {
+        let value = value.trim();
+        let n = self.conn.execute(
+            "DELETE FROM refs WHERE item_id = ?1 AND kind = ?2 AND value = ?3",
+            params![id, kind, value],
+        )?;
+        if n == 1 {
+            self.event(
+                "ref",
+                &format!("{id}:{kind}:{value}"),
+                "delete",
+                None,
+                Some(value),
+                None,
             )?;
         }
         Ok(n == 1)

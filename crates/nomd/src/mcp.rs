@@ -302,6 +302,10 @@ pub struct UpdateItem {
     /// Repository-relative paths to add as references.
     #[serde(default)]
     add_files: Vec<String>,
+    /// File references to take off (applied before add_files), spelled as
+    /// show lists them.
+    #[serde(default)]
+    remove_files: Vec<String>,
     /// Topics of the project (list_topics); an item has one to three.
     #[serde(default)]
     add_tags: Vec<String>,
@@ -629,7 +633,7 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Change fields of an item (due date and period included), add file references, add or remove tags; or mark a recurring item reviewed, which moves its due date on."
+        description = "Change fields of an item (due date and period included), add or remove file references, add or remove tags; or mark a recurring item reviewed, which moves its due date on."
     )]
     fn update_item(&self, Parameters(p): Parameters<UpdateItem>) -> ToolResult {
         if p.reviewed {
@@ -659,6 +663,9 @@ impl Nomd {
         let id = p.id;
         self.with(true, |s| {
             let mut changed = s.update_item(id, patch)?;
+            for f in &p.remove_files {
+                changed |= s.remove_ref(id, RefKind::File, f)?;
+            }
             for f in &p.add_files {
                 changed |= s.add_ref(id, RefKind::File, f)?;
             }

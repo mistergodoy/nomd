@@ -393,3 +393,42 @@ fn init_after_git_init_keeps_the_one_database() {
     let ls = run(&["ls"]);
     assert!(String::from_utf8_lossy(&ls.stdout).contains("Before git"));
 }
+
+#[test]
+fn file_adds_and_removes_references() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let d = dir.path();
+    ok(d, &db, &["init"]);
+    ok(d, &db, &["add", "Pilot", "--file", "docs/DESIGN.md"]);
+
+    assert_eq!(
+        ok(
+            d,
+            &db,
+            &[
+                "file",
+                "1",
+                "--add",
+                "src/context.rs",
+                "--remove",
+                "docs/DESIGN.md"
+            ]
+        ),
+        "updated #1\n"
+    );
+    let shown = ok(d, &db, &["show", "1"]);
+    assert!(
+        shown.contains("src/context.rs") && !shown.contains("docs/DESIGN.md"),
+        "{shown}"
+    );
+    assert_eq!(
+        ok(d, &db, &["file", "1", "--remove", "docs/DESIGN.md"]),
+        "#1: nothing changed\n"
+    );
+    assert!(
+        !nomd(d, &db, &["file", "9", "--remove", "x"])
+            .status
+            .success()
+    );
+}

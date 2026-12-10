@@ -434,6 +434,44 @@ fn list_filters() {
 }
 
 #[test]
+fn file_references_come_off_with_an_event() {
+    let mut s = store();
+    let mut n = NewItem::new(Kind::Task, "pilot");
+    n.refs = vec![
+        (RefKind::File, "src/context.rs".into()),
+        (RefKind::File, "docs/DESIGN.md".into()),
+    ];
+    let id = s.create_item(n).unwrap();
+
+    assert!(s.remove_ref(id, RefKind::File, " docs/DESIGN.md ").unwrap());
+    assert!(
+        !s.remove_ref(id, RefKind::File, "docs/DESIGN.md").unwrap(),
+        "already gone"
+    );
+    assert!(
+        !s.remove_ref(id, RefKind::File, "README.md").unwrap(),
+        "never there"
+    );
+    let d = s.show(id).unwrap();
+    assert_eq!(d.refs, vec![(RefKind::File, "src/context.rs".to_string())]);
+    let removed: Vec<_> = d
+        .events
+        .iter()
+        .filter(|e| e.target_type == "ref" && e.action == "delete")
+        .map(|e| e.old_value.as_deref())
+        .collect();
+    assert_eq!(
+        removed,
+        [Some("docs/DESIGN.md")],
+        "one event, with the path"
+    );
+    assert!(matches!(
+        s.remove_ref(999, RefKind::File, "src/context.rs"),
+        Err(Error::NotFound(999))
+    ));
+}
+
+#[test]
 fn search_is_accent_insensitive_and_follows_updates() {
     let mut s = store();
     let mut n = NewItem::new(Kind::Decision, "Configuração do banco");
