@@ -370,6 +370,8 @@ pub fn pt(en: &str) -> Option<&'static str> {
         "Created" => "Criado",
         "Closed" => "Fechado",
         "No body." => "Sem corpo.",
+        "How it ended" => "Como terminou",
+        "How it ended (before it was reopened)" => "Como terminou (antes de ser reaberto)",
         "Images" => "Imagens",
         "References" => "Referências",
         "Links" => "Links",

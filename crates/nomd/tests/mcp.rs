@@ -184,6 +184,7 @@ fn full_agent_flow_over_stdio() {
             "search",
             "set_brief",
             "set_rule_active",
+            "set_rule_triggers",
             "set_status",
             "show",
             "start",

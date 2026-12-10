@@ -124,6 +124,13 @@ pub fn export(store: &Store) -> Result<String> {
                 let _ = writeln!(out, "    {line}");
             }
         }
+        if let Some(r) = &i.resolution {
+            out.push('\n');
+            let r = format!("{}{r}", crate::render::resolution_label(i.status));
+            for line in r.lines() {
+                let _ = writeln!(out, "    {line}");
+            }
+        }
     }
 
     // ---- handoffs

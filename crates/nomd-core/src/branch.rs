@@ -277,6 +277,7 @@ fn field_value(i: &Item, field: &str) -> Option<String> {
         "archived" => Some(flag(i.archived)),
         "due" => i.due.clone(),
         "every" => i.every.map(|n| n.to_string()),
+        "resolution" => i.resolution.clone(),
         _ => None,
     }
 }
@@ -509,6 +510,7 @@ fn restore_item(w: &Writer<'_>, id: i64, changes: &[&FieldChange]) -> Result<()>
             "archived" => next.archived = to == Some("1"),
             "due" => next.due = to.map(str::to_owned),
             "every" => next.every = to.map(str::parse).transpose().map_err(|_| bad())?,
+            "resolution" => next.resolution = to.map(str::to_owned),
             _ => return Err(bad()),
         }
     }
@@ -527,12 +529,20 @@ fn restore_item(w: &Writer<'_>, id: i64, changes: &[&FieldChange]) -> Result<()>
         (Some(a), Some(b)) if a == b => "claimed_at",
         _ => NOW,
     };
+    // Putting back an earlier status is not starting or finishing work:
+    // the rules of migration 0018 (in progress claimed, done with a
+    // resolution, #225) step aside while `restoring` is in meta. The
+    // savepoint around this function takes the mark back with a failure.
+    w.conn.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES ('restoring', '1')",
+        [],
+    )?;
     w.conn.execute(
         &format!(
             "UPDATE items SET kind = ?1, title = ?2, body = ?3, priority = ?4, parent_id = ?5,
                     permanent = ?6, status = ?7, blocked_reason = ?8, claimed_by = ?9,
                     archived = ?10, search_title = ?11, search_body = ?12,
-                    due = ?14, every = ?15,
+                    due = ?14, every = ?15, resolution = ?16,
                     closed_at = {closed_at}, claimed_at = {claimed_at}, updated_at = {NOW}
               WHERE id = ?13"
         ),
@@ -551,9 +561,12 @@ fn restore_item(w: &Writer<'_>, id: i64, changes: &[&FieldChange]) -> Result<()>
             next.body.as_deref().map(search_text),
             id,
             next.due,
-            next.every
+            next.every,
+            next.resolution
         ],
     )?;
+    w.conn
+        .execute("DELETE FROM meta WHERE key = 'restoring'", [])?;
     for c in changes {
         w.event(
             "item",

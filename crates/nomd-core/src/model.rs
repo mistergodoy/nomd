@@ -81,6 +81,13 @@ str_enum!(
 );
 
 impl Kind {
+    /// A piece of work (task, bug, debt): claimed while worked on, and
+    /// closed as done with a resolution. Decisions and notes are
+    /// knowledge (#214).
+    pub fn is_work(self) -> bool {
+        matches!(self, Kind::Task | Kind::Bug | Kind::Debt)
+    }
+
     /// The tiebreak inside one priority (#178): a bug before a debt, a
     /// debt before a task, then the rest. The SQL of the same order is
     /// `store::ORDER`.
@@ -143,6 +150,10 @@ pub struct Item {
     pub due: Option<String>,
     /// Recurring: the due date moves this many days when reviewed.
     pub every: Option<i64>,
+    /// How the work ended (#225): what was done, fixed or implemented,
+    /// given when a task, bug or debt is closed as done. `None` before
+    /// v18, when the summary went into the body under a `Done:` line.
+    pub resolution: Option<String>,
     /// Active branches (not the base, not yet merged or discarded) that
     /// wrote to the item: what it shows from them may still be reverted
     /// (#148).
@@ -268,9 +279,60 @@ pub struct Rule {
     pub active: bool,
     /// Injected at the start of every session, whatever the request.
     pub always: bool,
+    /// What brings it at the right moment (#202), one entry each: a word
+    /// or phrase of the owner's message, matched by its stems, or a
+    /// pattern of the shell command the agent is about to run
+    /// ([`RuleTrigger`]).
+    pub triggers: Vec<RuleTrigger>,
     pub origin_branch: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+/// One trigger of a rule (#202), stored one per line in `rules.triggers`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuleTrigger {
+    /// A word or phrase of the owner's message, matched by its stems
+    /// (`release` also takes `releases`; a phrase, its words in order).
+    Words(String),
+    /// A pattern of the shell command the agent is about to run: `*` any
+    /// run of characters, `?` one (`git tag*`). Stored as `cmd:<pattern>`.
+    Command(String),
+}
+
+impl RuleTrigger {
+    /// The prefix of a command trigger in `rules.triggers`.
+    pub const COMMAND_PREFIX: &'static str = "cmd:";
+
+    /// One stored line; `None` for a blank one.
+    pub fn parse(line: &str) -> Option<RuleTrigger> {
+        let line = line.trim();
+        if line.is_empty() {
+            return None;
+        }
+        Some(match line.strip_prefix(Self::COMMAND_PREFIX) {
+            Some(p) if !p.trim().is_empty() => RuleTrigger::Command(p.trim().to_owned()),
+            Some(_) => return None,
+            None => RuleTrigger::Words(line.to_owned()),
+        })
+    }
+
+    /// As stored: one line.
+    pub fn stored(&self) -> String {
+        match self {
+            RuleTrigger::Words(w) => w.clone(),
+            RuleTrigger::Command(p) => format!("{}{p}", Self::COMMAND_PREFIX),
+        }
+    }
+}
+
+impl std::fmt::Display for RuleTrigger {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RuleTrigger::Words(w) => write!(f, "\"{w}\""),
+            RuleTrigger::Command(p) => write!(f, "`{p}`"),
+        }
+    }
 }
 
 /// One agent session: replaces HANDOFF.md.

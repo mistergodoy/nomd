@@ -197,8 +197,8 @@ enum Command {
         #[arg(long)]
         reason: Option<String>,
         /// With `done`: what was done, fixed or implemented (commits,
-        /// files), added to the body. Required on a task, bug or debt
-        /// inside an agent's session.
+        /// files), kept as the item's resolution. Required on a task, bug
+        /// or debt.
         #[arg(long)]
         summary: Option<String>,
     },
@@ -464,6 +464,27 @@ enum RuleCommand {
         /// Inject at the start of every session.
         #[arg(long)]
         always: bool,
+        /// A word or phrase of the owner's message that brings the rule,
+        /// matched by its stems (repeatable): `--when release`.
+        #[arg(long = "when", value_name = "WORDS")]
+        when: Vec<String>,
+        /// A pattern of the shell command that brings the rule before it
+        /// runs, `*` any characters (repeatable): `--when-cmd "git tag*"`.
+        /// Then run `nomd init --hooks` for the hook on shell commands.
+        #[arg(long = "when-cmd", value_name = "PATTERN")]
+        when_cmd: Vec<String>,
+    },
+    /// Replace what brings a rule at the right moment: words of the
+    /// owner's message and patterns of shell commands. None given: the
+    /// rule comes by search only.
+    When {
+        id: i64,
+        /// A word or phrase of the owner's message (repeatable).
+        #[arg(long = "word", value_name = "WORDS")]
+        words: Vec<String>,
+        /// A pattern of the shell command, `*` any characters (repeatable).
+        #[arg(long = "cmd", value_name = "PATTERN")]
+        commands: Vec<String>,
     },
     /// List rules.
     Ls {
@@ -558,10 +579,7 @@ fn main_on_big_stack() -> ExitCode {
 /// `nomd start` (#215): claims the item and moves it to in_progress, then
 /// shows it. Out of `run`, whose frame is already large.
 fn start(store: &mut Store, id: Option<i64>) -> Result<()> {
-    let holder = match store.actor().session_id {
-        Some(sid) => nomd_core::conversation_holder(sid, store.actor().agent.as_deref()),
-        None => "cli".to_owned(),
-    };
+    let holder = store.actor().holder();
     let id = store.start_item(id, &holder)?;
     println!("#{id} -> in_progress, claimed by {holder}\n");
     let mark = store.event_mark()?;
@@ -695,7 +713,10 @@ fn run(cli: Cli) -> Result<()> {
         guard_migration(&path, explicit)?;
         init(&path, &cwd, actor)?;
         if hooks {
-            install_hooks(&cwd, !keep_auto_memory)?;
+            // The hook before every shell command only when a rule needs
+            // it (#202).
+            let bash = Store::open_read_only(&path)?.has_command_triggers()?;
+            install_hooks(&cwd, !keep_auto_memory, bash)?;
         }
         return Ok(());
     }
@@ -929,12 +950,9 @@ fn run(cli: Cli) -> Result<()> {
             reason,
             summary,
         } => {
-            // An agent says what was done (#215); a person may close
-            // without it.
-            if status == Status::Done
-                && reason.is_none()
-                && (summary.is_some() || store.actor().session_id.is_some())
-            {
+            // Whoever closes a piece of work says what was done (#215);
+            // the database refuses it without that since v18 (#225).
+            if status == Status::Done && reason.is_none() {
                 store.finish_item(id, summary.as_deref())?;
             } else if summary.is_some() {
                 anyhow::bail!("--summary is only accepted with done");
@@ -1010,9 +1028,28 @@ fn run(cli: Cli) -> Result<()> {
                 text,
                 scope,
                 always,
+                when,
+                when_cmd,
             } => {
-                let id = store.create_rule(&scope, &text, always)?;
+                let triggers = rule_triggers(&when, &when_cmd);
+                let id = store.create_rule_with(&scope, &text, always, &triggers)?;
                 println!("created rule R{id}");
+                bash_hook_note(&cwd, &triggers);
+            }
+            RuleCommand::When {
+                id,
+                words,
+                commands,
+            } => {
+                let triggers = rule_triggers(&words, &commands);
+                store.set_rule_triggers(id, &triggers)?;
+                if triggers.is_empty() {
+                    println!("R{id}: no triggers, it comes by search only");
+                } else {
+                    let list: Vec<String> = triggers.iter().map(ToString::to_string).collect();
+                    println!("R{id} comes with: {}", list.join(", "));
+                }
+                bash_hook_note(&cwd, &triggers);
             }
             RuleCommand::Ls { all } => print!("{}", render::rule_list(&store.list_rules(all)?)),
             RuleCommand::Off { id } => {
@@ -1211,9 +1248,41 @@ fn init(path: &Path, cwd: &Path, actor: Actor) -> Result<()> {
     Ok(())
 }
 
+/// The triggers of `--when` (words) and `--when-cmd` (commands) (#202).
+fn rule_triggers(words: &[String], commands: &[String]) -> Vec<nomd_core::RuleTrigger> {
+    use nomd_core::RuleTrigger;
+    words
+        .iter()
+        .map(|w| RuleTrigger::Words(w.trim().to_owned()))
+        .chain(
+            commands
+                .iter()
+                .map(|c| RuleTrigger::Command(c.trim().to_owned())),
+        )
+        .collect()
+}
+
+/// A command trigger needs the hook on shell commands, which `init
+/// --hooks` installs only for rules that have one (#202).
+fn bash_hook_note(cwd: &Path, triggers: &[nomd_core::RuleTrigger]) {
+    if !triggers
+        .iter()
+        .any(|t| matches!(t, nomd_core::RuleTrigger::Command(_)))
+    {
+        return;
+    }
+    let root = git::info(cwd).map_or_else(|| cwd.to_path_buf(), |g| g.toplevel);
+    if !hook::bash_hook_installed(&root) {
+        println!(
+            "note: the hook that runs before shell commands is not installed here; \
+             run `nomd init --hooks` to add it"
+        );
+    }
+}
+
 /// Adds the nomd hooks to `.claude/settings.local.json` of the worktree
 /// (personal, not committed), keeping whatever else is there.
-fn install_hooks(cwd: &Path, no_auto_memory: bool) -> Result<()> {
+fn install_hooks(cwd: &Path, no_auto_memory: bool, bash: bool) -> Result<()> {
     let root = git::info(cwd).map_or_else(|| cwd.to_path_buf(), |g| g.toplevel);
     install_handoff_skill(&root)?;
     let path = root.join(".claude").join("settings.local.json");
@@ -1224,8 +1293,8 @@ fn install_hooks(cwd: &Path, no_auto_memory: bool) -> Result<()> {
     } else {
         serde_json::json!({})
     };
-    let added =
-        hook::install(&mut settings).with_context(|| format!("updating {}", path.display()))?;
+    let added = hook::install(&mut settings, bash)
+        .with_context(|| format!("updating {}", path.display()))?;
     // Claude Code's auto memory would be a second memory beside the
     // database. An explicit value already in the file is respected.
     let memory_off = no_auto_memory

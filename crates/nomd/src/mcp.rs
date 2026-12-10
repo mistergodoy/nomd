@@ -183,10 +183,7 @@ impl Nomd {
     }
 
     fn holder(store: &Store) -> String {
-        match store.actor().session_id {
-            Some(id) => nomd_core::conversation_holder(id, store.actor().agent.as_deref()),
-            None => "mcp".to_owned(),
-        }
+        store.actor().holder()
     }
 }
 
@@ -335,8 +332,8 @@ pub struct SetStatus {
     #[serde(default)]
     reason: Option<String>,
     /// Required for done on a task, bug or debt (and only with done): what
-    /// was done, fixed or implemented, with commits and files. Added to the
-    /// item's body under a `Done:` line.
+    /// was done, fixed or implemented, with commits and files. Kept as the
+    /// item's resolution, which show prints under a `Done:` line.
     #[serde(default)]
     summary: Option<String>,
 }
@@ -566,6 +563,39 @@ pub struct CreateRule {
     /// Inject at the start of every session, whatever the request.
     #[serde(default)]
     always: bool,
+    /// Words or phrases of the owner's message that bring the rule,
+    /// matched by their stems ("release" also takes "releases").
+    #[serde(default)]
+    when: Vec<String>,
+    /// Patterns of the shell command that bring the rule before it runs,
+    /// `*` any characters: "git tag*", "gh release*".
+    #[serde(default)]
+    when_command: Vec<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct SetRuleTriggers {
+    #[serde(alias = "item", alias = "item_id", deserialize_with = "flex::id")]
+    id: i64,
+    /// Words or phrases of the owner's message, matched by their stems.
+    #[serde(default)]
+    when: Vec<String>,
+    /// Patterns of the shell command, `*` any characters.
+    #[serde(default)]
+    when_command: Vec<String>,
+}
+
+/// The triggers of `when` (words) and `when_command` (commands) (#202).
+fn rule_triggers(when: &[String], when_command: &[String]) -> Vec<nomd_core::RuleTrigger> {
+    use nomd_core::RuleTrigger;
+    when.iter()
+        .map(|w| RuleTrigger::Words(w.trim().to_owned()))
+        .chain(
+            when_command
+                .iter()
+                .map(|c| RuleTrigger::Command(c.trim().to_owned())),
+        )
+        .collect()
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -652,6 +682,7 @@ impl Nomd {
     fn set_status(&self, Parameters(p): Parameters<SetStatus>) -> ToolResult {
         let status = parse::<Status>(&p.status)?;
         self.with(true, |s| {
+            let before = s.get_item(p.id)?;
             // Done says what was done (#215): required on work items.
             if status == Status::Done && p.reason.is_none() {
                 s.finish_item(p.id, p.summary.as_deref())?;
@@ -663,17 +694,14 @@ impl Nomd {
                 s.set_status(p.id, status, p.reason.as_deref())?;
             }
             let done = format!("#{} -> {status}", p.id);
-            // Starting work on a free item claims it, with what a claim
-            // brings (#175): work need not go through claim.
-            let item = s.get_item(p.id)?;
-            if status != Status::InProgress
-                || item.claimed_by.is_some()
-                || !matches!(item.kind, Kind::Task | Kind::Bug | Kind::Debt)
+            // Starting work on a free item claims it (the store does, #225),
+            // with what a claim brings (#175): work need not go through
+            // claim.
+            if status != Status::InProgress || before.claimed_by.is_some() || !before.kind.is_work()
             {
                 return Ok(done);
             }
             let holder = Self::holder(s);
-            s.claim(p.id, &holder)?;
             let related = Self::related(s, p.id, "MCP set_status");
             let hint = Self::hint(
                 s,
@@ -972,11 +1000,30 @@ impl Nomd {
         })
     }
 
-    #[tool(description = "Create a rule: a standing instruction for future sessions.")]
+    #[tool(
+        description = "Create a rule: a standing instruction for future sessions. when / when_command: the words of the owner's message or the shell commands that bring it at the right moment (see set_rule_triggers)."
+    )]
     fn create_rule(&self, Parameters(p): Parameters<CreateRule>) -> ToolResult {
         let scope = p.scope.unwrap_or_else(|| "project".to_owned());
-        let id = self.with(true, |s| s.create_rule(&scope, &p.text, p.always))?;
+        let triggers = rule_triggers(&p.when, &p.when_command);
+        let id = self.with(true, |s| {
+            s.create_rule_with(&scope, &p.text, p.always, &triggers)
+        })?;
         Ok(format!("created rule R{id}"))
+    }
+
+    #[tool(
+        description = "Replace what brings a rule at the right moment: when, words or phrases of the owner's message (matched by their stems); when_command, patterns of the shell command the agent is about to run (`*` any characters: \"git tag*\"), brought before it runs once `nomd init --hooks` installed the hook on shell commands. Both empty: the rule comes by search only."
+    )]
+    fn set_rule_triggers(&self, Parameters(p): Parameters<SetRuleTriggers>) -> ToolResult {
+        let triggers = rule_triggers(&p.when, &p.when_command);
+        self.with(true, |s| s.set_rule_triggers(p.id, &triggers))?;
+        Ok(if triggers.is_empty() {
+            format!("R{}: no triggers, it comes by search only", p.id)
+        } else {
+            let list: Vec<String> = triggers.iter().map(ToString::to_string).collect();
+            format!("R{} comes with: {}", p.id, list.join(", "))
+        })
     }
 
     #[tool(

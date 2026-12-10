@@ -9,7 +9,7 @@ use rusqlite::{Connection, OptionalExtension, Row, ToSql, TransactionBehavior, p
 
 use crate::model::{
     Event, Item, ItemDetail, ItemFilter, ItemPatch, Kind, LinkInfo, LinkKind, NewItem, RefKind,
-    Rule, SearchHit, Session, Status, Waiting,
+    Rule, RuleTrigger, SearchHit, Session, Status, Waiting,
 };
 use crate::search::{fts_query, search_text};
 use crate::{Error, Result, db, secrets};
@@ -23,7 +23,7 @@ pub(crate) const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%SZ','now')";
 /// comparison NULL for both).
 pub(crate) const ITEM_COLUMNS: &str = "i.id, i.kind, i.title, i.body, i.status, i.blocked_reason, \
     i.priority, i.parent_id, i.archived, i.permanent, i.origin_branch, i.claimed_by, \
-    i.claimed_at, i.created_at, i.updated_at, i.closed_at, i.due, i.every, \
+    i.claimed_at, i.created_at, i.updated_at, i.closed_at, i.due, i.every, i.resolution, \
     (SELECT group_concat(b.name, ',') FROM branches b \
       WHERE b.state = 'active' \
         AND b.name = (SELECT nullif(b.name, value) FROM meta WHERE key = 'base_branch') \
@@ -48,7 +48,7 @@ pub(crate) fn handoff_changed_at(id: &str) -> String {
 
 /// How many columns [`ITEM_COLUMNS`] has: the index of the first one a
 /// query adds after them.
-pub(crate) const ITEM_COLUMN_COUNT: usize = 19;
+pub(crate) const ITEM_COLUMN_COUNT: usize = 20;
 
 /// Most urgent first (#178): by priority; inside one, bugs, then debts,
 /// then tasks, then the rest (`Kind::rank`); then the oldest.
@@ -82,6 +82,17 @@ pub struct Actor {
     pub branch: Option<String>,
     /// Worktree root, recorded when a new branch is first seen.
     pub worktree: Option<String>,
+}
+
+impl Actor {
+    /// The claim holder this actor works as: its conversation's in a
+    /// session ([`conversation_holder`]), `cli` without one.
+    pub fn holder(&self) -> String {
+        match self.session_id {
+            Some(id) => conversation_holder(id, self.agent.as_deref()),
+            None => "cli".to_owned(),
+        }
+    }
 }
 
 pub struct Store {
@@ -529,7 +540,26 @@ impl Store {
 
     /// Changes the status. `blocked` requires a reason; any other status
     /// refuses one. Closing releases a claim; reopening unarchives.
+    /// A task, bug or debt moved to in_progress is claimed for the actor
+    /// if no one holds it, and one closed as done goes through
+    /// [`Store::finish_item`], with what was done (#225).
     pub fn set_status(&mut self, id: i64, status: Status, reason: Option<&str>) -> Result<()> {
+        if status == Status::Done && get_item(&self.conn, id)?.kind.is_work() {
+            return Err(Error::invalid(
+                "done on a task, bug or debt needs a summary: what was done, fixed or \
+                 implemented, with commits and files",
+            ));
+        }
+        self.change_status(id, status, reason, None)
+    }
+
+    fn change_status(
+        &mut self,
+        id: i64,
+        status: Status,
+        reason: Option<&str>,
+        resolution: Option<&str>,
+    ) -> Result<()> {
         let reason = clean_opt(reason);
         secrets::refuse_opt("the reason", reason)?;
         match (status, reason) {
@@ -570,18 +600,35 @@ impl Store {
             };
             let release = status.is_closed() && cur.claimed_by.is_some();
             let unarchive = !status.is_closed() && cur.archived;
+            // Work in progress has someone working on it (#225): whoever
+            // moves it there, when no one holds it.
+            let holder =
+                (status == Status::InProgress && cur.kind.is_work() && cur.claimed_by.is_none())
+                    .then(|| w.actor.holder());
             let mut sql = format!(
                 "UPDATE items SET status = ?1, blocked_reason = ?2, closed_at = {closed_at}, \
                  updated_at = {NOW}"
             );
+            let mut args: Vec<&dyn rusqlite::ToSql> = vec![&status, &reason, &id];
             if release {
                 sql.push_str(", claimed_by = NULL, claimed_at = NULL");
+            }
+            if let Some(h) = &holder {
+                args.push(h);
+                sql.push_str(&format!(
+                    ", claimed_by = ?{}, claimed_at = {NOW}",
+                    args.len()
+                ));
             }
             if unarchive {
                 sql.push_str(", archived = 0");
             }
+            if let Some(r) = &resolution {
+                args.push(r);
+                sql.push_str(&format!(", resolution = ?{}", args.len()));
+            }
             sql.push_str(" WHERE id = ?3");
-            w.conn.execute(&sql, params![status, reason, id])?;
+            w.conn.execute(&sql, args.as_slice())?;
 
             let sid = id.to_string();
             if cur.status != status {
@@ -614,6 +661,9 @@ impl Store {
                     None,
                 )?;
             }
+            if let Some(h) = &holder {
+                w.event("item", &sid, "update", Some("claimed_by"), None, Some(h))?;
+            }
             if unarchive {
                 w.event(
                     "item",
@@ -622,6 +672,18 @@ impl Store {
                     Some("archived"),
                     Some("1"),
                     Some("0"),
+                )?;
+            }
+            if let Some(r) = resolution
+                && cur.resolution.as_deref() != Some(r)
+            {
+                w.event(
+                    "item",
+                    &sid,
+                    "update",
+                    Some("resolution"),
+                    cur.resolution.as_deref(),
+                    Some(r),
                 )?;
             }
             Ok(())
@@ -781,34 +843,23 @@ impl Store {
     }
 
     /// Closes an item as done with what was done (#215): `summary` (what
-    /// was implemented or fixed, commits, files) is added to the body under
-    /// a `Done:` line, so the item says how it ended. Required on a task,
-    /// bug or debt; a decision or note may close without one.
+    /// was implemented or fixed, commits, files) becomes its resolution
+    /// (#225), so the item says how it ended. Required on a task, bug or
+    /// debt (the database refuses one without it); a decision or note may
+    /// close without one.
     pub fn finish_item(&mut self, id: i64, summary: Option<&str>) -> Result<()> {
         let summary = clean_opt(summary);
         let Some(summary) = summary else {
-            if matches!(self.get_item(id)?.kind, Kind::Task | Kind::Bug | Kind::Debt) {
+            if get_item(&self.conn, id)?.kind.is_work() {
                 return Err(Error::invalid(
                     "done on a task, bug or debt needs a summary: what was done, fixed or \
                      implemented, with commits and files",
                 ));
             }
-            return self.set_status(id, Status::Done, None);
+            return self.change_status(id, Status::Done, None, None);
         };
         secrets::refuse("the summary", summary)?;
-        self.set_status(id, Status::Done, None)?;
-        let body = match self.get_item(id)?.body {
-            Some(b) if !b.trim().is_empty() => format!("{}\n\nDone: {summary}", b.trim_end()),
-            _ => format!("Done: {summary}"),
-        };
-        self.update_item(
-            id,
-            ItemPatch {
-                body: Some(Some(body)),
-                ..ItemPatch::default()
-            },
-        )?;
-        Ok(())
+        self.change_status(id, Status::Done, None, Some(summary))
     }
 
     /// Releases a claim. With `by`, only that holder's claim is released
@@ -1663,8 +1714,9 @@ pub(crate) fn item_from_row(r: &Row<'_>) -> rusqlite::Result<Item> {
         closed_at: r.get(15)?,
         due: r.get(16)?,
         every: r.get(17)?,
+        resolution: r.get(18)?,
         pending_on: r
-            .get::<_, Option<String>>(18)?
+            .get::<_, Option<String>>(19)?
             .map(|s| s.split(',').map(str::to_owned).collect())
             .unwrap_or_default(),
     })
@@ -1743,13 +1795,34 @@ pub fn conversation_holder(session_id: i64, agent: Option<&str>) -> String {
     }
 }
 
+/// `rules.triggers` for `triggers` (#202): one per line, repeats dropped;
+/// `None` for none. Refuses a blank one or one with a line break.
+fn triggers_text(triggers: &[RuleTrigger]) -> Result<Option<String>> {
+    let mut lines: Vec<String> = Vec::new();
+    for t in triggers {
+        let line = t.stored();
+        if line.contains('\n') || RuleTrigger::parse(&line).as_ref() != Some(t) {
+            return Err(Error::invalid(format!(
+                "trigger {t}: one line each, not blank, without spaces around it"
+            )));
+        }
+        if !lines.contains(&line) {
+            lines.push(line);
+        }
+    }
+    let text = (!lines.is_empty()).then(|| lines.join("\n"));
+    secrets::refuse_opt("the triggers", text.as_deref())?;
+    Ok(text)
+}
+
 fn flag(b: bool) -> &'static str {
     if b { "1" } else { "0" }
 }
 
 // ------------------------------------------------------ sessions and rules
 
-const RULE_COLUMNS: &str = "id, scope, text, active, always, origin_branch, created_at, updated_at";
+const RULE_COLUMNS: &str =
+    "id, scope, text, active, always, origin_branch, created_at, updated_at, triggers";
 
 pub(crate) const SESSION_COLUMNS: &str = "id, external_id, started_at, ended_at, summary, \
     next_step, branch, worktree, commit_hash, taken_over_at, taken_over_by, last_prompt, \
@@ -1765,6 +1838,10 @@ fn rule_from_row(r: &Row<'_>) -> rusqlite::Result<Rule> {
         origin_branch: r.get(5)?,
         created_at: r.get(6)?,
         updated_at: r.get(7)?,
+        triggers: r
+            .get::<_, Option<String>>(8)?
+            .map(|t| t.lines().filter_map(RuleTrigger::parse).collect())
+            .unwrap_or_default(),
     })
 }
 
@@ -2326,20 +2403,50 @@ impl Store {
     }
 
     pub fn create_rule(&mut self, scope: &str, text: &str, always: bool) -> Result<i64> {
+        self.create_rule_with(scope, text, always, &[])
+    }
+
+    /// [`Store::create_rule`] with what brings the rule at the right
+    /// moment (#202, [`Store::set_rule_triggers`]).
+    pub fn create_rule_with(
+        &mut self,
+        scope: &str,
+        text: &str,
+        always: bool,
+        triggers: &[RuleTrigger],
+    ) -> Result<i64> {
         let scope = scope.trim();
         let text = text.trim();
         if scope.is_empty() || text.is_empty() {
             return Err(Error::invalid("rule scope and text are both required"));
         }
         secrets::refuse("the rule", text)?;
+        let stored = triggers_text(triggers)?;
         self.write(|w| {
             w.conn.execute(
-                "INSERT INTO rules(scope, text, always, origin_branch, search_text)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![scope, text, always, w.actor.branch, search_text(text)],
+                "INSERT INTO rules(scope, text, always, origin_branch, search_text, triggers)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    scope,
+                    text,
+                    always,
+                    w.actor.branch,
+                    search_text(text),
+                    stored
+                ],
             )?;
             let id = w.conn.last_insert_rowid();
             w.event("rule", &id.to_string(), "create", None, None, Some(text))?;
+            if stored.is_some() {
+                w.event(
+                    "rule",
+                    &id.to_string(),
+                    "update",
+                    Some("triggers"),
+                    None,
+                    stored.as_deref(),
+                )?;
+            }
             Ok(id)
         })
     }
@@ -2368,6 +2475,50 @@ impl Store {
                 Some(flag(active)),
             )
         })
+    }
+
+    /// Replaces what brings rule `id` at the right moment (#202): words of
+    /// the owner's message and patterns of the commands the agent runs.
+    /// Empty: none, the rule comes by search only.
+    pub fn set_rule_triggers(&mut self, id: i64, triggers: &[RuleTrigger]) -> Result<()> {
+        let new = triggers_text(triggers)?;
+        self.write(|w| {
+            let cur: Option<String> = w
+                .conn
+                .query_row("SELECT triggers FROM rules WHERE id = ?1", [id], |r| {
+                    r.get(0)
+                })
+                .optional()?
+                .ok_or_else(|| Error::invalid(format!("rule {id} not found")))?;
+            if cur == new {
+                return Err(Error::invalid(format!(
+                    "rule {id} already has these triggers"
+                )));
+            }
+            w.conn.execute(
+                &format!("UPDATE rules SET triggers = ?1, updated_at = {NOW} WHERE id = ?2"),
+                params![new, id],
+            )?;
+            w.event(
+                "rule",
+                &id.to_string(),
+                "update",
+                Some("triggers"),
+                cur.as_deref(),
+                new.as_deref(),
+            )
+        })
+    }
+
+    /// Whether an active rule has a command trigger (#202): only then
+    /// does `init --hooks` add the hook that runs before every shell
+    /// command.
+    pub fn has_command_triggers(&self) -> Result<bool> {
+        Ok(self.list_rules(false)?.iter().any(|r| {
+            r.triggers
+                .iter()
+                .any(|t| matches!(t, RuleTrigger::Command(_)))
+        }))
     }
 
     /// Rules, `always` ones first.

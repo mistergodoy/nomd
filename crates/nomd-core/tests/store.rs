@@ -105,7 +105,7 @@ fn blocked_requires_reason_in_core_and_in_database() {
 fn closed_at_follows_status() {
     let mut s = store();
     let a = task(&mut s, "a");
-    s.set_status(a, Status::Done, None).unwrap();
+    s.finish_item(a, Some("done in a test")).unwrap();
     let closed = s.get_item(a).unwrap().closed_at.unwrap();
     s.set_status(a, Status::Discarded, None).unwrap();
     assert_eq!(
@@ -125,11 +125,11 @@ fn parent_and_children_rules() {
     n.parent_id = Some(parent);
     let child = s.create_item(n).unwrap();
 
-    assert!(invalid(s.set_status(parent, Status::Done, None)).contains("open children"));
+    assert!(invalid(s.finish_item(parent, Some("done in a test"))).contains("open children"));
     assert!(invalid(s.set_status(parent, Status::Discarded, None)).contains("open children"));
 
-    s.set_status(child, Status::Done, None).unwrap();
-    s.set_status(parent, Status::Done, None).unwrap();
+    s.finish_item(child, Some("done in a test")).unwrap();
+    s.finish_item(parent, Some("done in a test")).unwrap();
 
     // No new or reopened child under a closed parent.
     let mut n = NewItem::new(Kind::Task, "late child");
@@ -196,8 +196,8 @@ fn todo_view() {
     assert_eq!(todo_ids(&s), vec![bug, blocker, child]);
     let _ = note;
 
-    s.set_status(blocker, Status::Done, None).unwrap();
-    s.set_status(child, Status::Done, None).unwrap();
+    s.finish_item(blocker, Some("done in a test")).unwrap();
+    s.finish_item(child, Some("done in a test")).unwrap();
     assert_eq!(todo_ids(&s), vec![bug, blocked, parent]);
 }
 
@@ -210,7 +210,7 @@ fn claims_are_exclusive_and_released_on_close() {
     assert!(invalid(s.claim(a, "agent-2")).contains("claimed by agent-1"));
     invalid(s.release(a, Some("agent-2")));
 
-    s.set_status(a, Status::Done, None).unwrap();
+    s.finish_item(a, Some("done in a test")).unwrap();
     let i = s.get_item(a).unwrap();
     assert_eq!((i.claimed_by, i.claimed_at), (None, None));
     invalid(s.claim(a, "agent-2"));
@@ -227,7 +227,7 @@ fn the_status_of_an_item_another_session_holds_is_left_to_it() {
     let one = s.start_session(Some("one")).unwrap();
     s.claim(a, &nomd_core::session_holder(one)).unwrap();
     s.start_session(Some("two")).unwrap();
-    let e = invalid(s.set_status(a, Status::Done, None));
+    let e = invalid(s.finish_item(a, Some("done in a test")));
     assert!(e.contains(&format!("claimed by session-{one}")), "{e}");
     invalid(s.set_status(a, Status::InProgress, None));
     assert_eq!(s.get_item(a).unwrap().status, Status::Open);
@@ -239,7 +239,7 @@ fn the_status_of_an_item_another_session_holds_is_left_to_it() {
     s.set_agent(None);
     // A person, from the CLI.
     s.set_session(None);
-    s.set_status(a, Status::Done, None).unwrap();
+    s.finish_item(a, Some("done in a test")).unwrap();
     assert_eq!(s.get_item(a).unwrap().claimed_by, None);
 }
 
@@ -294,9 +294,18 @@ fn starting_and_finishing_work() {
         .unwrap();
     let i = s.get_item(urgent).unwrap();
     assert_eq!(i.status, Status::Done);
+    // Its own field since v18 (#225), not the body; show prints it.
     assert_eq!(
-        i.body.as_deref(),
-        Some("Done: Fixed the parser (abc1234, src/parse.rs)")
+        i.resolution.as_deref(),
+        Some("Fixed the parser (abc1234, src/parse.rs)")
+    );
+    assert_eq!(i.body, None);
+    let shown = s
+        .show_text(urgent, nomd_core::render::History::Hidden, true)
+        .unwrap();
+    assert!(
+        shown.contains("\nDone: Fixed the parser (abc1234, src/parse.rs)\n"),
+        "{shown}"
     );
     // A decision closes without one.
     let d = s
@@ -353,7 +362,7 @@ fn archive_only_closed_and_reopen_unarchives() {
     let mut s = store();
     let a = task(&mut s, "a");
     invalid(s.archive(a));
-    s.set_status(a, Status::Done, None).unwrap();
+    s.finish_item(a, Some("done in a test")).unwrap();
     s.archive(a).unwrap();
     assert!(s.list_items(&ItemFilter::default()).unwrap().is_empty());
     s.set_status(a, Status::Open, None).unwrap();
@@ -380,7 +389,7 @@ fn list_filters() {
     n.refs = vec![(RefKind::File, "src/parser.rs".into())];
     let debt = s.create_item(n).unwrap();
     let t = task(&mut s, "write docs");
-    s.set_status(t, Status::Done, None).unwrap();
+    s.finish_item(t, Some("done in a test")).unwrap();
 
     let open = s.list_items(&ItemFilter::default()).unwrap();
     assert_eq!(open.iter().map(|i| i.id).collect::<Vec<_>>(), vec![debt]);
@@ -628,7 +637,7 @@ fn due_dates_recur_and_the_start_warns_of_them() {
         "{show}"
     );
     // Done: no warning any more.
-    s.set_status(renew, Status::Done, None).unwrap();
+    s.finish_item(renew, Some("done in a test")).unwrap();
     assert!(s.due_soon(3).unwrap().is_empty());
 
     // Clearing the date takes the period with it; the history has both.
@@ -728,4 +737,85 @@ fn todo_orders_by_priority_then_kind_then_age() {
             .collect::<Vec<_>>(),
         vec![urgent, bug, debt, task, low_bug]
     );
+}
+
+/// #225: the database holds work to what #215 asks of the code. Moving a
+/// task to in_progress claims it; closing it as done needs what was done,
+/// kept as its resolution. Under the code, the triggers of v18 refuse the
+/// same, from now on only: what is already in progress without a claim
+/// stays valid, and a claim may still be released.
+#[test]
+fn the_database_holds_work_to_a_claim_and_a_resolution() {
+    let mut s = store();
+    let a = task(&mut s, "Parser");
+    // in_progress claims it for whoever moves it (no session: the CLI).
+    s.set_status(a, Status::InProgress, None).unwrap();
+    assert_eq!(s.get_item(a).unwrap().claimed_by.as_deref(), Some("cli"));
+    // done needs what was done; the store says so before the database.
+    let e = invalid(s.set_status(a, Status::Done, None));
+    assert!(e.contains("needs a summary"), "{e}");
+
+    // Under the code: the triggers.
+    let b = task(&mut s, "Lexer");
+    let c = s.connection();
+    let e = c
+        .execute("UPDATE items SET status = 'in_progress' WHERE id = ?1", [b])
+        .unwrap_err();
+    assert!(e.to_string().contains("claimed by whoever"), "{e}");
+    let e = c
+        .execute(
+            "UPDATE items SET status = 'done', closed_at = '2026-12-10T00:00:00Z' WHERE id = ?1",
+            [b],
+        )
+        .unwrap_err();
+    assert!(e.to_string().contains("summary of what was done"), "{e}");
+    // A decision is not work: neither rule applies.
+    let d = s
+        .create_item(NewItem::new(Kind::Decision, "Use X"))
+        .unwrap();
+    let c = s.connection();
+    c.execute(
+        "UPDATE items SET status = 'done', closed_at = '2026-12-10T00:00:00Z' WHERE id = ?1",
+        [d],
+    )
+    .unwrap();
+    // A blank resolution is refused by its CHECK.
+    assert!(
+        c.execute("UPDATE items SET resolution = '  ' WHERE id = ?1", [a])
+            .is_err()
+    );
+    // Releasing a claim of work in progress stays possible (the session
+    // that held it ended).
+    s.release(a, None).unwrap();
+    assert_eq!(s.get_item(a).unwrap().status, Status::InProgress);
+
+    // Reopened, it keeps how it ended the first time, shown as such;
+    // closing it again replaces it.
+    s.finish_item(a, Some("First version (abc1234)")).unwrap();
+    s.set_status(a, Status::Open, None).unwrap();
+    let i = s.get_item(a).unwrap();
+    assert_eq!(i.resolution.as_deref(), Some("First version (abc1234)"));
+    let shown = s
+        .show_text(a, nomd_core::render::History::Hidden, true)
+        .unwrap();
+    assert!(
+        shown.contains("Done before: First version (abc1234)"),
+        "{shown}"
+    );
+    s.finish_item(a, Some("Second version (def5678)")).unwrap();
+    assert_eq!(
+        s.get_item(a).unwrap().resolution.as_deref(),
+        Some("Second version (def5678)")
+    );
+    // The history has each resolution.
+    let n: i64 = s
+        .connection()
+        .query_row(
+            "SELECT count(*) FROM events WHERE target_type = 'item' AND target_id = ?1
+               AND field = 'resolution'",
+            [a],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 2);
 }

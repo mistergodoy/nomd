@@ -1,4 +1,4 @@
-use nomd_core::{Actor, ItemPatch, Kind, NewItem, Status, Store, search};
+use nomd_core::{Actor, ItemPatch, Kind, NewItem, Store, search};
 
 fn store_with(items: &[(&str, Option<&str>)]) -> (Store, Vec<i64>) {
     let mut s = Store::open_in_memory(Actor::default()).unwrap();
@@ -116,7 +116,7 @@ fn updates_and_closed_items_are_searchable() {
     .unwrap();
     assert_eq!(ids(&s, "ruidosas"), vec![id[0]]);
     assert!(ids(&s, "detalhes").is_empty());
-    s.set_status(id[0], Status::Done, None).unwrap();
+    s.finish_item(id[0], Some("done in a test")).unwrap();
     assert_eq!(ids(&s, "falhas"), vec![id[0]]);
 }
 

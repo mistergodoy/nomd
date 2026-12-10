@@ -1160,6 +1160,19 @@ fn item(store: &Store, id: i64) -> Res {
             let _ = write!(c, "<p class=\"empty\">{}</p>", t("No body."));
         }
     }
+    // What was done (#225), from the resolution given when it closed.
+    if let Some(r) = &i.resolution {
+        let title = if i.status == Status::Done {
+            t("How it ended")
+        } else {
+            t("How it ended (before it was reopened)")
+        };
+        let _ = write!(
+            c,
+            "<section><h2>{title}</h2><div class=\"md\">{}</div></section>",
+            markdown(r)
+        );
+    }
 
     // Images the body does not show inline, below it.
     let body = i.body.as_deref().unwrap_or("");
@@ -2643,7 +2656,7 @@ mod tests {
         let mut n = NewItem::new(Kind::Note, "Old note about parsing");
         n.priority = 3;
         let n = s.create_item(n).unwrap();
-        s.set_status(n, Status::Done, None).unwrap();
+        s.finish_item(n, Some("done in a test")).unwrap();
         s.create_rule("project", "Answer in Portuguese", true)
             .unwrap();
         s.create_rule("src/**", "Every parser change needs a test", false)
@@ -2670,10 +2683,12 @@ mod tests {
             .unwrap();
         s.set_status(blocked, Status::Blocked, Some("the vendor"))
             .unwrap();
+        // In progress, held by another session.
         s.set_status(1, Status::InProgress, None).unwrap();
+        s.release(1, None).unwrap();
+        s.claim(1, "session-9").unwrap();
         s.link(2, LinkKind::Related, 1).unwrap();
         s.link(blocked, LinkKind::Blocks, 1).unwrap();
-        s.claim(1, "session-9").unwrap();
         s.create_rule("project", "Inactive one", false).unwrap();
         s.set_rule_active(3, false).unwrap();
         s.start_session(Some("ext-2")).unwrap();

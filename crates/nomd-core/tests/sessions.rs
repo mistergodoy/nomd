@@ -155,7 +155,7 @@ fn handoff_is_needed_only_after_writes() {
     assert!(s.needs_handoff().unwrap());
     s.record_session("did x", "do y").unwrap();
     assert!(!s.needs_handoff().unwrap());
-    s.set_status(id, nomd_core::Status::Done, None).unwrap();
+    s.finish_item(id, Some("done in a test")).unwrap();
     assert!(s.needs_handoff().unwrap());
     // Same summary text again still counts as a new handoff.
     s.record_session("did x", "do y").unwrap();
@@ -512,7 +512,7 @@ fn a_session_that_ends_without_a_handoff_leaves_its_draft_as_one() {
     .unwrap();
     let made = s.create_item(NewItem::new(Kind::Task, "made")).unwrap();
     let done = s.create_item(NewItem::new(Kind::Task, "done")).unwrap();
-    s.set_status(done, nomd_core::Status::Done, None).unwrap();
+    s.finish_item(done, Some("done in a test")).unwrap();
     s.claim(made, &nomd_core::session_holder(sid)).unwrap();
     let prompt = format!("Fix the upload {}", "x".repeat(400));
     let after = files(&["old.rs", "src/new.rs"]);

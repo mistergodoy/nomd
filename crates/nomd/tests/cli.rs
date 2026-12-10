@@ -85,7 +85,15 @@ fn basic_flow() {
         &db,
         &["status", "1", "blocked", "--reason", "waiting for grammar"],
     );
-    ok(d, &db, &["status", "1", "done"]);
+    // A piece of work closes with what was done (#225).
+    let out = nomd(d, &db, &["status", "1", "done"]);
+    assert!(!out.status.success());
+    ok(
+        d,
+        &db,
+        &["status", "1", "done", "--summary", "grammar written"],
+    );
+    assert!(ok(d, &db, &["show", "1"]).contains("Done: grammar written"));
     assert!(ok(d, &db, &["todo"]).contains("Ship it"));
 
     // A limit (#166): only the next N, then how many more; positional or

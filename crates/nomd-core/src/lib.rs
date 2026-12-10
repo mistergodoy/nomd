@@ -28,6 +28,6 @@ pub mod verify;
 pub use error::{Error, Result};
 pub use model::{
     Event, Item, ItemDetail, ItemFilter, ItemPatch, Kind, LinkInfo, LinkKind, NewItem, RefKind,
-    Rule, SearchHit, Session, Status, Waiting,
+    Rule, RuleTrigger, SearchHit, Session, Status, Waiting,
 };
 pub use store::{Actor, BRIEF_MAX_CHARS, Store, TodoView, conversation_holder, session_holder};

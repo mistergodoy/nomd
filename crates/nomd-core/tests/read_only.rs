@@ -1,6 +1,6 @@
 //! `Store::open_read_only`: what `nomd web` reads through.
 
-use nomd_core::{Actor, Kind, NewItem, Status, Store};
+use nomd_core::{Actor, Kind, NewItem, Store};
 use rusqlite::Connection;
 
 #[test]
@@ -26,7 +26,7 @@ fn reads_and_refuses_every_write() {
     );
 
     assert!(ro.create_item(NewItem::new(Kind::Note, "nope")).is_err());
-    assert!(ro.set_status(1, Status::Done, None).is_err());
+    assert!(ro.finish_item(1, Some("done in a test")).is_err());
     assert!(ro.start_session(None).is_err());
 
     // It sees what the writer commits after it opened.

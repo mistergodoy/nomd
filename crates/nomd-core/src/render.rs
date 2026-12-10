@@ -194,6 +194,16 @@ pub fn detail(d: &ItemDetail) -> String {
     detail_with(d, History::Hidden)
 }
 
+/// How the resolution is introduced (#225): `Done:` on a done item;
+/// `Done before:` on one reopened since.
+pub fn resolution_label(status: crate::model::Status) -> &'static str {
+    if status == crate::model::Status::Done {
+        "Done: "
+    } else {
+        "Done before: "
+    }
+}
+
 /// The whole item, with as much of its history as asked. Each change says
 /// when (UTC, or local time in the CLI), on which branch and by which
 /// session (`s12`).
@@ -247,6 +257,9 @@ pub fn detail_with(d: &ItemDetail, history: History) -> String {
     }
     if let Some(body) = &i.body {
         let _ = writeln!(out, "\n{body}");
+    }
+    if let Some(r) = &i.resolution {
+        let _ = writeln!(out, "\n{}{r}", resolution_label(i.status));
     }
     if !d.children.is_empty() {
         let _ = writeln!(out, "\nchildren:");
@@ -511,7 +524,18 @@ pub fn rule_list(rules: &[Rule]) -> String {
     if rules.is_empty() {
         return "(no rules)\n".to_owned();
     }
-    rules.iter().map(|r| rule_line(r) + "\n").collect()
+    rules
+        .iter()
+        .map(|r| {
+            let mut line = rule_line(r) + "\n";
+            // What brings it (#202): listed, not injected with it.
+            if !r.triggers.is_empty() {
+                let t: Vec<String> = r.triggers.iter().map(ToString::to_string).collect();
+                line.push_str(&format!("    comes with: {}\n", t.join(", ")));
+            }
+            line
+        })
+        .collect()
 }
 
 /// The handoff left by a session: summary and next step.

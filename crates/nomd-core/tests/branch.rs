@@ -35,8 +35,8 @@ fn discard_reverts_work_and_keeps_knowledge() {
     let mut child = NewItem::new(Kind::Task, "Branch subtask");
     child.parent_id = Some(c);
     let d = s.create_item(child).unwrap();
-    s.set_status(a, Status::InProgress, None).unwrap();
     s.claim(a, "session-9").unwrap();
+    s.set_status(a, Status::InProgress, None).unwrap();
     s.update_item(
         a,
         ItemPatch {
@@ -45,10 +45,10 @@ fn discard_reverts_work_and_keeps_knowledge() {
         },
     )
     .unwrap();
-    s.set_status(b, Status::Done, None).unwrap();
+    s.finish_item(b, Some("done in a test")).unwrap();
     let note = task(&mut s, Kind::Note, "Learned on branch");
     let bug = task(&mut s, Kind::Bug, "Found on branch");
-    s.set_status(bug, Status::Done, None).unwrap();
+    s.finish_item(bug, Some("done in a test")).unwrap();
     let mut perm = NewItem::new(Kind::Task, "Permanent task");
     perm.permanent = true;
     let perm = s.create_item(perm).unwrap();
@@ -312,4 +312,42 @@ fn a_pending_branch_marks_what_it_changed() {
     assert!(item(&s, c).pending_on.is_empty());
     s.discard_branch("feat-b").unwrap();
     assert!(item(&s, a).pending_on.is_empty());
+}
+
+/// #225: discarding a branch puts back the status it changed, which is
+/// not starting work: work in progress whose claim was released (its
+/// session ended) goes back to in_progress without a holder, past the
+/// trigger that asks a claim of work moved there.
+#[test]
+fn discard_puts_back_work_in_progress_without_a_holder() {
+    let mut s = store();
+    let a = task(&mut s, Kind::Task, "Long task");
+    s.set_status(a, Status::InProgress, None).unwrap();
+    s.release(a, None).unwrap();
+
+    on(&mut s, "feat");
+    s.set_status(a, Status::Blocked, Some("the vendor"))
+        .unwrap();
+    on(&mut s, "main");
+    let done = s.discard_branch("feat").unwrap();
+    assert!(done.conflicts.is_empty(), "{:?}", done.conflicts);
+    let i = s.get_item(a).unwrap();
+    assert_eq!((i.status, i.claimed_by), (Status::InProgress, None));
+    // The mark that let it through is gone with the transaction.
+    let marks: i64 = s
+        .connection()
+        .query_row(
+            "SELECT count(*) FROM meta WHERE key = 'restoring'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(marks, 0);
+    // And the rule holds again outside the discard.
+    let b = task(&mut s, Kind::Task, "Other");
+    assert!(
+        s.connection()
+            .execute("UPDATE items SET status = 'in_progress' WHERE id = ?1", [b])
+            .is_err()
+    );
 }

@@ -916,3 +916,100 @@ fn hooks_without_a_database_do_not_block() {
     assert!(out.status.success());
     assert!(out.stdout.is_empty());
 }
+
+/// #202: a rule with a command trigger comes before the agent runs the
+/// command (PreToolUse on Bash), once per conversation; `init --hooks`
+/// adds the hook on shell commands only once a rule needs it.
+#[test]
+fn a_command_brings_its_rule_before_it_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    let settings = d.join(".claude").join("settings.local.json");
+    ok(d, &db, &["init", "--hooks"]);
+    let read =
+        || -> Value { serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap() };
+    assert_eq!(
+        read()["hooks"]["PreToolUse"].as_array().unwrap().len(),
+        1,
+        "no rule with a command trigger: no hook before every command"
+    );
+
+    let out = ok(
+        d,
+        &db,
+        &[
+            "rule",
+            "add",
+            "Write the release notes by hand, never only the commits",
+            "--when",
+            "release",
+            "--when-cmd",
+            "git tag*",
+        ],
+    );
+    assert!(out.contains("nomd init --hooks"), "{out}");
+    assert!(ok(d, &db, &["rule", "ls"]).contains("comes with: \"release\", `git tag*`"));
+    ok(d, &db, &["init", "--hooks"]);
+    let groups = read()["hooks"]["PreToolUse"].as_array().unwrap().clone();
+    assert_eq!(groups.len(), 2, "{groups:?}");
+    assert_eq!(groups[1]["matcher"], json!("Bash"));
+    assert_eq!(
+        groups[1]["hooks"][0]["command"],
+        json!("nomd hook pre-tool-use")
+    );
+    ok(d, &db, &["init", "--hooks"]);
+    assert_eq!(read()["hooks"]["PreToolUse"].as_array().unwrap().len(), 2);
+
+    let cwd = d.to_str().unwrap();
+    hook(
+        d,
+        &db,
+        "session-start",
+        json!({"session_id": "claude-1", "cwd": cwd, "source": "startup"}),
+    );
+    let bash = |command: &str| {
+        hook(
+            d,
+            &db,
+            "pre-tool-use",
+            json!({"session_id": "claude-1", "cwd": cwd, "tool_name": "Bash",
+                   "tool_input": {"command": command}, "tool_use_id": "toolu_1"}),
+        )
+    };
+    assert_eq!(bash("git status"), Value::Null);
+    let v = bash("git tag v1");
+    assert_eq!(
+        v["hookSpecificOutput"]["hookEventName"],
+        json!("PreToolUse")
+    );
+    assert!(
+        context(&v).contains("R1 (project): Write the release notes"),
+        "{v}"
+    );
+    assert_eq!(bash("git tag v2"), Value::Null, "the conversation has it");
+    // Recorded as what reached the agent, via the hook, with the command
+    // where a message would be and the signal that brought it.
+    let c = rusqlite::Connection::open(&db).unwrap();
+    let (message, signals): (String, String) = c
+        .query_row(
+            "SELECT message, signals FROM injections
+              WHERE target_type = 'rule' AND via = 'PreToolUse'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (message.as_str(), signals.as_str()),
+        ("$ git tag v1", "trigger")
+    );
+    // A session the hooks did not open gets nothing.
+    let other = hook(
+        d,
+        &db,
+        "pre-tool-use",
+        json!({"session_id": "unknown", "cwd": cwd, "tool_name": "Bash",
+               "tool_input": {"command": "git tag v3"}}),
+    );
+    assert_eq!(other, Value::Null);
+}

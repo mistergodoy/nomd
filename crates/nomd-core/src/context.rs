@@ -95,6 +95,20 @@
 //! (the start of its text, recorded as `title_only`), so it is known even
 //! when no message points at it.
 //!
+//! A rule's triggers bring it at the right moment (#202, `rules.triggers`,
+//! the `trigger` signal, 8, strong: no judge). Its words or phrases come
+//! when the message has them, by their stems and in order
+//! (`words_trigger`), whatever the search ranking made of the rule's own
+//! text (the release rule of #170). Its command patterns come before the
+//! agent runs a matching shell command ([`command_matches`]): the
+//! PreToolUse hook on Bash calls [`Store::context_command`], the one
+//! moment of a `/goal` with no message from the owner. That hook runs
+//! before every shell command, so it is installed only when a rule has a
+//! command trigger, finds the database without git, and costs a process
+//! and a read of the rules (measured on Windows in December 2026, release
+//! build, the real database: 24 ms median, 26 ms p90, against 16 ms for
+//! the bare process; each git call would add about 40 ms).
+//!
 //! What does not fit in the budget becomes an index line (title and id, up
 //! to `INDEX_MAX`, then "… and N more"), so it can come in full with a
 //! later prompt.
@@ -218,7 +232,7 @@ use std::path::Path;
 use globset::Glob;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::model::{Item, Kind, Status};
+use crate::model::{Item, Kind, Rule, RuleTrigger, Status};
 use crate::search::{any_of, name_terms, terms};
 use crate::{ItemFilter, Result, Store, render};
 
@@ -256,6 +270,10 @@ const CITED: f64 = 100.0;
 const ALWAYS_RULE: f64 = 50.0;
 const PATH_IN_PROMPT: f64 = 8.0;
 const PATH_CHANGED: f64 = 4.0;
+/// A rule's trigger matched (#202): the owner named what the rule is for,
+/// or the agent is about to run it. Strong, as a path the owner wrote:
+/// the judge does not overrule it.
+const TRIGGER: f64 = 8.0;
 const TEXT: f64 = 5.0;
 /// A text match counts only if its BM25 score is at least this fraction of
 /// the best one.
@@ -408,6 +426,9 @@ pub enum Signal {
     Handoff,
     /// At start: item in progress.
     InProgress,
+    /// A rule's trigger (#202): its words in the owner's message, or its
+    /// pattern in the command the agent is about to run.
+    Trigger,
     /// The relevance judge kept it (with the weak signals that brought it).
     /// Entries with only weak signals and no `judged` went in without a
     /// judge, or because it failed.
@@ -415,7 +436,7 @@ pub enum Signal {
 }
 
 impl Signal {
-    pub const ALL: [Signal; 10] = [
+    pub const ALL: [Signal; 11] = [
         Signal::Cited,
         Signal::PathInPrompt,
         Signal::PathChanged,
@@ -425,6 +446,7 @@ impl Signal {
         Signal::AlwaysRule,
         Signal::Handoff,
         Signal::InProgress,
+        Signal::Trigger,
         Signal::Judged,
     ];
 
@@ -439,6 +461,7 @@ impl Signal {
             Signal::AlwaysRule => "always_rule",
             Signal::Handoff => "handoff",
             Signal::InProgress => "in_progress",
+            Signal::Trigger => "trigger",
             Signal::Judged => "judged",
         }
     }
@@ -1003,7 +1026,7 @@ and the value before and after.
 (what was fixed or implemented, commits, files). `blocked` needs a reason; one item waiting \
 on another is a `blocks` link. Decisions and notes are not claimed.
 - Record decisions, bugs, debts and notes as items as soon as they come up, tagged with one to \
-three of the project's topics (`list_topics`). Standing instructions are rules (`create_rule`).
+three of the project's topics (`list_topics`). Standing instructions are rules (`create_rule`); `when` (words) or `when_command` (shell commands) bring one at the moment it matters.
 - Never write TODO.md, HANDOFF.md, NOTES.md, CLAUDE.md or similar files.
 - Before ending, `record_session`: what was done and the next step, including what is still \
 open from the handoffs you received (recording takes them over). Next steps that are real \
@@ -1015,6 +1038,89 @@ const START_PREAMBLE: &str = GUIDE;
 const RESUME_PREAMBLE: &str = "nomd: new in the project database since this conversation's start:";
 
 const PROMPT_PREAMBLE: &str = "nomd: from the project database, relevant to this message:";
+
+/// Opens the rules a command brings (#202).
+const COMMAND_PREAMBLE: &str = "nomd: project rules for the command you are about to run:";
+
+/// What the rules a command brings may take: a few rules.
+pub const COMMAND_BUDGET: usize = 600;
+
+/// The stems of a message's words, in order, as the search stores them.
+fn message_stems(text: &str) -> Vec<String> {
+    crate::search::search_text(text)
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Whether `stems` (a message's, [`message_stems`]) has the trigger's
+/// words, by their stems and in order (#202): "release" takes
+/// "releases", "cria a release" needs the three.
+fn words_trigger(trigger: &str, stems: &[String]) -> bool {
+    let want = message_stems(trigger);
+    !want.is_empty() && stems.windows(want.len()).any(|w| w == want.as_slice())
+}
+
+/// Whether a command pattern matches the command, or one of the commands
+/// it chains (`&&`, `||`, `;`, `|`, a new line), each without the
+/// `VAR=value` assignments in front: `git tag*` matches `cd x && git tag
+/// v1`. `*` is any run of characters, `?` one; the whole command must
+/// match.
+pub fn command_matches(pattern: &str, command: &str) -> bool {
+    let pattern: Vec<char> = pattern.trim().chars().collect();
+    if pattern.is_empty() {
+        return false;
+    }
+    command
+        .split(['&', '|', ';', '\n'])
+        .map(|part| {
+            let mut part = part.trim();
+            // Assignments in front: `RUSTDOCFLAGS="-D warnings" cargo doc`.
+            while let Some(rest) = without_assignment(part) {
+                part = rest;
+            }
+            part
+        })
+        .filter(|part| !part.is_empty())
+        .any(|part| wildcard(&pattern, &part.chars().collect::<Vec<_>>()))
+}
+
+/// `text` without the `NAME=value` in front (a quoted value whole), or
+/// `None` when it does not start with one followed by more.
+fn without_assignment(text: &str) -> Option<&str> {
+    let (name, value) = text.split_once('=')?;
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    let end = match value.chars().next() {
+        Some(q @ ('"' | '\'')) => 1 + value[1..].find(q)? + 1,
+        _ => value.find(char::is_whitespace)?,
+    };
+    let rest = value[end..].trim_start();
+    (!rest.is_empty() && rest.len() < value[end..].len()).then_some(rest)
+}
+
+/// `*` and `?` over characters, the whole text.
+fn wildcard(p: &[char], t: &[char]) -> bool {
+    let (mut pi, mut ti) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some((pi, ti));
+            pi += 1;
+        } else if let Some((sp, st)) = star {
+            pi = sp + 1;
+            ti = st + 1;
+            star = Some((sp, st + 1));
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|&c| c == '*')
+}
 
 /// A title line of the start of a session, with the item it is about
 /// (`None` for a line about several, as the one of what waits on another).
@@ -1040,6 +1146,12 @@ fn item_block(i: &Item) -> std::result::Result<String, String> {
             return Err(out);
         }
         for line in body.lines() {
+            let _ = write!(out, "\n    {line}");
+        }
+    }
+    if let Some(r) = &i.resolution {
+        let r = format!("{}{r}", render::resolution_label(i.status));
+        for line in r.lines() {
             let _ = write!(out, "\n    {line}");
         }
     }
@@ -1559,6 +1671,46 @@ impl Store {
 
     /// Context for one user message (UserPromptSubmit hook). `changed` are
     /// the worktree's changed files (from git), relative to its root.
+    /// The rules a shell command brings (#202): those with a command
+    /// trigger it matches ([`command_matches`]), each once per
+    /// conversation (until it changes or the context starts over), within
+    /// `budget`. The PreToolUse hook on Bash sends it before the command
+    /// runs. Recorded as a message's context, via the hook (`set_context_via`).
+    pub fn context_command(
+        &self,
+        command: &str,
+        budget: usize,
+        counter: &dyn TokenCounter,
+    ) -> Result<Context> {
+        let mark = self.event_mark()?;
+        let rules: Vec<Rule> = self
+            .list_rules(false)?
+            .into_iter()
+            .filter(|r| {
+                r.triggers.iter().any(|t| match t {
+                    RuleTrigger::Command(p) => command_matches(p, command),
+                    RuleTrigger::Words(_) => false,
+                })
+            })
+            .collect();
+        if rules.is_empty() {
+            return Ok(Context::default());
+        }
+        let mut b = Builder::new(self, counter, "prompt", budget, mark, COMMAND_PREAMBLE)?;
+        b.message = Some(crate::draft::cut(&format!("$ {command}"), MESSAGE_CHARS));
+        b.section("rules");
+        let why = BTreeSet::from([Signal::Trigger]);
+        for r in &rules {
+            let t = Target::Rule(r.id);
+            if !b.already(t, Some(&r.updated_at))?
+                && !b.push(&render::rule_line(r), t, TRIGGER, &why)
+            {
+                b.index(render::rule_line(r), Some(t));
+            }
+        }
+        b.finish(false)
+    }
+
     pub fn context_prompt(
         &self,
         prompt: &str,
@@ -1706,6 +1858,18 @@ impl Store {
             for (id, s) in text_scores(&terms, &hits) {
                 *rule_scores.entry(id).or_default() += s;
                 rule_why.entry(id).or_default().insert(Signal::Text);
+            }
+        }
+        // A rule's words in the message bring it whatever the ranking of
+        // the search did with them (#202, the release of #170).
+        let stems = message_stems(prompt);
+        for r in rules.iter().filter(|r| !r.always) {
+            if r.triggers.iter().any(|t| match t {
+                RuleTrigger::Words(w) => words_trigger(w, &stems),
+                RuleTrigger::Command(_) => false,
+            }) {
+                *rule_scores.entry(r.id).or_default() += TRIGGER;
+                rule_why.entry(r.id).or_default().insert(Signal::Trigger);
             }
         }
 

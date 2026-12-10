@@ -360,6 +360,27 @@ pub const CLI: &[Entry] = &[
                 "Comes when a message or the diff touches those paths.",
                 "Vem quando uma mensagem ou o diff toca esses caminhos.",
             ),
+            ex(
+                r#"nomd rule add "Release notes by hand" --when release --when-cmd "git tag*""#,
+                "Comes when the message says release, and before a git tag runs.",
+                "Vem quando a mensagem fala em release, e antes de um git tag rodar.",
+            ),
+        ],
+    },
+    Entry {
+        name: "rule when",
+        pt: "Troca o que traz uma regra na hora certa: palavras da mensagem do dono e padrões de comandos do shell. Sem nenhum, a regra vem só pela busca",
+        examples: &[
+            ex(
+                r#"nomd rule when 11 --word release --word "nova versão" --cmd "gh release*""#,
+                "R11 comes with those words, and before gh release runs.",
+                "A R11 vem com essas palavras, e antes de um gh release rodar.",
+            ),
+            ex(
+                "nomd rule when 11",
+                "No triggers: R11 comes by search only.",
+                "Sem gatilhos: a R11 vem só pela busca.",
+            ),
         ],
     },
     Entry {
@@ -849,6 +870,15 @@ pub const MCP: &[Entry] = &[
             r#"{"text": "Run cargo test before every commit", "always": true}"#,
             "Goes into the start of every session.",
             "Entra no início de toda sessão.",
+        )],
+    },
+    Entry {
+        name: "set_rule_triggers",
+        pt: "Troca o que traz uma regra na hora certa: when, palavras ou frases da mensagem do dono (pelo radical); when_command, padrões do comando do shell que o agente vai rodar. Os dois vazios: a regra vem só pela busca",
+        examples: &[ex(
+            r#"{"id": 11, "when": ["release", "nova versão"], "when_command": ["git tag*", "gh release*"]}"#,
+            "R11 comes with those words, and before those commands run.",
+            "A R11 vem com essas palavras, e antes desses comandos rodarem.",
         )],
     },
     Entry {

@@ -113,7 +113,7 @@ fn start_brings_rules_handoff_and_work_in_progress_once() {
     // With how long it has been in progress (#119).
     assert!(
         text.starts_with(&format!("#{wip}"))
-            && text.contains("Hook installer  (since 20")
+            && text.contains("Hook installer  [claimed by cli]  (since 20")
             && text.ends_with(", under an hour)\n"),
         "{text}"
     );
@@ -235,7 +235,7 @@ fn a_long_handoff_does_not_push_out_the_to_do_titles() {
 fn prompt_selects_by_citation_path_and_text() {
     let mut s = store();
     let cited = item(&mut s, Kind::Task, "Old finished task", None, &[]);
-    s.set_status(cited, Status::Done, None).unwrap();
+    s.finish_item(cited, Some("done in a test")).unwrap();
     let by_path = item(
         &mut s,
         Kind::Debt,
@@ -252,7 +252,7 @@ fn prompt_selects_by_citation_path_and_text() {
     );
     let unrelated = item(&mut s, Kind::Task, "Write the README", None, &[]);
     let closed = item(&mut s, Kind::Task, "Sessão antiga de worktree", None, &[]);
-    s.set_status(closed, Status::Done, None).unwrap();
+    s.finish_item(closed, Some("done in a test")).unwrap();
 
     // Created before the session: not by it.
     s.ensure_session().unwrap();
@@ -887,7 +887,10 @@ fn start_tells_the_time_and_how_long_things_have_been_so() {
     assert!(t.contains(&format!("{GUIDE}\nnow: 20")), "{t}");
     assert!(t.contains(" local time (20"), "{t}");
     // How long the item has been in progress, and the handoff's age.
-    assert!(t.contains("Pilot for a month  (since 20"), "{t}");
+    assert!(
+        t.contains("Pilot for a month  [claimed by cli]  (since 20"),
+        "{t}"
+    );
     assert!(t.contains(", 2 days)"), "{t}");
     assert!(t.contains(", under an hour ago on main)"), "{t}");
     // An item waiting on another one is not in the to-do list, but a line
@@ -971,7 +974,7 @@ fn an_item_the_conversation_has_comes_as_its_changes_until_a_compaction() {
     // A message citing it after another change: the change only.
     age_injections(&s);
     s.start_session(Some("b")).unwrap();
-    s.set_status(id, Status::Done, None).unwrap();
+    s.finish_item(id, Some("done in a test")).unwrap();
     s.start_session(Some("a")).unwrap();
     let p = prompt(&s, &format!("is #{id} done?"));
     assert!(p.contains("changed since you got it"), "{p}");
@@ -1012,7 +1015,7 @@ fn a_change_in_the_same_second_as_the_delivery_is_not_lost() {
     assert!(changes.contains("status: open -> in_progress"), "{changes}");
     // A message citing it after another same-second change.
     s.start_session(Some("b")).unwrap();
-    s.set_status(id, Status::Done, None).unwrap();
+    s.finish_item(id, Some("done in a test")).unwrap();
     s.start_session(Some("a")).unwrap();
     let p = prompt(&s, &format!("is #{id} done?"));
     assert!(p.contains("in_progress -> done"), "{p}");
@@ -1053,7 +1056,7 @@ fn the_compaction_gets_the_current_state_of_what_the_conversation_has() {
     let text = s.show_text(id, History::Hidden, false).unwrap();
     s.record_pull(id, "MCP show", &text).unwrap();
     s.start_session(Some("b")).unwrap();
-    s.set_status(id, Status::Done, None).unwrap();
+    s.finish_item(id, Some("done in a test")).unwrap();
     s.start_session(Some("a")).unwrap();
     let mine = item(&mut s, Kind::Note, "Found on the way", None, &[]);
 
@@ -1255,4 +1258,104 @@ fn a_body_comes_whole_or_not_at_all() {
     // The medium one was given whole: only what changed.
     let shown = s.show_text(m, History::Hidden, false).unwrap();
     assert!(!shown.contains("end of the medium body"), "{shown}");
+}
+
+/// #202: a rule's triggers bring it at the right moment. Its words in the
+/// owner's message, by their stems, whatever the search made of its text
+/// (the release rule of #170 missed "cria a release 0.4.0" and "faz o
+/// lançamento da 0.4"); its command patterns before the agent runs a
+/// command, once per conversation.
+#[test]
+fn a_rule_comes_with_its_words_and_its_commands() {
+    use nomd_core::RuleTrigger::{Command, Words};
+    let mut s = store();
+    let release = "Release notes summarize the version: Upgrading, What's new, Fixes; \
+                   never only the list of commits";
+    let r = s
+        .create_rule_with(
+            "project",
+            release,
+            false,
+            &[
+                Words("release".into()),
+                Words("lançamento".into()),
+                Words("nova versão".into()),
+                Words("publicar".into()),
+                Words("tag".into()),
+                Command("git tag*".into()),
+                Command("gh release*".into()),
+            ],
+        )
+        .unwrap();
+    s.create_rule("project", "Parser errors carry the line and column", false)
+        .unwrap();
+    for m in [
+        "cria a release 0.4.0",
+        "publica a tag v0.4.0 no GitHub",
+        "vamos lançar uma nova versão",
+        "faz o lançamento da 0.4",
+        "prepara as novas releases",
+        "sobe a versão para 0.4.0 e publica",
+    ] {
+        let t = prompt(&s, m);
+        assert!(t.contains("Release notes summarize"), "{m}: {t}");
+    }
+    // A phrase needs its words in order; a message about something else
+    // does not bring it.
+    for m in ["a versão nova do parser", "corrige o parser"] {
+        assert!(!prompt(&s, m).contains("Release notes"), "{m}");
+    }
+    // Recorded in a session, with the signal that brought it.
+    s.start_session(Some("cmd")).unwrap();
+    assert!(prompt(&s, "cria a release 0.4.0").contains("Release notes"));
+    let signals: String = s
+        .connection()
+        .query_row(
+            "SELECT signals FROM injections WHERE target_type = 'rule' AND target_id = ?1",
+            [r],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(signals.contains("trigger"), "{signals}");
+    s.reset_context().unwrap();
+
+    // Commands: once per conversation.
+    let command = |s: &Store, c: &str| {
+        s.context_command(c, nomd_core::context::COMMAND_BUDGET, &DEFAULT_COUNTER)
+            .unwrap()
+            .text
+    };
+    assert_eq!(command(&s, "git status"), "");
+    let t = command(&s, "cd repo && git tag -a v0.4.0 -m 'v0.4.0'");
+    assert!(
+        t.starts_with("nomd: project rules for the command you are about to run:"),
+        "{t}"
+    );
+    assert!(t.contains(&format!("R{r} (project): Release notes")), "{t}");
+    assert!(!t.contains("Parser errors"), "{t}");
+    assert_eq!(command(&s, "git tag v0.4.1"), "", "the conversation has it");
+    // A new context epoch (a compaction) brings it again.
+    s.reset_context().unwrap();
+    assert!(command(&s, "GH_TOKEN=\"x y\" gh release create v0.4.0").contains("Release notes"));
+}
+
+/// The command patterns of #202: the whole command or one it chains,
+/// without the assignments in front.
+#[test]
+fn command_patterns() {
+    use nomd_core::context::command_matches as m;
+    assert!(m("git tag*", "git tag v1"));
+    assert!(m("git tag*", "cd x && git tag v1 && git push --tags"));
+    assert!(m("git tag*", "git status; git tag"));
+    assert!(m("cargo run*", "RUST_LOG=debug cargo run -- todo"));
+    assert!(m("cargo run*", "A='1 2' B=3 cargo run"));
+    assert!(m("target/debug/nomd*", "./x | target/debug/nomd todo"));
+    assert!(m("git ta?", "git tag"));
+    assert!(!m("git tag*", "git status"));
+    assert!(
+        !m("git tag*", "echo git tag"),
+        "the whole command, not a piece"
+    );
+    assert!(!m("git tag", "git tag v1"), "no star, the exact command");
+    assert!(!m("", "git tag"));
 }

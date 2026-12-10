@@ -23,7 +23,11 @@
 //!   items the conversation has, with their current state, named instead
 //!   of rebuilt from a delivery and the changes after it (#128, #129).
 //!   Nothing for a session without such items.
-//! - `pre-tool-use` (PreToolUse, nomd's MCP tools only): when a subagent
+//! - `pre-tool-use` (PreToolUse) on Bash, installed only when a rule has
+//!   a command trigger: the rules the command about to run triggers, as
+//!   context, once per conversation (#202, [`command_rules`]). It runs
+//!   before every shell command, so it opens no git and the database only.
+//! - `pre-tool-use` (PreToolUse) on nomd's MCP tools: when a subagent
 //!   makes the call, records which one (`agent_calls`, by Claude Code's
 //!   `tool_use_id`). A subagent shares the session and the MCP server with
 //!   the agent that started it, not its conversation; the MCP server
@@ -58,7 +62,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context as _, Result, bail};
 use clap::ValueEnum;
-use nomd_core::context::{DEFAULT_COUNTER, PROMPT_BUDGET, START_BUDGET};
+use nomd_core::context::{COMMAND_BUDGET, DEFAULT_COUNTER, PROMPT_BUDGET, START_BUDGET};
 use nomd_core::draft::Activity;
 use nomd_core::verify::{Severity, VerifyOptions};
 use nomd_core::{Actor, Store, db, git, location};
@@ -105,12 +109,15 @@ impl Event {
         }
     }
 
-    /// The tools the hook runs for (the settings' `matcher`); `None`: the
-    /// event has no matcher.
-    fn matcher(self) -> Option<&'static str> {
+    /// The tools the hook runs for, one settings group each (the
+    /// `matcher`); `[None]`: the event has no matcher. `bash`: the hook
+    /// also runs before every shell command (rules with a command
+    /// trigger, #202).
+    fn matchers(self, bash: bool) -> Vec<Option<&'static str>> {
         match self {
-            Event::PreToolUse => Some(NOMD_TOOLS),
-            _ => None,
+            Event::PreToolUse if bash => vec![Some(NOMD_TOOLS), Some(BASH)],
+            Event::PreToolUse => vec![Some(NOMD_TOOLS)],
+            _ => vec![None],
         }
     }
 
@@ -130,6 +137,9 @@ impl Event {
 /// `nomd` (what `init` registers).
 const NOMD_TOOLS: &str = "mcp__nomd__.*";
 
+/// The PreToolUse matcher of shell commands (#202).
+const BASH: &str = "Bash";
+
 /// The fields nomd reads; Claude Code sends more.
 #[derive(Debug, Default, Deserialize)]
 struct Input {
@@ -146,6 +156,10 @@ struct Input {
     transcript_path: Option<String>,
     /// PreToolUse: the call's id, which the MCP server gets in `_meta`.
     tool_use_id: Option<String>,
+    /// PreToolUse: the tool called (`Bash`, `mcp__nomd__show`).
+    tool_name: Option<String>,
+    /// PreToolUse: the call's arguments; for Bash, its `command`.
+    tool_input: Option<serde_json::Value>,
     /// Set when a subagent made the call (PreToolUse and other events).
     agent_id: Option<String>,
     agent_type: Option<String>,
@@ -238,6 +252,10 @@ fn handle(event: Event, db: Option<PathBuf>) -> Result<Option<String>> {
     let Some(session) = input.session_id.as_deref().filter(|s| !s.trim().is_empty()) else {
         bail!("hook input has no session_id");
     };
+    // A shell command: the rules it triggers (#202), without git.
+    if event == Event::PreToolUse && input.tool_name.as_deref() == Some(BASH) {
+        return command_rules(&cwd, db, session, &input);
+    }
     // A call from the main conversation: nothing to record, and no reason
     // to open the database before every tool call.
     if event == Event::PreToolUse && (input.agent_id.is_none() || input.tool_use_id.is_none()) {
@@ -501,6 +519,46 @@ fn open(cwd: &Path, db: Option<PathBuf>) -> Result<(PathBuf, Store)> {
     Ok((path, store))
 }
 
+/// PreToolUse on Bash (#202): the rules whose command trigger matches the
+/// command the agent is about to run, once per conversation. It runs
+/// before every shell command, so it stays cheap: no git (the database is
+/// found from the `.git` entries, the actor has no branch: it writes only
+/// deliveries), and nothing at all for a command no rule names. A session
+/// the hooks did not open gets nothing.
+fn command_rules(
+    cwd: &Path,
+    db: Option<PathBuf>,
+    session: &str,
+    input: &Input,
+) -> Result<Option<String>> {
+    let Some(command) = input
+        .tool_input
+        .as_ref()
+        .and_then(|t| t["command"].as_str())
+        .filter(|c| !c.trim().is_empty())
+    else {
+        return Ok(None);
+    };
+    let explicit = db.is_some();
+    let path = match db {
+        Some(p) if p.is_file() => p,
+        Some(p) => bail!("{} does not exist; run `nomd init`", p.display()),
+        None => location::find_without_git(cwd)
+            .or_else(|| location::find(cwd))
+            .ok_or_else(|| NoDatabase(cwd.to_owned()))?,
+    };
+    crate::guard_migration(&path, explicit)?;
+    let mut store = Store::open(&path, Actor::default())
+        .with_context(|| format!("opening {}", path.display()))?;
+    if store.attach_session(session)?.is_none() {
+        return Ok(None);
+    }
+    store.set_agent(input.agent_id.clone());
+    store.set_context_via(Some(Event::PreToolUse.name().to_owned()));
+    let ctx = store.context_command(command, COMMAND_BUDGET, &DEFAULT_COUNTER)?;
+    Ok(context_output(Event::PreToolUse, &ctx.text))
+}
+
 fn context_output(event: Event, text: &str) -> Option<String> {
     (!text.is_empty()).then(|| {
         json!({
@@ -540,12 +598,15 @@ conversation (/clear) or stop, and what is not recorded is lost.
 ";
 
 /// Whether a hook group list (`hooks.<Event>`) runs `command`.
-fn has_command(groups: &[serde_json::Value], command: &str) -> bool {
+/// Whether a group runs `command`; with `matcher`, a group of that
+/// matcher (the PreToolUse hook has two, #202).
+fn has_command(groups: &[serde_json::Value], command: &str, matcher: Option<&str>) -> bool {
     groups.iter().any(|g| {
-        g["hooks"].as_array().is_some_and(|hs| {
-            hs.iter()
-                .any(|h| h["command"].as_str().is_some_and(|c| c.trim() == command))
-        })
+        (matcher.is_none() || g["matcher"].as_str() == matcher)
+            && g["hooks"].as_array().is_some_and(|hs| {
+                hs.iter()
+                    .any(|h| h["command"].as_str().is_some_and(|c| c.trim() == command))
+            })
     })
 }
 
@@ -554,7 +615,17 @@ fn has_command(groups: &[serde_json::Value], command: &str) -> bool {
 /// (where `init --hooks` writes), or in the user's `~/.claude/settings.json`.
 /// The MCP server then leaves the guide to the start context (#82).
 pub fn start_hook_installed(root: &Path) -> bool {
-    let command = format!("nomd hook {}", Event::SessionStart.arg());
+    hook_installed(root, Event::SessionStart, None)
+}
+
+/// Whether nomd's PreToolUse hook on shell commands is installed for the
+/// worktree at `root` (#202), where [`start_hook_installed`] looks.
+pub fn bash_hook_installed(root: &Path) -> bool {
+    hook_installed(root, Event::PreToolUse, Some(BASH))
+}
+
+fn hook_installed(root: &Path, event: Event, matcher: Option<&str>) -> bool {
+    let command = format!("nomd hook {}", event.arg());
     let home = std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from);
@@ -567,15 +638,19 @@ pub fn start_hook_installed(root: &Path) -> bool {
         std::fs::read_to_string(&f)
             .ok()
             .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-            .and_then(|v| v["hooks"][Event::SessionStart.name()].as_array().cloned())
-            .is_some_and(|groups| has_command(&groups, &command))
+            .and_then(|v| v["hooks"][event.name()].as_array().cloned())
+            .is_some_and(|groups| has_command(&groups, &command, matcher))
     })
 }
 
 /// Hook settings for Claude Code, merged into the JSON object `settings`.
 /// Existing nomd hooks are left alone; other hooks are kept. Returns how
 /// many events were added.
-pub fn install(settings: &mut serde_json::Value) -> Result<usize> {
+///
+/// `bash`: also the PreToolUse hook on shell commands, for the rules with
+/// a command trigger (#202); without them, no process runs before every
+/// shell command.
+pub fn install(settings: &mut serde_json::Value, bash: bool) -> Result<usize> {
     let Some(root) = settings.as_object_mut() else {
         bail!("the settings file is not a JSON object");
     };
@@ -592,11 +667,14 @@ pub fn install(settings: &mut serde_json::Value) -> Result<usize> {
             .or_insert_with(|| json!([]))
             .as_array_mut()
             .with_context(|| format!("hooks.{} is not a JSON array", event.name()))?;
-        if !has_command(groups, &command) {
+        for matcher in event.matchers(bash) {
+            if has_command(groups, &command, matcher) {
+                continue;
+            }
             let mut group = json!({
                 "hooks": [{ "type": "command", "command": command, "timeout": 30 }]
             });
-            if let Some(m) = event.matcher() {
+            if let Some(m) = matcher {
                 group["matcher"] = json!(m);
             }
             groups.push(group);
