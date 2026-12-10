@@ -3,6 +3,12 @@
 //! Inside a git repository: `<git-common-dir>/nomd/state.db`, outside version
 //! control and shared by every worktree. Elsewhere: `.nomd/state.db` in the
 //! directory (or an ancestor).
+//!
+//! A submodule is a repository of its own, with its own history and
+//! branches (#196): inside it, the git common dir is
+//! `.git/modules/<name>`, so it has its own database (after a `nomd init`
+//! there), never the superproject's; without one, commands ask for
+//! `nomd init` and the hooks do nothing.
 
 use std::path::{Path, PathBuf};
 

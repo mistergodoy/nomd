@@ -1160,3 +1160,65 @@ fn gc_and_rewritten_history() {
     assert_eq!(pending(d, "2").as_deref(), Some("feat"));
     assert_eq!(pending(d, "1").as_deref(), Some("spike"));
 }
+
+/// #196: a submodule is a repository of its own: inside it nomd finds the
+/// submodule's database (`.git/modules/<name>/nomd`), not the
+/// superproject's; without one, a command asks for `nomd init` and the
+/// hooks do nothing. `md scan` leaves the submodule's files to it. With a
+/// sparse checkout, files out of the cone are not on disk: `md scan` does
+/// not list them.
+#[test]
+fn submodules_and_sparse_checkout() {
+    let tmp = repo();
+    let d = tmp.path();
+    let side = tempfile::tempdir().unwrap();
+    let lib = side.path().join("lib");
+    std::fs::create_dir(&lib).unwrap();
+    git(&lib, &["init", "-q", "-b", "main"]);
+    git(&lib, &["config", "user.name", "t"]);
+    git(&lib, &["config", "user.email", "t@example.invalid"]);
+    std::fs::write(lib.join("NOTES.md"), "# Lib notes\n").unwrap();
+    git(&lib, &["add", "-A"]);
+    git(&lib, &["commit", "-qm", "lib"]);
+    git(
+        d,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            lib.to_str().unwrap(),
+            "lib",
+        ],
+    );
+    git(d, &["commit", "-qm", "add lib"]);
+    let sub = d.join("lib");
+
+    ok(d, &["add", "In the superproject"]); // #1
+    let out = run(&sub, &["ls"]);
+    assert!(!out.status.success(), "no database of its own yet");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("nomd init"), "{err}");
+    hook(&sub, "session-start", "cc-sub");
+    ok(&sub, &["init"]);
+    assert!(d.join(".git/modules/lib/nomd/state.db").is_file());
+    let listed = ok(&sub, &["ls"]);
+    assert!(!listed.contains("In the superproject"), "{listed}");
+    assert!(ok(d, &["ls"]).contains("In the superproject"));
+    let plan = ok(d, &["md", "scan"]);
+    assert!(!plan.contains("NOTES.md"), "the submodule's own: {plan}");
+
+    // Sparse checkout: only `keep/` is on disk.
+    for dir in ["keep", "away"] {
+        std::fs::create_dir(d.join(dir)).unwrap();
+        std::fs::write(d.join(dir).join("TODO.md"), "- [ ] x\n").unwrap();
+    }
+    git(d, &["add", "keep", "away"]);
+    git(d, &["commit", "-qm", "docs"]);
+    git(d, &["sparse-checkout", "set", "keep"]);
+    assert!(!d.join("away/TODO.md").exists());
+    let plan = ok(d, &["md", "scan"]);
+    assert!(plan.contains("keep/TODO.md"), "{plan}");
+    assert!(!plan.contains("away/TODO.md"), "{plan}");
+}
