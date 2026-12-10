@@ -794,7 +794,6 @@ fn the_database_holds_work_to_a_claim_and_a_resolution() {
     assert!(invalid(s.finish_item(o, Some("done"))).contains("is blocked"));
     // Discarding is not finishing: from any status.
     s.set_status(o, Status::Discarded, None).unwrap();
-    let c = s.connection();
     // A decision is not work: neither rule applies.
     let d = s
         .create_item(NewItem::new(Kind::Decision, "Use X"))
