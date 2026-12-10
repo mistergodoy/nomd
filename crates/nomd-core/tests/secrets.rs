@@ -202,3 +202,58 @@ fn verify_finds_what_an_older_nomd_stored() {
         0
     );
 }
+
+/// #177: a secret an older nomd left in the history is masked by the full
+/// run with --fix; the history stays append-only for everything else.
+#[test]
+fn the_full_fix_masks_the_history() {
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let id = s.create_item(NewItem::new(Kind::Task, "Deploy")).unwrap();
+    // An event as an older nomd recorded it, the value whole.
+    s.connection()
+        .execute(
+            "INSERT INTO events (target_type, target_id, action, field, old_value, new_value)
+             VALUES ('item', ?1, 'update', 'body', 'old', ?2)",
+            rusqlite::params![id.to_string(), format!("token {GH}")],
+        )
+        .unwrap();
+    let in_history = "SELECT count(*) FROM events WHERE new_value LIKE '%ghp_%'";
+    let opts = |fix| VerifyOptions { full: true, fix };
+
+    let seen = s.verify(None, opts(false)).unwrap();
+    let f = seen
+        .iter()
+        .find(|f| f.check == "secrets" && f.message.contains("history"))
+        .expect("reported");
+    assert!(
+        f.message.contains("1 value(s)") && !f.fixed,
+        "{}",
+        f.message
+    );
+    assert_eq!(count(&s, in_history), 1);
+
+    let fixed = s.verify(None, opts(true)).unwrap();
+    assert!(
+        fixed
+            .iter()
+            .any(|f| f.check == "secrets" && f.message.contains("history") && f.fixed)
+    );
+    assert_eq!(count(&s, in_history), 0);
+    assert_eq!(
+        count(&s, "SELECT count(*) FROM events WHERE old_value = 'old'"),
+        1,
+        "the other value is kept"
+    );
+    // Still append-only.
+    let e = s
+        .connection()
+        .execute("UPDATE events SET old_value = 'x'", [])
+        .unwrap_err();
+    assert!(e.to_string().contains("append-only"), "{e}");
+    let again = s.verify(None, opts(true)).unwrap();
+    assert!(
+        !again
+            .iter()
+            .any(|f| f.check == "secrets" && f.message.contains("history"))
+    );
+}

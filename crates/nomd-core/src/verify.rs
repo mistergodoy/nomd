@@ -19,8 +19,10 @@
 //! that was removed are ended), tags that are not topics, and
 //! keys, tokens or passwords stored before nomd refused them ([`crate::secrets`]):
 //! in what was written on purpose always, in the captured messages, injected
-//! texts and history only in the full run (`--fix` masks the first two; the
-//! history is append-only).
+//! texts and history only in the full run (`--fix` masks them; for the
+//! history, append-only by a trigger, the trigger is dropped and created
+//! again around the masking, in one transaction, #177; older backups keep
+//! the values).
 //! It fails only if an `error` is left.
 //!
 //! A session ends at `SessionEnd`, which does not run when the desktop app
@@ -642,16 +644,20 @@ impl Store {
                     opts.fix,
                 );
             }
-            let history: i64 = self.secrets_in_history()?;
+            let history = self.secrets_in_history(opts.fix)?;
             if history > 0 {
                 push(
-                    Severity::Info,
+                    Severity::Warning,
                     "secrets",
                     format!(
-                        "{history} value(s) of the history hold a possible secret; the \
-                         history is append-only, so they stay (and in the backups)"
+                        "{history} value(s) of the history hold a possible secret{}",
+                        if opts.fix {
+                            ": masked (older backups still hold them)"
+                        } else {
+                            "; nomd verify --fix masks them"
+                        }
                     ),
-                    false,
+                    opts.fix,
                 );
             }
         }
@@ -733,22 +739,51 @@ impl Store {
         Ok(n)
     }
 
-    /// Values of the history (`events`) with a secret.
-    fn secrets_in_history(&self) -> Result<i64> {
-        let rows: Vec<(Option<String>, Option<String>)> = self
-            .connection()
+    /// Values of the history (`events`) with a secret; masked with `fix`
+    /// (#177). Returns how many. The history is append-only by a trigger:
+    /// masking drops it and creates it again from its own SQL, in one
+    /// transaction that changes nothing else, so no migration is needed
+    /// and the rule holds for every other write.
+    fn secrets_in_history(&self, fix: bool) -> Result<usize> {
+        let conn = self.connection();
+        let rows: Vec<(i64, Option<String>, Option<String>)> = conn
             .prepare(
-                "SELECT old_value, new_value FROM events
+                "SELECT id, old_value, new_value FROM events
                   WHERE old_value IS NOT NULL OR new_value IS NOT NULL",
             )?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
-        Ok(rows
-            .iter()
-            .flat_map(|(o, n)| [o, n])
-            .flatten()
-            .filter(|t| !crate::secrets::scan(t).is_empty())
-            .count() as i64)
+        let masked = |v: &Option<String>| match v.as_deref().map(crate::secrets::mask) {
+            Some(std::borrow::Cow::Owned(m)) => Some(m),
+            _ => None,
+        };
+        let mut n = 0;
+        let mut changes = Vec::new();
+        for (id, old, new) in &rows {
+            let (o, w) = (masked(old), masked(new));
+            n += usize::from(o.is_some()) + usize::from(w.is_some());
+            if o.is_some() || w.is_some() {
+                changes.push((*id, o.or_else(|| old.clone()), w.or_else(|| new.clone())));
+            }
+        }
+        if fix && !changes.is_empty() {
+            let trigger: String = conn.query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'events_append_only'",
+                [],
+                |r| r.get(0),
+            )?;
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch("DROP TRIGGER events_append_only")?;
+            for (id, old, new) in &changes {
+                tx.execute(
+                    "UPDATE events SET old_value = ?1, new_value = ?2 WHERE id = ?3",
+                    rusqlite::params![old, new, id],
+                )?;
+            }
+            tx.execute_batch(&trigger)?;
+            tx.commit()?;
+        }
+        Ok(n)
     }
 
     /// Rows whose `search_*` columns differ from what the current
