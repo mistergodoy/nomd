@@ -923,3 +923,65 @@ fn a_commit_made_while_the_session_is_idle_is_not_its_own() {
     hook(d, "prompt", "cc-b");
     assert!(!asks_b(d), "the commit came while it was idle");
 }
+
+/// #192: worktrees. One added finds the same database and writes on its
+/// branch; its focus (kept by its root, #167) follows it when it is moved,
+/// by its branch; a session left open in it ends once it is removed; a
+/// focus with nowhere to go is dropped.
+#[test]
+fn adding_moving_and_removing_worktrees() {
+    let tmp = repo();
+    let d = tmp.path();
+    let side = tempfile::tempdir().unwrap();
+    let wt = side.path().join("wt");
+    let wt_s = wt.to_str().unwrap();
+    git(d, &["worktree", "add", "-q", "-b", "feat", wt_s]);
+
+    // The same database, the worktree's branch.
+    hook(&wt, "session-start", "cc-w");
+    ok(&wt, &["add", "On the worktree"]); // #1
+    assert_eq!(pending(d, "1").as_deref(), Some("feat"));
+    assert_eq!(ok(&wt, &["focus", "imported"]), "focus: imported\n");
+    ok(d, &["verify", "--fix"]);
+    assert_eq!(ok(&wt, &["focus"]), "focus: imported\n", "untouched");
+
+    // Moved: the focus follows the branch to the new root.
+    let moved = side.path().join("moved");
+    git(d, &["worktree", "move", wt_s, moved.to_str().unwrap()]);
+    let report = ok(d, &["verify", "--fix"]);
+    assert!(report.contains("follows its branch"), "{report}");
+    assert_eq!(ok(&moved, &["focus"]), "focus: imported\n");
+
+    // Removed: the session left open there ends (after its quiet minute).
+    let db = d.join(".git").join("nomd").join("state.db");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute(
+            "UPDATE sessions SET activity_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-5 minutes')
+              WHERE ended_at IS NULL",
+            [],
+        )
+        .unwrap();
+    git(
+        d,
+        &["worktree", "remove", "--force", moved.to_str().unwrap()],
+    );
+    let report = ok(d, &["verify", "--fix"]);
+    assert!(
+        report.contains("in a worktree that was removed"),
+        "{report}"
+    );
+    assert!(report.contains("is dropped"), "{report}");
+    let open: i64 = rusqlite::Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM sessions WHERE ended_at IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(open, 0);
+    // The branch is still there, its work pending.
+    assert!(active(d, "feat"));
+    assert_eq!(pending(d, "1").as_deref(), Some("feat"));
+}

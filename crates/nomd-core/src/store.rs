@@ -1017,6 +1017,60 @@ impl Store {
         Ok(names)
     }
 
+    /// The worktrees that have a focus (#192): (root, topics as stored).
+    pub fn focused_worktrees(&self) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT substr(key, 7), value FROM meta WHERE key LIKE 'focus:%' ORDER BY key",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Moves the focus of worktree `from` (gone) to worktree `to`, or drops
+    /// it with `None` (#192). Each key change is an event, as in
+    /// [`Store::set_focus`].
+    pub fn move_focus(&mut self, from: &str, to: Option<&str>) -> Result<()> {
+        let old_key = format!("focus:{from}");
+        self.write_with(false, |w| {
+            let value: Option<String> = w
+                .conn
+                .query_row("SELECT value FROM meta WHERE key = ?1", [&old_key], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            let Some(value) = value else {
+                return Ok(());
+            };
+            w.conn
+                .execute("DELETE FROM meta WHERE key = ?1", [&old_key])?;
+            w.event(
+                "project",
+                "focus",
+                "delete",
+                Some(&old_key),
+                Some(&value),
+                None,
+            )?;
+            if let Some(to) = to {
+                let new_key = format!("focus:{to}");
+                w.conn.execute(
+                    "INSERT INTO meta(key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO NOTHING",
+                    [&new_key, &value],
+                )?;
+                w.event(
+                    "project",
+                    "focus",
+                    "create",
+                    Some(&new_key),
+                    None,
+                    Some(&value),
+                )?;
+            }
+            Ok(())
+        })
+    }
+
     /// The open tasks, debts and bugs left out of [`Store::todo`] because
     /// they wait on another item: an open blocker or an open child (#120).
     /// Most urgent first, then oldest, like the to-do list. Items in

@@ -216,6 +216,29 @@ pub fn renames(dir: &Path) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The repository's worktrees that exist (`git worktree list`): each one's
+/// root and the branch it is on (`None`: detached or bare). Empty outside
+/// git.
+pub fn worktrees(dir: &Path) -> Vec<(String, Option<String>)> {
+    let Some(out) = run(dir, &["worktree", "list", "--porcelain"]) else {
+        return Vec::new();
+    };
+    let mut list: Vec<(String, Option<String>)> = Vec::new();
+    for line in out.lines() {
+        if let Some(path) = line.strip_prefix("worktree ") {
+            list.push((path.to_owned(), None));
+        } else if let Some(b) = line.strip_prefix("branch refs/heads/")
+            && let Some(last) = list.last_mut()
+        {
+            last.1 = Some(b.to_owned());
+        } else if line == "prunable" || line.starts_with("prunable ") {
+            // Its folder is gone: `git worktree prune` will drop it.
+            list.pop();
+        }
+    }
+    list
+}
+
 /// Where HEAD was each time this worktree left `branch`, newest first
 /// (#183): in HEAD's reflog, the entry before each `checkout: moving from
 /// <branch> to …` (`git switch` writes the same). What a deleted branch

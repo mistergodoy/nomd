@@ -14,7 +14,9 @@
 //! `in_progress` untouched for 14+ days, sessions never ended (no activity
 //! for more than a day, or their transcript deleted), claims of ended
 //! sessions, claims 3+ days old, branches to resolve (`branch.rs`),
-//! branches written to after being resolved, tags that are not topics, and
+//! branches written to after being resolved, worktrees gone (the focus of
+//! one that was moved follows it, by its branch; sessions left open in one
+//! that was removed are ended), tags that are not topics, and
 //! keys, tokens or passwords stored before nomd refused them ([`crate::secrets`]):
 //! in what was written on purpose always, in the captured messages, injected
 //! texts and history only in the full run (`--fix` masks the first two; the
@@ -41,6 +43,8 @@
 
 use std::fmt;
 use std::path::Path;
+
+use rusqlite::OptionalExtension;
 
 use crate::branch::Verdict;
 use crate::search::search_text;
@@ -108,7 +112,111 @@ fn ids(v: &[i64]) -> String {
         .join(", ")
 }
 
+/// Two worktree roots are the same folder: git writes them with forward
+/// slashes; Windows paths ignore case.
+fn same_root(a: &str, b: &str) -> bool {
+    let norm = |p: &str| p.replace('\\', "/").trim_end_matches('/').to_owned();
+    let (a, b) = (norm(a), norm(b));
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(&b)
+    } else {
+        a == b
+    }
+}
+
+/// A worktree root that was removed: absolute, its parent folder still
+/// there, itself gone (not a drive that is just not mounted).
+fn root_gone(root: &str) -> bool {
+    let p = Path::new(root);
+    p.is_absolute() && p.parent().is_some_and(Path::is_dir) && !p.exists()
+}
+
 impl Store {
+    /// Worktrees gone (#192), from `git worktree list` read in `repo`. The
+    /// focus of one is kept by its root (#167): after `git worktree move`
+    /// it follows the branch the worktree's last session was on to the
+    /// worktree now on it (unless that one has a focus of its own);
+    /// otherwise it is dropped. A session left open in a worktree removed
+    /// (`git worktree remove`, the folder deleted) is ended.
+    fn check_worktrees(
+        &mut self,
+        repo: &Path,
+        fix: bool,
+        push: &mut impl FnMut(Severity, &'static str, String, bool),
+    ) -> Result<()> {
+        let live = git::worktrees(repo);
+        if live.is_empty() {
+            return Ok(());
+        }
+        let exists = |root: &str| live.iter().any(|(w, _)| same_root(w, root));
+        let focused = self.focused_worktrees()?;
+        for (root, topics) in &focused {
+            if root.is_empty() || exists(root) || !root_gone(root) {
+                continue;
+            }
+            let branch: Option<String> = self
+                .connection()
+                .query_row(
+                    "SELECT branch FROM sessions WHERE worktree = ?1 AND branch IS NOT NULL
+                      ORDER BY id DESC LIMIT 1",
+                    [root],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let to = branch.and_then(|b| {
+                live.iter()
+                    .find(|(w, lb)| {
+                        lb.as_deref() == Some(b.as_str())
+                            && !focused.iter().any(|(f, _)| same_root(f, w))
+                    })
+                    .map(|(w, _)| w.clone())
+            });
+            let fixed = fix && self.move_focus(root, to.as_deref()).is_ok();
+            let message = match &to {
+                Some(w) => format!(
+                    "the worktree {root} is gone; its focus ({topics}) follows its branch to {w}"
+                ),
+                None => format!("the worktree {root} is gone; its focus ({topics}) is dropped"),
+            };
+            push(Severity::Info, "worktrees", message, fixed);
+        }
+
+        let current = self.actor().session_id;
+        let open: Vec<(i64, String)> = self
+            .connection()
+            .prepare(&format!(
+                "SELECT id, worktree FROM sessions
+                  WHERE ended_at IS NULL AND worktree IS NOT NULL
+                    AND coalesce(activity_at, started_at) < {}
+                    AND id IS NOT ?1 ORDER BY id",
+                minutes_ago(GONE_TRANSCRIPT_MINUTES)
+            ))?
+            .query_map([current], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let gone: Vec<i64> = open
+            .into_iter()
+            .filter(|(_, w)| !exists(w) && root_gone(w))
+            .map(|(id, _)| id)
+            .collect();
+        if !gone.is_empty() {
+            let fixed = fix && gone.iter().all(|&id| self.close_session(id, None).is_ok());
+            push(
+                Severity::Info,
+                "sessions",
+                format!(
+                    "{} session(s) never ended in a worktree that was removed: {}",
+                    gone.len(),
+                    gone.iter()
+                        .map(|i| i.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                fixed,
+            );
+        }
+        Ok(())
+    }
+
     /// Runs every check. `repo` is the worktree to read branches from
     /// (`None`: branch checks are skipped).
     pub fn verify(&mut self, repo: Option<&Path>, opts: VerifyOptions) -> Result<Vec<Finding>> {
@@ -407,6 +515,11 @@ impl Store {
                 ),
                 false,
             );
+        }
+
+        // ---- worktrees gone (#192): moved, removed or deleted by hand.
+        if let Some(repo) = repo {
+            self.check_worktrees(repo, opts.fix, &mut push)?;
         }
 
         // ---- branches
