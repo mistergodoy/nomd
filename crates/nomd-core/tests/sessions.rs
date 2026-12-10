@@ -274,6 +274,66 @@ fn a_handoff_is_pending_until_a_session_that_got_it_records_its_own() {
 }
 
 #[test]
+fn a_handoff_written_again_after_it_was_taken_over_is_pending_again() {
+    // #211: sessions 30, 31 and 32 of the pilot.
+    let mut s = store();
+    start(&mut s, "a");
+    let a = s.record_session("did A", "do A2").unwrap();
+
+    // B is opened beside A, gets A's handoff and records its own.
+    assert!(start(&mut s, "b").contains("did A"));
+    let b = s.actor().session_id.unwrap();
+    s.record_session("did B", "do B2").unwrap();
+    assert_eq!(s.get_session(a).unwrap().unwrap().taken_over_by, Some(b));
+
+    // A goes on (compacted, it gets B's handoff) and records again.
+    assert!(start(&mut s, "a").contains("did B"));
+    assert_eq!(s.actor().session_id, Some(a));
+    // The same text again: B saw it, it stays taken over.
+    s.record_session("did A", "do A2").unwrap();
+    assert_eq!(s.get_session(a).unwrap().unwrap().taken_over_by, Some(b));
+    // Something new: B saw an older version, A's is pending again.
+    s.record_session("did A and more", "do A3").unwrap();
+    let got = s.get_session(a).unwrap().unwrap();
+    assert_eq!((got.taken_over_at, got.taken_over_by), (None, None));
+    assert_eq!(pending(&s), vec![a], "B's taken over by A");
+    let reset: String = s
+        .connection()
+        .query_row(
+            "SELECT old_value || '>' || new_value FROM events
+              WHERE target_type = 'session' AND target_id = ?1 AND field = 'taken_over'
+              ORDER BY id DESC LIMIT 1",
+            [a.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(reset, format!("{b}>pending"));
+
+    // B, still open, records again: it got A's handoff before A's last
+    // change, so it does not take the new one over (B's own, taken over by
+    // A in an older version, is pending again too).
+    s.connection()
+        .execute(
+            "UPDATE injections SET at = '2000-01-01T00:00:00Z' WHERE session_id = ?1",
+            [b],
+        )
+        .unwrap();
+    s.set_session(Some(b));
+    s.record_session("did B and more", "do B3").unwrap();
+    assert_eq!(pending(&s), vec![b, a]);
+
+    // The next session gets A's last version and carries both on.
+    let text = start(&mut s, "c");
+    assert!(
+        text.contains("did A and more") && text.contains("do A3"),
+        "{text}"
+    );
+    let c = s.record_session("did C", "do C2").unwrap();
+    assert_eq!(pending(&s), vec![c]);
+    assert_eq!(s.get_session(a).unwrap().unwrap().taken_over_by, Some(c));
+}
+
+#[test]
 fn a_handoff_can_be_closed_by_hand() {
     let mut s = store();
     let a = s.record_session("did A", "do B").unwrap();

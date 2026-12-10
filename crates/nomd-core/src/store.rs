@@ -1845,10 +1845,12 @@ impl Store {
             .as_deref()
             .and_then(|w| crate::git::head_commit(Path::new(w)));
         self.write(|w| {
-            let (old_summary, old_next): (Option<String>, Option<String>) = w.conn.query_row(
-                "SELECT summary, next_step FROM sessions WHERE id = ?1",
+            type Old = (Option<String>, Option<String>, Option<String>, Option<i64>);
+            let (old_summary, old_next, taken_at, taken_by): Old = w.conn.query_row(
+                "SELECT summary, next_step, taken_over_at, taken_over_by
+                   FROM sessions WHERE id = ?1",
                 [id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )?;
             w.conn.execute(
                 "UPDATE sessions SET summary = ?1, next_step = ?2, handoff_source = NULL
@@ -1856,6 +1858,26 @@ impl Store {
                 params![summary, next_step, id],
             )?;
             let sid = id.to_string();
+            // Taken over, then written again with something new (#211): who
+            // took it over saw an older version, so this one is pending again
+            // for the next session. The same text again stays taken over.
+            let changed =
+                old_summary.as_deref() != Some(summary) || old_next.as_deref() != Some(next_step);
+            if taken_at.is_some() && changed {
+                w.conn.execute(
+                    "UPDATE sessions SET taken_over_at = NULL, taken_over_by = NULL WHERE id = ?1",
+                    [id],
+                )?;
+                let by = taken_by.map_or_else(|| "closed".to_owned(), |b| b.to_string());
+                w.event(
+                    "session",
+                    &sid,
+                    "update",
+                    Some("taken_over"),
+                    Some(&by),
+                    Some("pending"),
+                )?;
+            }
             if old_summary.as_deref() != Some(summary) {
                 w.event(
                     "session",
@@ -1880,7 +1902,9 @@ impl Store {
             // the one it just recorded. On a branch other than the base,
             // only those of the same branch (#149): a session on a side
             // branch does not carry on the base's work, and the next
-            // session there must still get its handoff.
+            // session there must still get its handoff. Received means
+            // given since its text last changed (#211): a session that got
+            // an older version did not see what was added after.
             let base = w
                 .conn
                 .query_row(
@@ -1896,7 +1920,13 @@ impl Store {
                       WHERE s.id <> ?1 AND s.summary IS NOT NULL AND s.taken_over_at IS NULL
                         AND EXISTS (SELECT 1 FROM injections j
                                      WHERE j.session_id = ?1 AND j.target_type = 'session'
-                                       AND j.target_id = s.id AND j.title_only = 0)
+                                       AND j.target_id = s.id AND j.title_only = 0
+                                       AND j.at >= coalesce(
+                                             (SELECT max(e.at) FROM events e
+                                               WHERE e.target_type = 'session'
+                                                 AND e.target_id = CAST(s.id AS TEXT)
+                                                 AND e.field IN ('summary', 'next_step')),
+                                             ''))
                         AND (?2 IS NULL OR ?3 IS NULL OR ?2 = ?3 OR s.branch IS ?2)
                       ORDER BY s.id",
                 )?
