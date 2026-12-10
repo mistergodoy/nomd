@@ -217,6 +217,32 @@ fn claims_are_exclusive_and_released_on_close() {
     invalid(s.release(a, None));
 }
 
+/// #224: a session does not change the status of an item another session
+/// holds (closing would release that one's claim unseen); its own
+/// subagents and a person (no session) may.
+#[test]
+fn the_status_of_an_item_another_session_holds_is_left_to_it() {
+    let mut s = store();
+    let a = task(&mut s, "a");
+    let one = s.start_session(Some("one")).unwrap();
+    s.claim(a, &nomd_core::session_holder(one)).unwrap();
+    s.start_session(Some("two")).unwrap();
+    let e = invalid(s.set_status(a, Status::Done, None));
+    assert!(e.contains(&format!("claimed by session-{one}")), "{e}");
+    invalid(s.set_status(a, Status::InProgress, None));
+    assert_eq!(s.get_item(a).unwrap().status, Status::Open);
+
+    // Its own session, a subagent of it included.
+    s.set_session(Some(one));
+    s.set_agent(Some("helper".into()));
+    s.set_status(a, Status::InProgress, None).unwrap();
+    s.set_agent(None);
+    // A person, from the CLI.
+    s.set_session(None);
+    s.set_status(a, Status::Done, None).unwrap();
+    assert_eq!(s.get_item(a).unwrap().claimed_by, None);
+}
+
 #[test]
 fn claim_is_atomic_across_connections() {
     let dir = tempfile::tempdir().unwrap();

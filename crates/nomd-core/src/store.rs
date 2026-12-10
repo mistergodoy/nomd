@@ -551,6 +551,18 @@ impl Store {
             if cur.status == status && cur.blocked_reason.as_deref() == reason {
                 return Err(Error::invalid(format!("item {id} is already {status}")));
             }
+            // Another session is working on it (#224): its status is not
+            // changed from here. A subagent goes with its session; a person
+            // (no session) may.
+            if let (Some(sid), Some(holder)) = (w.actor.session_id, cur.claimed_by.as_deref())
+                && holder.split('/').next() != Some(session_holder(sid).as_str())
+            {
+                return Err(Error::invalid(format!(
+                    "item {id} is claimed by {holder}: another session is working on it. \
+                     Leave its status to that session, or, if it is gone, release the \
+                     claim first (nomd release {id})"
+                )));
+            }
             let closed_at = match (cur.status.is_closed(), status.is_closed()) {
                 (true, true) => "closed_at",
                 (false, true) => NOW,
