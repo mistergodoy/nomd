@@ -169,6 +169,9 @@ pub fn pt(en: &str) -> Option<&'static str> {
         "Nothing to do." => "Nada a fazer.",
         "All {} to-do items →" => "Todos os {} itens a fazer →",
         "Waiting on something outside" => "Esperando algo de fora",
+        "{} item(s) waiting on something outside the project; each says what." => {
+            "{} item(ns) esperando algo de fora do projeto; cada um diz o quê."
+        }
 
         // Rules.
         "Standing instructions for the agent: what AGENTS.md and CLAUDE.md used to hold." => {

@@ -7,7 +7,7 @@
 //! | `/rules` | AGENTS.md / CLAUDE.md | rules grouped: always, `project`/`global`, by path; inactive ones marked |
 //! | `/handoff` | HANDOFF.md | pending handoffs (automatic ones marked), open sessions with their draft, taken-over ones; filter by branch |
 //! | `/items` | the rest | every item, filtered |
-//! | `/todo` | TODO.md | the `todo` view, then what waits on another item (an open blocker or child) with what holds it (#120) |
+//! | `/todo` | TODO.md | the `todo` view, then what waits on another item (an open blocker or child) with what holds it (#120), and what waits on something outside (status blocked) with its reason (#199) |
 //! | `/items?kind=…` | decisions, debts, notes… | the list filtered by kind |
 //! | `/item/N` | — | the whole item and its event history (newest first; reverted ones struck through) |
 //! | `/topics` | — | topics with description, aliases and counts by status |
@@ -757,6 +757,31 @@ fn todo(store: &Store) -> Res {
             )
         );
         c.push_str(&item_table_noted(&items, &tags, false, &notes));
+    }
+
+    // What would be here but waits on something outside the project
+    // (#199, status blocked, #15): each row says what, from its reason.
+    let blocked = store.list_items(&ItemFilter {
+        statuses: vec![Status::Blocked],
+        kinds: vec![Kind::Task, Kind::Debt, Kind::Bug],
+        ..ItemFilter::default()
+    })?;
+    if !blocked.is_empty() {
+        let _ = write!(
+            c,
+            "<h2 id=\"blocked\">{}</h2><p class=\"note\">{}</p>",
+            t("Waiting on something outside"),
+            tf(
+                "{} item(s) waiting on something outside the project; each says what.",
+                &[&blocked.len()]
+            )
+        );
+        c.push_str(&item_table_noted(
+            &blocked.iter().collect::<Vec<_>>(),
+            &tags,
+            false,
+            &BTreeMap::new(),
+        ));
     }
 
     Ok(layout(
@@ -3051,6 +3076,38 @@ mod tests {
         // In Portuguese too.
         let pt = get(&s, "/pt/todo").body;
         assert!(pt.contains("Esperando outro item"), "{pt}");
+    }
+
+    #[test]
+    fn todo_lists_what_waits_on_something_outside() {
+        // #199.
+        let mut s = store();
+        let p = get(&s, "/todo");
+        assert!(
+            !p.body.contains("id=\"blocked\""),
+            "none blocked: no section"
+        );
+        let id = s
+            .create_item(NewItem::new(Kind::Task, "Publish the crate"))
+            .unwrap();
+        s.set_status(id, Status::Blocked, Some("a token from the owner"))
+            .unwrap();
+        let p = get(&s, "/todo");
+        let (list, blocked) = p.body.split_once("<h2 id=\"blocked\">").unwrap();
+        assert!(!list.contains("Publish the crate"));
+        assert!(blocked.starts_with("Waiting on something outside</h2>"));
+        assert!(blocked.contains("1 item(s) waiting on something outside the project"));
+        assert!(blocked.contains("Publish the crate"));
+        assert!(
+            blocked.contains("waiting on: a token from the owner"),
+            "{blocked}"
+        );
+        let pt = get(&s, "/pt/todo").body;
+        assert!(pt.contains("Esperando algo de fora"), "{pt}");
+        assert!(
+            pt.contains("1 item(ns) esperando algo de fora do projeto"),
+            "{pt}"
+        );
     }
 
     #[test]
