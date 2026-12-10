@@ -482,7 +482,7 @@ impl Store {
             .prepare(
                 "SELECT DISTINCT b.name FROM branches b JOIN events e ON e.branch = b.name
                   WHERE b.state <> 'active' AND e.at > b.resolved_at
-                    AND e.reverted_at IS NULL AND e.target_type <> 'branch'
+                    AND e.reverted_at IS NULL AND e.target_type NOT IN ('branch', 'session')
                   ORDER BY b.name",
             )?
             .query_map([], |r| r.get(0))?

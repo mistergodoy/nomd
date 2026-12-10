@@ -29,6 +29,9 @@ pub(crate) const ITEM_COLUMNS: &str = "i.id, i.kind, i.title, i.body, i.status, 
         AND b.name = (SELECT nullif(b.name, value) FROM meta WHERE key = 'base_branch') \
         AND EXISTS (SELECT 1 FROM events e \
         WHERE e.branch = b.name AND e.reverted_at IS NULL \
+          AND e.id > coalesce((SELECT max(x.id) FROM events x \
+                                WHERE x.target_type = 'branch' AND x.target_id = b.name \
+                                  AND x.field = 'state' AND x.new_value <> 'active'), 0) \
           AND ((e.target_type = 'item' AND e.target_id = CAST(i.id AS TEXT)) \
             OR (e.target_type IN ('tag', 'ref') AND e.target_id LIKE i.id || ':%'))))";
 
@@ -303,10 +306,19 @@ impl Store {
                 )?;
             }
         }
-        let out = f(&Writer {
+        let mark: i64 =
+            tx.query_row("SELECT coalesce(max(id), 0) FROM events", [], |r| r.get(0))?;
+        let w = Writer {
             conn: &tx,
             actor: &*actor,
-        })?;
+        };
+        let out = f(&w)?;
+        if register_branch
+            && let Some(b) = actor.branch.as_deref()
+            && Some(b) != base_branch.as_deref()
+        {
+            crate::branch::resume_if_resolved(&w, b, mark)?;
+        }
         tx.commit()?;
         Ok(out)
     }

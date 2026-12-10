@@ -747,3 +747,46 @@ fn cherry_picks_patches_and_reverted_merges() {
     assert_eq!(pending(d, "5"), None);
     assert!(ok(d, &["show", "5"]).contains("status: done"));
 }
+
+/// #219: a branch already merged that goes on being used. A session that
+/// only ends there leaves it merged; a new write makes it active again,
+/// pending from that write on, and a discard then reverts only that: what
+/// it wrote before the merge stays as the merge left it.
+#[test]
+fn writing_on_a_branch_after_it_was_merged() {
+    let tmp = repo();
+    let d = tmp.path();
+    git(d, &["switch", "-q", "-c", "feat"]);
+    ok(d, &["add", "Before the merge"]); // #1
+    commit(d, "b.txt");
+    git(d, &["switch", "-q", "main"]);
+    git(d, &["merge", "-q", "--no-ff", "--no-edit", "feat"]);
+    ok(d, &["verify", "--fix"]);
+    assert!(!active(d, "feat"));
+    assert_eq!(pending(d, "1"), None);
+
+    // A session that starts and ends on it writes no work: still merged.
+    git(d, &["switch", "-q", "feat"]);
+    hook(d, "session-start", "cc-1");
+    hook(d, "session-end", "cc-1");
+    assert!(!active(d, "feat"), "{}", ok(d, &["branch", "ls"]));
+
+    // New work on it: active again, and only that is pending.
+    ok(d, &["add", "After the merge"]); // #2
+    assert!(active(d, "feat"), "{}", ok(d, &["branch", "ls"]));
+    assert_eq!(pending(d, "2").as_deref(), Some("feat"));
+    assert_eq!(pending(d, "1"), None, "merged before: definitive");
+    let report = ok(d, &["verify", "--fix"]);
+    assert!(!report.contains("after it was resolved"), "{report}");
+    assert!(active(d, "feat"), "nothing new of it is in the base");
+
+    // Abandoned: the discard reverts what came after the merge only.
+    commit(d, "c.txt");
+    git(d, &["switch", "-q", "main"]);
+    git(d, &["branch", "-q", "-D", "feat"]);
+    let report = ok(d, &["verify", "--fix"]);
+    assert!(report.contains("feat is gone"), "{report}");
+    ok(d, &["branch", "discard", "feat", "--yes"]);
+    assert!(ok(d, &["show", "2"]).contains("status: discarded"));
+    assert!(ok(d, &["show", "1"]).contains("status: open"));
+}

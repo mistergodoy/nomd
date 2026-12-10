@@ -23,6 +23,13 @@
 //! A session on a branch other than the base takes over only that
 //! branch's handoffs (`Store::record_session`, #149).
 //!
+//! A branch already merged or discarded that gets new work (an item, a
+//! link, a tag, a rule: not a session's bookkeeping) is active again
+//! (#219, `resume_if_resolved`), tracked from HEAD at that write, with a
+//! `branch`/`state` event. Only what it wrote after its last resolution
+//! counts as pending or is reverted by a discard (`resolved_mark`): what
+//! came before stays as that resolution left it.
+//!
 //! With a detached HEAD (#184, `git::write_branch`) a write goes to the
 //! branch a rebase in progress is rewriting, or the one a bisect started
 //! from, since both come back to it. A plain checkout of a commit writes
@@ -300,10 +307,13 @@ fn touched_elsewhere(
 }
 
 fn plan(conn: &Connection, branch: &str) -> Result<DiscardPlan> {
-    let mut stmt = conn.prepare(
+    // Only what it wrote since it was last resolved (#219).
+    let mut stmt = conn.prepare(&format!(
         "SELECT id, target_type, target_id, action, field, old_value, new_value
-           FROM events WHERE branch = ?1 AND reverted_at IS NULL ORDER BY id",
-    )?;
+           FROM events WHERE branch = ?1 AND reverted_at IS NULL AND id > {}
+          ORDER BY id",
+        resolved_mark("?1")
+    ))?;
     let events = stmt
         .query_map([branch], |r| {
             Ok(Ev {
@@ -636,6 +646,65 @@ fn resolve(w: &Writer<'_>, name: &str, state: &str) -> Result<()> {
     )
 }
 
+/// The events of branch `name` that count: those after it was last
+/// resolved (#219). SQL for the id they must be past; `name` is an SQL
+/// expression (a column or a parameter).
+pub(crate) fn resolved_mark(name: &str) -> String {
+    format!(
+        "coalesce((SELECT max(x.id) FROM events x
+                    WHERE x.target_type = 'branch' AND x.target_id = {name}
+                      AND x.field = 'state' AND x.new_value <> 'active'), 0)"
+    )
+}
+
+/// After a write on `branch` (events past `mark`): if the branch was
+/// already merged or discarded and the write is work or knowledge (not a
+/// session's bookkeeping), it is active again (#219), tracked from HEAD
+/// now, and these writes are pending like any branch's. What it wrote
+/// before being resolved stays as the resolution left it.
+pub(crate) fn resume_if_resolved(w: &Writer<'_>, branch: &str, mark: i64) -> Result<()> {
+    let state: Option<String> = w
+        .conn
+        .query_row(
+            "SELECT state FROM branches WHERE name = ?1",
+            [branch],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(state) = state.filter(|s| s != "active") else {
+        return Ok(());
+    };
+    let wrote: bool = w.conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM events
+                         WHERE id > ?1 AND branch = ?2
+                           AND target_type NOT IN ('session', 'branch'))",
+        params![mark, branch],
+        |r| r.get(0),
+    )?;
+    if !wrote {
+        return Ok(());
+    }
+    let head = w
+        .actor
+        .worktree
+        .as_deref()
+        .and_then(|d| git::head_commit(Path::new(d)));
+    w.conn.execute(
+        "UPDATE branches SET state = 'active', resolved_at = NULL,
+                start_commit = ?2, worktree = coalesce(?3, worktree)
+          WHERE name = ?1",
+        params![branch, head, w.actor.worktree],
+    )?;
+    w.event(
+        "branch",
+        branch,
+        "update",
+        Some("state"),
+        Some(&state),
+        Some("active"),
+    )
+}
+
 fn mark_reverted(w: &Writer<'_>, ids: &[i64]) -> Result<()> {
     let mut stmt = w.conn.prepare(&format!(
         "UPDATE events SET reverted_at = {NOW} WHERE id = ?1 AND reverted_at IS NULL"
@@ -648,12 +717,16 @@ fn mark_reverted(w: &Writer<'_>, ids: &[i64]) -> Result<()> {
 
 impl Store {
     pub fn list_branches(&self) -> Result<Vec<BranchInfo>> {
-        let mut stmt = self.connection().prepare(
+        // An active branch counts what it wrote since it was resumed
+        // (#219); a resolved one, everything.
+        let mut stmt = self.connection().prepare(&format!(
             "SELECT b.name, b.worktree, b.state, b.start_commit, b.created_at, b.resolved_at,
                     (SELECT count(*) FROM events e
-                      WHERE e.branch = b.name AND e.reverted_at IS NULL)
+                      WHERE e.branch = b.name AND e.reverted_at IS NULL
+                        AND (b.state <> 'active' OR e.id > {}))
                FROM branches b ORDER BY b.state = 'active' DESC, b.created_at, b.name",
-        )?;
+            resolved_mark("b.name")
+        ))?;
         let rows = stmt.query_map([], |r| {
             Ok(BranchInfo {
                 name: r.get(0)?,
