@@ -35,6 +35,17 @@ pub(crate) const ITEM_COLUMNS: &str = "i.id, i.kind, i.title, i.body, i.status, 
           AND ((e.target_type = 'item' AND e.target_id = CAST(i.id AS TEXT)) \
             OR (e.target_type IN ('tag', 'ref') AND e.target_id LIKE i.id || ':%'))))";
 
+/// SQL for when the handoff of session `id` (an SQL expression) last
+/// changed its text, or `''`: a reading of it before that did not see it
+/// (#211, #223).
+pub(crate) fn handoff_changed_at(id: &str) -> String {
+    format!(
+        "coalesce((SELECT max(e.at) FROM events e
+                    WHERE e.target_type = 'session' AND e.target_id = CAST({id} AS TEXT)
+                      AND e.field IN ('summary', 'next_step')), '')"
+    )
+}
+
 /// How many columns [`ITEM_COLUMNS`] has: the index of the first one a
 /// query adds after them.
 pub(crate) const ITEM_COLUMN_COUNT: usize = 19;
@@ -1927,21 +1938,17 @@ impl Store {
                 .optional()?;
             let received: Vec<i64> = w
                 .conn
-                .prepare(
+                .prepare(&format!(
                     "SELECT s.id FROM sessions s
                       WHERE s.id <> ?1 AND s.summary IS NOT NULL AND s.taken_over_at IS NULL
                         AND EXISTS (SELECT 1 FROM injections j
                                      WHERE j.session_id = ?1 AND j.target_type = 'session'
                                        AND j.target_id = s.id AND j.title_only = 0
-                                       AND j.at >= coalesce(
-                                             (SELECT max(e.at) FROM events e
-                                               WHERE e.target_type = 'session'
-                                                 AND e.target_id = CAST(s.id AS TEXT)
-                                                 AND e.field IN ('summary', 'next_step')),
-                                             ''))
+                                       AND j.at >= {})
                         AND (?2 IS NULL OR ?3 IS NULL OR ?2 = ?3 OR s.branch IS ?2)
                       ORDER BY s.id",
-                )?
+                    handoff_changed_at("s.id")
+                ))?
                 .query_map(params![id, w.actor.branch, base], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
             for other in received {

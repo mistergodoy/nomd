@@ -333,6 +333,37 @@ fn a_handoff_written_again_after_it_was_taken_over_is_pending_again() {
     assert_eq!(s.get_session(a).unwrap().unwrap().taken_over_by, Some(c));
 }
 
+/// #223: a handoff rewritten after the session read it is not "already in
+/// this conversation": the next reading brings the new version, and then
+/// recording takes it over.
+#[test]
+fn a_handoff_rewritten_after_it_was_read_is_given_again() {
+    let mut s = store();
+    start(&mut s, "a");
+    let a = s.record_session("did A", "do A2").unwrap();
+    assert!(start(&mut s, "c").contains("did A"));
+    let c = s.actor().session_id.unwrap();
+    assert!(s.handoff_given(a).unwrap());
+
+    // A writes it again; C read the old one (a second earlier).
+    s.connection()
+        .execute(
+            "UPDATE injections SET at = '2000-01-01T00:00:00Z' WHERE session_id = ?1",
+            [c],
+        )
+        .unwrap();
+    s.set_session(Some(a));
+    s.record_session("did A and more", "do A3").unwrap();
+    s.set_session(Some(c));
+    assert!(!s.handoff_given(a).unwrap(), "a new version");
+
+    // Read again (as todo does), it is given, and C takes it over.
+    s.record_handoffs_read(&[a], "MCP todo").unwrap();
+    assert!(s.handoff_given(a).unwrap());
+    s.record_session("did C", "do C2").unwrap();
+    assert_eq!(s.get_session(a).unwrap().unwrap().taken_over_by, Some(c));
+}
+
 #[test]
 fn a_handoff_can_be_closed_by_hand() {
     let mut s = store();
