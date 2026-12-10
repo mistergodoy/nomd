@@ -93,6 +93,12 @@
 //!   base follows (`<base>@{upstream}`, for a remote not named origin,
 //!   #193), those that exist. A merge made on the remote (a PR) counts
 //!   once fetched, without a pull; before the fetch it is still pending.
+//! - Commits git no longer has (#195): `gc --prune=now` after a branch was
+//!   deleted unmerged, or the whole history rewritten (`filter-branch`,
+//!   `filter-repo`). What cannot be read proves nothing: a deleted branch
+//!   is still asked about, a live one stays active and pending, and
+//!   nothing becomes merged or discarded by itself. Neither touches
+//!   `.git/nomd`.
 //! - A rename (#182) is read from the new branch's reflog, where `git
 //!   branch -m old new` writes "Branch: renamed refs/heads/old to
 //!   refs/heads/new" (`git::renames`): the old name's record follows the

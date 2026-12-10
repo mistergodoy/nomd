@@ -1102,3 +1102,61 @@ fn stashing() {
     let branches = ok(d, &["branch", "ls"]);
     assert!(!branches.contains("other"), "{branches}");
 }
+
+/// #195: commits the database names that git no longer has. A branch
+/// deleted unmerged, then `gc --prune=now` with the reflogs expired:
+/// verify still works and asks. The whole history rewritten
+/// (`filter-branch`, as `filter-repo` does): nothing becomes merged or
+/// discarded by itself, and `.git/nomd` is left alone.
+#[test]
+fn gc_and_rewritten_history() {
+    let tmp = repo();
+    let d = tmp.path();
+    let db = d.join(".git/nomd/state.db");
+
+    git(d, &["switch", "-q", "-c", "spike"]);
+    hook(d, "session-start", "cc-g");
+    ok(d, &["add", "Try a cache"]); // #1
+    commit(d, "b.txt");
+    hook(d, "session-end", "cc-g");
+    git(d, &["switch", "-q", "main"]);
+    git(d, &["branch", "-q", "-D", "spike"]);
+    git(d, &["reflog", "expire", "--expire=now", "--all"]);
+    git(d, &["gc", "-q", "--prune=now"]);
+    assert!(db.exists(), "gc leaves .git/nomd alone");
+    let report = ok(d, &["verify", "--fix"]);
+    assert!(report.contains("spike is gone"), "{report}");
+    assert_eq!(pending(d, "1").as_deref(), Some("spike"));
+    ok(d, &["verify", "--fix"]);
+    assert_eq!(pending(d, "1").as_deref(), Some("spike"), "still asked");
+
+    // Every commit rewritten, the base's included.
+    git(d, &["switch", "-q", "-c", "feat"]);
+    ok(d, &["add", "On feat"]); // #2
+    commit(d, "c.txt");
+    git(d, &["switch", "-q", "main"]);
+    commit(d, "d.txt");
+    let out = std::process::Command::new("git")
+        .args([
+            "filter-branch",
+            "-f",
+            "--msg-filter",
+            "sed 's/^/rewritten: /'",
+            "--",
+            "--all",
+        ])
+        .env("FILTER_BRANCH_SQUELCH_WARNING", "1")
+        .current_dir(d)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(db.exists(), "filter-branch leaves .git/nomd alone");
+    ok(d, &["verify", "--fix"]);
+    assert!(active(d, "feat"), "{}", ok(d, &["branch", "ls"]));
+    assert_eq!(pending(d, "2").as_deref(), Some("feat"));
+    assert_eq!(pending(d, "1").as_deref(), Some("spike"));
+}
