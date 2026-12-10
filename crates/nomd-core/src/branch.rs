@@ -89,7 +89,10 @@
 //!   the base makes it merged. With none past it, it is gone and verify
 //!   asks: a branch deleted with nothing known after its start may have
 //!   been abandoned, and only a person can tell.
-//! - Base: the local branch and `origin/<base>`, if it exists.
+//! - Base: the local branch, `origin/<base>` and the remote branch the
+//!   base follows (`<base>@{upstream}`, for a remote not named origin,
+//!   #193), those that exist. A merge made on the remote (a PR) counts
+//!   once fetched, without a pull; before the fetch it is still pending.
 //! - A rename (#182) is read from the new branch's reflog, where `git
 //!   branch -m old new` writes "Branch: renamed refs/heads/old to
 //!   refs/heads/new" (`git::renames`): the old name's record follows the
@@ -847,10 +850,20 @@ impl Store {
         let Some(base) = self.base_branch() else {
             return Ok(Vec::new());
         };
-        let bases: Vec<String> = [base.to_owned(), format!("origin/{base}")]
-            .into_iter()
-            .filter_map(|b| git::commit_of(dir, &b))
-            .collect();
+        // The local base, origin's, and the one it follows on a remote
+        // with another name (#193).
+        let mut names = vec![base.to_owned(), format!("origin/{base}")];
+        if let Some(up) = git::upstream_of(dir, base)
+            && !names.contains(&up)
+        {
+            names.push(up);
+        }
+        let mut bases: Vec<String> = Vec::new();
+        for c in names.iter().filter_map(|b| git::commit_of(dir, b)) {
+            if !bases.contains(&c) {
+                bases.push(c);
+            }
+        }
         let mut out = Vec::new();
         // Read once, and only if some branch is gone.
         let mut renames: Option<Vec<(String, String)>> = None;

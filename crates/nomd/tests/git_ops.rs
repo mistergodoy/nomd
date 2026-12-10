@@ -985,3 +985,65 @@ fn adding_moving_and_removing_worktrees() {
     assert!(active(d, "feat"));
     assert_eq!(pending(d, "1").as_deref(), Some("feat"));
 }
+
+/// #193: remotes. A branch merged on the remote (a PR) is pending until a
+/// fetch, and merged after it without a pull, also on a remote not named
+/// origin (the base's upstream). A rewritten branch pushed with --force
+/// changes nothing; a `pull --rebase` of the base neither.
+#[test]
+fn fetching_pulling_and_force_pushing() {
+    let tmp = repo();
+    let d = tmp.path();
+    let side = tempfile::tempdir().unwrap();
+    let s = side.path();
+    git(s, &["init", "-q", "--bare", "-b", "main", "remote.git"]);
+    let bare = s.join("remote.git");
+    let bare = bare.to_str().unwrap();
+    git(d, &["remote", "add", "up", bare]);
+    git(d, &["push", "-q", "-u", "up", "main"]);
+
+    git(d, &["switch", "-q", "-c", "feat"]);
+    ok(d, &["add", "On feat"]); // #1
+    commit(d, "b.txt");
+    git(d, &["push", "-q", "up", "feat"]);
+    git(d, &["switch", "-q", "main"]);
+
+    // Someone merges it on the remote.
+    git(s, &["clone", "-q", "-o", "up", bare, "other"]);
+    let other = s.join("other");
+    git(&other, &["config", "user.name", "o"]);
+    git(&other, &["config", "user.email", "o@example.invalid"]);
+    git(&other, &["merge", "-q", "--no-ff", "--no-edit", "up/feat"]);
+    git(&other, &["push", "-q", "up", "main"]);
+
+    ok(d, &["verify", "--fix"]);
+    assert!(active(d, "feat"), "not fetched yet");
+    git(d, &["fetch", "-q", "up"]);
+    ok(d, &["verify", "--fix"]);
+    assert!(!active(d, "feat"), "{}", ok(d, &["branch", "ls"]));
+    assert_eq!(pending(d, "1"), None);
+
+    // A rewritten branch pushed with --force: still pending.
+    git(d, &["switch", "-q", "-c", "redo"]);
+    ok(d, &["add", "On redo"]); // #2
+    commit(d, "c.txt");
+    git(d, &["push", "-q", "-u", "up", "redo"]);
+    git(d, &["commit", "-q", "--amend", "-m", "c, again"]);
+    git(d, &["push", "-q", "--force", "up", "redo"]);
+    ok(d, &["verify", "--fix"]);
+    assert!(active(d, "redo"));
+    assert_eq!(pending(d, "2").as_deref(), Some("redo"));
+
+    // The base pulled with --rebase over a local commit.
+    git(d, &["switch", "-q", "main"]);
+    commit(d, "d.txt");
+    git(&other, &["pull", "-q", "--no-rebase", "up", "main"]);
+    std::fs::write(other.join("e.txt"), "e").unwrap();
+    git(&other, &["add", "-A"]);
+    git(&other, &["commit", "-qm", "e"]);
+    git(&other, &["push", "-q", "up", "main"]);
+    git(d, &["pull", "-q", "--rebase", "up", "main"]);
+    ok(d, &["verify", "--fix"]);
+    assert!(active(d, "redo"));
+    assert_eq!(pending(d, "1"), None);
+}

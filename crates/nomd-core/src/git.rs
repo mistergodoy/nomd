@@ -148,6 +148,21 @@ pub fn unpushed_files(dir: &Path) -> Vec<String> {
     files
 }
 
+/// The remote-tracking branch `branch` is set to follow (`<branch>@{u}`,
+/// such as `upstream/main`), if any (#193).
+pub fn upstream_of(dir: &Path, branch: &str) -> Option<String> {
+    run(
+        dir,
+        &[
+            "rev-parse",
+            "--abbrev-ref",
+            "--symbolic-full-name",
+            &format!("{branch}@{{upstream}}"),
+        ],
+    )
+    .filter(|u| !u.is_empty())
+}
+
 /// Current commit, if any.
 pub fn head_commit(dir: &Path) -> Option<String> {
     run(dir, &["rev-parse", "HEAD"]).filter(|h| !h.is_empty())
