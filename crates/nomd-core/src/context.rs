@@ -135,6 +135,14 @@
 //! (`set_status in_progress` on one claims nothing). Another session's
 //! claim also keeps the item's status to it (#224).
 //!
+//! Hints (#221, `Store::hint_once`): one line where the agent picks its
+//! next step, in the MCP tools' answers, once per conversation (its
+//! context epoch, its subagent apart): `HINT_START` after `show` of an
+//! open task, bug or debt it does not hold; `HINT_DONE` when work starts
+//! (`start`, `claim`, `set_status in_progress`). Recorded as pulled text
+//! (pieces `hint-start`, `hint-done`) with its tokens. They remind; what
+//! can be required is (`start`, done with a summary, #215).
+//!
 //! Work need not go through `claim` (#175): an agent may read the item
 //! with `show` and start. So the first `show` of an open task, bug or
 //! debt in a context epoch (`Store::show_brings_related`) brings the same
@@ -957,6 +965,16 @@ impl Store {
     }
 }
 
+/// Hint after `show` of an open task, bug or debt this conversation does
+/// not hold (#221), once per conversation. `{id}` is the item.
+pub const HINT_START: &str =
+    "To work on it: start {id} (claims it and moves it to in_progress in one step).";
+
+/// Hint when work starts (`start`, `claim`, `set_status in_progress`),
+/// once per conversation (#221).
+pub const HINT_DONE: &str = "When it is done: set_status done with a summary of how it was, the \
+cause (for a bug or debt) and what changed (commits, files).";
+
 /// The MCP server's instructions when nomd's SessionStart hook is
 /// installed: that hook already opens the session with [`GUIDE`], and
 /// Claude Code would put both in the conversation (#82).
@@ -1047,6 +1065,34 @@ impl Store {
             [id],
             |r| r.get(0),
         )?)
+    }
+
+    /// A one-line hint (#221) the first time in this conversation (its
+    /// current epoch) that `piece` comes up: `Some(text)`, recorded as
+    /// pulled text with its tokens; `None` once it was given, or without a
+    /// session (nothing to tell repeats apart).
+    pub fn hint_once(
+        &self,
+        piece: &'static str,
+        via: &str,
+        text: &str,
+        counter: &dyn TokenCounter,
+    ) -> Result<Option<String>> {
+        let Some(session) = self.actor().session_id else {
+            return Ok(None);
+        };
+        let given: bool = self.connection().query_row(
+            "SELECT EXISTS (SELECT 1 FROM injections
+                             WHERE session_id = ?1 AND piece = ?2 AND agent IS ?3
+                               AND epoch = (SELECT context_epoch FROM sessions WHERE id = ?1))",
+            params![session, piece, self.actor().agent],
+            |r| r.get(0),
+        )?;
+        if given {
+            return Ok(None);
+        }
+        self.record_text("pulled", piece, Some(via), text, counter)?;
+        Ok(Some(text.to_owned()))
     }
 
     /// Whether the actor's session already has the handoff of session `id`

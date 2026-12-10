@@ -776,7 +776,11 @@ fn a_subagent_gets_the_whole_item_the_main_conversation_already_has() {
     let s = Store::open(&db, Actor::default()).unwrap();
     let agents: Vec<Option<String>> = s
         .connection()
-        .prepare("SELECT agent FROM injections WHERE origin = 'pulled' ORDER BY id")
+        // The hints (#221) aside.
+        .prepare(
+            "SELECT agent FROM injections WHERE origin = 'pulled'
+               AND coalesce(piece, '') NOT LIKE 'hint-%' ORDER BY id",
+        )
         .unwrap()
         .query_map([], |r| r.get(0))
         .unwrap()
@@ -934,5 +938,48 @@ fn show_and_starting_work_bring_the_related_decisions() {
     // A claim that brings nothing says so.
     let claimed = c.ok("claim", json!({"id": 5}));
     assert!(claimed.contains("no related decision or note"), "{claimed}");
+    c.close();
+}
+
+/// #221: one-line hints where the agent picks its next step, once per
+/// conversation: how to start, after showing an open work item; how to
+/// close, when work starts.
+#[test]
+fn hints_come_once_per_conversation() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    drop(Store::open(&db, Actor::default()).unwrap());
+    let mut c = Client::spawn_as(&db, Some("conv-221"));
+    c.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "nomd-test", "version": "0"}
+        }),
+    );
+    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    c.ok(
+        "create_item",
+        json!({"title": "Fix the parser", "kind": "bug"}),
+    );
+    c.ok("create_item", json!({"title": "Use X", "kind": "decision"}));
+    c.ok("create_item", json!({"title": "Write the docs"}));
+
+    // Not for a decision.
+    let decision = c.ok("show", json!({"id": 2}));
+    assert!(!decision.contains("To work on it"), "{decision}");
+    let shown = c.ok("show", json!({"id": 1}));
+    assert!(shown.contains("To work on it: start 1"), "{shown}");
+    let other = c.ok("show", json!({"id": 3}));
+    assert!(!other.contains("To work on it"), "once: {other}");
+
+    let started = c.ok("start", json!({"id": 1}));
+    assert!(
+        started.contains("When it is done: set_status done with a summary"),
+        "{started}"
+    );
+    let next = c.ok("set_status", json!({"id": 3, "status": "in_progress"}));
+    assert!(!next.contains("When it is done"), "once: {next}");
     c.close();
 }

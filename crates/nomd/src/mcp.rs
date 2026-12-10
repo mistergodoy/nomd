@@ -163,6 +163,25 @@ impl Nomd {
             .unwrap_or_default()
     }
 
+    /// The one-line hint `piece` (#221), the first time in this
+    /// conversation; empty after that.
+    fn hint(store: &Store, piece: &'static str, via: &str, text: &str) -> String {
+        store
+            .hint_once(piece, via, text, &nomd_core::context::DEFAULT_COUNTER)
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    }
+
+    /// `text`, then `hint` on a line of its own if there is one.
+    fn with_hint(text: String, hint: String) -> String {
+        if hint.is_empty() {
+            text
+        } else {
+            format!("{}\n{hint}", text.trim_end())
+        }
+    }
+
     fn holder(store: &Store) -> String {
         match store.actor().session_id {
             Some(id) => nomd_core::conversation_holder(id, store.actor().agent.as_deref()),
@@ -656,9 +675,18 @@ impl Nomd {
             let holder = Self::holder(s);
             s.claim(p.id, &holder)?;
             let related = Self::related(s, p.id, "MCP set_status");
-            Ok(format!("{done}, claimed by {holder}\n{related}")
-                .trim_end()
-                .to_owned())
+            let hint = Self::hint(
+                s,
+                "hint-done",
+                "MCP set_status",
+                nomd_core::context::HINT_DONE,
+            );
+            Ok(Self::with_hint(
+                format!("{done}, claimed by {holder}\n{related}")
+                    .trim_end()
+                    .to_owned(),
+                hint,
+            ))
         })
     }
 
@@ -687,11 +715,13 @@ impl Nomd {
             let text = s.show_text(id, render::History::from_flags(false, false), true)?;
             s.record_pull_seen(id, "MCP start", &text, mark)?;
             let related = Self::related(s, id, "MCP start");
-            Ok(
+            let hint = Self::hint(s, "hint-done", "MCP start", nomd_core::context::HINT_DONE);
+            Ok(Self::with_hint(
                 format!("#{id} -> in_progress, claimed by {holder}\n\n{text}\n{related}")
                     .trim_end()
                     .to_owned(),
-            )
+                hint,
+            ))
         })
     }
 
@@ -721,9 +751,13 @@ impl Nomd {
                         &nomd_core::context::DEFAULT_COUNTER,
                     );
                 }
-                Ok(format!("#{} claimed by {holder}\n{related}", p.id)
-                    .trim_end()
-                    .to_owned())
+                let hint = Self::hint(s, "hint-done", "MCP claim", nomd_core::context::HINT_DONE);
+                Ok(Self::with_hint(
+                    format!("#{} claimed by {holder}\n{related}", p.id)
+                        .trim_end()
+                        .to_owned(),
+                    hint,
+                ))
             }
         })
     }
@@ -883,6 +917,19 @@ impl Nomd {
                 let related = Self::related(s, p.id, "MCP show");
                 if !related.is_empty() {
                     text = format!("{}\n\n{related}", text.trim_end()) + "\n";
+                }
+            }
+            // How to start on it (#221): an open work item this
+            // conversation does not hold, once per conversation.
+            let item = s.get_item(p.id)?;
+            if matches!(item.kind, Kind::Task | Kind::Bug | Kind::Debt)
+                && !item.status.is_closed()
+                && item.claimed_by.as_deref() != Some(Self::holder(s).as_str())
+            {
+                let line = nomd_core::context::HINT_START.replace("{id}", &p.id.to_string());
+                let hint = Self::hint(s, "hint-start", "MCP show", &line);
+                if !hint.is_empty() {
+                    text = format!("{}\n\n{hint}\n", text.trim_end());
                 }
             }
             Ok(text)
