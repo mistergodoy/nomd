@@ -45,8 +45,8 @@ fn discard_reverts_work_and_keeps_knowledge() {
     let mut child = NewItem::new(Kind::Task, "Branch subtask");
     child.parent_id = Some(c);
     let d = s.create_item(child).unwrap();
+    // Claiming what is open starts it.
     s.claim(a, "session-9").unwrap();
-    s.set_status(a, Status::InProgress, None).unwrap();
     s.update_item(
         a,
         ItemPatch {

@@ -760,7 +760,7 @@ pub const MCP: &[Entry] = &[
     },
     Entry {
         name: "claim",
-        pt: "Pega um item para esta sessão antes de trabalhar nele, ou o solta",
+        pt: "Pega um item para esta sessão antes de trabalhar nele (o aberto vai para em andamento), ou o solta",
         examples: &[ex(
             r#"{"id": 12}"#,
             "Answers with the decisions and notes the work needs, one title each.",

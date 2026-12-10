@@ -135,7 +135,9 @@ fn parent_and_children_rules() {
     n.parent_id = Some(parent);
     let child = s.create_item(n).unwrap();
 
-    assert!(invalid(done(&mut s, parent)).contains("open children"));
+    // Work with open work under it neither starts nor closes.
+    let e = invalid(done(&mut s, parent));
+    assert!(e.contains("open work under it: #2"), "{e}");
     assert!(invalid(s.set_status(parent, Status::Discarded, None)).contains("open children"));
 
     done(&mut s, child).unwrap();
@@ -239,12 +241,14 @@ fn the_status_of_an_item_another_session_holds_is_left_to_it() {
     s.start_session(Some("two")).unwrap();
     let e = invalid(done(&mut s, a));
     assert!(e.contains(&format!("claimed by session-{one}")), "{e}");
-    invalid(s.set_status(a, Status::InProgress, None));
-    assert_eq!(s.get_item(a).unwrap().status, Status::Open);
+    // Claiming started it; the other session leaves it as it is.
+    invalid(s.set_status(a, Status::Blocked, Some("waiting")));
+    assert_eq!(s.get_item(a).unwrap().status, Status::InProgress);
 
     // Its own session, a subagent of it included.
     s.set_session(Some(one));
     s.set_agent(Some("helper".into()));
+    s.set_status(a, Status::Blocked, Some("waiting")).unwrap();
     s.set_status(a, Status::InProgress, None).unwrap();
     s.set_agent(None);
     // A person, from the CLI.
@@ -317,11 +321,12 @@ fn starting_and_finishing_work() {
         shown.contains("\nDone: Fixed the parser (abc1234, src/parse.rs)\n"),
         "{shown}"
     );
-    // A decision closes without one.
+    // A decision is not done: it holds until discarded.
     let d = s
         .create_item(NewItem::new(Kind::Decision, "Use X"))
         .unwrap();
-    s.finish_item(d, None).unwrap();
+    assert!(invalid(s.finish_item(d, None)).contains("open while it holds"));
+    s.set_status(d, Status::Discarded, None).unwrap();
     // Nothing left to do.
     s.finish_item(low, Some("Done later")).unwrap();
     assert!(invalid(s.start_item(None, "session-1")).contains("nothing to do"));
@@ -667,7 +672,9 @@ fn due_dates_recur_and_the_start_warns_of_them() {
         .into_iter()
         .filter_map(|e| e.field)
         .collect();
-    assert_eq!(fields, ["due", "due", "every"]);
+    // Cleared, the period goes before the date (the database never holds
+    // a period without one).
+    assert_eq!(fields, ["due", "every", "due"]);
 }
 
 /// Claims by conversation (#150): two subagents of a session keep off each
@@ -773,8 +780,8 @@ fn the_database_holds_work_to_a_claim_and_a_resolution() {
         .unwrap_err();
     assert!(e.to_string().contains("claimed by whoever"), "{e}");
     // Done only from in_progress (#229), and with a resolution.
-    let close =
-        "UPDATE items SET status = 'done', closed_at = '2026-12-10T00:00:00Z' WHERE id = ?1";
+    let close = "UPDATE items SET status = 'done', closed_at = '2026-12-10T00:00:00Z',
+                         claimed_by = NULL, claimed_at = NULL WHERE id = ?1";
     let e = c.execute(close, [b]).unwrap_err();
     assert!(e.to_string().contains("only from in_progress"), "{e}");
     c.execute(
@@ -794,13 +801,13 @@ fn the_database_holds_work_to_a_claim_and_a_resolution() {
     assert!(invalid(s.finish_item(o, Some("done"))).contains("is blocked"));
     // Discarding is not finishing: from any status.
     s.set_status(o, Status::Discarded, None).unwrap();
-    // A decision is not work: neither rule applies.
+    // A decision is not work: it is discarded, without a resolution.
     let d = s
         .create_item(NewItem::new(Kind::Decision, "Use X"))
         .unwrap();
     let c = s.connection();
     c.execute(
-        "UPDATE items SET status = 'done', closed_at = '2026-12-10T00:00:00Z' WHERE id = ?1",
+        "UPDATE items SET status = 'discarded', closed_at = '2026-12-10T00:00:00Z' WHERE id = ?1",
         [d],
     )
     .unwrap();
@@ -845,4 +852,253 @@ fn the_database_holds_work_to_a_claim_and_a_resolution() {
         )
         .unwrap();
     assert_eq!(n, 2);
+}
+
+// ------------------------------------------------- state consistency (audit of 10/12/2026)
+
+/// #230: a decision or note under an item holds, it does not pend: the
+/// item closes and stays in the to-do list; only work under it waits.
+#[test]
+fn knowledge_under_an_item_does_not_hold_it() {
+    let mut s = store();
+    let parent = task(&mut s, "Phase");
+    for kind in [Kind::Decision, Kind::Note] {
+        let mut n = NewItem::new(kind, "Holds while the phase runs");
+        n.parent_id = Some(parent);
+        s.create_item(n).unwrap();
+    }
+    let todo: Vec<i64> = s
+        .todo_view(&[], false, false)
+        .unwrap()
+        .items
+        .iter()
+        .map(|i| i.id)
+        .collect();
+    assert_eq!(todo, vec![parent]);
+    assert!(s.waiting_on_items().unwrap().is_empty());
+    done(&mut s, parent).unwrap();
+    // A note can still be written under closed work; work cannot.
+    let mut n = NewItem::new(Kind::Note, "Learned afterwards");
+    n.parent_id = Some(parent);
+    s.create_item(n).unwrap();
+    let mut t = NewItem::new(Kind::Task, "More work");
+    t.parent_id = Some(parent);
+    assert!(s.create_item(t).is_err());
+}
+
+/// A decision or note is open while it holds and discarded when it no
+/// longer does: never in progress, blocked or done, in the code and in
+/// the database.
+#[test]
+fn knowledge_is_open_or_discarded() {
+    let mut s = store();
+    let d = s
+        .create_item(NewItem::new(Kind::Decision, "Use X"))
+        .unwrap();
+    for (st, why) in [
+        (Status::InProgress, None),
+        (Status::Blocked, Some("waiting")),
+    ] {
+        assert!(invalid(s.set_status(d, st, why)).contains("open while it holds"));
+    }
+    assert!(invalid(s.finish_item(d, Some("held"))).contains("open while it holds"));
+    let c = s.connection();
+    let e = c
+        .execute(
+            "UPDATE items SET status = 'done', closed_at = '2026-12-10T00:00:00Z' WHERE id = ?1",
+            [d],
+        )
+        .unwrap_err();
+    assert!(e.to_string().contains("open while it holds"), "{e}");
+    let e = c
+        .execute(
+            "INSERT INTO items(kind, title, status, closed_at, search_title)
+             VALUES ('note', 'n', 'done', '2026-12-10T00:00:00Z', 'n')",
+            [],
+        )
+        .unwrap_err();
+    assert!(e.to_string().contains("open while it holds"), "{e}");
+
+    // Work under way does not turn into knowledge; open or discarded does.
+    let t = task(&mut s, "Do Y");
+    s.start_item(Some(t), "session-1").unwrap();
+    let to_note = ItemPatch {
+        kind: Some(Kind::Note),
+        ..Default::default()
+    };
+    assert!(invalid(s.update_item(t, to_note.clone())).contains("is in_progress"));
+    s.set_status(t, Status::Open, None).unwrap();
+    s.update_item(t, to_note).unwrap();
+    s.set_status(d, Status::Discarded, None).unwrap();
+}
+
+/// A claim is held on started work only: claiming what is open starts it,
+/// going back to open releases it, and the database holds no other.
+#[test]
+fn a_claim_is_held_on_started_work_only() {
+    let mut s = store();
+    let a = task(&mut s, "a");
+    s.claim(a, "session-1").unwrap();
+    let i = s.get_item(a).unwrap();
+    assert_eq!(
+        (i.status, i.claimed_by.as_deref()),
+        (Status::InProgress, Some("session-1"))
+    );
+    let statuses: Vec<_> = s
+        .item_events(a)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.field.as_deref() == Some("status"))
+        .map(|e| e.new_value)
+        .collect();
+    assert_eq!(statuses, [Some("in_progress".to_owned())]);
+    // Blocked keeps it; back to open lets it go.
+    s.set_status(a, Status::Blocked, Some("the vendor"))
+        .unwrap();
+    assert!(s.get_item(a).unwrap().claimed_by.is_some());
+    s.set_status(a, Status::Open, None).unwrap();
+    assert_eq!(s.get_item(a).unwrap().claimed_by, None);
+
+    let c = s.connection();
+    for sql in [
+        // Open work, then knowledge, then closed work.
+        "UPDATE items SET claimed_by = 'x', claimed_at = '2026-12-10T00:00:00Z' WHERE id = 1",
+        "INSERT INTO items(kind, title, claimed_by, claimed_at, search_title)
+         VALUES ('decision', 'd', 'x', '2026-12-10T00:00:00Z', 'd')",
+        "INSERT INTO items(kind, title, status, closed_at, claimed_by, claimed_at, search_title)
+         VALUES ('task', 't', 'discarded', '2026-12-10T00:00:00Z', 'x',
+                 '2026-12-10T00:00:00Z', 't')",
+    ] {
+        let e = c.execute(sql, []).unwrap_err();
+        assert!(e.to_string().contains("claim is held only"), "{sql}: {e}");
+    }
+}
+
+/// Work that waits on another item does not start (nor get claimed) until
+/// that one is closed: the same test as the to-do list.
+#[test]
+fn work_that_waits_does_not_start() {
+    let mut s = store();
+    let first = task(&mut s, "first");
+    let then = task(&mut s, "then");
+    s.link(first, LinkKind::Blocks, then).unwrap();
+    for e in [
+        invalid(s.start_item(Some(then), "session-1")),
+        invalid(s.claim(then, "session-1")),
+        invalid(s.set_status(then, Status::InProgress, None)),
+    ] {
+        assert!(e.contains("it waits on #1"), "{e}");
+    }
+    assert_eq!(s.get_item(then).unwrap().claimed_by, None);
+    let e = s
+        .connection()
+        .execute(
+            "UPDATE items SET status = 'in_progress', claimed_by = 'x',
+                    claimed_at = '2026-12-10T00:00:00Z' WHERE id = ?1",
+            [then],
+        )
+        .unwrap_err();
+    assert!(e.to_string().contains("open blocker"), "{e}");
+    // Blocked while waiting is fine; once the blocker is done it starts.
+    s.set_status(then, Status::Blocked, Some("on #1")).unwrap();
+    done(&mut s, first).unwrap();
+    s.start_item(Some(then), "session-1").unwrap();
+}
+
+/// What is replaced is closed first: the superseded item, the duplicate.
+#[test]
+fn what_is_replaced_is_closed_first() {
+    let mut s = store();
+    let old = s
+        .create_item(NewItem::new(Kind::Decision, "Use X"))
+        .unwrap();
+    let new = s
+        .create_item(NewItem::new(Kind::Decision, "Use Y"))
+        .unwrap();
+    let e = invalid(s.link(new, LinkKind::Supersedes, old));
+    assert!(
+        e.contains("#1 is still open") && e.contains("superseded"),
+        "{e}"
+    );
+    s.set_status(old, Status::Discarded, None).unwrap();
+    s.link(new, LinkKind::Supersedes, old).unwrap();
+
+    let dup = task(&mut s, "Fix it again");
+    let orig = task(&mut s, "Fix it");
+    assert!(invalid(s.link(dup, LinkKind::Duplicates, orig)).contains("a duplicate"));
+    let e = s
+        .connection()
+        .execute(
+            "INSERT INTO links(src_id, dst_id, kind) VALUES (?1, ?2, 'duplicates')",
+            [dup, orig],
+        )
+        .unwrap_err();
+    assert!(e.to_string().contains("replaced is closed first"), "{e}");
+    s.set_status(dup, Status::Discarded, None).unwrap();
+    s.link(dup, LinkKind::Duplicates, orig).unwrap();
+}
+
+/// A due date is a calendar day, and a period needs one: in the database
+/// too, not only in the code.
+#[test]
+fn due_dates_are_days_in_the_database() {
+    let mut s = store();
+    let a = task(&mut s, "a");
+    let c = s.connection();
+    for sql in [
+        "UPDATE items SET due = '2026-02-30' WHERE id = 1",
+        "UPDATE items SET due = 'tomorrow' WHERE id = 1",
+        "UPDATE items SET every = 7 WHERE id = 1",
+        "INSERT INTO items(kind, title, every, search_title) VALUES ('task', 't', 7, 't')",
+    ] {
+        let e = c.execute(sql, []).unwrap_err();
+        assert!(e.to_string().contains("calendar day"), "{sql}: {e}");
+    }
+    c.execute(
+        "UPDATE items SET due = '2026-12-31', every = 7 WHERE id = ?1",
+        [a],
+    )
+    .unwrap();
+}
+
+/// Migrating to schema 18 moves the decisions and notes closed as done
+/// back to open (they still hold), in the history.
+#[test]
+fn migrating_opens_the_knowledge_closed_as_done() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("state.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        for sql in &db::MIGRATIONS[..17] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 17).unwrap();
+        conn.execute_batch(
+            "INSERT INTO items(id, kind, title, status, closed_at, archived, search_title) VALUES
+               (1, 'decision', 'Use X', 'done', '2026-12-01T00:00:00Z', 1, 'use x'),
+               (2, 'note', 'Old', 'discarded', '2026-12-01T00:00:00Z', 0, 'old'),
+               (3, 'task', 'Done', 'done', '2026-12-01T00:00:00Z', 0, 'done');",
+        )
+        .unwrap();
+    }
+    let s = Store::open(&path, Actor::default()).unwrap();
+    let one = s.get_item(1).unwrap();
+    assert_eq!(
+        (one.status, one.closed_at, one.archived),
+        (Status::Open, None, false)
+    );
+    assert_eq!(s.get_item(2).unwrap().status, Status::Discarded);
+    assert_eq!(s.get_item(3).unwrap().status, Status::Done);
+    let fields: Vec<_> = s
+        .item_events(1)
+        .unwrap()
+        .into_iter()
+        .map(|e| (e.field, e.old_value, e.new_value))
+        .collect();
+    assert!(fields.contains(&(
+        Some("status".into()),
+        Some("done".into()),
+        Some("open".into())
+    )));
+    assert!(fields.contains(&(Some("archived".into()), Some("1".into()), Some("0".into()))));
 }

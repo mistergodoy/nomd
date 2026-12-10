@@ -1024,7 +1024,8 @@ and the value before and after.
 - Begin work with `start` (the next to-do item, or one by id): it claims it and moves it to \
 `in_progress` in one step. Close it with `set_status` `done` and a `summary` of what was done \
 (what was fixed or implemented, commits, files). `blocked` needs a reason; one item waiting \
-on another is a `blocks` link. Decisions and notes are not claimed.
+on another is a `blocks` link, and work that waits does not start. Decisions and notes are \
+not claimed: open while they hold, discarded (then linked as superseded) when they no longer do.
 - Record decisions, bugs, debts and notes as items as soon as they come up, tagged with one to \
 three of the project's topics (`list_topics`). Standing instructions are rules (`create_rule`); `when` (words) or `when_command` (shell commands) bring one at the moment it matters.
 - Never write TODO.md, HANDOFF.md, NOTES.md, CLAUDE.md or similar files.

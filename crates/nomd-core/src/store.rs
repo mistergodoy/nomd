@@ -362,7 +362,9 @@ impl Store {
         self.write(|w| {
             if let Some(p) = new.parent_id {
                 let parent = get_item(w.conn, p)?;
-                if parent.status.is_closed() {
+                // A note or decision on closed work is fine (#230): it
+                // holds, it does not reopen anything.
+                if parent.status.is_closed() && new.kind.is_work() {
                     return Err(Error::invalid(format!(
                         "parent item {p} is {}",
                         parent.status
@@ -423,22 +425,39 @@ impl Store {
                 None => cur.every,
             };
             check_every(due.as_deref(), every)?;
-            if due != cur.due {
-                w.set_field(id, "due", &due, cur.due.as_deref(), due.as_deref())?;
-                changed = true;
-            }
-            if every != cur.every {
+            // A period never stands without a date, not even between the
+            // two writes (the database checks each): it goes first when the
+            // date is cleared and after when the date is set.
+            let put_every = |w: &Writer<'_>| -> Result<()> {
                 let (old, new) = (
                     cur.every.map(|n| n.to_string()),
                     every.map(|n| n.to_string()),
                 );
-                w.set_field(id, "every", &every, old.as_deref(), new.as_deref())?;
+                w.set_field(id, "every", &every, old.as_deref(), new.as_deref())
+            };
+            let every_first = due.is_none();
+            if every_first && every != cur.every {
+                put_every(w)?;
+            }
+            if due != cur.due {
+                w.set_field(id, "due", &due, cur.due.as_deref(), due.as_deref())?;
                 changed = true;
             }
+            if !every_first && every != cur.every {
+                put_every(w)?;
+            }
+            changed |= every != cur.every;
 
             if let Some(kind) = patch.kind
                 && kind != cur.kind
             {
+                if !kind.is_work() && !matches!(cur.status, Status::Open | Status::Discarded) {
+                    return Err(Error::invalid(format!(
+                        "item {id} is {}: a decision or note is open while it holds and \
+                         discarded when it no longer does. Close or reopen it first",
+                        cur.status
+                    )));
+                }
                 w.set_field(
                     id,
                     "kind",
@@ -581,6 +600,17 @@ impl Store {
             if cur.status == status && cur.blocked_reason.as_deref() == reason {
                 return Err(Error::invalid(format!("item {id} is already {status}")));
             }
+            // Knowledge holds or not (audit of 10/12/2026): never worked on.
+            if !cur.kind.is_work() && !matches!(status, Status::Open | Status::Discarded) {
+                return Err(Error::invalid(format!(
+                    "item {id} is a {}: a decision or note is open while it holds and \
+                     discarded when it no longer does (it is never {status})",
+                    cur.kind
+                )));
+            }
+            if status == Status::InProgress && cur.status != Status::InProgress {
+                waiting_error(w.conn, id)?;
+            }
             // Another session is working on it (#224): its status is not
             // changed from here. A subagent goes with its session; a person
             // (no session) may.
@@ -598,7 +628,9 @@ impl Store {
                 (false, true) => NOW,
                 (_, false) => "NULL",
             };
-            let release = status.is_closed() && cur.claimed_by.is_some();
+            // A claim is held on started work only: in progress or blocked.
+            let release =
+                cur.claimed_by.is_some() && !matches!(status, Status::InProgress | Status::Blocked);
             let unarchive = !status.is_closed() && cur.archived;
             // Work in progress has someone working on it (#225): whoever
             // moves it there, when no one holds it.
@@ -716,6 +748,25 @@ impl Store {
         self.write(|w| {
             get_item(w.conn, src)?;
             get_item(w.conn, dst)?;
+            // What is replaced is closed first (audit of 10/12/2026).
+            let replaced = match kind {
+                LinkKind::Supersedes => Some(dst),
+                LinkKind::Duplicates => Some(src),
+                _ => None,
+            };
+            if let Some(r) = replaced
+                && !get_item(w.conn, r)?.status.is_closed()
+            {
+                return Err(Error::invalid(format!(
+                    "#{r} is still open: what is {} is closed first (discard it, or \
+                     close it as done), then linked",
+                    if kind == LinkKind::Supersedes {
+                        "superseded"
+                    } else {
+                        "a duplicate"
+                    }
+                )));
+            }
             if kind == LinkKind::Blocks && blocks_cycle(w.conn, src, dst)? {
                 return Err(Error::invalid(format!(
                     "{dst} already blocks {src} (directly or transitively): cycle"
@@ -749,7 +800,9 @@ impl Store {
         })
     }
 
-    /// Atomically reserves an open item for `by` (an agent/session name).
+    /// Atomically reserves a task, bug or debt for `by` (an agent/session
+    /// name). A claim is held on started work only, so claiming an open
+    /// item moves it to in_progress (refused while it waits on another).
     /// Claiming again by the same holder is a no-op.
     pub fn claim(&mut self, id: i64, by: &str) -> Result<()> {
         let by = by.trim();
@@ -768,15 +821,32 @@ impl Store {
             )));
         }
         self.write(|w| {
+            // A claim is held on started work only (audit of 10/12/2026):
+            // claiming what is open starts it, unless it waits on another.
+            let before = get_item(w.conn, id)?;
+            if before.status == Status::Open && before.claimed_by.is_none() {
+                waiting_error(w.conn, id)?;
+            }
             let n = w.conn.execute(
                 &format!(
-                    "UPDATE items SET claimed_by = ?1, claimed_at = {NOW}, updated_at = {NOW}
+                    "UPDATE items SET claimed_by = ?1, claimed_at = {NOW}, updated_at = {NOW},
+                            status = CASE status WHEN 'open' THEN 'in_progress' ELSE status END
                      WHERE id = ?2 AND claimed_by IS NULL
                        AND status NOT IN ('done','discarded')"
                 ),
                 params![by, id],
             )?;
             if n == 1 {
+                if before.status == Status::Open {
+                    w.event(
+                        "item",
+                        &id.to_string(),
+                        "update",
+                        Some("status"),
+                        Some("open"),
+                        Some("in_progress"),
+                    )?;
+                }
                 return w.event(
                     "item",
                     &id.to_string(),
@@ -835,6 +905,10 @@ impl Store {
                     )
                 })?,
         };
+        // Nothing is claimed for work that cannot start.
+        if self.get_item(id)?.status != Status::InProgress {
+            waiting_error(&self.conn, id)?;
+        }
         self.claim(id, by)?;
         if self.get_item(id)?.status != Status::InProgress {
             self.set_status(id, Status::InProgress, None)?;
@@ -1255,29 +1329,13 @@ impl Store {
             stmt.query_map([], item_from_row)?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
-        let ids = |sql: &str, id: i64| -> Result<Vec<i64>> {
-            let mut stmt = self.conn.prepare_cached(sql)?;
-            Ok(stmt
-                .query_map([id], |r| r.get(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?)
-        };
         items
             .into_iter()
             .map(|item| {
+                let (blockers, children) = waits_on(&self.conn, item.id)?;
                 Ok(Waiting {
-                    blockers: ids(
-                        "SELECT b.id FROM links l JOIN items b ON b.id = l.src_id
-                          WHERE l.dst_id = ?1 AND l.kind = 'blocks'
-                            AND b.status NOT IN ('done','discarded')
-                          ORDER BY b.id",
-                        item.id,
-                    )?,
-                    children: ids(
-                        "SELECT id FROM items
-                          WHERE parent_id = ?1 AND status NOT IN ('done','discarded')
-                          ORDER BY id",
-                        item.id,
-                    )?,
+                    blockers,
+                    children,
                     item,
                 })
             })
@@ -1670,6 +1728,53 @@ impl Writer<'_> {
 }
 
 /// A due date as stored: a real calendar day written `YYYY-MM-DD`.
+/// What item `id` waits on: its open blockers and its open task, bug or
+/// debt children (#230: decisions and notes under it hold, not pend).
+fn waits_on(conn: &Connection, id: i64) -> Result<(Vec<i64>, Vec<i64>)> {
+    let ids = |sql: &str| -> Result<Vec<i64>> {
+        let mut stmt = conn.prepare_cached(sql)?;
+        Ok(stmt
+            .query_map([id], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    };
+    Ok((
+        ids("SELECT b.id FROM links l JOIN items b ON b.id = l.src_id
+              WHERE l.dst_id = ?1 AND l.kind = 'blocks'
+                AND b.status NOT IN ('done','discarded')
+              ORDER BY b.id")?,
+        ids("SELECT id FROM items
+              WHERE parent_id = ?1 AND kind IN ('task','bug','debt')
+                AND status NOT IN ('done','discarded')
+              ORDER BY id")?,
+    ))
+}
+
+/// Refuses to start work that waits on another item (audit of
+/// 10/12/2026): the same test as the to-do list.
+fn waiting_error(conn: &Connection, id: i64) -> Result<()> {
+    let (blockers, children) = waits_on(conn, id)?;
+    if blockers.is_empty() && children.is_empty() {
+        return Ok(());
+    }
+    let list = |v: &[i64]| {
+        v.iter()
+            .map(|i| format!("#{i}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut parts = Vec::new();
+    if !blockers.is_empty() {
+        parts.push(format!("it waits on {}", list(&blockers)));
+    }
+    if !children.is_empty() {
+        parts.push(format!("open work under it: {}", list(&children)));
+    }
+    Err(Error::invalid(format!(
+        "item {id} cannot start: {}. Those come first",
+        parts.join("; ")
+    )))
+}
+
 fn check_due(conn: &Connection, due: &str) -> Result<String> {
     let due = due.trim();
     let ok: bool = conn.query_row("SELECT date(?1) IS ?1", [due], |r| r.get(0))?;

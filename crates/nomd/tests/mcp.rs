@@ -271,9 +271,9 @@ fn full_agent_flow_over_stdio() {
     );
 
     // Claims carry the session.
+    // Claiming an open item starts it.
     let claimed = c.ok("claim", json!({"id": 1}));
     assert!(claimed.starts_with("#1 claimed by session-1"), "{claimed}");
-    c.ok("set_status", json!({"id": 1, "status": "in_progress"}));
     let shown = c.ok("show", json!({"id": 1}));
     assert!(shown.contains("claimed by: session-1"), "{shown}");
     assert!(shown.contains("file: src/parser.rs"), "{shown}");
@@ -538,7 +538,7 @@ fn ids_sent_as_text_are_accepted() {
     c.ok("create_item", json!({"title": "a"}));
     c.ok("create_item", json!({"title": "b", "parent_id": "#1"}));
     assert!(c.ok("show", json!({"id": "2"})).contains("parent: #1"));
-    c.ok("claim", json!({"item": "#1"}));
+    c.ok("claim", json!({"item": "#2"}));
     c.ok("link", json!({"src": "2", "kind": "related", "dst": 1}));
     let err = c.refused("show", json!({"id": "two"}));
     assert!(err.contains("expected an item id"), "{err}");

@@ -754,7 +754,7 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Claim a task, bug or debt for this session before working on it (fails if another session holds it; decisions and notes are not claimed), or release it. A claim also lists, by title, the decisions and notes related to the item that this work needs (call show for one), or says there is none new."
+        description = "Claim a task, bug or debt for this session before working on it (fails if another session holds it; decisions and notes are not claimed), or release it. A claim is held on started work only: claiming an open item moves it to in_progress, like start. A claim also lists, by title, the decisions and notes related to the item that this work needs (call show for one), or says there is none new."
     )]
     fn claim(&self, Parameters(p): Parameters<Claim>) -> ToolResult {
         self.with(true, |s| {

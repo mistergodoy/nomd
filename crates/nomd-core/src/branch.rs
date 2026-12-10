@@ -625,10 +625,18 @@ fn restore_link(w: &Writer<'_>, l: &LinkChange) -> Result<()> {
         if l.kind == LinkKind::Blocks && blocks_cycle(w.conn, l.src, l.dst)? {
             return Err(Error::invalid("would close a blocks cycle"));
         }
+        // Putting a link back is not making it (#228): the replaced item
+        // may be open again by now.
+        w.conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES ('restoring', '1')",
+            [],
+        )?;
         w.conn.execute(
             "INSERT INTO links(src_id, dst_id, kind) VALUES (?1, ?2, ?3)",
             params![l.src, l.dst, l.kind],
         )?;
+        w.conn
+            .execute("DELETE FROM meta WHERE key = 'restoring'", [])?;
         w.event("link", &lid, "create", None, None, None)
     } else {
         w.conn.execute(

@@ -2656,8 +2656,7 @@ mod tests {
         let mut n = NewItem::new(Kind::Note, "Old note about parsing");
         n.priority = 3;
         let n = s.create_item(n).unwrap();
-        s.set_status(n, Status::InProgress, None).unwrap();
-        s.finish_item(n, Some("done in a test")).unwrap();
+        s.set_status(n, Status::Discarded, None).unwrap();
         s.create_rule("project", "Answer in Portuguese", true)
             .unwrap();
         s.create_rule("src/**", "Every parser change needs a test", false)
@@ -3059,7 +3058,7 @@ mod tests {
             ids(&get(&s, "/items?kind=task&kind=note&closed=1")),
             vec![1, 3]
         );
-        assert_eq!(ids(&get(&s, "/items?status=done")), vec![3]);
+        assert_eq!(ids(&get(&s, "/items?status=discarded")), vec![3]);
         assert_eq!(ids(&get(&s, "/items?p=1")), vec![1]);
         assert_eq!(ids(&get(&s, "/items?tag=parser")), vec![1]);
         // An alias finds its topic.
