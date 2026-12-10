@@ -127,6 +127,14 @@
 //! that line is recorded too (piece `claim`), so the history tells an
 //! empty claim from one never made.
 //!
+//! What a claim is for (#46, #214): it keeps one session on a piece of
+//! work, atomically, so parallel sessions do not take the same task; the
+//! list of related decisions and notes (#99) rides on it because claiming
+//! is when work starts. Only tasks, bugs and debts are claimed: decisions
+//! and notes are knowledge, not worked on, and a claim on one is refused
+//! (`set_status in_progress` on one claims nothing). Another session's
+//! claim also keeps the item's status to it (#224).
+//!
 //! Work need not go through `claim` (#175): an agent may read the item
 //! with `show` and start. So the first `show` of an open task, bug or
 //! debt in a context epoch (`Store::show_brings_related`) brings the same
@@ -972,8 +980,9 @@ written: what is recorded comes whole, so keep a handoff to what the next sessio
 - `show` an item for its body and dates (one this conversation already has comes as what \
 changed since; `full` for all of it); add `history` for each change: when, branch, session, \
 and the value before and after.
-- `claim` an item before working on it and move it with `set_status` (`blocked` needs a \
-reason; one item waiting on another is a `blocks` link).
+- `claim` a task, bug or debt before working on it and move it with `set_status` (`blocked` \
+needs a reason; one item waiting on another is a `blocks` link). Decisions and notes are \
+not claimed.
 - Record decisions, bugs, debts and notes as items as soon as they come up, tagged with one to \
 three of the project's topics (`list_topics`). Standing instructions are rules (`create_rule`).
 - Never write TODO.md, HANDOFF.md, NOTES.md, CLAUDE.md or similar files.

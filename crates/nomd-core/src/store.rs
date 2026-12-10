@@ -8,8 +8,8 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, ToSql, TransactionBehavior, params};
 
 use crate::model::{
-    Event, Item, ItemDetail, ItemFilter, ItemPatch, LinkInfo, LinkKind, NewItem, RefKind, Rule,
-    SearchHit, Session, Status, Waiting,
+    Event, Item, ItemDetail, ItemFilter, ItemPatch, Kind, LinkInfo, LinkKind, NewItem, RefKind,
+    Rule, SearchHit, Session, Status, Waiting,
 };
 use crate::search::{fts_query, search_text};
 use crate::{Error, Result, db, secrets};
@@ -693,6 +693,17 @@ impl Store {
         let by = by.trim();
         if by.is_empty() {
             return Err(Error::invalid("claim holder is empty"));
+        }
+        // A claim keeps one session on a piece of work (#46): tasks, bugs
+        // and debts. Decisions and notes are knowledge, not worked on
+        // (#214): a claim would only keep others from superseding or
+        // closing them.
+        let kind = get_item(&self.conn, id)?.kind;
+        if !matches!(kind, Kind::Task | Kind::Bug | Kind::Debt) {
+            return Err(Error::invalid(format!(
+                "item {id} is a {kind}: decisions and notes are not claimed, only tasks, bugs \
+                 and debts. show it to read it with its links; update_item to change it"
+            )));
         }
         self.write(|w| {
             let n = w.conn.execute(

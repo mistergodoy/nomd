@@ -625,7 +625,11 @@ impl Nomd {
             let done = format!("#{} -> {status}", p.id);
             // Starting work on a free item claims it, with what a claim
             // brings (#175): work need not go through claim.
-            if status != Status::InProgress || s.get_item(p.id)?.claimed_by.is_some() {
+            let item = s.get_item(p.id)?;
+            if status != Status::InProgress
+                || item.claimed_by.is_some()
+                || !matches!(item.kind, Kind::Task | Kind::Bug | Kind::Debt)
+            {
                 return Ok(done);
             }
             let holder = Self::holder(s);
@@ -652,7 +656,7 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Claim an item for this session before working on it (fails if another session holds it), or release it. A claim also lists, by title, the decisions and notes related to the item that this work needs (call show for one), or says there is none new."
+        description = "Claim a task, bug or debt for this session before working on it (fails if another session holds it; decisions and notes are not claimed), or release it. A claim also lists, by title, the decisions and notes related to the item that this work needs (call show for one), or says there is none new."
     )]
     fn claim(&self, Parameters(p): Parameters<Claim>) -> ToolResult {
         self.with(true, |s| {

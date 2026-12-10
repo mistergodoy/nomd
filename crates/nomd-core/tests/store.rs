@@ -243,6 +243,23 @@ fn the_status_of_an_item_another_session_holds_is_left_to_it() {
     assert_eq!(s.get_item(a).unwrap().claimed_by, None);
 }
 
+/// #214: a claim keeps one session on a piece of work; decisions and notes
+/// are not worked on, so they are not claimed.
+#[test]
+fn decisions_and_notes_are_not_claimed() {
+    let mut s = store();
+    for kind in [Kind::Decision, Kind::Note] {
+        let id = s.create_item(NewItem::new(kind, "Knowledge")).unwrap();
+        let e = invalid(s.claim(id, "session-1"));
+        assert!(e.contains("not claimed"), "{e}");
+        assert_eq!(s.get_item(id).unwrap().claimed_by, None);
+    }
+    for kind in [Kind::Task, Kind::Bug, Kind::Debt] {
+        let id = s.create_item(NewItem::new(kind, "Work")).unwrap();
+        s.claim(id, "session-1").unwrap();
+    }
+}
+
 #[test]
 fn claim_is_atomic_across_connections() {
     let dir = tempfile::tempdir().unwrap();
