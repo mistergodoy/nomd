@@ -1047,3 +1047,58 @@ fn fetching_pulling_and_force_pushing() {
     assert!(active(d, "redo"));
     assert_eq!(pending(d, "1"), None);
 }
+
+/// #191: `git stash` (push, pop, apply, drop). The session's changed files
+/// are git status at each hook: they leave with the stash and come back
+/// with pop or apply; the automatic handoff names what is there at the end
+/// and says nothing of lost work. Branches are not touched.
+#[test]
+fn stashing() {
+    let tmp = repo();
+    let d = tmp.path();
+    let files = |d: &Path| -> String {
+        let db = rusqlite::Connection::open(d.join(".git/nomd/state.db")).unwrap();
+        db.query_row(
+            "SELECT coalesce(files, '') FROM sessions WHERE external_id = 'cc-s'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    hook(d, "session-start", "cc-s");
+    std::fs::write(d.join("a.txt"), "changed").unwrap();
+    std::fs::write(d.join("new.txt"), "new").unwrap();
+    hook(d, "stop", "cc-s");
+    assert_eq!(files(d), "a.txt\nnew.txt");
+
+    git(d, &["stash", "push", "-q", "-u"]);
+    git(d, &["switch", "-q", "-c", "other"]);
+    hook(d, "stop", "cc-s");
+    assert_eq!(files(d), "", "stashed: nothing changed in the worktree");
+    git(d, &["switch", "-q", "main"]);
+    git(d, &["stash", "pop", "-q"]);
+    hook(d, "stop", "cc-s");
+    assert_eq!(files(d), "a.txt\nnew.txt");
+
+    git(d, &["stash", "push", "-q", "-u"]);
+    git(d, &["stash", "apply", "-q"]);
+    hook(d, "stop", "cc-s");
+    assert_eq!(files(d), "a.txt\nnew.txt", "applied");
+
+    // Stashed again and dropped: the work is gone from the worktree, and
+    // the handoff says only what is there.
+    git(d, &["stash", "push", "-q", "-u"]);
+    git(d, &["stash", "drop", "-q", "stash@{0}"]);
+    git(d, &["stash", "drop", "-q"]);
+    hook(d, "session-end", "cc-s");
+    let handoff = ok(d, &["handoff"]);
+    assert!(
+        !handoff.contains("a.txt") && !handoff.contains("new.txt"),
+        "{handoff}"
+    );
+    assert!(!handoff.contains("lost"), "{handoff}");
+    // No branch was registered or touched by the stash: `other` has no
+    // writes and stays out of the list.
+    let branches = ok(d, &["branch", "ls"]);
+    assert!(!branches.contains("other"), "{branches}");
+}

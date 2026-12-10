@@ -3,8 +3,10 @@
 //! database. A session that ends without a handoff, or dies, leaves one
 //! made from it, which `nomd summarize-session` may then rewrite.
 //!
-//! The files are what `git status` shows at each hook, so `git restore`
-//! and `git reset` are followed (#189). The Stop hook asks for the handoff
+//! The files are what `git status` shows at each hook, so `git restore`,
+//! `git reset` (#189) and `git stash` (#191: they leave with the stash and
+//! come back with pop or apply) are followed; a draft names only what is
+//! there at its last hook, and never calls stashed work lost. The Stop hook asks for the handoff
 //! again when HEAD moved past the commit it names; a `git commit --amend`
 //! of that commit rewrites it, and the handoff follows it
 //! (`Store::note_amend`, #190). HEAD that moved while the session was
