@@ -1274,3 +1274,41 @@ fn moving_and_removing_files_items_name() {
     assert!(d.join(".git/nomd/state.db").is_file());
     assert!(ok(d, &["show", "1"]).contains("Rename the module"));
 }
+
+/// #198: operations that do not touch branches, HEAD or files change
+/// nothing (tag, notes, describe, log, blame, bundle, archive). A tag with
+/// a branch's or the base's name does not stand in for the branch.
+#[test]
+fn tags_notes_and_read_only_commands() {
+    let tmp = repo();
+    let d = tmp.path();
+    let first = git_out(d, &["rev-parse", "HEAD"]);
+    git(d, &["switch", "-q", "-c", "feat"]);
+    ok(d, &["add", "On feat"]); // #1
+    commit(d, "b.txt");
+    git(d, &["switch", "-q", "main"]);
+    commit(d, "c.txt");
+    let events = || ok(d, &["export"]);
+    let before = events();
+
+    // Tags named like the branch and the base, on other commits: the base
+    // tag points at the branch's tip, so a short name would read feat as
+    // merged.
+    let tip = git_out(d, &["rev-parse", "refs/heads/feat"]);
+    git(d, &["tag", "feat", &first]);
+    git(d, &["tag", "-a", "-m", "base", "main", &tip]);
+    git(d, &["notes", "add", "-m", "a note", "HEAD"]);
+    for args in [
+        &["describe", "--always"][..],
+        &["log", "--oneline", "-3"],
+        &["blame", "a.txt"],
+        &["bundle", "create", "-q", ".git/x.bundle", "--all"],
+        &["archive", "-o", ".git/x.tar", "HEAD"],
+    ] {
+        git(d, args);
+    }
+    ok(d, &["verify", "--fix"]);
+    assert!(active(d, "feat"), "{}", ok(d, &["branch", "ls"]));
+    assert_eq!(pending(d, "1").as_deref(), Some("feat"));
+    assert_eq!(events(), before, "nothing changed in the database");
+}

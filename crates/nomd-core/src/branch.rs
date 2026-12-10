@@ -857,8 +857,12 @@ impl Store {
             return Ok(Vec::new());
         };
         // The local base, origin's, and the one it follows on a remote
-        // with another name (#193).
-        let mut names = vec![base.to_owned(), format!("origin/{base}")];
+        // with another name (#193). Full refs: a tag with the base's name
+        // would win over the branch in a short one (#198).
+        let mut names = vec![
+            format!("refs/heads/{base}"),
+            format!("refs/remotes/origin/{base}"),
+        ];
         if let Some(up) = git::upstream_of(dir, base)
             && !names.contains(&up)
         {
