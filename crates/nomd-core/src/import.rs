@@ -18,7 +18,7 @@
 
 use std::fmt::Write as _;
 
-use crate::model::{Kind, NewItem, RefKind};
+use crate::model::{Kind, NewItem, RefKind, Status};
 use crate::{Result, Store};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -501,8 +501,10 @@ impl Store {
         // Children first: a parent with open children cannot close.
         for id in to_close.into_iter().rev() {
             if !self.get_item(id)?.status.is_closed() {
-                // A checked box says only that it was done (#225).
+                // A checked box says only that it was done (#225); done
+                // goes through in_progress (#229).
                 let how = format!("checked as done in {source} when it was imported");
+                self.set_status(id, Status::InProgress, None)?;
                 self.finish_item(id, Some(&how))?;
             }
         }

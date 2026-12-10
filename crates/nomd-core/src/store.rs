@@ -845,8 +845,9 @@ impl Store {
     /// Closes an item as done with what was done (#215): `summary` (what
     /// was implemented or fixed, commits, files) becomes its resolution
     /// (#225), so the item says how it ended. Required on a task, bug or
-    /// debt (the database refuses one without it); a decision or note may
-    /// close without one.
+    /// debt (the database refuses one without it), which must be in
+    /// progress (#229: started first); a decision or note may close
+    /// without one, from any status.
     pub fn finish_item(&mut self, id: i64, summary: Option<&str>) -> Result<()> {
         let summary = clean_opt(summary);
         let Some(summary) = summary else {
@@ -859,6 +860,16 @@ impl Store {
             return self.change_status(id, Status::Done, None, None);
         };
         secrets::refuse("the summary", summary)?;
+        // Step by step (#229): work is done from in_progress, which says
+        // who did it and since when. The database refuses it too.
+        let cur = get_item(&self.conn, id)?;
+        if cur.kind.is_work() && !matches!(cur.status, Status::InProgress | Status::Done) {
+            return Err(Error::invalid(format!(
+                "item {id} is {}: a task, bug or debt is done only from in_progress. \
+                 Start it first (start {id}), then close it",
+                cur.status
+            )));
+        }
         self.change_status(id, Status::Done, None, Some(summary))
     }
 

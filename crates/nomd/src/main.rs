@@ -198,7 +198,7 @@ enum Command {
         reason: Option<String>,
         /// With `done`: what was done, fixed or implemented (commits,
         /// files), kept as the item's resolution. Required on a task, bug
-        /// or debt.
+        /// or debt, which is done only from in_progress (`nomd start`).
         #[arg(long)]
         summary: Option<String>,
     },

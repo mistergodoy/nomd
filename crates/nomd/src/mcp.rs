@@ -677,7 +677,7 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Move an item to open, in_progress, blocked (with reason), done (with a summary of what was done, required on a task, bug or debt) or discarded. in_progress on an item no one holds also claims it for this session, with what claim brings. Refused on an item another session holds: its status is that session's."
+        description = "Move an item to open, in_progress, blocked (with reason), done (a task, bug or debt only from in_progress, with a summary of what was done) or discarded. in_progress on an item no one holds also claims it for this session, with what claim brings. Refused on an item another session holds: its status is that session's."
     )]
     fn set_status(&self, Parameters(p): Parameters<SetStatus>) -> ToolResult {
         let status = parse::<Status>(&p.status)?;

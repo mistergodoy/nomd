@@ -4,6 +4,16 @@ use std::process::Command;
 use nomd_core::branch::Verdict;
 use nomd_core::{Actor, ItemPatch, Kind, LinkKind, NewItem, Status, Store};
 
+/// Closes work as the rules ask (#229): through in_progress, with a
+/// summary.
+fn done(s: &mut Store, id: i64) -> nomd_core::Result<()> {
+    let i = s.get_item(id)?;
+    if i.kind.is_work() && i.status != nomd_core::Status::InProgress {
+        s.set_status(id, nomd_core::Status::InProgress, None)?;
+    }
+    s.finish_item(id, Some("done in a test"))
+}
+
 fn store() -> Store {
     let mut s = Store::open_in_memory(Actor {
         session_id: None,
@@ -45,10 +55,10 @@ fn discard_reverts_work_and_keeps_knowledge() {
         },
     )
     .unwrap();
-    s.finish_item(b, Some("done in a test")).unwrap();
+    done(&mut s, b).unwrap();
     let note = task(&mut s, Kind::Note, "Learned on branch");
     let bug = task(&mut s, Kind::Bug, "Found on branch");
-    s.finish_item(bug, Some("done in a test")).unwrap();
+    done(&mut s, bug).unwrap();
     let mut perm = NewItem::new(Kind::Task, "Permanent task");
     perm.permanent = true;
     let perm = s.create_item(perm).unwrap();
@@ -120,9 +130,10 @@ fn discard_reverts_work_and_keeps_knowledge() {
             |r| r.get(0),
         )
         .unwrap();
-    // c, d created; a status, claim, title; b status; bug status; link.
+    // c, d created; a status, claim, title; link; b and bug each through
+    // in_progress (#229): status, claim, status, release.
     // Creations of kept items stay unreverted.
-    assert_eq!(reverted, 8);
+    assert_eq!(reverted, 14);
     assert!(s.discard_branch("feat").is_err(), "already discarded");
 }
 

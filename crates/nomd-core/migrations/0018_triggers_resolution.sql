@@ -38,3 +38,16 @@ WHEN NEW.status = 'done' AND OLD.status <> 'done'
 BEGIN
   SELECT RAISE(ABORT, 'a task, bug or debt is done with a summary of what was done');
 END;
+
+-- Work goes step by step (the owner, 10/12/2026): a task, bug or debt is
+-- done only from in_progress, open or blocked ones go through it first
+-- (`start`), so every finished piece of work has a start, a holder and a
+-- time in progress in its history. Discarding is not finishing: it goes
+-- from any status.
+CREATE TRIGGER items_done_from_progress BEFORE UPDATE OF status ON items
+WHEN NEW.status = 'done' AND OLD.status NOT IN ('done','in_progress')
+ AND NEW.kind IN ('task','bug','debt')
+ AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'restoring')
+BEGIN
+  SELECT RAISE(ABORT, 'a task, bug or debt is done only from in_progress: start it first');
+END;

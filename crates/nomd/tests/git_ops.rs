@@ -737,6 +737,7 @@ fn cherry_picks_patches_and_reverted_merges() {
     // recorded (a task done) stays as it was.
     git(d, &["switch", "-q", "-c", "undone"]);
     ok(d, &["add", "On undone"]); // #5
+    ok(d, &["start", "5"]);
     ok(d, &["status", "5", "done", "--summary", "done on undone"]);
     commit(d, "j.txt");
     git(d, &["switch", "-q", "main"]);

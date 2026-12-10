@@ -155,7 +155,7 @@ fn handoff_is_needed_only_after_writes() {
     assert!(s.needs_handoff().unwrap());
     s.record_session("did x", "do y").unwrap();
     assert!(!s.needs_handoff().unwrap());
-    s.finish_item(id, Some("done in a test")).unwrap();
+    done(&mut s, id).unwrap();
     assert!(s.needs_handoff().unwrap());
     // Same summary text again still counts as a new handoff.
     s.record_session("did x", "do y").unwrap();
@@ -493,6 +493,16 @@ fn migrating_marks_every_handoff_but_the_latest_as_taken_over() {
 
 use nomd_core::draft::Activity;
 
+/// Closes work as the rules ask (#229): through in_progress, with a
+/// summary.
+fn done(s: &mut Store, id: i64) -> nomd_core::Result<()> {
+    let i = s.get_item(id)?;
+    if i.kind.is_work() && i.status != nomd_core::Status::InProgress {
+        s.set_status(id, nomd_core::Status::InProgress, None)?;
+    }
+    s.finish_item(id, Some("done in a test"))
+}
+
 fn files(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| s.to_string()).collect()
 }
@@ -511,8 +521,8 @@ fn a_session_that_ends_without_a_handoff_leaves_its_draft_as_one() {
     })
     .unwrap();
     let made = s.create_item(NewItem::new(Kind::Task, "made")).unwrap();
-    let done = s.create_item(NewItem::new(Kind::Task, "done")).unwrap();
-    s.finish_item(done, Some("done in a test")).unwrap();
+    let closed = s.create_item(NewItem::new(Kind::Task, "done")).unwrap();
+    done(&mut s, closed).unwrap();
     s.claim(made, &nomd_core::session_holder(sid)).unwrap();
     let prompt = format!("Fix the upload {}", "x".repeat(400));
     let after = files(&["old.rs", "src/new.rs"]);
@@ -539,7 +549,7 @@ fn a_session_that_ends_without_a_handoff_leaves_its_draft_as_one() {
     );
     assert!(summary.contains('…'), "cut: {summary}");
     assert!(
-        summary.contains(&format!("created #{made}, #{done}")),
+        summary.contains(&format!("created #{made}, #{closed}")),
         "{summary}"
     );
     assert!(

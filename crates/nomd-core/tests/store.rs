@@ -2,6 +2,16 @@ use nomd_core::{
     Actor, Error, ItemFilter, ItemPatch, Kind, LinkKind, NewItem, RefKind, Status, Store, db,
 };
 
+/// Closes work as the rules ask (#229): through in_progress, with a
+/// summary.
+fn done(s: &mut Store, id: i64) -> nomd_core::Result<()> {
+    let i = s.get_item(id)?;
+    if i.kind.is_work() && i.status != nomd_core::Status::InProgress {
+        s.set_status(id, nomd_core::Status::InProgress, None)?;
+    }
+    s.finish_item(id, Some("done in a test"))
+}
+
 fn actor(branch: &str) -> Actor {
     Actor {
         session_id: None,
@@ -105,7 +115,7 @@ fn blocked_requires_reason_in_core_and_in_database() {
 fn closed_at_follows_status() {
     let mut s = store();
     let a = task(&mut s, "a");
-    s.finish_item(a, Some("done in a test")).unwrap();
+    done(&mut s, a).unwrap();
     let closed = s.get_item(a).unwrap().closed_at.unwrap();
     s.set_status(a, Status::Discarded, None).unwrap();
     assert_eq!(
@@ -125,11 +135,11 @@ fn parent_and_children_rules() {
     n.parent_id = Some(parent);
     let child = s.create_item(n).unwrap();
 
-    assert!(invalid(s.finish_item(parent, Some("done in a test"))).contains("open children"));
+    assert!(invalid(done(&mut s, parent)).contains("open children"));
     assert!(invalid(s.set_status(parent, Status::Discarded, None)).contains("open children"));
 
-    s.finish_item(child, Some("done in a test")).unwrap();
-    s.finish_item(parent, Some("done in a test")).unwrap();
+    done(&mut s, child).unwrap();
+    done(&mut s, parent).unwrap();
 
     // No new or reopened child under a closed parent.
     let mut n = NewItem::new(Kind::Task, "late child");
@@ -196,8 +206,8 @@ fn todo_view() {
     assert_eq!(todo_ids(&s), vec![bug, blocker, child]);
     let _ = note;
 
-    s.finish_item(blocker, Some("done in a test")).unwrap();
-    s.finish_item(child, Some("done in a test")).unwrap();
+    done(&mut s, blocker).unwrap();
+    done(&mut s, child).unwrap();
     assert_eq!(todo_ids(&s), vec![bug, blocked, parent]);
 }
 
@@ -210,7 +220,7 @@ fn claims_are_exclusive_and_released_on_close() {
     assert!(invalid(s.claim(a, "agent-2")).contains("claimed by agent-1"));
     invalid(s.release(a, Some("agent-2")));
 
-    s.finish_item(a, Some("done in a test")).unwrap();
+    done(&mut s, a).unwrap();
     let i = s.get_item(a).unwrap();
     assert_eq!((i.claimed_by, i.claimed_at), (None, None));
     invalid(s.claim(a, "agent-2"));
@@ -227,7 +237,7 @@ fn the_status_of_an_item_another_session_holds_is_left_to_it() {
     let one = s.start_session(Some("one")).unwrap();
     s.claim(a, &nomd_core::session_holder(one)).unwrap();
     s.start_session(Some("two")).unwrap();
-    let e = invalid(s.finish_item(a, Some("done in a test")));
+    let e = invalid(done(&mut s, a));
     assert!(e.contains(&format!("claimed by session-{one}")), "{e}");
     invalid(s.set_status(a, Status::InProgress, None));
     assert_eq!(s.get_item(a).unwrap().status, Status::Open);
@@ -239,7 +249,7 @@ fn the_status_of_an_item_another_session_holds_is_left_to_it() {
     s.set_agent(None);
     // A person, from the CLI.
     s.set_session(None);
-    s.finish_item(a, Some("done in a test")).unwrap();
+    done(&mut s, a).unwrap();
     assert_eq!(s.get_item(a).unwrap().claimed_by, None);
 }
 
@@ -362,7 +372,7 @@ fn archive_only_closed_and_reopen_unarchives() {
     let mut s = store();
     let a = task(&mut s, "a");
     invalid(s.archive(a));
-    s.finish_item(a, Some("done in a test")).unwrap();
+    done(&mut s, a).unwrap();
     s.archive(a).unwrap();
     assert!(s.list_items(&ItemFilter::default()).unwrap().is_empty());
     s.set_status(a, Status::Open, None).unwrap();
@@ -389,7 +399,7 @@ fn list_filters() {
     n.refs = vec![(RefKind::File, "src/parser.rs".into())];
     let debt = s.create_item(n).unwrap();
     let t = task(&mut s, "write docs");
-    s.finish_item(t, Some("done in a test")).unwrap();
+    done(&mut s, t).unwrap();
 
     let open = s.list_items(&ItemFilter::default()).unwrap();
     assert_eq!(open.iter().map(|i| i.id).collect::<Vec<_>>(), vec![debt]);
@@ -637,7 +647,7 @@ fn due_dates_recur_and_the_start_warns_of_them() {
         "{show}"
     );
     // Done: no warning any more.
-    s.finish_item(renew, Some("done in a test")).unwrap();
+    done(&mut s, renew).unwrap();
     assert!(s.due_soon(3).unwrap().is_empty());
 
     // Clearing the date takes the period with it; the history has both.
@@ -762,13 +772,29 @@ fn the_database_holds_work_to_a_claim_and_a_resolution() {
         .execute("UPDATE items SET status = 'in_progress' WHERE id = ?1", [b])
         .unwrap_err();
     assert!(e.to_string().contains("claimed by whoever"), "{e}");
-    let e = c
-        .execute(
-            "UPDATE items SET status = 'done', closed_at = '2026-12-10T00:00:00Z' WHERE id = ?1",
-            [b],
-        )
-        .unwrap_err();
+    // Done only from in_progress (#229), and with a resolution.
+    let close =
+        "UPDATE items SET status = 'done', closed_at = '2026-12-10T00:00:00Z' WHERE id = ?1";
+    let e = c.execute(close, [b]).unwrap_err();
+    assert!(e.to_string().contains("only from in_progress"), "{e}");
+    c.execute(
+        "UPDATE items SET status = 'in_progress', claimed_by = 'x',
+                claimed_at = '2026-12-10T00:00:00Z' WHERE id = ?1",
+        [b],
+    )
+    .unwrap();
+    let e = c.execute(close, [b]).unwrap_err();
     assert!(e.to_string().contains("summary of what was done"), "{e}");
+    // The store says so first, for open and for blocked work.
+    let o = task(&mut s, "Open one");
+    let e = invalid(s.finish_item(o, Some("done")));
+    assert!(e.contains("is open") && e.contains("start 3"), "{e}");
+    s.set_status(o, Status::Blocked, Some("the vendor"))
+        .unwrap();
+    assert!(invalid(s.finish_item(o, Some("done"))).contains("is blocked"));
+    // Discarding is not finishing: from any status.
+    s.set_status(o, Status::Discarded, None).unwrap();
+    let c = s.connection();
     // A decision is not work: neither rule applies.
     let d = s
         .create_item(NewItem::new(Kind::Decision, "Use X"))
@@ -802,6 +828,8 @@ fn the_database_holds_work_to_a_claim_and_a_resolution() {
         shown.contains("Done before: First version (abc1234)"),
         "{shown}"
     );
+    // Reopened work goes through in_progress again (#229).
+    s.set_status(a, Status::InProgress, None).unwrap();
     s.finish_item(a, Some("Second version (def5678)")).unwrap();
     assert_eq!(
         s.get_item(a).unwrap().resolution.as_deref(),

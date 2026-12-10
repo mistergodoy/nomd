@@ -2656,6 +2656,7 @@ mod tests {
         let mut n = NewItem::new(Kind::Note, "Old note about parsing");
         n.priority = 3;
         let n = s.create_item(n).unwrap();
+        s.set_status(n, Status::InProgress, None).unwrap();
         s.finish_item(n, Some("done in a test")).unwrap();
         s.create_rule("project", "Answer in Portuguese", true)
             .unwrap();

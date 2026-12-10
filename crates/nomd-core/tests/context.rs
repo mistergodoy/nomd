@@ -4,6 +4,16 @@ use nomd_core::context::{
 };
 use nomd_core::{Actor, ItemPatch, Kind, LinkKind, NewItem, RefKind, Status, Store};
 
+/// Closes work as the rules ask (#229): through in_progress, with a
+/// summary.
+fn done(s: &mut Store, id: i64) -> nomd_core::Result<()> {
+    let i = s.get_item(id)?;
+    if i.kind.is_work() && i.status != nomd_core::Status::InProgress {
+        s.set_status(id, nomd_core::Status::InProgress, None)?;
+    }
+    s.finish_item(id, Some("done in a test"))
+}
+
 fn store() -> Store {
     Store::open_in_memory(Actor {
         session_id: None,
@@ -235,7 +245,7 @@ fn a_long_handoff_does_not_push_out_the_to_do_titles() {
 fn prompt_selects_by_citation_path_and_text() {
     let mut s = store();
     let cited = item(&mut s, Kind::Task, "Old finished task", None, &[]);
-    s.finish_item(cited, Some("done in a test")).unwrap();
+    done(&mut s, cited).unwrap();
     let by_path = item(
         &mut s,
         Kind::Debt,
@@ -252,7 +262,7 @@ fn prompt_selects_by_citation_path_and_text() {
     );
     let unrelated = item(&mut s, Kind::Task, "Write the README", None, &[]);
     let closed = item(&mut s, Kind::Task, "Sessão antiga de worktree", None, &[]);
-    s.finish_item(closed, Some("done in a test")).unwrap();
+    done(&mut s, closed).unwrap();
 
     // Created before the session: not by it.
     s.ensure_session().unwrap();
@@ -974,7 +984,7 @@ fn an_item_the_conversation_has_comes_as_its_changes_until_a_compaction() {
     // A message citing it after another change: the change only.
     age_injections(&s);
     s.start_session(Some("b")).unwrap();
-    s.finish_item(id, Some("done in a test")).unwrap();
+    done(&mut s, id).unwrap();
     s.start_session(Some("a")).unwrap();
     let p = prompt(&s, &format!("is #{id} done?"));
     assert!(p.contains("changed since you got it"), "{p}");
@@ -1015,7 +1025,7 @@ fn a_change_in_the_same_second_as_the_delivery_is_not_lost() {
     assert!(changes.contains("status: open -> in_progress"), "{changes}");
     // A message citing it after another same-second change.
     s.start_session(Some("b")).unwrap();
-    s.finish_item(id, Some("done in a test")).unwrap();
+    done(&mut s, id).unwrap();
     s.start_session(Some("a")).unwrap();
     let p = prompt(&s, &format!("is #{id} done?"));
     assert!(p.contains("in_progress -> done"), "{p}");
@@ -1056,7 +1066,7 @@ fn the_compaction_gets_the_current_state_of_what_the_conversation_has() {
     let text = s.show_text(id, History::Hidden, false).unwrap();
     s.record_pull(id, "MCP show", &text).unwrap();
     s.start_session(Some("b")).unwrap();
-    s.finish_item(id, Some("done in a test")).unwrap();
+    done(&mut s, id).unwrap();
     s.start_session(Some("a")).unwrap();
     let mine = item(&mut s, Kind::Note, "Found on the way", None, &[]);
 

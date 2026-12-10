@@ -1,5 +1,15 @@
 use nomd_core::{Actor, ItemPatch, Kind, NewItem, Store, search};
 
+/// Closes work as the rules ask (#229): through in_progress, with a
+/// summary.
+fn done(s: &mut Store, id: i64) -> nomd_core::Result<()> {
+    let i = s.get_item(id)?;
+    if i.kind.is_work() && i.status != nomd_core::Status::InProgress {
+        s.set_status(id, nomd_core::Status::InProgress, None)?;
+    }
+    s.finish_item(id, Some("done in a test"))
+}
+
 fn store_with(items: &[(&str, Option<&str>)]) -> (Store, Vec<i64>) {
     let mut s = Store::open_in_memory(Actor::default()).unwrap();
     let ids = items
@@ -116,7 +126,7 @@ fn updates_and_closed_items_are_searchable() {
     .unwrap();
     assert_eq!(ids(&s, "ruidosas"), vec![id[0]]);
     assert!(ids(&s, "detalhes").is_empty());
-    s.finish_item(id[0], Some("done in a test")).unwrap();
+    done(&mut s, id[0]).unwrap();
     assert_eq!(ids(&s, "falhas"), vec![id[0]]);
 }
 

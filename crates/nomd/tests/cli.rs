@@ -88,6 +88,14 @@ fn basic_flow() {
     // A piece of work closes with what was done (#225).
     let out = nomd(d, &db, &["status", "1", "done"]);
     assert!(!out.status.success());
+    // And only from in_progress (#229): blocked goes through it first.
+    let out = nomd(
+        d,
+        &db,
+        &["status", "1", "done", "--summary", "grammar written"],
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Start it first"));
+    ok(d, &db, &["start", "1"]);
     ok(
         d,
         &db,
