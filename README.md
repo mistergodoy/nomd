@@ -236,11 +236,10 @@ nomd context --prompt "fix the upload retry" # shows what the judge kept and dro
   topic with the existing ones (by default it is Haiku through the Claude
   Code CLI). Only topic names and descriptions go out.
 - **A second opinion on new items**: when an item is created
-  (`create_item`, `nomd add`), Jev reads its title and body: the kind on
-  the first 400 characters, the decision question on every part of 400
-  characters (a decision can come at the end), all at once. The item is always created as asked; the answer
-  adds a note when Jev reads it as another kind (a note that describes a
-  defect is a bug) or as work that also sets a decision. A task closes, and
+  (`create_item`, `nomd add`), Jev reads its title and whole body, so a
+  decision written anywhere in it is found. The item is always created as
+  asked; the answer adds a note when Jev reads it as another kind (a note
+  that describes a defect is a bug) or as work that also sets a decision. A task closes, and
   a choice recorded only inside it stops reaching later work, so the note
   asks the agent to write the decision as its own item, linked to the task.
   `NOMD_KIND_JUDGE=claude` uses Haiku, `NOMD_KIND_JUDGE=off` turns it off;

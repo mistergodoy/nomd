@@ -1,7 +1,7 @@
 //! The second opinion on a new item's kind (#231): when an item is created
 //! (`create_item` in MCP, `nomd add`), a language model reads its title and
-//! body and says what kind of item it is. The item is
-//! always created as asked; when the judge reads it otherwise, the answer
+//! whole body and says what kind of item it is. The item is always created
+//! as asked; when the judge reads it otherwise, the answer
 //! carries a note for the agent, who decides. The judge never changes the
 //! item: it only asks for a second look.
 //!
@@ -19,9 +19,8 @@
 //!
 //! `NOMD_KIND_JUDGE` picks the judge:
 //! - unset or `jev`: TypeSafe AI's Jev (`TYPESAFE_API_KEY`, as the other
-//!   judges): a `choice` question over the five kinds on the start of the
-//!   body and, for work, a `noul` question for "also a decision" on each
-//!   part of it ([`parts`]), all at once; the most likely part counts.
+//!   judges): one request with the whole text, a `choice` question over the
+//!   five kinds and, for work, a `noul` question for "also a decision".
 //!   Without the key, no judge and no note;
 //! - `claude` or `haiku`: the Claude Code CLI, isolated as the topic judge
 //!   (`judge.rs`), model `haiku`;
@@ -32,8 +31,9 @@
 //! the creation: the item is there, and the answer says the check did not
 //! run.
 //!
-//! What goes out: the item's title and its body, up to [`MAX_PARTS`] parts
-//! of [`PART_CHARS`] characters.
+//! What goes out: the item's title and its whole body. The judge reads all
+//! of it because the point is to take the decision out of the task's text,
+//! wherever in it the decision was written (owner's decision, #235).
 //!
 //! Not recorded in the database: whether the agent took the advice shows
 //! in the item's history (its kind changed right after it was created, a
@@ -55,38 +55,22 @@ const CLAUDE_MODEL: &str = "haiku";
 /// Creating an item waits for this.
 const JEV_TIMEOUT: Duration = Duration::from_secs(10);
 const CLAUDE_TIMEOUT: Duration = Duration::from_secs(40);
-/// How much of the body the kind question reads, and the size of each
-/// part the decision question reads ([`parts`]): the start says what the
-/// item is. Measured on 10/12/2026 with this project's 233 items, whose kinds are
-/// known: with 1 500 characters, the bodies of items already worked on
-/// (with their resolutions) made a third of all work look like it set a
-/// decision; with 250, plain tasks fell to 0.02-0.11 against 0.56-0.84 for
-/// the ones that set a rule. 400, as the relevance judge, keeps that apart
-/// and still reads more than the title (#107: too much text hurts Jev).
-pub const PART_CHARS: usize = 400;
-/// The decision question reads every part of the body, because a decision
-/// can come anywhere in it. Measured on 10/12/2026 with the 40 work items
-/// of this project with bodies over 900 characters that the start alone
-/// did not flag, each also with a decision sentence added: at the end,
-/// reading the start found 0 of 40, the start and the end 32, the parts
-/// 35; in the middle, the start and the end 1, the parts 35. Of the
-/// originals, the parts flagged 11, nine of them for a decision really
-/// written in the body ("Decisão para o move: ...", #192, #196, #224).
-/// Past this many parts, the first ones and the last are read.
-pub const MAX_PARTS: usize = 8;
-
-/// Probability from which another kind is suggested. Same measurement (two
-/// runs; Jev varies by about 0.05): from 0.8, 14 to 16 items (6-7%) get a
-/// note, among them the notes #31 and #86 and the debt #40, all bugs; from
-/// 0.75, 18 to 22, more of them arguable.
-pub const KIND_MIN: f64 = 0.8;
+/// Probability from which another kind is suggested. Measured on
+/// 10/12/2026 with this project's 233 items, whose kinds are known, each
+/// sent whole, in two runs (Jev varies by about 0.05): from 0.75, 4 to 5
+/// items get a note, among them the debts #40 and #68 and the task #150,
+/// all defects; from 0.8, 2. Read on the whole text, the kind is less sure
+/// than on its start (more subjects in it), hence the lower bar.
+pub const KIND_MIN: f64 = 0.75;
 /// Probability from which work is read as also setting a decision. Same
-/// measurement (on the start), with the question's yes and no spelled out ([`ALSO_YES`],
-/// [`ALSO_NO`]): from 0.85, 21 of the 139 tasks, bugs and debts (15%), the
-/// top of the list being work that did fix a rule (#39, #169, #179, #229,
-/// #233, #215, #21); on requests written as at their creation, the ones that
-/// set a rule came at 0.89-0.99 and plain tasks at 0.03-0.18. The question
-/// without the criteria put the #233 request at 0.52-0.61, on the bar.
+/// measurement, with the question's yes and no spelled out ([`ALSO_YES`],
+/// [`ALSO_NO`]): from 0.85, 43 of the 139 tasks, bugs and debts (31%), in
+/// both runs, which the owner holds as right: work written with a rule in
+/// it is common, and the judge exists to split them. The work that did fix
+/// a rule came at 0.91-0.97 (#39, #192, #196, #215, #224, #229, #233);
+/// from 0.9, about 30. Requests written as at their creation came at
+/// 0.89-0.99 when they set a rule and 0.03-0.18 when they did not. The
+/// largest body (7 800 characters) was 3 200 tokens, answered in 0.6 s.
 pub const ALSO_MIN: f64 = 0.85;
 
 /// What the judge reads.
@@ -95,56 +79,6 @@ pub struct Ask<'a> {
     pub kind: Kind,
     pub title: &'a str,
     pub body: Option<&'a str>,
-}
-
-impl Ask<'_> {
-    fn body_start(&self) -> String {
-        self.body.unwrap_or("").chars().take(PART_CHARS).collect()
-    }
-}
-
-/// The body in parts of up to [`PART_CHARS`] characters, cut between
-/// paragraphs when it can, and inside a paragraph too long for one part at
-/// a space. At most [`MAX_PARTS`]: past that, the first ones and the last.
-pub fn parts(body: &str) -> Vec<String> {
-    let body = body.replace("\r\n", "\n");
-    let mut out: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    for para in body.split("\n\n").filter(|p| !p.trim().is_empty()) {
-        let len = |s: &str| s.chars().count();
-        if !cur.is_empty() && len(&cur) + 2 + len(para) > PART_CHARS {
-            out.push(std::mem::take(&mut cur));
-        }
-        let mut rest = para;
-        while len(rest) > PART_CHARS {
-            if !cur.is_empty() {
-                out.push(std::mem::take(&mut cur));
-            }
-            let end = rest
-                .char_indices()
-                .nth(PART_CHARS)
-                .map_or(rest.len(), |(i, _)| i);
-            let cut = rest[..end]
-                .rfind(char::is_whitespace)
-                .filter(|i| *i > 0)
-                .unwrap_or(end);
-            out.push(rest[..cut].to_owned());
-            rest = rest[cut..].trim_start();
-        }
-        if !cur.is_empty() {
-            cur.push_str("\n\n");
-        }
-        cur.push_str(rest);
-    }
-    if !cur.trim().is_empty() {
-        out.push(cur);
-    }
-    if out.len() > MAX_PARTS {
-        let last = out.pop().expect("more than MAX_PARTS");
-        out.truncate(MAX_PARTS - 1);
-        out.push(last);
-    }
-    out
 }
 
 /// What the judge read.
@@ -280,39 +214,14 @@ struct Jev {
 }
 
 impl KindJudge for Jev {
-    /// The kind and the start in one request, the other parts of the body
-    /// in one request each, all at once: the time is that of one call. A
-    /// part that fails is left out; the first one failing is the error.
     fn judge(&self, ask: &Ask<'_>) -> Result<Opinion, String> {
-        let parts = if ask.kind.is_work() {
-            parts(ask.body.unwrap_or(""))
-        } else {
-            Vec::new()
-        };
-        let post = |body: &Value| jev::post(&self.url, &self.key, body, JEV_TIMEOUT);
-        let (first, rest) = std::thread::scope(|s| {
-            let rest: Vec<_> = parts
-                .iter()
-                .skip(1)
-                .map(|p| s.spawn(move || post(&also_request(&self.model, ask.title, p))))
-                .collect();
-            let first = post(&jev_request(&self.model, ask));
-            let rest: Vec<Option<f64>> = rest
-                .into_iter()
-                .map(|h| {
-                    h.join()
-                        .ok()
-                        .and_then(Result::ok)
-                        .and_then(|a| a["answers"]["also_decision"]["noul"].as_f64())
-                })
-                .collect();
-            (first, rest)
-        });
-        let mut opinion = jev_parse(&first?)?;
-        for p in rest.into_iter().flatten() {
-            opinion.also_decision = Some(opinion.also_decision.map_or(p, |a| a.max(p)));
-        }
-        Ok(opinion)
+        let answer = jev::post(
+            &self.url,
+            &self.key,
+            &jev_request(&self.model, ask),
+            JEV_TIMEOUT,
+        )?;
+        jev_parse(&answer)
     }
 }
 
@@ -321,15 +230,6 @@ fn also_question() -> Value {
         "type": "noul",
         "instructions": format!("{ALSO_STATE} {ALSO_Q}"),
         "criteria": {"true": ALSO_YES, "false": ALSO_NO},
-    })
-}
-
-/// The decision question alone, on one part of the body after the first.
-fn also_request(model: &str, title: &str, part: &str) -> Value {
-    json!({
-        "model": model,
-        "state": {"title": title, "body_part": part},
-        "questions": {"also_decision": also_question()},
     })
 }
 
@@ -348,7 +248,7 @@ fn jev_request(model: &str, ask: &Ask<'_>) -> Value {
     }
     json!({
         "model": model,
-        "state": {"title": ask.title, "body": ask.body_start()},
+        "state": {"title": ask.title, "body": ask.body.unwrap_or("")},
         "questions": questions,
     })
 }
@@ -412,11 +312,7 @@ fn claude_prompt(ask: &Ask<'_>) -> String {
          Answer with JSON only, no prose: {{\"kind\": \"<one of task, bug, debt, decision, \
          note>\"{also}",
         ask.title,
-        if ask.kind.is_work() {
-            parts(ask.body.unwrap_or("")).join("\n\n")
-        } else {
-            ask.body_start()
-        }
+        ask.body.unwrap_or("")
     )
 }
 
@@ -524,7 +420,7 @@ mod tests {
 
     #[test]
     fn jev_gets_the_five_kinds_and_for_work_the_decision_question() {
-        let long = "x".repeat(PART_CHARS + 50);
+        let long = "x".repeat(5000);
         let req = jev_request(
             "jev-latest",
             &Ask {
@@ -549,10 +445,8 @@ mod tests {
                 .unwrap()
                 .contains("rule")
         );
-        assert_eq!(
-            req["state"]["body"].as_str().unwrap().chars().count(),
-            PART_CHARS
-        );
+        // The whole text: a decision can be anywhere in it.
+        assert_eq!(req["state"]["body"].as_str().unwrap().len(), 5000);
         let note = jev_request("jev-latest", &ask(Kind::Note));
         assert!(note["questions"].get("also_decision").is_none());
     }
@@ -593,38 +487,6 @@ mod tests {
         );
         assert!(prompt.contains("from now on?"), "{prompt}");
         assert!(!claude_prompt(&ask(Kind::Note)).contains("also_decision"));
-    }
-
-    #[test]
-    fn the_body_is_read_in_parts() {
-        assert!(parts("").is_empty());
-        assert_eq!(parts("one line"), ["one line"]);
-        // Paragraphs join up to PART_CHARS, then a new part starts.
-        let para = "word ".repeat(50); // 250 characters
-        let body = [para.trim(), para.trim(), para.trim()].join("\r\n\r\n");
-        let p = parts(&body);
-        assert_eq!(p.len(), 3, "{p:?}");
-        assert!(p.iter().all(|x| x.chars().count() <= PART_CHARS));
-        // A paragraph too long for one part is cut at a space.
-        let long = "palavra ".repeat(200);
-        let p = parts(&long);
-        assert!(p.len() >= 4, "{p:?}");
-        assert!(p.iter().all(|x| x.chars().count() <= PART_CHARS));
-        assert!(
-            p.iter()
-                .all(|x| !x.starts_with(' ') && !x.ends_with("palavr"))
-        );
-        // Past MAX_PARTS: the first ones and the last, where a decision
-        // added at the end is.
-        let body = (0..20)
-            .map(|i| format!("{i} {}", "x".repeat(300)))
-            .chain(["Decision: from now on, always.".to_owned()])
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        let p = parts(&body);
-        assert_eq!(p.len(), MAX_PARTS);
-        assert!(p[0].starts_with("0 "));
-        assert!(p[MAX_PARTS - 1].ends_with("\n\nDecision: from now on, always."));
     }
 
     /// A Jev that answers every request: the kind with `kind`, and "yes" to
@@ -699,14 +561,5 @@ mod tests {
             "{filler}\n\nDECISION: from now on, only open items."
         ));
         assert_eq!(at_the_end.also_decision, Some(0.95));
-        // Knowledge is read on its start only, with no decision question.
-        let note = judge
-            .judge(&Ask {
-                kind: Kind::Note,
-                title: "A finding",
-                body: Some(&format!("{filler}\n\nDECISION")),
-            })
-            .unwrap();
-        assert_eq!(note.also_decision, Some(0.05), "the fake always answers it");
     }
 }
