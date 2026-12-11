@@ -85,8 +85,9 @@ enum Command {
         not_same_as: Vec<i64>,
     },
     /// The live items of the same kind closest to an item, or to a text,
-    /// with how sure Jev is that each is about the same thing (#237): what
-    /// the creation checks. `nomd similar 12`, or `nomd similar --kind
+    /// with how sure Jev is that each is about the same thing (#237), and
+    /// the items of any kind with how sure it is that each bears on it
+    /// (#238): what the creation checks. `nomd similar 12`, or `nomd similar --kind
     /// bug --title "..."`.
     Similar {
         /// An item already recorded (it is left out of the candidates).
@@ -875,6 +876,7 @@ fn run(cli: Cli) -> Result<()> {
         } => {
             // Already recorded? (#237)
             let mut warn = String::new();
+            let mut found = similar::Found::default();
             if let Some(judge) = similar::from_env() {
                 let ask = similar::New {
                     kind,
@@ -882,10 +884,11 @@ fn run(cli: Cli) -> Result<()> {
                     body: body.as_deref(),
                 };
                 match similar::check(&store, judge.as_ref(), &ask, None) {
-                    Ok(found) => {
-                        if let Some(no) = found.refusal(&not_same_as, true) {
+                    Ok(f) => {
+                        if let Some(no) = f.refusal(&not_same_as, true) {
                             anyhow::bail!("{no}");
                         }
+                        found = f;
                     }
                     Err(e) => {
                         warn = format!(
@@ -906,15 +909,22 @@ fn run(cli: Cli) -> Result<()> {
             let ask = (new.kind, new.title.clone(), new.body.clone());
             let id = store.create_item(new)?;
             println!("created #{id}");
-            print!("{warn}");
-            // A second opinion on the kind (#231), after the item exists.
+            print!("{warn}{}", found.links(id));
+            // A second opinion on the kind and the topic (#231, #238), after
+            // the item exists.
             let judge = kind_judge::from_env();
+            let topics = kind_judge::topics(&store)?;
             let ask = kind_judge::Ask {
                 kind: ask.0,
                 title: &ask.1,
                 body: ask.2.as_deref(),
+                topics: &topics,
             };
-            print!("{}", kind_judge::second_opinion(judge.as_deref(), id, &ask));
+            let tags = store.show(id)?.tags;
+            print!(
+                "{}",
+                kind_judge::second_opinion(judge.as_deref(), id, &ask, &tags)
+            );
         }
         Command::Similar {
             id,
@@ -938,7 +948,7 @@ fn run(cli: Cli) -> Result<()> {
                 Some(judge) => {
                     let found = similar::check(&store, judge.as_ref(), &new, id)
                         .map_err(|e| anyhow::anyhow!("the check did not run: {e}"))?;
-                    if found.judged.is_empty() {
+                    if found.judged.is_empty() && found.related.is_empty() {
                         println!("(nothing alike)");
                     }
                     for (i, p) in &found.judged {
@@ -949,20 +959,31 @@ fn run(cli: Cli) -> Result<()> {
                         };
                         println!("#{} {p:.2} {}{mark}", i.id, i.title);
                     }
+                    if !found.related.is_empty() {
+                        println!("bearing on it, any kind:");
+                    }
+                    for (i, p) in &found.related {
+                        let mark = if *p >= similar::RELATED_MIN {
+                            "  related"
+                        } else {
+                            ""
+                        };
+                        println!("#{} {p:.2} {}: {}{mark}", i.id, i.kind, i.title);
+                    }
                 }
                 None => {
-                    let hits = store.similar_items(
-                        kind,
-                        &title,
-                        body.as_deref(),
-                        id,
-                        similar::CANDIDATES,
-                    )?;
-                    if hits.is_empty() {
+                    let c = similar::candidates(&store, &new, id)?;
+                    if c.same.is_empty() && c.related.is_empty() {
                         println!("(nothing alike)");
                     }
-                    for h in hits {
-                        println!("#{} {}", h.item.id, h.item.title);
+                    for i in &c.same {
+                        println!("#{} {}", i.id, i.title);
+                    }
+                    if !c.related.is_empty() {
+                        println!("bearing on it, any kind:");
+                    }
+                    for i in &c.related {
+                        println!("#{} {}: {}", i.id, i.kind, i.title);
                     }
                     println!("(no judge: close in words only)");
                 }

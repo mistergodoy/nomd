@@ -242,7 +242,10 @@ nomd context --prompt "fix the upload retry" # shows what the judge kept and dro
   another item of its own: a decision in a task, a bug in a test report, a
   debt in a task. Recorded only inside, it does not reach later work as
   what it is (a task closes and its decision with it), so the note asks the
-  agent to write it as its own item, linked to the first.
+  agent to write it as its own item, linked to the first. It also picks
+  the project topic the item is mainly about: an item with no topic, or
+  whose main topic (from 0.8) is not among its tags, gets a note with the
+  tag to add, since work on a subject finds items by topic.
   `NOMD_KIND_JUDGE=claude` uses Haiku, `NOMD_KIND_JUDGE=off` turns it off;
   if Jev fails or takes over 10 seconds, the item is created all the same.
 - **Nothing recorded twice**: before an item is created, the live items of
@@ -253,6 +256,13 @@ nomd context --prompt "fix the upload retry" # shows what the judge kept and dro
   agent has looked. `nomd similar 12` shows what the check sees. With the
   items of this project, new items rewritten from 30 existing ones found
   their source 58 times out of 60; among the real items, 7% named another.
+- **Links between items**: the same request asks which items of any kind
+  close in words (up to 6, done work included) bear on the new one. Once
+  it is created, the answer names those Jev reads as related from 0.95,
+  with the `link` to make: a linked item comes along when the work it
+  bears on is claimed or shown. On this project's items, Jev found 46 of
+  the 57 links already made among the candidates, and about ten in twelve
+  of the pairs it named that had no link were right.
 
 ## Quick start (Claude Code)
 

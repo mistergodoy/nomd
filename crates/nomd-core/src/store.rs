@@ -109,7 +109,8 @@ pub(crate) struct Writer<'a> {
     pub(crate) actor: &'a Actor,
 }
 
-/// Terms of a new item [`Store::similar_items`] looks for, at most.
+/// Terms of a new item [`Store::similar_items`] and [`Store::related_items`]
+/// look for, at most.
 const SIMILAR_TERMS: usize = 48;
 /// Hits [`Store::similar_items`] reads before keeping those that share
 /// enough terms.
@@ -1560,11 +1561,37 @@ impl Store {
     /// most `max`; a judge decides whether one is the same subject. Live:
     /// not archived, not discarded, and work not done. An item shares at
     /// least three of the new one's terms (one common word is not a
-    /// subject), its title
-    /// counting ten times its body.
+    /// subject), its title counting ten times its body.
     pub fn similar_items(
         &self,
         kind: Kind,
+        title: &str,
+        body: Option<&str>,
+        exclude: Option<i64>,
+        max: usize,
+    ) -> Result<Vec<SearchHit>> {
+        self.alike(Some(kind), false, title, body, exclude, max)
+    }
+
+    /// Items of any kind whose text is close to `title` and `body`, the
+    /// candidates for a `related` link when an item is created (#238):
+    /// done work included (a bug bears on the task that built what
+    /// breaks), discarded and archived items left out. Close in words as
+    /// [`Store::similar_items`]; a judge decides whether one bears on it.
+    pub fn related_items(
+        &self,
+        title: &str,
+        body: Option<&str>,
+        exclude: Option<i64>,
+        max: usize,
+    ) -> Result<Vec<SearchHit>> {
+        self.alike(None, true, title, body, exclude, max)
+    }
+
+    fn alike(
+        &self,
+        kind: Option<Kind>,
+        done_too: bool,
         title: &str,
         body: Option<&str>,
         exclude: Option<i64>,
@@ -1578,14 +1605,21 @@ impl Store {
             "SELECT {ITEM_COLUMNS}, bm25(items_fts, 10.0, 1.0) AS rank,
                     i.search_title || ' ' || coalesce(i.search_body, '')
                FROM items_fts JOIN items i ON i.id = items_fts.rowid
-              WHERE items_fts MATCH ?1 AND i.kind = ?2 AND i.id <> ?3
-                AND NOT i.archived AND i.status NOT IN ('discarded', 'done')
+              WHERE items_fts MATCH ?1 AND (?2 IS NULL OR i.kind = ?2) AND i.id <> ?3
+                AND NOT i.archived AND i.status <> 'discarded'
+                AND (?5 OR i.status <> 'done')
               ORDER BY rank, i.id
               LIMIT ?4"
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(
-            params![q, kind, exclude.unwrap_or(0), SIMILAR_CANDIDATES as i64],
+            params![
+                q,
+                kind,
+                exclude.unwrap_or(0),
+                SIMILAR_CANDIDATES as i64,
+                done_too
+            ],
             |r| {
                 Ok((
                     SearchHit {

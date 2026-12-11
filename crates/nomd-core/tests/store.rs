@@ -1358,3 +1358,52 @@ fn similar_items_are_live_items_of_the_kind_close_in_words() {
     );
     let _ = far;
 }
+
+/// Candidates for a related link (#238): any kind, done work too, never
+/// what was discarded.
+#[test]
+fn related_items_are_of_any_kind_done_ones_too() {
+    let mut s = store();
+    let task = s
+        .create_item(NewItem::new(Kind::Task, "Retry the upload on 503 errors"))
+        .unwrap();
+    let decision = s
+        .create_item(NewItem::new(
+            Kind::Decision,
+            "Uploads retry 503 errors three times",
+        ))
+        .unwrap();
+    let dropped = s
+        .create_item(NewItem::new(Kind::Note, "Upload 503 errors retry log"))
+        .unwrap();
+    s.set_status(dropped, Status::Discarded, None).unwrap();
+    s.start_item(Some(task), "test").unwrap();
+    s.finish_item(
+        task,
+        Some("retried"),
+        Some(&nomd_core::Kept::Nothing(
+            "nothing to keep in a test".into(),
+        )),
+    )
+    .unwrap();
+    let mut found: Vec<i64> = s
+        .related_items("Upload retry loops on 503 errors", None, None, 6)
+        .unwrap()
+        .into_iter()
+        .map(|h| h.item.id)
+        .collect();
+    found.sort_unstable();
+    assert_eq!(found, [task, decision]);
+    // The done task is no candidate for the same item.
+    assert!(
+        s.similar_items(
+            Kind::Task,
+            "Upload retry loops on 503 errors",
+            None,
+            None,
+            6
+        )
+        .unwrap()
+        .is_empty()
+    );
+}

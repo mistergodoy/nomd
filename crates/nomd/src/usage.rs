@@ -81,7 +81,7 @@ pub const CLI: &[Entry] = &[
     },
     Entry {
         name: "similar",
-        pt: "Os itens vivos do mesmo tipo mais parecidos com um item ou um texto, com a chance de cada um ser a mesma coisa: o que a criação confere",
+        pt: "Os itens vivos do mesmo tipo mais parecidos com um item ou um texto, com a chance de cada um ser a mesma coisa, e os de qualquer tipo com a chance de cada um ter a ver com ele: o que a criação confere",
         examples: &[
             ex(
                 "nomd similar 12",

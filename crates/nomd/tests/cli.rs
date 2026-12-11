@@ -697,3 +697,74 @@ fn add_refuses_what_is_already_recorded() {
     );
     assert!(shown.contains("(no judge"), "{shown}");
 }
+
+/// A new item comes with the items it bears on and its missing topic (#238).
+#[test]
+fn add_names_what_to_link_and_the_topic_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let d = dir.path();
+    ok(d, &db, &["init"]);
+    ok(
+        d,
+        &db,
+        &[
+            "topic",
+            "add",
+            "net",
+            "Networking: uploads, retries, HTTP errors and timeouts.",
+            "--seen",
+            "1",
+        ],
+    );
+    ok(
+        d,
+        &db,
+        &[
+            "add",
+            "Uploads retry 503 errors three times",
+            "--kind",
+            "decision",
+            "--tag",
+            "net",
+        ],
+    ); // #1
+    let url = serve_always(
+        r#"{"answers": {"related_1": {"type": "noul", "noul": 0.97},
+            "kind": {"choice": "bug", "probabilities": {"bug": 0.9}},
+            "topic": {"choice": "net", "probabilities": {"net": 0.88}}}}"#
+            .into(),
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_nomd"))
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env("NOMD_RELEVANCE", "off")
+        .env("NOMD_KIND_JUDGE", "jev")
+        .env("NOMD_KIND_JUDGE_URL", &url)
+        .env("TYPESAFE_API_KEY", "test-key")
+        .env("NOMD_DB", &db)
+        .current_dir(d)
+        .args(["add", "Upload retry on 503 errors loops", "--kind", "bug"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        out.starts_with(
+            "created #2\nnote: Jev reads #2 as bearing on #1 (0.97) decision: Uploads retry 503 \
+             errors three times;"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains(r#"link {"src": 2, "kind": "related", "dst": 1}"#),
+        "{out}"
+    );
+    assert!(
+        out.contains("note: #2 has no topic, and work on its subject finds items by topic; Jev reads it as about net (0.88)"),
+        "{out}"
+    );
+}

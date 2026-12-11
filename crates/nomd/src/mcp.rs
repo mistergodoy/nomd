@@ -665,7 +665,7 @@ pub struct SetRuleActive {
 #[tool_router]
 impl Nomd {
     #[tool(
-        description = "Create an item: task, debt (tech debt), decision, note or bug. Search first: an item of the same kind already about the subject is complemented (update_item), not recorded twice. A judge checks it: when it reads the item as the same thing as one already recorded, it is not created and the answer names that one (not_same_as overrides, after looking). After creating, it may read it otherwise and say so in a note: another kind, or another item inside it (a decision in a task, a bug in a note) to record apart. The agent decides."
+        description = "Create an item: task, debt (tech debt), decision, note or bug. Search first: an item of the same kind already about the subject is complemented (update_item), not recorded twice. A judge checks it: when it reads the item as the same thing as one already recorded, it is not created and the answer names that one (not_same_as overrides, after looking). After creating, it may read it otherwise and say so in a note: another kind, another item inside it (a decision in a task, a bug in a note) to record apart, its main topic missing from tags, or items it bears on, with the link to make. The agent decides."
     )]
     fn create_item(&self, Parameters(p): Parameters<CreateItem>) -> ToolResult {
         let kind = match &p.kind {
@@ -685,30 +685,20 @@ impl Nomd {
         // Already recorded? (#237) The candidates under the lock, the
         // judge outside it.
         let mut warn = String::new();
+        let mut found = crate::similar::Found::default();
         if let Some(judge) = crate::similar::from_env() {
             let ask = crate::similar::New {
                 kind,
                 title: &title,
                 body: body.as_deref(),
             };
-            let items = self.with(false, |s| {
-                s.similar_items(
-                    kind,
-                    &title,
-                    body.as_deref(),
-                    None,
-                    crate::similar::CANDIDATES,
-                )
-            })?;
-            match crate::similar::judge(
-                judge.as_ref(),
-                &ask,
-                items.into_iter().map(|h| h.item).collect(),
-            ) {
-                Ok(found) => {
-                    if let Some(no) = found.refusal(&p.not_same_as, false) {
+            let candidates = self.with(false, |s| crate::similar::candidates(s, &ask, None))?;
+            match crate::similar::judge(judge.as_ref(), &ask, candidates) {
+                Ok(f) => {
+                    if let Some(no) = f.refusal(&p.not_same_as, false) {
                         return Err(no);
                     }
+                    found = f;
                 }
                 Err(e) => {
                     warn = format!(
@@ -717,17 +707,24 @@ impl Nomd {
                 }
             }
         }
-        let id = self.with(true, |s| s.create_item(new))?;
-        // A second opinion on the kind (#231), after the item exists and
-        // outside the store: a slow judge holds nothing.
+        let (id, tags, topics) = self.with(true, |s| {
+            let id = s.create_item(new)?;
+            Ok((id, s.show(id)?.tags, crate::kind_judge::topics(s)?))
+        })?;
+        let links = found.links(id);
+        // A second opinion on the kind and the topic (#231, #238), after the
+        // item exists and outside the store: a slow judge holds nothing.
         let judge = crate::kind_judge::from_env();
         let ask = crate::kind_judge::Ask {
             kind,
             title: &title,
             body: body.as_deref(),
+            topics: &topics,
         };
-        let note = crate::kind_judge::second_opinion(judge.as_deref(), id, &ask);
-        Ok(format!("created #{id}\n{warn}{note}").trim_end().to_owned())
+        let note = crate::kind_judge::second_opinion(judge.as_deref(), id, &ask, &tags);
+        Ok(format!("created #{id}\n{warn}{links}{note}")
+            .trim_end()
+            .to_owned())
     }
 
     #[tool(
