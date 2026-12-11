@@ -211,6 +211,12 @@ fn todo_view() {
     done(&mut s, blocker).unwrap();
     done(&mut s, child).unwrap();
     assert_eq!(todo_ids(&s), vec![bug, blocked, parent]);
+
+    // Work already started is not in it (#233), nor is it what start
+    // takes next.
+    s.set_status(bug, Status::InProgress, None).unwrap();
+    assert_eq!(todo_ids(&s), vec![blocked, parent]);
+    assert_eq!(s.start_item(None, "session-x").unwrap(), blocked);
 }
 
 #[test]

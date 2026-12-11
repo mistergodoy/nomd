@@ -1231,18 +1231,12 @@ impl Store {
     }
 
     /// The to-do items the start of a session lists as titles, and how
-    /// many there are in all (#95): the to-do list without the items in
-    /// progress (they have their own section), most urgent first, then
+    /// many there are in all (#95): the to-do list, most urgent first, then
     /// oldest (`Store::todo`), cut at `START_TODO_MIN` or after the last
     /// P0/P1 item, whichever is later. `nomd web` shows the same (#98).
     pub fn start_todo(&self) -> Result<(Vec<Item>, usize)> {
-        let todo: Vec<Item> = self
-            .todo()?
-            .into_iter()
-            .filter(|i| i.status != Status::InProgress)
-            .collect();
         // The worktree's focus (#167): only its topics.
-        let mut todo = self.with_topics(todo, &self.focus()?, false)?;
+        let mut todo = self.with_topics(self.todo()?, &self.focus()?, false)?;
         let total = todo.len();
         let urgent = todo.iter().take_while(|i| i.priority <= 1).count();
         todo.truncate(START_TODO_MIN.max(urgent));
@@ -1287,12 +1281,7 @@ impl Store {
             .map(|i| (Some(Target::Item(i.id)), render::item_line(i)))
             .collect();
         if !focus.is_empty() {
-            let outside = self
-                .todo()?
-                .iter()
-                .filter(|i| i.status != Status::InProgress)
-                .count()
-                - total;
+            let outside = self.todo()?.len() - total;
             if outside > 0 {
                 todo.push((
                     None,

@@ -373,10 +373,11 @@ fn full_agent_flow_over_stdio() {
         c.ok("search", json!({"query": "parser", "tags": ["cli"]})),
         "(no matches)\n"
     );
-    // The to-do list by topic (#167).
+    // The to-do list by topic (#167). #1, the parser's, is in progress
+    // (claimed above): already started, so not in the list (#233).
     let todo = c.ok("todo", json!({"tags": ["parser"]}));
     assert!(
-        todo.contains("Write the parser") && !todo.contains("Ship"),
+        todo.starts_with("todo:\n(nothing)\n") && !todo.contains("Write the parser"),
         "{todo}"
     );
     assert!(

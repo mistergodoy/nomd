@@ -359,6 +359,9 @@ pub fn pt(en: &str) -> Option<&'static str> {
         "{} item(s) that will come into the list when what holds them is done: an open blocker (a blocks link) or an open child." => {
             "{} item(ns) que entram na lista quando o que os segura terminar: um bloqueador aberto (link blocks) ou um filho aberto."
         }
+        "{} item(s) already started: not in the list of what can be started." => {
+            "{} item(ns) já começados: fora da lista do que dá para começar."
+        }
         "archived" => "arquivado",
         "permanent" => "permanente",
 

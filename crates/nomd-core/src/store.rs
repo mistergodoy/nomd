@@ -1119,10 +1119,12 @@ impl Store {
         Ok(out)
     }
 
-    /// The to-do list: actionable items with no open blocker and no open
-    /// child.
+    /// The to-do list: what can be started now, the open tasks, debts and
+    /// bugs with no open blocker and no open child. Items in progress are
+    /// left out: they are started already, and every place that shows the
+    /// list shows them in a section of their own (#233).
     pub fn todo(&self) -> Result<Vec<Item>> {
-        let sql = format!("SELECT {ITEM_COLUMNS} FROM todo i {ORDER}");
+        let sql = format!("SELECT {ITEM_COLUMNS} FROM todo i WHERE i.status = 'open' {ORDER}");
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map([], item_from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)

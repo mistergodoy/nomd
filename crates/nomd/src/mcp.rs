@@ -798,7 +798,7 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Start here: the project brief, the handoffs not taken over yet, then the to-do list: the items that can be worked on now (no open blocker, no open child), most urgent first. limit: only the next N of them; tags: only some topics' items (a worktree with a focus lists only its topics unless all_topics)."
+        description = "Start here: the project brief, the handoffs not taken over yet, then the to-do list: the items that can be started now (open, no open blocker, no open child; the items in progress are not in it), most urgent first. limit: only the next N of them; tags: only some topics' items (a worktree with a focus lists only its topics unless all_topics)."
     )]
     fn todo(&self, Parameters(p): Parameters<Todo>) -> ToolResult {
         self.with(false, |s| {

@@ -92,7 +92,7 @@ pub const CLI: &[Entry] = &[
     },
     Entry {
         name: "todo",
-        pt: "A lista A Fazer: o que dá para fazer agora (sem bloqueador aberto, sem filho aberto)",
+        pt: "A lista A Fazer: o que dá para começar agora (aberto, sem bloqueador aberto, sem filho aberto)",
         examples: &[
             ex(
                 "nomd todo",

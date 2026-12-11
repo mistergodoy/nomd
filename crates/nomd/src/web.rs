@@ -7,7 +7,7 @@
 //! | `/rules` | AGENTS.md / CLAUDE.md | rules grouped: always, `project`/`global`, by path; inactive ones marked |
 //! | `/handoff` | HANDOFF.md | pending handoffs (automatic ones marked), open sessions with their draft, taken-over ones; filter by branch |
 //! | `/items` | the rest | every item, filtered |
-//! | `/todo` | TODO.md | the `todo` view, then what waits on another item (an open blocker or child) with what holds it (#120), and what waits on something outside (status blocked) with its reason (#199) |
+//! | `/todo` | TODO.md | the `todo` view (open items only), then the items in progress (#233), then what waits on another item (an open blocker or child) with what holds it (#120), and what waits on something outside (status blocked) with its reason (#199) |
 //! | `/items?kind=…` | decisions, debts, notes… | the list filtered by kind |
 //! | `/item/N` | — | the whole item and its event history (newest first; reverted ones struck through) |
 //! | `/topics` | — | topics with description, aliases and counts by status |
@@ -721,6 +721,28 @@ fn todo(store: &Store) -> Res {
         tf("{} item(s)", &[&todo.len()])
     );
     c.push_str(&item_table(&todo.iter().collect::<Vec<_>>(), &tags, false));
+
+    // Work already started is not in the list (#233): it has its section.
+    let in_progress = store.list_items(&ItemFilter {
+        statuses: vec![Status::InProgress],
+        ..ItemFilter::default()
+    })?;
+    if !in_progress.is_empty() {
+        let _ = write!(
+            c,
+            "<h2 id=\"in-progress\">{}</h2><p class=\"note\">{}</p>",
+            t("In progress"),
+            tf(
+                "{} item(s) already started: not in the list of what can be started.",
+                &[&in_progress.len()]
+            )
+        );
+        c.push_str(&item_table(
+            &in_progress.iter().collect::<Vec<_>>(),
+            &tags,
+            false,
+        ));
+    }
 
     // What would be here but waits on another item (#120): listed with
     // what holds it, so it is not invisible everywhere.
@@ -3091,6 +3113,25 @@ mod tests {
         // In Portuguese too.
         let pt = get(&s, "/pt/todo").body;
         assert!(pt.contains("Esperando outro item"), "{pt}");
+    }
+
+    #[test]
+    fn todo_lists_the_items_in_progress_apart() {
+        // #233: started work is not in the list of what can be started.
+        let mut s = store();
+        let started = s
+            .create_item(NewItem::new(Kind::Task, "The month-long pilot"))
+            .unwrap();
+        s.create_item(NewItem::new(Kind::Task, "Next thing"))
+            .unwrap();
+        s.set_status(started, Status::InProgress, None).unwrap();
+        let p = get(&s, "/todo");
+        let (list, rest) = p.body.split_once("<h2 id=\"in-progress\">").unwrap();
+        assert!(list.contains("Next thing") && !list.contains("The month-long pilot"));
+        assert!(rest.starts_with("In progress</h2>"));
+        assert!(rest.contains("The month-long pilot"));
+        let pt = get(&s, "/pt/todo").body;
+        assert!(pt.contains("já começados"), "{pt}");
     }
 
     #[test]

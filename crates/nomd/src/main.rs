@@ -96,7 +96,7 @@ enum Command {
         #[arg(long, conflicts_with = "status")]
         all: bool,
     },
-    /// The to-do list: what can be done now (no open blocker, no open child).
+    /// The to-do list: what can be started now (open, no open blocker, no open child).
     ///
     /// Most urgent first (by priority; inside one, bugs, then debts, then
     /// tasks), then oldest. `nomd todo 3` (or `-l 3`) lists only
