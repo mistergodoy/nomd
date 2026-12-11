@@ -16,6 +16,15 @@
 //! `off`, or `claude`, or without the key, no check. A failure or a
 //! timeout never stops the creation.
 //!
+//! Asking both in one request was measured against asking each alone, on
+//! the requests the binary builds for this project's 216 live items, with
+//! two runs of the grouped one for Jev's own noise (11/12/2026): the
+//! refusals are the same (7 in each grouped run, 8 alone; the one apart,
+//! #63 against #13, is rightly not refused grouped), and grouped suggests
+//! slightly more links from [`RELATED_MIN`] (274 and 269 against 258,
+//! answers 0.010 higher on average); the 22 pairs only the grouped request
+//! suggests read right, 8 of them already linked.
+//!
 //! What goes out: the new item's title and whole body, and the kind, title
 //! and start of the body ([`BODY_CHARS`]) of up to [`CANDIDATES`] items of
 //! its kind and [`RELATED_CANDIDATES`] of any kind.

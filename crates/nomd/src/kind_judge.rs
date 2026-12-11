@@ -99,7 +99,12 @@ pub const ALSO_MIN: f64 = 0.85;
 /// (5%) miss the topic read, and the ones read were right (#43, the README
 /// count of tools, without `documentacao`; #132 and #225, the schema,
 /// without `banco`); from 0.6, 18, more of them second subjects. An item
-/// with no topic is always told, with the judge's pick.
+/// with no topic is always told, with the judge's pick. Asked in the same
+/// request as the kind (11/12/2026, 216 items, two grouped runs against
+/// one with each part alone): the answers moved no more than between two
+/// runs (topic 0.004 against 0.003 on average; kind and the kinds inside
+/// 0.011 and 0.019 both ways), and 205 of 216 items got the same notes,
+/// against 204 between the two grouped runs.
 pub const TOPIC_MIN: f64 = 0.8;
 /// Topics an item has at most (as `update_item` says).
 const MAX_TAGS: usize = 3;
