@@ -32,6 +32,7 @@ fn nomd_env(
     cmd.env_remove("CLAUDE_CODE_SESSION_ID");
     cmd.env("NOMD_SUMMARY", "off");
     cmd.env("NOMD_RELEVANCE", "off");
+    cmd.env("NOMD_KIND_JUDGE", "off");
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -885,6 +886,7 @@ fn hooks_without_a_database_do_not_block() {
         let mut child = Command::new(env!("CARGO_BIN_EXE_nomd"))
             .env_remove("NOMD_DB")
             .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env("NOMD_KIND_JUDGE", "off")
             .args(["hook", event])
             .current_dir(d)
             .stdin(Stdio::piped())

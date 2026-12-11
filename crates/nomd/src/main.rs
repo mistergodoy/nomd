@@ -3,6 +3,7 @@
 mod admin;
 mod hook;
 mod judge;
+mod kind_judge;
 mod mcp;
 mod relevance;
 mod summary;
@@ -850,8 +851,17 @@ fn run(cli: Cli) -> Result<()> {
             new.permanent = permanent;
             new.refs = files.into_iter().map(|f| (RefKind::File, f)).collect();
             new.tags = tags;
+            let ask = (new.kind, new.title.clone(), new.body.clone());
             let id = store.create_item(new)?;
             println!("created #{id}");
+            // A second opinion on the kind (#231), after the item exists.
+            let judge = kind_judge::from_env();
+            let ask = kind_judge::Ask {
+                kind: ask.0,
+                title: &ask.1,
+                body: ask.2.as_deref(),
+            };
+            print!("{}", kind_judge::second_opinion(judge.as_deref(), id, &ask));
         }
         Command::Due {
             id,

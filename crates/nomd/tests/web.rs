@@ -8,6 +8,7 @@ use std::process::{Child, Command, Stdio};
 fn nomd(dir: &Path, db: &Path, args: &[&str]) -> String {
     let out = Command::new(env!("CARGO_BIN_EXE_nomd"))
         .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env("NOMD_KIND_JUDGE", "off")
         .args(args)
         .current_dir(dir)
         .env("NOMD_DB", db)
@@ -142,6 +143,7 @@ fn attached_images_show_on_the_item_page() {
     // An SVG (or anything not PNG, JPEG, GIF, WebP) is refused.
     let svg = Command::new(env!("CARGO_BIN_EXE_nomd"))
         .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env("NOMD_KIND_JUDGE", "off")
         .args(["attach", "1", "x.svg"])
         .current_dir(d)
         .env("NOMD_DB", &db)

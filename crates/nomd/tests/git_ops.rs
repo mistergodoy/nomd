@@ -8,6 +8,7 @@ use std::process::{Command, Output};
 fn run(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_nomd"))
         .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env("NOMD_KIND_JUDGE", "off")
         .env_remove("NOMD_DB")
         .env("NOMD_RELEVANCE", "off")
         .args(args)
@@ -191,6 +192,7 @@ fn hook(dir: &Path, event: &str, session: &str) -> String {
     );
     let mut child = Command::new(env!("CARGO_BIN_EXE_nomd"))
         .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env("NOMD_KIND_JUDGE", "off")
         .env_remove("NOMD_DB")
         .env("NOMD_RELEVANCE", "off")
         .env("NOMD_SUMMARY", "off")

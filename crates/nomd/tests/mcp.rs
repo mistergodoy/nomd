@@ -26,6 +26,7 @@ impl Client {
         // The user's own ~/.claude settings stay out of the test.
         let home = db.parent().unwrap();
         cmd.env_remove("CLAUDE_CODE_SESSION_ID")
+            .env("NOMD_KIND_JUDGE", "off")
             .env("NOMD_JUDGE", "off")
             .env("NOMD_RELEVANCE", "off")
             .env("USERPROFILE", home)
@@ -511,6 +512,7 @@ fn missing_database_fails_loudly_before_serving() {
     let dir = tempfile::tempdir().unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_nomd"))
         .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env("NOMD_KIND_JUDGE", "off")
         .arg("mcp")
         .env("NOMD_DB", dir.path().join("nope.db"))
         .stdin(Stdio::null())
@@ -717,6 +719,7 @@ fn a_subagent_gets_the_whole_item_the_main_conversation_already_has() {
         let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_nomd"))
             .args(["hook", "pre-tool-use"])
             .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env("NOMD_KIND_JUDGE", "off")
             .env("NOMD_DB", &db)
             .current_dir(dir.path())
             .stdin(Stdio::piped())

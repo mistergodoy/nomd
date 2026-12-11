@@ -6,6 +6,7 @@ use std::process::{Command, Output};
 fn run(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_nomd"))
         .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env("NOMD_KIND_JUDGE", "off")
         .args(args)
         .current_dir(dir)
         .env_remove("NOMD_DB")

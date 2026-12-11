@@ -4,6 +4,7 @@ use std::process::{Command, Output};
 fn nomd(dir: &Path, db: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_nomd"))
         .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env("NOMD_KIND_JUDGE", "off")
         .env("NOMD_RELEVANCE", "off")
         .args(args)
         .current_dir(dir)
@@ -284,6 +285,7 @@ fn a_development_build_does_not_migrate_the_database_it_found() {
     let found = |env: &[(&str, &str)]| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_nomd"));
         cmd.env_remove("CLAUDE_CODE_SESSION_ID")
+            .env("NOMD_KIND_JUDGE", "off")
             .env_remove("NOMD_DB")
             .env_remove("NOMD_ALLOW_MIGRATE")
             .env("NOMD_RELEVANCE", "off");
@@ -364,6 +366,7 @@ fn init_after_git_init_keeps_the_one_database() {
         Command::new(env!("CARGO_BIN_EXE_nomd"))
             .env_remove("NOMD_DB")
             .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env("NOMD_KIND_JUDGE", "off")
             .args(args)
             .current_dir(d)
             .output()
@@ -431,4 +434,100 @@ fn file_adds_and_removes_references() {
             .status
             .success()
     );
+}
+
+/// Serves one HTTP response with `body` on a local port.
+fn serve_once(body: String) -> String {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1/systemone", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = v.trim().parse().unwrap();
+            }
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let mut req = vec![0; length];
+        reader.read_exact(&mut req).unwrap();
+        let mut stream = stream;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    });
+    url
+}
+
+#[test]
+fn add_brings_the_second_opinion_on_the_kind() {
+    // #231.
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let d = dir.path();
+    ok(d, &db, &["init"]);
+    let add = |url: &str, args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_nomd"))
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env("NOMD_RELEVANCE", "off")
+            .env("NOMD_KIND_JUDGE", "jev")
+            .env("NOMD_KIND_JUDGE_URL", url)
+            .env("TYPESAFE_API_KEY", "test-key")
+            .env("NOMD_DB", &db)
+            .current_dir(d)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    // A note that describes a defect: created as asked, with the advice.
+    let url = serve_once(
+        r#"{"answers": {"kind": {"type": "choice", "choice": "bug",
+            "probabilities": {"bug": 0.9, "note": 0.1}}}}"#
+            .into(),
+    );
+    let out = add(&url, &["add", "Upload fails on 503", "--kind", "note"]);
+    assert!(
+        out.starts_with("created #1\nnote: Jev reads #1 as a bug (0.90)"),
+        "{out}"
+    );
+    assert!(ok(d, &db, &["show", "1"]).contains("kind: note"));
+
+    // A task that also sets a decision.
+    let url = serve_once(
+        r#"{"answers": {"kind": {"choice": "task", "probabilities": {"task": 0.8}},
+            "also_decision": {"noul": 0.9}}}"#
+            .into(),
+    );
+    let out = add(&url, &["add", "List only open items in the TODO"]);
+    assert!(
+        out.contains("as work that also sets a decision (0.90)"),
+        "{out}"
+    );
+
+    // Jev out of reach: the item is there all the same.
+    let out = add(
+        "http://127.0.0.1:9/v1/systemone",
+        &["add", "Write the docs"],
+    );
+    assert!(
+        out.starts_with("created #3\nnote: the second opinion on the kind did not run"),
+        "{out}"
+    );
+    assert!(ok(d, &db, &["show", "3"]).contains("Write the docs"));
 }

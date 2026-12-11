@@ -613,7 +613,9 @@ pub struct SetRuleActive {
 
 #[tool_router]
 impl Nomd {
-    #[tool(description = "Create an item: task, debt (tech debt), decision, note or bug.")]
+    #[tool(
+        description = "Create an item: task, debt (tech debt), decision, note or bug. A judge may read it otherwise and say so in a note: another kind, or work that also sets a decision to record as its own item. The item is created as asked either way; the agent decides."
+    )]
     fn create_item(&self, Parameters(p): Parameters<CreateItem>) -> ToolResult {
         let kind = match &p.kind {
             Some(k) => parse::<Kind>(k)?,
@@ -628,8 +630,18 @@ impl Nomd {
         new.tags = p.tags;
         new.due = p.due.filter(|d| !d.trim().is_empty());
         new.every = p.every;
+        let (title, body) = (new.title.clone(), new.body.clone());
         let id = self.with(true, |s| s.create_item(new))?;
-        Ok(format!("created #{id}"))
+        // A second opinion on the kind (#231), after the item exists and
+        // outside the store: a slow judge holds nothing.
+        let judge = crate::kind_judge::from_env();
+        let ask = crate::kind_judge::Ask {
+            kind,
+            title: &title,
+            body: body.as_deref(),
+        };
+        let note = crate::kind_judge::second_opinion(judge.as_deref(), id, &ask);
+        Ok(format!("created #{id}\n{note}").trim_end().to_owned())
     }
 
     #[tool(
