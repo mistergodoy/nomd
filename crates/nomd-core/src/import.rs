@@ -19,7 +19,7 @@
 use std::fmt::Write as _;
 
 use crate::model::{Kind, NewItem, RefKind, Status};
-use crate::{Result, Store};
+use crate::{Kept, Result, Store};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileClass {
@@ -505,7 +505,8 @@ impl Store {
                 // goes through in_progress (#229).
                 let how = format!("checked as done in {source} when it was imported");
                 self.set_status(id, Status::InProgress, None)?;
-                self.finish_item(id, Some(&how))?;
+                let kept = Kept::Nothing(format!("imported from {source}: only the check mark"));
+                self.finish_item(id, Some(&how), Some(&kept))?;
             }
         }
         Ok(report)

@@ -28,7 +28,9 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
 use nomd_core::topics::{NewTopic, TopicPatch};
-use nomd_core::{ItemFilter, ItemPatch, Kind, LinkKind, NewItem, RefKind, Status, Store, render};
+use nomd_core::{
+    ItemFilter, ItemPatch, Kept, Kind, LinkKind, NewItem, RefKind, Status, Store, render,
+};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::{ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router};
 use serde::Deserialize;
@@ -235,6 +237,22 @@ mod flex {
         Many(Vec<String>),
     }
 
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Ids {
+        One(Raw),
+        Many(Vec<Raw>),
+    }
+
+    /// A list of item ids, also given as one id or null.
+    pub fn ids<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<i64>, D::Error> {
+        match Option::<Ids>::deserialize(d)? {
+            None => Ok(Vec::new()),
+            Some(Ids::One(r)) => Ok(vec![parse(r)?]),
+            Some(Ids::Many(v)) => v.into_iter().map(parse).collect(),
+        }
+    }
+
     /// A list of strings, also given as one string or null.
     pub fn strings<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
         Ok(match Option::<OneOrMany>::deserialize(d)? {
@@ -242,6 +260,19 @@ mod flex {
             Some(OneOrMany::One(s)) => vec![s],
             Some(OneOrMany::Many(v)) => v,
         })
+    }
+}
+
+/// What closing a piece of work leaves to remember (#236): notes or why
+/// there are none, never both.
+pub fn kept(notes: Vec<i64>, no_notes: Option<String>) -> nomd_core::Result<Option<Kept>> {
+    match (notes.is_empty(), no_notes) {
+        (true, None) => Ok(None),
+        (false, None) => Ok(Some(Kept::Notes(notes))),
+        (true, Some(why)) => Ok(Some(Kept::Nothing(why))),
+        (false, Some(_)) => Err(nomd_core::Error::Invalid(
+            "notes or no_notes, not both: with notes recorded, there is something to keep".into(),
+        )),
     }
 }
 
@@ -340,6 +371,22 @@ pub struct SetStatus {
     /// item's resolution, which show prints under a `Done:` line.
     #[serde(default)]
     summary: Option<String>,
+    /// With done on a task, bug or debt, this or no_notes is required: the
+    /// notes recorded from this work (create_item with kind note), each a
+    /// finding worth keeping once it closes (a measurement, how something
+    /// behaved, the cause of a defect, a reference, a limit met). They are
+    /// linked to it as related.
+    #[serde(
+        default,
+        alias = "note",
+        alias = "note_ids",
+        deserialize_with = "flex::ids"
+    )]
+    notes: Vec<i64>,
+    /// With done on a task, bug or debt, instead of notes: why nothing in
+    /// this work is worth keeping once it closes.
+    #[serde(default)]
+    no_notes: Option<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -696,7 +743,7 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Move an item to open, in_progress, blocked (with reason), done (a task, bug or debt only from in_progress, with a summary of what was done) or discarded. in_progress on an item no one holds also claims it for this session, with what claim brings. Refused on an item another session holds: its status is that session's."
+        description = "Move an item to open, in_progress, blocked (with reason), done (a task, bug or debt only from in_progress, with a summary of what was done and what it leaves to remember: the ids of the notes recorded from it in notes, or why there is nothing in no_notes) or discarded. in_progress on an item no one holds also claims it for this session, with what claim brings. Refused on an item another session holds: its status is that session's."
     )]
     fn set_status(&self, Parameters(p): Parameters<SetStatus>) -> ToolResult {
         let status = parse::<Status>(&p.status)?;
@@ -704,10 +751,11 @@ impl Nomd {
             let before = s.get_item(p.id)?;
             // Done says what was done (#215): required on work items.
             if status == Status::Done && p.reason.is_none() {
-                s.finish_item(p.id, p.summary.as_deref())?;
-            } else if p.summary.is_some() {
+                let kept = kept(p.notes.clone(), p.no_notes.clone())?;
+                s.finish_item(p.id, p.summary.as_deref(), kept.as_ref())?;
+            } else if p.summary.is_some() || !p.notes.is_empty() || p.no_notes.is_some() {
                 return Err(nomd_core::Error::Invalid(
-                    "a summary is only accepted with status done".into(),
+                    "summary, notes and no_notes are only accepted with status done".into(),
                 ));
             } else {
                 s.set_status(p.id, status, p.reason.as_deref())?;

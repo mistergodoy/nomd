@@ -26,7 +26,16 @@ fn reads_and_refuses_every_write() {
     );
 
     assert!(ro.create_item(NewItem::new(Kind::Note, "nope")).is_err());
-    assert!(ro.finish_item(1, Some("done in a test")).is_err());
+    assert!(
+        ro.finish_item(
+            1,
+            Some("done in a test"),
+            Some(&nomd_core::Kept::Nothing(
+                "nothing to keep in a test".into()
+            ))
+        )
+        .is_err()
+    );
     assert!(ro.start_session(None).is_err());
 
     // It sees what the writer commits after it opened.

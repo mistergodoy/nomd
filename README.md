@@ -236,12 +236,13 @@ nomd context --prompt "fix the upload retry" # shows what the judge kept and dro
   topic with the existing ones (by default it is Haiku through the Claude
   Code CLI). Only topic names and descriptions go out.
 - **A second opinion on new items**: when an item is created
-  (`create_item`, `nomd add`), Jev reads its title and whole body, so a
-  decision written anywhere in it is found. The item is always created as
-  asked; the answer adds a note when Jev reads it as another kind (a note
-  that describes a defect is a bug) or as work that also sets a decision. A task closes, and
-  a choice recorded only inside it stops reaching later work, so the note
-  asks the agent to write the decision as its own item, linked to the task.
+  (`create_item`, `nomd add`), Jev reads its title and whole body. The
+  item is always created as asked; the answer adds a note when Jev reads it
+  as another kind (a note that describes a defect is a bug) or as holding
+  another item of its own: a decision in a task, a bug in a test report, a
+  debt in a task. Recorded only inside, it does not reach later work as
+  what it is (a task closes and its decision with it), so the note asks the
+  agent to write it as its own item, linked to the first.
   `NOMD_KIND_JUDGE=claude` uses Haiku, `NOMD_KIND_JUDGE=off` turns it off;
   if Jev fails or takes over 10 seconds, the item is created all the same.
 
@@ -426,6 +427,18 @@ adds every change with its time (UTC), branch and session, and the value
 before and after (long values cut, `full_history` for all of them), so the
 agent can answer "when did this change?" or "what was it before?" from the
 database, and pays for the history only when it asks.
+
+Closing a task, bug or debt as done takes a `summary` of what was done and
+what it leaves to remember: before closing, the agent records as notes what
+the work found that is worth keeping (a measurement, how something
+behaved, the cause of a defect) and passes their ids in `notes`, linked to
+the item; or says why there is nothing in `no_notes`. The item closes, and
+a finding written only in it would stop reaching later work.
+
+```sh
+nomd status 12 done --summary "Fixed the parser (abc1234)" --note 30
+nomd status 13 done --summary "Renamed the flag (def5678)" --no-notes "a rename"
+```
 
 `claim` also answers with the decisions and notes the work on the item
 needs, one title line each: the ones linked to it, plus those sharing a file

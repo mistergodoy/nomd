@@ -209,9 +209,14 @@ pub const CLI: &[Entry] = &[
                 "Esperando algo de fora: o motivo é obrigatório.",
             ),
             ex(
-                r#"nomd status 12 done --summary "Fixed the parser (abc1234, src/parse.rs)""#,
-                "Done, saying what was done: required on work inside an agent's session.",
-                "Pronto, dizendo o que foi feito: obrigatório em trabalho na sessão de um agente.",
+                r#"nomd status 12 done --summary "Fixed the parser (abc1234, src/parse.rs)" --note 30"#,
+                "Done, saying what was done and the note recorded from it (#30): required on a task, bug or debt.",
+                "Pronto, dizendo o que foi feito e a nota tirada dele (#30): obrigatório em task, bug ou dívida.",
+            ),
+            ex(
+                r#"nomd status 13 done --summary "Renamed the flag (def5678)" --no-notes "a rename, nothing found""#,
+                "Done with nothing to keep: say why.",
+                "Pronto sem nada a guardar: diga por quê.",
             ),
         ],
     },
@@ -737,12 +742,17 @@ pub const MCP: &[Entry] = &[
     },
     Entry {
         name: "set_status",
-        pt: "Move um item para open, in_progress, blocked (com motivo), done (com resumo) ou discarded",
+        pt: "Move um item para open, in_progress, blocked (com motivo), done (com resumo e as notas tiradas dele, ou por que não há) ou discarded",
         examples: &[
             ex(
-                r#"{"id": 12, "status": "done", "summary": "Fixed the parser (abc1234, src/parse.rs)"}"#,
-                "Finished, with what was done: required on a task, bug or debt.",
-                "Terminado, com o que foi feito: obrigatório em task, bug ou dívida.",
+                r#"{"id": 12, "status": "done", "summary": "Fixed the parser (abc1234, src/parse.rs)", "notes": [30]}"#,
+                "Finished, with what was done and the notes recorded from it: required on a task, bug or debt.",
+                "Terminado, com o que foi feito e as notas tiradas dele: obrigatório em task, bug ou dívida.",
+            ),
+            ex(
+                r#"{"id": 13, "status": "done", "summary": "Renamed the flag (def5678)", "no_notes": "a rename, nothing found"}"#,
+                "Finished with nothing to keep: say why.",
+                "Terminado sem nada a guardar: diga por quê.",
             ),
             ex(
                 r#"{"id": 12, "status": "blocked", "reason": "the vendor's API key"}"#,

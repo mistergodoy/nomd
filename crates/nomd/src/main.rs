@@ -214,6 +214,17 @@ enum Command {
         /// or debt, which is done only from in_progress (`nomd start`).
         #[arg(long)]
         summary: Option<String>,
+        /// With `done` on a task, bug or debt, this or --no-notes is
+        /// required: a note recorded from this work (`nomd add --kind
+        /// note`), something worth keeping once it closes (a measurement,
+        /// how something behaved, the cause of a defect). Repeatable;
+        /// linked to it as related.
+        #[arg(long = "note")]
+        notes: Vec<i64>,
+        /// With `done`, instead of --note: why nothing in this work is
+        /// worth keeping once it closes.
+        #[arg(long)]
+        no_notes: Option<String>,
     },
     /// Start work: the item given, or the first of the to-do list. Claims
     /// it and moves it to in_progress, then shows it.
@@ -985,13 +996,17 @@ fn run(cli: Cli) -> Result<()> {
             status,
             reason,
             summary,
+            notes,
+            no_notes,
         } => {
             // Whoever closes a piece of work says what was done (#215);
-            // the database refuses it without that since v18 (#225).
+            // the database refuses it without that since v18 (#225). And
+            // what it leaves to remember (#236).
             if status == Status::Done && reason.is_none() {
-                store.finish_item(id, summary.as_deref())?;
-            } else if summary.is_some() {
-                anyhow::bail!("--summary is only accepted with done");
+                let kept = mcp::kept(notes, no_notes)?;
+                store.finish_item(id, summary.as_deref(), kept.as_ref())?;
+            } else if summary.is_some() || !notes.is_empty() || no_notes.is_some() {
+                anyhow::bail!("--summary, --note and --no-notes are only accepted with done");
             } else {
                 store.set_status(id, status, reason.as_deref())?;
             }

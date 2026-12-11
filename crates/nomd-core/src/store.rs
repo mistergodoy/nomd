@@ -109,6 +109,23 @@ pub(crate) struct Writer<'a> {
     pub(crate) actor: &'a Actor,
 }
 
+/// What closing a piece of work leaves to remember (#236), for
+/// [`Store::finish_item`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Kept {
+    /// The notes recorded from the work: findings, measurements, how
+    /// something was seen to behave, the cause of a defect.
+    Notes(Vec<i64>),
+    /// Why nothing in it is worth keeping once it is closed.
+    Nothing(String),
+}
+
+const KEPT_NEEDED: &str = "done on a task, bug or debt also says what it leaves to remember: \
+before closing, look at what this work found that is worth keeping once it is closed (a \
+measurement, how something was seen to behave, the cause of a defect, a reference, a \
+limit met). Record each as a note (create_item with kind note) and pass their ids in \
+notes (--note in the CLI); or, if there is nothing, say why in no_notes (--no-notes)";
+
 impl Store {
     /// Opens (creating if needed) the database at `path` and migrates it.
     pub fn open(path: &Path, actor: Actor) -> Result<Self> {
@@ -922,7 +939,17 @@ impl Store {
     /// debt (the database refuses one without it), which must be in
     /// progress (#229: started first); a decision or note may close
     /// without one, from any status.
-    pub fn finish_item(&mut self, id: i64, summary: Option<&str>) -> Result<()> {
+    ///
+    /// Work also says what it leaves to remember (#236): `kept`, the notes
+    /// recorded from it (linked to it as `related`), or why there is
+    /// nothing. The item closes, and a finding written only in it no
+    /// longer reaches later work. Both go into the resolution.
+    pub fn finish_item(
+        &mut self,
+        id: i64,
+        summary: Option<&str>,
+        kept: Option<&Kept>,
+    ) -> Result<()> {
         let summary = clean_opt(summary);
         let Some(summary) = summary else {
             if get_item(&self.conn, id)?.kind.is_work() {
@@ -944,7 +971,56 @@ impl Store {
                 cur.status
             )));
         }
-        self.change_status(id, Status::Done, None, Some(summary))
+        if !cur.kind.is_work() {
+            // Refused there: a decision or note is never done.
+            return self.change_status(id, Status::Done, None, Some(summary));
+        }
+        let (resolution, notes) = match kept {
+            None => return Err(Error::invalid(KEPT_NEEDED)),
+            Some(Kept::Nothing(why)) => {
+                let Some(why) = clean_opt(Some(why)) else {
+                    return Err(Error::invalid(KEPT_NEEDED));
+                };
+                secrets::refuse("no_notes", why)?;
+                (format!("{summary}\n\nNo notes: {why}"), Vec::new())
+            }
+            Some(Kept::Notes(ids)) => {
+                let mut ids = ids.clone();
+                ids.sort_unstable();
+                ids.dedup();
+                if ids.is_empty() {
+                    return Err(Error::invalid(KEPT_NEEDED));
+                }
+                for n in &ids {
+                    let note = get_item(&self.conn, *n)?;
+                    if note.kind != Kind::Note || *n == id {
+                        return Err(Error::invalid(format!(
+                            "#{n} is a {}, not a note: notes lists the notes recorded from                              this work (create_item with kind note)",
+                            note.kind
+                        )));
+                    }
+                }
+                let list: Vec<String> = ids.iter().map(|n| format!("#{n}")).collect();
+                (format!("{summary}\n\nNotes: {}", list.join(", ")), ids)
+            }
+        };
+        self.change_status(id, Status::Done, None, Some(&resolution))?;
+        for n in notes {
+            if !self.links_between(id, n)? {
+                self.link(id, LinkKind::Related, n)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether two items are linked, either way, by any kind.
+    fn links_between(&self, a: i64, b: i64) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM links WHERE (src_id = ?1 AND dst_id = ?2) \
+             OR (src_id = ?2 AND dst_id = ?1))",
+            params![a, b],
+            |r| r.get(0),
+        )?)
     }
 
     /// Releases a claim. With `by`, only that holder's claim is released

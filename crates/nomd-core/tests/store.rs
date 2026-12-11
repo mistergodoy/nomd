@@ -9,7 +9,13 @@ fn done(s: &mut Store, id: i64) -> nomd_core::Result<()> {
     if i.kind.is_work() && i.status != nomd_core::Status::InProgress {
         s.set_status(id, nomd_core::Status::InProgress, None)?;
     }
-    s.finish_item(id, Some("done in a test"))
+    s.finish_item(
+        id,
+        Some("done in a test"),
+        Some(&nomd_core::Kept::Nothing(
+            "nothing to keep in a test".into(),
+        )),
+    )
 }
 
 fn actor(branch: &str) -> Actor {
@@ -307,17 +313,45 @@ fn starting_and_finishing_work() {
     // The next one is the other item now.
     assert_eq!(s.start_item(None, "session-2").unwrap(), low);
 
-    let e = invalid(s.finish_item(urgent, None));
+    let e = invalid(s.finish_item(
+        urgent,
+        None,
+        Some(&nomd_core::Kept::Nothing(
+            "nothing to keep in a test".into(),
+        )),
+    ));
     assert!(e.contains("needs a summary"), "{e}");
-    invalid(s.finish_item(urgent, Some("  ")));
-    s.finish_item(urgent, Some("Fixed the parser (abc1234, src/parse.rs)"))
-        .unwrap();
+    invalid(s.finish_item(
+        urgent,
+        Some("  "),
+        Some(&nomd_core::Kept::Nothing(
+            "nothing to keep in a test".into(),
+        )),
+    ));
+    // What it leaves to remember is required too (#236).
+    let e = invalid(s.finish_item(
+        urgent,
+        Some("Fixed the parser (abc1234, src/parse.rs)"),
+        None,
+    ));
+    assert!(
+        e.contains("record each as a note") || e.contains("Record each as a note"),
+        "{e}"
+    );
+    s.finish_item(
+        urgent,
+        Some("Fixed the parser (abc1234, src/parse.rs)"),
+        Some(&nomd_core::Kept::Nothing(
+            "nothing to keep in a test".into(),
+        )),
+    )
+    .unwrap();
     let i = s.get_item(urgent).unwrap();
     assert_eq!(i.status, Status::Done);
     // Its own field since v18 (#225), not the body; show prints it.
     assert_eq!(
         i.resolution.as_deref(),
-        Some("Fixed the parser (abc1234, src/parse.rs)")
+        Some("Fixed the parser (abc1234, src/parse.rs)\n\nNo notes: nothing to keep in a test")
     );
     assert_eq!(i.body, None);
     let shown = s
@@ -331,10 +365,26 @@ fn starting_and_finishing_work() {
     let d = s
         .create_item(NewItem::new(Kind::Decision, "Use X"))
         .unwrap();
-    assert!(invalid(s.finish_item(d, None)).contains("open while it holds"));
+    assert!(
+        invalid(s.finish_item(
+            d,
+            None,
+            Some(&nomd_core::Kept::Nothing(
+                "nothing to keep in a test".into()
+            ))
+        ))
+        .contains("open while it holds")
+    );
     s.set_status(d, Status::Discarded, None).unwrap();
     // Nothing left to do.
-    s.finish_item(low, Some("Done later")).unwrap();
+    s.finish_item(
+        low,
+        Some("Done later"),
+        Some(&nomd_core::Kept::Nothing(
+            "nothing to keep in a test".into(),
+        )),
+    )
+    .unwrap();
     assert!(invalid(s.start_item(None, "session-1")).contains("nothing to do"));
 }
 
@@ -838,11 +888,26 @@ fn the_database_holds_work_to_a_claim_and_a_resolution() {
     assert!(e.to_string().contains("summary of what was done"), "{e}");
     // The store says so first, for open and for blocked work.
     let o = task(&mut s, "Open one");
-    let e = invalid(s.finish_item(o, Some("done")));
+    let e = invalid(s.finish_item(
+        o,
+        Some("done"),
+        Some(&nomd_core::Kept::Nothing(
+            "nothing to keep in a test".into(),
+        )),
+    ));
     assert!(e.contains("is open") && e.contains("start 3"), "{e}");
     s.set_status(o, Status::Blocked, Some("the vendor"))
         .unwrap();
-    assert!(invalid(s.finish_item(o, Some("done"))).contains("is blocked"));
+    assert!(
+        invalid(s.finish_item(
+            o,
+            Some("done"),
+            Some(&nomd_core::Kept::Nothing(
+                "nothing to keep in a test".into()
+            ))
+        ))
+        .contains("is blocked")
+    );
     // Discarding is not finishing: from any status.
     s.set_status(o, Status::Discarded, None).unwrap();
     // A decision is not work: it is discarded, without a resolution.
@@ -867,10 +932,22 @@ fn the_database_holds_work_to_a_claim_and_a_resolution() {
 
     // Reopened, it keeps how it ended the first time, shown as such;
     // closing it again replaces it.
-    s.finish_item(a, Some("First version (abc1234)")).unwrap();
+    s.finish_item(
+        a,
+        Some("First version (abc1234)"),
+        Some(&nomd_core::Kept::Nothing(
+            "nothing to keep in a test".into(),
+        )),
+    )
+    .unwrap();
     s.set_status(a, Status::Open, None).unwrap();
     let i = s.get_item(a).unwrap();
-    assert_eq!(i.resolution.as_deref(), Some("First version (abc1234)"));
+    assert!(
+        i.resolution
+            .as_deref()
+            .unwrap()
+            .starts_with("First version (abc1234)\n\nNo notes:")
+    );
     let shown = s
         .show_text(a, nomd_core::render::History::Hidden, true)
         .unwrap();
@@ -880,10 +957,17 @@ fn the_database_holds_work_to_a_claim_and_a_resolution() {
     );
     // Reopened work goes through in_progress again (#229).
     s.set_status(a, Status::InProgress, None).unwrap();
-    s.finish_item(a, Some("Second version (def5678)")).unwrap();
+    s.finish_item(
+        a,
+        Some("Second version (def5678)"),
+        Some(&nomd_core::Kept::Nothing(
+            "nothing to keep in a test".into(),
+        )),
+    )
+    .unwrap();
     assert_eq!(
         s.get_item(a).unwrap().resolution.as_deref(),
-        Some("Second version (def5678)")
+        Some("Second version (def5678)\n\nNo notes: nothing to keep in a test")
     );
     // The history has each resolution.
     let n: i64 = s
@@ -945,7 +1029,16 @@ fn knowledge_is_open_or_discarded() {
     ] {
         assert!(invalid(s.set_status(d, st, why)).contains("open while it holds"));
     }
-    assert!(invalid(s.finish_item(d, Some("held"))).contains("open while it holds"));
+    assert!(
+        invalid(s.finish_item(
+            d,
+            Some("held"),
+            Some(&nomd_core::Kept::Nothing(
+                "nothing to keep in a test".into()
+            ))
+        ))
+        .contains("open while it holds")
+    );
     let c = s.connection();
     let e = c
         .execute(
@@ -1155,4 +1248,66 @@ fn migrating_opens_the_knowledge_closed_as_done() {
         Some("open".into())
     )));
     assert!(fields.contains(&(Some("archived".into()), Some("1".into()), Some("0".into()))));
+}
+
+/// Closing work says what it leaves to remember (#236): the notes taken
+/// from it, linked to it, or why there are none.
+#[test]
+fn closing_work_names_its_notes_or_why_there_are_none() {
+    use nomd_core::Kept;
+    let mut s = store();
+    let t = s
+        .create_item(NewItem::new(Kind::Task, "Measure the cache"))
+        .unwrap();
+    let n = s
+        .create_item(NewItem::new(
+            Kind::Note,
+            "The cache hits 92% on the real database",
+        ))
+        .unwrap();
+    let d = s
+        .create_item(NewItem::new(Kind::Decision, "Keep the cache"))
+        .unwrap();
+    s.set_status(t, Status::InProgress, None).unwrap();
+    // Nothing said, an empty reason, an empty list: refused.
+    for kept in [
+        None,
+        Some(Kept::Nothing("  ".into())),
+        Some(Kept::Notes(vec![])),
+    ] {
+        let e = invalid(s.finish_item(t, Some("Measured"), kept.as_ref()));
+        assert!(e.contains("no_notes"), "{e}");
+    }
+    // Only notes count, and not the item itself.
+    for wrong in [d, t] {
+        let e = invalid(s.finish_item(t, Some("Measured"), Some(&Kept::Notes(vec![wrong]))));
+        assert!(e.contains("not a note"), "{e}");
+    }
+    assert_eq!(s.get_item(t).unwrap().status, Status::InProgress);
+    // The note given is linked to the work, once, and named in how it ended.
+    s.finish_item(
+        t,
+        Some("Measured (abc1234)"),
+        Some(&Kept::Notes(vec![n, n])),
+    )
+    .unwrap();
+    let i = s.get_item(t).unwrap();
+    assert_eq!(i.status, Status::Done);
+    assert_eq!(
+        i.resolution.as_deref(),
+        Some(format!("Measured (abc1234)\n\nNotes: #{n}").as_str())
+    );
+    let links: i64 = s
+        .connection()
+        .query_row(
+            "SELECT count(*) FROM links WHERE src_id = ?1 AND dst_id = ?2 AND kind = 'related'",
+            [t, n],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(links, 1);
+    // Closed again after reopening, a link already there is kept as is.
+    s.set_status(t, Status::InProgress, None).unwrap();
+    s.finish_item(t, Some("Measured again"), Some(&Kept::Notes(vec![n])))
+        .unwrap();
 }

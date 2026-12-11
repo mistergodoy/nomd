@@ -996,7 +996,9 @@ pub const HINT_START: &str =
 /// Hint when work starts (`start`, `claim`, `set_status in_progress`),
 /// once per conversation (#221).
 pub const HINT_DONE: &str = "When it is done: set_status done with a summary of how it was, the \
-cause (for a bug or debt) and what changed (commits, files).";
+cause (for a bug or debt) and what changed (commits, files), and what it leaves to remember: \
+each finding worth keeping once it closes recorded as a note, their ids in notes, or why there \
+is none in no_notes.";
 
 /// The MCP server's instructions when nomd's SessionStart hook is
 /// installed: that hook already opens the session with [`GUIDE`], and
@@ -1023,7 +1025,9 @@ changed since; `full` for all of it); add `history` for each change: when, branc
 and the value before and after.
 - Begin work with `start` (the next to-do item, or one by id): it claims it and moves it to \
 `in_progress` in one step. Close it with `set_status` `done` and a `summary` of what was done \
-(what was fixed or implemented, commits, files). `blocked` needs a reason; one item waiting \
+(what was fixed or implemented, commits, files); before closing, record as notes what the work \
+found that is worth keeping (a measurement, how something behaved, the cause of a defect) and \
+pass their ids in `notes`, or say why there is none in `no_notes`. `blocked` needs a reason; one item waiting \
 on another is a `blocks` link, and work that waits does not start. Decisions and notes are \
 not claimed: open while they hold, discarded (then linked as superseded) when they no longer do.
 - Record decisions, bugs, debts and notes as items as soon as they come up, tagged with one to \

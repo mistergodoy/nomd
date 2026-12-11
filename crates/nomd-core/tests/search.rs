@@ -7,7 +7,13 @@ fn done(s: &mut Store, id: i64) -> nomd_core::Result<()> {
     if i.kind.is_work() && i.status != nomd_core::Status::InProgress {
         s.set_status(id, nomd_core::Status::InProgress, None)?;
     }
-    s.finish_item(id, Some("done in a test"))
+    s.finish_item(
+        id,
+        Some("done in a test"),
+        Some(&nomd_core::Kept::Nothing(
+            "nothing to keep in a test".into(),
+        )),
+    )
 }
 
 fn store_with(items: &[(&str, Option<&str>)]) -> (Store, Vec<i64>) {

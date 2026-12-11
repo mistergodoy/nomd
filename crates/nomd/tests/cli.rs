@@ -97,10 +97,25 @@ fn basic_flow() {
     );
     assert!(String::from_utf8_lossy(&out.stderr).contains("Start it first"));
     ok(d, &db, &["start", "1"]);
-    ok(
+    // And with what it leaves to remember (#236).
+    let out = nomd(
         d,
         &db,
         &["status", "1", "done", "--summary", "grammar written"],
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--no-notes"));
+    ok(
+        d,
+        &db,
+        &[
+            "status",
+            "1",
+            "done",
+            "--summary",
+            "grammar written",
+            "--no-notes",
+            "nothing found",
+        ],
     );
     assert!(ok(d, &db, &["show", "1"]).contains("Done: grammar written"));
     assert!(ok(d, &db, &["todo"]).contains("Ship it"));
@@ -515,10 +530,7 @@ fn add_brings_the_second_opinion_on_the_kind() {
             .into(),
     );
     let out = add(&url, &["add", "List only open items in the TODO"]);
-    assert!(
-        out.contains("as work that also sets a decision (0.90)"),
-        "{out}"
-    );
+    assert!(out.contains("as also holding a decision (0.90)"), "{out}");
 
     // Jev out of reach: the item is there all the same.
     let out = add(
@@ -530,4 +542,48 @@ fn add_brings_the_second_opinion_on_the_kind() {
         "{out}"
     );
     assert!(ok(d, &db, &["show", "3"]).contains("Write the docs"));
+}
+
+/// Work closes with the notes taken from it, linked to it (#236).
+#[test]
+fn done_names_the_notes_taken_from_the_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let d = dir.path();
+    ok(d, &db, &["init"]);
+    ok(d, &db, &["add", "Measure the cache"]); // #1
+    ok(d, &db, &["add", "Cache hits 92%", "-k", "note"]); // #2
+    ok(d, &db, &["start", "1"]);
+    let out = nomd(
+        d,
+        &db,
+        &[
+            "status",
+            "1",
+            "done",
+            "--summary",
+            "measured",
+            "--note",
+            "1",
+        ],
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not a note"));
+    ok(
+        d,
+        &db,
+        &[
+            "status",
+            "1",
+            "done",
+            "--summary",
+            "measured",
+            "--note",
+            "2",
+        ],
+    );
+    let shown = ok(d, &db, &["show", "1"]);
+    assert!(shown.contains("Notes: #2"), "{shown}");
+    assert!(shown.contains("#2"), "{shown}");
+    let out = nomd(d, &db, &["status", "2", "open", "--note", "1"]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("only accepted with done"));
 }

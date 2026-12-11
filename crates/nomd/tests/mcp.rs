@@ -262,9 +262,24 @@ fn full_agent_flow_over_stdio() {
         c.refused("set_status", json!({"id": id, "status": "done"}))
             .contains("needs a summary")
     );
+    // With the notes taken from it, or why there are none (#236).
+    assert!(
+        c.refused(
+            "set_status",
+            json!({"id": id, "status": "done", "summary": "Did it (abc1234)"})
+        )
+        .contains("no_notes")
+    );
+    assert!(
+        c.refused(
+            "set_status",
+            json!({"id": id, "status": "done", "summary": "Did it", "notes": "#1", "no_notes": "x"})
+        )
+        .contains("not both")
+    );
     c.ok(
         "set_status",
-        json!({"id": id, "status": "done", "summary": "Did it (abc1234)"}),
+        json!({"id": id, "status": "done", "summary": "Did it (abc1234)", "no_notes": "a short job"}),
     );
     assert!(
         c.ok("show", json!({"id": id, "full": true}))
