@@ -258,11 +258,13 @@ nomd context --prompt "fix the upload retry" # shows what the judge kept and dro
   their source 58 times out of 60; among the real items, 7% named another.
 - **Links between items**: the same request asks which items of any kind
   close in words (up to 6, done work included) bear on the new one. Once
-  it is created, the answer names those Jev reads as related from 0.95,
-  with the `link` to make: a linked item comes along when the work it
-  bears on is claimed or shown. On this project's items, Jev found 46 of
-  the 57 links already made among the candidates, and about ten in twelve
-  of the pairs it named that had no link were right.
+  it is created, the answer suggests those Jev reads as related from 0.9,
+  with the `link` to make; Jev only suggests, the agent checks and decides
+  (a linked item comes along when the work it bears on is claimed or
+  shown). On this project's items, Jev found 50 of the 57 links already
+  made among the candidates; of the pairs it suggested that had no link,
+  about ten in twelve were right from 0.95 and six in ten between 0.9 and
+  0.95.
 
 ## Quick start (Claude Code)
 

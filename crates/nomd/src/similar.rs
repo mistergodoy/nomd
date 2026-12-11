@@ -54,15 +54,19 @@ pub const BODY_CHARS: usize = 1500;
 pub const SAME_MIN: f64 = 0.8;
 /// Items of any kind asked about as related, at most.
 pub const RELATED_CANDIDATES: usize = 6;
-/// Probability from which an item is said to bear on the new one. Measured
+/// Probability from which an item is suggested as bearing on the new one: a
+/// suggestion the agent checks and decides on, never a link made (owner's
+/// decision, #238: the judge suggests, the agent decides). Measured
 /// on 11/12/2026 with this project's 214 live items, each against the six
 /// closest in words: of the 57 pairs among them already linked, 46 come
 /// from 0.95 (50 from 0.9); of the 1023 not linked, 56 from 0.95, about
 /// ten in twelve rightly (#42 and #60 on the automatic handoff, #28 and
 /// #48 on the topic judge, #19 and #61 on CLI writes in the session), and
-/// 110 from 0.9, about six in ten. From 0.95, 61 items (29%) get a note,
-/// 50 of them for one item.
-pub const RELATED_MIN: f64 = 0.95;
+/// 110 from 0.9, about six in ten. From 0.9, 103 items (48%) get a note,
+/// 75 of them for one item, 28 for two to four. 0.9 and not 0.95: the
+/// same bug recorded again after #222 was fixed came at 0.90 to 0.92, and
+/// a wrong suggestion costs a look, a missing link a lost connection.
+pub const RELATED_MIN: f64 = 0.9;
 
 /// The item about to be created.
 pub struct New<'a> {
@@ -152,17 +156,18 @@ impl Found {
         ))
     }
 
-    /// The notes on the items `id`, just created, bears on, from
-    /// [`RELATED_MIN`].
+    /// The suggestions of items `id`, just created, may bear on, from
+    /// [`RELATED_MIN`], for the agent to check.
     pub fn links(&self, id: i64) -> String {
         self.related
             .iter()
             .filter(|(i, p)| *p >= RELATED_MIN && i.id != id)
             .map(|(i, p)| {
                 format!(
-                    "note: Jev reads #{id} as bearing on #{} ({p:.2}) {}: {}; work on one needs \
-                     the other. If so, link them: link {{\"src\": {id}, \"kind\": \"related\", \
-                     \"dst\": {}}} (blocks, if one waits on the other).\n",
+                    "note: Jev suggests #{id} may bear on #{} ({p:.2}) {}: {}. A suggestion: \
+                     you decide. Link them only if work on one needs the other: link \
+                     {{\"src\": {id}, \"kind\": \"related\", \"dst\": {}}} (blocks, if one \
+                     waits on the other).\n",
                     i.id, i.kind, i.title, i.id
                 )
             })
@@ -471,7 +476,7 @@ mod tests {
     fn the_items_it_bears_on_come_with_the_link_to_make() {
         let judge = Fake(Reading {
             same: vec![(1, 0.2)],
-            related: vec![(4, 0.97), (5, 0.94), (6, 0.99)],
+            related: vec![(4, 0.97), (5, 0.89), (6, 0.99)],
         });
         let found = self::judge(
             &judge,
@@ -492,7 +497,9 @@ mod tests {
         assert_eq!(lines.len(), 2, "{links}");
         // Most likely first; under RELATED_MIN, nothing.
         assert!(
-            lines[0].starts_with("note: Jev reads #9 as bearing on #6 (0.99) bug: Upload hangs;"),
+            lines[0].starts_with(
+                "note: Jev suggests #9 may bear on #6 (0.99) bug: Upload hangs. A suggestion: you decide."
+            ),
             "{links}"
         );
         assert!(

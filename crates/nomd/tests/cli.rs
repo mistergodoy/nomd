@@ -754,8 +754,8 @@ fn add_names_what_to_link_and_the_topic_missing() {
     let out = String::from_utf8(out.stdout).unwrap();
     assert!(
         out.starts_with(
-            "created #2\nnote: Jev reads #2 as bearing on #1 (0.97) decision: Uploads retry 503 \
-             errors three times;"
+            "created #2\nnote: Jev suggests #2 may bear on #1 (0.97) decision: Uploads retry 503 \
+             errors three times. A suggestion: you decide."
         ),
         "{out}"
     );
