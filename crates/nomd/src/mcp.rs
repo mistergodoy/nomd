@@ -265,6 +265,17 @@ mod flex {
 
 /// What closing a piece of work leaves to remember (#236): notes or why
 /// there are none, never both.
+/// What an item already said before a write: title, body and resolution,
+/// so that only new citations get a note (#239).
+pub fn before_text(i: &nomd_core::Item) -> String {
+    format!(
+        "{}\n{}\n{}",
+        i.title,
+        i.body.as_deref().unwrap_or(""),
+        i.resolution.as_deref().unwrap_or("")
+    )
+}
+
 pub fn kept(notes: Vec<i64>, no_notes: Option<String>) -> nomd_core::Result<Option<Kept>> {
     match (notes.is_empty(), no_notes) {
         (true, None) => Ok(None),
@@ -665,7 +676,7 @@ pub struct SetRuleActive {
 #[tool_router]
 impl Nomd {
     #[tool(
-        description = "Create an item: task, debt (tech debt), decision, note or bug. Search first: an item of the same kind already about the subject is complemented (update_item), not recorded twice. A judge checks it: when it reads the item as the same thing as one already recorded, it is not created and the answer names that one (not_same_as overrides, after looking). After creating, it may read it otherwise and say so in a note: another kind, another item inside it (a decision in a task, a bug in a note) to record apart, its main topic missing from tags, or items it bears on, with the link to make. The agent decides."
+        description = "Create an item: task, debt (tech debt), decision, note or bug. Search first: an item of the same kind already about the subject is complemented (update_item), not recorded twice. A judge checks it: when it reads the item as the same thing as one already recorded, it is not created and the answer names that one (not_same_as overrides, after looking). After creating, it may read it otherwise and say so in a note: another kind, another item inside it (a decision in a task, a bug in a note) to record apart, its main topic missing from tags, or items it bears on or cites as #N with no link, with the link to make. The agent decides."
     )]
     fn create_item(&self, Parameters(p): Parameters<CreateItem>) -> ToolResult {
         let kind = match &p.kind {
@@ -707,11 +718,21 @@ impl Nomd {
                 }
             }
         }
-        let (id, tags, topics) = self.with(true, |s| {
+        let text = format!("{title}\n{}", body.as_deref().unwrap_or(""));
+        let (id, tags, topics, cited) = self.with(true, |s| {
             let id = s.create_item(new)?;
-            Ok((id, s.show(id)?.tags, crate::kind_judge::topics(s)?))
+            Ok((
+                id,
+                s.show(id)?.tags,
+                crate::kind_judge::topics(s)?,
+                s.unlinked_citations(id, &text, "")?,
+            ))
         })?;
-        let links = found.links(id);
+        let links = format!(
+            "{}{}",
+            found.links(id),
+            crate::similar::citation_note(id, &cited, &found.suggested())
+        );
         // A second opinion on the kind and the topic (#231, #238), after the
         // item exists and outside the store: a slow judge holds nothing.
         let judge = crate::kind_judge::from_env();
@@ -728,7 +749,7 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Change fields of an item (due date and period included), add or remove file references, add or remove tags; or mark a recurring item reviewed, which moves its due date on."
+        description = "Change fields of an item (due date and period included), add or remove file references, add or remove tags; or mark a recurring item reviewed, which moves its due date on. A title or body that now cites #N with no link gets the link suggested."
     )]
     fn update_item(&self, Parameters(p): Parameters<UpdateItem>) -> ToolResult {
         if p.reviewed {
@@ -745,6 +766,7 @@ impl Nomd {
             (true, None) => Some(None),
             (false, p) => p.map(Some),
         };
+        let text_changed = p.title.is_some() || p.body.is_some();
         let patch = ItemPatch {
             kind,
             title: p.title,
@@ -757,6 +779,8 @@ impl Nomd {
         };
         let id = p.id;
         self.with(true, |s| {
+            let old = s.get_item(id)?;
+            let before = format!("{}\n{}", old.title, old.body.unwrap_or_default());
             let mut changed = s.update_item(id, patch)?;
             for f in &p.remove_files {
                 changed |= s.remove_ref(id, RefKind::File, f)?;
@@ -770,11 +794,18 @@ impl Nomd {
             for t in &p.add_tags {
                 changed |= s.add_tag(id, t)?;
             }
-            Ok(if changed {
-                format!("updated #{id}")
+            if !changed {
+                return Ok(format!("#{id}: nothing changed"));
+            }
+            // A text that now cites #N with no link (#239).
+            let note = if text_changed {
+                let new = s.get_item(id)?;
+                let after = format!("{}\n{}", new.title, new.body.unwrap_or_default());
+                crate::similar::citation_note(id, &s.unlinked_citations(id, &after, &before)?, &[])
             } else {
-                format!("#{id}: nothing changed")
-            })
+                String::new()
+            };
+            Ok(format!("updated #{id}\n{note}").trim_end().to_owned())
         })
     }
 
@@ -786,9 +817,19 @@ impl Nomd {
         self.with(true, |s| {
             let before = s.get_item(p.id)?;
             // Done says what was done (#215): required on work items.
+            let mut note = String::new();
             if status == Status::Done && p.reason.is_none() {
                 let kept = kept(p.notes.clone(), p.no_notes.clone())?;
                 s.finish_item(p.id, p.summary.as_deref(), kept.as_ref())?;
+                note = crate::similar::citation_note(
+                    p.id,
+                    &s.unlinked_citations(
+                        p.id,
+                        p.summary.as_deref().unwrap_or(""),
+                        &before_text(&before),
+                    )?,
+                    &[],
+                );
             } else if p.summary.is_some() || !p.notes.is_empty() || p.no_notes.is_some() {
                 return Err(nomd_core::Error::Invalid(
                     "summary, notes and no_notes are only accepted with status done".into(),
@@ -796,7 +837,9 @@ impl Nomd {
             } else {
                 s.set_status(p.id, status, p.reason.as_deref())?;
             }
-            let done = format!("#{} -> {status}", p.id);
+            let done = format!("#{} -> {status}\n{note}", p.id)
+                .trim_end()
+                .to_owned();
             // Starting work on a free item claims it (the store does, #225),
             // with what a claim brings (#175): work need not go through
             // claim.

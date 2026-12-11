@@ -2272,7 +2272,7 @@ impl Store {
 }
 
 /// `#12` references in free text (not `abc#12`, not `#12a`).
-fn cited_ids(text: &str) -> Vec<i64> {
+pub(crate) fn cited_ids(text: &str) -> Vec<i64> {
     let mut out = Vec::new();
     let chars: Vec<char> = text.chars().collect();
     for (i, &c) in chars.iter().enumerate() {

@@ -1588,6 +1588,45 @@ impl Store {
         self.alike(None, true, title, body, exclude, max)
     }
 
+    /// Items `text` cites as `#N` and `before` did not, that item `id` has
+    /// no link with (#239): the links an agent means and leaves out. A
+    /// citation names what the text is about, so a link is likely; the
+    /// agent decides. Left out: `id` itself, ids that are no item,
+    /// discarded items, `id`'s parent and children (already tied), items
+    /// linked to it in either direction.
+    pub fn unlinked_citations(&self, id: i64, text: &str, before: &str) -> Result<Vec<Item>> {
+        let old = crate::context::cited_ids(before);
+        let me = self.get_item(id)?;
+        let mut out = Vec::new();
+        for n in crate::context::cited_ids(text) {
+            if n == id || old.contains(&n) || me.parent_id == Some(n) {
+                continue;
+            }
+            let found: Option<Item> = self
+                .conn
+                .query_row(
+                    &format!("SELECT {ITEM_COLUMNS} FROM items i WHERE i.id = ?1"),
+                    [n],
+                    item_from_row,
+                )
+                .optional()?;
+            let Some(item) = found else { continue };
+            if item.status == Status::Discarded || item.parent_id == Some(id) {
+                continue;
+            }
+            let linked: bool = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM links WHERE (src_id = ?1 AND dst_id = ?2) \
+                 OR (src_id = ?2 AND dst_id = ?1))",
+                params![id, n],
+                |r| r.get(0),
+            )?;
+            if !linked {
+                out.push(item);
+            }
+        }
+        Ok(out)
+    }
+
     fn alike(
         &self,
         kind: Option<Kind>,

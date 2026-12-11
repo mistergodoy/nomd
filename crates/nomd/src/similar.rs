@@ -164,6 +164,15 @@ impl Found {
         ))
     }
 
+    /// The ids [`Found::links`] suggests.
+    pub fn suggested(&self) -> Vec<i64> {
+        self.related
+            .iter()
+            .filter(|(_, p)| *p >= RELATED_MIN)
+            .map(|(i, _)| i.id)
+            .collect()
+    }
+
     /// The suggestions of items `id`, just created, may bear on, from
     /// [`RELATED_MIN`], for the agent to check.
     pub fn links(&self, id: i64) -> String {
@@ -181,6 +190,27 @@ impl Found {
             })
             .collect()
     }
+}
+
+/// The note on the items a text of `id` cites as `#N` with no link
+/// ([`Store::unlinked_citations`], #239), those in `skip` (already
+/// suggested) left out; empty when there is none. No judge: a citation
+/// names what the text is about.
+pub fn citation_note(id: i64, cited: &[Item], skip: &[i64]) -> String {
+    let cited: Vec<&Item> = cited.iter().filter(|i| !skip.contains(&i.id)).collect();
+    let Some(first) = cited.first() else {
+        return String::new();
+    };
+    let names: Vec<String> = cited
+        .iter()
+        .map(|i| format!("#{} ({}: {})", i.id, i.kind, i.title))
+        .collect();
+    format!(
+        "note: #{id} cites {} with no link between them. A suggestion: you decide. Link the \
+         ones it bears on: link {{\"src\": {id}, \"kind\": \"related\", \"dst\": {}}}.\n",
+        names.join(", "),
+        first.id
+    )
 }
 
 /// Pairs each item with its probability in `ps` (0 when missing), most
@@ -532,5 +562,31 @@ mod tests {
         )
         .unwrap();
         assert_eq!(none.links(9), "");
+    }
+
+    #[test]
+    fn a_citation_with_no_link_is_one_note() {
+        let cited = [
+            item(4, Kind::Decision, "Uploads go through the queue"),
+            item(6, Kind::Bug, "Upload hangs"),
+        ];
+        let n = citation_note(9, &cited, &[]);
+        assert_eq!(n.lines().count(), 1, "{n}");
+        assert!(
+            n.starts_with(
+                "note: #9 cites #4 (decision: Uploads go through the queue), #6 (bug: Upload \
+                 hangs) with no link between them. A suggestion: you decide."
+            ),
+            "{n}"
+        );
+        assert!(
+            n.contains(r#"link {"src": 9, "kind": "related", "dst": 4}"#),
+            "{n}"
+        );
+        // What Jev already suggested is not said twice.
+        let n = citation_note(9, &cited, &[4]);
+        assert!(n.contains("cites #6 (bug") && !n.contains("#4"), "{n}");
+        assert_eq!(citation_note(9, &cited, &[4, 6]), "");
+        assert_eq!(citation_note(9, &[], &[]), "");
     }
 }

@@ -238,6 +238,25 @@ fn full_agent_flow_over_stdio() {
         "{todo}"
     );
     assert!(todo.contains("... and 1 more\n"), "{todo}");
+    // A body that now cites #N with no link (#239): only the new ones.
+    let out = c.ok("update_item", json!({"id": 3, "body": "As #1 says."}));
+    assert_eq!(out.lines().next(), Some("updated #3"), "{out}");
+    assert!(
+        out.contains("note: #3 cites #1 (task: Write the parser) with no link"),
+        "{out}"
+    );
+    let out = c.ok(
+        "update_item",
+        json!({"id": 3, "body": "As #1 says, before #2."}),
+    );
+    assert!(
+        out.contains("cites #2 (task: Ship)") && !out.contains("#1 ("),
+        "{out}"
+    );
+    assert_eq!(
+        c.ok("update_item", json!({"id": 3, "priority": 1})),
+        "updated #3"
+    );
     let resp = c.request("tools/call", json!({"name": "todo"}));
     let all = resp["result"]["content"][0]["text"]
         .as_str()

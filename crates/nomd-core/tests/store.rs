@@ -1407,3 +1407,43 @@ fn related_items_are_of_any_kind_done_ones_too() {
         .is_empty()
     );
 }
+
+/// What a text cites as `#N` with no link (#239).
+#[test]
+fn unlinked_citations_are_the_new_ones_with_no_tie() {
+    let mut s = store();
+    let parent = s.create_item(NewItem::new(Kind::Task, "Parent")).unwrap();
+    let decision = s
+        .create_item(NewItem::new(Kind::Decision, "Retry three times"))
+        .unwrap();
+    let linked = s
+        .create_item(NewItem::new(Kind::Note, "Seen twice"))
+        .unwrap();
+    let dropped = s.create_item(NewItem::new(Kind::Note, "Old")).unwrap();
+    s.set_status(dropped, Status::Discarded, None).unwrap();
+    let mut new = NewItem::new(Kind::Bug, "Upload loops");
+    new.parent_id = Some(parent);
+    let id = s.create_item(new).unwrap();
+    s.link(id, LinkKind::Related, linked).unwrap();
+    let text = format!(
+        "Breaks #{decision} (see #{linked}, #{dropped}, #{parent}, #{id}, #999); #{decision} again"
+    );
+    let ids = |before: &str| -> Vec<i64> {
+        s.unlinked_citations(id, &text, before)
+            .unwrap()
+            .into_iter()
+            .map(|i| i.id)
+            .collect()
+    };
+    assert_eq!(ids(""), [decision]);
+    // Already cited before the write: no news.
+    assert!(ids(&format!("as #{decision} says")).is_empty());
+    // A child cited by its parent is tied already.
+    let back: Vec<i64> = s
+        .unlinked_citations(parent, &format!("#{id}"), "")
+        .unwrap()
+        .into_iter()
+        .map(|i| i.id)
+        .collect();
+    assert!(back.is_empty());
+}

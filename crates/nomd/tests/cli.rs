@@ -768,3 +768,45 @@ fn add_names_what_to_link_and_the_topic_missing() {
         "{out}"
     );
 }
+
+/// A text that cites `#N` with no link gets the link suggested (#239).
+#[test]
+fn a_citation_without_a_link_is_suggested() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let d = dir.path();
+    ok(d, &db, &["init"]);
+    ok(d, &db, &["add", "Retry three times", "-k", "decision"]); // #1
+    ok(d, &db, &["add", "Queue the uploads"]); // #2
+    let out = ok(
+        d,
+        &db,
+        &["add", "Upload loops", "-k", "bug", "--body", "Breaks #1."],
+    );
+    assert!(
+        out.starts_with(
+            "created #3\nnote: #3 cites #1 (decision: Retry three times) with no link between them."
+        ),
+        "{out}"
+    );
+    ok(d, &db, &["link", "3", "related", "1"]);
+    ok(d, &db, &["start", "3"]);
+    let out = ok(
+        d,
+        &db,
+        &[
+            "status",
+            "3",
+            "done",
+            "--summary",
+            "fixed as #1 says; the queue is #2",
+            "--no-notes",
+            "nothing found",
+        ],
+    );
+    assert!(
+        out.contains("note: #3 cites #2 (task: Queue the uploads) with no link"),
+        "{out}"
+    );
+    assert!(!out.contains("#1 ("), "{out}");
+}

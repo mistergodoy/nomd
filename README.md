@@ -265,7 +265,9 @@ nomd context --prompt "fix the upload retry" # shows what the judge kept and dro
   made among the candidates. Of the 110 pairs it suggested that had no
   link, read one by one: from 0.95, 52 of 56 right and none wrong (in 49,
   one item already cites the other by number); between 0.9 and 0.95, 43
-  of 54 right, 9 arguable and 2 wrong.
+  of 54 right, 9 arguable and 2 wrong. A text that cites `#N` with no
+  link (a new item, an edited body, a done summary) gets the link
+  suggested too, without a judge: this project had 464 such citations.
 
 ## Quick start (Claude Code)
 

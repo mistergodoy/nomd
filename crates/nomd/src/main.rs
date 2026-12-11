@@ -907,9 +907,15 @@ fn run(cli: Cli) -> Result<()> {
             new.refs = files.into_iter().map(|f| (RefKind::File, f)).collect();
             new.tags = tags;
             let ask = (new.kind, new.title.clone(), new.body.clone());
+            let text = format!("{}\n{}", ask.1, ask.2.as_deref().unwrap_or(""));
             let id = store.create_item(new)?;
             println!("created #{id}");
-            print!("{warn}{}", found.links(id));
+            let cited = store.unlinked_citations(id, &text, "")?;
+            print!(
+                "{warn}{}{}",
+                found.links(id),
+                similar::citation_note(id, &cited, &found.suggested())
+            );
             // A second opinion on the kind and the topic (#231, #238), after
             // the item exists.
             let judge = kind_judge::from_env();
@@ -1117,15 +1123,21 @@ fn run(cli: Cli) -> Result<()> {
             // Whoever closes a piece of work says what was done (#215);
             // the database refuses it without that since v18 (#225). And
             // what it leaves to remember (#236).
+            let mut note = String::new();
             if status == Status::Done && reason.is_none() {
                 let kept = mcp::kept(notes, no_notes)?;
+                let before = mcp::before_text(&store.get_item(id)?);
                 store.finish_item(id, summary.as_deref(), kept.as_ref())?;
+                let cited =
+                    store.unlinked_citations(id, summary.as_deref().unwrap_or(""), &before)?;
+                note = similar::citation_note(id, &cited, &[]);
             } else if summary.is_some() || !notes.is_empty() || no_notes.is_some() {
                 anyhow::bail!("--summary, --note and --no-notes are only accepted with done");
             } else {
                 store.set_status(id, status, reason.as_deref())?;
             }
             println!("#{id} -> {status}");
+            print!("{note}");
         }
         Command::Start { id } => start(&mut store, id)?,
         Command::Link { src, kind, dst } => {
