@@ -58,14 +58,22 @@ pub const RELATED_CANDIDATES: usize = 6;
 /// suggestion the agent checks and decides on, never a link made (owner's
 /// decision, #238: the judge suggests, the agent decides). Measured
 /// on 11/12/2026 with this project's 214 live items, each against the six
-/// closest in words: of the 57 pairs among them already linked, 46 come
-/// from 0.95 (50 from 0.9); of the 1023 not linked, 56 from 0.95, about
-/// ten in twelve rightly (#42 and #60 on the automatic handoff, #28 and
-/// #48 on the topic judge, #19 and #61 on CLI writes in the session), and
-/// 110 from 0.9, about six in ten. From 0.9, 103 items (48%) get a note,
-/// 75 of them for one item, 28 for two to four. 0.9 and not 0.95: the
-/// same bug recorded again after #222 was fixed came at 0.90 to 0.92, and
-/// a wrong suggestion costs a look, a missing link a lost connection.
+/// closest in words: of the 57 pairs among them already linked, 50 come
+/// from 0.9 (46 from 0.95). Of the 1023 not linked, 110 come from 0.9, all
+/// read by hand (title and start of the body):
+///
+/// | band       | pairs | right | arguable | wrong | one cites the other |
+/// |------------|-------|-------|----------|-------|---------------------|
+/// | 0.95-1     | 56    | 52    | 4        | 0     | 49                  |
+/// | 0.9-0.95   | 54    | 43    | 9        | 2     | 28                  |
+///
+/// Right: one bears on the other (a fix and its bug, a decision and the
+/// work it came from, two cases of one mechanism); arguable: same area,
+/// weak tie (#12 and #17, #59 and #110); wrong: #42 and #147, #20 and #61.
+/// From 0.9, 103 items (48%) get a note, 75 of them for one item, 28 for
+/// two to four. 0.9 and not 0.95: the same bug recorded again after #222
+/// was fixed came at 0.90 to 0.92, and a wrong suggestion costs a look, a
+/// missing link a lost connection.
 pub const RELATED_MIN: f64 = 0.9;
 
 /// The item about to be created.
