@@ -1100,7 +1100,11 @@ fn stashing() {
     assert_eq!(files(d), "a.txt\nnew.txt", "applied");
 
     // Stashed again and dropped: the work is gone from the worktree, and
-    // the handoff says only what is there.
+    // the handoff says only what is there. The second stash holds other
+    // content: the same tree on the same commit within the same second is
+    // the same stash commit, and git adds no second entry for it (seen on
+    // the Linux CI, where both pushes fall in one second).
+    std::fs::write(d.join("a.txt"), "changed again").unwrap();
     git(d, &["stash", "push", "-q", "-u"]);
     git(d, &["stash", "drop", "-q", "stash@{0}"]);
     git(d, &["stash", "drop", "-q"]);
