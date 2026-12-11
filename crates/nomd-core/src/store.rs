@@ -11,7 +11,7 @@ use crate::model::{
     Event, Item, ItemDetail, ItemFilter, ItemPatch, Kind, LinkInfo, LinkKind, NewItem, RefKind,
     Rule, RuleTrigger, SearchHit, Session, Status, Waiting,
 };
-use crate::search::{fts_query, search_text};
+use crate::search::{any_of, fts_query, search_text, terms};
 use crate::{Error, Result, db, secrets};
 
 /// SQL expression for "now" in the stored format.
@@ -109,6 +109,14 @@ pub(crate) struct Writer<'a> {
     pub(crate) actor: &'a Actor,
 }
 
+/// Terms of a new item [`Store::similar_items`] looks for, at most.
+const SIMILAR_TERMS: usize = 48;
+/// Hits [`Store::similar_items`] reads before keeping those that share
+/// enough terms.
+const SIMILAR_CANDIDATES: usize = 30;
+/// Terms an item shares with the new one to be a candidate.
+const SIMILAR_MIN_TERMS: usize = 3;
+
 /// What closing a piece of work leaves to remember (#236), for
 /// [`Store::finish_item`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,8 +131,9 @@ pub enum Kept {
 const KEPT_NEEDED: &str = "done on a task, bug or debt also says what it leaves to remember: \
 before closing, look at what this work found that is worth keeping once it is closed (a \
 measurement, how something was seen to behave, the cause of a defect, a reference, a \
-limit met). Record each as a note (create_item with kind note) and pass their ids in \
-notes (--note in the CLI); or, if there is nothing, say why in no_notes (--no-notes)";
+limit met). Record each as a note (create_item with kind note; a note already on the \
+subject is complemented instead, with update_item) and pass their ids in notes (--note in \
+the CLI); or, if there is nothing, say why in no_notes (--no-notes)";
 
 impl Store {
     /// Opens (creating if needed) the database at `path` and migrates it.
@@ -1543,6 +1552,63 @@ impl Store {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Live items of `kind` whose text is close to `title` and `body`
+    /// (#237): the candidates for "this is already recorded, complement it"
+    /// when an item is created. Close in words only, most alike first, at
+    /// most `max`; a judge decides whether one is the same subject. Live:
+    /// not archived, not discarded, and work not done. An item shares at
+    /// least three of the new one's terms (one common word is not a
+    /// subject), its title
+    /// counting ten times its body.
+    pub fn similar_items(
+        &self,
+        kind: Kind,
+        title: &str,
+        body: Option<&str>,
+        exclude: Option<i64>,
+        max: usize,
+    ) -> Result<Vec<SearchHit>> {
+        let terms = terms(&format!("{title} {}", body.unwrap_or("")), SIMILAR_TERMS);
+        let Some(q) = any_of(&terms) else {
+            return Ok(Vec::new());
+        };
+        let sql = format!(
+            "SELECT {ITEM_COLUMNS}, bm25(items_fts, 10.0, 1.0) AS rank,
+                    i.search_title || ' ' || coalesce(i.search_body, '')
+               FROM items_fts JOIN items i ON i.id = items_fts.rowid
+              WHERE items_fts MATCH ?1 AND i.kind = ?2 AND i.id <> ?3
+                AND NOT i.archived AND i.status NOT IN ('discarded', 'done')
+              ORDER BY rank, i.id
+              LIMIT ?4"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            params![q, kind, exclude.unwrap_or(0), SIMILAR_CANDIDATES as i64],
+            |r| {
+                Ok((
+                    SearchHit {
+                        item: item_from_row(r)?,
+                        score: -r.get::<_, f64>(ITEM_COLUMN_COUNT)?,
+                    },
+                    r.get::<_, String>(ITEM_COLUMN_COUNT + 1)?,
+                ))
+            },
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (hit, text) = row?;
+            let words: std::collections::HashSet<&str> = text.split(' ').collect();
+            let shared = terms.iter().filter(|t| words.contains(t.as_str())).count();
+            if shared >= SIMILAR_MIN_TERMS.min(terms.len()) {
+                out.push(hit);
+                if out.len() == max {
+                    break;
+                }
+            }
+        }
+        Ok(out)
     }
 }
 

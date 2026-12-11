@@ -587,3 +587,113 @@ fn done_names_the_notes_taken_from_the_work() {
     let out = nomd(d, &db, &["status", "2", "open", "--note", "1"]);
     assert!(String::from_utf8_lossy(&out.stderr).contains("only accepted with done"));
 }
+
+/// A Jev that answers every request with `body`.
+fn serve_always(body: String) -> String {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1/systemone", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = v.trim().parse().unwrap();
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut req = vec![0; length];
+            reader.read_exact(&mut req).unwrap();
+            let mut stream = stream;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    url
+}
+
+/// What is already recorded is complemented, not created again (#237).
+#[test]
+fn add_refuses_what_is_already_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let d = dir.path();
+    ok(d, &db, &["init"]);
+    ok(
+        d,
+        &db,
+        &[
+            "add",
+            "Retry the upload on 503 errors",
+            "--body",
+            "The upload fails with 503 from the server: retry it three times.",
+        ],
+    );
+    let url = serve_always(
+        r##"{"answers": {"same": {"type": "choice", "choice": "#1",
+            "probabilities": {"#1": 0.93, "none": 0.07}}}}"##
+            .into(),
+    );
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_nomd"))
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env("NOMD_RELEVANCE", "off")
+            .env("NOMD_KIND_JUDGE", "jev")
+            .env("NOMD_KIND_JUDGE_URL", &url)
+            .env("TYPESAFE_API_KEY", "test-key")
+            .env("NOMD_DB", &db)
+            .current_dir(d)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let again = [
+        "add",
+        "Retry uploads when the server answers 503",
+        "--body",
+        "Uploads fail with a 503 error; retry them.",
+    ];
+    let out = run(&again);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("not created"), "{err}");
+    assert!(
+        err.contains("#1 (0.93) task: Retry the upload on 503 errors"),
+        "{err}"
+    );
+    assert!(err.contains("--not-same-as 1"), "{err}");
+    assert!(!ok(d, &db, &["ls"]).contains("Retry uploads"));
+    // Looked at and not the same: created.
+    let mut args = again.to_vec();
+    args.extend(["--not-same-as", "1"]);
+    let out = run(&args);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).starts_with("created #2"));
+    // What the check sees, for an item already there.
+    let out = run(&["similar", "2"]);
+    let shown = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        shown.contains("#1 0.93 Retry the upload on 503 errors  same"),
+        "{shown}"
+    );
+    // Without a judge, only what is close in words.
+    let shown = ok(d, &db, &["similar", "2"]);
+    assert!(
+        shown.contains("#1 Retry the upload on 503 errors"),
+        "{shown}"
+    );
+    assert!(shown.contains("(no judge"), "{shown}");
+}

@@ -306,6 +306,10 @@ pub struct CreateItem {
     /// Recurring: days the due date moves when reviewed (needs due).
     #[serde(default)]
     every: Option<i64>,
+    /// Items the judge read as the same thing that, looked at, are not
+    /// (the ids its refusal named): create it anyway.
+    #[serde(default, deserialize_with = "flex::ids")]
+    not_same_as: Vec<i64>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -661,7 +665,7 @@ pub struct SetRuleActive {
 #[tool_router]
 impl Nomd {
     #[tool(
-        description = "Create an item: task, debt (tech debt), decision, note or bug. A judge may read it otherwise and say so in a note: another kind, or work that also sets a decision to record as its own item. The item is created as asked either way; the agent decides."
+        description = "Create an item: task, debt (tech debt), decision, note or bug. Search first: an item of the same kind already about the subject is complemented (update_item), not recorded twice. A judge checks it: when it reads the item as the same thing as one already recorded, it is not created and the answer names that one (not_same_as overrides, after looking). After creating, it may read it otherwise and say so in a note: another kind, or another item inside it (a decision in a task, a bug in a note) to record apart. The agent decides."
     )]
     fn create_item(&self, Parameters(p): Parameters<CreateItem>) -> ToolResult {
         let kind = match &p.kind {
@@ -678,6 +682,41 @@ impl Nomd {
         new.due = p.due.filter(|d| !d.trim().is_empty());
         new.every = p.every;
         let (title, body) = (new.title.clone(), new.body.clone());
+        // Already recorded? (#237) The candidates under the lock, the
+        // judge outside it.
+        let mut warn = String::new();
+        if let Some(judge) = crate::similar::from_env() {
+            let ask = crate::similar::New {
+                kind,
+                title: &title,
+                body: body.as_deref(),
+            };
+            let items = self.with(false, |s| {
+                s.similar_items(
+                    kind,
+                    &title,
+                    body.as_deref(),
+                    None,
+                    crate::similar::CANDIDATES,
+                )
+            })?;
+            match crate::similar::judge(
+                judge.as_ref(),
+                &ask,
+                items.into_iter().map(|h| h.item).collect(),
+            ) {
+                Ok(found) => {
+                    if let Some(no) = found.refusal(&p.not_same_as, false) {
+                        return Err(no);
+                    }
+                }
+                Err(e) => {
+                    warn = format!(
+                        "note: the check for the same item already recorded did not run: {e}\n"
+                    )
+                }
+            }
+        }
         let id = self.with(true, |s| s.create_item(new))?;
         // A second opinion on the kind (#231), after the item exists and
         // outside the store: a slow judge holds nothing.
@@ -688,7 +727,7 @@ impl Nomd {
             body: body.as_deref(),
         };
         let note = crate::kind_judge::second_opinion(judge.as_deref(), id, &ask);
-        Ok(format!("created #{id}\n{note}").trim_end().to_owned())
+        Ok(format!("created #{id}\n{warn}{note}").trim_end().to_owned())
     }
 
     #[tool(

@@ -1311,3 +1311,50 @@ fn closing_work_names_its_notes_or_why_there_are_none() {
     s.finish_item(t, Some("Measured again"), Some(&Kept::Notes(vec![n])))
         .unwrap();
 }
+
+/// The candidates for "already recorded" (#237): live items of the same
+/// kind that share enough words.
+#[test]
+fn similar_items_are_live_items_of_the_kind_close_in_words() {
+    let mut s = store();
+    let a = s
+        .create_item(NewItem::new(Kind::Task, "Retry the upload on 503 errors"))
+        .unwrap();
+    let done = s
+        .create_item(NewItem::new(
+            Kind::Task,
+            "Retry the upload on 503 errors, the first time",
+        ))
+        .unwrap();
+    let bug = s
+        .create_item(NewItem::new(Kind::Bug, "Upload retry on 503 errors loops"))
+        .unwrap();
+    let far = s
+        .create_item(NewItem::new(Kind::Task, "Write the upload docs"))
+        .unwrap();
+    s.set_status(done, Status::Discarded, None).unwrap();
+    let found = |kind, title: &str, exclude| -> Vec<i64> {
+        s.similar_items(kind, title, Some("retry the upload"), exclude, 5)
+            .unwrap()
+            .into_iter()
+            .map(|h| h.item.id)
+            .collect()
+    };
+    assert_eq!(
+        found(Kind::Task, "Uploads that get 503 errors are retried", None),
+        [a]
+    );
+    assert_eq!(
+        found(
+            Kind::Task,
+            "Uploads that get 503 errors are retried",
+            Some(a)
+        ),
+        Vec::<i64>::new()
+    );
+    assert_eq!(
+        found(Kind::Bug, "Uploads that get 503 errors are retried", None),
+        [bug]
+    );
+    let _ = far;
+}

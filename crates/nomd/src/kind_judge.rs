@@ -242,8 +242,9 @@ pub fn notes(id: i64, kind: Kind, o: &Opinion) -> String {
         };
         out.push_str(&format!(
             "note: Jev reads #{id} as also holding {name} ({p:.2}): {why}. Write it as its own \
-             item if it is one: create_item with kind {k}{what}, then link {{\"src\": {id}, \
-             \"kind\": \"related\", \"dst\": <the new {k}>}}.\n"
+             item if it is one: search first, and if a {k} already covers the subject, \
+             complement it (update_item); if not, create_item with kind {k}{what}. Then link \
+             {{\"src\": {id}, \"kind\": \"related\", \"dst\": <that {k}>}}.\n"
         ));
     }
     out
@@ -493,7 +494,7 @@ mod tests {
             "{n}"
         );
         assert!(
-            n.contains(r#"{"src": 7, "kind": "related", "dst": <the new decision>}"#),
+            n.contains(r#"{"src": 7, "kind": "related", "dst": <that decision>}"#),
             "{n}"
         );
         assert_eq!(
@@ -509,7 +510,7 @@ mod tests {
             n.starts_with("note: Jev reads #7 as also holding a bug (0.91)"),
             "{n}"
         );
-        assert!(n.contains("<the new bug>"), "{n}");
+        assert!(n.contains("<that bug>"), "{n}");
         // Two inside, in a fixed order.
         let n = said(
             &opinion(Kind::Task, 0.9, &[(Kind::Debt, 0.97), (Kind::Bug, 0.94)]),
@@ -523,7 +524,7 @@ mod tests {
             &opinion(Kind::Decision, 0.9, &[(Kind::Decision, 0.5)]),
             Kind::Task,
         );
-        assert!(!n.contains("update_item"), "{n}");
+        assert!(!n.contains("not a task"), "{n}");
         assert!(n.contains("also holding a decision (0.90)"), "{n}");
         // Another kind and a decision inside: both notes.
         let n = said(

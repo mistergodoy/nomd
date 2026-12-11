@@ -6,6 +6,7 @@ mod judge;
 mod kind_judge;
 mod mcp;
 mod relevance;
+mod similar;
 mod summary;
 mod usage;
 mod web;
@@ -78,6 +79,24 @@ enum Command {
         /// (`nomd due ID --reviewed`). Needs --due.
         #[arg(long, requires = "due")]
         every: Option<i64>,
+        /// An item the judge read as the same thing that, looked at, is
+        /// not (repeatable): create it anyway.
+        #[arg(long = "not-same-as")]
+        not_same_as: Vec<i64>,
+    },
+    /// The live items of the same kind closest to an item, or to a text,
+    /// with how sure Jev is that each is about the same thing (#237): what
+    /// the creation checks. `nomd similar 12`, or `nomd similar --kind
+    /// bug --title "..."`.
+    Similar {
+        /// An item already recorded (it is left out of the candidates).
+        id: Option<i64>,
+        #[arg(short, long, conflicts_with = "id", default_value = "task")]
+        kind: Kind,
+        #[arg(short, long, conflicts_with = "id", required_unless_present = "id")]
+        title: Option<String>,
+        #[arg(short, long, conflicts_with = "id")]
+        body: Option<String>,
     },
     /// List items (default: not closed, not archived).
     Ls {
@@ -852,7 +871,29 @@ fn run(cli: Cli) -> Result<()> {
             permanent,
             due,
             every,
+            not_same_as,
         } => {
+            // Already recorded? (#237)
+            let mut warn = String::new();
+            if let Some(judge) = similar::from_env() {
+                let ask = similar::New {
+                    kind,
+                    title: &title,
+                    body: body.as_deref(),
+                };
+                match similar::check(&store, judge.as_ref(), &ask, None) {
+                    Ok(found) => {
+                        if let Some(no) = found.refusal(&not_same_as, true) {
+                            anyhow::bail!("{no}");
+                        }
+                    }
+                    Err(e) => {
+                        warn = format!(
+                            "note: the check for the same item already recorded did not run: {e}\n"
+                        )
+                    }
+                }
+            }
             let mut new = NewItem::new(kind, title);
             new.due = due;
             new.every = every;
@@ -865,6 +906,7 @@ fn run(cli: Cli) -> Result<()> {
             let ask = (new.kind, new.title.clone(), new.body.clone());
             let id = store.create_item(new)?;
             println!("created #{id}");
+            print!("{warn}");
             // A second opinion on the kind (#231), after the item exists.
             let judge = kind_judge::from_env();
             let ask = kind_judge::Ask {
@@ -873,6 +915,58 @@ fn run(cli: Cli) -> Result<()> {
                 body: ask.2.as_deref(),
             };
             print!("{}", kind_judge::second_opinion(judge.as_deref(), id, &ask));
+        }
+        Command::Similar {
+            id,
+            kind,
+            title,
+            body,
+        } => {
+            let (kind, title, body) = match id {
+                Some(id) => {
+                    let i = store.get_item(id)?;
+                    (i.kind, i.title, i.body)
+                }
+                None => (kind, title.unwrap_or_default(), body),
+            };
+            let new = similar::New {
+                kind,
+                title: &title,
+                body: body.as_deref(),
+            };
+            match similar::from_env() {
+                Some(judge) => {
+                    let found = similar::check(&store, judge.as_ref(), &new, id)
+                        .map_err(|e| anyhow::anyhow!("the check did not run: {e}"))?;
+                    if found.judged.is_empty() {
+                        println!("(nothing alike)");
+                    }
+                    for (i, p) in &found.judged {
+                        let mark = if *p >= similar::SAME_MIN {
+                            "  same"
+                        } else {
+                            ""
+                        };
+                        println!("#{} {p:.2} {}{mark}", i.id, i.title);
+                    }
+                }
+                None => {
+                    let hits = store.similar_items(
+                        kind,
+                        &title,
+                        body.as_deref(),
+                        id,
+                        similar::CANDIDATES,
+                    )?;
+                    if hits.is_empty() {
+                        println!("(nothing alike)");
+                    }
+                    for h in hits {
+                        println!("#{} {}", h.item.id, h.item.title);
+                    }
+                    println!("(no judge: close in words only)");
+                }
+            }
         }
         Command::Due {
             id,

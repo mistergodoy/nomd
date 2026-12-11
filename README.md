@@ -245,6 +245,14 @@ nomd context --prompt "fix the upload retry" # shows what the judge kept and dro
   agent to write it as its own item, linked to the first.
   `NOMD_KIND_JUDGE=claude` uses Haiku, `NOMD_KIND_JUDGE=off` turns it off;
   if Jev fails or takes over 10 seconds, the item is created all the same.
+- **Nothing recorded twice**: before an item is created, the live items of
+  its kind closest in words (up to 5) go to Jev with it. When Jev reads it
+  as the same thing as one of them, it is not created: the answer names
+  that item, to be complemented instead, so a subject stays in one item.
+  `not_same_as` (`--not-same-as` in the CLI) creates it anyway once the
+  agent has looked. `nomd similar 12` shows what the check sees. With the
+  items of this project, new items rewritten from 30 existing ones found
+  their source 58 times out of 60; among the real items, 7% named another.
 
 ## Quick start (Claude Code)
 

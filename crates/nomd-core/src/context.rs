@@ -1017,7 +1017,9 @@ nomd: this project's memory lives in the nomd database, not in markdown files: t
 brief, rules (what CLAUDE.md/AGENTS.md held), tasks, bugs, tech debt, decisions, notes and \
 session handoffs. Use the nomd MCP tools; without them the `nomd` CLI does the same \
 (`nomd --help`).
-- Start from what this context gives (or `todo`). `search` before creating an item: no duplicates.
+- Start from what this context gives (or `todo`). `search` before creating an item: an item \
+already about the subject is complemented (`update_item`), not recorded twice; `create_item` \
+refuses one a judge reads as the same thing.
 - The brief and the pending handoffs share a budget of 3500 tokens, checked when they are \
 written: what is recorded comes whole, so keep a handoff to what the next session needs.
 - `show` an item for its body and dates (one this conversation already has comes as what \
@@ -1026,8 +1028,8 @@ and the value before and after.
 - Begin work with `start` (the next to-do item, or one by id): it claims it and moves it to \
 `in_progress` in one step. Close it with `set_status` `done` and a `summary` of what was done \
 (what was fixed or implemented, commits, files); before closing, record as notes what the work \
-found that is worth keeping (a measurement, how something behaved, the cause of a defect) and \
-pass their ids in `notes`, or say why there is none in `no_notes`. `blocked` needs a reason; one item waiting \
+found that is worth keeping (a measurement, how something behaved, the cause of a defect), or \
+complement a note already on the subject, and pass their ids in `notes`, or say why there is none in `no_notes`. `blocked` needs a reason; one item waiting \
 on another is a `blocks` link, and work that waits does not start. Decisions and notes are \
 not claimed: open while they hold, discarded (then linked as superseded) when they no longer do.
 - Record decisions, bugs, debts and notes as items as soon as they come up, tagged with one to \

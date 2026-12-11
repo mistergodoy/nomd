@@ -72,6 +72,27 @@ pub const CLI: &[Entry] = &[
                 "Recurring: due on the 13th, then every 7 days once reviewed.",
                 "Recorrente: vence no dia 13, depois a cada 7 dias, quando revisado.",
             ),
+            ex(
+                r#"nomd add "Retry uploads on 503" -k bug --not-same-as 12"#,
+                "The judge read it as #12; looked at, it is not the same: create it anyway.",
+                "O juiz leu como o #12; conferido, não é o mesmo: cria assim mesmo.",
+            ),
+        ],
+    },
+    Entry {
+        name: "similar",
+        pt: "Os itens vivos do mesmo tipo mais parecidos com um item ou um texto, com a chance de cada um ser a mesma coisa: o que a criação confere",
+        examples: &[
+            ex(
+                "nomd similar 12",
+                "What is like #12: a duplicate to merge into one item.",
+                "O que se parece com o #12: uma duplicata para juntar num item só.",
+            ),
+            ex(
+                r#"nomd similar -k bug -t "Upload fails on 503""#,
+                "Before recording: is it already there?",
+                "Antes de registrar: já existe?",
+            ),
         ],
     },
     Entry {
@@ -661,12 +682,19 @@ pub const CLI: &[Entry] = &[
 pub const MCP: &[Entry] = &[
     Entry {
         name: "create_item",
-        pt: "Cria um item: task, debt (dívida técnica), decision, note ou bug",
-        examples: &[ex(
-            r#"{"title": "Retry the upload on 503", "kind": "bug", "priority": 1, "files": ["src/upload.rs"], "tags": ["upload"]}"#,
-            "A P1 bug about a file, with a topic.",
-            "Um bug P1 sobre um arquivo, com um assunto.",
-        )],
+        pt: "Cria um item: task, debt (dívida técnica), decision, note ou bug; recusa o que um juiz lê como já registrado",
+        examples: &[
+            ex(
+                r#"{"title": "Retry the upload on 503", "kind": "bug", "priority": 1, "files": ["src/upload.rs"], "tags": ["upload"]}"#,
+                "A P1 bug about a file, with a topic.",
+                "Um bug P1 sobre um arquivo, com um assunto.",
+            ),
+            ex(
+                r#"{"title": "Retry uploads on 503", "kind": "bug", "not_same_as": [12]}"#,
+                "Refused as the same as #12; looked at, it is not: create it anyway.",
+                "Recusado como o mesmo que o #12; conferido, não é: cria assim mesmo.",
+            ),
+        ],
     },
     Entry {
         name: "update_item",
