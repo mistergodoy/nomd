@@ -84,6 +84,17 @@ enum Command {
         #[arg(long = "not-same-as")]
         not_same_as: Vec<i64>,
     },
+    /// The live items whose text (title, body, resolution) cites `#N` with
+    /// no link, each with what it cites (#240): to review what was written
+    /// before the creation pointed it out. Lists only; link the ones that
+    /// bear on each other with `nomd link`.
+    Citations {
+        /// Only this item.
+        id: Option<i64>,
+        /// Show at most this many items.
+        #[arg(short, long)]
+        limit: Option<usize>,
+    },
     /// The live items of the same kind closest to an item, or to a text,
     /// with how sure Jev is that each is about the same thing (#237), and
     /// the items of any kind with how sure it is that each bears on it
@@ -931,6 +942,33 @@ fn run(cli: Cli) -> Result<()> {
                 "{}",
                 kind_judge::second_opinion(judge.as_deref(), id, &ask, &tags)
             );
+        }
+        Command::Citations { id, limit } => {
+            let found = store.citations_without_links(id)?;
+            if found.is_empty() {
+                println!("(every citation has a link)");
+            }
+            let total: usize = found.iter().map(|(_, c)| c.len()).sum();
+            let shown = limit.unwrap_or(found.len()).min(found.len());
+            for (item, cited) in &found[..shown] {
+                println!("#{} {}/{}: {}", item.id, item.kind, item.status, item.title);
+                for c in cited {
+                    println!("  cites #{} {}/{}: {}", c.id, c.kind, c.status, c.title);
+                }
+            }
+            if shown < found.len() {
+                println!("... and {} more item(s)", found.len() - shown);
+            }
+            if let Some((item, cited)) = found.first() {
+                println!(
+                    "{total} citation(s) with no link in {} item(s). A suggestion: link the ones \
+                     that bear on each other (nomd link {} related {}); a passing mention needs \
+                     nothing.",
+                    found.len(),
+                    item.id,
+                    cited[0].id
+                );
+            }
         }
         Command::Similar {
             id,

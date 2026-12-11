@@ -810,3 +810,66 @@ fn a_citation_without_a_link_is_suggested() {
     );
     assert!(!out.contains("#1 ("), "{out}");
 }
+
+/// The review of citations with no link already written (#240).
+#[test]
+fn citations_lists_what_is_cited_with_no_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let d = dir.path();
+    ok(d, &db, &["init"]);
+    assert_eq!(ok(d, &db, &["citations"]), "(every citation has a link)\n");
+    ok(d, &db, &["add", "Retry three times", "-k", "decision"]); // #1
+    ok(d, &db, &["add", "Queue uploads", "--body", "As #1 says."]); // #2
+    ok(
+        d,
+        &db,
+        &[
+            "add",
+            "Upload loops",
+            "-k",
+            "bug",
+            "--body",
+            "See #1 and #2; #9 is gone.",
+        ],
+    ); // #3
+    let out = ok(d, &db, &["citations"]);
+    assert_eq!(
+        out,
+        "#2 task/open: Queue uploads\n  cites #1 decision/open: Retry three times\n\
+         #3 bug/open: Upload loops\n  cites #1 decision/open: Retry three times\n  \
+         cites #2 task/open: Queue uploads\n\
+         3 citation(s) with no link in 2 item(s). A suggestion: link the ones that bear on \
+         each other (nomd link 2 related 1); a passing mention needs nothing.\n"
+    );
+    ok(d, &db, &["link", "2", "related", "1"]);
+    let out = ok(d, &db, &["citations", "--limit", "1"]);
+    assert!(out.starts_with("#3 bug/open"), "{out}");
+    assert!(
+        out.contains("2 citation(s) with no link in 1 item(s)"),
+        "{out}"
+    );
+    let out = ok(d, &db, &["citations", "2"]);
+    assert_eq!(out, "(every citation has a link)\n");
+    // Cited both ways: once, under the first item.
+    ok(
+        d,
+        &db,
+        &["add", "Retry docs", "-k", "note", "--body", "See #5."],
+    ); // #4
+    ok(
+        d,
+        &db,
+        &["add", "Retry guide", "-k", "note", "--body", "See #4."],
+    ); // #5
+    let out = ok(d, &db, &["citations"]);
+    assert!(
+        out.contains("#4 note/open: Retry docs\n  cites #5 "),
+        "{out}"
+    );
+    assert!(!out.contains("\n#5 "), "{out}");
+    assert!(
+        out.contains("3 citation(s) with no link in 2 item(s)"),
+        "{out}"
+    );
+}

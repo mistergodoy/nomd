@@ -80,6 +80,22 @@ pub const CLI: &[Entry] = &[
         ],
     },
     Entry {
+        name: "citations",
+        pt: "Os itens cujo texto cita #N sem link, cada um com o que cita: para revisar o que foi escrito antes de a criação apontar; só lista, quem liga é você",
+        examples: &[
+            ex(
+                "nomd citations",
+                "Every citation with no link, item by item.",
+                "Toda citação sem link, item por item.",
+            ),
+            ex(
+                "nomd citations 12",
+                "What #12 cites with no link.",
+                "O que o #12 cita sem link.",
+            ),
+        ],
+    },
+    Entry {
         name: "similar",
         pt: "Os itens vivos do mesmo tipo mais parecidos com um item ou um texto, com a chance de cada um ser a mesma coisa, e os de qualquer tipo com a chance de cada um ter a ver com ele: o que a criação confere",
         examples: &[

@@ -268,6 +268,8 @@ nomd context --prompt "fix the upload retry" # shows what the judge kept and dro
   of 54 right, 9 arguable and 2 wrong. A text that cites `#N` with no
   link (a new item, an edited body, a done summary) gets the link
   suggested too, without a judge: this project had 464 such citations.
+  `nomd citations` lists the ones already written, item by item, to
+  review: it links nothing.
 
 ## Quick start (Claude Code)
 

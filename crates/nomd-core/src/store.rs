@@ -1627,6 +1627,45 @@ impl Store {
         Ok(out)
     }
 
+    /// Every live item whose title, body or resolution cites `#N` with no
+    /// link, with the items it cites ([`Store::unlinked_citations`]), in id
+    /// order: the review of what was written before the creation pointed
+    /// it out (#240). `only`: just that item. Live: not archived, not
+    /// discarded. A pair that cites itself both ways comes once, under the
+    /// first item: one link settles it.
+    pub fn citations_without_links(&self, only: Option<i64>) -> Result<Vec<(Item, Vec<Item>)>> {
+        let ids: Vec<i64> = match only {
+            Some(id) => vec![self.get_item(id)?.id],
+            None => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id FROM items WHERE NOT archived AND status <> 'discarded' ORDER BY id",
+                )?;
+                stmt.query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?
+            }
+        };
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for id in ids {
+            let item = self.get_item(id)?;
+            let text = format!(
+                "{}\n{}\n{}",
+                item.title,
+                item.body.as_deref().unwrap_or(""),
+                item.resolution.as_deref().unwrap_or("")
+            );
+            let cited: Vec<Item> = self
+                .unlinked_citations(id, &text, "")?
+                .into_iter()
+                .filter(|c| seen.insert((id.min(c.id), id.max(c.id))))
+                .collect();
+            if !cited.is_empty() {
+                out.push((item, cited));
+            }
+        }
+        Ok(out)
+    }
+
     fn alike(
         &self,
         kind: Option<Kind>,
