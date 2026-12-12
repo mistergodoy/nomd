@@ -219,6 +219,20 @@ impl Store {
         self.actor.agent = agent;
     }
 
+    /// Runs `f` with what it writes signed by no session nor subagent:
+    /// nomd's upkeep, such as the repairs of `verify --fix` that the start
+    /// of every session runs, is not the work of the conversation that runs
+    /// it (#285). What a session's events say it wrote is what its draft
+    /// and the Stop hook count.
+    pub(crate) fn upkeep<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let session = self.actor.session_id.take();
+        let agent = self.actor.agent.take();
+        let out = f(self);
+        self.actor.session_id = session;
+        self.actor.agent = agent;
+        out
+    }
+
     /// A subagent of the actor's session finished: its claims go (#150),
     /// and the record of its tool calls (#336).
     pub fn end_agent(&mut self, agent_id: &str) -> Result<()> {
@@ -1972,13 +1986,27 @@ impl Writer<'_> {
     }
 
     /// Releases every claim held by `holder`, and by its subagents
-    /// (`holder/…`) when it is a session.
+    /// (`holder/…`) when it is a session: at the end of that session or
+    /// subagent. Signed by no session nor subagent (#285): nomd lets the
+    /// claims go, no conversation worked by it. Signed by whoever ends the
+    /// session (itself at SessionEnd, or the session whose start closes it
+    /// when it died), they counted as that one's writes: an item it changed
+    /// in its draft, and a handoff the Stop hook asked for again.
     pub(crate) fn release_claims(&self, holder: &str) -> Result<()> {
         let claimed: Vec<i64> = self
             .conn
             .prepare("SELECT id FROM items WHERE claimed_by = ?1 OR claimed_by LIKE ?1 || '/%'")?
             .query_map([holder], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
+        let upkeep = Actor {
+            session_id: None,
+            agent: None,
+            ..self.actor.clone()
+        };
+        let w = Writer {
+            conn: self.conn,
+            actor: &upkeep,
+        };
         for item in claimed {
             self.conn.execute(
                 &format!(
@@ -1987,7 +2015,7 @@ impl Writer<'_> {
                 ),
                 [item],
             )?;
-            self.event(
+            w.event(
                 "item",
                 &item.to_string(),
                 "update",

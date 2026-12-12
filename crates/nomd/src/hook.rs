@@ -358,7 +358,8 @@ fn handle(event: Event, db: Option<PathBuf>) -> Result<Option<String>> {
                 store.set_turn_open(false)?;
             }
             // First: it closes dead sessions, whose drafts become handoffs
-            // this start then shows.
+            // this start then shows. What it writes is signed by no session:
+            // not this one's work (#285).
             let notes = maintenance(&mut store, &cwd);
             // The notes go after the context, in the same text, which
             // must stay under Claude Code's limit (#244): the context gets

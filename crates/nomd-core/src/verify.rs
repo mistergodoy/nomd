@@ -41,6 +41,9 @@
 //! ending those sessions (and releasing their claims), releasing claims of
 //! ended sessions, making the branch the base was renamed to the base, and
 //! marking branches the repository shows as merged. The rest is reported.
+//! The repairs are nomd's upkeep, signed by no session (#285): the session
+//! that runs them, at its start or by hand, did not work by them, and they
+//! are not in its draft nor make the Stop hook ask it for a handoff.
 //!
 //! At `SessionStart` the hook takes the daily backup and runs
 //! `verify --quick --fix`; what is left as a warning or error goes into the
@@ -285,6 +288,7 @@ impl Store {
         &mut self,
         repo: &Path,
         fix: bool,
+        current: Option<i64>,
         push: &mut impl FnMut(Severity, &'static str, String, bool),
     ) -> Result<()> {
         let live = git::worktrees(repo);
@@ -324,7 +328,6 @@ impl Store {
             push(Severity::Info, "worktrees", message, fixed);
         }
 
-        let current = self.actor().session_id;
         let open: Vec<(i64, String)> = self
             .connection()
             .prepare(&format!(
@@ -361,8 +364,20 @@ impl Store {
     }
 
     /// Runs every check. `repo` is the worktree to read branches from
-    /// (`None`: branch checks are skipped).
+    /// (`None`: branch checks are skipped). The actor's session is never
+    /// ended by it, and its repairs are signed by no session (#285).
     pub fn verify(&mut self, repo: Option<&Path>, opts: VerifyOptions) -> Result<Vec<Finding>> {
+        let current = self.actor().session_id;
+        self.upkeep(|s| s.checks(repo, opts, current))
+    }
+
+    /// [`Store::verify`], with `current` the session it never ends.
+    fn checks(
+        &mut self,
+        repo: Option<&Path>,
+        opts: VerifyOptions,
+        current: Option<i64>,
+    ) -> Result<Vec<Finding>> {
         let mut out = Vec::new();
         let mut push = |severity, check, message: String, fixed| {
             out.push(Finding {
@@ -543,7 +558,6 @@ impl Store {
         }
 
         // ---- sessions left open
-        let current = self.actor().session_id;
         let open: Vec<i64> = self
             .connection()
             .prepare(&format!(
@@ -662,7 +676,7 @@ impl Store {
 
         // ---- worktrees gone (#192): moved, removed or deleted by hand.
         if let Some(repo) = repo {
-            self.check_worktrees(repo, opts.fix, &mut push)?;
+            self.check_worktrees(repo, opts.fix, current, &mut push)?;
         }
 
         // ---- file references to paths gone (#197): a `git mv` is

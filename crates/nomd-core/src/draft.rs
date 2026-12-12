@@ -50,6 +50,15 @@
 //! follows HEAD wherever the session goes: one that left its branch for
 //! the base would have the base's tip there, which made a branch deleted
 //! unmerged read as merged.
+//!
+//! What the session wrote is what its events say: those signed by it that
+//! are not about sessions. What nomd writes on its own is signed by no
+//! session (#285): the claims released when a session or a subagent ends,
+//! and the repairs of the `verify --fix` the start of each session runs
+//! (closing a dead session, a merge detected, a focus moved). Signed by the
+//! session that ran them, they made one that only answered questions leave
+//! a handoff, and a session resumed with nothing new asked for one again
+//! and lost, in its new draft, the items it still held.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;

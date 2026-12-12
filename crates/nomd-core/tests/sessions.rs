@@ -940,6 +940,143 @@ fn verify_closes_a_dead_session_and_its_draft_becomes_a_handoff() {
     );
 }
 
+/// The last change of item `id`'s claim: (new holder, session that signed
+/// it).
+fn last_claim_event(s: &Store, id: i64) -> (Option<String>, Option<i64>) {
+    let e = s
+        .item_events(id)
+        .unwrap()
+        .into_iter()
+        .rfind(|e| e.field.as_deref() == Some("claimed_by"))
+        .unwrap();
+    (e.new_value, e.session_id)
+}
+
+/// #285: the start of a session ends a dead one and releases the claims
+/// left behind. That is nomd's upkeep, signed by no session: one that then
+/// only answers a question has nothing in its draft, is not asked for a
+/// handoff and leaves none.
+#[test]
+fn the_upkeep_at_a_start_is_not_the_new_sessions_work() {
+    let mut s = store();
+    let dead = s.start_session(Some("claude-dead")).unwrap();
+    let held = s.create_item(NewItem::new(Kind::Task, "held")).unwrap();
+    s.claim(held, &nomd_core::session_holder(dead)).unwrap();
+    let quiet = "strftime('%Y-%m-%dT%H:%M:%SZ','now','-2 days')";
+    s.connection()
+        .execute(
+            &format!(
+                "UPDATE sessions SET activity_at = {quiet}, started_at = {quiet} WHERE id = ?1"
+            ),
+            [dead],
+        )
+        .unwrap();
+    // A claim held by a session that already ended.
+    let gone = s.start_session(Some("claude-gone")).unwrap();
+    s.end_session(None).unwrap();
+    s.set_session(None);
+    let left = s.create_item(NewItem::new(Kind::Task, "left")).unwrap();
+    s.claim(left, &nomd_core::session_holder(gone)).unwrap();
+
+    let new = s.start_session(Some("claude-new")).unwrap();
+    s.note_activity(&Activity {
+        prompt: Some("what does verify check?"),
+        ..Activity::default()
+    })
+    .unwrap();
+    let fix = nomd_core::verify::VerifyOptions {
+        full: false,
+        fix: true,
+    };
+    s.verify(None, fix).unwrap();
+    assert!(s.get_session(dead).unwrap().unwrap().ended_at.is_some());
+    assert_eq!(s.actor().session_id, Some(new), "still the actor's session");
+    for id in [held, left] {
+        assert_eq!(last_claim_event(&s, id), (None, None), "#{id}");
+    }
+
+    let d = s.draft(new).unwrap();
+    assert!(d.changed.is_empty() && d.other_writes == 0, "{d:?}");
+    assert!(!d.did_something());
+    assert!(!s.needs_handoff().unwrap());
+    s.end_session(None).unwrap();
+    assert_eq!(s.get_session(new).unwrap().unwrap().summary, None);
+    // The dead one's draft still names what it held.
+    let h = s.get_session(dead).unwrap().unwrap();
+    assert!(
+        h.next_step.unwrap().contains(&format!("continue #{held}")),
+        "{:?}",
+        h.summary
+    );
+}
+
+/// #285: the end of a session releases its claims after its handoff is
+/// written. Resumed with nothing new, it is not asked for a handoff again,
+/// and ending again keeps the one it had: the draft that names what it
+/// held, or the model's rewrite of it.
+#[test]
+fn a_session_resumed_with_nothing_new_keeps_its_handoff() {
+    let mut s = store();
+    let sid = s.start_session(Some("claude-c")).unwrap();
+    s.note_activity(&Activity {
+        transcript: Some("/tmp/t.jsonl"),
+        ..Activity::default()
+    })
+    .unwrap();
+    let held = s.create_item(NewItem::new(Kind::Task, "held")).unwrap();
+    s.claim(held, &nomd_core::session_holder(sid)).unwrap();
+    s.end_session(None).unwrap();
+    assert_eq!(last_claim_event(&s, held), (None, None));
+    let first = s.get_session(sid).unwrap().unwrap();
+    assert_eq!(first.handoff_source.as_deref(), Some("draft"));
+    let next = first.next_step.unwrap();
+    assert!(next.contains(&format!("continue #{held}")), "{next}");
+
+    s.start_session(Some("claude-c")).unwrap();
+    assert!(!s.needs_handoff().unwrap(), "nothing new since its handoff");
+    s.end_session(None).unwrap();
+    let again = s.get_session(sid).unwrap().unwrap();
+    assert_eq!(again.next_step.as_deref(), Some(next.as_str()));
+
+    // Rewritten by the model: a resume with nothing new leaves it.
+    assert!(s.take_summary_job(sid).unwrap().is_some());
+    assert!(
+        s.set_model_handoff(sid, "Started the task.", "Finish it.")
+            .unwrap()
+    );
+    s.start_session(Some("claude-c")).unwrap();
+    s.end_session(None).unwrap();
+    let model = s.get_session(sid).unwrap().unwrap();
+    assert_eq!(model.handoff_source.as_deref(), Some("model"));
+    assert_eq!(model.next_step.as_deref(), Some("Finish it."));
+    assert!(s.sessions_to_summarize().unwrap().is_empty());
+
+    // The agent's own handoff, recorded while it held a claim: the same.
+    let other = s.start_session(Some("claude-d")).unwrap();
+    let mine = s.create_item(NewItem::new(Kind::Task, "mine")).unwrap();
+    s.claim(mine, &nomd_core::session_holder(other)).unwrap();
+    s.record_session("started it", "finish it").unwrap();
+    s.end_session(None).unwrap();
+    s.start_session(Some("claude-d")).unwrap();
+    assert!(!s.needs_handoff().unwrap());
+}
+
+/// #285: the claims of a subagent released when it stops are not a write
+/// of the session's: a handoff recorded before is still current.
+#[test]
+fn a_subagents_claims_released_when_it_stops_ask_for_no_handoff() {
+    let mut s = store();
+    let sid = s.start_session(Some("claude-s")).unwrap();
+    let id = s.create_item(NewItem::new(Kind::Task, "x")).unwrap();
+    s.claim(id, &nomd_core::conversation_holder(sid, Some("agent-1")))
+        .unwrap();
+    s.record_session("a subagent works on x", "read its report")
+        .unwrap();
+    s.end_agent("agent-1").unwrap();
+    assert_eq!(last_claim_event(&s, id), (None, None));
+    assert!(!s.needs_handoff().unwrap());
+}
+
 /// A session on a side branch takes over only that branch's handoffs: the
 /// base's work goes on there, and its next session must get the handoff
 /// (#149). A session on the base takes over whatever it received. A

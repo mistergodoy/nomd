@@ -247,6 +247,84 @@ fn a_subagent_gets_its_guide_and_its_claims_end_with_it() {
     assert_eq!(s.get_item(1).unwrap().claimed_by, None);
 }
 
+/// #285: the start of a session ends a dead one and releases its claims,
+/// and the end of a session releases its own. Neither is the work of the
+/// session whose hook did it: one that only answered a question is not
+/// asked for a handoff and leaves none, and one resumed with nothing new
+/// is not asked again and keeps the handoff that names what it held.
+#[test]
+fn what_nomd_writes_in_a_sessions_name_is_not_its_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    ok(d, &db, &["init"]);
+    ok(d, &db, &["add", "Parser drops BOM"]);
+    let cwd = d.to_str().unwrap();
+    let input = |session: &str, extra: Value| {
+        let mut v = json!({"session_id": session, "cwd": cwd});
+        v.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        v
+    };
+    let startup = json!({"source": "startup"});
+    let end = json!({"reason": "prompt_input_exit"});
+    let handoff = |session: &str| -> (Option<String>, Option<String>) {
+        let c = rusqlite::Connection::open(&db).unwrap();
+        c.query_row(
+            "SELECT summary, next_step FROM sessions WHERE external_id = ?1",
+            [session],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    };
+
+    // A session takes #1 and dies; two days go by.
+    hook(
+        d,
+        &db,
+        "session-start",
+        input("claude-dead", startup.clone()),
+    );
+    let mut s = Store::open(&db, Actor::default()).unwrap();
+    let dead = s.attach_session("claude-dead").unwrap().unwrap();
+    s.claim(1, &session_holder(dead)).unwrap();
+    s.connection()
+        .execute(
+            "UPDATE sessions SET activity_at = strftime('%Y-%m-%dT%H:%M:%SZ','now','-2 days')
+              WHERE id = ?1",
+            [dead],
+        )
+        .unwrap();
+    drop(s);
+
+    // The next one only asks a question; its start ends the dead one.
+    hook(d, &db, "session-start", input("claude-new", startup));
+    let q = json!({"prompt": "what does verify check?"});
+    hook(d, &db, "prompt", input("claude-new", q));
+    assert_eq!(
+        hook(d, &db, "stop", input("claude-new", json!({}))),
+        Value::Null
+    );
+    hook(d, &db, "session-end", input("claude-new", end.clone()));
+    assert_eq!(handoff("claude-new"), (None, None));
+    let (_, next) = handoff("claude-dead");
+    let next = next.unwrap();
+    assert!(next.contains("continue #1"), "{next}");
+
+    // The dead one is resumed and only answers a question.
+    let resume = json!({"source": "resume"});
+    hook(d, &db, "session-start", input("claude-dead", resume));
+    let q = json!({"prompt": "where were we?"});
+    hook(d, &db, "prompt", input("claude-dead", q));
+    assert_eq!(
+        hook(d, &db, "stop", input("claude-dead", json!({}))),
+        Value::Null
+    );
+    hook(d, &db, "session-end", input("claude-dead", end));
+    assert_eq!(handoff("claude-dead").1.as_deref(), Some(next.as_str()));
+}
+
 /// The PreToolUse hook on nomd's tools records which conversation makes
 /// each call, the main one's too (#146, #254); the end of a subagent, or
 /// of the session, deletes the record of its calls (#336).
