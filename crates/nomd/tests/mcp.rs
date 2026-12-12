@@ -1279,3 +1279,78 @@ fn hints_come_once_per_conversation() {
     assert!(!next.contains("When it is done"), "once: {next}");
     c.close();
 }
+
+/// #256: a command trigger needs the hook on shell commands, which `init
+/// --hooks` adds only once a rule has one (#202). Without it, create_rule
+/// and set_rule_triggers say so, in the CLI's words; with it, or with
+/// words only, nothing is added.
+#[test]
+fn a_command_trigger_without_the_hook_on_shell_commands_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    drop(Store::open(&db, Actor::default()).unwrap());
+    let settings = dir.path().join(".claude").join("settings.local.json");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    // What `init --hooks` writes before any rule has a command trigger.
+    let pre_tool_use = |groups: Value| {
+        std::fs::write(
+            &settings,
+            json!({"hooks": {"PreToolUse": groups}}).to_string(),
+        )
+        .unwrap();
+    };
+    let group = |matcher: &str| {
+        json!({"matcher": matcher,
+               "hooks": [{"type": "command", "command": "nomd hook pre-tool-use"}]})
+    };
+    pre_tool_use(json!([group("mcp__nomd__.*")]));
+    let note = "note: the hook that runs before shell commands is not installed here; \
+                run `nomd init --hooks` to add it";
+
+    let mut c = Client::spawn(&db);
+    c.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "nomd-test", "version": "0"}
+        }),
+    );
+    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    let created = c.ok(
+        "create_rule",
+        json!({"text": "Write the release notes by hand", "when_command": ["git tag*"]}),
+    );
+    assert_eq!(created, format!("created rule R1\n{note}"));
+    let words = c.ok(
+        "create_rule",
+        json!({"text": "Answer in Portuguese", "when": ["resposta"]}),
+    );
+    assert_eq!(words, "created rule R2", "words need no hook");
+    let set = c.ok(
+        "set_rule_triggers",
+        json!({"id": 2, "when": ["resposta"], "when_command": ["gh pr*"]}),
+    );
+    assert_eq!(
+        set,
+        format!("R2 comes with: \"resposta\", `gh pr*`\n{note}")
+    );
+    let none = c.ok("set_rule_triggers", json!({"id": 2}));
+    assert_eq!(none, "R2: no triggers, it comes by search only");
+
+    // `init --hooks` again: the hook on shell commands is there, and the
+    // server sees it without a restart.
+    pre_tool_use(json!([group("mcp__nomd__.*"), group("Bash")]));
+    let created = c.ok(
+        "create_rule",
+        json!({"text": "Bump the version first", "when_command": ["cargo publish*"]}),
+    );
+    assert_eq!(created, "created rule R3");
+    let set = c.ok(
+        "set_rule_triggers",
+        json!({"id": 1, "when_command": ["git tag*", "gh release*"]}),
+    );
+    assert_eq!(set, "R1 comes with: `git tag*`, `gh release*`");
+    c.close();
+}

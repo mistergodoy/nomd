@@ -1478,20 +1478,12 @@ fn rule_triggers(words: &[String], commands: &[String]) -> Vec<nomd_core::RuleTr
 }
 
 /// A command trigger needs the hook on shell commands, which `init
-/// --hooks` installs only for rules that have one (#202).
+/// --hooks` installs only for rules that have one (#202): the note when
+/// it is missing ([`hook::bash_hook_note`]).
 fn bash_hook_note(cwd: &Path, triggers: &[nomd_core::RuleTrigger]) {
-    if !triggers
-        .iter()
-        .any(|t| matches!(t, nomd_core::RuleTrigger::Command(_)))
-    {
-        return;
-    }
     let root = git::info(cwd).map_or_else(|| cwd.to_path_buf(), |g| g.toplevel);
-    if !hook::bash_hook_installed(&root) {
-        println!(
-            "note: the hook that runs before shell commands is not installed here; \
-             run `nomd init --hooks` to add it"
-        );
+    if let Some(note) = hook::bash_hook_note(&root, triggers) {
+        println!("{note}");
     }
 }
 

@@ -58,7 +58,8 @@ pub struct Nomd {
     state: Arc<Mutex<State>>,
     /// The guide, or a pointer to it when the SessionStart hook brings it.
     instructions: &'static str,
-    /// The worktree root: where an archived markdown file goes back.
+    /// The worktree root: where an archived markdown file goes back, and
+    /// whose settings say which nomd hooks are installed.
     root: PathBuf,
 }
 
@@ -186,6 +187,16 @@ impl Nomd {
             )
             .map(|c| c.text)
             .unwrap_or_default()
+    }
+
+    /// `text` with the note the CLI prints when a command trigger needs
+    /// the hook on shell commands and it is not installed in this worktree
+    /// (#256, [`crate::hook::bash_hook_note`]).
+    fn with_hook_note(&self, text: String, triggers: &[nomd_core::RuleTrigger]) -> String {
+        match crate::hook::bash_hook_note(&self.root, triggers) {
+            Some(note) => format!("{text}\n{note}"),
+            None => text,
+        }
     }
 
     /// The one-line hint `piece` (#221), the first time in this
@@ -1192,7 +1203,7 @@ impl Nomd {
         let id = self.with(true, |s| {
             s.create_rule_with(&scope, &p.text, p.always, &triggers)
         })?;
-        Ok(format!("created rule R{id}"))
+        Ok(self.with_hook_note(format!("created rule R{id}"), &triggers))
     }
 
     #[tool(
@@ -1201,12 +1212,13 @@ impl Nomd {
     fn set_rule_triggers(&self, Parameters(p): Parameters<SetRuleTriggers>) -> ToolResult {
         let triggers = rule_triggers(&p.when, &p.when_command);
         self.with(true, |s| s.set_rule_triggers(p.id, &triggers))?;
-        Ok(if triggers.is_empty() {
+        let text = if triggers.is_empty() {
             format!("R{}: no triggers, it comes by search only", p.id)
         } else {
             let list: Vec<String> = triggers.iter().map(ToString::to_string).collect();
             format!("R{} comes with: {}", p.id, list.join(", "))
-        })
+        };
+        Ok(self.with_hook_note(text, &triggers))
     }
 
     #[tool(

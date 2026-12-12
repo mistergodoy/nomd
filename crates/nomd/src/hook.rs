@@ -682,6 +682,22 @@ pub fn bash_hook_installed(root: &Path) -> bool {
     hook_installed(root, Event::PreToolUse, Some(BASH))
 }
 
+/// The note that goes with a rule's new triggers when one of them is a
+/// shell command and the hook on shell commands is not installed for the
+/// worktree at `root`: `init --hooks` adds that hook only once a rule has
+/// a command trigger (#202), so in the usual order (hooks first, rule
+/// later) the trigger would never fire. The CLI prints it and the MCP
+/// tools add it to their answer, in the same words (#256, #62).
+pub fn bash_hook_note(root: &Path, triggers: &[nomd_core::RuleTrigger]) -> Option<&'static str> {
+    let command = triggers
+        .iter()
+        .any(|t| matches!(t, nomd_core::RuleTrigger::Command(_)));
+    (command && !bash_hook_installed(root)).then_some(
+        "note: the hook that runs before shell commands is not installed here; \
+         run `nomd init --hooks` to add it",
+    )
+}
+
 fn hook_installed(root: &Path, event: Event, matcher: Option<&str>) -> bool {
     let command = format!("nomd hook {}", event.arg());
     let home = std::env::var_os("USERPROFILE")
