@@ -596,9 +596,36 @@ fn check_alias(raw: &str, own: &str, all: &[Known]) -> Result<String> {
 /// refusal naming the nearest topics. Another spelling of the same name
 /// (plural, accents) is the topic.
 pub(crate) fn resolve_tag(conn: &Connection, raw: &str) -> Result<String> {
+    resolve(conn, raw, false)
+}
+
+/// The tag a filter by topic looks for: the one rule of `ls`, `search`,
+/// `todo` and the web (#259). As [`resolve_tag`], with one addition: a tag
+/// stored outside the topics (from before them, which `verify` reports) is
+/// found as written, ahead of another spelling of a topic. Any other
+/// unknown word is refused naming the nearest topics, not taken for a tag
+/// no item has: an empty list would read as "nothing about it".
+pub(crate) fn resolve_filter(conn: &Connection, raw: &str) -> Result<String> {
+    resolve(conn, raw, true)
+}
+
+fn resolve(conn: &Connection, raw: &str, stored: bool) -> Result<String> {
     let s = slug(raw);
     if let Some(t) = lookup(conn, &s)? {
         return Ok(t);
+    }
+    if stored {
+        let found: Option<String> = conn
+            .query_row(
+                "SELECT name FROM tags WHERE name IN (?1, ?2)
+                  ORDER BY name = ?1 DESC LIMIT 1",
+                [raw.trim(), s.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(t) = found {
+            return Ok(t);
+        }
     }
     let all = known(conn)?;
     if let Some(k) = all

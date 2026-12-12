@@ -656,39 +656,94 @@ fn filters_take_several_topics_any_or_all() {
     let c = item(&mut s, "hook de parada", &["hooks"]);
     item(&mut s, "sem assunto", &[]);
 
-    let ids = |s: &Store, tags: &[&str], all_tags: bool| {
+    let listed = |s: &Store, tags: &[&str], all_tags: bool| {
         s.list_items(&ItemFilter {
             tags: tags.iter().map(|t| t.to_string()).collect(),
             all_tags,
             ..Default::default()
         })
-        .unwrap()
-        .iter()
-        .map(|i| i.id)
-        .collect::<Vec<_>>()
+        .map(|v| v.iter().map(|i| i.id).collect::<Vec<_>>())
     };
+    let ids = |s: &Store, tags: &[&str], all_tags: bool| listed(s, tags, all_tags).unwrap();
     let mut any = ids(&s, &["pesquisa", "hooks"], false);
     any.sort();
     assert_eq!(any, [a, b, c], "an alias finds its topic");
     assert_eq!(ids(&s, &["pesquisa", "hooks"], true), [b]);
-    let mut same = ids(&s, &["busca", "Pesquisa"], true);
+    let mut same = ids(&s, &["busca", "Pesquisa", "Buscas"], true);
     same.sort();
-    assert_eq!(same, [a, b], "two spellings of one topic count once");
-    assert!(ids(&s, &["busca", "nada"], true).is_empty());
+    assert_eq!(same, [a, b], "three spellings of one topic count once");
+    let m = refused(listed(&s, &["busca", "nada"], true));
+    assert!(m.contains("'nada' is not a topic"), "{m}");
 
-    let hits = |tags: &[&str], all: bool| {
+    let found = |tags: &[&str], all: bool| {
         let tags: Vec<String> = tags.iter().map(|t| t.to_string()).collect();
-        let mut v = s
-            .search_tagged("busca", &tags, all, 10)
-            .unwrap()
-            .iter()
-            .map(|h| h.item.id)
-            .collect::<Vec<_>>();
-        v.sort();
-        v
+        s.search_tagged("busca", &tags, all, 10).map(|v| {
+            let mut v = v.iter().map(|h| h.item.id).collect::<Vec<_>>();
+            v.sort();
+            v
+        })
     };
+    let hits = |tags: &[&str], all: bool| found(tags, all).unwrap();
     assert_eq!(hits(&[], false), [a, b]);
     assert_eq!(hits(&["hooks"], false), [b]);
     assert_eq!(hits(&["busca", "hooks"], true), [b]);
-    assert!(hits(&["nada"], false).is_empty());
+    assert!(refused(found(&["nada"], false)).contains("'nada' is not a topic"));
+}
+
+/// `ls`, `search` and `todo` read a tag filter by one rule, the one that
+/// tags (#259): another spelling of a topic's name is the topic, a tag
+/// from before topics is found as written, and any other word is refused
+/// naming the nearest topics, not answered with an empty list.
+#[test]
+fn every_filter_reads_a_tag_as_tagging_does() {
+    let mut s = seeded();
+    let mut n = NewItem::new(Kind::Task, "busca por prefixo");
+    n.tags = vec!["busca".into()];
+    let a = s.create_item(n).unwrap();
+    let b = s
+        .create_item(NewItem::new(Kind::Task, "busca antiga"))
+        .unwrap();
+    s.connection()
+        .execute(
+            "INSERT INTO tags(item_id, name) VALUES (?1, 'decisao')",
+            [b],
+        )
+        .unwrap();
+
+    let ls = |s: &Store, tag: &str| {
+        s.list_items(&ItemFilter {
+            tags: vec![tag.into()],
+            ..Default::default()
+        })
+        .map(|v| v.iter().map(|i| i.id).collect::<Vec<_>>())
+    };
+    let search = |s: &Store, tag: &str| {
+        s.search_tagged("busca", &[tag.into()], false, 10)
+            .map(|v| v.iter().map(|h| h.item.id).collect::<Vec<_>>())
+    };
+    let todo = |s: &Store, tag: &str| {
+        s.todo_view(&[tag.into()], false, false)
+            .map(|v| v.items.iter().map(|i| i.id).collect::<Vec<_>>())
+    };
+    type Filter<'a> = &'a dyn Fn(&Store, &str) -> Result<Vec<i64>, Error>;
+    let filters: [(&str, Filter); 3] = [("ls", &ls), ("search", &search), ("todo", &todo)];
+    for (what, filter) in filters {
+        assert_eq!(
+            filter(&s, "Buscas").unwrap(),
+            [a],
+            "{what}: plural of busca"
+        );
+        assert_eq!(
+            filter(&s, "decisao").unwrap(),
+            [b],
+            "{what}: tag from before topics"
+        );
+        let m = refused(filter(&s, "hoks"));
+        assert!(m.contains("Did you mean 'hooks'"), "{what}: {m}");
+        let m = refused(filter(&s, "deploy"));
+        assert!(
+            m.contains("not a topic") && m.contains("list_topics"),
+            "{what}: {m}"
+        );
+    }
 }

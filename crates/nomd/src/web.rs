@@ -28,10 +28,10 @@
 //!
 //! The menu has Start, Rules, Handoff, Sessions, Items, Topics and Docs; TODO and the
 //! kinds show as tabs under it on the item pages. Filters of `/items`:
-//! text (the search, by relevance), kind, status, priority, topic (an
-//! alias finds it), origin branch, closed, archived and order. They are
-//! applied in Rust over the core's list. `#N` in any text links to the
-//! item.
+//! text (the search, by relevance), kind, status, priority, topic (read
+//! as `ls` reads it: an alias or another spelling finds it), origin branch,
+//! closed, archived and order. They are applied in Rust over the core's
+//! list. `#N` in any text links to the item.
 //!
 //! **Read-only for real**: the database is opened with
 //! `SQLITE_OPEN_READ_ONLY`, so the page does not migrate or reindex (it
@@ -873,14 +873,16 @@ fn items(store: &Store, q: &Query) -> Res {
     let f = ItemQuery::from(q);
     let tags = store.tags_by_item()?;
     let (_, topics) = store.list_topics()?;
-    // A topic's alias, or another spelling of its name, finds the topic.
-    let tag = f.tag.as_deref().map(|t| {
-        let slug = nomd_core::topics::slug(t);
-        topics
-            .iter()
-            .find(|tp| tp.name == slug || tp.aliases.contains(&slug))
-            .map_or_else(|| t.to_owned(), |tp| tp.name.clone())
-    });
+    // The filter of ls and search (#259): a topic's alias, or another
+    // spelling of its name, finds the topic. A word that is neither a topic
+    // nor a stored tag (typed in the address) stays as written and finds
+    // nothing: the page's menu shows the topics there are.
+    let tag = match f.tag.as_deref().map(|t| (t, store.filter_tag(t))) {
+        None => None,
+        Some((_, Ok(name))) => Some(name),
+        Some((t, Err(Error::Invalid(_)))) => Some(t.to_owned()),
+        Some((_, Err(e))) => return Err(e),
+    };
 
     let mut found: Vec<Item> = match &f.text {
         Some(text) => store
@@ -3084,8 +3086,12 @@ mod tests {
         assert_eq!(ids(&get(&s, "/items?status=discarded")), vec![3]);
         assert_eq!(ids(&get(&s, "/items?p=1")), vec![1]);
         assert_eq!(ids(&get(&s, "/items?tag=parser")), vec![1]);
-        // An alias finds its topic.
+        // An alias, or another spelling of the name, finds its topic (#259).
         assert_eq!(ids(&get(&s, "/items?tag=parsing")), vec![1]);
+        assert_eq!(ids(&get(&s, "/items?tag=Parsers")), vec![1]);
+        // A word that is no topic finds nothing, and the page still shows.
+        let p = get(&s, "/items?tag=nope");
+        assert_eq!((p.status, ids(&p)), (200, Vec::<i64>::new()));
         assert_eq!(ids(&get(&s, "/items?branch=main")), vec![1, 2]);
         assert_eq!(ids(&get(&s, "/items?branch=feat")), Vec::<i64>::new());
         assert_eq!(ids(&get(&s, "/items?sort=id&closed=1")), vec![1, 2, 3]);

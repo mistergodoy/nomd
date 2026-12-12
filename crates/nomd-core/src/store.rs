@@ -1231,15 +1231,12 @@ impl Store {
 
     /// SQL condition on item `i` for a tag filter, its values appended to
     /// `values`: tagged with any of `tags`, or with every one of them if `all`.
-    /// An alias finds its topic, and an unknown word stays as written (a tag
-    /// from before topics); two spellings of one topic count once.
+    /// Each tag as [`Store::filter_tag`] reads it (an unknown word is
+    /// refused); two spellings of one topic count once.
     fn tag_clause(&self, tags: &[String], all: bool, values: &mut Vec<Value>) -> Result<String> {
         let mut names = std::collections::BTreeSet::new();
         for tag in tags {
-            let slug = crate::topics::slug(tag);
-            names.insert(
-                crate::topics::lookup(&self.conn, &slug)?.unwrap_or_else(|| tag.trim().to_owned()),
-            );
+            names.insert(self.filter_tag(tag)?);
         }
         let wanted = names.len();
         let first = values.len() + 1;
@@ -1282,15 +1279,24 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// `items` with any of the topics `tags` (every one with `all`), names
-    /// or aliases. No tags: all of them.
+    /// The tag a filter by `raw` looks for, the same in `ls`, `search`,
+    /// `todo` and the web (#259): the topic of a name, alias or another
+    /// spelling of a name (plural, accents), or a tag stored outside the
+    /// topics (from before them) as written. Any other word is refused,
+    /// naming the nearest topics.
+    pub fn filter_tag(&self, raw: &str) -> Result<String> {
+        crate::topics::resolve_filter(&self.conn, raw)
+    }
+
+    /// `items` with any of the topics `tags` (every one with `all`), each
+    /// as [`Store::filter_tag`] reads it. No tags: all of them.
     pub fn with_topics(&self, items: Vec<Item>, tags: &[String], all: bool) -> Result<Vec<Item>> {
         if tags.is_empty() {
             return Ok(items);
         }
         let want: Vec<String> = tags
             .iter()
-            .map(|t| crate::topics::resolve_tag(&self.conn, t))
+            .map(|t| self.filter_tag(t))
             .collect::<Result<_>>()?;
         let by_item = self.tags_by_item()?;
         Ok(items
