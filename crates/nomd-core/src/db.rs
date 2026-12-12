@@ -54,18 +54,9 @@ pub fn schema_version() -> i64 {
 /// Opens (creating if needed) the database file, brings its schema up to
 /// date and reindexes the search columns if the normalization changed.
 /// A database that already has data is backed up before a migration
-/// changes it (`backups/pre-v<N>-<time>.db`).
+/// changes it (`backups/pre-v<N>-<time>.db`, see [`migrate`]).
 pub fn open(path: &Path) -> Result<Connection> {
-    let conn = Connection::open(path)?;
-    let found = user_version(&conn)?;
-    if found > 0 && found < schema_version() {
-        backup(
-            &conn,
-            &format!("pre-v{}", schema_version()),
-            PRE_MIGRATION_KEEP,
-        )?;
-    }
-    prepare(conn)
+    prepare(Connection::open(path)?)
 }
 
 /// Opens an existing database read-only (`SQLITE_OPEN_READ_ONLY`): no
@@ -154,18 +145,91 @@ pub fn check_version(conn: &Connection) -> Result<()> {
 
 /// Applies pending migrations, each in its own transaction.
 /// Refuses a database written by a newer binary.
+///
+/// Each step takes the write lock (`BEGIN IMMEDIATE`), reads the version
+/// again under it and applies only the migration of that version (#243).
+/// Another process may be migrating the same database: the MCP server and
+/// the SessionStart hook open it together at the start of a session. With
+/// the version read once, before the steps, both applied every migration:
+/// the second failed on one that does not run twice (`duplicate column
+/// name`), or wrote an older version over the newer schema, and no nomd
+/// opened the database again. The first read takes no lock: an
+/// up-to-date database, the common case, opens without the write lock.
+///
+/// The first step a connection applies backs the database up first
+/// (`pre_migration_backup`), under the same lock.
 pub fn migrate(conn: &mut Connection) -> Result<()> {
-    let found = user_version(conn)?;
     let supported = schema_version();
+    let mut found = user_version(conn)?;
+    let mut backed_up = false;
+    while found < supported {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        found = user_version(&tx)?;
+        if found >= supported {
+            // Another connection finished it meanwhile.
+            break;
+        }
+        let Some(sql) = usize::try_from(found).ok().map(|i| MIGRATIONS[i]) else {
+            return Err(Error::invalid(format!(
+                "database schema version {found} is not one nomd writes"
+            )));
+        };
+        if !backed_up {
+            pre_migration_backup(&tx, found)?;
+            backed_up = true;
+        }
+        tx.execute_batch(sql)?;
+        found += 1;
+        tx.pragma_update(None, "user_version", found)?;
+        tx.commit()?;
+    }
     if found > supported {
         return Err(Error::SchemaTooNew { found, supported });
     }
-    for (i, sql) in MIGRATIONS.iter().enumerate().skip(found as usize) {
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute_batch(sql)?;
-        tx.pragma_update(None, "user_version", (i + 1) as i64)?;
-        tx.commit()?;
+    Ok(())
+}
+
+/// Backs the database up before `conn` migrates it from version `found`
+/// (`backups/pre-v<N>-<time>.db`, `N` this binary's version). Runs under
+/// the migration's write lock, from a second connection: `VACUUM INTO`
+/// does not run inside a transaction, and the lock lets readers through,
+/// so the copy is the state the migration starts from, taken once even
+/// when two processes migrate together.
+///
+/// Nothing to copy in memory or in a new database (version 0). Skipped
+/// too when the newest `pre-v<N>` copy holds an older schema than the
+/// database: a migration from that version stopped midway (a step failed,
+/// and every open tries again), and that copy is the one the older binary
+/// opens. A copy per failed attempt would push it out of the rotation.
+fn pre_migration_backup(conn: &Connection, found: i64) -> Result<()> {
+    use rusqlite::OpenFlags;
+    let (Some(dir), Some(path)) = (backup_dir(conn), conn.path()) else {
+        return Ok(());
+    };
+    if found == 0 {
+        return Ok(());
     }
+    let prefix = format!("pre-v{}", schema_version());
+    let midway = backups(&dir, &prefix)?
+        .first()
+        .and_then(|copy| {
+            let copy = Connection::open_with_flags(
+                copy,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .ok()?;
+            user_version(&copy).ok()
+        })
+        .is_some_and(|copied| copied < found);
+    if midway {
+        return Ok(());
+    }
+    let reader = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    reader.busy_timeout(Duration::from_secs(5))?;
+    backup(&reader, &prefix, PRE_MIGRATION_KEEP)?;
     Ok(())
 }
 
