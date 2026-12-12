@@ -493,6 +493,86 @@ fn discard_puts_back_work_in_progress_without_a_holder() {
     );
 }
 
+/// #270: a discard run from a worktree of another branch (verify asks at
+/// the start of any session) writes its undo on `discard:<name>`, not on
+/// that branch: it is not that branch's pending work, so discarding it
+/// later does not undo the first discard.
+#[test]
+fn a_discard_run_from_another_branch_is_not_that_branchs_work() {
+    let mut s = store();
+    on(&mut s, "feat-a");
+    let y = task(&mut s, Kind::Task, "Work of feat-a");
+    on(&mut s, "feat-c");
+    let c = task(&mut s, Kind::Task, "Work of feat-c");
+    let events_of = |s: &Store, b: &str| {
+        s.list_branches()
+            .unwrap()
+            .into_iter()
+            .find(|i| i.name == b)
+            .unwrap()
+            .events
+    };
+    let before = events_of(&s, "feat-c");
+
+    let done = s.discard_branch("feat-a").unwrap();
+    assert!(done.conflicts.is_empty(), "{:?}", done.conflicts);
+    let item = s.get_item(y).unwrap();
+    assert_eq!(item.status, Status::Discarded);
+    assert!(item.pending_on.is_empty(), "{:?}", item.pending_on);
+    assert_eq!(events_of(&s, "feat-c"), before, "nothing written on feat-c");
+    let last = s.item_events(y).unwrap().pop().unwrap();
+    assert_eq!(last.branch.as_deref(), Some("discard:feat-a"));
+
+    let plan = s.discard_plan("feat-c").unwrap();
+    assert!(plan.restore.is_empty(), "{:?}", plan.restore);
+    assert_eq!(plan.discard.iter().map(|i| i.id).collect::<Vec<_>>(), [c]);
+    s.discard_branch("feat-c").unwrap();
+    assert_eq!(
+        s.get_item(y).unwrap().status,
+        Status::Discarded,
+        "the first discard stands"
+    );
+}
+
+/// #270: what one discard put back is no change elsewhere for the next.
+/// Two branches changed the same field one after the other: discarding the
+/// later puts back the earlier one's value, and discarding the earlier one
+/// then puts back the value from before both, with no conflict. An item
+/// created on a branch and touched by another one discarded before is
+/// discarded with it.
+#[test]
+fn an_undone_change_is_not_a_change_elsewhere_for_the_next_discard() {
+    let mut s = store();
+    let x = task(&mut s, Kind::Task, "Shared");
+    let priority = |s: &mut Store, id, p| {
+        s.update_item(
+            id,
+            ItemPatch {
+                priority: Some(p),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    };
+    on(&mut s, "feat-a");
+    priority(&mut s, x, 1);
+    let z = task(&mut s, Kind::Task, "Made on feat-a");
+    on(&mut s, "feat-b");
+    priority(&mut s, x, 0);
+    s.set_status(z, Status::InProgress, None).unwrap();
+
+    on(&mut s, "main");
+    let done = s.discard_branch("feat-b").unwrap();
+    assert!(done.conflicts.is_empty(), "{:?}", done.conflicts);
+    assert_eq!(s.get_item(x).unwrap().priority, 1, "feat-a's value");
+    assert_eq!(s.get_item(z).unwrap().status, Status::Open);
+
+    let done = s.discard_branch("feat-a").unwrap();
+    assert!(done.conflicts.is_empty(), "{:?}", done.conflicts);
+    assert_eq!(s.get_item(x).unwrap().priority, 2, "before both");
+    assert_eq!(s.get_item(z).unwrap().status, Status::Discarded);
+}
+
 /// #269: the base changed by another process (the start of a session's
 /// verify, `nomd branch base`) counts at the next write of a store opened
 /// before: the MCP server lives for the whole session, and it would go on

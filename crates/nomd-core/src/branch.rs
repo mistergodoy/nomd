@@ -39,6 +39,15 @@
 //! Reverting never deletes: the undo writes its own events, and the
 //! branch's events get `reverted_at`.
 //!
+//! The undo's events, and the one that marks the branch discarded, are
+//! written on `discard:<name>` ([`DISCARD`]), a name git refuses for a
+//! branch, not on the branch of whoever runs the command (#270). Run from a
+//! worktree of another branch, they would be that branch's pending work,
+//! and discarding it later would undo the undo. Nor do they count as a
+//! change elsewhere when another branch is discarded: with the events they
+//! undo marked reverted, they leave each field as it was before those, so
+//! a second branch that changed the same field is not a conflict.
+//!
 //! # How a discard is applied
 //!
 //! - **Flow fields** (`status`, `blocked_reason`, `claimed_by`, `archived`)
@@ -48,7 +57,8 @@
 //!   go back only on non-permanent `task`/`debt` items.
 //! - The restored value is the `old_value` of the branch's first event on
 //!   that field. Conflict: an event from elsewhere on the same field after
-//!   it, or a current value different from the last one the branch wrote.
+//!   it (not a reverted one, nor another discard's undo), or a current
+//!   value different from the last one the branch wrote.
 //!   An item created on the branch and changed outside it is a conflict
 //!   too, and is not discarded.
 //! - An item's restored fields go in one `UPDATE`, with `closed_at`,
@@ -160,7 +170,12 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::model::{Item, Kind, LinkKind, Status};
 use crate::search::search_text;
 use crate::store::{NOW, Writer, blocks_cycle, check_reparent, get_item};
-use crate::{Error, Result, Store, git};
+use crate::{Actor, Error, Result, Store, git};
+
+/// Prefix of the name a discard's own writes are recorded on:
+/// `discard:<branch>` (#270, see the module docs). Git refuses a `:` in a
+/// branch name (`git check-ref-format`), so no branch's writes take it.
+pub const DISCARD: &str = "discard:";
 
 /// A non-base branch known to the database.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -320,7 +335,9 @@ fn link_exists(conn: &Connection, l: &LinkChange) -> Result<bool> {
 }
 
 /// Is there an unreverted event on the same target (and field) after
-/// `after`, written somewhere other than `branch`?
+/// `after`, written somewhere other than `branch`? Another discard's undo
+/// does not count (#270): the events it undid are reverted, and with them
+/// it leaves the field as it was.
 fn touched_elsewhere(
     conn: &Connection,
     branch: &str,
@@ -334,8 +351,16 @@ fn touched_elsewhere(
                          WHERE target_type = ?1 AND target_id = ?2
                            AND (?3 IS NULL OR field IS ?3)
                            AND id > ?4 AND reverted_at IS NULL
-                           AND branch IS NOT ?5)",
-        params![target_type, target_id, field, after, branch],
+                           AND branch IS NOT ?5
+                           AND coalesce(branch, '') NOT GLOB ?6)",
+        params![
+            target_type,
+            target_id,
+            field,
+            after,
+            branch,
+            format!("{DISCARD}*")
+        ],
         |r| r.get(0),
     )?)
 }
@@ -833,6 +858,16 @@ impl Store {
     pub fn discard_branch(&mut self, name: &str) -> Result<DiscardPlan> {
         self.active_branch(name)?;
         self.write_with(false, |w| {
+            // Its writes go on `discard:<name>`, not on the branch of
+            // whoever runs it (#270, module docs).
+            let undo = Actor {
+                branch: Some(format!("{DISCARD}{name}")),
+                ..w.actor.clone()
+            };
+            let w = &Writer {
+                conn: w.conn,
+                actor: &undo,
+            };
             let mut p = plan(w.conn, name)?;
             let mut failed: BTreeSet<i64> = BTreeSet::new();
 
