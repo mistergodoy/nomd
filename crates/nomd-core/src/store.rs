@@ -580,12 +580,7 @@ impl Store {
                 && parent != cur.parent_id
             {
                 if let Some(p) = parent {
-                    get_item(w.conn, p)?;
-                    if parent_cycle(w.conn, id, p)? {
-                        return Err(Error::invalid(format!(
-                            "item {p} is {id} or a descendant of it: parent cycle"
-                        )));
-                    }
+                    check_reparent(w.conn, id, p)?;
                 }
                 let (old, new) = (
                     cur.parent_id.map(|x| x.to_string()),
@@ -2245,10 +2240,15 @@ pub(crate) fn blocks_cycle(conn: &Connection, src: i64, dst: i64) -> Result<bool
     )?)
 }
 
-/// Would making `parent` the parent of `id` close a cycle? True when `id`
-/// is `parent` or one of its ancestors.
-fn parent_cycle(conn: &Connection, id: i64, parent: i64) -> Result<bool> {
-    Ok(conn.query_row(
+/// Can the existing item `id` move under `parent`? The parent must exist
+/// and must not close a cycle: `id` is neither `parent` nor one of its
+/// ancestors. (SQLite does not allow `WITH` inside triggers, so this check
+/// lives here.) Shared by `update_item` and the restore of a discard
+/// (#268), which puts back an earlier parent that a change elsewhere may
+/// have turned into a cycle. A new item's parent is `check_parent`.
+pub(crate) fn check_reparent(conn: &Connection, id: i64, parent: i64) -> Result<()> {
+    get_item(conn, parent)?;
+    let cycle: bool = conn.query_row(
         "WITH RECURSIVE up(id) AS (
              SELECT ?1
              UNION
@@ -2257,7 +2257,13 @@ fn parent_cycle(conn: &Connection, id: i64, parent: i64) -> Result<bool> {
          SELECT EXISTS (SELECT 1 FROM up WHERE id = ?2)",
         params![parent, id],
         |r| r.get(0),
-    )?)
+    )?;
+    if cycle {
+        return Err(Error::invalid(format!(
+            "item {parent} is {id} or a descendant of it: parent cycle"
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn link_id(src: i64, kind: LinkKind, dst: i64) -> String {

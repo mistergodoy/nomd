@@ -53,8 +53,10 @@
 //!   too, and is not discarded.
 //! - An item's restored fields go in one `UPDATE`, with `closed_at`,
 //!   `claimed_at` and the search columns recomputed. Each item, link and
-//!   discard runs in a savepoint: what fails (a trigger, a cycle) becomes a
-//!   conflict and the rest goes on.
+//!   discard runs in a savepoint: what fails (a trigger, a cycle in
+//!   `blocks` or in the parents) becomes a conflict and the rest goes on.
+//!   The parent put back is checked as `update_item` checks it: a change
+//!   on another item, elsewhere, may have made it a child of this one.
 //! - Items are discarded in decreasing id order (children before parents).
 //! - `nomd branch discard <name>` only shows the plan; `--yes` applies it.
 //!
@@ -143,7 +145,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::model::{Item, Kind, LinkKind, Status};
 use crate::search::search_text;
-use crate::store::{NOW, Writer, blocks_cycle, get_item};
+use crate::store::{NOW, Writer, blocks_cycle, check_reparent, get_item};
 use crate::{Error, Result, Store, git};
 
 /// A non-base branch known to the database.
@@ -519,10 +521,12 @@ fn restore_item(w: &Writer<'_>, id: i64, changes: &[&FieldChange]) -> Result<()>
             _ => return Err(bad()),
         }
     }
+    // The parent put back closes a cycle if a change elsewhere, on another
+    // item, has made it a child of this one since (#268).
     if let Some(parent) = next.parent_id
         && next.parent_id != cur.parent_id
     {
-        get_item(w.conn, parent)?;
+        check_reparent(w.conn, id, parent)?;
     }
     let closed_at = match (cur.status.is_closed(), next.status.is_closed()) {
         (true, true) => "closed_at",

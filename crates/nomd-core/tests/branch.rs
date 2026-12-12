@@ -177,6 +177,45 @@ fn a_field_changed_elsewhere_is_a_conflict_not_overwritten() {
     assert_eq!(a.status, Status::Open, "the rest is reverted");
 }
 
+/// #268: the parent put back is checked for a cycle, as `update_item`
+/// checks it. The change that makes it one is on another item, so the
+/// field's own history shows no conflict.
+#[test]
+fn a_parent_put_back_that_closes_a_cycle_is_a_conflict() {
+    let mut s = store();
+    let parent = task(&mut s, Kind::Task, "Parent");
+    let mut c = NewItem::new(Kind::Task, "Child");
+    c.parent_id = Some(parent);
+    let child = s.create_item(c).unwrap();
+    let set_parent = |s: &mut Store, id, p| {
+        s.update_item(
+            id,
+            ItemPatch {
+                parent_id: Some(p),
+                ..Default::default()
+            },
+        )
+    };
+
+    on(&mut s, "feat");
+    set_parent(&mut s, child, None).unwrap();
+
+    on(&mut s, "main");
+    // No cycle now: the child has no parent.
+    set_parent(&mut s, parent, Some(child)).unwrap();
+
+    let done = s.discard_branch("feat").unwrap();
+    assert_eq!(done.conflicts.len(), 1, "{:?}", done.conflicts);
+    assert!(
+        done.conflicts[0].contains(&format!("#{child}"))
+            && done.conflicts[0].contains("parent cycle"),
+        "{:?}",
+        done.conflicts
+    );
+    assert_eq!(s.get_item(child).unwrap().parent_id, None, "not put back");
+    assert_eq!(s.get_item(parent).unwrap().parent_id, Some(child));
+}
+
 #[test]
 fn merge_keeps_everything() {
     let mut s = store();
