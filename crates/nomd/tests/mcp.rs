@@ -1361,9 +1361,9 @@ fn hints_come_once_per_conversation() {
 }
 
 /// #256: a command trigger needs the hook on shell commands, which `init
-/// --hooks` adds only once a rule has one (#202). Without it, create_rule
-/// and set_rule_triggers say so, in the CLI's words; with it, or with
-/// words only, nothing is added.
+/// --hooks` adds only once a rule has one (#202). Without it (or with it
+/// on Bash only, #264), create_rule and set_rule_triggers say so, in the
+/// CLI's words; with it, or with words only, nothing is added.
 #[test]
 fn a_command_trigger_without_the_hook_on_shell_commands_says_so() {
     let dir = tempfile::tempdir().unwrap();
@@ -1419,9 +1419,23 @@ fn a_command_trigger_without_the_hook_on_shell_commands_says_so() {
     let none = c.ok("set_rule_triggers", json!({"id": 2}));
     assert_eq!(none, "R2: no triggers, it comes by search only");
 
-    // `init --hooks` again: the hook on shell commands is there, and the
-    // server sees it without a restart.
+    // An install from before #264, on Bash only: a command run with
+    // PowerShell would pass without its rules, so the note stays.
     pre_tool_use(json!([group("mcp__nomd__.*"), group("Bash")]));
+    let set = c.ok(
+        "set_rule_triggers",
+        json!({"id": 2, "when_command": ["gh pr*"]}),
+    );
+    assert_eq!(set, format!("R2 comes with: `gh pr*`\n{note}"));
+
+    // `init --hooks` again: the hook on shell commands is there, for every
+    // tool that runs one, and the server sees it without a restart.
+    pre_tool_use(json!([
+        group("mcp__nomd__.*"),
+        group("Bash"),
+        group("PowerShell"),
+        group("Monitor")
+    ]));
     let created = c.ok(
         "create_rule",
         json!({"text": "Bump the version first", "when_command": ["cargo publish*"]}),

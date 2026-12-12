@@ -1166,8 +1166,10 @@ fn hooks_without_a_database_do_not_block() {
 }
 
 /// #202: a rule with a command trigger comes before the agent runs the
-/// command (PreToolUse on Bash), once per conversation; `init --hooks`
-/// adds the hook on shell commands only once a rule needs it.
+/// command (PreToolUse on shell commands), once per conversation; `init
+/// --hooks` adds the hook on shell commands only once a rule needs it.
+/// #264: for every tool that runs one (Bash, PowerShell, Monitor), and an
+/// install with only `Bash` gets the others.
 #[test]
 fn a_command_brings_its_rule_before_it_runs() {
     let dir = tempfile::tempdir().unwrap();
@@ -1198,16 +1200,45 @@ fn a_command_brings_its_rule_before_it_runs() {
     );
     assert!(out.contains("nomd init --hooks"), "{out}");
     assert!(ok(d, &db, &["rule", "ls"]).contains("comes with: \"release\", `git tag*`"));
+    let shell_groups = || -> Vec<Value> {
+        let groups = read()["hooks"]["PreToolUse"].as_array().unwrap().clone();
+        for g in &groups {
+            assert_eq!(g["hooks"][0]["command"], json!("nomd hook pre-tool-use"));
+        }
+        groups
+            .into_iter()
+            .skip(1)
+            .map(|g| g["matcher"].clone())
+            .collect()
+    };
+    let all = vec![json!("Bash"), json!("PowerShell"), json!("Monitor")];
     ok(d, &db, &["init", "--hooks"]);
-    let groups = read()["hooks"]["PreToolUse"].as_array().unwrap().clone();
-    assert_eq!(groups.len(), 2, "{groups:?}");
-    assert_eq!(groups[1]["matcher"], json!("Bash"));
-    assert_eq!(
-        groups[1]["hooks"][0]["command"],
-        json!("nomd hook pre-tool-use")
-    );
+    assert_eq!(shell_groups(), all);
     ok(d, &db, &["init", "--hooks"]);
-    assert_eq!(read()["hooks"]["PreToolUse"].as_array().unwrap().len(), 2);
+    assert_eq!(shell_groups(), all);
+    // Installed: a new command trigger needs nothing more.
+    let when = |more: &[&str]| {
+        let args = [
+            "rule", "when", "1", "--word", "release", "--cmd", "git tag*",
+        ];
+        ok(d, &db, &[&args[..], more].concat())
+    };
+    let out = when(&["--cmd", "gh release*"]);
+    assert!(!out.contains("nomd init --hooks"), "{out}");
+
+    // An install from before #264: only Bash. A new command trigger says
+    // the hook is missing, and `init --hooks` adds the other tools.
+    let mut old = read();
+    old["hooks"]["PreToolUse"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(2);
+    std::fs::write(&settings, old.to_string()).unwrap();
+    assert_eq!(shell_groups(), vec![json!("Bash")]);
+    let out = when(&[]);
+    assert!(out.contains("nomd init --hooks"), "{out}");
+    ok(d, &db, &["init", "--hooks"]);
+    assert_eq!(shell_groups(), all);
 
     let cwd = d.to_str().unwrap();
     hook(
@@ -1216,17 +1247,18 @@ fn a_command_brings_its_rule_before_it_runs() {
         "session-start",
         json!({"session_id": "claude-1", "cwd": cwd, "source": "startup"}),
     );
-    let bash = |command: &str| {
+    let run = |session: &str, tool: &str, command: &str| {
         hook(
             d,
             &db,
             "pre-tool-use",
-            json!({"session_id": "claude-1", "cwd": cwd, "tool_name": "Bash",
+            json!({"session_id": session, "cwd": cwd, "tool_name": tool,
                    "tool_input": {"command": command}, "tool_use_id": "toolu_1"}),
         )
     };
-    assert_eq!(bash("git status"), Value::Null);
-    let v = bash("git tag v1");
+    assert_eq!(run("claude-1", "Bash", "git status"), Value::Null);
+    // PowerShell, the main shell on Windows (#264).
+    let v = run("claude-1", "PowerShell", "git tag v1");
     assert_eq!(
         v["hookSpecificOutput"]["hookEventName"],
         json!("PreToolUse")
@@ -1235,7 +1267,13 @@ fn a_command_brings_its_rule_before_it_runs() {
         context(&v).contains("R1 (project): Write the release notes"),
         "{v}"
     );
-    assert_eq!(bash("git tag v2"), Value::Null, "the conversation has it");
+    assert_eq!(
+        run("claude-1", "Bash", "git tag v2"),
+        Value::Null,
+        "the conversation has it"
+    );
+    // Another tool with a `command` is not a shell.
+    assert_eq!(run("claude-1", "Task", "git tag v2"), Value::Null);
     // Recorded as what reached the agent, via the hook, with the command
     // where a message would be and the signal that brought it.
     let c = rusqlite::Connection::open(&db).unwrap();
@@ -1260,4 +1298,24 @@ fn a_command_brings_its_rule_before_it_runs() {
                "tool_input": {"command": "git tag v3"}}),
     );
     assert_eq!(other, Value::Null);
+    // Monitor runs a command too; one on a WebSocket has none.
+    hook(
+        d,
+        &db,
+        "session-start",
+        json!({"session_id": "claude-2", "cwd": cwd, "source": "startup"}),
+    );
+    let ws = hook(
+        d,
+        &db,
+        "pre-tool-use",
+        json!({"session_id": "claude-2", "cwd": cwd, "tool_name": "Monitor",
+               "tool_input": {"ws": {"url": "wss://example.test"}}}),
+    );
+    assert_eq!(ws, Value::Null);
+    let v = run("claude-2", "Monitor", "cd x && git tag v4");
+    assert!(
+        context(&v).contains("R1 (project): Write the release notes"),
+        "{v}"
+    );
 }

@@ -775,8 +775,8 @@ fn run(cli: Cli) -> Result<()> {
         if hooks {
             // The hook before every shell command only when a rule needs
             // it (#202).
-            let bash = Store::open_read_only(&path)?.has_command_triggers()?;
-            install_hooks(&cwd, !keep_auto_memory, bash)?;
+            let shell = Store::open_read_only(&path)?.has_command_triggers()?;
+            install_hooks(&cwd, !keep_auto_memory, shell)?;
         }
         return Ok(());
     }
@@ -1255,7 +1255,7 @@ fn run(cli: Cli) -> Result<()> {
                 let triggers = rule_triggers(&when, &when_cmd);
                 let id = store.create_rule_with(&scope, &text, always, &triggers)?;
                 println!("created rule R{id}");
-                bash_hook_note(&cwd, &triggers);
+                shell_hook_note(&cwd, &triggers);
             }
             RuleCommand::When {
                 id,
@@ -1270,7 +1270,7 @@ fn run(cli: Cli) -> Result<()> {
                     let list: Vec<String> = triggers.iter().map(ToString::to_string).collect();
                     println!("R{id} comes with: {}", list.join(", "));
                 }
-                bash_hook_note(&cwd, &triggers);
+                shell_hook_note(&cwd, &triggers);
             }
             RuleCommand::Ls { all } => print!("{}", render::rule_list(&store.list_rules(all)?)),
             RuleCommand::Off { id } => {
@@ -1513,17 +1513,17 @@ fn rule_triggers(words: &[String], commands: &[String]) -> Vec<nomd_core::RuleTr
 
 /// A command trigger needs the hook on shell commands, which `init
 /// --hooks` installs only for rules that have one (#202): the note when
-/// it is missing ([`hook::bash_hook_note`]).
-fn bash_hook_note(cwd: &Path, triggers: &[nomd_core::RuleTrigger]) {
+/// it is missing ([`hook::shell_hook_note`]).
+fn shell_hook_note(cwd: &Path, triggers: &[nomd_core::RuleTrigger]) {
     let root = git::info(cwd).map_or_else(|| cwd.to_path_buf(), |g| g.toplevel);
-    if let Some(note) = hook::bash_hook_note(&root, triggers) {
+    if let Some(note) = hook::shell_hook_note(&root, triggers) {
         println!("{note}");
     }
 }
 
 /// Adds the nomd hooks to `.claude/settings.local.json` of the worktree
 /// (personal, not committed), keeping whatever else is there.
-fn install_hooks(cwd: &Path, no_auto_memory: bool, bash: bool) -> Result<()> {
+fn install_hooks(cwd: &Path, no_auto_memory: bool, shell: bool) -> Result<()> {
     let root = git::info(cwd).map_or_else(|| cwd.to_path_buf(), |g| g.toplevel);
     install_handoff_skill(&root)?;
     let path = root.join(".claude").join("settings.local.json");
@@ -1534,7 +1534,7 @@ fn install_hooks(cwd: &Path, no_auto_memory: bool, bash: bool) -> Result<()> {
     } else {
         serde_json::json!({})
     };
-    let added = hook::install(&mut settings, bash)
+    let added = hook::install(&mut settings, shell)
         .with_context(|| format!("updating {}", path.display()))?;
     // Claude Code's auto memory would be a second memory beside the
     // database. An explicit value already in the file is respected.

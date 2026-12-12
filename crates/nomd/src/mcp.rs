@@ -191,9 +191,9 @@ impl Nomd {
 
     /// `text` with the note the CLI prints when a command trigger needs
     /// the hook on shell commands and it is not installed in this worktree
-    /// (#256, [`crate::hook::bash_hook_note`]).
+    /// (#256, [`crate::hook::shell_hook_note`]).
     fn with_hook_note(&self, text: String, triggers: &[nomd_core::RuleTrigger]) -> String {
-        match crate::hook::bash_hook_note(&self.root, triggers) {
+        match crate::hook::shell_hook_note(&self.root, triggers) {
             Some(note) => format!("{text}\n{note}"),
             None => text,
         }

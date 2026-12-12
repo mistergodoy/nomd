@@ -131,8 +131,9 @@
 //! (`words_trigger`), whatever the search ranking made of the rule's own
 //! text (the release rule of #170). Its command patterns come before the
 //! agent runs a matching shell command ([`command_matches`]): the
-//! PreToolUse hook on Bash calls [`Store::context_command`], the one
-//! moment of a `/goal` with no message from the owner. That hook runs
+//! PreToolUse hook on shell commands (Bash, PowerShell, Monitor, #264)
+//! calls [`Store::context_command`], the one moment of a `/goal` with no
+//! message from the owner. That hook runs
 //! before every shell command, so it is installed only when a rule has a
 //! command trigger, finds the database without git, and costs a process
 //! and a read of the rules (measured on Windows in December 2026, release
@@ -1895,8 +1896,8 @@ impl Store {
     /// The rules a shell command brings (#202): those with a command
     /// trigger it matches ([`command_matches`]), each once per
     /// conversation (until it changes or the context starts over), within
-    /// `budget`. The PreToolUse hook on Bash sends it before the command
-    /// runs. Recorded as a message's context, via the hook (`set_context_via`).
+    /// `budget`. The PreToolUse hook on shell commands sends it before the
+    /// command runs. Recorded as a message's context, via the hook (`set_context_via`).
     pub fn context_command(
         &self,
         command: &str,

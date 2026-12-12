@@ -25,10 +25,13 @@
 //!   items the conversation has, with their current state, named instead
 //!   of rebuilt from a delivery and the changes after it (#128, #129).
 //!   Nothing for a session without such items.
-//! - `pre-tool-use` (PreToolUse) on Bash, installed only when a rule has
-//!   a command trigger: the rules the command about to run triggers, as
-//!   context, once per conversation (#202, [`command_rules`]). It runs
-//!   before every shell command, so it opens no git and the database only.
+//! - `pre-tool-use` (PreToolUse) on shell commands, installed only when a
+//!   rule has a command trigger: the rules the command about to run
+//!   triggers, as context, once per conversation (#202, [`command_rules`]).
+//!   For every tool of Claude Code's that runs one ([`SHELL_TOOLS`]):
+//!   Bash, PowerShell (the main shell on Windows, #264) and Monitor. It
+//!   runs before every shell command, so it opens no git and the database
+//!   only.
 //! - `pre-tool-use` (PreToolUse) on nomd's MCP tools: records which
 //!   conversation makes the call (`tool_calls`, by Claude Code's
 //!   `tool_use_id`): its session, and its subagent when one makes it. The
@@ -36,7 +39,8 @@
 //!   conversation. Its process outlives a `/clear`, after which Claude
 //!   Code goes on in another session (#254); a subagent shares the session
 //!   and the MCP server with the agent that started it, not what it was
-//!   given or what it wrote (#146). Without git, like the one on Bash.
+//!   given or what it wrote (#146). Without git, like the one on shell
+//!   commands.
 //! - `subagent-start` (SubagentStart): a subagent's conversation starts
 //!   without the session's context; it gets a short guide to nomd as a
 //!   subagent ([`SUBAGENT_GUIDE`], #150), recorded in its conversation.
@@ -132,13 +136,16 @@ impl Event {
     }
 
     /// The tools the hook runs for, one settings group each (the
-    /// `matcher`); `[None]`: the event has no matcher. `bash`: the hook
+    /// `matcher`); `[None]`: the event has no matcher. `shell`: the hook
     /// also runs before every shell command (rules with a command
-    /// trigger, #202).
-    fn matchers(self, bash: bool) -> Vec<Option<&'static str>> {
+    /// trigger, #202), one group per tool that runs one ([`SHELL_TOOLS`]):
+    /// an install from before #264, with only `Bash`, gets the others.
+    fn matchers(self, shell: bool) -> Vec<Option<&'static str>> {
         match self {
-            Event::PreToolUse if bash => vec![Some(NOMD_TOOLS), Some(BASH)],
-            Event::PreToolUse => vec![Some(NOMD_TOOLS)],
+            Event::PreToolUse => std::iter::once(NOMD_TOOLS)
+                .chain(SHELL_TOOLS.into_iter().filter(|_| shell))
+                .map(Some)
+                .collect(),
             _ => vec![None],
         }
     }
@@ -159,8 +166,13 @@ impl Event {
 /// `nomd` (what `init` registers).
 const NOMD_TOOLS: &str = "mcp__nomd__.*";
 
-/// The PreToolUse matcher of shell commands (#202).
-const BASH: &str = "Bash";
+/// Claude Code's tools that run a shell command, given as `command`: the
+/// PreToolUse matchers of the hook on shell commands (#202), one exact
+/// name each. On Windows, PowerShell is the main shell and Bash the other
+/// one (#264); Monitor runs a command in the background, its events
+/// streamed to the conversation. A tool missing on a platform never
+/// matches.
+const SHELL_TOOLS: [&str; 3] = ["Bash", "PowerShell", "Monitor"];
 
 /// The fields nomd reads; Claude Code sends more.
 #[derive(Debug, Default, Deserialize)]
@@ -178,9 +190,9 @@ struct Input {
     transcript_path: Option<String>,
     /// PreToolUse: the call's id, which the MCP server gets in `_meta`.
     tool_use_id: Option<String>,
-    /// PreToolUse: the tool called (`Bash`, `mcp__nomd__show`).
+    /// PreToolUse: the tool called (`Bash`, `PowerShell`, `mcp__nomd__show`).
     tool_name: Option<String>,
-    /// PreToolUse: the call's arguments; for Bash, its `command`.
+    /// PreToolUse: the call's arguments; for a shell tool, its `command`.
     tool_input: Option<serde_json::Value>,
     /// Set when a subagent made the call (PreToolUse and other events).
     agent_id: Option<String>,
@@ -276,7 +288,11 @@ fn handle(event: Event, db: Option<PathBuf>) -> Result<Option<String>> {
     };
     // Before every shell command or nomd tool call: without git.
     if event == Event::PreToolUse {
-        return if input.tool_name.as_deref() == Some(BASH) {
+        let shell = input
+            .tool_name
+            .as_deref()
+            .is_some_and(|t| SHELL_TOOLS.contains(&t));
+        return if shell {
             command_rules(&cwd, db, session, &input)
         } else {
             record_call(&cwd, db, session, &input)
@@ -674,12 +690,13 @@ fn open(cwd: &Path, db: Option<PathBuf>, session: &str) -> Result<(PathBuf, Stor
     Ok((place.db, store, place.dir))
 }
 
-/// PreToolUse on Bash (#202): the rules whose command trigger matches the
-/// command the agent is about to run, once per conversation. It runs
-/// before every shell command, so it stays cheap: no git (the database is
-/// found from the `.git` entries, the actor has no branch: it writes only
-/// deliveries), and nothing at all for a command no rule names. A session
-/// the hooks did not open gets nothing.
+/// PreToolUse on shell commands (#202, [`SHELL_TOOLS`]): the rules whose
+/// command trigger matches the command the agent is about to run, once
+/// per conversation. It runs before every shell command, so it stays
+/// cheap: no git (the database is found from the `.git` entries, the
+/// actor has no branch: it writes only deliveries), and nothing at all
+/// for a command no rule names. A session the hooks did not open, or a
+/// call without a command (a Monitor on a WebSocket), gets nothing.
 fn command_rules(
     cwd: &Path,
     db: Option<PathBuf>,
@@ -780,9 +797,9 @@ conversation (/clear) or stop, and what is not recorded is lost.
    handoff is recorded and they can run /clear.
 ";
 
-/// Whether a hook group list (`hooks.<Event>`) runs `command`.
-/// Whether a group runs `command`; with `matcher`, a group of that
-/// matcher (the PreToolUse hook has two, #202).
+/// Whether a group of a hook group list (`hooks.<Event>`) runs `command`;
+/// with `matcher`, a group of that matcher (the PreToolUse hook has
+/// several, #202).
 fn has_command(groups: &[serde_json::Value], command: &str, matcher: Option<&str>) -> bool {
     groups.iter().any(|g| {
         (matcher.is_none() || g["matcher"].as_str() == matcher)
@@ -802,22 +819,28 @@ pub fn start_hook_installed(root: &Path) -> bool {
 }
 
 /// Whether nomd's PreToolUse hook on shell commands is installed for the
-/// worktree at `root` (#202), where [`start_hook_installed`] looks.
-pub fn bash_hook_installed(root: &Path) -> bool {
-    hook_installed(root, Event::PreToolUse, Some(BASH))
+/// worktree at `root` (#202), where [`start_hook_installed`] looks: for
+/// every tool that runs one ([`SHELL_TOOLS`]). An install from before #264
+/// has only `Bash`, and a command run with PowerShell would pass without
+/// its rules.
+pub fn shell_hook_installed(root: &Path) -> bool {
+    SHELL_TOOLS
+        .iter()
+        .all(|&tool| hook_installed(root, Event::PreToolUse, Some(tool)))
 }
 
 /// The note that goes with a rule's new triggers when one of them is a
 /// shell command and the hook on shell commands is not installed for the
-/// worktree at `root`: `init --hooks` adds that hook only once a rule has
-/// a command trigger (#202), so in the usual order (hooks first, rule
-/// later) the trigger would never fire. The CLI prints it and the MCP
-/// tools add it to their answer, in the same words (#256, #62).
-pub fn bash_hook_note(root: &Path, triggers: &[nomd_core::RuleTrigger]) -> Option<&'static str> {
+/// worktree at `root` ([`shell_hook_installed`]): `init --hooks` adds that
+/// hook only once a rule has a command trigger (#202), so in the usual
+/// order (hooks first, rule later) the trigger would never fire. The CLI
+/// prints it and the MCP tools add it to their answer, in the same words
+/// (#256, #62).
+pub fn shell_hook_note(root: &Path, triggers: &[nomd_core::RuleTrigger]) -> Option<&'static str> {
     let command = triggers
         .iter()
         .any(|t| matches!(t, nomd_core::RuleTrigger::Command(_)));
-    (command && !bash_hook_installed(root)).then_some(
+    (command && !shell_hook_installed(root)).then_some(
         "note: the hook that runs before shell commands is not installed here; \
          run `nomd init --hooks` to add it",
     )
@@ -846,10 +869,10 @@ fn hook_installed(root: &Path, event: Event, matcher: Option<&str>) -> bool {
 /// Existing nomd hooks are left alone; other hooks are kept. Returns how
 /// many events were added.
 ///
-/// `bash`: also the PreToolUse hook on shell commands, for the rules with
-/// a command trigger (#202); without them, no process runs before every
-/// shell command.
-pub fn install(settings: &mut serde_json::Value, bash: bool) -> Result<usize> {
+/// `shell`: also the PreToolUse hook on shell commands, for the rules
+/// with a command trigger (#202, [`SHELL_TOOLS`]); without them, no
+/// process runs before every shell command.
+pub fn install(settings: &mut serde_json::Value, shell: bool) -> Result<usize> {
     let Some(root) = settings.as_object_mut() else {
         bail!("the settings file is not a JSON object");
     };
@@ -866,7 +889,7 @@ pub fn install(settings: &mut serde_json::Value, bash: bool) -> Result<usize> {
             .or_insert_with(|| json!([]))
             .as_array_mut()
             .with_context(|| format!("hooks.{} is not a JSON array", event.name()))?;
-        for matcher in event.matchers(bash) {
+        for matcher in event.matchers(shell) {
             if has_command(groups, &command, matcher) {
                 continue;
             }
