@@ -35,14 +35,20 @@ pub(crate) const ITEM_COLUMNS: &str = "i.id, i.kind, i.title, i.body, i.status, 
           AND ((e.target_type = 'item' AND e.target_id = CAST(i.id AS TEXT)) \
             OR (e.target_type IN ('tag', 'ref') AND e.target_id LIKE i.id || ':%'))))";
 
-/// SQL for when the handoff of session `id` (an SQL expression) last
-/// changed its text, or `''`: a reading of it before that did not see it
-/// (#211, #223).
-pub(crate) fn handoff_changed_at(id: &str) -> String {
+/// SQL condition: the delivery `j` (an alias of `injections`) holds the
+/// handoff of session `id` (an SQL expression) as its text is now, with
+/// no change to it after the read; one before the last change did not see
+/// it (#211, #223). By event id, as the rest of the context (#132, #252):
+/// `j.seen_event` is the last event before the text was read, and ids never
+/// tie. Rows recorded without it compare by time, where a rewrite in the
+/// same second as the delivery counts as seen.
+pub(crate) fn handoff_seen(j: &str, id: &str) -> String {
     format!(
-        "coalesce((SELECT max(e.at) FROM events e
-                    WHERE e.target_type = 'session' AND e.target_id = CAST({id} AS TEXT)
-                      AND e.field IN ('summary', 'next_step')), '')"
+        "NOT EXISTS (SELECT 1 FROM events e
+                      WHERE e.target_type = 'session' AND e.target_id = CAST({id} AS TEXT)
+                        AND e.field IN ('summary', 'next_step')
+                        AND (CASE WHEN {j}.seen_event IS NULL THEN e.at > {j}.at
+                                  ELSE e.id > {j}.seen_event END))"
     )
 }
 
@@ -2630,7 +2636,8 @@ impl Store {
             // branch does not carry on the base's work, and the next
             // session there must still get its handoff. Received means
             // given since its text last changed (#211): a session that got
-            // an older version did not see what was added after.
+            // an older version did not see what was added after, even in
+            // the same second (#252).
             let base = w
                 .conn
                 .query_row(
@@ -2647,10 +2654,10 @@ impl Store {
                         AND EXISTS (SELECT 1 FROM injections j
                                      WHERE j.session_id = ?1 AND j.target_type = 'session'
                                        AND j.target_id = s.id AND j.title_only = 0
-                                       AND j.at >= {})
+                                       AND {})
                         AND (?2 IS NULL OR ?3 IS NULL OR ?2 = ?3 OR s.branch IS ?2)
                       ORDER BY s.id",
-                    handoff_changed_at("s.id")
+                    handoff_seen("j", "s.id")
                 ))?
                 .query_map(params![id, w.actor.branch, base], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
@@ -2840,29 +2847,31 @@ impl Store {
 
     /// The session read these handoffs outside the start context (`todo`,
     /// `nomd handoff`): recording its own will take them over, as if they
-    /// had been injected. `via` is the tool or command that read them
-    /// (`MCP todo`, `nomd handoff`). Telemetry; the metrics count items
-    /// only. No-op without a session.
-    pub fn record_handoffs_read(&mut self, ids: &[i64], via: &str) -> Result<()> {
+    /// had been injected. `read` is the handoffs as they were read, when
+    /// `mark` was the last event ([`Store::event_mark`], taken before the
+    /// read): a rewrite after it is not in what was read, even in the same
+    /// second, and the next reading brings it (#252). `via` is the tool or
+    /// command that read them (`MCP todo`, `nomd handoff`). Telemetry; the
+    /// metrics count items only. No-op without a session.
+    pub fn record_handoffs_read(&mut self, read: &[Session], via: &str, mark: i64) -> Result<()> {
         if let Some(sid) = self.actor.session_id {
-            for id in ids.iter().filter(|id| **id != sid) {
-                // What `todo` and `nomd handoff` printed.
-                let text = self
-                    .get_session(*id)?
-                    .map(|s| crate::render::handoff(&s).trim_end().to_owned());
-                let text = secrets::mask_opt(text.as_deref());
+            for s in read.iter().filter(|s| s.id != sid) {
+                // What `todo` and `nomd handoff` printed, without the age.
+                let text = crate::render::handoff(s);
+                let text = secrets::mask(text.trim_end());
                 self.conn.execute(
                     "INSERT INTO injections(session_id, origin, target_type, target_id, epoch, via, text,
-                                            agent, tokens)
+                                            seen_event, agent, tokens)
                      VALUES (?1, 'pulled', 'session', ?2,
-                             (SELECT context_epoch FROM sessions WHERE id = ?1), ?3, ?4, ?5, ?6)",
+                             (SELECT context_epoch FROM sessions WHERE id = ?1), ?3, ?4, ?5, ?6, ?7)",
                     params![
                         sid,
-                        id,
+                        s.id,
                         via,
                         text,
+                        mark,
                         self.actor.agent,
-                        crate::metrics::entry_tokens(None, text.as_deref())
+                        crate::metrics::entry_tokens(None, Some(text.as_ref()))
                     ],
                 )?;
             }

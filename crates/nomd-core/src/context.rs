@@ -1406,20 +1406,21 @@ impl Store {
 
     /// Whether the actor's session already has the handoff of session `id`
     /// as it is now, in its current epoch: injected at the start or read in
-    /// full since its text last changed (#223).
+    /// full since its text last changed (#223), by event id (#252).
     pub fn handoff_given(&self, id: i64) -> Result<bool> {
         let Some(session) = self.actor().session_id else {
             return Ok(false);
         };
-        // Given in this version: one rewritten since is new to it (#223).
+        // Given in this version: one rewritten since is new to it (#223),
+        // even in the same second (#252).
         Ok(self.connection().query_row(
             &format!(
-                "SELECT EXISTS (SELECT 1 FROM injections
-                                 WHERE session_id = ?1 AND target_type = 'session'
-                                   AND target_id = ?2 AND title_only = 0 AND agent IS ?3
-                                   AND epoch = (SELECT context_epoch FROM sessions WHERE id = ?1)
-                                   AND at >= {})",
-                crate::store::handoff_changed_at("?2")
+                "SELECT EXISTS (SELECT 1 FROM injections j
+                                 WHERE j.session_id = ?1 AND j.target_type = 'session'
+                                   AND j.target_id = ?2 AND j.title_only = 0 AND j.agent IS ?3
+                                   AND j.epoch = (SELECT context_epoch FROM sessions WHERE id = ?1)
+                                   AND {})",
+                crate::store::handoff_seen("j", "?2")
             ),
             params![session, id, self.actor().agent],
             |r| r.get(0),

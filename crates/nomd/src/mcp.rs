@@ -964,22 +964,25 @@ impl Nomd {
                     out.push_str("\n\n");
                 }
             }
+            // The last event before the handoffs are read: one rewritten
+            // after it is not in this text, even in the same second (#252).
+            let mark = s.event_mark()?;
             let pending = s.pending_handoffs()?;
             let mut read = Vec::new();
             if !pending.is_empty() {
                 out.push_str("pending handoffs:\n");
-                for h in &pending {
+                for h in pending {
                     if s.handoff_given(h.id)? {
                         out.push_str(&format!("session {}: already in this conversation\n", h.id));
                     } else {
-                        out.push_str(&render::handoff_aged(h, Some(&s.age(&h.started_at)?)));
-                        read.push(h.id);
+                        out.push_str(&render::handoff_aged(&h, Some(&s.age(&h.started_at)?)));
+                        read.push(h);
                     }
                 }
                 out.push('\n');
             }
             // Read now: recording this session's handoff takes them over.
-            s.record_handoffs_read(&read, "MCP todo")?;
+            s.record_handoffs_read(&read, "MCP todo", mark)?;
             let open = s.open_sessions()?;
             if !open.is_empty() {
                 out.push_str("other open sessions:\n");

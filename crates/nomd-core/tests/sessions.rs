@@ -310,14 +310,9 @@ fn a_handoff_written_again_after_it_was_taken_over_is_pending_again() {
     assert_eq!(reset, format!("{b}>pending"));
 
     // B, still open, records again: it got A's handoff before A's last
-    // change, so it does not take the new one over (B's own, taken over by
-    // A in an older version, is pending again too).
-    s.connection()
-        .execute(
-            "UPDATE injections SET at = '2000-01-01T00:00:00Z' WHERE session_id = ?1",
-            [b],
-        )
-        .unwrap();
+    // change (in the same second: by event id, #252), so it does not take
+    // the new one over (B's own, taken over by A in an older version, is
+    // pending again too).
     s.set_session(Some(b));
     s.record_session("did B and more", "do B3").unwrap();
     assert_eq!(pending(&s), vec![b, a]);
@@ -345,23 +340,123 @@ fn a_handoff_rewritten_after_it_was_read_is_given_again() {
     let c = s.actor().session_id.unwrap();
     assert!(s.handoff_given(a).unwrap());
 
-    // A writes it again; C read the old one (a second earlier).
-    s.connection()
-        .execute(
-            "UPDATE injections SET at = '2000-01-01T00:00:00Z' WHERE session_id = ?1",
-            [c],
-        )
-        .unwrap();
+    // A writes it again; C read the old one.
     s.set_session(Some(a));
     s.record_session("did A and more", "do A3").unwrap();
     s.set_session(Some(c));
     assert!(!s.handoff_given(a).unwrap(), "a new version");
 
     // Read again (as todo does), it is given, and C takes it over.
-    s.record_handoffs_read(&[a], "MCP todo").unwrap();
+    read_handoffs(&mut s);
     assert!(s.handoff_given(a).unwrap());
     s.record_session("did C", "do C2").unwrap();
     assert_eq!(s.get_session(a).unwrap().unwrap().taken_over_by, Some(c));
+}
+
+/// What `todo` and `nomd handoff` do: the mark, then the read, then the
+/// record.
+fn read_handoffs(s: &mut Store) {
+    let mark = s.event_mark().unwrap();
+    let read = s.pending_handoffs().unwrap();
+    s.record_handoffs_read(&read, "MCP todo", mark).unwrap();
+}
+
+/// The last change of session `id`'s handoff, as an event id.
+fn handoff_event(s: &Store, id: i64) -> i64 {
+    s.connection()
+        .query_row(
+            "SELECT max(id) FROM events
+              WHERE target_type = 'session' AND target_id = ?1
+                AND field IN ('summary', 'next_step')",
+            [id.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// #252: a handoff rewritten in the same second as its delivery, or
+/// between the read and the record, is not counted as seen: the session
+/// does not take over a version it never got. Event ids decide, as for
+/// items (#132); rows without `seen_event` still compare by time.
+#[test]
+fn a_handoff_rewritten_in_the_same_second_as_its_delivery_is_not_seen() {
+    let mut s = store();
+    start(&mut s, "a");
+    let a = s.record_session("did A", "do A2").unwrap();
+    assert!(start(&mut s, "c").contains("did A"));
+    let c = s.actor().session_id.unwrap();
+
+    // A rewrites it; the delivery to C is dated the same second.
+    s.set_session(Some(a));
+    s.record_session("did A and more", "do A3").unwrap();
+    s.connection()
+        .execute(
+            "UPDATE injections SET at = (SELECT max(at) FROM events) WHERE session_id = ?1",
+            [c],
+        )
+        .unwrap();
+    s.set_session(Some(c));
+    assert!(!s.handoff_given(a).unwrap(), "the new version is not seen");
+    s.record_session("did C", "do C2").unwrap();
+    let got = s.get_session(a).unwrap().unwrap();
+    assert_eq!((got.taken_over_at, got.taken_over_by), (None, None));
+
+    // `todo` reads it, and A rewrites it before the read is recorded.
+    let mark = s.event_mark().unwrap();
+    let read = s.pending_handoffs().unwrap();
+    assert!(read.iter().any(|h| h.id == a));
+    s.set_session(Some(a));
+    s.record_session("did A, more and more", "do A4").unwrap();
+    s.set_session(Some(c));
+    s.record_handoffs_read(&read, "MCP todo", mark).unwrap();
+    assert!(!s.handoff_given(a).unwrap(), "read before the rewrite");
+    // What is recorded is the version read.
+    let text: String = s
+        .connection()
+        .query_row(
+            "SELECT text FROM injections WHERE session_id = ?1 AND target_type = 'session'
+              ORDER BY id DESC LIMIT 1",
+            [c],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        text.contains("did A and more") && !text.contains("more and more"),
+        "{text}"
+    );
+    s.record_session("did C again", "do C3").unwrap();
+    assert_eq!(s.get_session(a).unwrap().unwrap().taken_over_by, None);
+
+    // Read again after the rewrite: given, and C takes it over.
+    read_handoffs(&mut s);
+    assert!(s.handoff_given(a).unwrap());
+    s.record_session("did C and A4", "do C4").unwrap();
+    assert_eq!(s.get_session(a).unwrap().unwrap().taken_over_by, Some(c));
+
+    // A row from before the marks compares by time: at or after the last
+    // change counts as seen, before it does not.
+    s.set_session(Some(a));
+    s.record_session("did A5", "do A6").unwrap();
+    s.set_session(Some(c));
+    read_handoffs(&mut s);
+    assert!(s.handoff_given(a).unwrap());
+    let last = handoff_event(&s, a);
+    s.connection()
+        .execute(
+            "UPDATE injections SET seen_event = NULL,
+                    at = (SELECT at FROM events WHERE id = ?2)
+              WHERE session_id = ?1",
+            [c, last],
+        )
+        .unwrap();
+    assert!(s.handoff_given(a).unwrap(), "same second, by time");
+    s.connection()
+        .execute(
+            "UPDATE injections SET at = '2000-01-01T00:00:00Z' WHERE session_id = ?1",
+            [c],
+        )
+        .unwrap();
+    assert!(!s.handoff_given(a).unwrap(), "before the change, by time");
 }
 
 #[test]

@@ -1387,6 +1387,8 @@ fn run(cli: Cli) -> Result<()> {
             println!("handoff of session {id} closed");
         }
         Command::Handoff { .. } => {
+            // Taken before the read: a rewrite after it is not in it (#252).
+            let mark = store.event_mark()?;
             let pending = store.pending_handoffs()?;
             if pending.is_empty() {
                 println!("(no pending handoff)");
@@ -1398,10 +1400,7 @@ fn run(cli: Cli) -> Result<()> {
                 print!("{}", render::handoff(s));
             }
             // Inside a session: recording its own takes these over.
-            store.record_handoffs_read(
-                &pending.iter().map(|s| s.id).collect::<Vec<_>>(),
-                "nomd handoff",
-            )?;
+            store.record_handoffs_read(&pending, "nomd handoff", mark)?;
             let open = store.open_sessions()?;
             if !open.is_empty() {
                 println!("\nother open sessions (no handoff yet):");

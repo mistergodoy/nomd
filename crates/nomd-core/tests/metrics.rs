@@ -189,7 +189,9 @@ fn the_total_is_the_sum_of_the_history_lines() {
     let other = s.start_session(Some("claude-0")).unwrap();
     s.record_session("did a", "do b").unwrap();
     s.set_session(Some(sid));
-    s.record_handoffs_read(&[other], "MCP todo").unwrap();
+    let mark = s.event_mark().unwrap();
+    let read = s.get_session(other).unwrap().unwrap();
+    s.record_handoffs_read(&[read], "MCP todo", mark).unwrap();
     // A pull recorded before #212: no tokens, its text kept.
     s.record_pull(id, "nomd show", "#1 task: given, again")
         .unwrap();
