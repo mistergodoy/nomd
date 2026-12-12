@@ -174,6 +174,51 @@ fn import_markdown_files() {
     assert!(docs.join("TODO.md").is_file(), "files are kept");
 }
 
+/// #279: a progress.md too long for the start of a session does not stop
+/// the import: it is kept as a note, named, with no session left behind,
+/// and the next file is read. Importing again adds nothing.
+#[test]
+fn import_md_keeps_a_handoff_the_start_cannot_hold_as_a_note() {
+    let tmp = repo();
+    let d = tmp.path();
+    let docs = d.join("docs");
+    std::fs::create_dir(&docs).unwrap();
+    let long = "Worked on a long piece of the parser and wrote it all down. ".repeat(200);
+    std::fs::write(
+        docs.join("progress.md"),
+        format!("# Progress\n\n{long}\n\n## Next steps\n\nGo on.\n"),
+    )
+    .unwrap();
+    std::fs::write(docs.join("tasks.md"), "- [ ] Write the docs\n").unwrap();
+
+    let applied = ok(d, &["import-md", "docs", "--apply"]);
+    assert!(
+        applied.contains("the handoff is kept as note #1")
+            && applied.contains("1 item(s), 0 rule(s), 0 handoff(s)"),
+        "{applied}"
+    );
+    assert!(
+        ok(d, &["show", "1"]).contains("Handoff imported from progress.md"),
+        "{applied}"
+    );
+    assert!(
+        ok(d, &["ls"]).contains("Write the docs"),
+        "the file after progress.md is read"
+    );
+    let h = ok(d, &["handoff"]);
+    assert!(
+        h.contains("(no pending handoff)") && !h.contains("open sessions"),
+        "no session is left: {h}"
+    );
+
+    let again = ok(d, &["import-md", "docs", "--apply"]);
+    assert!(
+        again.contains("0 item(s)") && again.contains("0 handoff(s); 1 already there"),
+        "{again}"
+    );
+    assert!(!again.contains("kept as note"), "{again}");
+}
+
 /// #278: a checked task over an unchecked subtask does not stop the
 /// import: it stays open and is named, the checked ones before it close,
 /// the next file is read; checking the subtask and importing again

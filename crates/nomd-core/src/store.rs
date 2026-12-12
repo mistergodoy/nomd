@@ -2482,8 +2482,21 @@ impl Writer<'_> {
     }
 
     /// Writes session `id`'s handoff (see [`Store::record_session`]), with
-    /// `head` the commit it names.
+    /// `head` the commit it names. Refused past the start budget (#172).
     fn record_handoff(
+        &self,
+        id: i64,
+        summary: &str,
+        next_step: &str,
+        head: Option<&str>,
+    ) -> Result<()> {
+        self.write_handoff(id, summary, next_step, head)?;
+        self.within_start_budget("this handoff", Some(id))
+    }
+
+    /// [`Writer::record_handoff`] without the start budget: the caller
+    /// checks it before the transaction ends.
+    fn write_handoff(
         &self,
         id: i64,
         summary: &str,
@@ -2583,7 +2596,6 @@ impl Writer<'_> {
         for other in received {
             self.take_over(other, Some(id))?;
         }
-        self.within_start_budget("this handoff", Some(id))?;
         self.conn.execute(
             "UPDATE sessions SET handoff_event = (SELECT max(id) FROM events),
                     handoff_commit = coalesce(?2, commit_hash)
@@ -2829,6 +2841,37 @@ impl Store {
         summary: &str,
         next_step: &str,
     ) -> Result<i64> {
+        self.handoff_apart(external_id, summary, next_step, &mut false)
+    }
+
+    /// [`Store::record_handoff_apart`] for a handoff that may be too long
+    /// for the start of a session, one an import takes from a file: past
+    /// [`START_BUDGET`](crate::context::START_BUDGET) it is not refused but
+    /// left out, nothing written, and `None` comes back (the import keeps
+    /// it as a note, #279).
+    pub(crate) fn record_handoff_apart_if_fits(
+        &mut self,
+        external_id: Option<&str>,
+        summary: &str,
+        next_step: &str,
+    ) -> Result<Option<i64>> {
+        let mut over = false;
+        match self.handoff_apart(external_id, summary, next_step, &mut over) {
+            Err(_) if over => Ok(None),
+            written => written.map(Some),
+        }
+    }
+
+    /// [`Store::record_handoff_apart`]; on an error, `over` says whether
+    /// it was the start budget's refusal.
+    fn handoff_apart(
+        &mut self,
+        external_id: Option<&str>,
+        summary: &str,
+        next_step: &str,
+        over: &mut bool,
+    ) -> Result<i64> {
+        use crate::context::START_BUDGET;
         let (summary, next_step) = handoff_texts(summary, next_step)?;
         let external_id = clean_opt(external_id);
         let head = self.head();
@@ -2843,8 +2886,10 @@ impl Store {
                 conn: w.conn,
                 actor: &actor,
             };
-            w.record_handoff(id, summary, next_step, head.as_deref())?;
+            w.write_handoff(id, summary, next_step, head.as_deref())?;
             w.close_session(id, None)?;
+            *over = w.start_budget_used(None)? > START_BUDGET;
+            w.within_start_budget("this handoff", Some(id))?;
             Ok(id)
         })
     }
@@ -2905,6 +2950,26 @@ impl Store {
     /// nothing changed. Refused if it and the pending handoffs would go
     /// past [`START_BUDGET`](crate::context::START_BUDGET) (#172).
     pub fn set_brief(&mut self, text: &str) -> Result<bool> {
+        self.put_brief(text, &mut false)
+    }
+
+    /// [`Store::set_brief`] for a brief an import takes from a file: one
+    /// that would take the start of a session past
+    /// [`START_BUDGET`](crate::context::START_BUDGET) is not refused but
+    /// left out, nothing written, and `None` comes back (the import keeps
+    /// it as a note, #279).
+    pub(crate) fn set_brief_if_fits(&mut self, text: &str) -> Result<Option<bool>> {
+        let mut over = false;
+        match self.put_brief(text, &mut over) {
+            Err(_) if over => Ok(None),
+            written => written.map(Some),
+        }
+    }
+
+    /// [`Store::set_brief`]; on an error, `over` says whether it was the
+    /// start budget's refusal.
+    fn put_brief(&mut self, text: &str, over: &mut bool) -> Result<bool> {
+        use crate::context::START_BUDGET;
         let text = text.trim();
         secrets::refuse("the brief", text)?;
         let chars = text.chars().count();
@@ -2930,6 +2995,7 @@ impl Store {
                 None => w.conn.execute("DELETE FROM meta WHERE key = 'brief'", [])?,
             };
             if new.is_some() {
+                *over = w.start_budget_used(None)? > START_BUDGET;
                 w.within_start_budget("the brief", None)?;
             }
             let action = if old.is_none() { "create" } else { "update" };

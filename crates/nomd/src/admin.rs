@@ -363,6 +363,15 @@ pub fn import_md(store: &mut Store, paths: &[PathBuf], apply: bool) -> Result<()
                     println!("    #{} {}: {}", l.id, l.title, l.waits_on);
                 }
             }
+            for n in &r.as_notes {
+                println!(
+                    "  the {} is kept as note #{}: with the brief and the pending handoffs it \
+                     would pass the {} tokens the start of every session reads whole",
+                    n.what,
+                    n.id,
+                    nomd_core::context::START_BUDGET
+                );
+            }
         }
     }
     if !apply {

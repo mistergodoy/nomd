@@ -32,9 +32,18 @@
 //! the file again closes what it checks and an earlier import of it left
 //! open; an item closed and reopened since, or one someone started, is
 //! left as it is.
+//!
+//! The brief and the pending handoffs are read whole at the start of
+//! every session, up to `START_BUDGET` tokens (decision #172). A handoff,
+//! or a brief, that would take them past it is not refused, which would
+//! stop the import halfway: it is kept as a note, as a brief too long for
+//! any session is, and the report names it (#279). Importing the file
+//! again finds that note and writes nothing.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+
+use rusqlite::OptionalExtension;
 
 use crate::model::{Kind, NewItem, RefKind, Status};
 use crate::{Kept, Result, Store};
@@ -130,6 +139,21 @@ const TITLE_MAX: usize = 120;
 /// hides the first heading or bullet of the file (#275).
 pub(crate) fn strip_bom(text: &str) -> &str {
     text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
+/// The file name of `source`, a path as the import was given it.
+fn name(source: &str) -> &str {
+    let path = std::path::Path::new(source);
+    path.file_name().and_then(|n| n.to_str()).unwrap_or(source)
+}
+
+/// The file name of `source` without its extension, as the stem [`parse`]
+/// is given.
+fn stem(source: &str) -> &str {
+    let path = std::path::Path::new(source);
+    path.file_stem()
+        .and_then(|n| n.to_str())
+        .unwrap_or_else(|| name(source))
 }
 
 fn heading(line: &str) -> Option<(usize, &str)> {
@@ -599,6 +623,18 @@ pub struct ImportReport {
     /// Items the file checks as done that stay open: work waiting on
     /// another item does not close (#278).
     pub left_open: Vec<LeftOpen>,
+    /// A handoff or a brief kept as a note: with the brief and the
+    /// pending handoffs it would pass what the start of every session
+    /// reads whole (#279). Counted in `items` too.
+    pub as_notes: Vec<AsNote>,
+}
+
+/// A handoff or a brief the import kept as a note.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AsNote {
+    pub id: i64,
+    /// `handoff` or `brief`.
+    pub what: &'static str,
 }
 
 /// An item the file checks as done that the import left open.
@@ -677,6 +713,34 @@ impl Store {
         Ok(None)
     }
 
+    /// The note titled `title` an import of `source` wrote: a handoff or a
+    /// brief kept as one, which importing the file again does not write
+    /// twice in any form.
+    fn kept_note(&self, title: &str, source: &str) -> Result<Option<i64>> {
+        Ok(self
+            .connection()
+            .query_row(
+                "SELECT i.id FROM items i
+                  WHERE i.kind = 'note' AND lower(i.title) = lower(?1)
+                    AND EXISTS (SELECT 1 FROM refs r
+                                 WHERE r.item_id = i.id AND r.kind = 'file' AND r.value = ?2)
+                  ORDER BY i.id LIMIT 1",
+                rusqlite::params![title, source.trim()],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Writes `body`, from `source`, as a note titled `title`: what the
+    /// start of a session cannot hold (#279).
+    fn keep_as_note(&mut self, title: String, body: String, source: &str) -> Result<i64> {
+        let mut new = NewItem::new(Kind::Note, title);
+        new.body = Some(body);
+        new.refs = vec![(RefKind::File, source.to_owned())];
+        new.tags = vec![crate::topics::IMPORTED.to_owned()];
+        self.create_item(new)
+    }
+
     /// Writes the entries of one file. `source` is recorded as a file
     /// reference of each item.
     pub fn import_entries(&mut self, source: &str, entries: &[Entry]) -> Result<ImportReport> {
@@ -744,6 +808,9 @@ impl Store {
                     self.create_rule("project", text, true)?;
                     report.rules += 1;
                 }
+                // Read whole at the start of every session: one that does
+                // not fit there is kept as a note, not refused (#279), or
+                // the import would stop halfway.
                 Entry::Handoff { summary, next_step } => {
                     let external = format!("import:{source}");
                     let exists: bool = self.connection().query_row(
@@ -751,21 +818,44 @@ impl Store {
                         [&external],
                         |r| r.get(0),
                     )?;
-                    if exists {
+                    let title =
+                        title_and_body(&format!("Handoff imported from {}", name(source))).0;
+                    if exists || self.kept_note(&title, source)?.is_some() {
                         report.skipped += 1;
                         continue;
                     }
-                    self.record_handoff_apart(Some(&external), summary, next_step)?;
-                    report.handoffs += 1;
+                    if self
+                        .record_handoff_apart_if_fits(Some(&external), summary, next_step)?
+                        .is_some()
+                    {
+                        report.handoffs += 1;
+                        continue;
+                    }
+                    let id =
+                        self.keep_as_note(title, format!("{summary}\n\n{next_step}"), source)?;
+                    taken.insert(id);
+                    report.items += 1;
+                    report.as_notes.push(AsNote {
+                        id,
+                        what: "handoff",
+                    });
                 }
                 // A brief already written is not replaced.
                 Entry::Brief { text } => {
-                    if self.brief()?.is_some() {
+                    // Titled as a brief too long for any session is.
+                    let title = title_and_body(stem(source)).0;
+                    if self.brief()?.is_some() || self.kept_note(&title, source)?.is_some() {
                         report.skipped += 1;
                         continue;
                     }
-                    self.set_brief(text)?;
-                    report.brief = true;
+                    if self.set_brief_if_fits(text)?.is_some() {
+                        report.brief = true;
+                        continue;
+                    }
+                    let id = self.keep_as_note(title, text.clone(), source)?;
+                    taken.insert(id);
+                    report.items += 1;
+                    report.as_notes.push(AsNote { id, what: "brief" });
                 }
             }
         }
@@ -1246,6 +1336,79 @@ mod tests {
                 next_step: "## Próximos passos\n\nEscrever testes.".into(),
             }]
         );
+    }
+
+    /// #279: a handoff or a brief the start of a session cannot hold is
+    /// kept as a note, not refused: the import goes on, leaves no session
+    /// behind, and importing again adds nothing in any form.
+    #[test]
+    fn what_the_start_of_a_session_cannot_hold_is_kept_as_a_note() {
+        let mut s = Store::open_in_memory(crate::Actor::default()).unwrap();
+        let sessions = |s: &Store| -> i64 {
+            s.connection()
+                .query_row("SELECT count(*) FROM sessions", [], |r| r.get(0))
+                .unwrap()
+        };
+
+        // One that fits is a pending handoff.
+        let md = "Fiz o parser.\n\n## Next steps\n\nEscrever testes.\n";
+        let e = parse(FileClass::Handoff, "HANDOFF", md);
+        let r = s.import_entries("HANDOFF.md", &e).unwrap();
+        assert_eq!((r.handoffs, r.items, r.as_notes.len()), (1, 0, 0), "{r:?}");
+        assert_eq!(s.pending_handoffs().unwrap().len(), 1);
+
+        // One past the budget (a 9 KB progress.md) is a note, and the
+        // file's tasks are written.
+        let long = "Worked on a long piece of the parser and wrote it all down. ".repeat(150);
+        let md =
+            format!("# Progress\n\n{long}\n\n## Next steps\n\nGo on.\n\n- [ ] Write the docs\n");
+        let e = parse(FileClass::Handoff, "progress", &md);
+        let before = sessions(&s);
+        let r = s.import_entries("docs/progress.md", &e).unwrap();
+        assert_eq!((r.handoffs, r.items), (0, 2), "{r:?}");
+        assert_eq!(r.as_notes.len(), 1, "{r:?}");
+        assert_eq!(r.as_notes[0].what, "handoff");
+        assert_eq!(sessions(&s), before, "no session is left behind");
+        let note = s.get_item(r.as_notes[0].id).unwrap();
+        assert_eq!(
+            (note.kind, note.title.as_str()),
+            (Kind::Note, "Handoff imported from progress.md")
+        );
+        let body = note.body.unwrap();
+        assert!(
+            body.contains(long.trim()) && body.ends_with("Go on."),
+            "{body}"
+        );
+        let again = s.import_entries("docs/progress.md", &e).unwrap();
+        assert_eq!(
+            (
+                again.items,
+                again.handoffs,
+                again.skipped,
+                again.as_notes.len()
+            ),
+            (0, 0, 2, 0),
+            "{again:?}"
+        );
+        assert_eq!(sessions(&s), before);
+
+        // A brief past what the pending handoffs leave: a note titled as a
+        // brief too long for any session is.
+        let account = "Wrote a long account of the session for the next one. ".repeat(116);
+        s.record_handoff_apart(None, &account, "Go on").unwrap();
+        let md = "The project is a tracker for agents. ".repeat(50);
+        let e = parse(FileClass::Brief, "projectbrief", &md);
+        assert!(matches!(&e[..], [Entry::Brief { .. }]), "{e:?}");
+        let r = s.import_entries("memory-bank/projectbrief.md", &e).unwrap();
+        assert!(!r.brief, "{r:?}");
+        assert_eq!(r.as_notes.len(), 1, "{r:?}");
+        assert_eq!(r.as_notes[0].what, "brief");
+        assert_eq!(s.brief().unwrap(), None);
+        let note = s.get_item(r.as_notes[0].id).unwrap();
+        assert_eq!(note.title, "projectbrief");
+        assert_eq!(note.body.as_deref(), Some(md.trim()));
+        let again = s.import_entries("memory-bank/projectbrief.md", &e).unwrap();
+        assert_eq!((again.items, again.skipped, again.brief), (0, 1, false));
     }
 
     #[test]
