@@ -13,6 +13,16 @@
 //! idle, between its turns, was moved by someone else (another session in
 //! the same folder, the person): it is not the session's commit and does
 //! not make the Stop hook ask (`Store::note_turn_start`, #222).
+//!
+//! Each hook reads HEAD in the folder of its event, which follows the
+//! session's `cd` and EnterWorktree, and keeps the worktree it read it in
+//! (`commit_worktree`). A handoff names the HEAD of that worktree, not
+//! that of the folder of whoever records it (#261): the MCP server stays
+//! in the folder it started in, and in another worktree the two HEADs
+//! never matched, so the Stop hook asked at the end of every turn. A
+//! session that moves to another worktree during a turn may be asked once
+//! more (the handoff names where the hooks last read HEAD); the next
+//! handoff names the new place.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -447,7 +457,9 @@ pub struct SummaryJob {
 impl Store {
     /// Records what a hook saw for the actor's session. Telemetry, not an
     /// audited write: no event. The first call sets the baseline (HEAD and
-    /// the files already changed).
+    /// the files already changed). HEAD and the files are those of the
+    /// actor's worktree, which is kept with HEAD (`commit_worktree`): a
+    /// handoff names the HEAD of that worktree (#261).
     pub fn note_activity(&mut self, a: &Activity<'_>) -> Result<()> {
         let Some(id) = self.actor().session_id else {
             return Ok(());
@@ -464,6 +476,7 @@ impl Store {
         let files = files.join("\n");
         let head = a.head.map(str::trim).filter(|h| !h.is_empty());
         let transcript = a.transcript.map(str::trim).filter(|t| !t.is_empty());
+        let worktree = self.actor().worktree.clone();
         self.connection().execute(
             &format!(
                 "UPDATE sessions SET activity_at = {NOW},
@@ -472,10 +485,12 @@ impl Store {
                         files = ?2,
                         start_commit = coalesce(start_commit, ?3),
                         commit_hash = coalesce(?3, commit_hash),
+                        commit_worktree = CASE WHEN ?3 IS NULL THEN commit_worktree
+                                               ELSE ?6 END,
                         transcript = coalesce(?4, transcript)
                   WHERE id = ?5"
             ),
-            params![prompt, files, head, transcript, id],
+            params![prompt, files, head, transcript, id, worktree],
         )?;
         Ok(())
     }

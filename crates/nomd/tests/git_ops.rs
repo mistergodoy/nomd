@@ -196,12 +196,22 @@ fn renaming_a_branch_with_pending_writes() {
 
 /// Runs `nomd hook <event>` for Claude Code session `session`: its output.
 fn hook(dir: &Path, event: &str, session: &str) -> String {
+    hook_with(dir, event, session, serde_json::json!({}))
+}
+
+/// [`hook`] with more fields in the event's input.
+fn hook_with(dir: &Path, event: &str, session: &str, more: serde_json::Value) -> String {
     use std::io::Write;
     use std::process::Stdio;
-    let input = format!(
-        "{{\"session_id\": \"{session}\", \"cwd\": {:?}, \"reason\": \"other\"}}",
-        dir.to_str().unwrap()
-    );
+    let mut input = serde_json::json!({
+        "session_id": session,
+        "cwd": dir.to_str().unwrap(),
+        "reason": "other",
+    });
+    for (k, v) in more.as_object().unwrap() {
+        input[k] = v.clone();
+    }
+    let input = input.to_string();
     let mut child = Command::new(env!("CARGO_BIN_EXE_nomd"))
         .env_remove("CLAUDE_CODE_SESSION_ID")
         .env("NOMD_KIND_JUDGE", "off")
@@ -954,6 +964,146 @@ fn a_commit_made_while_the_session_is_idle_is_not_its_own() {
     commit(d, "e.txt");
     hook(d, "prompt", "cc-b");
     assert!(!asks_b(d), "the commit came while it was idle");
+}
+
+/// #261: a session that goes to another worktree of the repository (`cd`,
+/// EnterWorktree) and commits there. Its hooks read HEAD there, and a
+/// handoff recorded from the folder the session started in (the MCP
+/// server's, played by the CLI run in the root) names that worktree's
+/// HEAD: the Stop hook asks once for the commit, not at the end of every
+/// turn. A new commit there still makes it ask.
+#[test]
+fn a_session_in_another_worktree_is_asked_once() {
+    let tmp = repo();
+    let d = tmp.path();
+    let wt = d.join(".claude").join("worktrees").join("feat");
+    git(
+        d,
+        &["worktree", "add", "-q", "-b", "feat", wt.to_str().unwrap()],
+    );
+    commit(&wt, "f0.txt");
+    hook(d, "session-start", "cc-a");
+    hook(d, "prompt", "cc-a");
+    let asks = || hook(&wt, "stop", "cc-a").contains("record_session");
+
+    // Into the worktree, a commit there.
+    commit(&wt, "f1.txt");
+    assert!(asks(), "committed in the worktree");
+    ok_as(
+        d,
+        &["handoff", "--summary", "committed f1", "--next", "go on"],
+        Some("cc-a"),
+    );
+    for turn in 1..=3 {
+        hook(&wt, "prompt", "cc-a");
+        assert!(!asks(), "turn {turn}: nothing since the handoff");
+    }
+
+    hook(&wt, "prompt", "cc-a");
+    commit(&wt, "f2.txt");
+    assert!(asks(), "a new commit in the worktree");
+    // Recorded from the worktree itself (the CLI in the agent's shell).
+    ok_as(
+        &wt,
+        &["handoff", "--summary", "committed f2", "--next", "go on"],
+        Some("cc-a"),
+    );
+    hook(&wt, "prompt", "cc-a");
+    assert!(!asks());
+
+    // Back in the root between turns: HEAD differs there, the session did
+    // not commit.
+    hook(d, "prompt", "cc-a");
+    assert!(!hook(d, "stop", "cc-a").contains("record_session"));
+}
+
+/// #261: a session that goes into a repository nested in its project (a
+/// clone in vendor/, with no database of its own) keeps its database: no
+/// warning at every message, the project's commits make its Stop ask,
+/// its nomd calls are recorded and its end ends it. Git is read in the
+/// project, whose HEAD its handoff names. A session that starts inside
+/// the nested repository has none (#196); once that one has a database,
+/// a session that starts there uses it, and the project's session still
+/// does not.
+#[test]
+fn a_session_inside_a_nested_repository_keeps_its_database() {
+    let tmp = repo();
+    let d = tmp.path();
+    let lib = d.join("vendor").join("lib");
+    std::fs::create_dir_all(&lib).unwrap();
+    // Not the project's: its commits leave it out.
+    std::fs::write(d.join(".git").join("info").join("exclude"), "vendor/\n").unwrap();
+    git(&lib, &["init", "-q", "-b", "main"]);
+    git(&lib, &["config", "user.name", "t"]);
+    git(&lib, &["config", "user.email", "t@example.invalid"]);
+    commit(&lib, "l.txt");
+    hook(d, "session-start", "cc-a");
+    hook(d, "prompt", "cc-a");
+
+    // cd vendor/lib
+    let out = hook(&lib, "prompt", "cc-a");
+    assert!(!out.contains("nomd init"), "{out}");
+    let asks = || hook(&lib, "stop", "cc-a").contains("record_session");
+    assert!(!asks(), "nothing done");
+    commit(d, "p.txt");
+    assert!(asks(), "a commit of the project");
+    ok_as(
+        d,
+        &["handoff", "--summary", "committed p", "--next", "go on"],
+        Some("cc-a"),
+    );
+    for turn in 1..=3 {
+        hook(&lib, "prompt", "cc-a");
+        assert!(!asks(), "turn {turn}: nothing since the handoff");
+    }
+
+    // Its calls to nomd's tools are recorded in its database.
+    hook_with(
+        &lib,
+        "pre-tool-use",
+        "cc-a",
+        serde_json::json!({"tool_name": "mcp__nomd__show", "tool_use_id": "tu-1",
+                           "tool_input": {"id": 1}}),
+    );
+    let db = d.join(".git").join("nomd").join("state.db");
+    let query = |db: &Path, sql: &str| -> i64 {
+        rusqlite::Connection::open(db)
+            .unwrap()
+            .query_row(sql, [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(
+        query(
+            &db,
+            "SELECT count(*) FROM tool_calls WHERE tool_use_id = 'tu-1'"
+        ),
+        1
+    );
+
+    // A session that starts inside the nested repository: no database.
+    let out = hook(&lib, "session-start", "cc-in");
+    assert!(out.contains("no nomd database yet"), "{out}");
+    // With one of its own, a session that starts there uses it; the
+    // project's session stays in the project's.
+    ok(&lib, &["init"]);
+    let lib_db = lib.join(".git").join("nomd").join("state.db");
+    hook(&lib, "session-start", "cc-in");
+    hook(&lib, "prompt", "cc-a");
+    let in_lib = "SELECT count(*) FROM sessions WHERE external_id = 'cc-in'";
+    assert_eq!(query(&lib_db, in_lib), 1);
+    assert_eq!(query(&db, in_lib), 0);
+    let a = "SELECT count(*) FROM sessions WHERE external_id = 'cc-a'";
+    assert_eq!(query(&lib_db, a), 0);
+
+    // Its end, still in the nested repository, ends it.
+    hook(&lib, "session-end", "cc-a");
+    assert_eq!(
+        query(
+            &db,
+            "SELECT count(*) FROM sessions WHERE external_id = 'cc-a' AND ended_at IS NOT NULL"
+        ),
+        1
+    );
 }
 
 /// #192: worktrees. One added finds the same database and writes on its

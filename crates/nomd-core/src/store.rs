@@ -2739,9 +2739,30 @@ impl Store {
     pub fn record_session(&mut self, summary: &str, next_step: &str) -> Result<i64> {
         let (summary, next_step) = handoff_texts(summary, next_step)?;
         let id = self.ensure_session()?;
-        let head = self.head();
+        let head = self.handoff_head(id)?;
         self.write(|w| w.record_handoff(id, summary, next_step, head.as_deref()))?;
         Ok(id)
+    }
+
+    /// The HEAD a handoff of session `id` names: that of the worktree its
+    /// hooks last read HEAD in (`commit_worktree`), which the Stop hook
+    /// compares with (#261). Not the recorder's: the MCP server stays in
+    /// the folder it started in while the session goes to another
+    /// worktree. Before any hook read HEAD, the actor's worktree.
+    fn handoff_head(&self, id: i64) -> Result<Option<String>> {
+        let hooks: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT commit_worktree FROM sessions WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(match hooks {
+            Some(w) => crate::git::head_commit(Path::new(&w)),
+            None => self.head(),
+        })
     }
 
     /// Records a handoff in a session of its own, ended as soon as it is
@@ -2778,8 +2799,9 @@ impl Store {
         })
     }
 
-    /// The HEAD of the actor's worktree now: a handoff names it, and the
-    /// Stop hook asks again once the session commits past it.
+    /// The HEAD of the actor's worktree now: a handoff from a session no
+    /// hook read HEAD for names it (`Store::handoff_head`), and the Stop
+    /// hook asks again once the session commits past it.
     fn head(&self) -> Option<String> {
         self.actor
             .worktree

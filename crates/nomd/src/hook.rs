@@ -51,6 +51,16 @@
 //! Every event but `pre-tool-use` also updates the session's draft (last message, changed
 //! files, HEAD, transcript): what is left if it never records a handoff.
 //!
+//! Each event comes with the session's current folder (`cwd`), which
+//! follows its `cd` and EnterWorktree: the database and git are found
+//! from it. In another worktree of the repository that is the same
+//! database, and HEAD is that worktree's: the handoff names the HEAD of
+//! the worktree the hooks last read it in, wherever it is recorded from
+//! (`draft.rs`, #261). In a repository nested in the project (a
+//! submodule, a clone in vendor/), the session keeps the database that
+//! knows it, found above, and git is read in that database's worktree
+//! ([`locate`]).
+//!
 //! Context goes out as `hookSpecificOutput.additionalContext`, which
 //! Claude Code passes on whole up to 10,000 characters: the start, the
 //! longest, stays under `START_CHARS` with its `nomd verify` notes (#244).
@@ -271,7 +281,9 @@ fn handle(event: Event, db: Option<PathBuf>) -> Result<Option<String>> {
     if matches!(event, Event::SubagentStart | Event::SubagentStop) && input.agent_id.is_none() {
         return Ok(None);
     }
-    let (path, mut store) = open(&cwd, db)?;
+    // From here on, `cwd` is where git is read: the event's folder, or the
+    // worktree whose database knows the session (#261).
+    let (path, mut store, cwd) = open(&cwd, db, session)?;
     let transcript = input.transcript_path.as_deref();
     // What the hook sees goes into the session's draft.
     let note = |store: &mut Store, prompt: Option<&str>| -> Result<()> {
@@ -564,23 +576,81 @@ fn maintenance(store: &mut Store, cwd: &Path) -> Vec<String> {
     notes
 }
 
-fn open(cwd: &Path, db: Option<PathBuf>) -> Result<(PathBuf, Store)> {
-    let explicit = db.is_some();
-    let path = match db {
-        Some(p) if p.is_file() => p,
-        Some(p) => bail!("{} does not exist; run `nomd init`", p.display()),
-        None => location::find(cwd).ok_or_else(|| NoDatabase(cwd.to_owned()))?,
+/// Where a hook of Claude Code session `session` works (#261).
+struct Place {
+    /// The database.
+    db: PathBuf,
+    /// The folder git is read in: HEAD, the changed files, the branch.
+    dir: PathBuf,
+    /// Given with --db/NOMD_DB.
+    explicit: bool,
+}
+
+/// Where a hook of Claude Code session `session`, run in `cwd`, works: the
+/// database found from `cwd` (which follows the session's `cd`) if it
+/// knows the session. A session that went into a repository nested in
+/// its project (a submodule, a clone in vendor/) finds there the nested
+/// one's database, or none (#261): it works in the nearest database above
+/// that knows it, and reads git in the worktree that database was found
+/// from, whose HEAD is the one its handoff names, not the nested
+/// repository's. A session no database knows yet (its start) or that
+/// started inside the nested repository keeps the nearest database, or
+/// has none (#196). `git`: the database is found with git
+/// ([`location::find`]); otherwise from the `.git` entries, with git only
+/// when nothing else finds one (the hooks before every tool call, #202).
+fn locate(cwd: &Path, db: Option<PathBuf>, session: &str, git: bool) -> Result<Place> {
+    let here = |db: PathBuf, explicit: bool| Place {
+        db,
+        dir: cwd.to_owned(),
+        explicit,
     };
-    crate::guard_migration(&path, explicit)?;
-    let (branch, worktree) = crate::location_of(cwd);
+    if let Some(p) = db {
+        if !p.is_file() {
+            bail!("{} does not exist; run `nomd init`", p.display());
+        }
+        return Ok(here(p, true));
+    }
+    let nearest = if git {
+        location::find(cwd)
+    } else {
+        location::find_without_git(cwd)
+    };
+    if let Some(p) = &nearest
+        && db::knows_session(p, session)
+    {
+        return Ok(here(p.clone(), false));
+    }
+    let above = location::all_without_git(cwd)
+        .into_iter()
+        .find(|(p, _)| Some(p) != nearest.as_ref() && db::knows_session(p, session));
+    if let Some((db, dir)) = above {
+        return Ok(Place {
+            db,
+            dir,
+            explicit: false,
+        });
+    }
+    match nearest.or_else(|| if git { None } else { location::find(cwd) }) {
+        Some(p) => Ok(here(p, false)),
+        None => Err(NoDatabase(cwd.to_owned()).into()),
+    }
+}
+
+/// The store of a hook of session `session` run in `cwd` ([`locate`]), and
+/// the folder its git readings come from.
+fn open(cwd: &Path, db: Option<PathBuf>, session: &str) -> Result<(PathBuf, Store, PathBuf)> {
+    let place = locate(cwd, db, session, true)?;
+    crate::guard_migration(&place.db, place.explicit)?;
+    let (branch, worktree) = crate::location_of(&place.dir);
     let actor = Actor {
         session_id: None,
         agent: None,
         branch,
         worktree,
     };
-    let store = Store::open(&path, actor).with_context(|| format!("opening {}", path.display()))?;
-    Ok((path, store))
+    let store =
+        Store::open(&place.db, actor).with_context(|| format!("opening {}", place.db.display()))?;
+    Ok((place.db, store, place.dir))
 }
 
 /// PreToolUse on Bash (#202): the rules whose command trigger matches the
@@ -603,7 +673,7 @@ fn command_rules(
     else {
         return Ok(None);
     };
-    let mut store = open_without_git(cwd, db)?;
+    let mut store = open_without_git(cwd, db, session)?;
     if store.attach_session(session)?.is_none() {
         return Ok(None);
     }
@@ -633,27 +703,22 @@ fn record_call(
     else {
         return Ok(None);
     };
-    let mut store = open_without_git(cwd, db)?;
+    let mut store = open_without_git(cwd, db, session)?;
     if store.attach_session(session)?.is_some() {
         store.record_call(call, input.agent_id.as_deref(), input.agent_type.as_deref())?;
     }
     Ok(None)
 }
 
-/// The database for a hook that runs before every tool call it matches
-/// (#202, #254): found from the `.git` entries, without starting git; the
-/// actor has no branch, so it writes no events.
-fn open_without_git(cwd: &Path, db: Option<PathBuf>) -> Result<Store> {
-    let explicit = db.is_some();
-    let path = match db {
-        Some(p) if p.is_file() => p,
-        Some(p) => bail!("{} does not exist; run `nomd init`", p.display()),
-        None => location::find_without_git(cwd)
-            .or_else(|| location::find(cwd))
-            .ok_or_else(|| NoDatabase(cwd.to_owned()))?,
-    };
-    crate::guard_migration(&path, explicit)?;
-    Store::open(&path, Actor::default()).with_context(|| format!("opening {}", path.display()))
+/// The database for a hook of session `session` that runs before every
+/// tool call it matches (#202, #254): found from the `.git` entries,
+/// without starting git ([`locate`]); the actor has no branch, so it
+/// writes no events.
+fn open_without_git(cwd: &Path, db: Option<PathBuf>, session: &str) -> Result<Store> {
+    let place = locate(cwd, db, session, false)?;
+    crate::guard_migration(&place.db, place.explicit)?;
+    Store::open(&place.db, Actor::default())
+        .with_context(|| format!("opening {}", place.db.display()))
 }
 
 fn context_output(event: Event, text: &str) -> Option<String> {

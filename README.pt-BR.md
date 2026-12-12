@@ -65,7 +65,10 @@ chave, a seleção é só mecânica.
 
 - **Um banco por repositório**, em `<git-common-dir>/nomd/state.db`: dentro do
   `.git`, compartilhado por todas as worktrees, nunca commitado. Fora do git:
-  `.nomd/state.db`. `--db` / `NOMD_DB` trocam o caminho.
+  `.nomd/state.db`. `--db` / `NOMD_DB` trocam o caminho. A sessão que passa
+  para outra worktree, ou para um repositório aninhado no projeto (um
+  submódulo, um clone em `vendor/`), segue no banco dela: os hooks a
+  acompanham.
 - **Um único caminho de escrita.** O agente nunca roda SQL. As ferramentas MCP
   e a CLI chamam as mesmas operações do núcleo; cada uma é uma transação
   `BEGIN IMMEDIATE` que valida, grava e acrescenta um evento (quem, qual

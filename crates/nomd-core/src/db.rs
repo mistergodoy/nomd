@@ -45,6 +45,7 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0017_agents.sql"),
     include_str!("../migrations/0018_triggers_resolution.sql"),
     include_str!("../migrations/0019_tool_calls.sql"),
+    include_str!("../migrations/0020_commit_worktree.sql"),
 ];
 
 /// Schema version this binary writes.
@@ -131,6 +132,27 @@ pub fn pending_migration(path: &Path) -> Result<Option<i64>> {
     conn.busy_timeout(Duration::from_secs(5))?;
     let found = user_version(&conn)?;
     Ok((found > 0 && found < schema_version()).then_some(found))
+}
+
+/// Whether the database at `path` has the session Claude Code knows as
+/// `external_id`, read without opening it for writing (no migration):
+/// which of the databases on the way up a hook's session belongs to
+/// (#261). `false` when it cannot be read; whoever opens it then says why.
+pub fn knows_session(path: &Path, external_id: &str) -> bool {
+    use rusqlite::OpenFlags;
+    let Ok(conn) = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return false;
+    };
+    let _ = conn.busy_timeout(Duration::from_secs(5));
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sessions WHERE external_id = ?1)",
+        [external_id.trim()],
+        |r| r.get(0),
+    )
+    .unwrap_or(false)
 }
 
 /// Refuses a connection whose database a newer binary migrated after it

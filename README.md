@@ -63,7 +63,9 @@ the selection is mechanical only.
 
 - **One database per repository**, at `<git-common-dir>/nomd/state.db`: inside
   `.git`, shared by every worktree, never committed. Outside git:
-  `.nomd/state.db`. `--db` / `NOMD_DB` override it.
+  `.nomd/state.db`. `--db` / `NOMD_DB` override it. A session that moves
+  into another worktree, or into a repository nested in the project (a
+  submodule, a clone in `vendor/`), keeps its database: the hooks follow it.
 - **One write path.** The agent never runs SQL. The MCP tools and the CLI call
   the same core operations; each is one `BEGIN IMMEDIATE` transaction that
   validates, writes and appends an event (who, which session, which branch).
