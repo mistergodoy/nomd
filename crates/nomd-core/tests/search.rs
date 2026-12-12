@@ -97,6 +97,34 @@ fn phrase_is_ordered_and_required() {
     assert_eq!(both, vec![id[0], id[1], id[2]]);
 }
 
+/// #287: beside a phrase, a bare word no item has does not empty the
+/// result, and one some items have puts them first.
+#[test]
+fn bare_words_beside_a_phrase_only_rank() {
+    let (s, id) = store_with(&[
+        ("Juiz de relevância", None),
+        ("Relevância do juiz", None),
+        ("Timeout do hook", None),
+        ("Parser lento", None),
+        ("Banco de dados", None),
+        ("Juiz de relevância estoura o timeout da sessão", None),
+    ]);
+    // The shorter item ranks first on the phrase alone...
+    assert_eq!(ids(&s, "\"juiz de relevância\""), vec![id[0], id[5]]);
+    let mut absent = ids(&s, "\"juiz de relevância\" xyzzyqq");
+    absent.sort();
+    assert_eq!(absent, vec![id[0], id[5]], "the bare word only ranks");
+    // ...and the word puts the one that has it first; the item with the
+    // word and not the phrase stays out.
+    assert_eq!(
+        ids(&s, "\"juiz de relevância\" timeout"),
+        vec![id[5], id[0]]
+    );
+    let mut prefix = ids(&s, "\"juiz de relevância\" xyz*");
+    prefix.sort();
+    assert_eq!(prefix, vec![id[0], id[5]], "a prefix beside a phrase too");
+}
+
 #[test]
 fn title_outweighs_body_and_more_words_rank_higher() {
     let (s, id) = store_with(&[

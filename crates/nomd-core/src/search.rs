@@ -131,6 +131,15 @@ pub fn search_text(text: &str) -> String {
 /// - `word*`: prefix search.
 /// - `"quoted phrase"`: words in that order; phrases are required.
 ///
+/// Beside a phrase, bare words and prefixes only rank (#287): an item with
+/// the phrases and none of them still comes. FTS5 has no optional operator,
+/// and BM25 only weighs the phrases written in the query, so the words go
+/// in a branch that adds nothing to what matches:
+/// `phrases OR (phrases AND (words))`. A phrase in an AND branch that fails
+/// on a row weighs nothing there, so an item without the words scores as
+/// on the phrases alone, and one with some scores the phrases twice plus
+/// the words.
+///
 /// Returns `None` when there is nothing to search for.
 pub fn fts_query(input: &str) -> Option<String> {
     let mut required = Vec::new();
@@ -166,7 +175,7 @@ pub fn fts_query(input: &str) -> Option<String> {
     let optional = (!optional.is_empty()).then(|| optional.join(" OR "));
     let required = (!required.is_empty()).then(|| required.join(" AND "));
     match (required, optional) {
-        (Some(r), Some(o)) => Some(format!("{r} AND ({o})")),
+        (Some(r), Some(o)) => Some(format!("({r}) OR (({r}) AND ({o}))")),
         (Some(r), None) => Some(r),
         (None, o) => o,
     }
@@ -379,7 +388,14 @@ mod tests {
         assert_eq!(fts_query("config*").as_deref(), Some("\"config\"*"));
         assert_eq!(
             fts_query("\"banco de dados\" lento").as_deref(),
-            Some("\"banc de dad\" AND (\"lent\")")
+            Some("(\"banc de dad\") OR ((\"banc de dad\") AND (\"lent\"))")
+        );
+        assert_eq!(
+            fts_query("\"banco de dados\" \"parser\" lento config*").as_deref(),
+            Some(
+                "(\"banc de dad\" AND \"pars\") OR ((\"banc de dad\" AND \"pars\") \
+                 AND (\"lent\" OR \"config\"*))"
+            )
         );
         assert_eq!(fts_query("\"Banco\"").as_deref(), Some("\"banc\""));
     }
