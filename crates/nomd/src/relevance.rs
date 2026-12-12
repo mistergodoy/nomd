@@ -16,7 +16,10 @@
 //!
 //! `NOMD_RELEVANCE_MODEL` changes the model. A failure or a timeout keeps
 //! the mechanical selection: the message is never left without context
-//! because the judge did not answer.
+//! because the judge did not answer. For that the judge's time limit (15 s
+//! for Jev, its retry included; 20 s for the CLI) stays well under the
+//! hook's (30 s): Claude Code kills a hook that passes its own, and the
+//! message then gets nothing at all (#265).
 //!
 //! What goes out: the message, the newest handoff and the start of each
 //! candidate (title and up to 400 characters of body), to TypeSafe's API
@@ -28,14 +31,27 @@ use std::time::Duration;
 use nomd_core::context::{Candidate, RelevanceAsk, RelevanceJudge};
 use serde_json::{Map, Value, json};
 
+use crate::hook;
 use crate::judge::{answer_json, find_claude, jev, run_claude_within};
 
 const JEV_URL: &str = "https://api.typesafe.ai/v1/systemone";
 const JEV_MODEL: &str = "jev-latest";
 const CLAUDE_MODEL: &str = "haiku";
-/// The hook waits for this, every message: short.
+/// The message hook waits for the judge, every message: short, and well
+/// under the hook's own limit ([`hook::TIMEOUT`]). Past it Claude Code
+/// kills the hook, and the message goes without any context, not even
+/// the mechanical selection a failed judge leaves (#265). Jev's limit
+/// covers its retry (`jev::post`).
 const JEV_TIMEOUT: Duration = Duration::from_secs(15);
-const CLAUDE_TIMEOUT: Duration = Duration::from_secs(40);
+const CLAUDE_TIMEOUT: Duration = Duration::from_secs(20);
+/// What the hook keeps of its limit for its own work: the database, git,
+/// the selection and the answer.
+const HOOK_MARGIN: Duration = Duration::from_secs(10);
+const _: () = assert!(
+    JEV_TIMEOUT.as_secs() + HOOK_MARGIN.as_secs() <= hook::TIMEOUT.as_secs()
+        && CLAUDE_TIMEOUT.as_secs() + HOOK_MARGIN.as_secs() <= hook::TIMEOUT.as_secs(),
+    "the relevance judge must answer well within the hook's time limit"
+);
 /// Probability from which Jev's "yes" keeps an entry. Measured on
 /// 08/12/2026 (#102) with 14 real messages, each against the database as
 /// it was when it was sent (118 candidates, 3 needed): from 0.5, 7 to 9

@@ -83,6 +83,7 @@
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use clap::ValueEnum;
@@ -173,6 +174,11 @@ const NOMD_TOOLS: &str = "mcp__nomd__.*";
 /// streamed to the conversation. A tool missing on a platform never
 /// matches.
 const SHELL_TOOLS: [&str; 3] = ["Bash", "PowerShell", "Monitor"];
+
+/// The time limit `init --hooks` gives each hook. Claude Code kills a hook
+/// that passes it and takes nothing from it: what a hook waits for (the
+/// relevance judge, `relevance.rs`) stays well under it (#265).
+pub const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The fields nomd reads; Claude Code sends more.
 #[derive(Debug, Default, Deserialize)]
@@ -894,7 +900,7 @@ pub fn install(settings: &mut serde_json::Value, shell: bool) -> Result<usize> {
                 continue;
             }
             let mut group = json!({
-                "hooks": [{ "type": "command", "command": command, "timeout": 30 }]
+                "hooks": [{ "type": "command", "command": command, "timeout": TIMEOUT.as_secs() }]
             });
             if let Some(m) = matcher {
                 group["matcher"] = json!(m);

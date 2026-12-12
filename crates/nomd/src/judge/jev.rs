@@ -9,7 +9,7 @@
 //! - `NOMD_JUDGE_MODEL`: the model (default `jev-latest`).
 //! - `NOMD_JUDGE_URL`: the endpoint (default the System One API; tests).
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nomd_core::topics::{TopicJudge, Verdict};
 use serde_json::{Map, Value, json};
@@ -135,12 +135,32 @@ fn parse(answer: &Value, existing: &[(String, String)]) -> Result<Verdict, Strin
     Ok(Verdict { same_as, close })
 }
 
+/// The wait before the one retry after a 429 or a 529.
+const RETRY_WAIT: Duration = Duration::from_secs(1);
+
 /// POSTs a request to the System One API; retries once on 429 (rate
 /// limit) and 529 (overloaded), as TypeSafe asks. Also used by the
-/// relevance judge (`relevance.rs`).
+/// relevance judge (`relevance.rs`), the kind judge (`kind_judge.rs`) and
+/// the check for an item already recorded (`similar.rs`).
+///
+/// `timeout` is the whole call's, the retry included (#388): the retry
+/// gets only what the first try left, and is made only when, after the
+/// wait, more than the wait itself is left. The message hook relies on
+/// it: Claude Code kills the hook at its own limit (#265).
 pub(crate) fn post(url: &str, key: &str, body: &Value, timeout: Duration) -> Result<Value, String> {
+    post_waiting(url, key, body, timeout, RETRY_WAIT)
+}
+
+/// [`post`] with the wait before the retry given (tests).
+fn post_waiting(
+    url: &str,
+    key: &str,
+    body: &Value,
+    timeout: Duration,
+    retry_wait: Duration,
+) -> Result<Value, String> {
+    let deadline = Instant::now() + timeout;
     let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(timeout))
         .http_status_as_error(false)
         .build()
         .into();
@@ -149,8 +169,12 @@ pub(crate) fn post(url: &str, key: &str, body: &Value, timeout: Duration) -> Res
     let mut attempt = 0;
     loop {
         attempt += 1;
+        let left = deadline.saturating_duration_since(Instant::now());
         let mut resp = agent
             .post(url)
+            .config()
+            .timeout_global(Some(left))
+            .build()
             .header("Authorization", auth.as_str())
             .header("Content-Type", "application/json")
             .send(body.as_str())
@@ -165,7 +189,12 @@ pub(crate) fn post(url: &str, key: &str, body: &Value, timeout: Duration) -> Res
                 return serde_json::from_str(&text)
                     .map_err(|e| format!("unreadable answer from Jev: {e}"));
             }
-            429 | 529 if attempt == 1 => std::thread::sleep(Duration::from_secs(1)),
+            429 | 529
+                if attempt == 1
+                    && deadline.saturating_duration_since(Instant::now()) > retry_wait * 2 =>
+            {
+                std::thread::sleep(retry_wait)
+            }
             401 => {
                 return Err("TypeSafe refused the key (401): check TYPESAFE_API_KEY".to_owned());
             }
@@ -181,7 +210,9 @@ pub(crate) fn post(url: &str, key: &str, body: &Value, timeout: Duration) -> Res
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn pool() -> Vec<(String, String)> {
         vec![
@@ -190,38 +221,138 @@ mod tests {
         ]
     }
 
+    /// Reads one HTTP request: head and body.
+    fn read_request(stream: &TcpStream) -> String {
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut head = String::new();
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = v.trim().parse().unwrap();
+            }
+            head.push_str(&line);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let mut req = vec![0; length];
+        reader.read_exact(&mut req).unwrap();
+        head + &String::from_utf8(req).unwrap()
+    }
+
+    fn respond(mut stream: &TcpStream, status: &str, body: &str) {
+        write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    }
+
     /// Serves one HTTP response; the thread returns the request it got.
     fn serve(status: &'static str, body: String) -> (String, std::thread::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1/systemone", listener.local_addr().unwrap());
         let handle = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut head = String::new();
-            let mut length = 0;
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    length = v.trim().parse().unwrap();
-                }
-                head.push_str(&line);
-                if line == "\r\n" {
-                    break;
-                }
-            }
-            let mut req = vec![0; length];
-            reader.read_exact(&mut req).unwrap();
-            let mut stream = stream;
-            write!(
-                stream,
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            )
-            .unwrap();
-            head + &String::from_utf8(req).unwrap()
+            let req = read_request(&stream);
+            respond(&stream, status, &body);
+            req
         });
         (url, handle)
+    }
+
+    /// What the scripted server does with a request.
+    enum Step {
+        /// Answers with this status, after a while.
+        Answer(Duration, &'static str),
+        /// Never answers: waits until the client gives up.
+        Hang,
+    }
+
+    /// Serves one connection per step, in order, then stops listening;
+    /// counts the requests it read.
+    fn serve_steps(steps: Vec<Step>) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/systemone", listener.local_addr().unwrap());
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&count);
+        std::thread::spawn(move || {
+            for step in steps {
+                let (stream, _) = listener.accept().unwrap();
+                read_request(&stream);
+                seen.fetch_add(1, Ordering::SeqCst);
+                match step {
+                    Step::Answer(after, status) => {
+                        std::thread::sleep(after);
+                        respond(&stream, status, r#"{"answers":{}}"#);
+                    }
+                    Step::Hang => {
+                        let _ = (&stream).read_to_end(&mut Vec::new());
+                    }
+                }
+            }
+        });
+        (url, count)
+    }
+
+    const BUSY: &str = "529 Site Overloaded";
+
+    #[test]
+    fn a_busy_api_is_tried_once_more() {
+        let (url, count) = serve_steps(vec![
+            Step::Answer(Duration::ZERO, BUSY),
+            Step::Answer(Duration::ZERO, "200 OK"),
+        ]);
+        let answer = post_waiting(
+            &url,
+            "k",
+            &json!({}),
+            Duration::from_secs(10),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+        assert_eq!(answer, json!({"answers": {}}));
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+    }
+
+    /// #388: the retry gets what the first try left, not the whole limit
+    /// again (1 s + 0.2 s + 2 s before).
+    #[test]
+    fn the_retry_gets_only_what_is_left_of_the_limit() {
+        let (url, count) =
+            serve_steps(vec![Step::Answer(Duration::from_secs(1), BUSY), Step::Hang]);
+        let start = Instant::now();
+        let e = post_waiting(
+            &url,
+            "k",
+            &json!({}),
+            Duration::from_secs(2),
+            Duration::from_millis(200),
+        )
+        .unwrap_err();
+        let took = start.elapsed();
+        assert!(e.starts_with("calling Jev"), "{e}");
+        assert_eq!(count.load(Ordering::SeqCst), 2, "tried again");
+        assert!(took < Duration::from_millis(2600), "{took:?}");
+    }
+
+    /// #388: no retry when the wait would leave no time for it.
+    #[test]
+    fn no_retry_when_the_limit_has_no_room_for_it() {
+        let (url, count) = serve_steps(vec![Step::Answer(Duration::from_millis(1500), BUSY)]);
+        let e = post_waiting(
+            &url,
+            "k",
+            &json!({}),
+            Duration::from_secs(2),
+            Duration::from_millis(400),
+        )
+        .unwrap_err();
+        assert!(e.starts_with("Jev answered 529"), "{e}");
+        assert_eq!(count.load(Ordering::SeqCst), 1);
     }
 
     fn jev(url: String) -> Jev {
