@@ -42,6 +42,41 @@ pub fn verify(store: &mut Store, cwd: &Path, fix: bool, quick: bool) -> Result<(
     Ok(())
 }
 
+/// `nomd branch base`: the base, or with `name` set it (#269). In a
+/// repository, a name that is no branch of it (local or of a remote) is
+/// refused: a typo would leave every write pending.
+pub fn base(store: &mut Store, cwd: &Path, name: Option<&str>) -> Result<()> {
+    let Some(name) = name.map(str::trim) else {
+        println!("base branch: {}", store.base_branch().unwrap_or("-"));
+        return Ok(());
+    };
+    if store.base_branch() == Some(name) {
+        println!("base branch: {name} (unchanged)");
+        return Ok(());
+    }
+    if let Some(g) = git::info(cwd)
+        && git::head_commit(&g.toplevel).is_some()
+        && !git::branch_exists(&g.toplevel, name)
+    {
+        bail!("{name} is not a branch of this repository (local or of a remote)");
+    }
+    let pending = store
+        .list_branches()?
+        .into_iter()
+        .find(|b| b.name == name && b.state == "active")
+        .map_or(0, |b| b.events);
+    let old = store.base_branch().map(str::to_owned);
+    store.set_base_branch(name)?;
+    match old {
+        Some(old) => println!("base branch: {name} (was {old})"),
+        None => println!("base branch: {name}"),
+    }
+    if pending > 0 {
+        println!("{pending} pending event(s) written on {name} are definitive now");
+    }
+    Ok(())
+}
+
 pub fn branches(store: &Store, cwd: &Path) -> Result<()> {
     let list = store.list_branches()?;
     if list.is_empty() {
@@ -51,6 +86,7 @@ pub fn branches(store: &Store, cwd: &Path) -> Result<()> {
         );
         return Ok(());
     }
+    println!("base: {}", store.base_branch().unwrap_or("-"));
     let review = match git::info(cwd) {
         Some(g) => store.review_branches(&g.toplevel)?,
         None => Vec::new(),

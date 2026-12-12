@@ -281,19 +281,33 @@ impl Store {
         crate::search::reindex(&mut self.conn)
     }
 
-    /// Branch whose writes are definitive (see [`crate::branch`]).
+    /// Branch whose writes are definitive (see [`crate::branch`]). Set by
+    /// `init`; changed by `nomd branch base` or by verify when the base was
+    /// renamed (#269). What the new base wrote while it was pending becomes
+    /// definitive. The old one is marked resolved (a `branch`/`state` event
+    /// to `merged`, the mark a resumed branch counts from): what it wrote
+    /// as the base stays definitive if a branch of that name comes back,
+    /// instead of counting as that branch's pending work.
     pub fn set_base_branch(&mut self, name: &str) -> Result<()> {
         let name = name.trim();
         if name.is_empty() {
             return Err(Error::invalid("base branch name is empty"));
         }
-        let old = self.base_branch.clone();
-        if old.as_deref() == Some(name) {
-            return Ok(());
-        }
         // Not `write`: that would register the branch as pending before it
         // becomes the base.
         self.write_with(false, |w| {
+            // Under the lock: another process may have changed it.
+            let old: Option<String> = w
+                .conn
+                .query_row(
+                    "SELECT value FROM meta WHERE key = 'base_branch'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if old.as_deref() == Some(name) {
+                return Ok(());
+            }
             w.conn.execute(
                 "INSERT INTO meta(key, value) VALUES ('base_branch', ?1)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -309,7 +323,18 @@ impl Store {
                 Some("base"),
                 old.as_deref(),
                 Some(name),
-            )
+            )?;
+            match old {
+                Some(old) => w.event(
+                    "branch",
+                    &old,
+                    "update",
+                    Some("state"),
+                    Some("base"),
+                    Some("merged"),
+                ),
+                None => Ok(()),
+            }
         })?;
         self.base_branch = Some(name.to_owned());
         Ok(())
@@ -333,6 +358,17 @@ impl Store {
             ..
         } = self;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Read under the lock, not kept from the open: another process (the
+        // start of a session, `nomd branch base`) may have changed the base
+        // since this store opened, and a long-lived one (the MCP server)
+        // would go on registering the new base as a pending branch (#269).
+        *base_branch = tx
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'base_branch'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
         if register_branch
             && let Some(b) = actor.branch.as_deref()
             && Some(b) != base_branch.as_deref()

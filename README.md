@@ -148,6 +148,11 @@ it changed are restored; notes, decisions, bugs, rules and items marked
 changed elsewhere since then is reported as a conflict and left alone.
 Merged branches, including merged-and-deleted ones, are detected from git.
 
+The base branch, whose writes are definitive, is recorded by `nomd init`
+(`origin/HEAD`, else the current branch). Renamed afterwards (`git branch -M
+main` after an init on `master`), `nomd verify --fix` follows the rename;
+`nomd branch base main` sets it by hand.
+
 ### Keeping it healthy
 
 - `nomd verify [--fix] [--quick]`: SQLite integrity, foreign keys, FTS

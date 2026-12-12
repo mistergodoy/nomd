@@ -492,3 +492,48 @@ fn discard_puts_back_work_in_progress_without_a_holder() {
             .is_err()
     );
 }
+
+/// #269: the base changed by another process (the start of a session's
+/// verify, `nomd branch base`) counts at the next write of a store opened
+/// before: the MCP server lives for the whole session, and it would go on
+/// taking the new base for a branch and registering it as pending. A
+/// branch named like the old base later does not take what the old base
+/// wrote for its own pending work.
+#[test]
+fn a_store_opened_before_the_base_changed_writes_on_the_new_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("state.db");
+    let on = |b: &str| Actor {
+        branch: Some(b.into()),
+        ..Actor::default()
+    };
+    let mut cli = Store::open(&db, on("master")).unwrap();
+    cli.set_base_branch("master").unwrap();
+    let old = task(&mut cli, Kind::Task, "Written on master, the base");
+    let mut server = Store::open(&db, on("main")).unwrap();
+    let early = task(&mut server, Kind::Task, "Written on main, a branch then");
+    assert_eq!(server.get_item(early).unwrap().pending_on, ["main"]);
+
+    cli.set_base_branch("main").unwrap();
+    assert!(server.get_item(early).unwrap().pending_on.is_empty());
+    let late = task(&mut server, Kind::Task, "Written on main, the base now");
+    assert!(server.get_item(late).unwrap().pending_on.is_empty());
+    assert_eq!(server.base_branch(), Some("main"));
+    assert!(
+        server.list_branches().unwrap().is_empty(),
+        "main not registered"
+    );
+
+    // Written on a branch master now: only that is pending on it.
+    cli.set_status(old, Status::InProgress, None).unwrap();
+    assert_eq!(server.get_item(old).unwrap().pending_on, ["master"]);
+    let plan = cli.discard_plan("master").unwrap();
+    assert!(plan.discard.is_empty(), "{:?}", plan.discard);
+    assert!(
+        plan.restore
+            .iter()
+            .any(|c| c.item == old && c.field == "status"),
+        "{:?}",
+        plan.restore
+    );
+}

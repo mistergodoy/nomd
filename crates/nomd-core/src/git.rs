@@ -306,20 +306,43 @@ pub fn renamed_from(dir: &Path, branch: &str) -> Vec<String> {
 /// Local branches by the names they had before (#182): old name →
 /// current one, from each branch's reflog ([`renamed_from`]).
 pub fn renames(dir: &Path) -> Vec<(String, String)> {
-    let Some(list) = run(
-        dir,
-        &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
-    ) else {
-        return Vec::new();
-    };
-    list.lines()
-        .filter(|b| !b.is_empty())
+    local_branches(dir)
+        .into_iter()
         .flat_map(|b| {
-            renamed_from(dir, b)
+            renamed_from(dir, &b)
                 .into_iter()
-                .map(move |old| (old, b.to_owned()))
+                .map(move |old| (old, b.clone()))
         })
         .collect()
+}
+
+/// The local branches, by name. Empty outside git.
+pub fn local_branches(dir: &Path) -> Vec<String> {
+    // lstrip, not short: a branch named like a tag stays unambiguous.
+    run(
+        dir,
+        &["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"],
+    )
+    .unwrap_or_default()
+    .lines()
+    .filter(|b| !b.is_empty())
+    .map(str::to_owned)
+    .collect()
+}
+
+/// Whether `branch` is a local branch or a remote-tracking one of any
+/// remote (`refs/remotes/<remote>/<branch>`).
+pub fn branch_exists(dir: &Path, branch: &str) -> bool {
+    commit_of(dir, &format!("refs/heads/{branch}")).is_some()
+        || run(
+            dir,
+            &[
+                "for-each-ref",
+                "--format=%(refname:lstrip=3)",
+                "refs/remotes",
+            ],
+        )
+        .is_some_and(|list| list.lines().any(|b| b == branch))
 }
 
 /// The repository's worktrees that exist (`git worktree list`): each one's
@@ -574,10 +597,15 @@ pub fn is_ancestor(dir: &Path, a: &str, b: &str) -> bool {
 /// The branch the repository treats as base: `origin/HEAD` when known,
 /// otherwise the current branch.
 pub fn default_branch(dir: &Path) -> Option<String> {
+    origin_head(dir).or_else(|| info(dir)?.branch)
+}
+
+/// The branch `origin/HEAD` points to (the remote's default branch, as of
+/// the clone or the last `git remote set-head`), if known.
+pub fn origin_head(dir: &Path) -> Option<String> {
     run(
         dir,
         &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
     )
     .and_then(|r| r.strip_prefix("origin/").map(str::to_owned))
-    .or_else(|| info(dir)?.branch)
 }

@@ -13,7 +13,8 @@
 //! `search_*` columns, cycles in `blocks` and `parent_id`, items
 //! `in_progress` untouched for 14+ days, sessions never ended (no activity
 //! for more than a day, or their transcript deleted), claims of ended
-//! sessions, claims 3+ days old, branches to resolve (`branch.rs`),
+//! sessions, claims 3+ days old, the base branch gone from the repository
+//! (renamed, it is followed; #269), branches to resolve (`branch.rs`),
 //! branches written to after being resolved, worktrees gone (the focus of
 //! one that was moved follows it, by its branch; sessions left open in one
 //! that was removed are ended), tags that are not topics, and
@@ -38,8 +39,8 @@
 //!
 //! With `fix`, only safe repairs are made: rebuilding the search index,
 //! ending those sessions (and releasing their claims), releasing claims of
-//! ended sessions, and marking branches the repository shows as merged. The
-//! rest is reported.
+//! ended sessions, making the branch the base was renamed to the base, and
+//! marking branches the repository shows as merged. The rest is reported.
 //!
 //! At `SessionStart` the hook takes the daily backup and runs
 //! `verify --quick --fix`; what is left as a warning or error goes into the
@@ -204,6 +205,79 @@ impl Store {
                 false,
             );
         }
+        Ok(())
+    }
+
+    /// The base is in the repository (#269). `init` records it once, and a
+    /// base renamed afterwards (`git branch -M main` after an init on
+    /// `master`, the flow GitHub suggests) left every write on the main
+    /// line pending and no merge detected. Renamed, by the new branch's
+    /// reflog (as #182 reads it for the other branches), the base follows
+    /// it with `fix`: the new name's pending writes become definitive.
+    /// Gone with no rename, or renamed to more than one branch, it is
+    /// reported with the command that sets it. Deleted only locally, its
+    /// remote branch still counts and nothing is said; nor before the
+    /// first commit, when no branch exists yet.
+    fn check_base(
+        &mut self,
+        repo: &Path,
+        fix: bool,
+        push: &mut impl FnMut(Severity, &'static str, String, bool),
+    ) -> Result<()> {
+        let Some(base) = self.base_branch().map(str::to_owned) else {
+            return Ok(());
+        };
+        if git::commit_of(repo, &format!("refs/heads/{base}")).is_some()
+            || git::head_commit(repo).is_none()
+        {
+            return Ok(());
+        }
+        let mut to: Vec<String> = git::renames(repo)
+            .into_iter()
+            .filter(|(old, _)| *old == base)
+            .map(|(_, new)| new)
+            .collect();
+        to.sort();
+        to.dedup();
+        if let [new] = to.as_slice() {
+            let fixed = fix && self.set_base_branch(new).is_ok();
+            push(
+                Severity::Warning,
+                "branches",
+                format!(
+                    "the base branch {base} was renamed to {new}{}",
+                    if fixed {
+                        format!(": {new} is the base now")
+                    } else {
+                        format!("; nomd verify --fix (or nomd branch base {new}) makes it the base")
+                    }
+                ),
+                fixed,
+            );
+            return Ok(());
+        }
+        if to.is_empty() && !self.base_commits(repo).is_empty() {
+            return Ok(());
+        }
+        let hint = if to.is_empty() {
+            match (git::origin_head(repo), git::local_branches(repo).as_slice()) {
+                (Some(h), _) if h != base => format!(" (origin/HEAD is {h})"),
+                (_, [only]) => format!(" (the only local branch is {only})"),
+                _ => String::new(),
+            }
+        } else {
+            format!(" (it was renamed to {})", to.join(" and to "))
+        };
+        push(
+            Severity::Warning,
+            "branches",
+            format!(
+                "the base branch {base} is not in the repository: every write on the main line \
+                 stays pending and no merge is detected. Set the base: nomd branch base \
+                 NAME{hint}"
+            ),
+            false,
+        );
         Ok(())
     }
 
@@ -600,6 +674,9 @@ impl Store {
 
         // ---- branches
         if let Some(repo) = repo {
+            // First the base (#269): a rename is followed here, so the
+            // review below compares with the branch it became.
+            self.check_base(repo, opts.fix, &mut push)?;
             for (b, verdict) in self.review_branches(repo)? {
                 match verdict {
                     Verdict::Merged { commit } => {

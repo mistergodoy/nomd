@@ -156,6 +156,11 @@ campo que alguém mudou em outro lugar depois disso é relatado como conflito e
 não é tocado. Branches mergeadas, inclusive as mergeadas e apagadas, são
 detectadas pelo git.
 
+A branch base, cujas escritas são definitivas, é gravada pelo `nomd init`
+(`origin/HEAD`, senão a branch atual). Renomeada depois (`git branch -M main`
+depois de um init em `master`), o `nomd verify --fix` segue o rename; `nomd
+branch base main` a troca à mão.
+
 ### Mantendo o banco saudável
 
 - `nomd verify [--fix] [--quick]`: integridade do SQLite, chaves

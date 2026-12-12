@@ -597,7 +597,7 @@ pub const CLI: &[Entry] = &[
     },
     Entry {
         name: "branch",
-        pt: "Branches com escritas pendentes: listar, marcar como merged, descartar",
+        pt: "Branches com escritas pendentes: listar, marcar como merged, descartar; a base",
         examples: &[],
     },
     Entry {
@@ -628,6 +628,22 @@ pub const CLI: &[Entry] = &[
                 "Simulação: o que seria desfeito, mantido ou conflita.",
             ),
             ex("nomd branch discard feat-x --yes", "Do it.", "Aplica."),
+        ],
+    },
+    Entry {
+        name: "branch base",
+        pt: "Mostra a branch base, cujas escritas são definitivas, ou a troca",
+        examples: &[
+            ex(
+                "nomd branch base",
+                "Which branch is the base.",
+                "Qual branch é a base.",
+            ),
+            ex(
+                "nomd branch base main",
+                "The base was master and is gone with no rename to follow: main is the base now.",
+                "A base era master e sumiu sem rename a seguir: main passa a ser a base.",
+            ),
         ],
     },
     Entry {

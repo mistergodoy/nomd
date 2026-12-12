@@ -194,6 +194,121 @@ fn renaming_a_branch_with_pending_writes() {
     );
 }
 
+/// A repository on `master`, `nomd init` run in it (the base is master),
+/// with `commits` commits made before the init.
+fn repo_on_master(commits: usize) -> tempfile::TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    git(d, &["init", "-q", "-b", "master"]);
+    git(d, &["config", "user.name", "t"]);
+    git(d, &["config", "user.email", "t@example.invalid"]);
+    for n in 0..commits {
+        commit(d, &format!("{n}.txt"));
+    }
+    assert!(ok(d, &["init"]).contains("base branch: master"));
+    tmp
+}
+
+/// #269: the base renamed after the init (`git branch -M main`, the flow
+/// GitHub suggests, on a machine whose git starts repositories on
+/// master). Until verify sees it, main is taken for a branch: what is
+/// written there is pending, and a branch merged into it and deleted is
+/// not judged (no question about discarding it). `verify --fix` follows
+/// the rename by main's reflog: main is the base, its writes are
+/// definitive, and the merge is found. A branch named master afterwards
+/// does not take the old base's writes for its own.
+#[test]
+fn renaming_the_base_after_init() {
+    let tmp = repo_on_master(1);
+    let d = tmp.path();
+    ok(d, &["add", "On master"]); // #1
+    git(d, &["branch", "-M", "main"]);
+    ok(d, &["add", "On main"]); // #2
+    assert_eq!(pending(d, "2").as_deref(), Some("main"));
+
+    git(d, &["switch", "-q", "-c", "feat"]);
+    ok(d, &["add", "On feat"]); // #3
+    commit(d, "b.txt");
+    git(d, &["switch", "-q", "main"]);
+    git(d, &["merge", "-q", "--no-ff", "-m", "merge", "feat"]);
+    git(d, &["branch", "-q", "-d", "feat"]);
+
+    let report = ok(d, &["verify"]);
+    assert!(
+        report.contains("the base branch master was renamed to main")
+            && report.contains("nomd verify --fix"),
+        "{report}"
+    );
+    assert!(!report.contains("is gone"), "{report}");
+    assert_eq!(
+        pending(d, "2").as_deref(),
+        Some("main"),
+        "verify only says it"
+    );
+
+    let report = ok(d, &["verify", "--fix"]);
+    assert!(report.contains("main is the base now"), "{report}");
+    assert!(report.contains("feat is merged into the base"), "{report}");
+    assert_eq!(pending(d, "2"), None);
+    assert_eq!(pending(d, "3"), None);
+    assert!(ok(d, &["branch", "base"]).contains("base branch: main"));
+    ok(d, &["add", "Later on main"]); // #4
+    assert_eq!(pending(d, "4"), None);
+    let report = ok(d, &["verify", "--fix"]);
+    assert!(!report.contains("base branch"), "{report}");
+
+    // A branch named master: #1, created on master when it was the base,
+    // is only touched by it, not created on it.
+    git(d, &["switch", "-q", "-c", "master"]);
+    ok(d, &["status", "1", "in_progress"]);
+    assert_eq!(pending(d, "1").as_deref(), Some("master"));
+    let plan = ok(d, &["branch", "discard", "master"]);
+    assert!(
+        !plan.contains("discarded (created on master)") && plan.contains("#1 status"),
+        "{plan}"
+    );
+}
+
+/// #269: a base gone with no rename to follow (renamed before the first
+/// commit, when git keeps no reflog). Verify says so, with the branch to
+/// set, and judges no branch; `nomd branch base` sets it, refusing a name
+/// that is no branch.
+#[test]
+fn a_base_gone_with_no_rename_to_follow() {
+    let tmp = repo_on_master(0);
+    let d = tmp.path();
+    git(d, &["branch", "-m", "main"]);
+    commit(d, "a.txt");
+    ok(d, &["add", "On main"]); // #1
+    assert_eq!(pending(d, "1").as_deref(), Some("main"));
+
+    let report = ok(d, &["verify", "--fix"]);
+    assert!(
+        report.contains("the base branch master is not in the repository")
+            && report.contains("nomd branch base NAME (the only local branch is main)"),
+        "{report}"
+    );
+    assert_eq!(pending(d, "1").as_deref(), Some("main"), "not followed");
+
+    let typo = run(d, &["branch", "base", "mian"]);
+    assert!(!typo.status.success());
+    assert!(
+        String::from_utf8_lossy(&typo.stderr).contains("mian is not a branch"),
+        "{}",
+        String::from_utf8_lossy(&typo.stderr)
+    );
+    let out = ok(d, &["branch", "base", "main"]);
+    assert!(
+        out.contains("base branch: main (was master)")
+            && out.contains("written on main are definitive now"),
+        "{out}"
+    );
+    assert_eq!(pending(d, "1"), None);
+    let report = ok(d, &["verify"]);
+    assert!(!report.contains("base branch"), "{report}");
+    assert!(ok(d, &["branch", "base", "main"]).contains("unchanged"));
+}
+
 /// Runs `nomd hook <event>` for Claude Code session `session`: its output.
 fn hook(dir: &Path, event: &str, session: &str) -> String {
     hook_with(dir, event, session, serde_json::json!({}))

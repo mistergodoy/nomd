@@ -373,7 +373,7 @@ enum Command {
         #[arg(long)]
         quick: bool,
     },
-    /// Branches with pending writes: list, mark merged, discard.
+    /// Branches with pending writes: list, mark merged, discard; the base.
     Branch {
         #[command(subcommand)]
         command: BranchCommand,
@@ -455,6 +455,15 @@ enum BranchCommand {
         name: String,
         #[arg(long)]
         yes: bool,
+    },
+    /// Show the base branch, whose writes are definitive, or set it.
+    ///
+    /// `init` records it once (origin/HEAD, else the current branch). A
+    /// rename of it is followed by `nomd verify --fix`; this sets it by
+    /// hand: what the new base wrote while pending becomes definitive.
+    Base {
+        /// A local branch, or a branch of a remote.
+        name: Option<String>,
     },
 }
 
@@ -1359,6 +1368,7 @@ fn run(cli: Cli) -> Result<()> {
                 println!("{name}: merged; its writes are definitive");
             }
             BranchCommand::Discard { name, yes } => admin::discard(&mut store, &name, yes)?,
+            BranchCommand::Base { name } => admin::base(&mut store, &cwd, name.as_deref())?,
         },
         Command::Backup { list, keep } => admin::backup(&store, list, keep)?,
         Command::Export { out } => {

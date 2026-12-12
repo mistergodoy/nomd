@@ -71,6 +71,8 @@
 //! | written with a detached HEAD (`detached@<commit>`) | **asks**: keep (`merged`) or revert (`discard`) |
 //! | its work in the base by content (squash or rebase merge, #186) | `merged`, automatically |
 //! | branch gone and not contained in the base | **asks** (it may have been a squash merge, and reverting would undo work that landed) |
+//! | the base renamed (`git branch -M`) | the new name becomes the base, automatically |
+//! | the base gone, no rename known | **says so**; no branch is judged until `nomd branch base NAME` |
 //!
 //! - `branches.start_commit` keeps the worktree's HEAD at the branch's first
 //!   write. "Contained in the base" only counts if the last known commit
@@ -100,6 +102,18 @@
 //!   base follows (`<base>@{upstream}`, for a remote not named origin,
 //!   #193), those that exist. A merge made on the remote (a PR) counts
 //!   once fetched, without a pull; before the fetch it is still pending.
+//! - The base renamed after `init` (#269: `git branch -M main` after an
+//!   init on `master`): verify follows it by the new branch's reflog, as
+//!   for any branch, but by changing the base (`Store::set_base_branch`),
+//!   since writes on it are told from pending ones at write time. The new
+//!   name's pending writes become definitive; the old name is marked
+//!   resolved, so a branch of that name later does not take the old
+//!   base's writes as its own. With no rename to read (one made before the
+//!   first commit, the reflog expired) or more than one, verify says so
+//!   and `nomd branch base NAME` sets it. While no base exists in the
+//!   repository, no branch is judged: there is nothing to compare with.
+//!   Each write reads the base under the lock, so a long-lived process
+//!   (the MCP server) sees the change at once.
 //! - Commits git no longer has (#195): `gc --prune=now` after a branch was
 //!   deleted unmerged, or the whole history rewritten (`filter-branch`,
 //!   `filter-repo`). What cannot be read proves nothing: a deleted branch
@@ -881,14 +895,16 @@ impl Store {
         })
     }
 
-    /// Looks at the repository in `dir` for each active branch.
-    pub fn review_branches(&self, dir: &Path) -> Result<Vec<(BranchInfo, Verdict)>> {
+    /// The commits the base is at in the repository in `dir`: the local
+    /// branch, origin's, and the one it follows on a remote with another
+    /// name (#193), those that exist. Empty without a base, or when none
+    /// of them exists (a base renamed or deleted, #269).
+    pub fn base_commits(&self, dir: &Path) -> Vec<String> {
         let Some(base) = self.base_branch() else {
-            return Ok(Vec::new());
+            return Vec::new();
         };
-        // The local base, origin's, and the one it follows on a remote
-        // with another name (#193). Full refs: a tag with the base's name
-        // would win over the branch in a short one (#198).
+        // Full refs: a tag with the base's name would win over the branch
+        // in a short one (#198).
         let mut names = vec![
             format!("refs/heads/{base}"),
             format!("refs/remotes/origin/{base}"),
@@ -903,6 +919,18 @@ impl Store {
             if !bases.contains(&c) {
                 bases.push(c);
             }
+        }
+        bases
+    }
+
+    /// Looks at the repository in `dir` for each active branch. Nothing
+    /// when the base is not in it (#269): with nothing to compare to, no
+    /// branch can be told merged, and asking about each one gone would
+    /// lead to discarding work that landed. Verify says why.
+    pub fn review_branches(&self, dir: &Path) -> Result<Vec<(BranchInfo, Verdict)>> {
+        let bases = self.base_commits(dir);
+        if bases.is_empty() {
+            return Ok(Vec::new());
         }
         let mut out = Vec::new();
         // Read once, and only if some branch is gone.
