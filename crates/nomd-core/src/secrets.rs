@@ -26,7 +26,9 @@
 //!   `*` (`AWS_ACCESS_KEY_ID=AKIA…`, a token as the user of a URL,
 //!   `**ghp_…**`);
 //! - assignments to a secret-sounding name (`password=`, `senha:`,
-//!   `api_key=`, `GITHUB_TOKEN=`...). With `=` any real value counts; with
+//!   `api_key=`, `GITHUB_TOKEN=`...), also in a pair after `?`, `&` or `#`
+//!   (a query string, a form body: `?api_key=…`, `user=bob&password=…`),
+//!   whose value ends at the next `&`. With `=` any real value counts; with
 //!   `:`, which prose uses too ("token: 3500", "senha: pede"), the value
 //!   needs letters and digits and 8 characters or more;
 //! - long random-looking strings: 40+ characters of base64 or base62 with
@@ -81,13 +83,16 @@ pub fn scan(text: &str) -> Vec<Secret> {
     let toks = tokens(text);
     for i in 0..toks.len() {
         let (pos, tok) = toks[i];
+        let before = found.len();
         if let Some((start, end)) = assignment(text, &toks, i) {
-            found.push(Secret {
-                start,
-                end,
-                kind: "a password or token assigned to a name",
-            });
-            continue;
+            // A key of a known format keeps its kind:
+            // `GITHUB_TOKEN=[secret: a GitHub token]`.
+            let kind = known(&text[start..end]).unwrap_or("a password or token assigned to a name");
+            found.push(Secret { start, end, kind });
+            // The rest of the word is still checked: a pair further on
+            // (`…?token=…`) leaves what comes before it
+            // (`https://user:pass@host/?token=…`); what falls inside the
+            // value is dropped below as an overlap.
         }
         let t = tok.trim_end_matches(['.', ':', '!', '?']);
         if let Some((start, end)) = url_password(t) {
@@ -107,7 +112,6 @@ pub fn scan(text: &str) -> Vec<Secret> {
         }
         // A key inside the word (`KEY=…`) leaves the name visible; else the
         // whole word may be one (base64 with `=` in the middle).
-        let before = found.len();
         if t.contains(INNER_SEPS) {
             inside(t, pos, &mut found);
         }
@@ -247,22 +251,32 @@ fn adjacent(gap: &str) -> bool {
 /// name sounds secret and the value is real.
 fn assignment(text: &str, toks: &[(usize, &str)], i: usize) -> Option<(usize, usize)> {
     let (pos, tok) = toks[i];
-    // `key=value` or `key:value` in one token.
-    if let Some(sep_at) = tok.find(['=', ':']) {
-        let (key, rest) = tok.split_at(sep_at);
-        let sep = rest.as_bytes()[0];
-        let value = &rest[1..];
-        if !key.is_empty() && secret_name(key) {
-            if !value.is_empty() {
+    // `key=value` or `key:value` in one token, in any of its pairs.
+    if tok.contains(['=', ':']) {
+        for (at, pair) in pairs(tok) {
+            let Some(sep_at) = pair.find(['=', ':']) else {
+                continue;
+            };
+            let (key, rest) = pair.split_at(sep_at);
+            if key.is_empty() || !secret_name(key) {
+                continue;
+            }
+            let sep = rest.as_bytes()[0];
+            let value = &rest[1..];
+            let span = if !value.is_empty() {
                 // `password=:` or `senha:` followed by nothing of its own.
-                return value_span(pos + sep_at + 1, value, sep);
+                value_span(pos + at + sep_at + 1, value, sep)
+            } else if at + pair.len() == tok.len() {
+                // `key=` then the value in the next token.
+                toks.get(i + 1)
+                    .filter(|&&(vpos, _)| adjacent(&text[pos + tok.len()..vpos]))
+                    .and_then(|&(vpos, v)| value_span(vpos, v, sep))
+            } else {
+                None
+            };
+            if span.is_some() {
+                return span;
             }
-            // `key=` then the value in the next token.
-            let (vpos, v) = *toks.get(i + 1)?;
-            if !adjacent(&text[pos + tok.len()..vpos]) {
-                return None;
-            }
-            return value_span(vpos, v, sep);
         }
         return None;
     }
@@ -277,6 +291,18 @@ fn assignment(text: &str, toks: &[(usize, &str)], i: usize) -> Option<(usize, us
         }
     }
     None
+}
+
+/// The `name=value` pairs of a word, with their byte offsets (#281): the
+/// word itself, whose value runs to its end (`password=a&b#c` is one
+/// value), then what follows each `?`, `&` or `#` up to the next `&` (a
+/// query string, a form body: `user=bob&password=…`, `?api_key=…&page=2`).
+fn pairs(t: &str) -> impl Iterator<Item = (usize, &str)> {
+    std::iter::once((0, t)).chain(t.match_indices(['?', '&', '#']).map(|(i, s)| {
+        let start = i + s.len();
+        let rest = &t[start..];
+        (start, &rest[..rest.find('&').unwrap_or(rest.len())])
+    }))
 }
 
 fn value_span(pos: usize, value: &str, sep: u8) -> Option<(usize, usize)> {
@@ -585,6 +611,70 @@ mod tests {
             "secret: the reason why",
             "max_tokens=1024",
             "senha:",
+        ] {
+            assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
+        }
+    }
+
+    #[test]
+    fn assignments_in_a_query_or_a_form() {
+        // #281: every pair of the word, not only its first `=` or `:`.
+        let a = "[secret: a password or token assigned to a name]";
+        let cases = [
+            (
+                "curl -d \"user=bob&password=hunter22\" https://x/login".to_string(),
+                format!("curl -d \"user=bob&password={a}\" https://x/login"),
+            ),
+            (
+                "curl \"https://api.example.com/v1/items?api_key=abcd1234efgh5678\"".to_string(),
+                format!("curl \"https://api.example.com/v1/items?api_key={a}\""),
+            ),
+            // The value of a pair ends at the next `&`.
+            (
+                "https://api.example.com/v1/items?api_key=abcd1234efgh5678&page=2".to_string(),
+                format!("https://api.example.com/v1/items?api_key={a}&page=2"),
+            ),
+            (
+                "https://app.example.com/cb#access_token=abcd1234efgh&token_type=bearer"
+                    .to_string(),
+                format!("https://app.example.com/cb#access_token={a}&token_type=bearer"),
+            ),
+            // What comes before the pair is still checked.
+            (
+                "https://admin:hunter22@db.example.com/?token=abcd1234".to_string(),
+                format!("https://admin:[secret: a password in a URL]@db.example.com/?token={a}"),
+            ),
+            // A placeholder in the first pair does not hide the next one.
+            (
+                "token=$T&password=hunter22".to_string(),
+                format!("token=$T&password={a}"),
+            ),
+            // The value in quotes after the last pair's `=`.
+            (
+                "-d user=bob&password=\"hunter22\"".to_string(),
+                format!("-d user=bob&password=\"{a}\""),
+            ),
+            // A key of a known format keeps its kind.
+            (
+                format!("export GITHUB_TOKEN={GH}"),
+                "export GITHUB_TOKEN=[secret: a GitHub token]".to_string(),
+            ),
+        ];
+        for (text, want) in cases {
+            assert_eq!(mask(&text), want, "{text}");
+            assert!(scan(&mask(&text)).is_empty(), "{text}");
+            assert!(refuse("the body", &text).is_err(), "{text}");
+        }
+        // The first pair's value is the rest of the word, as before.
+        assert_eq!(mask("password=ab&cd#12"), format!("password={a}"));
+        for text in [
+            "https://example.com/search?q=token&page=2",
+            "https://example.com/a?token_type=bearer&max_tokens=1024",
+            "user=bob&password=&remember=1",
+            "https://example.com/login?password=$DB_PASSWORD&user=bob",
+            "https://example.com/docs?api_key=<your key>",
+            "https://example.com/hook?token=…&x=1",
+            "R&D: token=…, AT&T#senha:",
         ] {
             assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
         }

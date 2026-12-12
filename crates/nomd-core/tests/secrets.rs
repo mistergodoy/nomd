@@ -28,6 +28,10 @@ fn what_is_written_on_purpose_is_refused() {
         s.create_item(NewItem::new(Kind::Note, "password=hunter22")),
         "the title",
     );
+    // #281: a form body, the password after `&`.
+    let mut new = NewItem::new(Kind::Note, "Login");
+    new.body = Some(r#"curl -d "user=bob&password=hunter22" https://x/login"#.to_owned());
+    refused(s.create_item(new), "the body");
     assert_eq!(count(&s, "SELECT count(*) FROM items"), 0);
 
     let id = s.create_item(NewItem::new(Kind::Task, "Deploy")).unwrap();
