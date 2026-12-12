@@ -645,6 +645,100 @@ fn a_discarded_or_archived_decision_does_not_set_the_bar_of_a_claim() {
     }
 }
 
+/// The signals' points recorded with the injection of item `id`.
+fn score_and_signals(s: &Store, id: i64) -> (f64, String) {
+    s.connection()
+        .query_row(
+            "SELECT score, signals FROM injections
+              WHERE target_type = 'item' AND target_id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+}
+
+#[test]
+fn priority_and_work_in_progress_do_not_lift_an_item_past_the_threshold() {
+    // #250: the bonuses only order. A text match below the threshold stays
+    // out at P0 and in progress: the judge is not asked about it, it does
+    // not enter, and its blocker does not come either.
+    let ask = "the upload retry backoff queue";
+    let mut s = store();
+    filler(&mut s);
+    let best = item(
+        &mut s,
+        Kind::Bug,
+        "Upload retry backoff queue fails",
+        None,
+        &[],
+    );
+    let mut n = NewItem::new(Kind::Task, "Upload retry of chunks");
+    n.body = Some("Chunks wait for a server answer per part".into());
+    n.priority = 0;
+    n.refs = vec![(RefKind::File, "src/chunks.rs".into())];
+    let weak = s.create_item(n).unwrap();
+    s.set_status(weak, Status::InProgress, None).unwrap();
+    let blocker = item(&mut s, Kind::Task, "Pick the chunk size", None, &[]);
+    s.link(blocker, LinkKind::Blocks, weak).unwrap();
+
+    // Created before the session: not by it.
+    s.ensure_session().unwrap();
+    let judge = FakeJudge::new(&[format!("#{best}"), format!("#{weak}")], false);
+    let ctx = s
+        .context_prompt_with(ask, &[], PROMPT_BUDGET, &DEFAULT_COUNTER, Some(&judge))
+        .unwrap();
+    assert!(ctx.text.contains("backoff queue fails"), "{}", ctx.text);
+    assert!(!ctx.text.contains("Upload retry of chunks"), "{}", ctx.text);
+    assert!(!ctx.text.contains("chunk size"), "{}", ctx.text);
+    assert_eq!(judge.asked.borrow()[0].2, [format!("#{best}")]);
+    let t = prompt(&s, ask);
+    assert!(!t.contains("Upload retry of chunks"), "no judge: {t}");
+
+    // The text match is there, below the threshold: with the diff it adds
+    // to it, and the item brings its blocker. The score recorded is the
+    // signals' points, without the bonuses (1.7 here).
+    let changed = vec!["src/chunks.rs".to_owned()];
+    let t = s
+        .context_prompt(ask, &changed, PROMPT_BUDGET, &DEFAULT_COUNTER)
+        .unwrap()
+        .text;
+    assert!(t.contains("Upload retry of chunks"), "{t}");
+    assert!(t.contains("chunk size"), "{t}");
+    let (score, signals) = score_and_signals(&s, weak);
+    assert_eq!(signals, "path_changed,text");
+    let text = score - 4.0;
+    assert!((1.25..2.0).contains(&text), "text points {text}");
+}
+
+#[test]
+fn the_bonuses_order_what_reached_the_threshold() {
+    let mut s = store();
+    let mut ids = Vec::new();
+    for (title, priority) in [("Later P3 work", 3), ("Urgent P0 work", 0)] {
+        let mut n = NewItem::new(Kind::Task, title);
+        n.priority = priority;
+        n.refs = vec![(RefKind::File, "src/lib.rs".into())];
+        ids.push(s.create_item(n).unwrap());
+    }
+
+    // Created before the session: not by it.
+    s.ensure_session().unwrap();
+    let t = s
+        .context_prompt(
+            "go on",
+            &["src/lib.rs".to_owned()],
+            PROMPT_BUDGET,
+            &DEFAULT_COUNTER,
+        )
+        .unwrap()
+        .text;
+    let (later, urgent) = (t.find("Later P3").unwrap(), t.find("Urgent P0").unwrap());
+    assert!(urgent < later, "{t}");
+    for id in ids {
+        assert_eq!(score_and_signals(&s, id), (4.0, "path_changed".to_owned()));
+    }
+}
+
 #[test]
 fn without_a_session_nothing_is_recorded() {
     let mut s = store();

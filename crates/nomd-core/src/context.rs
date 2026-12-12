@@ -70,8 +70,6 @@
 //! | full-text match | `TEXT` × (BM25 / best BM25), see below |
 //! | open blocker of a relevant item | +`BLOCKER` |
 //! | parent of a relevant item | +`PARENT` |
-//! | priority | +(4 − P) × `PRIORITY_STEP` |
-//! | `in_progress` | +`IN_PROGRESS` |
 //!
 //! An item enters at `THRESHOLD`. Closed tasks, debts and bugs, and
 //! discarded and archived items, only enter when cited; the full-text
@@ -83,8 +81,18 @@
 //! in its title as a name (two capitals, or a letter next to a digit:
 //! PostgreSQL, FTS5): one common word alone is noise. Paths match by suffix
 //! (`store.rs` matches `crates/nomd-core/src/store.rs`; `file.rs:42` counts
-//! as `file.rs`). Priority and in-progress bonuses only reorder; they are
-//! not signals.
+//! as `file.rs`).
+//!
+//! Priority and in-progress bonuses only reorder; they are not signals
+//! (#250). The signals' points alone decide what reaches `THRESHOLD`:
+//! what goes to the judge, which items bring their blockers and parent,
+//! and what enters; they are the score recorded with the entry
+//! (`injections.score`). The bonuses, +(4 − P) × `PRIORITY_STEP` and
+//! +`IN_PROGRESS` for an item `in_progress`, then order what passed, in
+//! the judge's list and in the text. So a text match alone enters from a
+//! ratio of `THRESHOLD` / `TEXT` (0.4) whatever the item's priority;
+//! between `TEXT_MIN_RATIO` and that, it only adds to another signal (in a
+//! claim, to shared topics).
 //!
 //! **Relevance judge** (`Store::context_prompt_with`, [`RelevanceJudge`]).
 //! Words are a weak signal: a one-word message like "continuar" matches
@@ -418,7 +426,8 @@ fn weak(signals: &BTreeSet<Signal>) -> bool {
         .all(|s| matches!(s, Signal::Text | Signal::PathChanged))
 }
 
-/// Priority and in-progress bonuses (they only reorder).
+/// Priority and in-progress bonuses: they order what reached `THRESHOLD`
+/// on its signals, never decide whether it does (#250).
 fn item_bonus(i: &Item) -> f64 {
     let mut b = f64::from(4 - i.priority.min(4)) * PRIORITY_STEP;
     if i.status == Status::InProgress {
@@ -2044,15 +2053,17 @@ impl Store {
             // Weak entries the session was not given yet, strongest first.
             // The judge reads the first JUDGE_MAX of each; when it answers,
             // every weak entry it did not keep stays out, those past the
-            // cap included (they would rank below the ones it read).
+            // cap included (they would rank below the ones it read). The
+            // signals decide which reach the threshold, the bonuses only
+            // order them, as in the text (#250).
             let mut weak_items: Vec<(i64, f64)> = Vec::new();
             for (&id, &s) in &scores {
                 let i = &items[&id];
                 if weak(&why[&id])
-                    && s + item_bonus(i) >= THRESHOLD
+                    && s >= THRESHOLD
                     && !b.already(Target::Item(id), Some(&i.updated_at))?
                 {
-                    weak_items.push((id, s));
+                    weak_items.push((id, s + item_bonus(i)));
                 }
             }
             weak_items.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
@@ -2156,14 +2167,14 @@ impl Store {
             }
         }
 
-        for (id, s) in scores.iter_mut() {
-            *s += item_bonus(&items[id]);
-        }
-        let mut ranked: Vec<(i64, f64)> = scores
+        // The same score as the judge's list and the graph: the signals'
+        // points reach the threshold, the bonuses only order (#250).
+        let mut ranked: Vec<(i64, f64, f64)> = scores
             .into_iter()
             .filter(|(_, s)| *s >= THRESHOLD)
+            .map(|(id, s)| (id, s, s + item_bonus(&items[&id])))
             .collect();
-        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        ranked.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.0.cmp(&b.0)));
 
         // ---- output
         b.section("rules");
@@ -2185,7 +2196,7 @@ impl Store {
         }
 
         b.section("items");
-        for (id, score) in ranked {
+        for (id, score, _) in ranked {
             let i = &items[&id];
             let t = Target::Item(id);
             if b.already(t, Some(&i.updated_at))? {
