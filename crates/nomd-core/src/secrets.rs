@@ -32,7 +32,12 @@
 //!   (a query string, a form body: `?api_key=…`, `user=bob&password=…`),
 //!   whose value ends at the next `&`. With `=` any real value counts; with
 //!   `:`, which prose uses too ("token: 3500", "senha: pede"), the value
-//!   needs letters and digits and 8 characters or more;
+//!   needs letters and digits and 8 characters or more. Out of quotes, code
+//!   and prose are not a value (#283): a call, an index or a path
+//!   (`req.header(…)`, `os.environ[…]`, `input.password`, `std::env::var`),
+//!   a keyword (`await`), a word only of letters with spaces around the `=`
+//!   (`token = chars / 2.2`) and, after `:`, a type name (`password:
+//!   Utf8String`); nor is a path a name (`token::decode`);
 //! - long random-looking strings: 40+ characters of base64 or base62 with
 //!   upper case, lower case and digits, and a high Shannon entropy; inside a
 //!   word too, cut at the same characters but `/` (base64 uses it, and a
@@ -249,6 +254,11 @@ fn adjacent(gap: &str) -> bool {
     gap.chars().all(|c| matches!(c, ' ' | '\t' | '"' | '\''))
 }
 
+/// A quote between the separator and the value: in code, a string literal.
+fn quoted(gap: &str) -> bool {
+    gap.contains(['"', '\''])
+}
+
 /// The value of `name=value` or `name: value` starting at token `i`, if the
 /// name sounds secret and the value is real.
 fn assignment(text: &str, toks: &[(usize, &str)], i: usize) -> Option<(usize, usize)> {
@@ -260,19 +270,31 @@ fn assignment(text: &str, toks: &[(usize, &str)], i: usize) -> Option<(usize, us
                 continue;
             };
             let (key, rest) = pair.split_at(sep_at);
-            if key.is_empty() || !secret_name(key) {
+            // `token::decode` is a path, not a value (#283).
+            if key.is_empty() || !secret_name(key) || rest.starts_with("::") {
                 continue;
             }
             let sep = rest.as_bytes()[0];
             let value = &rest[1..];
             let span = if !value.is_empty() {
                 // `password=:` or `senha:` followed by nothing of its own.
-                value_span(pos + at + sep_at + 1, value, sep)
+                let around = Around {
+                    quoted: false,
+                    spaced: false,
+                };
+                value_span(text, pos + at + sep_at + 1, value, sep, around)
             } else if at + pair.len() == tok.len() {
                 // `key=` then the value in the next token.
-                toks.get(i + 1)
-                    .filter(|&&(vpos, _)| adjacent(&text[pos + tok.len()..vpos]))
-                    .and_then(|&(vpos, v)| value_span(vpos, v, sep))
+                toks.get(i + 1).and_then(|&(vpos, v)| {
+                    let gap = &text[pos + tok.len()..vpos];
+                    let around = Around {
+                        quoted: quoted(gap),
+                        spaced: false,
+                    };
+                    adjacent(gap)
+                        .then(|| value_span(text, vpos, v, sep, around))
+                        .flatten()
+                })
             } else {
                 None
             };
@@ -285,10 +307,16 @@ fn assignment(text: &str, toks: &[(usize, &str)], i: usize) -> Option<(usize, us
     // `key = value`, `key : value`.
     if secret_name(tok) {
         let (spos, s) = *toks.get(i + 1)?;
-        if (s == "=" || s == ":") && adjacent(&text[pos + tok.len()..spos]) {
+        let before = &text[pos + tok.len()..spos];
+        if (s == "=" || s == ":") && adjacent(before) {
             let (vpos, v) = *toks.get(i + 2)?;
-            if adjacent(&text[spos + 1..vpos]) {
-                return value_span(vpos, v, s.as_bytes()[0]);
+            let after = &text[spos + 1..vpos];
+            if adjacent(after) {
+                let around = Around {
+                    quoted: quoted(after),
+                    spaced: before.contains([' ', '\t']) && after.contains([' ', '\t']),
+                };
+                return value_span(text, vpos, v, s.as_bytes()[0], around);
             }
         }
     }
@@ -307,9 +335,33 @@ fn pairs(t: &str) -> impl Iterator<Item = (usize, &str)> {
     }))
 }
 
-fn value_span(pos: usize, value: &str, sep: u8) -> Option<(usize, usize)> {
+/// How a value stands after its separator: in quotes, and with spaces on
+/// both sides of the separator (`token = …`, not `token=…`).
+#[derive(Clone, Copy)]
+struct Around {
+    quoted: bool,
+    spaced: bool,
+}
+
+/// The byte range of `value`, at `pos` in `text` after the separator `sep`,
+/// if it is a real secret.
+fn value_span(
+    text: &str,
+    pos: usize,
+    value: &str,
+    sep: u8,
+    around: Around,
+) -> Option<(usize, usize)> {
     let v = value.trim_end_matches([',', '.', ';']);
     if v.is_empty() || v.ends_with([':', '=']) || placeholder(v) {
+        return None;
+    }
+    // A literal in quotes or a key of a known format is a value even if it
+    // reads as code.
+    if !around.quoted
+        && known(v).is_none()
+        && expression(v, &text[pos + value.len()..], sep, around.spaced)
+    {
         return None;
     }
     let real = if sep == b'=' {
@@ -320,6 +372,62 @@ fn value_span(pos: usize, value: &str, sep: u8) -> Option<(usize, usize)> {
             && v.chars().any(|c| c.is_ascii_digit())
     };
     real.then_some((pos, pos + v.len()))
+}
+
+/// Words that start an expression, not a value: `token = await fetch(…)`.
+const KEYWORDS: &[&str] = &[
+    "await", "yield", "new", "self", "this", "super", "lambda", "function", "typeof",
+];
+
+/// Whether the unquoted value `v`, followed in the text by `after`, is code or
+/// prose that gives a name something rather than the secret itself (#283):
+/// - a call or an index (`req.header(…)`, `getpass()`, `os.environ[…]`) or a
+///   path (`input.password`, `std::env::var`), made of identifiers;
+/// - a keyword (`await`, `self`, `new`);
+/// - with spaces on both sides of `=`, a word only of letters (`token = chars
+///   / 2.2`, `o token = metade`, `token = accessToken`);
+/// - after `:`, a type name whose digits join two words (`password:
+///   Utf8String`, `Sha256Digest`).
+fn expression(v: &str, after: &str, sep: u8, spaced: bool) -> bool {
+    let path = v.split("::").flat_map(|s| s.split('.')).all(identifier);
+    (path && (after.starts_with(['(', '[']) || v.contains(['.', ':'])))
+        || KEYWORDS.contains(&v)
+        || (sep == b'=' && spaced && v.chars().all(|c| c.is_alphabetic() || c == '_'))
+        || (sep == b':' && type_name(v))
+}
+
+/// A name in code: a letter or `_`, then letters, digits and `_`, with the
+/// digits in one run at most (`req`, `oauth2`, `sha256`, `s3Client`). Base64
+/// mixes digits in many runs, so a token cut at its dots (Discord's) is not
+/// read as a path.
+fn identifier(s: &str) -> bool {
+    s.starts_with(|c: char| c.is_alphabetic() || c == '_')
+        && s.chars().all(|c| c.is_alphanumeric() || c == '_')
+        && digit_runs(s) <= 1
+}
+
+fn digit_runs(s: &str) -> usize {
+    let b = s.as_bytes();
+    (0..b.len())
+        .filter(|&i| b[i].is_ascii_digit() && (i == 0 || !b[i - 1].is_ascii_digit()))
+        .count()
+}
+
+/// A type name with digits, as in a typed field (`password: Utf8String`):
+/// upper case first, letters and digits, and every run of digits followed by
+/// an upper-case letter that starts the next word. `Summer2024` or
+/// `Passw0rd` are not.
+fn type_name(v: &str) -> bool {
+    let b = v.as_bytes();
+    b.first().is_some_and(u8::is_ascii_uppercase)
+        && b.iter().all(u8::is_ascii_alphanumeric)
+        && b.iter().any(u8::is_ascii_lowercase)
+        && b.iter().any(u8::is_ascii_digit)
+        && (0..b.len()).all(|i| {
+            !b[i].is_ascii_digit()
+                || b.get(i + 1)
+                    .is_some_and(|n| n.is_ascii_digit() || n.is_ascii_uppercase())
+        })
 }
 
 fn tail_ok(rest: &str, min: usize) -> bool {
@@ -724,6 +832,55 @@ mod tests {
         ] {
             assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
         }
+    }
+
+    #[test]
+    fn code_and_prose_are_not_values() {
+        // #283: what code or prose gives a secret name is not the secret.
+        for text in [
+            r#"let token = req.header("Authorization");"#,
+            "let token = chars / 2.2;",
+            r#"SECRET_KEY = os.environ["SECRET_KEY"]"#,
+            "password = input.password",
+            "use token::decode_hs256;",
+            "use crate::token::{decode_hs256, encode};",
+            "pub struct Login { pub password: Utf8String, digest: Sha256Digest }",
+            "    password: Utf8String",
+            "const token = accessToken;",
+            "const token = await getToken();",
+            "token=await fetch(url)",
+            "o token = metade dos caracteres, e o resto",
+            r#"let token = std::env::var("GITHUB_TOKEN")?;"#,
+            "connect(password=getpass(), token=self.token)",
+            "Client(api_key=settings.api_key2)",
+            "{ token: req.headers.authorization2 }",
+            "password = hashlib.sha256(raw).hexdigest()",
+        ] {
+            assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
+        }
+        let a = Some("a password or token assigned to a name");
+        for text in [
+            // In quotes it is a literal, even if it reads as code.
+            r#"password = "hunter""#,
+            "token = 'req.header'",
+            r#"password: "Utf8String""#,
+            // Without spaces around `=` (`.env`, a URL), letters are a value.
+            "PASSWORD=hunter",
+            "password = hunter22",
+            "senha: Summer2024",
+            "senha: Passw0rd99",
+            "senha: minhaSenha123",
+            // A token cut at dots is not a path: its parts mix the digits.
+            "DISCORD_TOKEN=MTAxNjc4OTAxMjM0NTY3ODkw.GaBc1D.Synthetic0nlyForTests_abc123XYZ",
+        ] {
+            assert_eq!(kind(text), a, "{text}");
+        }
+        // A key of a known format is caught whatever surrounds it.
+        assert_eq!(kind(&format!("token = {GH}")), Some("a GitHub token"));
+        assert_eq!(
+            mask("let token = env::var(\"X\"); password = \"hunter22\""),
+            "let token = env::var(\"X\"); password = \"[secret: a password or token assigned to a name]\""
+        );
     }
 
     #[test]

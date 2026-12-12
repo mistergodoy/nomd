@@ -176,6 +176,41 @@ fn a_service_account_json_is_caught() {
 }
 
 #[test]
+fn code_that_gives_a_secret_name_something_is_kept() {
+    // #283: a body that cites code is not refused, and the user's message
+    // with it is not masked.
+    let code = concat!(
+        r#"In auth.rs, `let token = req.header("Authorization");`, then "#,
+        "`password = input.password` and `use token::decode_hs256;`; ",
+        "the estimate is token = chars / 2.2",
+    );
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let mut new = NewItem::new(Kind::Bug, "Login reads the header twice");
+    new.body = Some(code.to_owned());
+    let id = s.create_item(new).unwrap();
+    let body: String = s
+        .connection()
+        .query_row("SELECT body FROM items WHERE id = ?1", [id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(body, code);
+
+    s.start_session(Some("cc-1")).unwrap();
+    s.note_activity(&Activity {
+        prompt: Some(code),
+        files: &[],
+        head: None,
+        branch: None,
+        transcript: None,
+    })
+    .unwrap();
+    let last: String = s
+        .connection()
+        .query_row("SELECT last_prompt FROM sessions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(last, code);
+}
+
+#[test]
 fn verify_finds_what_an_older_nomd_stored() {
     let mut s = Store::open_in_memory(Actor::default()).unwrap();
     let id = s.create_item(NewItem::new(Kind::Task, "Deploy")).unwrap();
