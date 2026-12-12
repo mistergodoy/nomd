@@ -885,14 +885,26 @@ fn run(cli: Cli) -> Result<()> {
             every,
             not_same_as,
         } => {
+            let mut new = NewItem::new(kind, title);
+            new.due = due;
+            new.every = every;
+            new.priority = priority;
+            new.body = body;
+            new.parent_id = parent;
+            new.permanent = permanent;
+            new.refs = files.into_iter().map(|f| (RefKind::File, f)).collect();
+            new.tags = tags;
+            // Checked before the judge gets the title and the body (#245):
+            // a secret is refused before it leaves the machine.
+            store.check_new_item(&new)?;
             // Already recorded? (#237)
             let mut warn = String::new();
             let mut found = similar::Found::default();
             if let Some(judge) = similar::from_env() {
                 let ask = similar::New {
                     kind,
-                    title: &title,
-                    body: body.as_deref(),
+                    title: &new.title,
+                    body: new.body.as_deref(),
                 };
                 match similar::check(&store, judge.as_ref(), &ask, None) {
                     Ok(f) => {
@@ -908,15 +920,6 @@ fn run(cli: Cli) -> Result<()> {
                     }
                 }
             }
-            let mut new = NewItem::new(kind, title);
-            new.due = due;
-            new.every = every;
-            new.priority = priority;
-            new.body = body;
-            new.parent_id = parent;
-            new.permanent = permanent;
-            new.refs = files.into_iter().map(|f| (RefKind::File, f)).collect();
-            new.tags = tags;
             let ask = (new.kind, new.title.clone(), new.body.clone());
             let text = format!("{}\n{}", ask.1, ask.2.as_deref().unwrap_or(""));
             let id = store.create_item(new)?;

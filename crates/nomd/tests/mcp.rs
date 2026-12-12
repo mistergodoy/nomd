@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Arc, Mutex};
 
 use nomd_core::{Actor, Store};
 use serde_json::{Value, json};
@@ -22,6 +23,11 @@ impl Client {
 
     /// Started by Claude Code: its session id in the environment.
     fn spawn_as(db: &Path, session: Option<&str>) -> Self {
+        Self::spawn_with(db, session, &[])
+    }
+
+    /// With `env` on top of the test's own (a judge turned on).
+    fn spawn_with(db: &Path, session: Option<&str>, env: &[(&str, &str)]) -> Self {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_nomd"));
         // The user's own ~/.claude settings stay out of the test.
         let home = db.parent().unwrap();
@@ -34,6 +40,7 @@ impl Client {
         if let Some(s) = session {
             cmd.env("CLAUDE_CODE_SESSION_ID", s);
         }
+        cmd.envs(env.iter().copied());
         let mut child = cmd
             .arg("mcp")
             .env("NOMD_DB", db)
@@ -947,6 +954,117 @@ fn secrets_are_refused_without_echoing_them() {
     assert!(err.contains("the next step"), "{err}");
     assert!(!err.contains("hunter22"), "{err}");
     c.close();
+}
+
+/// A Jev that answers every request with `body`, keeping the body of each
+/// request it got before the answer goes.
+fn serve_recorded(body: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
+    use std::io::Read;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1/systemone", listener.local_addr().unwrap());
+    let got = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&got);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = v.trim().parse().unwrap();
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut req = vec![0; length];
+            reader.read_exact(&mut req).unwrap();
+            kept.lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&req).into_owned());
+            let mut stream = stream;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    (url, got)
+}
+
+/// #245: what create_item refuses never reaches the judge of what is
+/// already recorded: a secret is refused before it leaves the machine,
+/// invalid input before a call.
+#[test]
+fn create_item_checks_the_item_before_asking_the_judge() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let title = "Deploy the release with the GitHub token";
+    {
+        let mut s = Store::open(&db, Actor::default()).unwrap();
+        let mut n = nomd_core::NewItem::new(nomd_core::Kind::Task, title);
+        n.body = Some("Push the release tag to GitHub with the deploy token.".into());
+        s.create_item(n).unwrap();
+    }
+    let (url, got) = serve_recorded(
+        r#"{"answers": {"same": {"type": "choice", "choice": "none",
+            "probabilities": {"none": 0.99}}}}"#,
+    );
+    let mut c = Client::spawn_with(
+        &db,
+        None,
+        &[
+            ("NOMD_KIND_JUDGE", "jev"),
+            ("NOMD_KIND_JUDGE_URL", &url),
+            ("TYPESAFE_API_KEY", "test-key"),
+        ],
+    );
+    c.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "nomd-test", "version": "0"}
+        }),
+    );
+    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let token = "ghp_1234567890abcdefghijABCDEFGHIJ123456";
+    for (args, msg) in [
+        (
+            json!({"title": title, "body": format!("Push the release tag to GitHub with {token}.")}),
+            "the body looks like it holds a secret (a GitHub token",
+        ),
+        (
+            json!({"title": format!("{title} {token}")}),
+            "the title looks like it holds a secret",
+        ),
+        (
+            json!({"title": title, "tags": ["nope"]}),
+            "'nope' is not a topic",
+        ),
+        (json!({"title": title, "due": "tomorrow"}), "YYYY-MM-DD"),
+        (json!({"title": " ", "body": title}), "title is empty"),
+    ] {
+        let err = c.refused("create_item", args);
+        assert!(err.contains(msg), "{err}");
+        assert!(!err.contains("ghp_"), "{err}");
+    }
+    assert!(got.lock().unwrap().is_empty(), "{:?}", got.lock().unwrap());
+    // A valid item is asked about: the judge is there.
+    c.ok(
+        "create_item",
+        json!({
+            "title": "Deploy the release with the GitHub token from CI",
+            "body": "Push the release tag to GitHub with the deploy token, from CI."
+        }),
+    );
+    c.close();
+    let got = got.lock().unwrap();
+    assert!(got.iter().any(|r| r.contains("token, from CI")), "{got:?}");
+    assert!(got.iter().all(|r| !r.contains("ghp_")), "{got:?}");
 }
 
 /// #175: work may start from a show or a set_status, without a claim; both

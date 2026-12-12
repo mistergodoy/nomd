@@ -374,7 +374,22 @@ impl Store {
 
     // ---------------------------------------------------------------- writes
 
-    pub fn create_item(&mut self, new: NewItem) -> Result<i64> {
+    /// What [`Store::create_item`] refuses, checked without writing: the
+    /// title, the priority, a secret in the title or the body, the due date
+    /// and its period, the parent, the tags and the file references. Run it
+    /// before the item goes anywhere else (#245): the judge of what is
+    /// already recorded sends the title and the body out of the machine,
+    /// and a secret has to be refused before that, not after.
+    pub fn check_new_item(&self, new: &NewItem) -> Result<()> {
+        self.checked_new(new).map(|_| ())
+    }
+
+    /// [`Store::check_new_item`], returning the title, the body and the due
+    /// date as they are stored.
+    fn checked_new<'a>(
+        &self,
+        new: &'a NewItem,
+    ) -> Result<(&'a str, Option<&'a str>, Option<String>)> {
         let title = clean_title(&new.title)?;
         check_priority(new.priority)?;
         let body = clean_opt(new.body.as_deref());
@@ -386,17 +401,35 @@ impl Store {
             .map(|d| check_due(&self.conn, d))
             .transpose()?;
         check_every(due.as_deref(), new.every)?;
+        if let Some(p) = new.parent_id {
+            check_parent(&self.conn, new.kind, p)?;
+        }
+        let mut topics = std::collections::BTreeSet::new();
+        for tag in &new.tags {
+            if tag.trim().is_empty() {
+                return Err(Error::invalid("tag is empty"));
+            }
+            topics.insert(crate::topics::resolve_tag(&self.conn, tag)?);
+        }
+        if topics.len() > crate::topics::MAX_TAGS_PER_ITEM {
+            return Err(Error::invalid(format!(
+                "{} topics given: an item is about one to {} subjects",
+                topics.len(),
+                crate::topics::MAX_TAGS_PER_ITEM
+            )));
+        }
+        if new.refs.iter().any(|(_, v)| v.trim().is_empty()) {
+            return Err(Error::invalid("reference value is empty"));
+        }
+        Ok((title, body, due))
+    }
+
+    pub fn create_item(&mut self, new: NewItem) -> Result<i64> {
+        let (title, body, due) = self.checked_new(&new)?;
         self.write(|w| {
+            // Again under the lock: the parent may have closed since.
             if let Some(p) = new.parent_id {
-                let parent = get_item(w.conn, p)?;
-                // A note or decision on closed work is fine (#230): it
-                // holds, it does not reopen anything.
-                if parent.status.is_closed() && new.kind.is_work() {
-                    return Err(Error::invalid(format!(
-                        "parent item {p} is {}",
-                        parent.status
-                    )));
-                }
+                check_parent(w.conn, new.kind, p)?;
             }
             w.conn.execute(
                 "INSERT INTO items(kind, title, body, priority, parent_id, permanent,
@@ -2045,6 +2078,20 @@ fn waiting_error(conn: &Connection, id: i64) -> Result<()> {
         "item {id} cannot start: {}. Those come first",
         parts.join("; ")
     )))
+}
+
+/// The parent of a new item of `kind`: it exists, and new work does not go
+/// under closed work. A note or decision on closed work is fine (#230): it
+/// holds, it does not reopen anything.
+fn check_parent(conn: &Connection, kind: Kind, parent: i64) -> Result<()> {
+    let p = get_item(conn, parent)?;
+    if p.status.is_closed() && kind.is_work() {
+        return Err(Error::invalid(format!(
+            "parent item {parent} is {}",
+            p.status
+        )));
+    }
+    Ok(())
 }
 
 fn check_due(conn: &Connection, due: &str) -> Result<String> {

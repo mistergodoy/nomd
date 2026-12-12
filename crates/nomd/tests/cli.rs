@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::process::{Command, Output};
+use std::sync::{Arc, Mutex};
 
 fn nomd(dir: &Path, db: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_nomd"))
@@ -590,9 +591,17 @@ fn done_names_the_notes_taken_from_the_work() {
 
 /// A Jev that answers every request with `body`.
 fn serve_always(body: String) -> String {
+    serve_recorded(body).0
+}
+
+/// [`serve_always`], with the body of every request it got, kept before
+/// the answer goes.
+fn serve_recorded(body: String) -> (String, Arc<Mutex<Vec<String>>>) {
     use std::io::{BufRead, BufReader, Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/v1/systemone", listener.local_addr().unwrap());
+    let got = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&got);
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let stream = stream.unwrap();
@@ -610,6 +619,9 @@ fn serve_always(body: String) -> String {
             }
             let mut req = vec![0; length];
             reader.read_exact(&mut req).unwrap();
+            kept.lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&req).into_owned());
             let mut stream = stream;
             let _ = write!(
                 stream,
@@ -618,7 +630,7 @@ fn serve_always(body: String) -> String {
             );
         }
     });
-    url
+    (url, got)
 }
 
 /// What is already recorded is complemented, not created again (#237).
@@ -696,6 +708,77 @@ fn add_refuses_what_is_already_recorded() {
         "{shown}"
     );
     assert!(shown.contains("(no judge"), "{shown}");
+}
+
+/// #245: what `add` refuses never reaches the judge: a secret is refused
+/// before it leaves the machine, invalid input before a call.
+#[test]
+fn add_checks_the_item_before_asking_the_judge() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let d = dir.path();
+    ok(d, &db, &["init"]);
+    let title = "Deploy the release with the GitHub token";
+    ok(
+        d,
+        &db,
+        &[
+            "add",
+            title,
+            "--body",
+            "Push the release tag to GitHub with the deploy token.",
+        ],
+    );
+    let (url, got) = serve_recorded(
+        r#"{"answers": {"same": {"type": "choice", "choice": "none",
+            "probabilities": {"none": 0.99}}}}"#
+            .into(),
+    );
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_nomd"))
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env("NOMD_RELEVANCE", "off")
+            .env("NOMD_KIND_JUDGE", "jev")
+            .env("NOMD_KIND_JUDGE_URL", &url)
+            .env("TYPESAFE_API_KEY", "test-key")
+            .env("NOMD_DB", &db)
+            .current_dir(d)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let body = "Push the release tag to GitHub with ghp_1234567890abcdefghijABCDEFGHIJ123456.";
+    for (args, msg) in [
+        (
+            ["add", title, "--body", body],
+            "the body looks like it holds a secret (a GitHub token",
+        ),
+        (["add", title, "--tag", "nope"], "'nope' is not a topic"),
+        (["add", title, "--due", "tomorrow"], "YYYY-MM-DD"),
+    ] {
+        let out = run(&args);
+        assert!(!out.status.success());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(msg), "{err}");
+        assert!(!err.contains("ghp_"), "{err}");
+    }
+    assert!(got.lock().unwrap().is_empty(), "{:?}", got.lock().unwrap());
+    assert_eq!(ok(d, &db, &["ls"]).lines().count(), 1);
+    // A valid item is asked about: the judge is there.
+    let out = run(&[
+        "add",
+        "Deploy the release with the GitHub token from CI",
+        "--body",
+        "Push the release tag to GitHub with the deploy token, from CI.",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let got = got.lock().unwrap();
+    assert!(got.iter().any(|r| r.contains("token, from CI")), "{got:?}");
+    assert!(got.iter().all(|r| !r.contains("ghp_")), "{got:?}");
 }
 
 /// A new item comes with the items it bears on and its missing topic (#238).

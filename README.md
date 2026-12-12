@@ -252,7 +252,9 @@ nomd context --prompt "fix the upload retry" # shows what the judge kept and dro
   its kind closest in words (up to 5) go to Jev with it. When Jev reads it
   as the same thing as one of them, it is not created: the answer names
   that item, to be complemented instead, so a subject stays in one item.
-  `not_same_as` (`--not-same-as` in the CLI) creates it anyway once the
+  The item is checked first: one nomd would refuse (a secret above all, an
+  empty title, a tag that is not a topic) is refused before anything goes
+  to Jev. `not_same_as` (`--not-same-as` in the CLI) creates it anyway once the
   agent has looked. `nomd similar 12` shows what the check sees. With the
   items of this project, new items rewritten from 30 existing ones found
   their source 58 times out of 60; among the real items, 7% named another.

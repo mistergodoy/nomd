@@ -93,6 +93,104 @@ fn validation_refuses_bad_input() {
     assert!(matches!(s.create_item(n), Err(Error::NotFound(99))));
 }
 
+/// #245: what `create_item` refuses, `check_new_item` refuses with the same
+/// words and nothing written, so a caller checks an item before sending it
+/// anywhere (the judge of what is already recorded).
+#[test]
+fn a_new_item_is_checked_before_it_is_written() {
+    let mut s = store();
+    for (name, description) in [
+        ("parser", "Lexer, parser and syntax errors of the input"),
+        ("backup", "Copies of the database, restore and retention"),
+        (
+            "web",
+            "The local page: views, styles and the server behind them",
+        ),
+        (
+            "hooks",
+            "Claude Code hooks: session start, prompt submit, tool calls",
+        ),
+    ] {
+        let version = s.list_topics().unwrap().0;
+        s.create_topic(
+            nomd_core::topics::NewTopic {
+                name: name.into(),
+                description: description.into(),
+                seen_version: Some(version),
+                ..Default::default()
+            },
+            &nomd_core::topics::NoJudge,
+        )
+        .unwrap();
+    }
+    let closed = task(&mut s, "closed work");
+    done(&mut s, closed).unwrap();
+    let events = |s: &Store| -> i64 {
+        s.connection()
+            .query_row("SELECT count(*) FROM events", [], |r| r.get(0))
+            .unwrap()
+    };
+    let before = events(&s);
+    let token = "ghp_1234567890abcdefghijABCDEFGHIJ123456";
+    let closed_parent = format!("parent item {closed} is done");
+    /// One change to a valid item.
+    type Set<'a> = &'a dyn Fn(&mut NewItem);
+    let with = |set: Set<'_>| {
+        let mut n = NewItem::new(Kind::Task, "Deploy the release");
+        set(&mut n);
+        n
+    };
+    let cases: [(Set<'_>, &str); 11] = [
+        (&|n| n.title = "  ".into(), "title is empty"),
+        (
+            &|n| n.body = Some(format!("push with {token}")),
+            "the body looks like it holds a secret (a GitHub token",
+        ),
+        (
+            &|n| n.title = "login with password=hunter22".into(),
+            "the title looks like it holds a secret",
+        ),
+        (&|n| n.priority = 7, "out of range"),
+        (&|n| n.due = Some("tomorrow".into()), "YYYY-MM-DD"),
+        (&|n| n.every = Some(7), "every needs a due date"),
+        (&|n| n.tags = vec!["nope".into()], "'nope' is not a topic"),
+        (&|n| n.tags = vec![" ".into()], "tag is empty"),
+        (
+            &|n| {
+                n.tags = ["parser", "backup", "web", "hooks"]
+                    .map(Into::into)
+                    .to_vec()
+            },
+            "4 topics given: an item is about one to 3 subjects",
+        ),
+        (
+            &|n| n.refs = vec![(RefKind::File, " ".into())],
+            "reference value is empty",
+        ),
+        (&|n| n.parent_id = Some(closed), &closed_parent),
+    ];
+    for (set, msg) in cases {
+        let err = invalid(s.check_new_item(&with(set)));
+        assert!(err.contains(msg), "{msg}: {err}");
+        assert!(!err.contains("ghp_") && !err.contains("hunter22"), "{err}");
+        assert_eq!(invalid(s.create_item(with(set))), err);
+    }
+    assert!(matches!(
+        s.check_new_item(&with(&|n| n.parent_id = Some(99))),
+        Err(Error::NotFound(99))
+    ));
+    assert_eq!(events(&s), before, "nothing written");
+    // A topic named twice (an alias, another spelling) counts once.
+    let n = with(&|n| {
+        n.tags = ["parser", "Parser", "backup", "web"]
+            .map(Into::into)
+            .to_vec()
+    });
+    s.check_new_item(&n).unwrap();
+    let id = s.create_item(n).unwrap();
+    assert_eq!(s.show(id).unwrap().tags.len(), 3);
+}
+
 #[test]
 fn blocked_requires_reason_in_core_and_in_database() {
     let mut s = store();

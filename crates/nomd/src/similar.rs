@@ -27,7 +27,9 @@
 //!
 //! What goes out: the new item's title and whole body, and the kind, title
 //! and start of the body ([`BODY_CHARS`]) of up to [`CANDIDATES`] items of
-//! its kind and [`RELATED_CANDIDATES`] of any kind.
+//! its kind and [`RELATED_CANDIDATES`] of any kind. The new item is checked
+//! before (#245): one the creation would refuse, a secret in it above all,
+//! is refused without asking.
 
 use std::time::Duration;
 
@@ -260,8 +262,14 @@ pub struct Candidates {
     pub related: Vec<Item>,
 }
 
-/// Judges the candidates found for `new`, in one request.
+/// Judges the candidates found for `new`, in one request. A new item that
+/// looks like it holds a secret is not sent (#245): the creation refuses it
+/// before asking ([`Store::check_new_item`]); this holds for the other
+/// callers (`nomd similar --title`) and for a check left out.
 pub fn judge(judge: &dyn SimilarJudge, new: &New<'_>, c: Candidates) -> Result<Found, String> {
+    nomd_core::secrets::refuse("the title", new.title)
+        .and_then(|()| nomd_core::secrets::refuse_opt("the body", new.body))
+        .map_err(|e| e.to_string())?;
     if c.same.is_empty() && c.related.is_empty() {
         return Ok(Found::default());
     }
@@ -571,6 +579,39 @@ mod tests {
         )
         .unwrap();
         assert_eq!(none.links(9), "");
+    }
+
+    /// #245: a secret in the new item never goes to the judge, whoever
+    /// calls it.
+    #[test]
+    fn a_new_item_with_a_secret_is_not_sent() {
+        struct Never;
+        impl SimilarJudge for Never {
+            fn read(&self, _: &New<'_>, _: &[Item], _: &[Item]) -> Result<Reading, String> {
+                panic!("a secret was sent to the judge")
+            }
+        }
+        let candidates = || Candidates {
+            same: vec![item(1, Kind::Task, "Deploy the release")],
+            related: vec![],
+        };
+        let token = "ghp_1234567890abcdefghijABCDEFGHIJ123456";
+        let body = format!("push with {token}");
+        for new in [
+            New {
+                body: Some(&body),
+                ..NEW
+            },
+            New {
+                title: &body,
+                ..NEW
+            },
+        ] {
+            let Err(e) = self::judge(&Never, &new, candidates()) else {
+                panic!("judged")
+            };
+            assert!(e.contains("GitHub token") && !e.contains("ghp_"), "{e}");
+        }
     }
 
     #[test]

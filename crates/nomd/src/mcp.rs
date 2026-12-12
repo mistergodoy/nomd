@@ -694,16 +694,25 @@ impl Nomd {
         new.every = p.every;
         let (title, body) = (new.title.clone(), new.body.clone());
         // Already recorded? (#237) The candidates under the lock, the
-        // judge outside it.
+        // judge outside it. The item is checked first (#245): the judge
+        // gets the title and the body, and a secret in them is refused
+        // before it leaves the machine, as invalid input is before a call.
+        let ask = crate::similar::New {
+            kind,
+            title: &title,
+            body: body.as_deref(),
+        };
+        let judge = crate::similar::from_env();
+        let candidates = self.with(false, |s| {
+            s.check_new_item(&new)?;
+            judge
+                .as_ref()
+                .map(|_| crate::similar::candidates(s, &ask, None))
+                .transpose()
+        })?;
         let mut warn = String::new();
         let mut found = crate::similar::Found::default();
-        if let Some(judge) = crate::similar::from_env() {
-            let ask = crate::similar::New {
-                kind,
-                title: &title,
-                body: body.as_deref(),
-            };
-            let candidates = self.with(false, |s| crate::similar::candidates(s, &ask, None))?;
+        if let (Some(judge), Some(candidates)) = (judge, candidates) {
             match crate::similar::judge(judge.as_ref(), &ask, candidates) {
                 Ok(f) => {
                     if let Some(no) = f.refusal(&p.not_same_as, false) {
