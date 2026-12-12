@@ -134,7 +134,15 @@
 //!
 //! What does not fit in the budget becomes an index line (title and id, up
 //! to `INDEX_MAX`, then "… and N more"), so it can come in full with a
-//! later prompt.
+//! later prompt. A rule's index line is its id, scope and the start of its
+//! text, as in the start's list (#251): its whole line did not fit, so it
+//! would not fit as an index line either, and the rule would never be
+//! named. The index heading then points at `list_rules`, since `show`
+//! takes an item's number. A rule with a command trigger fits alone in
+//! `COMMAND_BUDGET` (`command_cost`): `create_rule` and
+//! `set_rule_triggers` refuse a command trigger on a rule that does not,
+//! which would only ever come as its index line before the command (the
+//! budget is checked when written, as the start's is, #172).
 //!
 //! An item's body is never cut (#174): it comes whole, or, past
 //! `BODY_MAX_CHARS`, the item comes as its title line with the body's size,
@@ -847,7 +855,17 @@ impl<'a> Builder<'a> {
         // The index lines that still fit the budget, with their heading;
         // the rest is counted in "… and N more", which is said even past
         // the budget: otherwise nothing tells the agent there was more.
-        let heading = "## also relevant (titles only; call show for details)\n";
+        // `show` takes an item's number, not a rule's (#251).
+        let heading = if self
+            .index
+            .iter()
+            .any(|(_, t)| matches!(t, Some(Target::Rule(_))))
+        {
+            "## also relevant (titles only; call show for an item's details, list_rules for a \
+             rule's text)\n"
+        } else {
+            "## also relevant (titles only; call show for details)\n"
+        };
         let mut room = self
             .budget
             .saturating_sub(self.used + self.counter.tokens(heading));
@@ -1106,8 +1124,37 @@ const PROMPT_PREAMBLE: &str = "nomd: from the project database, relevant to this
 /// Opens the rules a command brings (#202).
 const COMMAND_PREAMBLE: &str = "nomd: project rules for the command you are about to run:";
 
-/// What the rules a command brings may take: a few rules.
+/// What the rules a command brings may take: a few rules. A rule with a
+/// command trigger fits in it alone (`command_cost`), checked when it is
+/// written (#251).
 pub const COMMAND_BUDGET: usize = 600;
+
+/// What the context of a command takes with rule `r` alone in it: the
+/// preamble, the heading and the rule's line, counted as
+/// [`Store::context_command`] counts them. Over [`COMMAND_BUDGET`], the
+/// rule never comes whole before the command, only its index line, so
+/// [`Store::create_rule_with`] and [`Store::set_rule_triggers`] refuse a
+/// command trigger on it (#251), as the start's budget is checked when
+/// the brief and the handoffs are written (#172).
+pub(crate) fn command_cost(r: &Rule, counter: &dyn TokenCounter) -> usize {
+    counter.tokens(&format!("{COMMAND_PREAMBLE}\n"))
+        + counter.tokens("## rules\n")
+        + counter.tokens(&render::rule_line(r))
+}
+
+/// A rule's line where it is only named (#251): the index of what did not
+/// fit and the start's list of the rules that are not `always` (#170). Its
+/// id, its scope and the start of its text, never the whole text: a rule
+/// that did not fit whole would not fit as its own index line either, and
+/// would only be counted in "… and N more".
+fn rule_index_line(r: &Rule) -> String {
+    format!(
+        "R{} ({}): {}",
+        r.id,
+        r.scope,
+        crate::draft::cut(&r.text, RULE_INDEX_CHARS)
+    )
+}
 
 /// The stems of a message's words, in order, as the search stores them.
 fn message_stems(text: &str) -> Vec<String> {
@@ -1449,15 +1496,7 @@ impl Store {
             .list_rules(false)?
             .iter()
             .filter(|r| !r.always)
-            .map(|r| {
-                let line = format!(
-                    "R{} ({}): {}",
-                    r.id,
-                    r.scope,
-                    crate::draft::cut(&r.text, RULE_INDEX_CHARS)
-                );
-                (Some(Target::Rule(r.id)), line)
-            })
+            .map(|r| (Some(Target::Rule(r.id)), rule_index_line(r)))
             .collect();
         Ok(vec![
             (
@@ -1873,7 +1912,7 @@ impl Store {
             if !b.already(t, Some(&r.updated_at))?
                 && !b.push(&render::rule_line(r), t, TRIGGER, &why)
             {
-                b.index(render::rule_line(r), Some(t));
+                b.index(rule_index_line(r), Some(t));
             }
         }
         b.finish(false)
@@ -2191,7 +2230,7 @@ impl Store {
             if !b.already(t, Some(&r.updated_at))?
                 && !b.push(&render::rule_line(r), t, score, &rule_why[&id])
             {
-                b.index(render::rule_line(r), Some(t));
+                b.index(rule_index_line(r), Some(t));
             }
         }
 

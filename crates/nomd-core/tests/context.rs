@@ -1678,6 +1678,122 @@ fn a_rule_comes_with_its_words_and_its_commands() {
     assert!(command(&s, "GH_TOKEN=\"x y\" gh release create v0.4.0").contains("Release notes"));
 }
 
+/// #251: a rule that does not fit is named by its id, scope and the start
+/// of its text; its whole line, as its index line, did not fit either, and
+/// it became "... and 1 more" with neither. A command trigger is refused
+/// on a rule too long to come before the command; one already in the
+/// database still comes as its index line, which is not recorded as given.
+#[test]
+fn a_rule_that_does_not_fit_is_named_by_its_start() {
+    use nomd_core::RuleTrigger::{Command, Words};
+    use nomd_core::context::COMMAND_BUDGET;
+    let mut s = store();
+    let long = format!(
+        "Release notes: {}",
+        "summarize what the version brings, by area. ".repeat(30)
+    );
+    let start = format!("(project): {}", &long[..60]);
+    let err = s
+        .create_rule_with("project", &long, false, &[Command("git tag*".into())])
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("before a command"), "{err}");
+    assert!(s.list_rules(true).unwrap().is_empty(), "rolled back");
+    let r = s
+        .create_rule_with("project", &long, false, &[Words("release".into())])
+        .unwrap();
+    let err = s
+        .set_rule_triggers(r, &[Words("release".into()), Command("git tag*".into())])
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains(&format!("R{r} would take")), "{err}");
+    assert_eq!(
+        s.list_rules(false).unwrap()[0].triggers,
+        vec![Words("release".into())]
+    );
+
+    // A message: the rule past the budget is named, and list_rules (not
+    // show, which takes an item's number) brings its text.
+    let c = s
+        .context_prompt("cria a release 0.4.0", &[], 300, &DEFAULT_COUNTER)
+        .unwrap();
+    assert_eq!((c.injected, c.indexed), (0, 1), "{}", c.text);
+    assert!(c.text.contains(&format!("R{r} {start}")), "{}", c.text);
+    assert!(
+        c.text.contains("list_rules for a rule's text"),
+        "{}",
+        c.text
+    );
+    assert!(!c.text.contains("... and"), "{}", c.text);
+
+    // Written before the check: before `git tag`, every time, by its start.
+    s.connection()
+        .execute(
+            "UPDATE rules SET triggers = 'cmd:git tag*' WHERE id = ?1",
+            [r],
+        )
+        .unwrap();
+    s.start_session(Some("cmd")).unwrap();
+    for _ in 0..2 {
+        let c = s
+            .context_command("git tag v1", COMMAND_BUDGET, &DEFAULT_COUNTER)
+            .unwrap();
+        assert_eq!((c.injected, c.indexed), (0, 1), "{}", c.text);
+        assert!(c.text.contains(&format!("R{r} {start}")), "{}", c.text);
+        assert!(c.text.contains("list_rules"), "{}", c.text);
+        assert!(!c.text.contains("... and"), "{}", c.text);
+        assert!(
+            DEFAULT_COUNTER.tokens(&c.text) <= COMMAND_BUDGET,
+            "{}",
+            c.text
+        );
+    }
+    let (n, titles): (i64, i64) = s
+        .connection()
+        .query_row(
+            "SELECT COUNT(*), SUM(title_only) FROM injections
+              WHERE target_type = 'rule' AND target_id = ?1",
+            [r],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((n, titles), (2, 2), "named twice, given never");
+
+    // Two rules on one command, each fitting alone: the second is named,
+    // and the next command brings it whole.
+    let mut s = store();
+    let text = |n: u8| {
+        format!(
+            "Tag rule {n}: {}",
+            "check the version and the notes first. ".repeat(25)
+        )
+        .trim()
+        .to_owned()
+    };
+    let a = s
+        .create_rule_with("project", &text(1), false, &[Command("git tag*".into())])
+        .unwrap();
+    let b = s
+        .create_rule_with("project", &text(2), false, &[Command("git tag*".into())])
+        .unwrap();
+    s.start_session(Some("two")).unwrap();
+    let command = |s: &Store| {
+        s.context_command("git tag v1", COMMAND_BUDGET, &DEFAULT_COUNTER)
+            .unwrap()
+            .text
+    };
+    let t = command(&s);
+    assert!(t.contains(&format!("R{a} (project): {}", text(1))), "{t}");
+    assert!(
+        t.contains(&format!("R{b} (project): Tag rule 2: check")),
+        "{t}"
+    );
+    assert!(!t.contains(&text(2)), "{t}");
+    let t = command(&s);
+    assert!(t.contains(&format!("R{b} (project): {}", text(2))), "{t}");
+    assert!(!t.contains(&format!("R{a} ")), "{t}");
+}
+
 /// The command patterns of #202: the whole command or one it chains,
 /// without the assignments in front.
 #[test]

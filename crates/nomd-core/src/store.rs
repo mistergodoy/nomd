@@ -1817,6 +1817,39 @@ impl Writer<'_> {
         )))
     }
 
+    /// Refuses the write (its transaction rolls back) if rule `id` has a
+    /// command trigger and does not fit alone in what a command brings,
+    /// [`COMMAND_BUDGET`](crate::context::COMMAND_BUDGET): before the
+    /// command it would only ever come as its index line (#251). `what`
+    /// names the rule in the error.
+    pub(crate) fn rule_fits_command(&self, id: i64, what: &str) -> Result<()> {
+        use crate::context::{COMMAND_BUDGET, DEFAULT_COUNTER, command_cost};
+        let r = self.conn.query_row(
+            &format!("SELECT {RULE_COLUMNS} FROM rules WHERE id = ?1"),
+            [id],
+            rule_from_row,
+        )?;
+        if !r
+            .triggers
+            .iter()
+            .any(|t| matches!(t, RuleTrigger::Command(_)))
+        {
+            return Ok(());
+        }
+        let cost = command_cost(&r, &DEFAULT_COUNTER);
+        if cost <= COMMAND_BUDGET {
+            return Ok(());
+        }
+        let over = cost - COMMAND_BUDGET;
+        Err(Error::invalid(format!(
+            "{what} would take {cost} tokens before a command, past the {COMMAND_BUDGET} the \
+             rules a command brings may take: it would never come whole before the command. \
+             Shorten its text by about {over} tokens (~{} characters) or split it, or bring \
+             it by its words (when) only: a message has more room",
+            (over as f64 * DEFAULT_COUNTER.0).ceil() as usize
+        )))
+    }
+
     pub(crate) fn event(
         &self,
         target_type: &str,
@@ -2842,7 +2875,8 @@ impl Store {
     }
 
     /// [`Store::create_rule`] with what brings the rule at the right
-    /// moment (#202, [`Store::set_rule_triggers`]).
+    /// moment (#202, [`Store::set_rule_triggers`]). A command trigger is
+    /// refused on a rule too long to come whole before the command (#251).
     pub fn create_rule_with(
         &mut self,
         scope: &str,
@@ -2881,6 +2915,7 @@ impl Store {
                     None,
                     stored.as_deref(),
                 )?;
+                w.rule_fits_command(id, "the rule")?;
             }
             Ok(id)
         })
@@ -2914,7 +2949,9 @@ impl Store {
 
     /// Replaces what brings rule `id` at the right moment (#202): words of
     /// the owner's message and patterns of the commands the agent runs.
-    /// Empty: none, the rule comes by search only.
+    /// Empty: none, the rule comes by search only. A command trigger is
+    /// refused on a rule that does not fit alone in what a command brings
+    /// ([`COMMAND_BUDGET`](crate::context::COMMAND_BUDGET), #251).
     pub fn set_rule_triggers(&mut self, id: i64, triggers: &[RuleTrigger]) -> Result<()> {
         let new = triggers_text(triggers)?;
         self.write(|w| {
@@ -2941,7 +2978,8 @@ impl Store {
                 Some("triggers"),
                 cur.as_deref(),
                 new.as_deref(),
-            )
+            )?;
+            w.rule_fits_command(id, &format!("R{id}"))
         })
     }
 
