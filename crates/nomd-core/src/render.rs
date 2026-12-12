@@ -43,7 +43,7 @@ pub fn item_line(i: &Item) -> String {
 }
 
 /// ` (every N days)` for a recurring due date, else nothing.
-fn every(n: Option<i64>) -> String {
+pub(crate) fn every(n: Option<i64>) -> String {
     match n {
         Some(1) => " (every day)".to_owned(),
         Some(n) => format!(" (every {n} days)"),

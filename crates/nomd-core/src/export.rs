@@ -1,8 +1,12 @@
 //! `nomd export`: the whole database as deterministic text, for reading
 //! and for reviewing changes in git, since the database itself stays out of
-//! it. The same database always gives the same text: ordered by id, and
-//! without what changes on its own (`updated_at`, claims, telemetry). It is
-//! never read back.
+//! it: the brief, the rules with what brings them (triggers), the topics
+//! with their descriptions, distinctions and aliases, the items with their
+//! due dates, links, references, tags and resolution, the handoffs and the
+//! branches. The same database always gives the same text: ordered by id
+//! (topics by name), and without what changes on its own (`updated_at`,
+//! claims, telemetry), the change history (`show --history`) and the
+//! archive of imported markdown files. It is never read back.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -47,6 +51,49 @@ pub fn export(store: &Store) -> Result<String> {
             flags.push(format!("branch {b}"));
         }
         let _ = writeln!(out, "- R{} [{}] {}", r.id, flags.join(", "), r.text);
+        // In the order stored, as `rule ls` lists them (#247).
+        if !r.triggers.is_empty() {
+            let t: Vec<String> = r.triggers.iter().map(ToString::to_string).collect();
+            let _ = writeln!(out, "    comes with: {}", t.join(", "));
+        }
+    }
+
+    // ---- topics: the vocabulary of tags (#247)
+    out.push_str("\n## Topics\n");
+    let mut aliases: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    {
+        let mut stmt =
+            conn.prepare("SELECT topic, alias FROM topic_aliases ORDER BY topic, alias")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        for row in rows {
+            let (topic, alias): (String, String) = row?;
+            aliases.entry(topic).or_default().push(alias);
+        }
+    }
+    let topics = conn
+        .prepare("SELECT name, description, distinctions FROM topics ORDER BY name")?
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if topics.is_empty() {
+        out.push_str("\n(none)\n");
+    }
+    for (name, description, distinctions) in &topics {
+        let _ = writeln!(out, "\n### {name}");
+        if let Some(a) = aliases.get(name) {
+            let _ = writeln!(out, "aliases: {}", a.join(", "));
+        }
+        out.push('\n');
+        indented(&mut out, description);
+        if let Some(d) = distinctions {
+            out.push('\n');
+            indented(&mut out, &format!("distinct from:\n{d}"));
+        }
     }
 
     // ---- items, with their links, references and tags
@@ -90,6 +137,13 @@ pub fn export(store: &Store) -> Result<String> {
         if let Some(r) = &i.blocked_reason {
             meta.push(format!("waiting on: {r}"));
         }
+        // As `show` writes it (#247). A period without a date is refused
+        // since v18; one left from before still shows.
+        match (&i.due, i.every) {
+            (Some(d), e) => meta.push(format!("due: {d}{}", crate::render::every(e))),
+            (None, Some(_)) => meta.push(format!("due: none{}", crate::render::every(i.every))),
+            (None, None) => {}
+        }
         if let Some(p) = i.parent_id {
             meta.push(format!("parent: #{p}"));
         }
@@ -120,16 +174,14 @@ pub fn export(store: &Store) -> Result<String> {
         }
         if let Some(body) = &i.body {
             out.push('\n');
-            for line in body.lines() {
-                let _ = writeln!(out, "    {line}");
-            }
+            indented(&mut out, body);
         }
         if let Some(r) = &i.resolution {
             out.push('\n');
-            let r = format!("{}{r}", crate::render::resolution_label(i.status));
-            for line in r.lines() {
-                let _ = writeln!(out, "    {line}");
-            }
+            indented(
+                &mut out,
+                &format!("{}{r}", crate::render::resolution_label(i.status)),
+            );
         }
     }
 
@@ -201,4 +253,11 @@ pub fn export(store: &Store) -> Result<String> {
         }
     }
     Ok(out)
+}
+
+/// Each line of `text` under a 4-space indent: it keeps its line breaks.
+fn indented(out: &mut String, text: &str) {
+    for line in text.lines() {
+        let _ = writeln!(out, "    {line}");
+    }
 }
