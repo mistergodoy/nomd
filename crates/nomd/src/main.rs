@@ -1126,28 +1126,25 @@ fn run(cli: Cli) -> Result<()> {
             store.record_pull_seen(id, "nomd show", &text, mark)?;
         }
         Command::Tag { id, add, remove } => {
-            let mut changed = false;
-            for t in &remove {
-                changed |= store.remove_tag(id, t)?;
-            }
-            for t in &add {
-                changed |= store.add_tag(id, t)?;
-            }
-            if changed {
+            // One write (#253): a tag refused keeps the ones --remove named.
+            let patch = ItemPatch {
+                remove_tags: remove,
+                add_tags: add,
+                ..Default::default()
+            };
+            if store.update_item(id, patch)? {
                 println!("updated #{id}");
             } else {
                 println!("#{id}: nothing changed");
             }
         }
         Command::File { id, add, remove } => {
-            let mut changed = false;
-            for f in &remove {
-                changed |= store.remove_ref(id, RefKind::File, f)?;
-            }
-            for f in &add {
-                changed |= store.add_ref(id, RefKind::File, f)?;
-            }
-            if changed {
+            let patch = ItemPatch {
+                remove_refs: remove.into_iter().map(|f| (RefKind::File, f)).collect(),
+                add_refs: add.into_iter().map(|f| (RefKind::File, f)).collect(),
+                ..Default::default()
+            };
+            if store.update_item(id, patch)? {
                 println!("updated #{id}");
             } else {
                 println!("#{id}: nothing changed");

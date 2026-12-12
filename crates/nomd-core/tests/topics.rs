@@ -1,5 +1,5 @@
 use nomd_core::topics::{IMPORTED, NewTopic, NoJudge, TopicJudge, TopicPatch, Verdict};
-use nomd_core::{Actor, Error, ItemFilter, Kind, NewItem, Status, Store};
+use nomd_core::{Actor, Error, ItemFilter, ItemPatch, Kind, NewItem, RefKind, Status, Store};
 
 fn store() -> Store {
     Store::open_in_memory(Actor::default()).unwrap()
@@ -359,6 +359,65 @@ fn tags_come_off_by_name_alias_or_old_spelling() {
     assert_eq!(deleted, 2, "each removal is an event");
     assert!(matches!(
         s.remove_tag(999, "busca"),
+        Err(Error::NotFound(999))
+    ));
+}
+
+/// An update refused at a tag writes nothing (#253): the fields, the
+/// references and the tags it changed before are as they were.
+#[test]
+fn an_update_refused_at_a_tag_changes_nothing() {
+    let mut s = seeded();
+    create(
+        &mut s,
+        topic("backup", "Cópias do banco antes de migrar e diárias"),
+    )
+    .unwrap();
+    let mut n = NewItem::new(Kind::Task, "Write the parser");
+    n.tags = vec!["busca".into()];
+    n.refs = vec![(RefKind::File, "src/parser.rs".into())];
+    let id = s.create_item(n).unwrap();
+    let before = s.show(id).unwrap();
+    let patch = |remove_tags: &[&str], add_tags: &[&str]| ItemPatch {
+        title: Some("Write the NEW parser".into()),
+        kind: Some(Kind::Bug),
+        remove_refs: vec![(RefKind::File, "src/parser.rs".into())],
+        add_refs: vec![(RefKind::File, "src/lexer.rs".into())],
+        remove_tags: remove_tags.iter().map(|t| t.to_string()).collect(),
+        add_tags: add_tags.iter().map(|t| t.to_string()).collect(),
+        ..Default::default()
+    };
+    let unchanged = |s: &Store| {
+        let after = s.show(id).unwrap();
+        assert_eq!(after.item.title, "Write the parser");
+        assert_eq!(after.item.kind, Kind::Task);
+        assert_eq!(after.item.updated_at, before.item.updated_at);
+        assert_eq!(after.refs, before.refs);
+        assert_eq!(after.tags, ["busca"]);
+        assert_eq!(after.events.len(), before.events.len(), "no event either");
+    };
+
+    // The last tag is not a topic: refused after the old one came off.
+    let m = refused(s.update_item(id, patch(&["busca"], &["hooks", "lexer"])));
+    assert!(m.contains("not a topic"), "{m}");
+    unchanged(&s);
+    // A fourth topic: refused after the second and the third went on.
+    let m = refused(s.update_item(id, patch(&[], &["hooks", "imported", "backup"])));
+    assert!(m.contains("one to 3"), "{m}");
+    unchanged(&s);
+
+    // Accepted, all of it is applied, removals first.
+    assert!(
+        s.update_item(id, patch(&["busca"], &["hooks", "imported", "backup"]))
+            .unwrap()
+    );
+    let after = s.show(id).unwrap();
+    assert_eq!(after.item.title, "Write the NEW parser");
+    assert_eq!(after.item.kind, Kind::Bug);
+    assert_eq!(after.refs, [(RefKind::File, "src/lexer.rs".to_string())]);
+    assert_eq!(after.tags, ["backup", "hooks", "imported"]);
+    assert!(matches!(
+        s.update_item(999, patch(&[], &["hooks"])),
         Err(Error::NotFound(999))
     ));
 }

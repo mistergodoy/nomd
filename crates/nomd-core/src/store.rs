@@ -467,7 +467,10 @@ impl Store {
         })
     }
 
-    /// Applies the fields set in `patch`. Returns `false` when nothing changed.
+    /// Applies the fields set in `patch`, then its references and tags
+    /// (removals first), in one transaction: a refusal anywhere leaves the
+    /// item as it was (#253). Returns `false` when nothing changed. A field
+    /// changed moves `updated_at`; a reference or a tag does not.
     pub fn update_item(&mut self, id: i64, patch: ItemPatch) -> Result<bool> {
         let title = patch.title.as_deref().map(clean_title).transpose()?;
         secrets::refuse_opt("the title", title)?;
@@ -593,6 +596,18 @@ impl Store {
             }
             if changed {
                 w.touch(id)?;
+            }
+            for (kind, value) in &patch.remove_refs {
+                changed |= w.remove_ref(id, *kind, value)?;
+            }
+            for (kind, value) in &patch.add_refs {
+                changed |= w.add_ref(id, *kind, value)?;
+            }
+            for tag in &patch.remove_tags {
+                changed |= w.remove_tag(id, tag)?;
+            }
+            for tag in &patch.add_tags {
+                changed |= w.add_tag(id, tag)?;
             }
             Ok(changed)
         })

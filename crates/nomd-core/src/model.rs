@@ -195,7 +195,10 @@ impl NewItem {
 }
 
 /// Fields to change in [`crate::Store::update_item`]; `None` leaves a field alone.
-/// For nullable fields, `Some(None)` clears it.
+/// For nullable fields, `Some(None)` clears it. The references and tags
+/// to take off and put on go in the same call, so that one refused (a
+/// tag that is not a topic, a fourth topic) leaves the item as it was
+/// (#253).
 #[derive(Debug, Clone, Default)]
 pub struct ItemPatch {
     pub kind: Option<Kind>,
@@ -208,6 +211,14 @@ pub struct ItemPatch {
     pub due: Option<Option<String>>,
     /// `Some(None)`: no longer recurring.
     pub every: Option<Option<i64>>,
+    /// References to take off, as stored; before `add_refs`.
+    pub remove_refs: Vec<(RefKind, String)>,
+    pub add_refs: Vec<(RefKind, String)>,
+    /// Tags to take off (as stored, or a topic's alias); before
+    /// `add_tags`, so an item with three topics can swap one.
+    pub remove_tags: Vec<String>,
+    /// Topics (or their aliases) to put on.
+    pub add_tags: Vec<String>,
 }
 
 /// Filter for [`crate::Store::list_items`]. Empty `statuses` means "not closed".

@@ -452,6 +452,37 @@ fn file_adds_and_removes_references() {
     );
 }
 
+/// `nomd tag` is one write (#253): a topic refused keeps the tag that
+/// --remove took off before it.
+#[test]
+fn tag_refused_keeps_the_tag_removed_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let d = dir.path();
+    ok(d, &db, &["init"]);
+    ok(
+        d,
+        &db,
+        &[
+            "topic",
+            "add",
+            "net",
+            "Networking: uploads, retries, HTTP errors and timeouts.",
+            "--seen",
+            "1",
+        ],
+    );
+    ok(d, &db, &["add", "Retry uploads", "--tag", "net"]);
+
+    let out = nomd(d, &db, &["tag", "1", "--remove", "net", "--add", "lexer"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("not a topic"), "{err}");
+    let shown = ok(d, &db, &["show", "1"]);
+    assert!(shown.contains("tags: net"), "{shown}");
+    assert_eq!(ok(d, &db, &["tag", "1", "--remove", "net"]), "updated #1\n");
+}
+
 /// Serves one HTTP response with `body` on a local port.
 fn serve_once(body: String) -> String {
     use std::io::{BufRead, BufReader, Read, Write};

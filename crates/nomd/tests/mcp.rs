@@ -385,6 +385,24 @@ fn full_agent_flow_over_stdio() {
         ),
         "updated #1"
     );
+    // A refusal at a tag writes nothing (#253): not the title, the kind
+    // nor the tag taken off before it.
+    assert!(
+        c.refused(
+            "update_item",
+            json!({"id": 1, "title": "Write the NEW parser", "kind": "bug",
+                   "remove_tags": ["parser"], "add_tags": ["lexer"]})
+        )
+        .contains("not a topic")
+    );
+    // Read with list_items: a show here would count as one more pull.
+    let parser = c.ok("list_items", json!({"tags": ["parser"]}));
+    assert!(
+        parser.starts_with("#1    P1 task ")
+            && parser.contains("Write the parser")
+            && !parser.contains("NEW"),
+        "{parser}"
+    );
 
     // Filters by topic: any of them by default, every one with all_tags;
     // one topic may come as plain text under the old name `tag`.

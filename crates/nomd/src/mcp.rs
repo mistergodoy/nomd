@@ -785,24 +785,25 @@ impl Nomd {
             permanent: p.permanent,
             due: p.due.map(|d| Some(d).filter(|d| !d.trim().is_empty())),
             every: p.every.map(|n| Some(n).filter(|n| *n != 0)),
+            remove_refs: p
+                .remove_files
+                .into_iter()
+                .map(|f| (RefKind::File, f))
+                .collect(),
+            add_refs: p
+                .add_files
+                .into_iter()
+                .map(|f| (RefKind::File, f))
+                .collect(),
+            remove_tags: p.remove_tags,
+            add_tags: p.add_tags,
         };
         let id = p.id;
         self.with(true, |s| {
             let old = s.get_item(id)?;
             let before = format!("{}\n{}", old.title, old.body.unwrap_or_default());
-            let mut changed = s.update_item(id, patch)?;
-            for f in &p.remove_files {
-                changed |= s.remove_ref(id, RefKind::File, f)?;
-            }
-            for f in &p.add_files {
-                changed |= s.add_ref(id, RefKind::File, f)?;
-            }
-            for t in &p.remove_tags {
-                changed |= s.remove_tag(id, t)?;
-            }
-            for t in &p.add_tags {
-                changed |= s.add_tag(id, t)?;
-            }
+            // One write (#253): a tag refused leaves the fields as they were.
+            let changed = s.update_item(id, patch)?;
             if !changed {
                 return Ok(format!("#{id}: nothing changed"));
             }
