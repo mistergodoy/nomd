@@ -247,6 +247,71 @@ fn a_subagent_gets_its_guide_and_its_claims_end_with_it() {
     assert_eq!(s.get_item(1).unwrap().claimed_by, None);
 }
 
+/// The PreToolUse hook on nomd's tools records which conversation makes
+/// each call, the main one's too (#146, #254); the end of a subagent, or
+/// of the session, deletes the record of its calls (#336).
+#[test]
+fn every_nomd_call_is_recorded_until_its_conversation_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    ok(d, &db, &["init"]);
+    let cwd = d.to_str().unwrap();
+    hook(
+        d,
+        &db,
+        "session-start",
+        json!({"session_id": "claude-1", "cwd": cwd, "source": "startup"}),
+    );
+    let call = |session: &str, id: Option<&str>, agent: Option<&str>| {
+        let mut input = json!({"session_id": session, "cwd": cwd,
+                               "tool_name": "mcp__nomd__show", "tool_input": {"id": 1}});
+        if let Some(id) = id {
+            input["tool_use_id"] = json!(id);
+        }
+        if let Some(a) = agent {
+            input["agent_id"] = json!(a);
+            input["agent_type"] = json!("general-purpose");
+        }
+        assert_eq!(hook(d, &db, "pre-tool-use", input), Value::Null);
+    };
+    call("claude-1", Some("tu-main"), None);
+    call("claude-1", Some("tu-sub"), Some("agent-1"));
+    // A session the hooks did not open, or a call without an id: nothing.
+    call("unknown", Some("tu-other"), None);
+    call("claude-1", None, None);
+    let calls = || -> Vec<(String, Option<String>)> {
+        let c = rusqlite::Connection::open(&db).unwrap();
+        c.prepare(
+            "SELECT t.tool_use_id || ' ' || s.external_id, t.agent_id
+               FROM tool_calls t JOIN sessions s ON s.id = t.session_id
+              ORDER BY t.tool_use_id",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+    };
+    assert_eq!(
+        calls(),
+        [
+            ("tu-main claude-1".to_owned(), None),
+            ("tu-sub claude-1".to_owned(), Some("agent-1".to_owned())),
+        ]
+    );
+    let sub = json!({"session_id": "claude-1", "cwd": cwd, "agent_id": "agent-1"});
+    assert_eq!(hook(d, &db, "subagent-stop", sub), Value::Null);
+    assert_eq!(calls(), [("tu-main claude-1".to_owned(), None)]);
+    hook(
+        d,
+        &db,
+        "session-end",
+        json!({"session_id": "claude-1", "cwd": cwd, "reason": "clear"}),
+    );
+    assert_eq!(calls(), []);
+}
+
 #[test]
 fn session_lifecycle() {
     let dir = tempfile::tempdir().unwrap();

@@ -738,6 +738,45 @@ fn todo_brings_the_brief_the_start_did_not_give() {
     c.close();
 }
 
+/// nomd's PreToolUse hook, as Claude Code runs it before the nomd tool call
+/// `call` of session `session`, made by subagent `agent` or by the main
+/// conversation.
+fn pre_tool_use(db: &Path, session: &str, call: &str, agent: Option<&str>) {
+    let mut input = json!({
+        "session_id": session,
+        "hook_event_name": "PreToolUse",
+        "tool_name": "mcp__nomd__show",
+        "tool_use_id": call,
+    });
+    if let Some(a) = agent {
+        input["agent_id"] = json!(a);
+        input["agent_type"] = json!("general-purpose");
+    }
+    let mut child = Command::new(env!("CARGO_BIN_EXE_nomd"))
+        .args(["hook", "pre-tool-use"])
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env("NOMD_KIND_JUDGE", "off")
+        .env("NOMD_DB", db)
+        .current_dir(db.parent().unwrap())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.to_string().as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success() && out.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 #[test]
 fn server_started_by_claude_code_joins_that_session() {
     let dir = tempfile::tempdir().unwrap();
@@ -775,6 +814,80 @@ fn server_started_by_claude_code_joins_that_session() {
     assert_eq!(by, Some(older));
 }
 
+/// #254: after a `/clear`, Claude Code goes on in another session, but
+/// this server's process stays, with the old session in
+/// `CLAUDE_CODE_SESSION_ID`. Another conversation in the same worktree
+/// started in between, so the newest open session is not this one's. The
+/// PreToolUse hook records whose each call is: the call works there,
+/// whether the `/clear` ended the old session or not (its SessionEnd may
+/// not run).
+#[test]
+fn after_a_clear_each_call_works_in_the_session_the_hook_recorded() {
+    for old_ended in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        let mut s = Store::open(&db, Actor::default()).unwrap();
+        let id = s
+            .create_item(nomd_core::NewItem::new(
+                nomd_core::Kind::Task,
+                "Retry the upload",
+            ))
+            .unwrap();
+        s.start_session(Some("cc-a")).unwrap();
+        if old_ended {
+            s.end_session(None).unwrap();
+        }
+        // The /clear's next session, then another conversation's.
+        let next = s.start_session(Some("cc-a2")).unwrap();
+        s.start_session(Some("cc-b")).unwrap();
+        drop(s);
+
+        let mut c = Client::spawn_as(&db, Some("cc-a"));
+        c.request(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "nomd-test", "version": "0"}
+            }),
+        );
+        c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        pre_tool_use(&db, "cc-a2", "tu-1", None);
+        let started = c.ok_call("start", json!({"id": id}), "tu-1");
+        assert!(
+            started.contains(&format!("claimed by session-{next}")),
+            "{started}"
+        );
+        pre_tool_use(&db, "cc-a2", "tu-2", None);
+        c.ok_call("create_item", json!({"title": "after the clear"}), "tu-2");
+        pre_tool_use(&db, "cc-a2", "tu-3", None);
+        c.ok_call(
+            "record_session",
+            json!({"summary": "retried the upload", "next_step": "ship it"}),
+            "tu-3",
+        );
+        c.close();
+
+        let s = Store::open(&db, Actor::default()).unwrap();
+        let query = |sql: &str| -> Vec<String> {
+            s.connection()
+                .prepare(sql)
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        let writers = query(
+            "SELECT DISTINCT s.external_id FROM events e JOIN sessions s ON s.id = e.session_id
+              WHERE e.target_type = 'item'",
+        );
+        assert_eq!(writers, ["cc-a2"], "old session ended: {old_ended}");
+        let handoffs = query("SELECT external_id FROM sessions WHERE summary IS NOT NULL");
+        assert_eq!(handoffs, ["cc-a2"], "old session ended: {old_ended}");
+    }
+}
+
 /// A subagent shares the session and this server with the main
 /// conversation, not what it was given (#146): the PreToolUse hook records
 /// which subagent made a call, the server reads the call's id in `_meta`,
@@ -792,41 +905,7 @@ fn a_subagent_gets_the_whole_item_the_main_conversation_already_has() {
         .unwrap();
     s.start_session(Some("cc-main")).unwrap();
     drop(s);
-    let pre_tool_use = |call: &str, agent: Option<&str>| {
-        let mut input = json!({
-            "session_id": "cc-main",
-            "hook_event_name": "PreToolUse",
-            "tool_name": "mcp__nomd__show",
-            "tool_use_id": call,
-        });
-        if let Some(a) = agent {
-            input["agent_id"] = json!(a);
-            input["agent_type"] = json!("general-purpose");
-        }
-        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_nomd"))
-            .args(["hook", "pre-tool-use"])
-            .env_remove("CLAUDE_CODE_SESSION_ID")
-            .env("NOMD_KIND_JUDGE", "off")
-            .env("NOMD_DB", &db)
-            .current_dir(dir.path())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(input.to_string().as_bytes())
-            .unwrap();
-        let out = child.wait_with_output().unwrap();
-        assert!(
-            out.status.success() && out.stdout.is_empty(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
+    let pre_tool_use = |call: &str, agent: Option<&str>| pre_tool_use(&db, "cc-main", call, agent);
 
     let mut c = Client::spawn_as(&db, Some("cc-main"));
     c.request(

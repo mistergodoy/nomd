@@ -27,18 +27,20 @@
 //!   a command trigger: the rules the command about to run triggers, as
 //!   context, once per conversation (#202, [`command_rules`]). It runs
 //!   before every shell command, so it opens no git and the database only.
-//! - `pre-tool-use` (PreToolUse) on nomd's MCP tools: when a subagent
-//!   makes the call, records which one (`agent_calls`, by Claude Code's
-//!   `tool_use_id`). A subagent shares the session and the MCP server with
-//!   the agent that started it, not its conversation; the MCP server
-//!   reads the call's id in its `_meta` and works in that subagent's
-//!   conversation: what it was given, what it wrote (#146). A call from
-//!   the main conversation carries no `agent_id` and records nothing.
+//! - `pre-tool-use` (PreToolUse) on nomd's MCP tools: records which
+//!   conversation makes the call (`tool_calls`, by Claude Code's
+//!   `tool_use_id`): its session, and its subagent when one makes it. The
+//!   MCP server reads the call's id in its `_meta` and works in that
+//!   conversation. Its process outlives a `/clear`, after which Claude
+//!   Code goes on in another session (#254); a subagent shares the session
+//!   and the MCP server with the agent that started it, not what it was
+//!   given or what it wrote (#146). Without git, like the one on Bash.
 //! - `subagent-start` (SubagentStart): a subagent's conversation starts
 //!   without the session's context; it gets a short guide to nomd as a
 //!   subagent ([`SUBAGENT_GUIDE`], #150), recorded in its conversation.
 //! - `subagent-stop` (SubagentStop): releases the claims the subagent
-//!   still holds (`session-N/<agent_id>`, #150).
+//!   still holds (`session-N/<agent_id>`, #150) and deletes the record of
+//!   its tool calls, as the end of the session does for the session's.
 //! - `session-end`: closes the session (time, commit) and releases its
 //!   claims. Without a handoff, its draft becomes one, and a model is
 //!   started in the background to rewrite it from the transcript
@@ -256,14 +258,13 @@ fn handle(event: Event, db: Option<PathBuf>) -> Result<Option<String>> {
     let Some(session) = input.session_id.as_deref().filter(|s| !s.trim().is_empty()) else {
         bail!("hook input has no session_id");
     };
-    // A shell command: the rules it triggers (#202), without git.
-    if event == Event::PreToolUse && input.tool_name.as_deref() == Some(BASH) {
-        return command_rules(&cwd, db, session, &input);
-    }
-    // A call from the main conversation: nothing to record, and no reason
-    // to open the database before every tool call.
-    if event == Event::PreToolUse && (input.agent_id.is_none() || input.tool_use_id.is_none()) {
-        return Ok(None);
+    // Before every shell command or nomd tool call: without git.
+    if event == Event::PreToolUse {
+        return if input.tool_name.as_deref() == Some(BASH) {
+            command_rules(&cwd, db, session, &input)
+        } else {
+            record_call(&cwd, db, session, &input)
+        };
     }
     if matches!(event, Event::SubagentStart | Event::SubagentStop) && input.agent_id.is_none() {
         return Ok(None);
@@ -390,16 +391,7 @@ fn handle(event: Event, db: Option<PathBuf>) -> Result<Option<String>> {
             )?;
             Ok(Some(text.trim_end().to_owned()))
         }
-        Event::PreToolUse => {
-            if store.attach_session(session)?.is_none() {
-                return Ok(None);
-            }
-            if let (Some(call), Some(agent)) = (&input.tool_use_id, &input.agent_id) {
-                store.record_agent_call(call, agent, input.agent_type.as_deref())?;
-            }
-            // No output: the call goes on as Claude Code would let it.
-            Ok(None)
-        }
+        Event::PreToolUse => unreachable!("handled before the database is opened"),
         Event::SubagentStart => {
             if store.attach_session(session)?.is_none() {
                 return Ok(None);
@@ -572,6 +564,47 @@ fn command_rules(
     else {
         return Ok(None);
     };
+    let mut store = open_without_git(cwd, db)?;
+    if store.attach_session(session)?.is_none() {
+        return Ok(None);
+    }
+    store.set_agent(input.agent_id.clone());
+    store.set_context_via(Some(Event::PreToolUse.name().to_owned()));
+    let ctx = store.context_command(command, COMMAND_BUDGET, &DEFAULT_COUNTER)?;
+    Ok(context_output(Event::PreToolUse, &ctx.text))
+}
+
+/// PreToolUse on nomd's MCP tools: records which conversation makes the
+/// call (`tool_calls`, by Claude Code's `tool_use_id`): the session, and
+/// the subagent when one makes it (#146). The MCP server reads it back
+/// from the call's `_meta`: after a `/clear` its process goes on in
+/// another session than the one it started in, and only the call says
+/// which (#254). No output: the call goes on as Claude Code would let it.
+/// A session the hooks did not open records nothing.
+fn record_call(
+    cwd: &Path,
+    db: Option<PathBuf>,
+    session: &str,
+    input: &Input,
+) -> Result<Option<String>> {
+    let Some(call) = input
+        .tool_use_id
+        .as_deref()
+        .filter(|c| !c.trim().is_empty())
+    else {
+        return Ok(None);
+    };
+    let mut store = open_without_git(cwd, db)?;
+    if store.attach_session(session)?.is_some() {
+        store.record_call(call, input.agent_id.as_deref(), input.agent_type.as_deref())?;
+    }
+    Ok(None)
+}
+
+/// The database for a hook that runs before every tool call it matches
+/// (#202, #254): found from the `.git` entries, without starting git; the
+/// actor has no branch, so it writes no events.
+fn open_without_git(cwd: &Path, db: Option<PathBuf>) -> Result<Store> {
     let explicit = db.is_some();
     let path = match db {
         Some(p) if p.is_file() => p,
@@ -581,15 +614,7 @@ fn command_rules(
             .ok_or_else(|| NoDatabase(cwd.to_owned()))?,
     };
     crate::guard_migration(&path, explicit)?;
-    let mut store = Store::open(&path, Actor::default())
-        .with_context(|| format!("opening {}", path.display()))?;
-    if store.attach_session(session)?.is_none() {
-        return Ok(None);
-    }
-    store.set_agent(input.agent_id.clone());
-    store.set_context_via(Some(Event::PreToolUse.name().to_owned()));
-    let ctx = store.context_command(command, COMMAND_BUDGET, &DEFAULT_COUNTER)?;
-    Ok(context_output(Event::PreToolUse, &ctx.text))
+    Store::open(&path, Actor::default()).with_context(|| format!("opening {}", path.display()))
 }
 
 fn context_output(event: Event, text: &str) -> Option<String> {

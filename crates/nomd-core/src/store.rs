@@ -219,41 +219,53 @@ impl Store {
         self.actor.agent = agent;
     }
 
-    /// A subagent of the actor's session finished: its claims go (#150).
+    /// A subagent of the actor's session finished: its claims go (#150),
+    /// and the record of its tool calls (#336).
     pub fn end_agent(&mut self, agent_id: &str) -> Result<()> {
         let Some(id) = self.actor.session_id else {
             return Ok(());
         };
         let holder = conversation_holder(id, Some(agent_id));
-        self.write(|w| w.release_claims(&holder))
+        self.write(|w| {
+            w.conn.execute(
+                "DELETE FROM tool_calls WHERE session_id = ?1 AND agent_id = ?2",
+                params![id, agent_id],
+            )?;
+            w.release_claims(&holder)
+        })
     }
 
-    /// Records that the nomd tool call `tool_use_id` comes from subagent
-    /// `agent_id` of the actor's session (the PreToolUse hook, #146).
-    pub fn record_agent_call(
+    /// Records that the nomd tool call `tool_use_id` comes from the actor's
+    /// session, made by its subagent `agent_id` or, with `None`, by its
+    /// main conversation (the PreToolUse hook, #146, #254). No-op without
+    /// a session.
+    pub fn record_call(
         &mut self,
         tool_use_id: &str,
-        agent_id: &str,
+        agent_id: Option<&str>,
         agent_type: Option<&str>,
     ) -> Result<()> {
+        let Some(session) = self.actor.session_id else {
+            return Ok(());
+        };
         self.conn.execute(
-            "INSERT OR REPLACE INTO agent_calls(tool_use_id, session_id, agent_id, agent_type)
+            "INSERT OR REPLACE INTO tool_calls(tool_use_id, session_id, agent_id, agent_type)
              VALUES (?1, ?2, ?3, ?4)",
-            params![tool_use_id, self.actor.session_id, agent_id, agent_type],
+            params![tool_use_id, session, agent_id, agent_type],
         )?;
         Ok(())
     }
 
-    /// The subagent that made the tool call `tool_use_id`, as the
-    /// PreToolUse hook recorded it; `None` for the main conversation (no
-    /// record: the hook records subagents only).
-    pub fn agent_of_call(&self, tool_use_id: &str) -> Result<Option<String>> {
+    /// The conversation that made the tool call `tool_use_id`, as the
+    /// PreToolUse hook recorded it: its session, and its subagent (`None`
+    /// for the main conversation). `None` without a record (no hook).
+    pub fn call_origin(&self, tool_use_id: &str) -> Result<Option<(i64, Option<String>)>> {
         Ok(self
             .conn
             .query_row(
-                "SELECT agent_id FROM agent_calls WHERE tool_use_id = ?1",
+                "SELECT session_id, agent_id FROM tool_calls WHERE tool_use_id = ?1",
                 [tool_use_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?)
     }
@@ -2446,9 +2458,10 @@ impl Store {
     }
 
     /// The actor's session. If it has none, or its session has ended, it
-    /// joins the open session a hook started for the same worktree (the MCP
-    /// server is not told Claude Code's session id); failing that, it
-    /// starts a new one.
+    /// joins the newest open session a hook started for the same worktree;
+    /// failing that, it starts a new one. A guess, for a process that does
+    /// not know its conversation's session: with two conversations open in
+    /// the worktree it may take the other's (#254).
     pub fn ensure_session(&mut self) -> Result<i64> {
         if let Some(id) = self.actor.session_id {
             let ended: Option<Option<String>> = self
@@ -2513,6 +2526,9 @@ impl Store {
             )?;
             // Before the claims go: the draft names what it still held.
             w.handoff_from_draft(id)?;
+            // Its tool calls were read when they were made (#336).
+            w.conn
+                .execute("DELETE FROM tool_calls WHERE session_id = ?1", [id])?;
             w.release_claims(&session_holder(id))
         })
     }

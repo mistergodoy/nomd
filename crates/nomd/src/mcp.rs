@@ -5,23 +5,25 @@
 //! can read and act on. Ids are lenient (`12`, `"12"`, `"#12"`, and `item` /
 //! `item_id` for `id`) because models get them wrong in those ways.
 //!
-//! The server joins the open session whose id Claude Code passes in
-//! `CLAUDE_CODE_SESSION_ID` (undocumented, observed in Claude Code 2.1.337);
-//! without it, or if that session ended (a `/clear`), the latest open
-//! session of its worktree opened by a hook; without hooks, it starts its
-//! own. It does so on the first tool call, not on `initialize`, so a health
-//! check opens no session. Every event it writes carries that session, and
-//! the branch is read at each write, since it can change while the server
-//! runs.
+//! Each tool call works in the conversation that makes it. Claude Code
+//! sends the call's `tool_use_id` in `_meta` (`claudecode/toolUseId`), and
+//! nomd's PreToolUse hook, which Claude Code gives the call's session,
+//! records which conversation made it (`hook.rs`): the session, and the
+//! subagent if one did. The server's process lives as long as Claude
+//! Code's, which after a `/clear` goes on in another session (#254): only
+//! the call says which. A subagent calls the same server, in the same
+//! session, but has a conversation of its own (#146, `Actor::agent`):
+//! `show` gives it the whole item the first time even if the main
+//! conversation has it, and what it writes is its own.
 //!
-//! A subagent of Claude Code calls the same server, in the same session,
-//! but has a conversation of its own (#146). Claude Code sends each call's
-//! `tool_use_id` in `_meta` (`claudecode/toolUseId`), and nomd's
-//! PreToolUse hook records which subagent made it (`hook.rs`); the call
-//! then works in that subagent's conversation (`Actor::agent`): `show`
-//! gives it the whole item the first time even if the main conversation
-//! has it, and what it writes is its own. Without the hook, or for the
-//! main conversation, the call is the session's main conversation's.
+//! Without that record (no hook), the server joins the open session whose
+//! id Claude Code passes in `CLAUDE_CODE_SESSION_ID` (undocumented,
+//! observed in Claude Code 2.1.337); if it ended (a `/clear`), the latest
+//! open session of its worktree opened by a hook, which may be another
+//! conversation's; without hooks, it starts its own. It does so on the
+//! first tool call, not on `initialize`, so a health check opens no
+//! session. Every event it writes carries that session, and the branch is
+//! read at each write, since it can change while the server runs.
 
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -112,17 +114,28 @@ impl Nomd {
             let (branch, worktree) = crate::location_of(cwd);
             store.set_location(branch, worktree);
         }
-        // Started by Claude Code: its session, while open. After a /clear
-        // it has ended and ensure_session follows the newest open one.
-        if let Some(ext) = crate::claude_session() {
-            store.join_open_session(&ext).map_err(|e| e.to_string())?;
-        }
-        store.ensure_session().map_err(|e| e.to_string())?;
-        // The conversation the call comes from: a subagent's, if the
-        // PreToolUse hook recorded it (#146).
-        let agent = match CALL.try_with(Clone::clone).ok().flatten() {
-            Some(call) => store.agent_of_call(&call).map_err(|e| e.to_string())?,
+        // The conversation the call comes from, as nomd's PreToolUse hook
+        // recorded it: its session (#254) and its subagent, if one made it
+        // (#146). It holds after a /clear, when this process goes on in
+        // another session and another conversation may have the newest.
+        let origin = match CALL.try_with(Clone::clone).ok().flatten() {
+            Some(call) => store.call_origin(&call).map_err(|e| e.to_string())?,
             None => None,
+        };
+        let agent = match origin {
+            Some((session, agent)) => {
+                store.set_session(Some(session));
+                agent
+            }
+            None => {
+                // Without the hook: Claude Code's session, while open.
+                // After a /clear it has ended, and ensure_session guesses.
+                if let Some(ext) = crate::claude_session() {
+                    store.join_open_session(&ext).map_err(|e| e.to_string())?;
+                }
+                store.ensure_session().map_err(|e| e.to_string())?;
+                None
+            }
         };
         store.set_agent(agent);
         // The instructions are in every conversation this server serves;
