@@ -306,6 +306,11 @@ enum Command {
     /// Show the handoffs not taken over yet; with --summary and --next,
     /// record this session's (what the MCP tool record_session does), which
     /// takes over the ones it received.
+    ///
+    /// Run outside an open Claude Code session (a person at a terminal),
+    /// the handoff goes into a session of its own, ended at once, for the
+    /// next session to get: it never takes the place of the handoff of an
+    /// agent's session open in the worktree.
     Handoff {
         /// What this session did, decided and left unfinished.
         #[arg(long, requires = "next")]
@@ -1374,8 +1379,37 @@ fn run(cli: Cli) -> Result<()> {
             next: Some(next),
             ..
         } => {
-            let id = store.record_session(&summary, &next)?;
-            println!("session {id} recorded");
+            // The agent of a Claude Code session records its session's
+            // handoff (joined above). Whoever else runs it, a person at a
+            // terminal above all, is not the agent of the session open in
+            // this worktree, and its handoff must not take the place of
+            // that session's (#260): it goes into a session of its own.
+            let ext = claude_session();
+            let guess = match (&ext, store.actor().session_id) {
+                (Some(_), None) => store.newest_open_session()?,
+                _ => None,
+            };
+            if store.actor().session_id.is_some() {
+                let id = store.record_session(&summary, &next)?;
+                println!("session {id} recorded");
+            } else if let (Some(ext), Some(open)) = (ext, guess) {
+                // Run by Claude Code, but its session is not open here (it
+                // ended, or no hook opened it): the newest open session
+                // of the worktree is a guess, said as one (#61).
+                store.set_session(Some(open));
+                let id = store.record_session(&summary, &next)?;
+                println!("session {id} recorded");
+                eprintln!(
+                    "nomd: Claude Code session {ext} is not open in this database: the handoff \
+                     went to session {id}, the newest open one in this worktree"
+                );
+            } else {
+                let id = store.record_handoff_apart(None, &summary, &next)?;
+                println!(
+                    "session {id} recorded, a session of its own, already ended: \
+                     not run by an open Claude Code session"
+                );
+            }
         }
         Command::Handoff {
             close: Some(id), ..

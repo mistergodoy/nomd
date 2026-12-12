@@ -930,6 +930,65 @@ fn a_handoff_past_the_start_budget_is_refused_when_written() {
     assert_eq!(s.brief().unwrap(), None);
 }
 
+/// #260: a handoff from outside the hooks' sessions (a person at a
+/// terminal) goes into a session of its own, ended at once, and the next
+/// session gets it. The agent's session open in the worktree keeps its own
+/// handoff to write, and the actor's session is left as it was. Refused,
+/// it leaves no session behind.
+#[test]
+fn a_handoff_apart_takes_no_open_sessions_place() {
+    let mut s = store();
+    let agent = s.start_session(Some("claude-1")).unwrap();
+    s.create_item(NewItem::new(Kind::Task, "The agent's work"))
+        .unwrap();
+    // The person's process: no session.
+    s.set_session(None);
+    let own = s
+        .record_handoff_apart(None, "the owner's text", "a step")
+        .unwrap();
+    assert_ne!(own, agent);
+    assert_eq!(s.actor().session_id, None);
+    let h = s.get_session(own).unwrap().unwrap();
+    assert_eq!(
+        (h.external_id, h.summary.as_deref(), h.next_step.as_deref()),
+        (None, Some("the owner's text"), Some("a step"))
+    );
+    assert!(h.ended_at.is_some());
+    let a = s.get_session(agent).unwrap().unwrap();
+    assert_eq!((a.summary, a.ended_at), (None, None));
+    // What it recorded is that session's doing.
+    let own_events: i64 = s
+        .connection()
+        .query_row(
+            "SELECT count(*) FROM events
+              WHERE target_type = 'session' AND target_id = ?1 AND session_id = ?1",
+            [own],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(own_events, 3, "summary, next step, end");
+    assert_eq!(pending(&s), vec![own]);
+    s.set_session(Some(agent));
+    assert!(s.needs_handoff().unwrap(), "the agent's is still due");
+    s.set_session(None);
+
+    // Past the start budget: refused, and no session is left.
+    let sessions = |s: &Store| -> i64 {
+        s.connection()
+            .query_row("SELECT count(*) FROM sessions", [], |r| r.get(0))
+            .unwrap()
+    };
+    let before = sessions(&s);
+    let long = "Worked on a long piece of the parser and wrote it all down. ".repeat(240);
+    let err = s
+        .record_handoff_apart(None, &long, "Go on")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("past the 3500"), "{err}");
+    assert_eq!(sessions(&s), before);
+    assert_eq!(pending(&s), vec![own]);
+}
+
 #[test]
 fn an_automatic_handoff_is_cut_to_the_room_left() {
     // #172: written when a session ends, it cannot be refused.

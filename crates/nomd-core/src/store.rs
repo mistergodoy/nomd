@@ -2371,6 +2371,179 @@ pub(crate) fn session_from_row(r: &Row<'_>) -> rusqlite::Result<Session> {
     })
 }
 
+/// What a summary and a next step become once checked: both trimmed and
+/// required, and neither carrying a secret.
+fn handoff_texts<'a>(summary: &'a str, next_step: &'a str) -> Result<(&'a str, &'a str)> {
+    let (Some(summary), Some(next_step)) = (clean_opt(Some(summary)), clean_opt(Some(next_step)))
+    else {
+        return Err(Error::invalid("summary and next step are both required"));
+    };
+    secrets::refuse("the summary", summary)?;
+    secrets::refuse("the next step", next_step)?;
+    Ok((summary, next_step))
+}
+
+impl Writer<'_> {
+    /// Inserts a session in the actor's branch and worktree, and returns
+    /// its id. It is not made the actor's.
+    fn insert_session(&self, external_id: Option<&str>) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO sessions(external_id, branch, worktree) VALUES (?1, ?2, ?3)",
+            params![external_id, self.actor.branch, self.actor.worktree],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        self.event(
+            "session",
+            &id.to_string(),
+            "create",
+            None,
+            None,
+            external_id,
+        )?;
+        Ok(id)
+    }
+
+    /// Ends session `id` (see [`Store::end_session`]).
+    fn close_session(&self, id: i64, commit: Option<&str>) -> Result<()> {
+        let n = self.conn.execute(
+            &format!(
+                "UPDATE sessions SET ended_at = {NOW}, commit_hash = coalesce(?1, commit_hash)
+                 WHERE id = ?2 AND ended_at IS NULL"
+            ),
+            params![commit, id],
+        )?;
+        if n == 0 {
+            return Ok(());
+        }
+        self.event(
+            "session",
+            &id.to_string(),
+            "update",
+            Some("ended_at"),
+            None,
+            commit,
+        )?;
+        // Before the claims go: the draft names what it still held.
+        self.handoff_from_draft(id)?;
+        // Its tool calls were read when they were made (#336).
+        self.conn
+            .execute("DELETE FROM tool_calls WHERE session_id = ?1", [id])?;
+        self.release_claims(&session_holder(id))
+    }
+
+    /// Writes session `id`'s handoff (see [`Store::record_session`]), with
+    /// `head` the commit it names.
+    fn record_handoff(
+        &self,
+        id: i64,
+        summary: &str,
+        next_step: &str,
+        head: Option<&str>,
+    ) -> Result<()> {
+        type Old = (Option<String>, Option<String>, Option<String>, Option<i64>);
+        let (old_summary, old_next, taken_at, taken_by): Old = self.conn.query_row(
+            "SELECT summary, next_step, taken_over_at, taken_over_by
+               FROM sessions WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        self.conn.execute(
+            "UPDATE sessions SET summary = ?1, next_step = ?2, handoff_source = NULL
+              WHERE id = ?3",
+            params![summary, next_step, id],
+        )?;
+        let sid = id.to_string();
+        // Taken over, then written again with something new (#211): who
+        // took it over saw an older version, so this one is pending again
+        // for the next session. The same text again stays taken over.
+        let changed =
+            old_summary.as_deref() != Some(summary) || old_next.as_deref() != Some(next_step);
+        if taken_at.is_some() && changed {
+            self.conn.execute(
+                "UPDATE sessions SET taken_over_at = NULL, taken_over_by = NULL WHERE id = ?1",
+                [id],
+            )?;
+            let by = taken_by.map_or_else(|| "closed".to_owned(), |b| b.to_string());
+            self.event(
+                "session",
+                &sid,
+                "update",
+                Some("taken_over"),
+                Some(&by),
+                Some("pending"),
+            )?;
+        }
+        if old_summary.as_deref() != Some(summary) {
+            self.event(
+                "session",
+                &sid,
+                "update",
+                Some("summary"),
+                old_summary.as_deref(),
+                Some(summary),
+            )?;
+        }
+        if old_next.as_deref() != Some(next_step) {
+            self.event(
+                "session",
+                &sid,
+                "update",
+                Some("next_step"),
+                old_next.as_deref(),
+                Some(next_step),
+            )?;
+        }
+        // The pending handoffs this session received are carried on by
+        // the one it just recorded. On a branch other than the base,
+        // only those of the same branch (#149): a session on a side
+        // branch does not carry on the base's work, and the next
+        // session there must still get its handoff. Received means
+        // given since its text last changed (#211): a session that got
+        // an older version did not see what was added after, even in
+        // the same second (#252). And given to the conversation that
+        // records (#258), as `handoff_given` counts it: one only a
+        // subagent read never was in the main conversation, which
+        // cannot carry it on.
+        let base = self
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'base_branch'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        let received: Vec<i64> = self
+            .conn
+            .prepare(&format!(
+                "SELECT s.id FROM sessions s
+                  WHERE s.id <> ?1 AND s.summary IS NOT NULL AND s.taken_over_at IS NULL
+                    AND EXISTS (SELECT 1 FROM injections j
+                                 WHERE j.session_id = ?1 AND j.target_type = 'session'
+                                   AND j.target_id = s.id AND j.title_only = 0
+                                   AND j.agent IS ?4 AND {})
+                    AND (?2 IS NULL OR ?3 IS NULL OR ?2 = ?3 OR s.branch IS ?2)
+                  ORDER BY s.id",
+                handoff_seen("j", "s.id")
+            ))?
+            .query_map(
+                params![id, self.actor.branch, base, self.actor.agent],
+                |r| r.get(0),
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+        for other in received {
+            self.take_over(other, Some(id))?;
+        }
+        self.within_start_budget("this handoff", Some(id))?;
+        self.conn.execute(
+            "UPDATE sessions SET handoff_event = (SELECT max(id) FROM events),
+                    handoff_commit = coalesce(?2, commit_hash)
+              WHERE id = ?1",
+            params![id, head],
+        )?;
+        Ok(())
+    }
+}
+
 impl Store {
     /// Starts a session and makes it the actor's: every later event carries
     /// it. With `external_id`, an existing session with that id is resumed
@@ -2404,22 +2577,7 @@ impl Store {
             }
             return Ok(id);
         }
-        let id = self.write(|w| {
-            w.conn.execute(
-                "INSERT INTO sessions(external_id, branch, worktree) VALUES (?1, ?2, ?3)",
-                params![external_id, w.actor.branch, w.actor.worktree],
-            )?;
-            let id = w.conn.last_insert_rowid();
-            w.event(
-                "session",
-                &id.to_string(),
-                "create",
-                None,
-                None,
-                external_id,
-            )?;
-            Ok(id)
-        })?;
+        let id = self.write(|w| w.insert_session(external_id))?;
         self.actor.session_id = Some(id);
         Ok(id)
     }
@@ -2480,7 +2638,19 @@ impl Store {
                 return Ok(id);
             }
         }
-        let open: Option<i64> = self
+        match self.newest_open_session()? {
+            Some(id) => {
+                self.actor.session_id = Some(id);
+                Ok(id)
+            }
+            None => self.start_session(None),
+        }
+    }
+
+    /// The newest open session a hook started for the actor's worktree
+    /// (what [`Store::ensure_session`] joins), without joining it.
+    pub fn newest_open_session(&self) -> Result<Option<i64>> {
+        Ok(self
             .conn
             .query_row(
                 "SELECT id FROM sessions
@@ -2489,14 +2659,7 @@ impl Store {
                 [&self.actor.worktree],
                 |r| r.get(0),
             )
-            .optional()?;
-        match open {
-            Some(id) => {
-                self.actor.session_id = Some(id);
-                Ok(id)
-            }
-            None => self.start_session(None),
-        }
+            .optional()?)
     }
 
     /// Ends the actor's session: records when and at which commit, and
@@ -2511,32 +2674,7 @@ impl Store {
 
     /// Ends session `id` (see [`Store::end_session`]).
     pub fn close_session(&mut self, id: i64, commit: Option<&str>) -> Result<()> {
-        self.write(|w| {
-            let n = w.conn.execute(
-                &format!(
-                    "UPDATE sessions SET ended_at = {NOW}, commit_hash = coalesce(?1, commit_hash)
-                     WHERE id = ?2 AND ended_at IS NULL"
-                ),
-                params![commit, id],
-            )?;
-            if n == 0 {
-                return Ok(());
-            }
-            w.event(
-                "session",
-                &id.to_string(),
-                "update",
-                Some("ended_at"),
-                None,
-                commit,
-            )?;
-            // Before the claims go: the draft names what it still held.
-            w.handoff_from_draft(id)?;
-            // Its tool calls were read when they were made (#336).
-            w.conn
-                .execute("DELETE FROM tool_calls WHERE session_id = ?1", [id])?;
-            w.release_claims(&session_holder(id))
-        })
+        self.write(|w| w.close_session(id, commit))
     }
 
     /// Whether the actor's session wrote something, or committed, after its
@@ -2599,122 +2737,54 @@ impl Store {
     /// Refused if the brief and the pending handoffs would then go past
     /// [`START_BUDGET`](crate::context::START_BUDGET) (#172).
     pub fn record_session(&mut self, summary: &str, next_step: &str) -> Result<i64> {
-        let (Some(summary), Some(next_step)) =
-            (clean_opt(Some(summary)), clean_opt(Some(next_step)))
-        else {
-            return Err(Error::invalid("summary and next step are both required"));
-        };
-        secrets::refuse("the summary", summary)?;
-        secrets::refuse("the next step", next_step)?;
+        let (summary, next_step) = handoff_texts(summary, next_step)?;
         let id = self.ensure_session()?;
-        // HEAD now: the Stop hook asks again once the session commits.
-        let head = self
-            .actor
-            .worktree
-            .as_deref()
-            .and_then(|w| crate::git::head_commit(Path::new(w)));
+        let head = self.head();
+        self.write(|w| w.record_handoff(id, summary, next_step, head.as_deref()))?;
+        Ok(id)
+    }
+
+    /// Records a handoff in a session of its own, ended as soon as it is
+    /// written, and returns that session: a handoff from outside the
+    /// sessions the hooks opened, such as a person at a terminal (#260),
+    /// which must not take the place of the handoff of an agent's session
+    /// open in the same worktree, or one imported from a HANDOFF.md (with
+    /// its `external_id`). The next session gets it as pending. All or
+    /// nothing: refused (see [`Store::record_session`]), it leaves no
+    /// session behind. The actor's session is left as it was.
+    pub fn record_handoff_apart(
+        &mut self,
+        external_id: Option<&str>,
+        summary: &str,
+        next_step: &str,
+    ) -> Result<i64> {
+        let (summary, next_step) = handoff_texts(summary, next_step)?;
+        let external_id = clean_opt(external_id);
+        let head = self.head();
         self.write(|w| {
-            type Old = (Option<String>, Option<String>, Option<String>, Option<i64>);
-            let (old_summary, old_next, taken_at, taken_by): Old = w.conn.query_row(
-                "SELECT summary, next_step, taken_over_at, taken_over_by
-                   FROM sessions WHERE id = ?1",
-                [id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )?;
-            w.conn.execute(
-                "UPDATE sessions SET summary = ?1, next_step = ?2, handoff_source = NULL
-                  WHERE id = ?3",
-                params![summary, next_step, id],
-            )?;
-            let sid = id.to_string();
-            // Taken over, then written again with something new (#211): who
-            // took it over saw an older version, so this one is pending again
-            // for the next session. The same text again stays taken over.
-            let changed =
-                old_summary.as_deref() != Some(summary) || old_next.as_deref() != Some(next_step);
-            if taken_at.is_some() && changed {
-                w.conn.execute(
-                    "UPDATE sessions SET taken_over_at = NULL, taken_over_by = NULL WHERE id = ?1",
-                    [id],
-                )?;
-                let by = taken_by.map_or_else(|| "closed".to_owned(), |b| b.to_string());
-                w.event(
-                    "session",
-                    &sid,
-                    "update",
-                    Some("taken_over"),
-                    Some(&by),
-                    Some("pending"),
-                )?;
-            }
-            if old_summary.as_deref() != Some(summary) {
-                w.event(
-                    "session",
-                    &sid,
-                    "update",
-                    Some("summary"),
-                    old_summary.as_deref(),
-                    Some(summary),
-                )?;
-            }
-            if old_next.as_deref() != Some(next_step) {
-                w.event(
-                    "session",
-                    &sid,
-                    "update",
-                    Some("next_step"),
-                    old_next.as_deref(),
-                    Some(next_step),
-                )?;
-            }
-            // The pending handoffs this session received are carried on by
-            // the one it just recorded. On a branch other than the base,
-            // only those of the same branch (#149): a session on a side
-            // branch does not carry on the base's work, and the next
-            // session there must still get its handoff. Received means
-            // given since its text last changed (#211): a session that got
-            // an older version did not see what was added after, even in
-            // the same second (#252). And given to the conversation that
-            // records (#258), as `handoff_given` counts it: one only a
-            // subagent read never was in the main conversation, which
-            // cannot carry it on.
-            let base = w
-                .conn
-                .query_row(
-                    "SELECT value FROM meta WHERE key = 'base_branch'",
-                    [],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()?;
-            let received: Vec<i64> = w
-                .conn
-                .prepare(&format!(
-                    "SELECT s.id FROM sessions s
-                      WHERE s.id <> ?1 AND s.summary IS NOT NULL AND s.taken_over_at IS NULL
-                        AND EXISTS (SELECT 1 FROM injections j
-                                     WHERE j.session_id = ?1 AND j.target_type = 'session'
-                                       AND j.target_id = s.id AND j.title_only = 0
-                                       AND j.agent IS ?4 AND {})
-                        AND (?2 IS NULL OR ?3 IS NULL OR ?2 = ?3 OR s.branch IS ?2)
-                      ORDER BY s.id",
-                    handoff_seen("j", "s.id")
-                ))?
-                .query_map(params![id, w.actor.branch, base, w.actor.agent], |r| {
-                    r.get(0)
-                })?
-                .collect::<rusqlite::Result<_>>()?;
-            for other in received {
-                w.take_over(other, Some(id))?;
-            }
-            w.within_start_budget("this handoff", Some(id))?;
-            w.conn.execute(
-                "UPDATE sessions SET handoff_event = (SELECT max(id) FROM events),
-                        handoff_commit = coalesce(?2, commit_hash)
-                  WHERE id = ?1",
-                params![id, head],
-            )?;
+            let id = w.insert_session(external_id)?;
+            // What follows is that session's own doing.
+            let actor = Actor {
+                session_id: Some(id),
+                ..w.actor.clone()
+            };
+            let w = Writer {
+                conn: w.conn,
+                actor: &actor,
+            };
+            w.record_handoff(id, summary, next_step, head.as_deref())?;
+            w.close_session(id, None)?;
             Ok(id)
         })
+    }
+
+    /// The HEAD of the actor's worktree now: a handoff names it, and the
+    /// Stop hook asks again once the session commits past it.
+    fn head(&self) -> Option<String> {
+        self.actor
+            .worktree
+            .as_deref()
+            .and_then(|w| crate::git::head_commit(Path::new(w)))
     }
 
     /// Handoffs not taken over yet, newest first: what the start of a

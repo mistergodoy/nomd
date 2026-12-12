@@ -6,19 +6,31 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 fn run(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_nomd"))
-        .env_remove("CLAUDE_CODE_SESSION_ID")
+    run_as(dir, args, None)
+}
+
+/// `nomd <args>` run by the agent of Claude Code session `session` (its
+/// Bash has `CLAUDE_CODE_SESSION_ID`), or by a person (`None`).
+fn run_as(dir: &Path, args: &[&str], session: Option<&str>) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_nomd"));
+    cmd.env_remove("CLAUDE_CODE_SESSION_ID")
         .env("NOMD_KIND_JUDGE", "off")
         .env_remove("NOMD_DB")
         .env("NOMD_RELEVANCE", "off")
         .args(args)
-        .current_dir(dir)
-        .output()
-        .unwrap()
+        .current_dir(dir);
+    if let Some(s) = session {
+        cmd.env("CLAUDE_CODE_SESSION_ID", s);
+    }
+    cmd.output().unwrap()
 }
 
 fn ok(dir: &Path, args: &[&str]) -> String {
-    let out = run(dir, args);
+    ok_as(dir, args, None)
+}
+
+fn ok_as(dir: &Path, args: &[&str], session: Option<&str>) -> String {
+    let out = run_as(dir, args, session);
     assert!(
         out.status.success(),
         "nomd {args:?}: {}{}",
@@ -877,7 +889,11 @@ fn amending_the_commit_of_the_handoff() {
     commit(d, "b.txt");
     let asks = |d: &Path| hook(d, "stop", "cc-a").contains("record_session");
     assert!(asks(d), "committed, no handoff yet");
-    ok(d, &["handoff", "--summary", "committed b", "--next", "c"]);
+    ok_as(
+        d,
+        &["handoff", "--summary", "committed b", "--next", "c"],
+        Some("cc-a"),
+    );
     assert!(!asks(d), "the handoff names the commit");
 
     git(d, &["commit", "-q", "--amend", "-m", "b, reworded"]);
@@ -887,9 +903,10 @@ fn amending_the_commit_of_the_handoff() {
 
     commit(d, "c.txt");
     assert!(asks(d), "a new commit");
-    ok(
+    ok_as(
         d,
         &["handoff", "--summary", "committed b and c", "--next", "d"],
+        Some("cc-a"),
     );
     hook(d, "session-end", "cc-a");
 
@@ -911,9 +928,10 @@ fn a_commit_made_while_the_session_is_idle_is_not_its_own() {
     hook(d, "prompt", "cc-a");
     commit(d, "a2.txt");
     assert!(asks(d), "committed, no handoff yet");
-    ok(
+    ok_as(
         d,
         &["handoff", "--summary", "committed a2", "--next", "go on"],
+        Some("cc-a"),
     );
     assert!(!asks(d));
 

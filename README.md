@@ -413,7 +413,7 @@ nomd focus upload retry              # this worktree works on these topics
 nomd rule add "Run cargo test before every commit" --always
 nomd handoff                         # pending handoffs: where sessions stopped
 nomd brief --set "..."               # the project brief read by every session
-nomd handoff --summary "..." --next "..."   # record this session's
+nomd handoff --summary "..." --next "..."   # record this session's (from a plain terminal: one of its own)
 ```
 
 ### Pointing the agent at an item: write `#12`

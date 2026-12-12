@@ -374,7 +374,7 @@ nomd todo                            # a fazer: sem bloqueio aberto, sem filho a
 nomd rule add "Rodar cargo test antes de todo commit" --always
 nomd handoff                         # handoffs pendentes: onde as sessões pararam
 nomd brief --set "..."               # o brief do projeto, lido por toda sessão
-nomd handoff --summary "..." --next "..."   # grava o desta sessão
+nomd handoff --summary "..." --next "..."   # grava o desta sessão (num terminal comum: numa sessão própria)
 ```
 
 ### Apontando um item para o agente: escreva `#12`

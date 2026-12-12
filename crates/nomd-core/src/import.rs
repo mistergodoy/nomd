@@ -480,11 +480,7 @@ impl Store {
                         report.skipped += 1;
                         continue;
                     }
-                    let previous = self.actor().session_id;
-                    let sid = self.start_session(Some(&external))?;
-                    self.record_session(summary, next_step)?;
-                    self.close_session(sid, None)?;
-                    self.set_session(previous);
+                    self.record_handoff_apart(Some(&external), summary, next_step)?;
                     report.handoffs += 1;
                 }
                 // A brief already written is not replaced.

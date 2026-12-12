@@ -631,6 +631,84 @@ fn cli_run_by_the_agent_belongs_to_its_session() {
     assert_eq!(creator(4), None);
 }
 
+/// #260: `nomd handoff --summary` from a plain terminal, with an agent's
+/// session open in the same worktree, goes into a session of its own,
+/// ended at once: the agent's handoff is not replaced and its Stop still
+/// asks for one. Run by Claude Code with a session not open here, it goes
+/// to the newest open one and says so; with none open, apart too.
+#[test]
+fn a_handoff_from_a_terminal_is_not_the_open_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    ok(d, &db, &["init"]);
+    let input = json!({"session_id": "cc-1", "cwd": d.to_str().unwrap()});
+    hook(d, &db, "session-start", input.clone());
+    ok_as(d, &db, &["add", "The agent's task"], "cc-1");
+
+    fn handoff(summary: &str) -> [&str; 5] {
+        ["handoff", "--summary", summary, "--next", "a step"]
+    }
+    let out = ok(d, &db, &handoff("the owner's text"));
+    let store = Store::open(&db, Actor::default()).unwrap();
+    let conn = store.connection();
+    let session = |external: &str| -> i64 {
+        conn.query_row(
+            "SELECT id FROM sessions WHERE external_id = ?1",
+            [external],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let agent = session("cc-1");
+    let by_summary = |summary: &str| -> (i64, Option<String>, bool) {
+        conn.query_row(
+            "SELECT id, external_id, ended_at IS NOT NULL FROM sessions WHERE summary = ?1",
+            [summary],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    };
+    let (own, external, ended) = by_summary("the owner's text");
+    assert!(out.starts_with(&format!("session {own} recorded, a session of its own")));
+    assert!(own != agent && external.is_none() && ended, "{out}");
+    let stop = hook(d, &db, "stop", input.clone());
+    assert_eq!(
+        stop["decision"], "block",
+        "the agent's is still due: {stop}"
+    );
+
+    // The agent's own: the owner's stays pending, it never got it.
+    let out = ok_as(d, &db, &handoff("the agent's text"), "cc-1");
+    assert_eq!(out, format!("session {agent} recorded\n"));
+    assert_eq!(hook(d, &db, "stop", input.clone()), Value::Null);
+    let pending = ok(d, &db, &["handoff"]);
+    assert!(
+        pending.contains("the owner's text") && pending.contains("the agent's text"),
+        "{pending}"
+    );
+
+    // Claude Code's, but a session not open here: a guess, said as one.
+    let out = nomd_as(d, &db, &handoff("a guess"), "", Some("cc-404"));
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("session {agent} recorded\n")
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("session cc-404 is not open in this database"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Nothing open to guess: apart.
+    hook(d, &db, "session-end", input);
+    let out = ok_as(d, &db, &handoff("no session"), "cc-404");
+    let (apart, external, ended) = by_summary("no session");
+    assert!(out.starts_with(&format!("session {apart} recorded, a session of its own")));
+    assert!(apart != agent && external.is_none() && ended, "{out}");
+}
+
 /// A stand-in for the `claude` CLI: saves the prompt it reads next to
 /// itself and answers like `claude -p --output-format json`.
 fn fake_claude(dir: &Path) -> std::path::PathBuf {
