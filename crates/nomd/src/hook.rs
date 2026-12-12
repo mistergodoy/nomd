@@ -317,18 +317,21 @@ fn handle(event: Event, db: Option<PathBuf>) -> Result<Option<String>> {
     // ends a turn, and what moved before it is the session's.
     let note = |store: &mut Store, prompt: Option<&str>, between: bool| -> Result<()> {
         let files = git::changed_files(&cwd);
-        let head = git::head_commit(&cwd);
+        // The branch too: HEAD counts for the session's branch only while
+        // it is on it (#266).
+        let head = git::head_and_branch(&cwd);
         let seen = Activity {
             prompt,
             files: &files,
-            head: head.as_deref(),
+            head: head.as_ref().map(|(c, _)| c.as_str()),
+            branch: head.as_ref().and_then(|(_, b)| b.as_deref()),
             transcript,
         };
         if between {
             store.note_idle(&seen)?;
         }
         store.note_activity(&seen)?;
-        if let Some(h) = &head {
+        if let Some((h, _)) = &head {
             store.note_amend(h, &git::amended_from(&cwd))?;
         }
         Ok(())

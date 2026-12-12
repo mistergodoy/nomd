@@ -210,6 +210,89 @@ fn commit(dir: &Path, file: &str) {
     git(dir, &["commit", "-qm", file]);
 }
 
+/// What a hook records for the actor's session in `dir`: HEAD and the
+/// branch it is on. Returns HEAD.
+fn seen(s: &mut Store, dir: &Path) -> String {
+    let (head, branch) = nomd_core::git::head_and_branch(dir).unwrap();
+    s.note_activity(&nomd_core::draft::Activity {
+        head: Some(&head),
+        branch: branch.as_deref(),
+        ..Default::default()
+    })
+    .unwrap();
+    head
+}
+
+/// #266: a session that began on a branch and went to the base. HEAD is
+/// on the base when its hooks read it, past the branch's start and inside
+/// the base: it is not what the branch reached. Deleted unmerged, with or
+/// without the base moving on, the branch is gone (verify asks), not
+/// merged.
+#[test]
+fn a_session_that_left_its_branch_does_not_merge_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = &tmp.path().join("repo");
+    std::fs::create_dir(repo).unwrap();
+    git(repo, &["init", "-q", "-b", "main"]);
+    git(repo, &["config", "user.name", "t"]);
+    git(repo, &["config", "user.email", "t@example.invalid"]);
+    commit(repo, "a");
+    let wt = repo.display().to_string();
+    let mut s = Store::open(
+        &tmp.path().join("state.db"),
+        Actor {
+            branch: Some("main".into()),
+            worktree: Some(wt.clone()),
+            ..Actor::default()
+        },
+    )
+    .unwrap();
+    s.set_base_branch("main").unwrap();
+
+    let drop_branch = |s: &mut Store, b: &str, base_moves: bool| -> String {
+        git(repo, &["switch", "-q", "-c", b]);
+        commit(repo, &format!("{b}-1"));
+        s.set_location(Some(b.into()), Some(wt.clone()));
+        s.start_session(Some(b)).unwrap();
+        let on_branch = seen(s, repo);
+        // Tracking starts at the branch's commit.
+        s.create_item(NewItem::new(Kind::Task, b)).unwrap();
+        git(repo, &["switch", "-q", "main"]);
+        git(repo, &["branch", "-q", "-D", b]);
+        s.set_location(Some("main".into()), Some(wt.clone()));
+        if base_moves {
+            commit(repo, &format!("main-after-{b}"));
+        }
+        seen(s, repo);
+        s.end_session(nomd_core::git::head_commit(repo).as_deref())
+            .unwrap();
+        on_branch
+    };
+    let feat = drop_branch(&mut s, "feat", false);
+    let spike = drop_branch(&mut s, "spike", true);
+
+    let review = s.review_branches(repo).unwrap();
+    let verdict = |name: &str| {
+        review
+            .iter()
+            .find(|(b, _)| b.name == name)
+            .map(|(_, v)| v.clone())
+            .unwrap()
+    };
+    assert_eq!(
+        verdict("feat"),
+        Verdict::Gone {
+            last_commit: Some(feat)
+        }
+    );
+    assert_eq!(
+        verdict("spike"),
+        Verdict::Gone {
+            last_commit: Some(spike)
+        }
+    );
+}
+
 #[test]
 fn review_reads_the_repository() {
     let tmp = tempfile::tempdir().unwrap();
@@ -254,7 +337,7 @@ fn review_reads_the_repository() {
     write_on(&mut s, "gone");
     s.start_session(None).unwrap();
     commit(repo, "c");
-    let last = nomd_core::git::head_commit(repo).unwrap();
+    let last = seen(&mut s, repo);
     s.end_session(Some(&last)).unwrap();
     git(repo, &["checkout", "-q", "main"]);
     git(repo, &["branch", "-q", "-D", "gone"]);
@@ -263,7 +346,7 @@ fn review_reads_the_repository() {
     write_on(&mut s, "merged-deleted");
     s.start_session(None).unwrap();
     commit(repo, "d");
-    let tip = nomd_core::git::head_commit(repo).unwrap();
+    let tip = seen(&mut s, repo);
     s.end_session(Some(&tip)).unwrap();
     git(repo, &["checkout", "-q", "main"]);
     git(
@@ -271,6 +354,8 @@ fn review_reads_the_repository() {
         &["merge", "-q", "--no-ff", "-m", "merge", "merged-deleted"],
     );
     git(repo, &["branch", "-q", "-d", "merged-deleted"]);
+    // Only the sessions tell, not where HEAD left the branches.
+    git(repo, &["reflog", "expire", "--expire=now", "--all"]);
 
     let review = s.review_branches(repo).unwrap();
     let verdict = |name: &str| {

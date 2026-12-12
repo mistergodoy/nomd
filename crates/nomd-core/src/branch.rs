@@ -80,15 +80,20 @@
 //!   leaves it inside the base, past its start (#185), and so does a
 //!   rebase that drops all of its commits (#187). Commits a rebase rewrote
 //!   count as its own.
-//! - Last known commit: the branch tip if it exists; otherwise the
-//!   `commit_hash` of the last session that ended on it (written by
-//!   `SessionEnd`), and where HEAD was each time this worktree left the
-//!   branch (its reflog's `checkout: moving from <branch>`, #183; closing
-//!   the desktop app runs no `SessionEnd`), so a merged and deleted branch
-//!   is still recognized. Any of them past `start_commit` and contained in
-//!   the base makes it merged. With none past it, it is gone and verify
-//!   asks: a branch deleted with nothing known after its start may have
-//!   been abandoned, and only a person can tell.
+//! - Last known commit: the branch tip if it exists; otherwise the last
+//!   HEAD the hooks saw on it in the newest session that started on it
+//!   (`sessions.branch_commit`), and where HEAD was each time this
+//!   worktree left the branch (its reflog's `checkout: moving from
+//!   <branch>`, #183: commits no such session saw), so a merged and
+//!   deleted branch is still recognized. Any of them past `start_commit`
+//!   and contained in the base makes it merged. With none past it, it is
+//!   gone and verify asks: a branch deleted with nothing known after its
+//!   start may have been abandoned, and only a person can tell.
+//! - A session's HEAD counts for its branch only while the worktree is on
+//!   that branch (#266). `commit_hash`, which the handoff uses, follows
+//!   HEAD anywhere: a session that left its branch for the base and
+//!   deleted it unmerged had the base's tip there, inside the base and
+//!   past the branch's start, and the branch was taken as merged.
 //! - Base: the local branch, `origin/<base>` and the remote branch the
 //!   base follows (`<base>@{upstream}`, for a remote not named origin,
 //!   #193), those that exist. A merge made on the remote (a PR) counts
@@ -917,17 +922,20 @@ impl Store {
             }
             let exists = tip.is_some();
             // What the branch is known to have reached: its tip; once it
-            // is gone, the commit of the last session that ended on it,
-            // then where HEAD was each time this worktree left it (#183:
-            // no SessionEnd when the app is closed).
+            // is gone, the last HEAD the hooks saw on it in the newest
+            // session that started on it (only while HEAD was on it,
+            // #266: one that went on to the base would give the base's
+            // tip), then where HEAD was each time this worktree left it
+            // (#183: commits no such session saw, made by a person or by
+            // a session that started on another branch).
             let known: Vec<String> = match tip {
                 Some(t) => vec![t],
                 None => {
                     let mut known: Vec<String> = self
                         .connection()
                         .query_row(
-                            "SELECT commit_hash FROM sessions
-                              WHERE branch = ?1 AND commit_hash IS NOT NULL
+                            "SELECT branch_commit FROM sessions
+                              WHERE branch = ?1 AND branch_commit IS NOT NULL
                               ORDER BY id DESC LIMIT 1",
                             [&b.name],
                             |r| r.get::<_, String>(0),

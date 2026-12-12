@@ -86,6 +86,7 @@ fn what_is_captured_is_masked() {
         prompt: Some(&prompt),
         files: &[],
         head: None,
+        branch: None,
         transcript: None,
     })
     .unwrap();

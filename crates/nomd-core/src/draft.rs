@@ -35,6 +35,13 @@
 //! session that moves to another worktree during a turn may be asked once
 //! more (the handoff names where the hooks last read HEAD); the next
 //! handoff names the new place.
+//!
+//! HEAD read with the worktree on the branch the session started on is
+//! also kept apart (`branch_commit`): what verify knows that branch
+//! reached once it is deleted (#266, [`crate::branch`]). `commit_hash`
+//! follows HEAD wherever the session goes: one that left its branch for
+//! the base would have the base's tip there, which made a branch deleted
+//! unmerged read as merged.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -62,6 +69,9 @@ pub struct Activity<'a> {
     pub files: &'a [String],
     /// HEAD.
     pub head: Option<&'a str>,
+    /// The branch HEAD is on; `None` when it is detached
+    /// (`git::head_and_branch`).
+    pub branch: Option<&'a str>,
     /// Claude Code's transcript file.
     pub transcript: Option<&'a str>,
 }
@@ -481,7 +491,9 @@ impl Store {
     /// audited write: no event. The first call sets the baseline (HEAD and
     /// the files already changed). HEAD and the files are those of the
     /// actor's worktree, which is kept with HEAD (`commit_worktree`): a
-    /// handoff names the HEAD of that worktree (#261).
+    /// handoff names the HEAD of that worktree (#261). With HEAD on the
+    /// branch the session started on, it is also what that branch reached
+    /// (`branch_commit`, #266).
     pub fn note_activity(&mut self, a: &Activity<'_>) -> Result<()> {
         let Some(id) = self.actor().session_id else {
             return Ok(());
@@ -505,10 +517,12 @@ impl Store {
                         commit_hash = coalesce(?3, commit_hash),
                         commit_worktree = CASE WHEN ?3 IS NULL THEN commit_worktree
                                                ELSE ?6 END,
+                        branch_commit = CASE WHEN ?3 IS NOT NULL AND ?7 = branch THEN ?3
+                                             ELSE branch_commit END,
                         transcript = coalesce(?4, transcript)
                   WHERE id = ?5"
             ),
-            params![prompt, files, head, transcript, id, worktree],
+            params![prompt, files, head, transcript, id, worktree, a.branch],
         )?;
         Ok(())
     }

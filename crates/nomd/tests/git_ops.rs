@@ -317,6 +317,52 @@ fn deleting_merged_and_unmerged_branches() {
     assert!(ok(d, &["show", "2"]).contains("status: open"), "reverted");
 }
 
+/// #266: a session that began on a branch and left it for the base. Its
+/// hooks go on reading HEAD there, and the base's tip is no commit of the
+/// branch: deleted unmerged, the branch is asked about, not merged.
+#[test]
+fn a_session_that_left_its_branch_does_not_merge_it() {
+    let tmp = repo();
+    let d = tmp.path();
+
+    // The branch has a commit when the session starts and writes on it:
+    // tracking starts there. Dropped in the same session, the base not
+    // moving: back to main, the branch deleted.
+    git(d, &["switch", "-q", "-c", "feat"]);
+    commit(d, "b.txt");
+    hook(d, "session-start", "cc-1");
+    hook(d, "prompt", "cc-1");
+    ok_as(d, &["add", "Try a cache"], Some("cc-1")); // #1
+    hook(d, "stop", "cc-1");
+    hook(d, "prompt", "cc-1");
+    git(d, &["switch", "-q", "main"]);
+    git(d, &["branch", "-q", "-D", "feat"]);
+    hook(d, "stop", "cc-1");
+    let report = ok(d, &["verify", "--fix"]);
+    assert!(report.contains("feat is gone"), "{report}");
+    assert_eq!(pending(d, "1").as_deref(), Some("feat"));
+    ok(d, &["branch", "discard", "feat", "--yes"]);
+    assert!(ok(d, &["show", "1"]).contains("status: discarded"));
+
+    // The same with a commit on the base afterwards, and the session
+    // ending there.
+    git(d, &["switch", "-q", "-c", "spike"]);
+    commit(d, "c.txt");
+    hook(d, "session-start", "cc-2");
+    hook(d, "prompt", "cc-2");
+    ok_as(d, &["add", "Try a queue"], Some("cc-2")); // #2
+    hook(d, "stop", "cc-2");
+    hook(d, "prompt", "cc-2");
+    git(d, &["switch", "-q", "main"]);
+    git(d, &["branch", "-q", "-D", "spike"]);
+    commit(d, "d.txt");
+    hook(d, "stop", "cc-2");
+    hook(d, "session-end", "cc-2");
+    let report = ok(d, &["verify", "--fix"]);
+    assert!(report.contains("spike is gone"), "{report}");
+    assert_eq!(pending(d, "2").as_deref(), Some("spike"));
+}
+
 /// Output of a git command, trimmed.
 fn git_out(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")

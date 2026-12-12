@@ -662,6 +662,7 @@ fn a_session_that_ends_without_a_handoff_leaves_its_draft_as_one() {
         prompt: Some(&prompt),
         files: &after,
         head: Some("2222222bbbb"),
+        branch: None,
         transcript: None,
     })
     .unwrap();

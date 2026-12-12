@@ -211,6 +211,20 @@ pub fn head_commit(dir: &Path) -> Option<String> {
     run(dir, &["rev-parse", "HEAD"]).filter(|h| !h.is_empty())
 }
 
+/// Current commit and the branch HEAD is on (`None` when it is detached,
+/// also in a rebase or a bisect), in one git call. `None` outside git or
+/// before the first commit.
+pub fn head_and_branch(dir: &Path) -> Option<(String, Option<String>)> {
+    let out = run(dir, &["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"])?;
+    let mut lines = out.lines();
+    let commit = lines.next().filter(|c| !c.is_empty())?.to_owned();
+    let branch = lines
+        .next()
+        .and_then(|r| r.strip_prefix("refs/heads/"))
+        .map(str::to_owned);
+    Some((commit, branch))
+}
+
 /// Commit a revision points to, if it exists.
 pub fn commit_of(dir: &Path, rev: &str) -> Option<String> {
     run(
