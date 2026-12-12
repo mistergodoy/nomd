@@ -2668,7 +2668,10 @@ impl Store {
             // session there must still get its handoff. Received means
             // given since its text last changed (#211): a session that got
             // an older version did not see what was added after, even in
-            // the same second (#252).
+            // the same second (#252). And given to the conversation that
+            // records (#258), as `handoff_given` counts it: one only a
+            // subagent read never was in the main conversation, which
+            // cannot carry it on.
             let base = w
                 .conn
                 .query_row(
@@ -2685,12 +2688,14 @@ impl Store {
                         AND EXISTS (SELECT 1 FROM injections j
                                      WHERE j.session_id = ?1 AND j.target_type = 'session'
                                        AND j.target_id = s.id AND j.title_only = 0
-                                       AND {})
+                                       AND j.agent IS ?4 AND {})
                         AND (?2 IS NULL OR ?3 IS NULL OR ?2 = ?3 OR s.branch IS ?2)
                       ORDER BY s.id",
                     handoff_seen("j", "s.id")
                 ))?
-                .query_map(params![id, w.actor.branch, base], |r| r.get(0))?
+                .query_map(params![id, w.actor.branch, base, w.actor.agent], |r| {
+                    r.get(0)
+                })?
                 .collect::<rusqlite::Result<_>>()?;
             for other in received {
                 w.take_over(other, Some(id))?;
@@ -2878,12 +2883,14 @@ impl Store {
 
     /// The session read these handoffs outside the start context (`todo`,
     /// `nomd handoff`): recording its own will take them over, as if they
-    /// had been injected. `read` is the handoffs as they were read, when
-    /// `mark` was the last event ([`Store::event_mark`], taken before the
-    /// read): a rewrite after it is not in what was read, even in the same
-    /// second, and the next reading brings it (#252). `via` is the tool or
-    /// command that read them (`MCP todo`, `nomd handoff`). Telemetry; the
-    /// metrics count items only. No-op without a session.
+    /// had been injected, when the same conversation records it (#258): a
+    /// read by a subagent does not count for the main one. `read` is the
+    /// handoffs as they were read, when `mark` was the last event
+    /// ([`Store::event_mark`], taken before the read): a rewrite after it
+    /// is not in what was read, even in the same second, and the next
+    /// reading brings it (#252). `via` is the tool or command that read
+    /// them (`MCP todo`, `nomd handoff`). Telemetry; the metrics count
+    /// items only. No-op without a session.
     pub fn record_handoffs_read(&mut self, read: &[Session], via: &str, mark: i64) -> Result<()> {
         if let Some(sid) = self.actor.session_id {
             for s in read.iter().filter(|s| s.id != sid) {

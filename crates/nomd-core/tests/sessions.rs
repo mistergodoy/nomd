@@ -459,6 +459,37 @@ fn a_handoff_rewritten_in_the_same_second_as_its_delivery_is_not_seen() {
     assert!(!s.handoff_given(a).unwrap(), "before the change, by time");
 }
 
+/// #258: a handoff only a subagent of the session read is not taken over
+/// when the main conversation records: it never had it, and cannot carry
+/// it on. Read by the main conversation, it is.
+#[test]
+fn a_handoff_only_a_subagent_read_is_not_taken_over_by_the_main_conversation() {
+    let mut s = store();
+    start(&mut s, "a");
+    let a = s.actor().session_id.unwrap();
+    // B, opened beside A, records its handoff after A started.
+    start(&mut s, "b");
+    let b = s.record_session("did B", "do B2").unwrap();
+
+    // A subagent of A reads it (`todo`); the main conversation did not.
+    s.set_session(Some(a));
+    s.set_agent(Some("sub-1".into()));
+    read_handoffs(&mut s);
+    assert!(s.handoff_given(b).unwrap());
+    s.set_agent(None);
+    assert!(!s.handoff_given(b).unwrap());
+    s.record_session("did A", "do A2").unwrap();
+    let got = s.get_session(b).unwrap().unwrap();
+    assert_eq!((got.taken_over_at, got.taken_over_by), (None, None));
+    assert_eq!(pending(&s), vec![b, a]);
+
+    // The main conversation reads it: recording again takes it over.
+    read_handoffs(&mut s);
+    s.record_session("did A and B2", "do A3").unwrap();
+    assert_eq!(s.get_session(b).unwrap().unwrap().taken_over_by, Some(a));
+    assert_eq!(pending(&s), vec![a]);
+}
+
 #[test]
 fn a_handoff_can_be_closed_by_hand() {
     let mut s = store();
