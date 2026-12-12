@@ -2,7 +2,8 @@
 //! session:
 //!
 //! - **hit**: an item injected (at start or by a prompt) that the session
-//!   then changed;
+//!   then changed (a change after the delivery counts even if the session
+//!   had also changed it before, #248);
 //! - **read**: injected, not changed, but pulled with `show`;
 //! - **noise**: injected and never touched;
 //! - **miss**: an item the session pulled or changed without having been
@@ -325,9 +326,11 @@ fn stats_of(
     }
     s.prompts_with_context = prompt_times.len() as i64;
 
-    // Items the session changed (first change: by any conversation, and by
-    // the main one), and created.
-    let mut changed: BTreeMap<i64, String> = BTreeMap::new();
+    // Items the session changed, and created. The last change by any
+    // conversation decides a hit (any change since the delivery, #248); the
+    // first change by the main one, a miss (did it work on the item before
+    // it was given?).
+    let mut last_changed: BTreeMap<i64, String> = BTreeMap::new();
     let mut changed_here: BTreeMap<i64, String> = BTreeMap::new();
     let mut created: BTreeSet<i64> = BTreeSet::new();
     let mut stmt = conn.prepare(
@@ -357,14 +360,17 @@ fn stats_of(
                 changed_here.entry(id).or_insert_with(|| at.clone());
             }
         }
-        changed.entry(id).or_insert(at);
+        let last = last_changed.entry(id).or_default();
+        if at > *last {
+            *last = at;
+        }
     }
     s.subagents = agents.len() as i64;
 
     s.injected = given.len() as i64;
     for (id, at) in &given {
         let (kind, outcome): (ItemOutcome, fn(&mut Outcome) -> &mut i64) =
-            if changed.get(id).is_some_and(|c| c >= at) {
+            if last_changed.get(id).is_some_and(|c| c >= at) {
                 s.hits += 1;
                 (ItemOutcome::Hit, |o| &mut o.hits)
             } else if pulled.contains_key(id) {

@@ -80,6 +80,46 @@ fn hits_reads_noise_and_misses() {
     assert!(st.prompt_tokens > 0);
 }
 
+/// #248: an item the session changed before it was given and again after
+/// is a hit; the first change still makes it a miss (worked on before it
+/// was given).
+#[test]
+fn a_change_after_the_delivery_is_a_hit_even_after_an_earlier_one() {
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let id = s.create_item(NewItem::new(Kind::Task, "claimed")).unwrap();
+    let sid = s.start_session(Some("claude-1")).unwrap();
+    s.set_status(id, Status::InProgress, None).unwrap();
+    // The claim an hour ago. Events are append-only: the trigger goes, in
+    // this test's database only.
+    s.connection()
+        .execute_batch(
+            "DROP TRIGGER events_append_only;
+             UPDATE events SET at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 hour')
+              WHERE field = 'status';",
+        )
+        .unwrap();
+    let ctx = s
+        .context_prompt(&format!("#{id}"), &[], PROMPT_BUDGET, &DEFAULT_COUNTER)
+        .unwrap();
+    assert_eq!(ctx.injected, 1);
+    s.update_item(
+        id,
+        ItemPatch {
+            priority: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let st = s.session_stat(sid).unwrap().unwrap();
+    assert_eq!(
+        (st.injected, st.hits, st.read, st.noise),
+        (1, 1, 0, 0),
+        "{st:?}"
+    );
+    assert_eq!(st.missed, vec![id], "{st:?}");
+}
+
 #[test]
 fn sessions_without_activity_are_left_out() {
     let mut s = Store::open_in_memory(Actor::default()).unwrap();
