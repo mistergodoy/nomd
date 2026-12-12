@@ -21,13 +21,18 @@
 //! - known formats, by prefix and shape: Anthropic and OpenAI-style `sk-`
 //!   keys, GitHub (`ghp_`, `github_pat_`...), GitLab, Slack, AWS access key
 //!   ids, Google API keys, Stripe, npm, PyPI, SendGrid, JWTs, PEM private
-//!   keys and passwords in URLs (`scheme://user:password@host`);
+//!   keys and passwords in URLs (`scheme://user:password@host`). A key is
+//!   found also inside a word: after `=`, `:`, `/`, `@`, `?`, `&`, `#` or
+//!   `*` (`AWS_ACCESS_KEY_ID=AKIA…`, a token as the user of a URL,
+//!   `**ghp_…**`);
 //! - assignments to a secret-sounding name (`password=`, `senha:`,
 //!   `api_key=`, `GITHUB_TOKEN=`...). With `=` any real value counts; with
 //!   `:`, which prose uses too ("token: 3500", "senha: pede"), the value
 //!   needs letters and digits and 8 characters or more;
 //! - long random-looking strings: 40+ characters of base64 or base62 with
-//!   upper case, lower case and digits, and a high Shannon entropy.
+//!   upper case, lower case and digits, and a high Shannon entropy; inside a
+//!   word too, cut at the same characters but `/` (base64 uses it, and a
+//!   long id in a URL path is not a key).
 //!
 //! Not secrets: commit hashes, UUIDs and other hex strings (session ids,
 //! sha256), Claude Code's call and agent ids (`toolu_`, `msg_`, `agent_`),
@@ -91,13 +96,22 @@ pub fn scan(text: &str) -> Vec<Secret> {
                 end: pos + end,
                 kind: "a password in a URL",
             });
-        } else if let Some(kind) = known(t) {
+        }
+        if let Some(kind) = known(t) {
             found.push(Secret {
                 start: pos,
                 end: pos + t.len(),
                 kind,
             });
-        } else if random_looking(t) {
+            continue;
+        }
+        // A key inside the word (`KEY=…`) leaves the name visible; else the
+        // whole word may be one (base64 with `=` in the middle).
+        let before = found.len();
+        if t.contains(INNER_SEPS) {
+            inside(t, pos, &mut found);
+        }
+        if found.len() == before && random_looking(t) {
             found.push(Secret {
                 start: pos,
                 end: pos + t.len(),
@@ -207,7 +221,16 @@ fn placeholder(v: &str) -> bool {
         || v.chars().all(|c| c == v.chars().next().unwrap_or(' '))
         || matches!(
             lower.as_str(),
-            "none" | "null" | "nil" | "true" | "false" | "redacted" | "changeme" | "example"
+            "none"
+                | "null"
+                | "nil"
+                | "true"
+                | "false"
+                | "redacted"
+                | "changeme"
+                | "example"
+                // GitHub's fixed password for a token given as the URL's user.
+                | "x-oauth-basic"
         )
         || lower.starts_with("your_")
         || lower.starts_with("your-")
@@ -334,6 +357,63 @@ fn known(t: &str) -> Option<&'static str> {
             .then_some("a JWT");
     }
     None
+}
+
+/// Where a word is cut to find a key inside it: after a name
+/// (`AWS_ACCESS_KEY_ID=AKIA…`, `GitHub:ghp_…`), in a URL
+/// (`https://ghp_…@github.com`, `?token=…&`, `#access_token=…`) or in
+/// markdown (`**ghp_…**`).
+const INNER_SEPS: &[char] = &['=', ':', '/', '@', '?', '&', '#', '*'];
+
+/// [`INNER_SEPS`] but `/`, which base64 uses: where a random-looking string
+/// is cut. A long id in a URL path (a Google Docs link) then stays part of
+/// the path, whose dots mean it is not a key.
+const RANDOM_SEPS: &[char] = &['=', ':', '@', '?', '&', '#', '*'];
+
+/// Known formats between [`INNER_SEPS`] and random-looking strings between
+/// [`RANDOM_SEPS`] inside the word `t` at `pos` (#280): what a word that is
+/// not a key as a whole holds after a name, in a URL or in markdown.
+fn inside(t: &str, pos: usize, found: &mut Vec<Secret>) {
+    for (at, piece) in pieces(t, INNER_SEPS) {
+        let piece = piece.trim_end_matches(['.', '!']);
+        if let Some(kind) = known(piece) {
+            found.push(Secret {
+                start: pos + at,
+                end: pos + at + piece.len(),
+                kind,
+            });
+        }
+    }
+    for (at, piece) in pieces(t, RANDOM_SEPS) {
+        let trimmed = piece.trim_start_matches('/');
+        let at = at + piece.len() - trimmed.len();
+        let piece = trimmed.trim_end_matches(['/', '.', '!']);
+        if random_looking(piece) {
+            found.push(Secret {
+                start: pos + at,
+                end: pos + at + piece.len(),
+                kind: "a long random-looking string",
+            });
+        }
+    }
+}
+
+/// The non-empty runs of `t` between `seps`, with their byte offsets.
+fn pieces<'a>(t: &'a str, seps: &[char]) -> Vec<(usize, &'a str)> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    for (i, c) in t.char_indices() {
+        if seps.contains(&c) {
+            if i > start {
+                out.push((start, &t[start..i]));
+            }
+            start = i + c.len_utf8();
+        }
+    }
+    if start < t.len() {
+        out.push((start, &t[start..]));
+    }
+    out
 }
 
 /// The password of `scheme://user:password@host`, as a byte range of `t`.
@@ -525,6 +605,77 @@ mod tests {
             "JWT eyJ... and the sk- prefix",
         ] {
             assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
+        }
+    }
+
+    /// Synthetic: 42 characters, upper, lower and digits, high entropy.
+    const RANDOM: &str = "Zx9Qm2Lp7Rt4Vb8Nc1Hy6Kd3Wf5Gs0Ja2Ue7Io4Pz";
+
+    #[test]
+    fn keys_inside_a_word() {
+        // #280: after a name, in a URL, in markdown.
+        let gh = "[secret: a GitHub token]";
+        let rnd = "[secret: a long random-looking string]";
+        let cases = [
+            (
+                format!("git clone https://{GH}@github.com/o/r.git"),
+                format!("git clone https://{gh}@github.com/o/r.git"),
+            ),
+            (
+                format!("https://{GH}:x-oauth-basic@github.com/o/r.git"),
+                format!("https://{gh}:x-oauth-basic@github.com/o/r.git"),
+            ),
+            (
+                "AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE".to_string(),
+                "AWS_ACCESS_KEY_ID=[secret: an AWS access key]".to_string(),
+            ),
+            (
+                "STRIPE_KEY=sk_live_FAKE0000fake0000FAKE".to_string(),
+                "STRIPE_KEY=[secret: a Stripe key]".to_string(),
+            ),
+            (format!("GitHub:{GH}."), format!("GitHub:{gh}.")),
+            (
+                format!("o token **{GH}** vale"),
+                format!("o token **{gh}** vale"),
+            ),
+            (
+                format!("https://example.com/hook?token={GH}&x=1"),
+                format!("https://example.com/hook?token={gh}&x=1"),
+            ),
+            (format!("MY_KEY={GH}"), format!("MY_KEY={gh}")),
+            (
+                format!("https://{RANDOM}@host.example.com/"),
+                format!("https://{rnd}@host.example.com/"),
+            ),
+            (
+                format!("db.example.com:{RANDOM}"),
+                format!("db.example.com:{rnd}"),
+            ),
+        ];
+        for (text, want) in cases {
+            assert_eq!(mask(&text), want, "{text}");
+            assert!(scan(&mask(&text)).is_empty(), "{text}");
+            assert!(refuse("the body", &text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn words_with_separators_are_not_keys() {
+        // A Google Docs id looks random, but in its URL it is part of a path.
+        let id = "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-AbCdE";
+        assert!(random_looking(id));
+        for text in [
+            format!("planilha: https://docs.google.com/spreadsheets/d/{id}/edit?usp=sharing"),
+            "crate::secrets::scan and nomd_core::store::Store".to_string(),
+            "glob **/*.rs and src/**/mod.rs".to_string(),
+            "npm i @types/node; mail dono@example.com".to_string(),
+            "C:\\Users\\dono\\x at 12:34:56".to_string(),
+            "the prefixes `KEY=ghp_`, **ghp_**, `sk_live_` and AKIA".to_string(),
+            "https://github.com/owner/repo/blob/3dcd1e8a5b7c9d0e1f2a3b4c5d6e7f8091a2b3c4/src/lib.rs"
+                .to_string(),
+            "https://user@example.com:8080/path?q=1&page=2#top".to_string(),
+        ] {
+            assert!(scan(&text).is_empty(), "{text}: {:?}", scan(&text));
         }
     }
 
