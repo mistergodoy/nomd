@@ -67,6 +67,13 @@
 //!   `blocks` or in the parents) becomes a conflict and the rest goes on.
 //!   The parent put back is checked as `update_item` checks it: a change
 //!   on another item, elsewhere, may have made it a child of this one.
+//! - What is put back is not moving work (the `restoring` mark lets it
+//!   past the rules on starting and finishing), but it must be a state the
+//!   write path leaves (#271): a decision or note open or discarded, a
+//!   claim only on a task, bug or debt in progress or blocked. The kind is
+//!   content, so a task the branch released and made a note stays a note,
+//!   and its status and claim do not go back: a conflict, shown by the
+//!   plan already, and the item stays as it is.
 //! - Items are discarded in decreasing id order (children before parents).
 //! - `nomd branch discard <name>` only shows the plan; `--yes` applies it.
 //!
@@ -428,6 +435,8 @@ fn plan(conn: &Connection, branch: &str) -> Result<DiscardPlan> {
                 fields.entry(f).or_default().push(e);
             }
         }
+        let mut changes: Vec<FieldChange> = Vec::new();
+        let mut reverts: Vec<i64> = Vec::new();
         for (field, fevs) in fields {
             if !is_workflow(field) && !is_work(&item) {
                 continue; // knowledge: kept
@@ -455,13 +464,25 @@ fn plan(conn: &Connection, branch: &str) -> Result<DiscardPlan> {
                 p.noop_events.extend(ids);
                 continue;
             }
-            p.restore.push(FieldChange {
+            changes.push(FieldChange {
                 item: id,
                 field: field.to_owned(),
                 from: current,
                 to: first.old.clone(),
             });
-            p.item_events.entry(id).or_default().extend(ids);
+            reverts.extend(ids);
+        }
+        if changes.is_empty() {
+            continue;
+        }
+        // An item the write path would not leave so (#271) is a conflict
+        // the plan already shows, as applying it would find.
+        match put_back(&item, &changes) {
+            Ok(_) => {
+                p.restore.extend(changes);
+                p.item_events.entry(id).or_default().extend(reverts);
+            }
+            Err(e) => p.conflicts.push(format!("#{id}: not restored: {e}")),
         }
     }
     // Children before parents: closing a parent with open children fails.
@@ -533,12 +554,26 @@ fn plan(conn: &Connection, branch: &str) -> Result<DiscardPlan> {
     Ok(p)
 }
 
-/// Writes the restored fields of one item in a single UPDATE, keeping
-/// the derived columns (closed_at, claimed_at, search_*) consistent.
-fn restore_item(w: &Writer<'_>, id: i64, changes: &[&FieldChange]) -> Result<()> {
-    let cur = get_item(w.conn, id)?;
+/// `cur` with `changes` put back: the item [`restore_item`] writes.
+///
+/// The `restoring` mark lets the whole `UPDATE` past the triggers of
+/// migration 0018, the rules on moving work (in progress with a claim, done
+/// with a resolution, done from in progress, waiting work) and the rules on
+/// the state an item stands in alike. Putting back is not moving work, but
+/// the state put back must be one the write path leaves (#271, #464):
+/// `set_status` and `update_item` keep a decision or note open or
+/// discarded, `claim` and `set_status` hold a claim only on a task, bug or
+/// debt in progress or blocked. A branch that made a task in progress a
+/// note (released, then `kind`) would otherwise get back its status and
+/// claim: the kind is content, kept on what is knowledge now. Checked, as
+/// the triggers do, when the changes touch the fields of the rule, so a
+/// claim left on an open item before v18 (#295) does not stop a title from
+/// going back.
+fn put_back<C: std::borrow::Borrow<FieldChange>>(cur: &Item, changes: &[C]) -> Result<Item> {
+    let id = cur.id;
     let mut next = cur.clone();
     for c in changes {
+        let c = c.borrow();
         let to = c.to.as_deref();
         let bad = || Error::invalid(format!("#{id} {}: cannot restore {to:?}", c.field));
         match c.field.as_str() {
@@ -560,6 +595,38 @@ fn restore_item(w: &Writer<'_>, id: i64, changes: &[&FieldChange]) -> Result<()>
             _ => return Err(bad()),
         }
     }
+    let touches = |rule: &[&str]| {
+        changes
+            .iter()
+            .any(|c| rule.contains(&c.borrow().field.as_str()))
+    };
+    let (kind, status) = (next.kind, next.status);
+    if touches(&["status", "kind"])
+        && !kind.is_work()
+        && !matches!(status, Status::Open | Status::Discarded)
+    {
+        return Err(Error::invalid(format!(
+            "it would be a {kind} {status}: a decision or note is open while it holds and \
+             discarded when it no longer does"
+        )));
+    }
+    if let Some(holder) = &next.claimed_by
+        && touches(&["claimed_by", "status", "kind"])
+        && !(kind.is_work() && matches!(status, Status::InProgress | Status::Blocked))
+    {
+        return Err(Error::invalid(format!(
+            "it would be a {kind} {status} claimed by {holder}: a claim is held only on a \
+             task, bug or debt in progress or blocked"
+        )));
+    }
+    Ok(next)
+}
+
+/// Writes the restored fields of one item in a single UPDATE, keeping
+/// the derived columns (closed_at, claimed_at, search_*) consistent.
+fn restore_item(w: &Writer<'_>, id: i64, changes: &[&FieldChange]) -> Result<()> {
+    let cur = get_item(w.conn, id)?;
+    let next = put_back(&cur, changes)?;
     // The parent put back closes a cycle if a change elsewhere, on another
     // item, has made it a child of this one since (#268).
     if let Some(parent) = next.parent_id
@@ -579,8 +646,10 @@ fn restore_item(w: &Writer<'_>, id: i64, changes: &[&FieldChange]) -> Result<()>
     };
     // Putting back an earlier status is not starting or finishing work:
     // the rules of migration 0018 (in progress claimed, done with a
-    // resolution, #225) step aside while `restoring` is in meta. The
-    // savepoint around this function takes the mark back with a failure.
+    // resolution, #225) step aside while `restoring` is in meta, and
+    // `put_back` holds the ones on the state the item stands in (#271).
+    // The savepoint around this function takes the mark back with a
+    // failure.
     w.conn.execute(
         "INSERT OR REPLACE INTO meta(key, value) VALUES ('restoring', '1')",
         [],

@@ -216,6 +216,120 @@ fn a_parent_put_back_that_closes_a_cycle_is_a_conflict() {
     assert_eq!(s.get_item(parent).unwrap().parent_id, Some(child));
 }
 
+/// #271: a task in progress that the branch released and made a note. The
+/// kind is content, kept on what is knowledge now, and putting back its
+/// status and claim would leave a note in progress with a claim, which the
+/// write path never does: a conflict, shown by the plan already.
+#[test]
+fn a_task_made_a_note_on_the_branch_does_not_get_back_its_status_and_claim() {
+    let mut s = store();
+    let a = task(&mut s, Kind::Task, "Started on main");
+    s.claim(a, "session-77").unwrap();
+
+    on(&mut s, "feat");
+    s.set_status(a, Status::Open, None).unwrap();
+    s.update_item(
+        a,
+        ItemPatch {
+            kind: Some(Kind::Note),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    on(&mut s, "main");
+    let plan = s.discard_plan("feat").unwrap();
+    assert!(plan.restore.is_empty(), "{:?}", plan.restore);
+    assert_eq!(plan.conflicts.len(), 1, "{:?}", plan.conflicts);
+    assert!(
+        plan.conflicts[0].contains(&format!("#{a}"))
+            && plan.conflicts[0].contains("note in_progress"),
+        "{:?}",
+        plan.conflicts
+    );
+
+    let done = s.discard_branch("feat").unwrap();
+    assert_eq!(done.conflicts, plan.conflicts);
+    let i = s.get_item(a).unwrap();
+    assert_eq!(
+        (i.kind, i.status, i.claimed_by),
+        (Kind::Note, Status::Open, None),
+        "stays as the branch left it"
+    );
+}
+
+/// #271: a claim put back on work closed elsewhere in the meantime. The
+/// branch only released the claim, so its history shows no conflict, and
+/// the claim alone would go back onto a done task.
+#[test]
+fn a_claim_put_back_on_closed_work_is_a_conflict() {
+    let mut s = store();
+    let a = task(&mut s, Kind::Task, "Shared");
+    s.claim(a, "session-1").unwrap();
+
+    on(&mut s, "feat");
+    s.release(a, None).unwrap();
+
+    on(&mut s, "main");
+    done(&mut s, a).unwrap();
+
+    let d = s.discard_branch("feat").unwrap();
+    assert_eq!(d.conflicts.len(), 1, "{:?}", d.conflicts);
+    assert!(
+        d.conflicts[0].contains("task done claimed by session-1"),
+        "{:?}",
+        d.conflicts
+    );
+    let i = s.get_item(a).unwrap();
+    assert_eq!((i.status, i.claimed_by), (Status::Done, None));
+}
+
+/// #271: states from before v18, which the `restoring` mark let a discard
+/// put back. A decision done (the v17 variant) does not go back to done;
+/// a claim left on an open item (#295) does not stop another field from
+/// going back, since the restore touches neither status nor claim.
+#[test]
+fn states_from_before_v18_are_held_only_where_the_restore_touches_them() {
+    let mut s = store();
+    let d = task(&mut s, Kind::Decision, "Decided long ago");
+    let a = task(&mut s, Kind::Task, "Claimed under v17");
+    // What v17 allowed, as a database migrated to v18 may still hold.
+    s.connection()
+        .execute_batch(&format!(
+            "INSERT INTO meta(key, value) VALUES ('restoring', '1');
+             UPDATE items SET status = 'done', closed_at = '2026-12-01T00:00:00Z'
+              WHERE id = {d};
+             UPDATE items SET claimed_by = 'session-old', claimed_at = '2026-12-01T00:00:00Z'
+              WHERE id = {a};
+             DELETE FROM meta WHERE key = 'restoring';"
+        ))
+        .unwrap();
+
+    on(&mut s, "feat");
+    s.set_status(d, Status::Open, None).unwrap();
+    s.update_item(
+        a,
+        ItemPatch {
+            title: Some("Renamed on the branch".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    on(&mut s, "main");
+    let done = s.discard_branch("feat").unwrap();
+    assert_eq!(done.conflicts.len(), 1, "{:?}", done.conflicts);
+    assert!(
+        done.conflicts[0].contains(&format!("#{d}")) && done.conflicts[0].contains("decision done"),
+        "{:?}",
+        done.conflicts
+    );
+    assert_eq!(s.get_item(d).unwrap().status, Status::Open);
+    let a = s.get_item(a).unwrap();
+    assert_eq!(a.title, "Claimed under v17", "the title goes back");
+    assert_eq!(a.claimed_by.as_deref(), Some("session-old"), "untouched");
+}
+
 #[test]
 fn merge_keeps_everything() {
     let mut s = store();
