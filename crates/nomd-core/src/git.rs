@@ -117,12 +117,12 @@ pub fn ls_files(dir: &Path) -> Option<Vec<String>> {
 /// of it, followed while the new name is gone too. `None` when git knows
 /// no rename of it (deleted, or never there).
 pub fn renamed_to(dir: &Path, path: &str) -> Option<String> {
+    let pending = run_raw(dir, &["diff", "-M", "--name-status", "-z", "HEAD"]);
     let mut path = path.to_owned();
     let mut found = None;
     for _ in 0..10 {
-        let pending = run(dir, &["diff", "-M", "--name-status", "HEAD"]);
         let committed = || {
-            run(
+            run_raw(
                 dir,
                 &[
                     "log",
@@ -131,21 +131,21 @@ pub fn renamed_to(dir: &Path, path: &str) -> Option<String> {
                     "--name-status",
                     "--format=",
                     "--full-diff",
+                    "-z",
                     "--",
                     &path,
                 ],
             )
         };
-        let next = [pending, committed()]
-            .into_iter()
-            .flatten()
-            .find_map(|out| {
-                out.lines().find_map(|l| {
-                    let mut f = l.split('\t');
-                    let (status, old, new) = (f.next()?, f.next()?, f.next()?);
-                    (status.starts_with('R') && old == path).then(|| new.to_owned())
-                })
-            })?;
+        let new_name = |out: &str| {
+            renames_in(out)
+                .find(|(old, _)| *old == path)
+                .map(|(_, new)| new.to_owned())
+        };
+        let next = pending
+            .as_deref()
+            .and_then(new_name)
+            .or_else(|| committed().as_deref().and_then(new_name))?;
         found = Some(next.clone());
         if dir.join(&next).exists() {
             break;
@@ -155,36 +155,70 @@ pub fn renamed_to(dir: &Path, path: &str) -> Option<String> {
     found
 }
 
+/// The renames (old path, new path) in the output of
+/// `--name-status -z`: a status field, then one path, or two for a rename
+/// or a copy. With `-z` git gives each path as it is: without it, a path
+/// out of ASCII (`core.quotepath`, on by default), or with a quote, a
+/// backslash or a control character, comes quoted and escaped (#267).
+fn renames_in(out: &str) -> impl Iterator<Item = (&str, &str)> {
+    let mut fields = out.split('\0').filter(|f| !f.is_empty());
+    std::iter::from_fn(move || {
+        loop {
+            let status = fields.next()?;
+            let first = fields.next()?;
+            if !status.starts_with(['R', 'C']) {
+                continue;
+            }
+            let second = fields.next()?;
+            if status.starts_with('R') {
+                return Some((first, second));
+            }
+        }
+    })
+}
+
 /// Files changed in the worktree (modified, staged or untracked), relative to
 /// its root, with forward slashes. Empty outside git.
 pub fn changed_files(dir: &Path) -> Vec<String> {
-    let Some(out) = run_raw(dir, &["status", "--porcelain=v1", "--untracked-files=all"]) else {
+    // -z: paths as they are, never quoted nor escaped (#267).
+    let Some(out) = run_raw(
+        dir,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+    ) else {
         return Vec::new();
     };
-    out.lines()
-        .filter_map(|l| l.get(3..))
-        .map(|p| {
-            // Renames are "old -> new": the new path is the one that exists.
-            let p = p.rsplit(" -> ").next().unwrap_or(p);
-            p.trim_matches('"').replace('\\', "/")
-        })
-        .filter(|p| !p.is_empty())
-        .collect()
+    let mut entries = out.split('\0');
+    let mut files = Vec::new();
+    while let Some(entry) = entries.next() {
+        // "XY path"; a rename or a copy is "XY new\0old": the new path is
+        // the one that exists.
+        let (Some(xy), Some(path)) = (entry.get(..2), entry.get(3..)) else {
+            continue;
+        };
+        if xy.contains(['R', 'C']) {
+            entries.next();
+        }
+        if !path.is_empty() {
+            files.push(path.to_owned());
+        }
+    }
+    files
 }
 
 /// Files changed by the commits not yet in the upstream branch (`@{u}`):
 /// committed, but not pushed. Empty without an upstream or outside git.
 pub fn unpushed_files(dir: &Path) -> Vec<String> {
+    // -z: paths as they are, never quoted nor escaped (#267).
     let Some(out) = run_raw(
         dir,
-        &["log", "--name-only", "--format=", "@{upstream}..HEAD"],
+        &["log", "--name-only", "--format=", "-z", "@{upstream}..HEAD"],
     ) else {
         return Vec::new();
     };
     let mut files: Vec<String> = out
-        .lines()
-        .map(|l| l.trim().replace('\\', "/"))
-        .filter(|l| !l.is_empty())
+        .split('\0')
+        .filter(|f| !f.is_empty())
+        .map(str::to_owned)
         .collect();
     files.sort();
     files.dedup();
