@@ -13,8 +13,10 @@
 //!    SHA-256. Every one is archived but Claude Code's own configuration
 //!    (`.claude/skills`, `commands`, `agents`, `output-styles`,
 //!    `plugins`), what `--exclude` names, and a file put back before
-//!    with the same content. A README goes too, and stays archived. A
-//!    file whose content is already in the inventory is a duplicate.
+//!    with the same content, at the path it was put back to. A README
+//!    goes too, and stays archived. Any other file whose content is
+//!    already in the inventory is a duplicate, a copy of a file put back
+//!    included.
 //! 2. **Archive** ([`archive`]): each file to convert moves to
 //!    `<database dir>/archive/<first 12 of its SHA-256>/<its path>` (inside
 //!    `.git`, so out of the worktree and of what Claude Code loads), is
@@ -283,24 +285,35 @@ pub fn scan(store: &Store, root: &Path, exclude: &[String]) -> Result<Vec<Found>
         });
         let text = String::from_utf8_lossy(&raw);
         let sha = sha256_hex(&raw);
-        let known: Option<(i64, String)> = store
+        // Put back at this path with this content: decided by the rows of
+        // that path, not by the first row with the content, which may be
+        // another copy's, the one it was a duplicate of (#274).
+        let put_back: Option<i64> = store
             .connection()
             .query_row(
-                "SELECT id, status FROM md_files WHERE sha256 = ?1 ORDER BY id LIMIT 1",
+                "SELECT id FROM md_files
+                  WHERE sha256 = ?1 AND path = ?2 AND status = 'restored'
+                  ORDER BY id LIMIT 1",
+                params![sha, path],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let known: Option<i64> = store
+            .connection()
+            .query_row(
+                "SELECT id FROM md_files WHERE sha256 = ?1 ORDER BY id LIMIT 1",
                 [&sha],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| r.get(0),
             )
             .optional()?;
         let action = if let Some(why) = kept_by_rule(&path) {
             Action::Keep(why.to_owned())
         } else if excluded.is_match(&path) {
             Action::Keep("--exclude".to_owned())
-        } else if let Some((id, status)) = &known {
-            if status == "restored" {
-                Action::Keep(format!("put back before (md #{id})"))
-            } else {
-                Action::Duplicate(format!("md #{id}"))
-            }
+        } else if let Some(id) = put_back {
+            Action::Keep(format!("put back before (md #{id})"))
+        } else if let Some(id) = known {
+            Action::Duplicate(format!("md #{id}"))
         } else if let Some((first, _)) = seen.iter().find(|(_, s)| *s == sha) {
             Action::Duplicate(first.clone())
         } else {

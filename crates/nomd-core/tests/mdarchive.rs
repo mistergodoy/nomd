@@ -276,6 +276,60 @@ fn inventory_archive_read_convert_and_put_back() {
     );
 }
 
+/// #274: a file put back stays at the next scan even when an older row
+/// has its content (the copy it was a duplicate of, or the same content
+/// archived before from another path). Only the path put back stays: a
+/// new copy elsewhere is still a duplicate.
+#[test]
+fn a_duplicate_put_back_stays_and_a_new_copy_elsewhere_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    let text = "# Rules\n\n- Run the tests before a commit.\n";
+    write(root, "AGENTS.md", text);
+    write(root, "CLAUDE.md", text);
+
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let archive = root.join(".git").join("nomd").join("archive");
+    let found = mdarchive::scan(&s, root, &[]).unwrap();
+    let rows = mdarchive::archive(&mut s, root, &archive, &found).unwrap();
+    let row = |p: &str| rows.iter().find(|r| r.path == p).unwrap().clone();
+    let (agents, claude) = (row("AGENTS.md"), row("CLAUDE.md"));
+    assert_eq!(agents.status, "pending");
+    assert_eq!(claude.duplicate_of, Some(agents.id));
+
+    // The duplicate goes back; the first copy stays archived.
+    s.md_restore(root, &archive, claude.id, None).unwrap();
+    write(root, "app/CLAUDE.md", text);
+    let again = mdarchive::scan(&s, root, &[]).unwrap();
+    let action = |p: &str| again.iter().find(|f| f.path == p).unwrap().action.clone();
+    assert_eq!(
+        action("CLAUDE.md"),
+        Action::Keep(format!("put back before (md #{})", claude.id))
+    );
+    assert_eq!(
+        action("app/CLAUDE.md"),
+        Action::Duplicate(format!("md #{}", agents.id))
+    );
+    let rows = mdarchive::archive(&mut s, root, &archive, &again).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].path, "app/CLAUDE.md");
+    assert!(root.join("CLAUDE.md").is_file(), "what came back stays");
+    let third = mdarchive::scan(&s, root, &[]).unwrap();
+    assert_eq!(third.len(), 1);
+    assert!(matches!(&third[0].action, Action::Keep(why) if why.contains("put back")));
+
+    // The first copy put back too: each stays at its own path.
+    s.md_restore(root, &archive, agents.id, None).unwrap();
+    let last = mdarchive::scan(&s, root, &[]).unwrap();
+    assert_eq!(last.len(), 2);
+    assert!(
+        last.iter()
+            .all(|f| matches!(&f.action, Action::Keep(why) if why.contains("put back"))),
+        "{last:?}"
+    );
+}
+
 #[test]
 fn the_conversion_goes_agent_files_first_then_by_category() {
     // #136.
