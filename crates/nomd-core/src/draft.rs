@@ -6,10 +6,18 @@
 //! The files are what `git status` shows at each hook, so `git restore`,
 //! `git reset` (#189) and `git stash` (#191: they leave with the stash and
 //! come back with pop or apply) are followed; a draft names only what is
-//! there at its last hook, and never calls stashed work lost. The Stop hook asks for the handoff
-//! again when HEAD moved past the commit it names; a `git commit --amend`
-//! of that commit rewrites it, and the handoff follows it
-//! (`Store::note_amend`, #190).
+//! there at its last hook, and never calls stashed work lost. The Stop hook
+//! asks for the handoff again when HEAD moved past the commit it names; a
+//! `git commit --amend` of that commit rewrites it, and the handoff follows
+//! it (`Store::note_amend`, #190).
+//!
+//! The session keeps the files already changed when it opened
+//! (`start_files`, the baseline) and, at each hook, those changed then
+//! that are not in it (`files`), both whole: only what the draft shows is
+//! cut (`SHOWN_FILES`). Each list was once cut to its first 50 when kept,
+//! and past 50 changed files the two stopped being comparable: a file
+//! sorting after the 50th never counted, and files of the baseline
+//! counted as the session's once others left the status (#284).
 //!
 //! HEAD and files that moved while the session was idle, between its turns,
 //! were moved by someone else (another session in the same folder, the
@@ -55,8 +63,6 @@ use crate::{Result, Store, session_holder};
 
 /// How much of the user's last message is kept.
 pub const PROMPT_CHARS: usize = 300;
-/// How many changed files are kept per session.
-const MAX_FILES: usize = 50;
 /// How many changed files the draft names.
 const SHOWN_FILES: usize = 12;
 
@@ -237,12 +243,12 @@ impl Draft {
 }
 
 /// The changed files a hook saw, as the session keeps them: sorted, once
-/// each, at most `MAX_FILES`.
+/// each, all of them. A list cut here is not comparable with another
+/// (#284): the cut belongs to what is shown.
 fn file_list(files: &[String]) -> Vec<&str> {
     let mut files: Vec<&str> = files.iter().map(String::as_str).collect();
     files.sort_unstable();
     files.dedup();
-    files.truncate(MAX_FILES);
     files
 }
 
@@ -266,6 +272,9 @@ pub(crate) fn load(conn: &Connection, id: i64) -> Result<Draft> {
         [id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     )?;
+    // `files` leaves the baseline out since #284; a row written before it
+    // has every changed file there, and the baseline may have grown since
+    // (`note_idle`).
     let before: BTreeSet<String> = lines(start_files).into_iter().collect();
     let files = lines(files)
         .into_iter()
@@ -489,7 +498,8 @@ pub struct SummaryJob {
 impl Store {
     /// Records what a hook saw for the actor's session. Telemetry, not an
     /// audited write: no event. The first call sets the baseline (HEAD and
-    /// the files already changed). HEAD and the files are those of the
+    /// the files already changed); each keeps the files changed now that
+    /// are not in it (#284). HEAD and the files are those of the
     /// actor's worktree, which is kept with HEAD (`commit_worktree`): a
     /// handoff names the HEAD of that worktree (#261). With HEAD on the
     /// branch the session started on, it is also what that branch reached
@@ -503,7 +513,30 @@ impl Store {
             .prompt
             .map(|p| cut(&crate::secrets::mask(p), PROMPT_CHARS))
             .filter(|p| !p.is_empty());
-        let files = file_list(a.files).join("\n");
+        let now = file_list(a.files);
+        let base: Option<String> = self
+            .connection()
+            .query_row(
+                "SELECT start_files FROM sessions WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        // With no baseline yet, this call sets it: nothing is the
+        // session's.
+        let own = match &base {
+            None => String::new(),
+            Some(base) => {
+                let base: BTreeSet<&str> = base.lines().collect();
+                now.iter()
+                    .filter(|f| !base.contains(*f))
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+        };
+        let start = base.is_none().then(|| now.join("\n"));
         let head = a.head.map(str::trim).filter(|h| !h.is_empty());
         let transcript = a.transcript.map(str::trim).filter(|t| !t.is_empty());
         let worktree = self.actor().worktree.clone();
@@ -512,7 +545,7 @@ impl Store {
                 "UPDATE sessions SET activity_at = {NOW},
                         last_prompt = coalesce(?1, last_prompt),
                         start_files = coalesce(start_files, ?2),
-                        files = ?2,
+                        files = ?8,
                         start_commit = coalesce(start_commit, ?3),
                         commit_hash = coalesce(?3, commit_hash),
                         commit_worktree = CASE WHEN ?3 IS NULL THEN commit_worktree
@@ -522,7 +555,7 @@ impl Store {
                         transcript = coalesce(?4, transcript)
                   WHERE id = ?5"
             ),
-            params![prompt, files, head, transcript, id, worktree, a.branch],
+            params![prompt, start, head, transcript, id, worktree, a.branch, own],
         )?;
         Ok(())
     }
@@ -587,10 +620,14 @@ impl Store {
                 params![head, id],
             )?;
         }
-        let seen: BTreeSet<&str> = last_files.as_deref().unwrap_or("").lines().collect();
+        // A file changed now that is neither in the baseline nor among the
+        // session's own at its last hook (`files`) moved since then. A row
+        // written before #284 has every changed file in `files`: the same
+        // test, as those also in the baseline are there already.
+        let own: BTreeSet<&str> = last_files.as_deref().unwrap_or("").lines().collect();
         let mut base: BTreeSet<&str> = start_files.lines().collect();
         let before = base.len();
-        base.extend(file_list(a.files).into_iter().filter(|f| !seen.contains(f)));
+        base.extend(file_list(a.files).into_iter().filter(|f| !own.contains(f)));
         if base.len() > before {
             let base = base.into_iter().collect::<Vec<_>>().join("\n");
             self.connection().execute(

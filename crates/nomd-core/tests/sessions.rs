@@ -721,6 +721,92 @@ fn a_session_that_did_nothing_leaves_no_handoff() {
     assert!(pending(&s).is_empty());
 }
 
+/// `prefix01.txt`, `prefix02.txt`… for each number of `range`.
+fn numbered(prefix: &str, range: std::ops::RangeInclusive<usize>) -> Vec<String> {
+    range.map(|i| format!("{prefix}{i:02}.txt")).collect()
+}
+
+/// What a hook in a session's turn sees: only the files.
+fn saw(s: &mut Store, files: &[String]) {
+    s.note_activity(&Activity {
+        files,
+        ..Activity::default()
+    })
+    .unwrap();
+}
+
+/// #284: past 50 changed files, the baseline and the files of each hook
+/// are kept whole. A file the session makes after the 50th in order
+/// counts, and the baseline's files do not once others leave the status.
+#[test]
+fn more_than_fifty_changed_files_are_compared_whole() {
+    let before = numbered("b", 1..=60);
+
+    // It makes z.txt, which sorts after all of them; then someone else
+    // commits b01…b10.
+    let mut s = store();
+    let sid = s.start_session(Some("claude-z")).unwrap();
+    saw(&mut s, &before);
+    let mut now = before.clone();
+    now.push("z.txt".into());
+    saw(&mut s, &now);
+    assert_eq!(s.draft(sid).unwrap().files, ["z.txt"]);
+    saw(&mut s, &now[10..]);
+    assert_eq!(s.draft(sid).unwrap().files, ["z.txt"]);
+    s.end_session(None).unwrap();
+    let summary = s.get_session(sid).unwrap().unwrap().summary.unwrap();
+    assert!(
+        summary.contains("z.txt") && !summary.contains("b5"),
+        "{summary}"
+    );
+
+    // It touches nothing while someone else commits b01…b10: nothing is
+    // its own, and it leaves no handoff.
+    let mut s = store();
+    let sid = s.start_session(Some("claude-none")).unwrap();
+    saw(&mut s, &before);
+    saw(&mut s, &before[10..]);
+    let d = s.draft(sid).unwrap();
+    assert!(d.files.is_empty(), "{:?}", d.files);
+    assert!(!d.did_something());
+    s.end_session(None).unwrap();
+    assert_eq!(s.get_session(sid).unwrap().unwrap().summary, None);
+}
+
+/// #284: the draft names its first `SHOWN_FILES` files (12) and counts
+/// the rest; all of them stay the session's between its turns.
+#[test]
+fn a_session_with_sixty_files_of_its_own_keeps_them_all() {
+    let mut s = store();
+    let sid = s.start_session(Some("claude-sixty")).unwrap();
+    s.note_idle(&Activity::default()).unwrap();
+    saw(&mut s, &[]);
+    s.set_turn_open(true).unwrap();
+    let mine = numbered("f", 1..=60);
+    saw(&mut s, &mine);
+    // The turn ends; someone else makes x.txt before the next message.
+    s.set_turn_open(false).unwrap();
+    let mut now = mine.clone();
+    now.push("x.txt".into());
+    let next = Activity {
+        files: &now,
+        ..Activity::default()
+    };
+    s.note_idle(&next).unwrap();
+    s.note_activity(&next).unwrap();
+
+    let d = s.draft(sid).unwrap();
+    assert_eq!(d.files, mine, "x.txt came while it was idle");
+    assert!(d.line().contains("60 file(s) changed"), "{}", d.line());
+    let summary = d.summary();
+    assert!(
+        summary.contains("f01.txt, f02.txt")
+            && summary.contains("f12.txt (+48 more)")
+            && !summary.contains("f13.txt"),
+        "{summary}"
+    );
+}
+
 #[test]
 fn the_agents_handoff_is_never_replaced() {
     let mut s = store();
