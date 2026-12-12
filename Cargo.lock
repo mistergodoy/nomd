@@ -706,6 +706,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "clap",
+ "futures",
  "nomd-core",
  "rmcp",
  "rusqlite",

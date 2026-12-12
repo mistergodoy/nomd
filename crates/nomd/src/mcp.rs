@@ -24,11 +24,19 @@
 //! first tool call, not on `initialize`, so a health check opens no
 //! session. Every event it writes carries that session, and the branch is
 //! read at each write, since it can change while the server runs.
+//!
+//! A panic in a tool (a bug in nomd) answers that call with a tool error
+//! carrying the panic's message, instead of a call that never answers
+//! (#255); the server goes on. The lock the panic left poisoned is taken
+//! back: the unwinding rolled back the transaction the tool had open, and
+//! every call sets the session, subagent and branch again.
 
+use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
+use futures::FutureExt;
 use nomd_core::topics::{NewTopic, TopicPatch};
 use nomd_core::{
     ItemFilter, ItemPatch, Kept, Kind, LinkKind, NewItem, RefKind, Status, Store, render,
@@ -100,10 +108,12 @@ impl Nomd {
         write: bool,
         f: impl FnOnce(&mut Store) -> nomd_core::Result<T>,
     ) -> Result<T, String> {
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| "internal error: nomd state lock poisoned".to_owned())?;
+        // A panic in an earlier call poisoned the lock (#255): what it had
+        // under way was rolled back as it unwound, so the state goes on.
+        let mut guard = self.state.lock().unwrap_or_else(|poisoned| {
+            self.state.clear_poison();
+            poisoned.into_inner()
+        });
         let State { store, cwd, told } = &mut *guard;
         // A newer nomd may have migrated the database under this server
         // (#165): nothing is read or written in a schema it does not know.
@@ -1267,6 +1277,32 @@ impl Nomd {
     }
 }
 
+/// The answer of the tool call `answer` makes; when it panics, a tool
+/// error with the panic's message (#255). Left to rmcp, the panic would end
+/// the task serving the call, which then never answers.
+async fn unpanicked(
+    tool: &str,
+    answer: impl Future<Output = Result<rmcp::model::CallToolResponse, rmcp::ErrorData>>,
+) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+    use rmcp::handler::server::tool::IntoCallToolResult;
+    match AssertUnwindSafe(answer).catch_unwind().await {
+        Ok(answer) => answer,
+        Err(panic) => {
+            let message = panic
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("no message");
+            Err::<String, String>(format!(
+                "internal error: nomd panicked in {tool}: {message}. This is a bug in nomd; \
+                 the server goes on. A write still under way was undone, one already finished \
+                 stands: check before repeating the call"
+            ))
+            .into_call_tool_result()
+        }
+    }
+}
+
 /// Every tool this server offers (name, description, input schema), sorted
 /// by name: what `nomd web` documents.
 pub(crate) fn tools() -> Vec<rmcp::model::Tool> {
@@ -1290,8 +1326,9 @@ impl ServerHandler for Nomd {
             .get(TOOL_USE_ID)
             .and_then(|v| v.as_str())
             .map(str::to_owned);
+        let tool = request.name.clone();
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-        CALL.scope(call, Self::tool_router().call(tcc)).await
+        unpanicked(&tool, CALL.scope(call, Self::tool_router().call(tcc))).await
     }
 
     fn get_info(&self) -> rmcp::model::ServerConfig {
@@ -1321,4 +1358,64 @@ pub fn serve(store: Store, cwd: PathBuf) -> anyhow::Result<()> {
         service.waiting().await?;
         anyhow::Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nomd_core::Actor;
+
+    /// A tool whose work panics inside the store, as `md_read` did on a cut
+    /// in the middle of a multibyte space (#272).
+    fn panicking_tool(nomd: &Nomd) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+        use rmcp::handler::server::tool::IntoCallToolResult;
+        nomd.with(false, |_| -> nomd_core::Result<String> {
+            panic!("start byte index 3 is not a char boundary")
+        })
+        .into_call_tool_result()
+    }
+
+    #[tokio::test]
+    async fn a_panicking_tool_answers_with_an_error_and_the_next_call_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory(Actor::default()).unwrap();
+        let nomd = Nomd::new(store, dir.path().to_owned());
+
+        let answer = unpanicked("md_read", async { panicking_tool(&nomd) }).await;
+        let Ok(rmcp::model::CallToolResponse::Complete(result)) = answer else {
+            panic!("the panic did not become a tool result: {answer:?}");
+        };
+        assert_eq!(result.is_error, Some(true));
+        let text = serde_json::to_value(&result).unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            text.contains("panicked in md_read: start byte index 3 is not a char boundary"),
+            "{text}"
+        );
+        assert!(nomd.state.is_poisoned());
+
+        nomd.with(false, |s| s.list_topics()).unwrap();
+        assert!(!nomd.state.is_poisoned());
+        let id = nomd
+            .with(true, |s| {
+                s.create_item(NewItem::new(Kind::Task, "Still writes after a panic"))
+            })
+            .unwrap();
+        assert!(nomd.with(false, |s| s.get_item(id)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_answer_without_a_panic_passes_through() {
+        let answer = unpanicked("todo", async {
+            use rmcp::handler::server::tool::IntoCallToolResult;
+            Ok::<String, String>("all done".into()).into_call_tool_result()
+        })
+        .await;
+        let Ok(rmcp::model::CallToolResponse::Complete(result)) = answer else {
+            panic!("{answer:?}");
+        };
+        assert_ne!(result.is_error, Some(true));
+    }
 }
