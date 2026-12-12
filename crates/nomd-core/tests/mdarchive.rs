@@ -423,6 +423,42 @@ fn the_conversion_goes_agent_files_first_then_by_category() {
     assert!(inv.contains("done:\n") && inv.contains("rule R1"), "{inv}");
 }
 
+/// #275: a byte order mark at the start of a file hides its first heading
+/// neither from the skim nor from what the parts fall under; the archived
+/// copy keeps it, and so does the file put back.
+#[test]
+fn a_byte_order_mark_hides_no_heading_and_the_archive_keeps_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    let text = format!("\u{feff}{}", document());
+    write(root, "notes.md", &text);
+
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let archive = root.join(".git").join("nomd").join("archive");
+    let found = mdarchive::scan(&s, root, &[]).unwrap();
+    let rows = mdarchive::archive(&mut s, root, &archive, &found).unwrap();
+    let f = &rows[0];
+    assert_eq!(f.parts, split_parts(&document(), PART_CHARS).len() as i64);
+    assert!(f.parts > 1, "{}", f.parts);
+
+    let skim = s.md_skim(&archive, f.id).unwrap();
+    assert!(skim.contains("    1  # Project notes"), "{skim}");
+    let first = s.md_part(&archive, f.id, 1).unwrap();
+    assert!(!first.contains('\u{feff}'), "{first}");
+    let second = s.md_part(&archive, f.id, 2).unwrap();
+    assert!(
+        second.contains("; under: # Project notes > ## "),
+        "{second}"
+    );
+
+    s.md_restore(root, &archive, f.id, None).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("notes.md")).unwrap(),
+        text
+    );
+}
+
 /// A symbolic link at `link` to `target`, or `false` where this machine
 /// cannot make one: Windows without the privilege (os error 1314, no
 /// Developer Mode), where the test is skipped. Anywhere else a failure

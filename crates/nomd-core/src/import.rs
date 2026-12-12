@@ -106,6 +106,14 @@ impl Entry {
 
 const TITLE_MAX: usize = 120;
 
+/// `text` without the byte order mark an editor may put at its start
+/// (U+FEFF: the Notepad of older Windows, `Out-File -Encoding utf8` in
+/// PowerShell 5.1). It is not whitespace to `trim`, so left there it
+/// hides the first heading or bullet of the file (#275).
+pub(crate) fn strip_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
 fn heading(line: &str) -> Option<(usize, &str)> {
     let t = line.trim_start();
     let level = t.chars().take_while(|&c| c == '#').count();
@@ -177,8 +185,10 @@ fn clean_body(lines: &[&str]) -> Option<String> {
 }
 
 /// Entries of one file. `stem` is the file name without extension, used as
-/// the title of text before the first heading.
+/// the title of text before the first heading. A byte order mark at the
+/// start of `text` is not part of it.
 pub fn parse(class: FileClass, stem: &str, text: &str) -> Vec<Entry> {
+    let text = strip_bom(text);
     let mut out = Vec::new();
     // Checkboxes are tasks everywhere; nesting by indentation.
     let mut stack: Vec<(usize, usize)> = Vec::new(); // (indent, entry index)
@@ -625,6 +635,55 @@ mod tests {
                 "Rode os testes",
                 "Sem unwrap"
             ]
+        );
+    }
+
+    /// #275: a file saved as UTF-8 with a byte order mark keeps its first
+    /// heading a heading and its first checkbox a task.
+    #[test]
+    fn a_byte_order_mark_hides_neither_the_first_heading_nor_the_first_bullet() {
+        let e = parse(
+            FileClass::Rules,
+            "CLAUDE",
+            "\u{feff}# Regras\n\n- Rode os testes\n",
+        );
+        assert_eq!(
+            e,
+            [Entry::Rule {
+                text: "Rode os testes".into()
+            }]
+        );
+
+        let e = parse(
+            FileClass::List(Kind::Task),
+            "TODO",
+            "\u{feff}- [ ] Migrar o banco\n- [ ] Segunda tarefa\n",
+        );
+        let titles: Vec<&str> = e
+            .iter()
+            .map(|e| match e {
+                Entry::Item { title, .. } => title.as_str(),
+                _ => panic!("{e:?}"),
+            })
+            .collect();
+        assert_eq!(titles, ["Migrar o banco", "Segunda tarefa"]);
+
+        let e = parse(
+            FileClass::Sections(Kind::Note),
+            "MEMORY",
+            "\u{feff}# Banco\n\nUsa WAL.\n",
+        );
+        assert!(
+            matches!(&e[..], [Entry::Item { title, body: Some(b), .. }] if title == "Banco" && b == "Usa WAL."),
+            "{e:?}"
+        );
+
+        let e = parse(FileClass::Brief, "projectbrief", "\u{feff}# Project\n");
+        assert_eq!(
+            e,
+            [Entry::Brief {
+                text: "# Project".into()
+            }]
         );
     }
 

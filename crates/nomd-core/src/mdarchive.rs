@@ -60,7 +60,8 @@
 //! part, and then between lines. A heading is never the last block of a
 //! part, and a part starts at a heading when it is already well filled.
 //! Each part says the headings it falls under. Joined, the parts are the
-//! file.
+//! file, less the byte order mark an editor may put at its start: the
+//! copy in the archive keeps it, the text read from it does not.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -284,6 +285,7 @@ pub fn scan(store: &Store, root: &Path, exclude: &[String]) -> Result<Vec<Found>
             )
         });
         let text = String::from_utf8_lossy(&raw);
+        let text = crate::import::strip_bom(&text);
         let sha = sha256_hex(&raw);
         // Put back at this path with this content: decided by the rows of
         // that path, not by the first row with the content, which may be
@@ -325,7 +327,7 @@ pub fn scan(store: &Store, root: &Path, exclude: &[String]) -> Result<Vec<Found>
         out.push(Found {
             bytes: raw.len() as u64,
             lines: text.lines().count(),
-            parts: split_parts(&text, PART_CHARS).len(),
+            parts: split_parts(text, PART_CHARS).len(),
             path,
             sha256: sha,
             action,
@@ -1218,7 +1220,9 @@ pub fn inventory_text(files: &[MdFile]) -> String {
     out
 }
 
-/// The archived copy of `f`, checked against its checksum.
+/// The text of the archived copy of `f`, checked against its checksum,
+/// without a byte order mark at its start (#275), which would hide the
+/// first heading from the outline and from what the parts fall under.
 fn archived_text(archive_root: &Path, f: &MdFile) -> Result<String> {
     let raw = std::fs::read(archive_root.join(&f.archive_path)).map_err(|e| {
         Error::invalid(format!(
@@ -1232,7 +1236,7 @@ fn archived_text(archive_root: &Path, f: &MdFile) -> Result<String> {
             f.id
         )));
     }
-    Ok(String::from_utf8_lossy(&raw).into_owned())
+    Ok(crate::import::strip_bom(&String::from_utf8_lossy(&raw)).to_owned())
 }
 
 /// How many headings a skim lists, and about how many characters of the
