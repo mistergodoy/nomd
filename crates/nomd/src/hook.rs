@@ -50,6 +50,10 @@
 //!
 //! Every event but `pre-tool-use` also updates the session's draft (last message, changed
 //! files, HEAD, transcript): what is left if it never records a handoff.
+//! The message hook opens a turn and the Stop hook that lets it end closes
+//! it (so do the start and the end of the session's process): HEAD and
+//! files that moved with no turn open are someone else's, whichever hook
+//! sees them first (`draft.rs`, #222, #262, #263).
 //!
 //! Each event comes with the session's current folder (`cwd`), which
 //! follows its `cd` and EnterWorktree: the database and git are found
@@ -285,16 +289,23 @@ fn handle(event: Event, db: Option<PathBuf>) -> Result<Option<String>> {
     // worktree whose database knows the session (#261).
     let (path, mut store, cwd) = open(&cwd, db, session)?;
     let transcript = input.transcript_path.as_deref();
-    // What the hook sees goes into the session's draft.
-    let note = |store: &mut Store, prompt: Option<&str>| -> Result<()> {
+    // What the hook sees goes into the session's draft. `between`: the
+    // hook can run between the session's turns, so what moved since its
+    // last hook with no turn open is left out (#222, #262); the Stop hook
+    // ends a turn, and what moved before it is the session's.
+    let note = |store: &mut Store, prompt: Option<&str>, between: bool| -> Result<()> {
         let files = git::changed_files(&cwd);
         let head = git::head_commit(&cwd);
-        store.note_activity(&Activity {
+        let seen = Activity {
             prompt,
             files: &files,
             head: head.as_deref(),
             transcript,
-        })?;
+        };
+        if between {
+            store.note_idle(&seen)?;
+        }
+        store.note_activity(&seen)?;
         if let Some(h) = &head {
             store.note_amend(h, &git::amended_from(&cwd))?;
         }
@@ -315,7 +326,12 @@ fn handle(event: Event, db: Option<PathBuf>) -> Result<Option<String>> {
             if compact {
                 store.reset_context()?;
             }
-            note(&mut store, None)?;
+            note(&mut store, None, true)?;
+            // A new process: no turn runs until the first message. A
+            // compaction can come in the middle of one.
+            if !compact {
+                store.set_turn_open(false)?;
+            }
             // First: it closes dead sessions, whose drafts become handoffs
             // this start then shows.
             let notes = maintenance(&mut store, &cwd);
@@ -349,15 +365,15 @@ fn handle(event: Event, db: Option<PathBuf>) -> Result<Option<String>> {
             // A key the user pasted goes nowhere from here: not into the
             // database, not to the relevance judge (#169).
             let prompt = nomd_core::secrets::mask(&input.prompt.unwrap_or_default()).into_owned();
-            // HEAD moved while the session was idle: not its commit (#222).
-            if let Some(h) = git::head_commit(&cwd) {
-                store.note_turn_start(&h)?;
-            }
-            if automatic(&prompt) {
-                note(&mut store, None)?;
+            // A turn starts, or goes on if the last one never reached the
+            // Stop hook (#263): what moved before it, with none open, is
+            // not the session's (#222).
+            let auto = automatic(&prompt);
+            note(&mut store, (!auto).then_some(prompt.as_str()), true)?;
+            store.set_turn_open(true)?;
+            if auto {
                 return Ok(None);
             }
-            note(&mut store, Some(&prompt))?;
             // Recorded before the message's context, as it goes before it.
             let missed = missed_start(&store, &cwd)?;
             if let Some(line) = missed {
@@ -379,8 +395,11 @@ fn handle(event: Event, db: Option<PathBuf>) -> Result<Option<String>> {
             if store.attach_session(session)?.is_none() {
                 return Ok(None);
             }
-            note(&mut store, None)?;
+            note(&mut store, None, false)?;
             if input.stop_hook_active || !store.needs_handoff()? {
+                // The turn ends. Asking for the handoff keeps it open: the
+                // agent goes on, and the Stop hook runs again.
+                store.set_turn_open(false)?;
                 return Ok(None);
             }
             store.record_text("stop", "stop", Some("Stop"), STOP_REASON, &DEFAULT_COUNTER)?;
@@ -396,7 +415,8 @@ fn handle(event: Event, db: Option<PathBuf>) -> Result<Option<String>> {
             if store.attach_session(session)?.is_none() {
                 return Ok(None);
             }
-            note(&mut store, None)?;
+            // Manual between turns, automatic in the middle of one.
+            note(&mut store, None, true)?;
             let Some(text) = store.compact_instructions()? else {
                 return Ok(None);
             };
@@ -437,7 +457,8 @@ fn handle(event: Event, db: Option<PathBuf>) -> Result<Option<String>> {
         }
         Event::SessionEnd => {
             if let Some(id) = store.attach_session(session)? {
-                note(&mut store, None)?;
+                note(&mut store, None, true)?;
+                store.set_turn_open(false)?;
                 store.end_session(git::head_commit(&cwd).as_deref())?;
                 if store.sessions_to_summarize()?.contains(&id) {
                     crate::summary::spawn(&path, &[id]);

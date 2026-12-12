@@ -9,10 +9,22 @@
 //! there at its last hook, and never calls stashed work lost. The Stop hook asks for the handoff
 //! again when HEAD moved past the commit it names; a `git commit --amend`
 //! of that commit rewrites it, and the handoff follows it
-//! (`Store::note_amend`, #190). HEAD that moved while the session was
-//! idle, between its turns, was moved by someone else (another session in
-//! the same folder, the person): it is not the session's commit and does
-//! not make the Stop hook ask (`Store::note_turn_start`, #222).
+//! (`Store::note_amend`, #190).
+//!
+//! HEAD and files that moved while the session was idle, between its turns,
+//! were moved by someone else (another session in the same folder, the
+//! person): they are not the session's work, in the draft or for the Stop
+//! hook (`Store::note_idle`, #222). Idle is "no turn open"
+//! (`sessions.turn_open`): the UserPromptSubmit hook opens a turn; the Stop
+//! hook that lets it end, and the start and the end of the session's
+//! process, close it. So whichever hook first sees what moved while idle
+//! leaves it out, not only the next message: a resume, a `/compact` and the
+//! end of the session record HEAD before any message (#262). A turn that
+//! ends without the Stop hook (interrupted with Esc) stays open: what moved
+//! until the next message is the session's (#263), as is what moves while
+//! a message comes in the middle of a turn. The opposite limit: what
+//! someone else commits during the session's turn, or after a turn that
+//! was interrupted, counts as the session's.
 //!
 //! Each hook reads HEAD in the folder of its event, which follows the
 //! session's `cd` and EnterWorktree, and keeps the worktree it read it in
@@ -212,6 +224,16 @@ impl Draft {
             parts.join("; ")
         }
     }
+}
+
+/// The changed files a hook saw, as the session keeps them: sorted, once
+/// each, at most `MAX_FILES`.
+fn file_list(files: &[String]) -> Vec<&str> {
+    let mut files: Vec<&str> = files.iter().map(String::as_str).collect();
+    files.sort_unstable();
+    files.dedup();
+    files.truncate(MAX_FILES);
+    files
 }
 
 fn lines(text: Option<String>) -> Vec<String> {
@@ -469,11 +491,7 @@ impl Store {
             .prompt
             .map(|p| cut(&crate::secrets::mask(p), PROMPT_CHARS))
             .filter(|p| !p.is_empty());
-        let mut files: Vec<&str> = a.files.iter().map(String::as_str).collect();
-        files.sort_unstable();
-        files.dedup();
-        files.truncate(MAX_FILES);
-        let files = files.join("\n");
+        let files = file_list(a.files).join("\n");
         let head = a.head.map(str::trim).filter(|h| !h.is_empty());
         let transcript = a.transcript.map(str::trim).filter(|t| !t.is_empty());
         let worktree = self.actor().worktree.clone();
@@ -512,25 +530,74 @@ impl Store {
         Ok(())
     }
 
-    /// A turn of the session starts (UserPromptSubmit) with HEAD at `head`
-    /// (#222). If HEAD moved since the session's last hook, it moved while
-    /// the session was idle: another session in the same folder, or the
-    /// person, committed. Not the session's work, so a handoff that was up
-    /// to date (or a session that had not committed yet) now counts from
-    /// `head`, and the Stop hook does not ask for the handoff for it. Call
-    /// it before [`Store::note_activity`], which records the new HEAD.
-    pub fn note_turn_start(&mut self, head: &str) -> Result<()> {
+    /// What moved while the actor's session was idle (#222, #262). A hook
+    /// that can run between the session's turns (UserPromptSubmit,
+    /// SessionStart, PreCompact, SessionEnd) calls it with what it sees,
+    /// before [`Store::note_activity`] records that. With no turn open
+    /// ([`Store::set_turn_open`]), HEAD and the files that moved since the
+    /// session's last hook were moved by someone else: another session in
+    /// the same folder, or the person. A handoff that was up to date (or a
+    /// session that had not committed yet) then counts from the new HEAD,
+    /// and the files changed since join those already changed when the
+    /// session started: neither the Stop hook nor the draft counts them as
+    /// its work. With a turn open they are the session's, also when the
+    /// turn ended without the Stop hook (interrupted) or a message came in
+    /// the middle of it (#263).
+    pub fn note_idle(&mut self, a: &Activity<'_>) -> Result<()> {
+        let Some(id) = self.actor().session_id else {
+            return Ok(());
+        };
+        type Row = (bool, Option<String>, Option<String>);
+        let row: Option<Row> = self
+            .connection()
+            .query_row(
+                "SELECT turn_open, start_files, files FROM sessions WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        // A turn is open, or no hook has seen the session yet (its first
+        // one sets the baseline).
+        let Some((false, Some(start_files), last_files)) = row else {
+            return Ok(());
+        };
+        if let Some(head) = a.head.map(str::trim).filter(|h| !h.is_empty()) {
+            self.connection().execute(
+                "UPDATE sessions
+                    SET handoff_commit = CASE WHEN handoff_commit = commit_hash THEN ?1
+                                              ELSE handoff_commit END,
+                        start_commit = CASE WHEN handoff_commit IS NULL
+                                             AND start_commit = commit_hash
+                                            THEN ?1 ELSE start_commit END
+                  WHERE id = ?2 AND commit_hash IS NOT NULL AND commit_hash <> ?1",
+                params![head, id],
+            )?;
+        }
+        let seen: BTreeSet<&str> = last_files.as_deref().unwrap_or("").lines().collect();
+        let mut base: BTreeSet<&str> = start_files.lines().collect();
+        let before = base.len();
+        base.extend(file_list(a.files).into_iter().filter(|f| !seen.contains(f)));
+        if base.len() > before {
+            let base = base.into_iter().collect::<Vec<_>>().join("\n");
+            self.connection().execute(
+                "UPDATE sessions SET start_files = ?1 WHERE id = ?2",
+                params![base, id],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// A turn of the actor's session opens (`true`: the UserPromptSubmit
+    /// hook) or ends (`false`: the Stop hook that lets it end, and the
+    /// start and the end of the session's process), for
+    /// [`Store::note_idle`]. Telemetry, not an audited write.
+    pub fn set_turn_open(&mut self, open: bool) -> Result<()> {
         let Some(id) = self.actor().session_id else {
             return Ok(());
         };
         self.connection().execute(
-            "UPDATE sessions
-                SET handoff_commit = CASE WHEN handoff_commit = commit_hash THEN ?1
-                                          ELSE handoff_commit END,
-                    start_commit = CASE WHEN handoff_commit IS NULL AND start_commit = commit_hash
-                                        THEN ?1 ELSE start_commit END
-              WHERE id = ?2 AND commit_hash IS NOT NULL AND commit_hash <> ?1",
-            params![head, id],
+            "UPDATE sessions SET turn_open = ?1 WHERE id = ?2",
+            params![open, id],
         )?;
         Ok(())
     }

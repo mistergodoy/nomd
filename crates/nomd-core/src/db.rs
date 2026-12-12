@@ -46,6 +46,7 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0018_triggers_resolution.sql"),
     include_str!("../migrations/0019_tool_calls.sql"),
     include_str!("../migrations/0020_commit_worktree.sql"),
+    include_str!("../migrations/0021_turn_open.sql"),
 ];
 
 /// Schema version this binary writes.

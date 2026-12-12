@@ -868,14 +868,19 @@ fn resetting_and_restoring() {
 
     // The draft: files changed, then restored; a commit undone by
     // reset --soft.
+    // Each in a turn of the session's: what moves between its turns is
+    // someone else's (#262).
     hook(d, "session-start", "cc-r");
+    hook(d, "prompt", "cc-r");
     std::fs::write(d.join("a.txt"), "changed").unwrap();
     std::fs::write(d.join("scratch.txt"), "x").unwrap();
     hook(d, "stop", "cc-r");
+    hook(d, "prompt", "cc-r");
     git(d, &["restore", "a.txt"]);
     std::fs::remove_file(d.join("scratch.txt")).unwrap();
     commit(d, "e.txt");
     hook(d, "stop", "cc-r");
+    hook(d, "prompt", "cc-r");
     git(d, &["reset", "-q", "--soft", "HEAD~1"]);
     hook(d, "session-end", "cc-r");
     let handoff = ok(d, &["handoff"]);
@@ -964,6 +969,108 @@ fn a_commit_made_while_the_session_is_idle_is_not_its_own() {
     commit(d, "e.txt");
     hook(d, "prompt", "cc-b");
     assert!(!asks_b(d), "the commit came while it was idle");
+}
+
+/// #262: what moves while the session is closed or idle is someone else's,
+/// whichever hook sees it first: a resume, a `/compact`, the end, not only
+/// the next message. Neither the Stop hook nor the automatic handoff counts
+/// it; the files the session itself left changed still count.
+#[test]
+fn what_moves_while_the_session_is_closed_is_not_its_own() {
+    use serde_json::json;
+    let tmp = repo();
+    let d = tmp.path();
+    let asks = |d: &Path| hook(d, "stop", "cc-a").contains("record_session");
+
+    // Day 1: a question answered, and the end, with no handoff.
+    hook(d, "session-start", "cc-a");
+    hook(d, "prompt", "cc-a");
+    assert!(!asks(d));
+    hook(d, "session-end", "cc-a");
+    // Someone else commits, and leaves a file changed.
+    commit(d, "b.txt");
+    std::fs::write(d.join("theirs.txt"), "x").unwrap();
+
+    // Day 2: resumed (`claude --continue`), one more question.
+    hook_with(d, "session-start", "cc-a", json!({"source": "resume"}));
+    hook(d, "prompt", "cc-a");
+    assert!(!asks(d), "resumed: the commit is not its own");
+
+    // Between its turns someone commits, and the person runs /compact.
+    commit(d, "c.txt");
+    hook_with(d, "pre-compact", "cc-a", json!({"trigger": "manual"}));
+    hook_with(d, "session-start", "cc-a", json!({"source": "compact"}));
+    hook(d, "prompt", "cc-a");
+    assert!(!asks(d), "compacted: the commit is not its own");
+
+    // Someone commits once more, and the session ends with no message.
+    commit(d, "d.txt");
+    hook(d, "session-end", "cc-a");
+    let handoff = ok(d, &["handoff"]);
+    assert!(handoff.contains("(no pending handoff)"), "{handoff}");
+
+    // A session that leaves a file changed, then idles while someone else
+    // changes another: its draft names its own only.
+    hook(d, "session-start", "cc-b");
+    hook(d, "prompt", "cc-b");
+    std::fs::write(d.join("mine.txt"), "x").unwrap();
+    hook(d, "stop", "cc-b");
+    std::fs::write(d.join("later.txt"), "x").unwrap();
+    hook(d, "prompt", "cc-b");
+    hook(d, "stop", "cc-b");
+    hook(d, "session-end", "cc-b");
+    let handoff = ok(d, &["handoff"]);
+    assert!(handoff.contains("mine.txt"), "{handoff}");
+    assert!(
+        !handoff.contains("later.txt") && !handoff.contains("theirs.txt"),
+        "{handoff}"
+    );
+    assert!(!handoff.contains("commits:"), "{handoff}");
+}
+
+/// #263: a turn that ends without the Stop hook (the person pressed Esc)
+/// stays open: the commit made in it is the session's at the next message,
+/// whose Stop asks for the handoff, and at the end, whose automatic
+/// handoff names it. A message that comes in the middle of a turn (a
+/// background task's notification) leaves it the session's too.
+#[test]
+fn a_commit_in_an_interrupted_turn_is_the_sessions() {
+    let tmp = repo();
+    let d = tmp.path();
+    let asks = |d: &Path| hook(d, "stop", "cc-a").contains("record_session");
+    hook(d, "session-start", "cc-a");
+    hook(d, "prompt", "cc-a");
+    commit(d, "b.txt");
+    // Esc: no Stop. Then the next message.
+    hook(d, "prompt", "cc-a");
+    assert!(asks(d), "its commit, in the interrupted turn");
+    ok_as(
+        d,
+        &["handoff", "--summary", "committed b", "--next", "go on"],
+        Some("cc-a"),
+    );
+    assert!(!asks(d));
+
+    // A notification in the middle of a turn, after its commit.
+    hook(d, "prompt", "cc-a");
+    commit(d, "c.txt");
+    hook_with(
+        d,
+        "prompt",
+        "cc-a",
+        serde_json::json!({"prompt": "<task-notification> done"}),
+    );
+    assert!(asks(d), "its commit, before the notification");
+
+    // A session that only commits, in a turn interrupted, then one more
+    // message and the end: its automatic handoff names the commit.
+    hook(d, "session-start", "cc-b");
+    hook(d, "prompt", "cc-b");
+    commit(d, "e.txt");
+    hook(d, "prompt", "cc-b");
+    hook(d, "session-end", "cc-b");
+    let handoff = ok(d, &["handoff"]);
+    assert!(handoff.contains("commits:"), "{handoff}");
 }
 
 /// #261: a session that goes to another worktree of the repository (`cd`,
