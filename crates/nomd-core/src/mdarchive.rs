@@ -590,15 +590,17 @@ fn cut_block(b: &Block, max: usize) -> Vec<Block> {
         bounds.push(p);
     }
     bounds.push(text.len());
-    // A piece still far past the limit (no sentence end in it): at a space.
+    // A piece still far past the limit (no sentence end in it): just past
+    // a space, which may take more than one byte (NBSP, U+3000: #272).
     let mut fine = vec![0];
     for w in bounds.windows(2) {
         let (mut a, z) = (w[0], w[1]);
         while len(a, z) > max * HARD_FACTOR {
             let limit = text[a..z].char_indices().nth(max).map_or(z, |(i, _)| a + i);
             let cut = text[a..limit]
-                .rfind(char::is_whitespace)
-                .map_or(limit, |i| a + i + 1);
+                .char_indices()
+                .rfind(|(_, c)| c.is_whitespace())
+                .map_or(limit, |(i, c)| a + i + c.len_utf8());
             fine.push(cut);
             a = cut;
         }

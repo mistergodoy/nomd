@@ -94,6 +94,39 @@ fn an_oversized_paragraph_breaks_after_a_sentence_and_a_long_sentence_stays_whol
     assert_eq!(split_parts("# T\n\nshort.\n", PART_CHARS).len(), 1);
 }
 
+/// A block far past the limit with no sentence end is cut just past a
+/// space, and that space may take more than one byte: a wide table with
+/// NBSP in the numbers, Chinese or Japanese text with U+3000 (#272). With
+/// no space at all, the cut falls between characters.
+#[test]
+fn a_hard_cut_keeps_a_multibyte_space_and_character_whole() {
+    for space in ['\u{a0}', '\u{202f}', '\u{3000}'] {
+        let words: String = (0..4000).map(|n| format!("palavra{n}{space}")).collect();
+        let cjk = format!("これは長い段落です{space}").repeat(3000);
+        for text in [words, cjk] {
+            for max in [300, 1500, PART_CHARS] {
+                let parts = split_parts(&text, max);
+                assert!(parts.len() > 1, "{space:?} {max}");
+                let joined: String = parts.iter().map(|p| p.text.as_str()).collect();
+                assert_eq!(joined, text, "{space:?} {max}");
+                for p in &parts[..parts.len() - 1] {
+                    assert!(p.text.ends_with(space), "{space:?} {max}: {:?}", p.text);
+                    assert!(p.text.chars().count() <= max, "{space:?} {max}");
+                }
+            }
+        }
+    }
+    let unspaced = "漢字".repeat(15_000);
+    let parts = split_parts(&unspaced, 1500);
+    assert_eq!(
+        parts.iter().map(|p| p.text.as_str()).collect::<String>(),
+        unspaced
+    );
+    let (last, cut) = parts.split_last().unwrap();
+    assert!(cut.iter().all(|p| p.text.chars().count() == 1500));
+    assert!(last.text.chars().count() <= 1500 * 4);
+}
+
 fn git(dir: &Path, args: &[&str]) {
     let ok = Command::new("git")
         .args(args)
