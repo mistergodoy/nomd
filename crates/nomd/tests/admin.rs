@@ -173,3 +173,48 @@ fn import_markdown_files() {
     );
     assert!(docs.join("TODO.md").is_file(), "files are kept");
 }
+
+/// #278: a checked task over an unchecked subtask does not stop the
+/// import: it stays open and is named, the checked ones before it close,
+/// the next file is read; checking the subtask and importing again
+/// closes both.
+#[test]
+fn import_md_goes_on_past_a_checked_task_with_open_work_under_it() {
+    let tmp = repo();
+    let d = tmp.path();
+    let docs = d.join("docs");
+    std::fs::create_dir(&docs).unwrap();
+    let todo = "- [x] Alpha done\n- [x] Beta done\n- [ ] Gamma open\n- [x] Parser\n  - [ ] AST\n";
+    std::fs::write(docs.join("TODO.md"), todo).unwrap();
+    std::fs::write(docs.join("decisions.md"), "## Use SQLite\n\nOne file.\n").unwrap();
+
+    let applied = ok(d, &["import-md", "docs", "--apply"]);
+    assert!(applied.contains("2 closed as checked"), "{applied}");
+    assert!(
+        applied.contains("checked but left open")
+            && applied.contains("#4 Parser: open work under it: #5"),
+        "{applied}"
+    );
+    let open = ok(d, &["ls"]);
+    assert!(
+        !open.contains("Alpha") && !open.contains("Beta") && open.contains("Parser"),
+        "{open}"
+    );
+    assert!(
+        ok(d, &["ls", "--kind", "decision"]).contains("Use SQLite"),
+        "the file after TODO.md is read"
+    );
+
+    std::fs::write(docs.join("TODO.md"), todo.replace("[ ] AST", "[x] AST")).unwrap();
+    let again = ok(d, &["import-md", "docs", "--apply"]);
+    assert!(
+        again.contains("0 item(s)") && again.contains("2 closed as checked"),
+        "{again}"
+    );
+    assert!(!again.contains("left open"), "{again}");
+    let open = ok(d, &["ls"]);
+    assert!(
+        open.contains("Gamma") && !open.contains("Parser") && !open.contains("AST"),
+        "{open}"
+    );
+}

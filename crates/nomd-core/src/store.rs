@@ -2157,12 +2157,12 @@ fn waits_on(conn: &Connection, id: i64) -> Result<(Vec<i64>, Vec<i64>)> {
     ))
 }
 
-/// Refuses to start work that waits on another item (audit of
-/// 10/12/2026): the same test as the to-do list.
-fn waiting_error(conn: &Connection, id: i64) -> Result<()> {
+/// What keeps item `id` from starting, said as `start` refuses it (`it
+/// waits on #3; open work under it: #8`), or `None` when nothing does.
+pub(crate) fn waiting_reason(conn: &Connection, id: i64) -> Result<Option<String>> {
     let (blockers, children) = waits_on(conn, id)?;
     if blockers.is_empty() && children.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let list = |v: &[i64]| {
         v.iter()
@@ -2177,10 +2177,18 @@ fn waiting_error(conn: &Connection, id: i64) -> Result<()> {
     if !children.is_empty() {
         parts.push(format!("open work under it: {}", list(&children)));
     }
-    Err(Error::invalid(format!(
-        "item {id} cannot start: {}. Those come first",
-        parts.join("; ")
-    )))
+    Ok(Some(parts.join("; ")))
+}
+
+/// Refuses to start work that waits on another item (audit of
+/// 10/12/2026): the same test as the to-do list.
+fn waiting_error(conn: &Connection, id: i64) -> Result<()> {
+    match waiting_reason(conn, id)? {
+        None => Ok(()),
+        Some(why) => Err(Error::invalid(format!(
+            "item {id} cannot start: {why}. Those come first"
+        ))),
+    }
 }
 
 /// The parent of a new item of `kind`: it exists, and new work does not go

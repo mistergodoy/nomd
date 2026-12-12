@@ -24,6 +24,14 @@
 //! the database are skipped. Each item there stands for one entry, so a
 //! title the file repeats (a `Testes` subtask under two tasks) is two
 //! items, never one entry skipped as already there because of the other.
+//!
+//! A checked item closes after the import writes everything, children
+//! first. Work that waits on another item (a checked task over an
+//! unchecked subtask) cannot start, so it cannot close: it stays open, the
+//! report names it with what it waits on, and the rest closes. Importing
+//! the file again closes what it checks and an earlier import of it left
+//! open; an item closed and reopened since, or one someone started, is
+//! left as it is.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -585,6 +593,21 @@ pub struct ImportReport {
     pub brief: bool,
     /// Already in the database before this import.
     pub skipped: usize,
+    /// Items closed because the file checks them as done: new ones, and
+    /// ones an earlier import of the file left open.
+    pub closed: usize,
+    /// Items the file checks as done that stay open: work waiting on
+    /// another item does not close (#278).
+    pub left_open: Vec<LeftOpen>,
+}
+
+/// An item the file checks as done that the import left open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftOpen {
+    pub id: i64,
+    pub title: String,
+    /// What it waits on, as `start` says it (`open work under it: #8`).
+    pub waits_on: String,
 }
 
 impl Store {
@@ -616,6 +639,44 @@ impl Store {
         Ok(same_parent.or(free.first()).map(|(id, _)| *id))
     }
 
+    /// Whether item `id`, found already there for an entry the file
+    /// checks, is one an earlier import of `source` left open (#278):
+    /// open work with `source` as a file reference, never closed. One
+    /// closed and reopened since was reopened on purpose, and work that
+    /// someone started or blocked is theirs: the check mark does not
+    /// close them.
+    fn left_open_by_import(&self, id: i64, source: &str) -> Result<bool> {
+        Ok(self.connection().query_row(
+            "SELECT EXISTS (
+               SELECT 1 FROM items i
+                WHERE i.id = ?1 AND i.status = 'open' AND i.kind IN ('task','bug','debt')
+                  AND EXISTS (SELECT 1 FROM refs r
+                               WHERE r.item_id = i.id AND r.kind = 'file' AND r.value = ?2)
+                  AND NOT EXISTS (SELECT 1 FROM events e
+                                   WHERE e.target_type = 'item' AND e.target_id = ?3
+                                     AND e.field = 'status'
+                                     AND e.new_value IN ('done','discarded')
+                                     AND e.reverted_at IS NULL))",
+            rusqlite::params![id, source.trim(), id.to_string()],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Closes item `id`, which `source` checks as done. A checked box
+    /// says only that it was done (#225); done goes through in_progress
+    /// (#229), and work waiting on another item does not start: then it
+    /// stays open, and what it waits on comes back.
+    fn close_checked(&mut self, id: i64, source: &str) -> Result<Option<String>> {
+        if let Some(why) = crate::store::waiting_reason(self.connection(), id)? {
+            return Ok(Some(why));
+        }
+        let how = format!("checked as done in {source} when it was imported");
+        self.set_status(id, Status::InProgress, None)?;
+        let kept = Kept::Nothing(format!("imported from {source}: only the check mark"));
+        self.finish_item(id, Some(&how), Some(&kept))?;
+        Ok(None)
+    }
+
     /// Writes the entries of one file. `source` is recorded as a file
     /// reference of each item.
     pub fn import_entries(&mut self, source: &str, entries: &[Entry]) -> Result<ImportReport> {
@@ -644,6 +705,11 @@ impl Store {
                         taken.insert(id);
                         ids[n] = Some(id);
                         report.skipped += 1;
+                        // Checked, and left open by an import that could
+                        // not close it then (#278): closed now.
+                        if *done && self.left_open_by_import(id, source)? {
+                            to_close.push(id);
+                        }
                         continue;
                     }
                     let mut new = NewItem::new(*kind, title.clone());
@@ -703,17 +769,27 @@ impl Store {
                 }
             }
         }
-        // Children first: a parent with open children cannot close.
+        // Children first: a parent closes after what is under it. One
+        // that still waits (a checked task over an unchecked subtask)
+        // stays open and is told, and the rest closes (#278): the items
+        // are all written by now, so stopping here would leave the
+        // checked ones before it open.
         for id in to_close.into_iter().rev() {
-            if !self.get_item(id)?.status.is_closed() {
-                // A checked box says only that it was done (#225); done
-                // goes through in_progress (#229).
-                let how = format!("checked as done in {source} when it was imported");
-                self.set_status(id, Status::InProgress, None)?;
-                let kept = Kept::Nothing(format!("imported from {source}: only the check mark"));
-                self.finish_item(id, Some(&how), Some(&kept))?;
+            let item = self.get_item(id)?;
+            if item.status.is_closed() {
+                continue;
+            }
+            match self.close_checked(id, source)? {
+                None => report.closed += 1,
+                Some(waits_on) => report.left_open.push(LeftOpen {
+                    id,
+                    title: item.title,
+                    waits_on,
+                }),
             }
         }
+        // In the file's order.
+        report.left_open.reverse();
         Ok(report)
     }
 }
@@ -927,6 +1003,60 @@ mod tests {
             assert_eq!(r.skipped, e.len(), "{file}: {r:?}");
         }
         assert_eq!(items(&s).len(), before + 1);
+    }
+
+    /// #278: a checked task over an unchecked subtask stays open, named
+    /// with what it waits on, and the rest closes; once the subtask is
+    /// checked, importing again closes both. An item closed and reopened
+    /// since, one someone started, or one with the title but from another
+    /// file is left as it is.
+    #[test]
+    fn a_checked_parent_over_open_work_stays_open_and_the_rest_closes() {
+        use Status::{Done, InProgress, Open};
+        let mut s = Store::open_in_memory(crate::Actor::default()).unwrap();
+        let status = |s: &Store, id: i64| s.get_item(id).unwrap().status;
+        let statuses = |s: &Store| (1..=5).map(|id| status(s, id)).collect::<Vec<_>>();
+        let tasks = |text: &str| parse(FileClass::List(Kind::Task), "TODO", text);
+        let todo =
+            "- [x] Alpha done\n- [x] Beta done\n- [ ] Gamma open\n- [x] Parser\n  - [ ] AST\n";
+        let r = s.import_entries("TODO.md", &tasks(todo)).unwrap();
+        assert_eq!((r.items, r.closed), (5, 2), "{r:?}");
+        assert_eq!(
+            r.left_open,
+            [LeftOpen {
+                id: 4,
+                title: "Parser".into(),
+                waits_on: "open work under it: #5".into(),
+            }]
+        );
+        assert_eq!(statuses(&s), [Done, Done, Open, Open, Open]);
+
+        // Nothing new in the file: nothing more closes, the same is told.
+        let r = s.import_entries("TODO.md", &tasks(todo)).unwrap();
+        assert_eq!((r.items, r.skipped, r.closed), (0, 5, 0), "{r:?}");
+        assert_eq!(r.left_open.len(), 1, "{r:?}");
+
+        // The subtask checked: it closes, then the parent over it.
+        let todo = todo.replace("  - [ ] AST", "  - [x] AST");
+        let r = s.import_entries("TODO.md", &tasks(&todo)).unwrap();
+        assert_eq!((r.items, r.skipped, r.closed), (0, 5, 2), "{r:?}");
+        assert!(r.left_open.is_empty(), "{r:?}");
+        assert_eq!(statuses(&s), [Done, Done, Open, Done, Done]);
+
+        // Reopened on purpose, or started: the check mark is old news.
+        s.set_status(1, Open, None).unwrap();
+        s.set_status(3, InProgress, None).unwrap();
+        let todo = todo.replace("[ ] Gamma", "[x] Gamma");
+        let r = s.import_entries("TODO.md", &tasks(&todo)).unwrap();
+        assert_eq!((r.items, r.skipped, r.closed), (0, 5, 0), "{r:?}");
+        assert_eq!(statuses(&s), [Open, Done, InProgress, Done, Done]);
+
+        // The same title checked in another file is not that file's item.
+        let r = s
+            .import_entries("BACKLOG.md", &tasks("- [x] Alpha done\n"))
+            .unwrap();
+        assert_eq!((r.items, r.skipped, r.closed), (0, 1, 0), "{r:?}");
+        assert_eq!(status(&s, 1), Open);
     }
 
     #[test]

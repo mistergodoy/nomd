@@ -398,7 +398,8 @@ enum Command {
     /// The file name decides what each file becomes:
     /// CLAUDE/AGENTS/rules → `always` rules, one per list item or paragraph;
     /// TODO/backlog/roadmap, debt, bug → one item per list line (`[x]` or a
-    /// "done" section closes it; nesting makes subtasks);
+    /// "done" section closes it, unless it has open work under it; nesting
+    /// makes subtasks);
     /// decision/adr → one decision per section;
     /// HANDOFF/progress/status → a past session's handoff (a "next step"
     /// section becomes its next step);
@@ -408,7 +409,8 @@ enum Command {
     ///
     /// Checkboxes become tasks in any file. Everything gets the `imported`
     /// topic and a reference to its file; importing again does not
-    /// duplicate (same kind and title, same rule text). In a directory only
+    /// duplicate (same kind and title, same rule text), and closes what the
+    /// file checks and an earlier import left open. In a directory only
     /// its own *.md files are read, without README, CHANGELOG, LICENSE and
     /// CONTRIBUTING. The markdown files are never changed.
     ImportMd {

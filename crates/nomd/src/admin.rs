@@ -350,9 +350,19 @@ pub fn import_md(store: &mut Store, paths: &[PathBuf], apply: bool) -> Result<()
             let r = store.import_entries(&source, &entries)?;
             let brief = if r.brief { ", the brief" } else { "" };
             println!(
-                "  imported: {} item(s), {} rule(s), {} handoff(s){brief}; {} already there",
-                r.items, r.rules, r.handoffs, r.skipped
+                "  imported: {} item(s), {} rule(s), {} handoff(s){brief}; {} already there; \
+                 {} closed as checked",
+                r.items, r.rules, r.handoffs, r.skipped, r.closed
             );
+            if !r.left_open.is_empty() {
+                println!(
+                    "  checked but left open (work closes after what it waits on; import \
+                     again once that is closed):"
+                );
+                for l in &r.left_open {
+                    println!("    #{} {}: {}", l.id, l.title, l.waits_on);
+                }
+            }
         }
     }
     if !apply {
