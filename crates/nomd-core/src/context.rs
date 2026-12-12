@@ -73,8 +73,11 @@
 //! | priority | +(4 − P) × `PRIORITY_STEP` |
 //! | `in_progress` | +`IN_PROGRESS` |
 //!
-//! An item enters at `THRESHOLD`. Closed tasks, debts and bugs and
-//! archived items only enter when cited. A text match counts only if its
+//! An item enters at `THRESHOLD`. Closed tasks, debts and bugs, and
+//! discarded and archived items, only enter when cited; the full-text
+//! search leaves them out before it ranks (#249), so they neither take the
+//! `TEXT_CANDIDATES` places nor set the best BM25 score (closed work never
+//! leaves the index). A text match counts only if its
 //! ratio is at least `TEXT_MIN_RATIO` **and** the item has at least two
 //! of the prompt's terms (or the only one), or a matching term is written
 //! in its title as a name (two capitals, or a letter next to a digit:
@@ -143,7 +146,8 @@
 //! confirmation. Candidates: linked either way (`CITED`, never judged),
 //! sharing a file reference (`CLAIM_SAME_FILE`) or a topic
 //! (`CLAIM_SAME_TOPIC` each), and the full-text match of the item's title
-//! and start of body, among decisions and notes only, as for a prompt.
+//! and start of body, among decisions and notes only, neither discarded nor
+//! archived, as for a prompt.
 //! Those reaching `THRESHOLD` and not given to the session in this epoch
 //! (in full or as a title) go, but the linked ones, to the relevance judge
 //! as "Work on #N: title. body"; what it does not keep stays out, and if it
@@ -308,7 +312,7 @@ const PATH_CHANGED: f64 = 4.0;
 const TRIGGER: f64 = 8.0;
 const TEXT: f64 = 5.0;
 /// A text match counts only if its BM25 score is at least this fraction of
-/// the best one.
+/// the best one among the items that may enter (#249).
 const TEXT_MIN_RATIO: f64 = 0.25;
 const BLOCKER: f64 = 6.0;
 const PARENT: f64 = 4.0;
@@ -1920,13 +1924,16 @@ impl Store {
             }
         }
         if let Some(q) = any_of(&terms) {
-            let mut stmt = conn.prepare(
+            // Only what may enter uncited (#249): a cited item enters by its
+            // citation, and the rest would take the candidates' places and
+            // set the best score the ratios are measured against.
+            let mut stmt = conn.prepare(&format!(
                 "SELECT i.id, bm25(items_fts, 10.0, 1.0), i.search_title, coalesce(i.search_body, ''),
                         i.title
                    FROM items_fts JOIN items i ON i.id = items_fts.rowid
-                  WHERE items_fts MATCH ?1
-                  ORDER BY 2, i.id LIMIT ?2",
-            )?;
+                  WHERE items_fts MATCH ?1 AND {UNCITED_SQL}
+                  ORDER BY 2, i.id LIMIT ?2"
+            ))?;
             let hits = stmt
                 .query_map(params![q, TEXT_CANDIDATES as i64], |r| {
                     Ok((
@@ -1942,17 +1949,14 @@ impl Store {
             }
         }
 
-        // Closed work only when cited; archived only when cited.
+        // Closed work, discarded and archived only when cited (a path also
+        // finds them).
         let mut items: HashMap<i64, Item> = HashMap::new();
         scores.retain(|&id, _| {
             let Ok(item) = self.get_item(id) else {
                 return false;
             };
-            let keep = cited.contains(&id)
-                || !(item.archived
-                    || item.status == Status::Discarded
-                    || (item.status.is_closed()
-                        && matches!(item.kind, Kind::Task | Kind::Debt | Kind::Bug)));
+            let keep = cited.contains(&id) || enters_uncited(&item);
             if keep {
                 items.insert(id, item);
             }
@@ -2299,15 +2303,17 @@ impl Store {
         );
         let terms = terms(&about, MAX_TERMS);
         if let Some(q) = any_of(&terms) {
-            // Among decisions and notes only, the item itself left out: it
-            // would be the best hit and squeeze every ratio.
-            let mut stmt = conn.prepare(
+            // Among decisions and notes that may enter only, the item
+            // itself left out: either would be the best hit and squeeze
+            // every ratio (#249).
+            let mut stmt = conn.prepare(&format!(
                 "SELECT i.id, bm25(items_fts, 10.0, 1.0), i.search_title, coalesce(i.search_body, ''),
                         i.title
                    FROM items_fts JOIN items i ON i.id = items_fts.rowid
                   WHERE items_fts MATCH ?1 AND i.id <> ?3 AND i.kind IN ('decision', 'note')
-                  ORDER BY 2, i.id LIMIT ?2",
-            )?;
+                    AND {UNCITED_SQL}
+                  ORDER BY 2, i.id LIMIT ?2"
+            ))?;
             let hits = stmt
                 .query_map(params![q, TEXT_CANDIDATES as i64, id], |r| {
                     Ok((
@@ -2336,8 +2342,7 @@ impl Store {
                 continue;
             };
             if !matches!(i.kind, Kind::Decision | Kind::Note)
-                || i.archived
-                || i.status == Status::Discarded
+                || !enters_uncited(&i)
                 || b.already(Target::Item(other), Some(&i.updated_at))?
                 || b.listed(Target::Item(other))?
             {
@@ -2509,6 +2514,23 @@ fn path_score(value: &str, prompt_paths: &[String], changed: &[String]) -> Optio
     }
 }
 
+/// Whether an item may enter a context without a citation: not archived,
+/// not discarded, and not done work (a task, debt or bug). [`UNCITED_SQL`]
+/// says the same in SQL.
+fn enters_uncited(item: &Item) -> bool {
+    !(item.archived
+        || item.status == Status::Discarded
+        || (item.status == Status::Done && item.kind.is_work()))
+}
+
+/// [`enters_uncited`] as a condition on `items i`, for the full-text
+/// queries (#249): what cannot enter is left out before the ranking, so it
+/// neither takes the `TEXT_CANDIDATES` places nor sets the best score that
+/// `TEXT_MIN_RATIO` is measured against. Closed work never leaves the
+/// index and only grows.
+const UNCITED_SQL: &str = "NOT i.archived AND i.status <> 'discarded'
+                    AND NOT (i.status = 'done' AND i.kind IN ('task', 'debt', 'bug'))";
+
 /// One full-text hit: id, BM25 score (higher is better), its normalized
 /// text and the terms its title writes as names ([`name_terms`]).
 type Hit = (i64, f64, String, Vec<String>);
@@ -2567,5 +2589,74 @@ mod tests {
     fn char_ratio() {
         assert_eq!(CharRatio(3.0).tokens("abcd"), 2);
         assert_eq!(CharRatio(3.0).tokens("ção"), 1);
+    }
+
+    #[test]
+    fn uncited_sql_says_what_enters_uncited_says() {
+        let mut s = Store::open_in_memory(crate::Actor {
+            session_id: None,
+            agent: None,
+            branch: Some("main".into()),
+            worktree: None,
+        })
+        .unwrap();
+        let kinds = [
+            Kind::Task,
+            Kind::Debt,
+            Kind::Bug,
+            Kind::Decision,
+            Kind::Note,
+        ];
+        let statuses = [
+            Status::Open,
+            Status::InProgress,
+            Status::Blocked,
+            Status::Done,
+            Status::Discarded,
+        ];
+        // Every combination the schema's CHECKs allow, the ones the state
+        // triggers refuse too (a done decision, say): they step aside while
+        // a branch discard restores.
+        s.connection()
+            .execute("INSERT INTO meta(key, value) VALUES ('restoring', '1')", [])
+            .unwrap();
+        let mut ids = Vec::new();
+        for kind in kinds {
+            for status in statuses {
+                for archived in [false, true] {
+                    if archived && !status.is_closed() {
+                        continue; // the schema refuses it
+                    }
+                    let id = s.create_item(crate::NewItem::new(kind, "an item")).unwrap();
+                    s.connection()
+                        .execute(
+                            "UPDATE items SET status = ?2, archived = ?3,
+                                    blocked_reason = iif(?2 = 'blocked', 'outside', NULL),
+                                    closed_at = iif(?2 IN ('done', 'discarded'), updated_at, NULL)
+                              WHERE id = ?1",
+                            params![id, status.as_str(), archived],
+                        )
+                        .unwrap();
+                    ids.push(id);
+                }
+            }
+        }
+        let mut stmt = s
+            .connection()
+            .prepare(&format!("SELECT i.id FROM items i WHERE {UNCITED_SQL}"))
+            .unwrap();
+        let by_sql: BTreeSet<i64> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let by_rust: BTreeSet<i64> = ids
+            .into_iter()
+            .filter(|&id| enters_uncited(&s.get_item(id).unwrap()))
+            .collect();
+        assert_eq!(by_sql, by_rust);
+        // Work neither done nor discarded, decisions and notes not
+        // discarded; none archived.
+        assert_eq!(by_rust.len(), 3 * 3 + 2 * 4);
     }
 }

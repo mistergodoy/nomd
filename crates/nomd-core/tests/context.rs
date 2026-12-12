@@ -534,6 +534,117 @@ fn one_name_in_the_title_is_enough() {
     assert!(!t.contains("README"), "name only in the body: {t}");
 }
 
+/// Items the search should not weigh against the ones it ranks: enough of
+/// them that the terms of the tests below are rare (BM25 needs it).
+fn filler(s: &mut Store) {
+    for title in [
+        "Write the README",
+        "Pick a license",
+        "Release notes for the first version",
+        "Colors of the web page",
+        "Time zone of the start line",
+    ] {
+        item(s, Kind::Task, title, None, &[]);
+    }
+}
+
+#[test]
+fn closed_work_does_not_set_the_bar_of_the_text_match() {
+    // #249: what cannot enter uncited is left out of the search before the
+    // ranking: it neither takes the candidates' places nor sets the best
+    // score the ratios are measured against.
+    let ask = "the upload retry backoff queue";
+    for close in [
+        |s: &mut Store, id| done(s, id).unwrap(),
+        |s: &mut Store, id| s.set_status(id, Status::Discarded, None).unwrap(),
+        |s: &mut Store, id| {
+            done(s, id).unwrap();
+            s.archive(id).unwrap()
+        },
+    ] {
+        let mut s = store();
+        filler(&mut s);
+        let bug = item(
+            &mut s,
+            Kind::Bug,
+            "Upload retry backoff queue fails",
+            None,
+            &[],
+        );
+        item(
+            &mut s,
+            Kind::Decision,
+            "Transfers resume where they stopped",
+            Some("An upload retry starts from the last chunk the server confirmed."),
+            &[],
+        );
+        // No session yet: nothing is recorded as given.
+        let t = prompt(&s, ask);
+        assert!(t.contains("backoff queue fails"), "{t}");
+        assert!(!t.contains("Transfers resume"), "far below the bug: {t}");
+
+        close(&mut s, bug);
+        s.ensure_session().unwrap();
+        let t = prompt(&s, ask);
+        assert!(!t.contains("backoff queue fails"), "{t}");
+        assert!(
+            t.contains("Transfers resume"),
+            "the best that can enter: {t}"
+        );
+    }
+}
+
+#[test]
+fn a_discarded_or_archived_decision_does_not_set_the_bar_of_a_claim() {
+    // #249, the claim's side: among decisions and notes, the discarded and
+    // archived ones are left out of the search before the ranking.
+    for drop in [
+        |s: &mut Store, id| s.set_status(id, Status::Discarded, None).unwrap(),
+        |s: &mut Store, id| {
+            s.set_status(id, Status::Discarded, None).unwrap();
+            s.archive(id).unwrap()
+        },
+    ] {
+        let mut s = store();
+        filler(&mut s);
+        let task = item(
+            &mut s,
+            Kind::Task,
+            "Upload retry backoff queue",
+            Some("Retries wait longer each time."),
+            &[],
+        );
+        let old = item(
+            &mut s,
+            Kind::Decision,
+            "Upload retry backoff queue in memory",
+            Some("Retries wait longer each time, in a queue kept in memory."),
+            &[],
+        );
+        let note = item(
+            &mut s,
+            Kind::Note,
+            "Transfers resume where they stopped",
+            Some("An upload retry starts from the last chunk the server confirmed."),
+            &[],
+        );
+        let t = s.context_claim(task, &DEFAULT_COUNTER, None).unwrap().text;
+        assert!(t.contains(&format!("#{old} ")), "{t}");
+        assert!(
+            !t.contains(&format!("#{note} ")),
+            "far below the decision: {t}"
+        );
+
+        drop(&mut s, old);
+        let t = s.context_claim(task, &DEFAULT_COUNTER, None).unwrap().text;
+        assert!(!t.contains(&format!("#{old} ")), "{t}");
+        assert!(
+            t.contains(&format!("#{note} ")),
+            "the best that can enter: {t}"
+        );
+    }
+}
+
 #[test]
 fn without_a_session_nothing_is_recorded() {
     let mut s = store();
