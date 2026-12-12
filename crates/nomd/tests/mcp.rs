@@ -685,6 +685,34 @@ fn todo_does_not_repeat_the_start_context() {
     assert_eq!(pulled, 0);
 }
 
+/// `todo` in a session whose start did not give the brief (#244, #257):
+/// opened as the message hook opens one, with Claude Code's id but no
+/// start context recorded. The brief comes whole.
+#[test]
+fn todo_brings_the_brief_the_start_did_not_give() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let mut s = Store::open(&db, Actor::default()).unwrap();
+    s.set_brief("A parser for config files. Rust.").unwrap();
+    s.start_session(Some("cc-new")).unwrap();
+    drop(s);
+
+    let mut c = Client::spawn_as(&db, Some("cc-new"));
+    c.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "nomd-test", "version": "0"}
+        }),
+    );
+    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let todo = c.ok("todo", json!({}));
+    assert!(todo.contains("A parser for config files"), "{todo}");
+    assert!(!todo.contains("given at the start"), "{todo}");
+    c.close();
+}
+
 #[test]
 fn server_started_by_claude_code_joins_that_session() {
     let dir = tempfile::tempdir().unwrap();

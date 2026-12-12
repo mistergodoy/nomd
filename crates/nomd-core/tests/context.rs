@@ -1,6 +1,6 @@
 use nomd_core::context::{
     CharRatio, DEFAULT_COUNTER, GUIDE, PROMPT_BUDGET, RelevanceAsk, RelevanceJudge, START_BUDGET,
-    TokenCounter,
+    START_CHARS, TokenCounter, utf16_len,
 };
 use nomd_core::{Actor, ItemPatch, Kind, LinkKind, NewItem, RefKind, Status, Store};
 
@@ -1141,7 +1141,8 @@ fn always_rules_and_the_brief_go_in_whole_past_the_budget() {
     let mut s = store();
     s.set_brief(&"The project brief, long enough to cost. ".repeat(40))
         .unwrap();
-    let long = "Words of a standing instruction that the owner wants in every session. ".repeat(20);
+    // Past the token budget, under Claude Code's limit (#244).
+    let long = "Words of a standing instruction that the owner wants in every session. ".repeat(7);
     let mut rules = Vec::new();
     for n in 0..8 {
         rules.push(
@@ -1161,10 +1162,127 @@ fn always_rules_and_the_brief_go_in_whole_past_the_budget() {
         DEFAULT_COUNTER.tokens(&t) > START_BUDGET,
         "past the budget: {t}"
     );
+    assert!(utf16_len(&t) <= START_CHARS, "{t}");
     assert!(t.contains("The project brief"), "{t}");
     for n in 0..8 {
         assert!(t.contains(&format!("Rule {n}: ")), "rule {n} is cut: {t}");
     }
+    assert!(!t.contains("Left out whole"), "{t}");
+}
+
+/// The text of every injection of the actor's session, in order.
+fn recorded(s: &Store) -> String {
+    s.connection()
+        .query_row(
+            "SELECT coalesce(group_concat(text, ''), '')
+               FROM (SELECT text FROM injections WHERE session_id = ?1 ORDER BY id)",
+            [s.actor().session_id.unwrap()],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn the_start_stays_under_claude_codes_limit_and_leaves_out_whole_pieces() {
+    // #244: past 10,000 characters Claude Code gives the agent a file path
+    // and the first 2,000. The start stays under it: what was recorded and
+    // does not fit is left out whole, named, and not counted as given.
+    let mut s = store();
+    s.set_brief(&"The project brief, long enough to cost. ".repeat(40))
+        .unwrap();
+    let long = "Words of a standing instruction that the owner wants in every session. ".repeat(20);
+    let mut rules = Vec::new();
+    for n in 0..8 {
+        rules.push(
+            s.create_rule("project", &format!("Rule {n}: {long}"), true)
+                .unwrap(),
+        );
+    }
+    for n in 0..20 {
+        with_priority(&mut s, &format!("Urgent with a rather long title {n}"), 1);
+    }
+    s.start_session(Some("old")).unwrap();
+    let old = s.actor().session_id.unwrap();
+    // Longer than a rule: it cannot fit where the last rule did not.
+    let summary = "Did a long piece of work on the parser. ".repeat(50);
+    s.record_session(&summary, "write the hooks").unwrap();
+    s.end_session(None).unwrap();
+
+    s.start_session(Some("new")).unwrap();
+    let t = s
+        .context_start(START_BUDGET, &DEFAULT_COUNTER)
+        .unwrap()
+        .text;
+    assert!(utf16_len(&t) <= START_CHARS, "{} characters", utf16_len(&t));
+    assert!(t.contains("The project brief"), "{t}");
+    assert!(s.brief_given().unwrap());
+    // Each rule whole, or left out and named.
+    let (inside, outside): (Vec<_>, Vec<_>) = rules
+        .iter()
+        .enumerate()
+        .partition(|(n, _)| t.contains(&format!("Rule {n}: {}", long.trim())));
+    assert!(!inside.is_empty() && !outside.is_empty(), "{t}");
+    for (n, _) in &outside {
+        assert!(!t.contains(&format!("Rule {n}: ")), "rule {n} is cut: {t}");
+    }
+    let named: Vec<String> = outside.iter().map(|(_, id)| format!("R{id}")).collect();
+    assert!(
+        t.contains(&format!(
+            "- always rules {}: list_rules has them",
+            named.join(", ")
+        )),
+        "{t}"
+    );
+    // The handoff comes after the rules: left out too, for todo.
+    assert!(!t.contains("write the hooks"), "{t}");
+    assert!(
+        t.contains(&format!(
+            "- pending handoffs of session(s) {old}: call todo for them"
+        )),
+        "{t}"
+    );
+    assert!(!s.handoff_given(old).unwrap());
+    // The title lines gave way first, and the cut is said.
+    assert!(t.contains("did not fit the budget: call todo"), "{t}");
+    // What is recorded is what went in, and only that.
+    assert_eq!(recorded(&s), t);
+    let given: i64 = s
+        .connection()
+        .query_row(
+            "SELECT count(*) FROM injections WHERE target_type = 'rule' AND title_only = 0",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(given as usize, inside.len());
+
+    // The user's next message brings a rule the start left out.
+    let (n, _) = outside[0];
+    let p = prompt(&s, "go on");
+    assert!(p.contains(&format!("Rule {n}: ")), "{p}");
+}
+
+#[test]
+fn a_brief_the_start_left_out_is_not_given() {
+    // #244: with little room, even the brief is left out whole, and `todo`
+    // then brings it (`brief_given`).
+    let mut s = store();
+    s.set_brief(&"The project brief, long enough to cost. ".repeat(40))
+        .unwrap();
+    s.start_session(Some("a")).unwrap();
+    let chars = utf16_len(GUIDE) + 2000;
+    let t = s
+        .context_start_within(false, START_BUDGET, chars, &DEFAULT_COUNTER)
+        .unwrap()
+        .text;
+    assert!(utf16_len(&t) <= chars, "{t}");
+    assert!(!t.contains("The project brief"), "{t}");
+    assert!(t.contains("- the project brief: call todo for it"), "{t}");
+    assert!(!s.brief_given().unwrap());
+    // After a compaction the start has its room again.
+    s.reset_context().unwrap();
+    s.context_start(START_BUDGET, &DEFAULT_COUNTER).unwrap();
+    assert!(s.brief_given().unwrap());
 }
 
 #[test]

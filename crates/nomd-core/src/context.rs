@@ -44,7 +44,19 @@
 //! brings only the rules and handoffs not given yet: the conversation
 //! still has the rest.
 //! The MCP tool `todo` does not send again what this put in the
-//! conversation (`Store::start_context_given`, `Store::handoff_given`).
+//! conversation (`Store::brief_given`, `Store::handoff_given`).
+//!
+//! Claude Code passes a hook's text on whole up to 10,000 characters;
+//! past that the agent gets a file path and the first 2,000 characters,
+//! and is not asked to read the file (#127). So the start stays under
+//! `START_CHARS` ([`utf16_len`]), the start hook's notes included (#244).
+//! The title lines come last and give way first. A recorded piece that
+//! still does not fit (a pending handoff, an `always` rule, even the
+//! brief) is left out whole, never cut: it is not recorded, so nothing
+//! counts it as given, and the closing lines, which always fit in the room
+//! kept for them (`START_TAIL_CHARS`), name it and where it is: `todo`
+//! brings the brief and the handoffs this conversation was not given, and
+//! the next message brings the `always` rules it was not given.
 //!
 //! # Each prompt (`Store::context_prompt`, `PROMPT_BUDGET`)
 //!
@@ -264,6 +276,26 @@ pub const DEFAULT_COUNTER: CharRatio = CharRatio(2.2);
 /// shows them: checked when they are written, never cut when read (#172).
 pub const START_BUDGET: usize = 3500;
 pub const PROMPT_BUDGET: usize = 2000;
+/// Claude Code passes a hook's `additionalContext` on whole up to 10,000
+/// characters; past that it saves the text to a file and gives the agent
+/// the path and the first 2,000 characters, without asking it to read the
+/// rest (#127, #244). The start of a session stays under this many
+/// characters ([`utf16_len`]), the start hook's `nomd verify` notes
+/// included, with room to spare: Portuguese text, about 2% of it
+/// accented, stays under 10,000 even counted in UTF-8 bytes.
+pub const START_CHARS: usize = 9_500;
+/// Room kept under the start's characters, while what was recorded is
+/// placed, for the closing lines (what was left out and where it is,
+/// always said): the most they take (#244).
+const START_TAIL_CHARS: usize = 700;
+/// Ids the start names per kind of what it left out, at most.
+const LEFT_OUT_IDS: usize = 8;
+
+/// A text's length as Claude Code measures it: JavaScript's, in UTF-16
+/// units (a character outside the BMP counts two).
+pub fn utf16_len(text: &str) -> usize {
+    text.encode_utf16().count()
+}
 
 // Scores (tuned in Phase 6 from the injection metrics).
 const CITED: f64 = 100.0;
@@ -519,6 +551,10 @@ struct Builder<'a> {
     seen_event: i64,
     budget: usize,
     used: usize,
+    /// The text's length cap, in [`utf16_len`] (the start's, #244; no cap
+    /// elsewhere), and its length so far, the preamble included.
+    chars_max: usize,
+    chars: usize,
     /// Opens the text ([`Builder::finish`]); counted from the start (#154).
     preamble: &'static str,
     out: String,
@@ -588,6 +624,12 @@ impl<'a> Builder<'a> {
                 0
             } else {
                 counter.tokens(&format!("{preamble}\n"))
+            },
+            chars_max: usize::MAX,
+            chars: if preamble.is_empty() {
+                0
+            } else {
+                utf16_len(preamble) + 1
             },
             preamble,
             out: String::new(),
@@ -727,7 +769,8 @@ impl<'a> Builder<'a> {
             .map(|s| format!("## {s}\n"))
             .unwrap_or_default();
         let cost = self.counter.tokens(&header) + self.counter.tokens(text);
-        if self.used + cost > self.budget {
+        let chars = utf16_len(&header) + utf16_len(text) + usize::from(!text.ends_with('\n'));
+        if self.used + cost > self.budget || self.chars + chars > self.chars_max {
             return false;
         }
         if self.section.take().is_some() {
@@ -761,6 +804,7 @@ impl<'a> Builder<'a> {
         title_only: bool,
     ) {
         self.out.push_str(&text);
+        self.chars += utf16_len(&text);
         self.records.push(Record {
             target,
             piece,
@@ -1133,6 +1177,91 @@ fn wildcard(p: &[char], t: &[char]) -> bool {
 /// (`None` for a line about several, as the one of what waits on another).
 type TitleLine = (Option<Target>, String);
 
+/// What the start of a session left out, whole, to stay under Claude
+/// Code's limit (#244), for its closing lines.
+#[derive(Default)]
+struct LeftOut {
+    /// Lines of the start's own (the time, what is due, the markdown files).
+    lines: Vec<&'static str>,
+    brief: bool,
+    rules: Vec<i64>,
+    handoffs: Vec<i64>,
+    /// Lines of other open sessions.
+    sessions: usize,
+}
+
+impl LeftOut {
+    /// The closing lines: what was left out and where it is, then how many
+    /// title lines did not fit (`titles`). `None` when nothing was.
+    fn note(&self, titles: usize) -> Option<String> {
+        let mut whole = Vec::new();
+        if !self.lines.is_empty() {
+            whole.push(format!("- the line of {}", self.lines.join(", ")));
+        }
+        if self.brief {
+            whole.push("- the project brief: call todo for it".to_owned());
+        }
+        if !self.rules.is_empty() {
+            whole.push(format!(
+                "- always rules {}: list_rules has them, and the user's next message brings them",
+                id_list("R", &self.rules)
+            ));
+        }
+        if !self.handoffs.is_empty() {
+            whole.push(format!(
+                "- pending handoffs of session(s) {}: call todo for them",
+                id_list("", &self.handoffs)
+            ));
+        }
+        if self.sessions > 0 {
+            whole.push(format!(
+                "- {} other open session(s): todo lists them",
+                self.sessions
+            ));
+        }
+        let mut out = String::new();
+        if !whole.is_empty() {
+            out.push_str(
+                "Left out whole, to keep this text under the 10,000 characters Claude Code \
+                 passes on in full:\n",
+            );
+            for line in whole {
+                out.push_str(&line);
+                out.push('\n');
+            }
+        }
+        if titles > 0 {
+            let _ = writeln!(
+                out,
+                "{titles} more item(s) did not fit the budget: call todo to list them"
+            );
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    /// The most the closing lines take, heading included, once what was
+    /// recorded has been placed: only how many titles do not fit is not
+    /// known yet.
+    fn room(&self) -> usize {
+        utf16_len("## left out\n") + self.note(usize::MAX).map_or(0, |n| utf16_len(&n))
+    }
+}
+
+/// `R3, R5, R8` (with `prefix` `R`): the first `LEFT_OUT_IDS`, then how
+/// many more.
+fn id_list(prefix: &str, ids: &[i64]) -> String {
+    let mut out = ids
+        .iter()
+        .take(LEFT_OUT_IDS)
+        .map(|id| format!("{prefix}{id}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if ids.len() > LEFT_OUT_IDS {
+        let _ = write!(out, " and {} more", ids.len() - LEFT_OUT_IDS);
+    }
+    out
+}
+
 /// Item line plus its whole body, or `Err` with the title line alone when
 /// the body is longer than `BODY_MAX_CHARS` (#174). A decision or a note
 /// says when it was recorded (#119): the agent can tell an old one from a
@@ -1166,22 +1295,23 @@ fn item_block(i: &Item) -> std::result::Result<String, String> {
 }
 
 impl Store {
-    /// Whether the actor's session got the start context (the brief
-    /// included) in its current epoch: a session opened by the SessionStart
-    /// hook (it has Claude Code's id), which injects it at every epoch's
-    /// start (startup, resume, clear, compaction). `todo` leaves out what
-    /// the conversation already has.
-    pub fn start_context_given(&self) -> Result<bool> {
+    /// Whether this conversation got the project brief in its current
+    /// epoch: the start context put it there, recorded as its `project`
+    /// piece. Decided by what was delivered, not by the session having
+    /// been opened by the SessionStart hook (#244, #257): a start that
+    /// left the brief out to stay under Claude Code's limit, or that never
+    /// ran, did not give it, and `todo` brings it. A subagent's
+    /// conversation starts without it.
+    pub fn brief_given(&self) -> Result<bool> {
         let Some(id) = self.actor().session_id else {
             return Ok(false);
         };
-        // A subagent's conversation starts without it: no hook starts one.
-        if self.actor().agent.is_some() {
-            return Ok(false);
-        }
         Ok(self.connection().query_row(
-            "SELECT EXISTS (SELECT 1 FROM sessions WHERE id = ?1 AND external_id IS NOT NULL)",
-            [id],
+            "SELECT EXISTS (SELECT 1 FROM injections
+                             WHERE session_id = ?1 AND target_type = 'text' AND piece = 'project'
+                               AND title_only = 0 AND agent IS ?2
+                               AND epoch = (SELECT context_epoch FROM sessions WHERE id = ?1))",
+            params![id, self.actor().agent],
             |r| r.get(0),
         )?)
     }
@@ -1528,9 +1658,10 @@ impl Store {
         ))
     }
 
-    /// Context for the start of a session (SessionStart hook).
+    /// Context for the start of a session (SessionStart hook), within
+    /// `START_CHARS`.
     pub fn context_start(&self, budget: usize, counter: &dyn TokenCounter) -> Result<Context> {
-        self.start_context(true, budget, counter)
+        self.start_context(true, budget, START_CHARS, counter)
     }
 
     /// Context for a session that starts again in the same epoch (a
@@ -1539,13 +1670,27 @@ impl Store {
     /// the guide, the brief, the open sessions or the to-do lines. Empty
     /// when nothing is new.
     pub fn context_resume(&self, budget: usize, counter: &dyn TokenCounter) -> Result<Context> {
-        self.start_context(false, budget, counter)
+        self.start_context(false, budget, START_CHARS, counter)
+    }
+
+    /// [`Store::context_start`], or with `resume` [`Store::context_resume`],
+    /// within `chars` characters ([`utf16_len`]) instead of `START_CHARS`:
+    /// the start hook keeps room for its own notes (#244).
+    pub fn context_start_within(
+        &self,
+        resume: bool,
+        budget: usize,
+        chars: usize,
+        counter: &dyn TokenCounter,
+    ) -> Result<Context> {
+        self.start_context(!resume, budget, chars, counter)
     }
 
     fn start_context(
         &self,
         full: bool,
         budget: usize,
+        chars: usize,
         counter: &dyn TokenCounter,
     ) -> Result<Context> {
         let mark = self.event_mark()?;
@@ -1565,39 +1710,51 @@ impl Store {
         };
         // What comes before the titles was recorded, and what is recorded
         // is read whole (#172): the brief and the pending handoffs were held
-        // to the budget when written, the rest is short.
+        // to the budget when written, the rest is short. Only Claude Code's
+        // limit holds it (#244): a piece past it is left out whole, never
+        // cut, and not recorded, so nothing counts it as given; the closing
+        // lines name it and where it is. The title lines come after it all:
+        // they give way first.
         b.budget = usize::MAX;
+        b.chars_max = chars.saturating_sub(START_TAIL_CHARS);
+        let mut left = LeftOut::default();
 
         // The time, first: the handoffs and items below are dated in UTC.
         if full {
-            b.push_text(&self.now_line()?, "now");
+            if !b.push_text(&self.now_line()?, "now") {
+                left.lines.push("the current time");
+            }
             // Then what is overdue or due soon (#122), one line.
             let due = render::due_line(&self.due_soon(DUE_WINDOW_DAYS)?);
-            if !due.is_empty() {
-                b.push_text(&due, "due");
+            if !due.is_empty() && !b.push_text(&due, "due") {
+                left.lines.push("what is due soon");
             }
             // Markdown files archived for conversion still waiting (#133).
-            if let Some(md) = self.md_pending_line()? {
-                b.push_text(&md, "md");
+            if let Some(md) = self.md_pending_line()?
+                && !b.push_text(&md, "md")
+            {
+                left.lines.push("the markdown files to convert");
             }
         }
 
         // Not recorded: it is the same every session (like the guide).
         if full && let Some(brief) = self.brief()? {
             b.section("project");
-            b.push_text(&brief, "project");
+            left.brief = !b.push_text(&brief, "project");
         }
 
         b.section("rules");
         for r in self.list_rules(false)?.into_iter().filter(|r| r.always) {
             let t = Target::Rule(r.id);
-            if !b.already(t, Some(&r.updated_at))? {
-                b.push(
+            if !b.already(t, Some(&r.updated_at))?
+                && !b.push(
                     &render::rule_line(&r),
                     t,
                     ALWAYS_RULE,
                     &BTreeSet::from([Signal::AlwaysRule]),
-                );
+                )
+            {
+                left.rules.push(r.id);
             }
         }
 
@@ -1609,12 +1766,14 @@ impl Store {
             if b.already(t, None)? {
                 continue;
             }
-            b.push(
+            if !b.push(
                 &render::handoff_aged(&s, Some(&self.age(&s.started_at)?)),
                 t,
                 ALWAYS_RULE,
                 &BTreeSet::from([Signal::Handoff]),
-            );
+            ) {
+                left.handoffs.push(s.id);
+            }
         }
 
         // Sessions running in parallel (or dead before SessionEnd): one
@@ -1623,46 +1782,46 @@ impl Store {
             b.section("other open sessions");
             for s in self.open_sessions()? {
                 let d = self.draft(s.id)?;
-                b.push_text(&render::open_session(&s, &d), "open session");
+                if !b.push_text(&render::open_session(&s, &d), "open session") {
+                    left.sessions += 1;
+                }
             }
-        }
-
-        if !full {
-            return b.finish(false);
         }
 
         // Work in progress, waiting and to do: one title line each (#92).
         // The agent calls show for an item it needs; a message about one
         // still brings its body. Recorded as `title_only`. Their room
         // is what the budget has left, and at least `START_TITLES_MAX`
-        // percent of it.
-        b.budget = budget.max(b.used + budget * START_TITLES_MAX / 100);
+        // percent of it, under Claude Code's limit less the room the
+        // closing lines take.
         let mut rest = 0;
-        for (heading, lines) in &titles {
-            b.section(heading.clone());
-            for (target, line) in lines {
-                let added = match target {
-                    Some(t) => b.push_title(line, *t),
-                    None => b.push_text(line, "waiting"),
-                };
-                if !added {
-                    rest += 1;
+        if full {
+            b.budget = budget.max(b.used + budget * START_TITLES_MAX / 100);
+            b.chars_max = chars.saturating_sub(left.room());
+            for (heading, lines) in &titles {
+                b.section(heading.clone());
+                for (target, line) in lines {
+                    let added = match target {
+                        Some(t) => b.push_title(line, *t),
+                        None => b.push_text(line, "waiting"),
+                    };
+                    if !added {
+                        rest += 1;
+                    }
                 }
             }
         }
-        if rest > 0 {
-            // Always said, even past the budget: otherwise nothing tells
-            // the agent that the lists are cut.
-            let note =
-                format!("{rest} more item(s) did not fit the budget: call todo to list them");
+
+        // Always said, past the budget, in the room kept for them:
+        // otherwise nothing tells the agent what is missing.
+        if let Some(note) = left.note(rest) {
             b.section("left out");
-            b.budget = b
-                .budget
-                .max(b.used + counter.tokens("## left out\n") + counter.tokens(&note));
+            b.budget = usize::MAX;
+            b.chars_max = chars;
             b.push_text(&note, "note");
         }
 
-        b.finish(true)
+        b.finish(full)
     }
 
     /// Context for one user message (UserPromptSubmit hook). `changed` are

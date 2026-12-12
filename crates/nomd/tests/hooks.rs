@@ -808,6 +808,44 @@ fn everything_a_hook_sends_is_recorded() {
     );
 }
 
+/// #244: Claude Code passes a hook's text on whole up to 10,000
+/// characters. The start stays under it, and what it left out is named
+/// and not recorded.
+#[test]
+fn the_start_stays_under_claude_codes_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    ok(d, &db, &["init"]);
+    let long = "Words of a standing instruction that the owner wants in every session. ".repeat(20);
+    for n in 0..10 {
+        ok(
+            d,
+            &db,
+            &["rule", "add", &format!("Rule {n}: {long}"), "--always"],
+        );
+    }
+    let cwd = d.to_str().unwrap();
+    let (_, last) = recorded_since(&db, 0);
+    let start = hook(
+        d,
+        &db,
+        "session-start",
+        json!({"session_id": "big", "cwd": cwd}),
+    );
+    let text = context(&start);
+    assert!(
+        text.encode_utf16().count() <= nomd_core::context::START_CHARS,
+        "{} characters",
+        text.encode_utf16().count()
+    );
+    assert!(text.contains("Rule 0: "), "{text}");
+    assert!(!text.contains("Rule 9: "), "{text}");
+    assert!(text.contains("list_rules has them"), "{text}");
+    let (recorded, _) = recorded_since(&db, last);
+    assert_eq!(recorded, text);
+}
+
 /// #165: a database migrated by a newer nomd. The message hook warns and
 /// lets the message through instead of blocking the conversation; the
 /// start says the same; the others stay quiet.

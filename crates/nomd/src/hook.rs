@@ -47,8 +47,10 @@
 //! Every event but `pre-tool-use` also updates the session's draft (last message, changed
 //! files, HEAD, transcript): what is left if it never records a handoff.
 //!
-//! Context goes out as `hookSpecificOutput.additionalContext`. Other
-//! failures exit 1: Claude Code shows them and carries on.
+//! Context goes out as `hookSpecificOutput.additionalContext`, which
+//! Claude Code passes on whole up to 10,000 characters: the start, the
+//! longest, stays under `START_CHARS` with its `nomd verify` notes (#244).
+//! Other failures exit 1: Claude Code shows them and carries on.
 //!
 //! Everything a hook sends the agent is recorded in `injections` first,
 //! so the session page shows exactly what reached it (#103): the context
@@ -62,7 +64,9 @@ use std::process::ExitCode;
 
 use anyhow::{Context as _, Result, bail};
 use clap::ValueEnum;
-use nomd_core::context::{COMMAND_BUDGET, DEFAULT_COUNTER, PROMPT_BUDGET, START_BUDGET};
+use nomd_core::context::{
+    COMMAND_BUDGET, DEFAULT_COUNTER, PROMPT_BUDGET, START_BUDGET, START_CHARS, utf16_len,
+};
 use nomd_core::draft::Activity;
 use nomd_core::verify::{Severity, VerifyOptions};
 use nomd_core::{Actor, Store, db, git, location};
@@ -300,20 +304,20 @@ fn handle(event: Event, db: Option<PathBuf>) -> Result<Option<String>> {
             // First: it closes dead sessions, whose drafts become handoffs
             // this start then shows.
             let notes = maintenance(&mut store, &cwd);
-            let mut text = if again {
-                store.context_resume(START_BUDGET, &DEFAULT_COUNTER)?.text
-            } else {
-                store.context_start(START_BUDGET, &DEFAULT_COUNTER)?.text
-            };
-            if !notes.is_empty() {
+            // The notes go after the context, in the same text, which
+            // must stay under Claude Code's limit (#244): the context gets
+            // what they leave.
+            let attention = attention(&notes);
+            let chars = START_CHARS.saturating_sub(utf16_len(&attention) + "nomd:\n".len());
+            let mut text = store
+                .context_start_within(again, START_BUDGET, chars, &DEFAULT_COUNTER)?
+                .text;
+            if !attention.is_empty() {
                 let mut more = String::new();
                 if text.is_empty() {
                     more.push_str("nomd:\n");
                 }
-                more.push_str("## needs attention (nomd verify)\n");
-                for n in notes {
-                    more.push_str(&format!("- {n}\n"));
-                }
+                more.push_str(&attention);
                 store.record_text("start", "verify", None, &more, &DEFAULT_COUNTER)?;
                 text.push_str(&more);
             }
@@ -473,6 +477,34 @@ const STOP_REASON: &str = "nomd: this session changed the project database or co
 its last handoff. Call the nomd tool record_session (what was done and the next step) before \
 finishing; without the tool, run `nomd handoff --summary \"...\" --next \"...\"`. Do not write \
 a handoff file.";
+
+/// The most characters ([`utf16_len`]) the start's notes take (#244): the
+/// rest of the start needs the room more.
+const ATTENTION_CHARS: usize = 1500;
+
+/// The start's "needs attention" section for the `nomd verify` notes,
+/// within `ATTENTION_CHARS`: the notes that fit, then how many did not.
+/// Empty without notes.
+fn attention(notes: &[String]) -> String {
+    if notes.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("## needs attention (nomd verify)\n");
+    // Room for the closing line.
+    let room = ATTENTION_CHARS - 80;
+    for (n, note) in notes.iter().enumerate() {
+        let line = format!("- {note}\n");
+        if utf16_len(&out) + utf16_len(&line) > room {
+            out.push_str(&format!(
+                "- and {} more: run nomd verify\n",
+                notes.len() - n
+            ));
+            break;
+        }
+        out.push_str(&line);
+    }
+    out
+}
 
 /// At session start: the daily backup, and a quick `verify --fix`. Returns
 /// what the agent should know (problems left, branches to ask about).
@@ -683,4 +715,27 @@ pub fn install(settings: &mut serde_json::Value, bash: bool) -> Result<usize> {
         }
     }
     Ok(added)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_start_notes_stay_within_their_room() {
+        assert_eq!(attention(&[]), "");
+        let few = attention(&["one".to_owned(), "two".to_owned()]);
+        assert_eq!(few, "## needs attention (nomd verify)\n- one\n- two\n");
+        // Many notes (#244): those that fit, then how many did not.
+        let notes: Vec<String> = (0..100)
+            .map(|n| format!("warning [branches]: branch number {n} was never merged"))
+            .collect();
+        let many = attention(&notes);
+        assert!(utf16_len(&many) <= ATTENTION_CHARS, "{many}");
+        assert!(
+            many.contains("- warning [branches]: branch number 0 "),
+            "{many}"
+        );
+        assert!(many.ends_with(" more: run nomd verify\n"), "{many}");
+    }
 }

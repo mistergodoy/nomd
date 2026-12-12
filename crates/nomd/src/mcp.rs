@@ -943,10 +943,11 @@ impl Nomd {
         self.with(false, |s| {
             let mut out = String::new();
             // What the start context already put in this conversation is
-            // not sent again: one line stands for it.
-            let started = s.start_context_given()?;
+            // not sent again: one line stands for it. What it left out, or
+            // a start that never came, is sent (#244).
+            let given = s.brief_given()?;
             if let Some(brief) = s.brief()? {
-                if started {
+                if given {
                     out.push_str("project: the brief given at the start of this session\n\n");
                 } else {
                     out.push_str("project:\n");
