@@ -12,7 +12,10 @@
 //! | anything else (memory, notes, context…) | notes: one per section |
 //!
 //! Checkboxes (`- [ ]`, `- [x]`) become tasks in any file, nested ones as
-//! subtasks. Every imported item is tagged `imported` and references its
+//! subtasks. A bullet wrapped onto the next lines, indented past its
+//! marker, is one text: one rule, or the title of one item. What a task
+//! has indented under it after a blank line (paragraphs, a code block) is
+//! its body. Every imported item is tagged `imported` and references its
 //! file. A section heading the file repeats (`## Context` in each ADR) is
 //! titled with the level-1 heading it falls under (`ADR-002: Use FTS5 >
 //! Context`).
@@ -127,9 +130,14 @@ fn heading(line: &str) -> Option<(usize, &str)> {
     (level > 0 && level <= 6 && t[level..].starts_with(' ')).then(|| (level, t[level..].trim()))
 }
 
+/// The bytes of whitespace `line` starts with.
+fn indentation(line: &str) -> usize {
+    line.len() - line.trim_start().len()
+}
+
 /// `- text`, `* text`, `+ text`, `1. text` → (indent, text).
 fn bullet(line: &str) -> Option<(usize, &str)> {
-    let indent = line.len() - line.trim_start().len();
+    let indent = indentation(line);
     let t = line.trim_start();
     if let Some(rest) = t
         .strip_prefix("- ")
@@ -191,38 +199,138 @@ fn clean_body(lines: &[&str]) -> Option<String> {
     (!body.is_empty()).then_some(body)
 }
 
+/// `lines` without the indentation they all have, as a body. Counted in
+/// characters, so a wide space (U+3000) is never cut in half.
+fn dedent(lines: &[&str]) -> Option<String> {
+    let cut = lines
+        .iter()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.chars().take_while(|c| c.is_whitespace()).count())
+        .min()?;
+    let lines: Vec<&str> = lines
+        .iter()
+        .map(|l| l.char_indices().nth(cut).map_or("", |(i, _)| &l[i..]))
+        .collect();
+    clean_body(&lines)
+}
+
+/// An item while its file is read: the text of its bullet, wrapped lines
+/// included, and the lines indented under it after a blank line (#277).
+struct Draft<'a> {
+    kind: Kind,
+    /// Where its marker starts.
+    indent: usize,
+    text: String,
+    under: Vec<&'a str>,
+    done: bool,
+    parent: Option<usize>,
+}
+
+impl<'a> Draft<'a> {
+    /// Its title, and as body the whole text when the title had to be
+    /// cut, followed by what is indented under it.
+    fn entry(self) -> Entry {
+        let (title, full) = title_and_body(&self.text);
+        let body = match (full, dedent(&self.under)) {
+            (Some(full), Some(under)) => Some(format!("{full}\n\n{under}")),
+            (full, under) => full.or(under),
+        };
+        Entry::Item {
+            kind: self.kind,
+            title,
+            body,
+            done: self.done,
+            parent: self.parent,
+        }
+    }
+
+    /// `line` is under it: a blank line before it, between two lines it
+    /// already has, separates them.
+    fn take(&mut self, line: &'a str, after_blank: bool) {
+        if after_blank && !self.under.is_empty() {
+            self.under.push("");
+        }
+        self.under.push(line);
+    }
+}
+
 /// Entries of one file. `stem` is the file name without extension, used as
 /// the title of text before the first heading. A byte order mark at the
 /// start of `text` is not part of it.
 pub fn parse(class: FileClass, stem: &str, text: &str) -> Vec<Entry> {
     let text = strip_bom(text);
-    let mut out = Vec::new();
     // Checkboxes are tasks everywhere; nesting by indentation.
-    let mut stack: Vec<(usize, usize)> = Vec::new(); // (indent, entry index)
-    let mut rest: Vec<&str> = Vec::new(); // lines that are not checkboxes
+    let mut items: Vec<Draft> = Vec::new();
+    let mut stack: Vec<(usize, usize)> = Vec::new(); // (indent, item index)
+    let mut rest: Vec<&str> = Vec::new(); // lines that are not items
     let mut section_done = false;
     let list_kind = match class {
         FileClass::List(k) => Some(k),
         _ => None,
     };
-    let mut in_fence = false;
+    // The item whose bullet the next line indented past its marker
+    // continues: none after a blank line (#277).
+    let mut wrapping: Option<usize> = None;
+    // Whether the items in `stack` still take the lines indented under
+    // them: not after a line that went to `rest`.
+    let mut nested = false;
+    let mut after_blank = false;
+    // Inside a code fence: the item it is indented under, if any.
+    let mut fence: Option<Option<usize>> = None;
 
     for line in text.lines() {
+        let deepest_under = |n: usize| {
+            stack
+                .iter()
+                .rev()
+                .find(|&&(i, _)| i < n)
+                .filter(|_| nested)
+                .map(|&(_, idx)| idx)
+        };
         if line.trim_start().starts_with("```") {
-            in_fence = !in_fence;
-            rest.push(line);
+            let owner = match fence.take() {
+                Some(owner) => owner,
+                None => {
+                    wrapping = None;
+                    let owner = deepest_under(indentation(line));
+                    nested &= owner.is_some();
+                    fence = Some(owner);
+                    owner
+                }
+            };
+            match owner {
+                Some(idx) => items[idx].take(line, after_blank),
+                None => rest.push(line),
+            }
+            after_blank = false;
             continue;
         }
-        if in_fence {
-            rest.push(line);
+        if let Some(owner) = fence {
+            match owner {
+                Some(idx) => items[idx].under.push(line),
+                None => rest.push(line),
+            }
             continue;
         }
         if let Some((_, h)) = heading(line) {
             section_done = is_done_heading(h);
             stack.clear();
+            wrapping = None;
+            after_blank = false;
             rest.push(line);
             continue;
         }
+        if line.trim().is_empty() {
+            wrapping = None;
+            after_blank = true;
+            // One is enough between what is left once the items took
+            // their lines.
+            if !rest.last().is_some_and(|l| l.trim().is_empty()) {
+                rest.push(line);
+            }
+            continue;
+        }
+        let blank_before = std::mem::take(&mut after_blank);
         let b = bullet(line);
         let check = b.and_then(|(indent, t)| checkbox(t).map(|(d, t)| (indent, d, t)));
         let as_item = match (check, b) {
@@ -235,25 +343,47 @@ pub fn parse(class: FileClass, stem: &str, text: &str) -> Vec<Entry> {
             _ => None,
         };
         let Some((indent, done, t, kind)) = as_item else {
-            rest.push(line);
+            let n = indentation(line);
+            if b.is_none()
+                && let Some(idx) = wrapping
+                && n > items[idx].indent
+            {
+                // The bullet wrapped onto this line.
+                items[idx].text.push(' ');
+                items[idx].text.push_str(line.trim());
+            } else if b.is_none()
+                && wrapping.is_none()
+                && let Some(idx) = deepest_under(n)
+            {
+                items[idx].take(line, blank_before);
+            } else {
+                wrapping = None;
+                nested = false;
+                rest.push(line);
+            }
             continue;
         };
         if t.is_empty() {
+            wrapping = None;
+            nested = false;
             continue;
         }
         while stack.last().is_some_and(|&(i, _)| i >= indent) {
             stack.pop();
         }
-        let (title, body) = title_and_body(t);
-        out.push(Entry::Item {
+        items.push(Draft {
             kind,
-            title,
-            body,
+            indent,
+            text: t.to_owned(),
+            under: Vec::new(),
             done: done || section_done,
             parent: stack.last().map(|&(_, idx)| idx),
         });
-        stack.push((indent, out.len() - 1));
+        stack.push((indent, items.len() - 1));
+        wrapping = Some(items.len() - 1);
+        nested = true;
     }
+    let mut out: Vec<Entry> = items.into_iter().map(Draft::entry).collect();
 
     match class {
         FileClass::List(_) => {}
@@ -282,22 +412,35 @@ pub fn parse(class: FileClass, stem: &str, text: &str) -> Vec<Entry> {
                 }
                 para.clear();
             };
+            // Where the marker of the bullet in `para` starts: the lines
+            // indented past it, up to a blank line, are its text (#277).
+            let mut bullet_at: Option<usize> = None;
             let mut fence = false;
             for line in rest {
-                if line.trim_start().starts_with("```") {
+                let marks_fence = line.trim_start().starts_with("```");
+                if marks_fence && !fence && bullet_at.take().is_some() {
+                    flush(&mut para, &mut out);
+                }
+                if marks_fence {
                     fence = !fence;
                 }
-                if fence || line.trim_start().starts_with("```") {
+                if fence || marks_fence {
                     para.push(line.trim());
                     continue;
                 }
                 if line.trim().is_empty() || heading(line).is_some() {
                     flush(&mut para, &mut out);
-                } else if let Some((_, t)) = bullet(line) {
+                    bullet_at = None;
+                } else if let Some((at, t)) = bullet(line) {
                     flush(&mut para, &mut out);
                     para.push(t);
-                    flush(&mut para, &mut out);
+                    bullet_at = Some(at);
+                } else if bullet_at.is_some_and(|at| indentation(line) > at) {
+                    para.push(line.trim());
                 } else {
+                    if bullet_at.take().is_some() {
+                        flush(&mut para, &mut out);
+                    }
                     para.push(line.trim());
                 }
             }
@@ -803,6 +946,112 @@ mod tests {
                 "Responda em português. Sempre.",
                 "Rode os testes",
                 "Sem unwrap"
+            ]
+        );
+    }
+
+    /// #277: a bullet wrapped onto lines indented past its marker is one
+    /// rule; a line that is not indented past it is still a rule apart.
+    #[test]
+    fn a_wrapped_bullet_is_one_rule() {
+        let md = "# Regras\n\n- Sempre rode os testes antes do commit,\n  inclusive os de \
+                  integração.\n- Sem unwrap\nTexto solto.\n\n1. Numerado que\n   continua.\n  \
+                  - Aninhado\n    que continua\n";
+        let e = parse(FileClass::Rules, "CLAUDE", md);
+        let texts: Vec<&str> = e
+            .iter()
+            .map(|e| match e {
+                Entry::Rule { text } => text.as_str(),
+                _ => panic!("{e:?}"),
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "Sempre rode os testes antes do commit, inclusive os de integração.",
+                "Sem unwrap",
+                "Texto solto.",
+                "Numerado que continua.",
+                "Aninhado que continua",
+            ]
+        );
+    }
+
+    fn item(e: &Entry) -> (&str, Option<&str>, bool, Option<usize>) {
+        match e {
+            Entry::Item {
+                title,
+                body,
+                done,
+                parent,
+                ..
+            } => (title.as_str(), body.as_deref(), *done, *parent),
+            _ => panic!("{e:?}"),
+        }
+    }
+
+    /// #277: a task wrapped onto the next lines keeps its whole title, and
+    /// what is indented under it after a blank line, a code block
+    /// included, is its body, not dropped.
+    #[test]
+    fn a_wrapped_task_keeps_its_title_and_what_is_under_it() {
+        let md = "- [ ] Implement the parser for the new\n      syntax of rules\n\n  \
+                  The grammar is in docs/grammar.md.\n  Keep it LL(1).\n\n  ```sh\n  \
+                  cargo test parser\n\n  cargo test lexer\n  ```\n  - [ ] Error\n    \
+                  messages\n\n    With the line and column.\n\n  Parent again.\n- [x] Next\n";
+        let e = parse(FileClass::List(Kind::Task), "TODO", md);
+        let got: Vec<_> = e.iter().map(item).collect();
+        assert_eq!(
+            got,
+            [
+                (
+                    "Implement the parser for the new syntax of rules",
+                    Some(
+                        "The grammar is in docs/grammar.md.\nKeep it LL(1).\n\n```sh\n\
+                         cargo test parser\n\ncargo test lexer\n```\n\nParent again."
+                    ),
+                    false,
+                    None
+                ),
+                (
+                    "Error messages",
+                    Some("With the line and column."),
+                    false,
+                    Some(0)
+                ),
+                ("Next", None, true, None),
+            ]
+        );
+
+        // Too long for a title: the whole text opens the body.
+        let first = "palavra ".repeat(20);
+        let wrap = "palavra ".repeat(10);
+        let md = format!("- {first}\n  {wrap}\n\n  Detalhe.\n");
+        let e = parse(FileClass::List(Kind::Debt), "DEBT", &md);
+        let (title, body, ..) = item(&e[0]);
+        let full = format!("{first}{wrap}");
+        assert!(title.ends_with('…'), "{title}");
+        assert_eq!(body, Some(format!("{}\n\nDetalhe.", full.trim()).as_str()));
+    }
+
+    /// #277: in a file of notes the lines of a checkbox are the task's,
+    /// not the note's.
+    #[test]
+    fn the_lines_of_a_checkbox_are_not_the_section_s() {
+        let md = "## Banco\n\nUsa WAL.\n\n- [ ] medir o checkpoint\n  com 1000 páginas\n\n  \
+                  Anotar o tempo.\n\nDepois do item.\n";
+        let e = parse(FileClass::Sections(Kind::Note), "MEMORY", md);
+        let got: Vec<_> = e.iter().map(item).collect();
+        assert_eq!(
+            got,
+            [
+                (
+                    "medir o checkpoint com 1000 páginas",
+                    Some("Anotar o tempo."),
+                    false,
+                    None
+                ),
+                ("Banco", Some("Usa WAL.\n\nDepois do item."), false, None),
             ]
         );
     }
