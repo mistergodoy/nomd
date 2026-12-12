@@ -13,9 +13,16 @@
 //!
 //! Checkboxes (`- [ ]`, `- [x]`) become tasks in any file, nested ones as
 //! subtasks. Every imported item is tagged `imported` and references its
-//! file. Importing twice adds nothing new: titles (and rule texts) already
-//! in the database are skipped.
+//! file. A section heading the file repeats (`## Context` in each ADR) is
+//! titled with the level-1 heading it falls under (`ADR-002: Use FTS5 >
+//! Context`).
+//!
+//! Importing twice adds nothing new: titles (and rule texts) already in
+//! the database are skipped. Each item there stands for one entry, so a
+//! title the file repeats (a `Testes` subtask under two tasks) is two
+//! items, never one entry skipped as already there because of the other.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use crate::model::{Kind, NewItem, RefKind, Status};
@@ -307,30 +314,53 @@ pub fn parse(class: FileClass, stem: &str, text: &str) -> Vec<Entry> {
             } else {
                 1
             };
-            let mut title = stem.to_owned();
+            // (the level-1 heading it falls under, title, text) of each
+            // section with text.
+            let mut sections: Vec<(Option<&str>, &str, String)> = Vec::new();
+            let mut under: Option<&str> = None;
+            let mut current: (Option<&str>, &str) = (None, stem);
             let mut lines: Vec<&str> = Vec::new();
-            let flush = |title: &str, lines: &[&str], out: &mut Vec<Entry>| {
-                if let Some(body) = clean_body(lines) {
-                    out.push(Entry::Item {
-                        kind,
-                        title: title_and_body(title).0,
-                        body: Some(body),
-                        done: false,
-                        parent: None,
-                    });
-                }
-            };
             for line in rest {
                 match heading(line) {
                     Some((l, h)) if l <= level => {
-                        flush(&title, &lines, &mut out);
-                        title = h.to_owned();
+                        if let Some(body) = clean_body(&lines) {
+                            sections.push((current.0, current.1, body));
+                        }
                         lines.clear();
+                        if l < level {
+                            under = Some(h);
+                            current = (None, h);
+                        } else {
+                            current = (under, h);
+                        }
                     }
                     _ => lines.push(line),
                 }
             }
-            flush(&title, &lines, &mut out);
+            if let Some(body) = clean_body(&lines) {
+                sections.push((current.0, current.1, body));
+            }
+            // A heading repeated in the file (Context, Decision and
+            // Consequences in each ADR, Done and Next in each day of a
+            // log) is named with the heading it falls under, which tells
+            // the sections apart and keeps the ADR's own title (#276).
+            let mut count: HashMap<String, usize> = HashMap::new();
+            for (_, title, _) in &sections {
+                *count.entry(title.to_lowercase()).or_default() += 1;
+            }
+            for (under, title, body) in sections {
+                let title = match under {
+                    Some(u) if count[&title.to_lowercase()] > 1 => format!("{u} > {title}"),
+                    _ => title.to_owned(),
+                };
+                out.push(Entry::Item {
+                    kind,
+                    title: title_and_body(&title).0,
+                    body: Some(body),
+                    done: false,
+                    parent: None,
+                });
+            }
         }
         FileClass::Handoff => {
             let mut next: Vec<&str> = Vec::new();
@@ -410,11 +440,39 @@ pub struct ImportReport {
     pub rules: usize,
     pub handoffs: usize,
     pub brief: bool,
-    /// Already in the database.
+    /// Already in the database before this import.
     pub skipped: usize,
 }
 
 impl Store {
+    /// The item an entry of `kind` and `title` under `parent` already
+    /// is: one of that kind and title (case aside) that no other entry
+    /// of this import stands for, the one under the same parent first.
+    /// What this import created is in `taken`, so a title the file
+    /// repeats (a `Testes` subtask under two tasks) is not "already
+    /// there" because of the first one (#276).
+    fn imported_before(
+        &self,
+        kind: Kind,
+        title: &str,
+        parent: Option<i64>,
+        taken: &HashSet<i64>,
+    ) -> Result<Option<i64>> {
+        let mut stmt = self.connection().prepare(
+            "SELECT id, parent_id FROM items WHERE kind = ?1 AND lower(title) = lower(?2) \
+             ORDER BY id",
+        )?;
+        let found: Vec<(i64, Option<i64>)> = stmt
+            .query_map(rusqlite::params![kind, title], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let free: Vec<&(i64, Option<i64>)> =
+            found.iter().filter(|(id, _)| !taken.contains(id)).collect();
+        let same_parent = free.iter().find(|(_, p)| *p == parent);
+        Ok(same_parent.or(free.first()).map(|(id, _)| *id))
+    }
+
     /// Writes the entries of one file. `source` is recorded as a file
     /// reference of each item.
     pub fn import_entries(&mut self, source: &str, entries: &[Entry]) -> Result<ImportReport> {
@@ -424,6 +482,9 @@ impl Store {
         let entries = entries.as_slice();
         let mut report = ImportReport::default();
         let mut ids: Vec<Option<i64>> = vec![None; entries.len()];
+        // The items each entry stands for, created or found: one item is
+        // never two entries (#276).
+        let mut taken: HashSet<i64> = HashSet::new();
         let mut to_close: Vec<i64> = Vec::new();
 
         for (n, e) in entries.iter().enumerate() {
@@ -435,22 +496,16 @@ impl Store {
                     done,
                     parent,
                 } => {
-                    let exists: Option<i64> = self
-                        .connection()
-                        .query_row(
-                            "SELECT id FROM items WHERE kind = ?1 AND lower(title) = lower(?2)",
-                            rusqlite::params![kind, title],
-                            |r| r.get(0),
-                        )
-                        .ok();
-                    if let Some(id) = exists {
+                    let parent_id = parent.and_then(|p| ids[p]);
+                    if let Some(id) = self.imported_before(*kind, title, parent_id, &taken)? {
+                        taken.insert(id);
                         ids[n] = Some(id);
                         report.skipped += 1;
                         continue;
                     }
                     let mut new = NewItem::new(*kind, title.clone());
                     new.body = body.clone();
-                    new.parent_id = parent.and_then(|p| ids[p]);
+                    new.parent_id = parent_id;
                     new.refs = vec![(RefKind::File, source.to_owned())];
                     new.tags = vec![crate::topics::IMPORTED.to_owned()];
                     // A parent closed in the database refuses open children.
@@ -460,6 +515,7 @@ impl Store {
                         new.parent_id = None;
                     }
                     let id = self.create_item(new)?;
+                    taken.insert(id);
                     ids[n] = Some(id);
                     if *done {
                         to_close.push(id);
@@ -615,6 +671,119 @@ mod tests {
             matches!(&e[2], Entry::Item { title, body: Some(b), .. } if title == "Banco" && b == "Usa WAL.")
         );
         assert!(matches!(&e[3], Entry::Item { title, .. } if title == "Busca"));
+    }
+
+    const ADRS: &str = "# ADR-001: Use SQLite\n\n## Context\n\nOne file.\n\n## Decision\n\n\
+        SQLite with WAL.\n\n## Consequences\n\nNo server.\n\n\
+        # ADR-002: Use FTS5\n\n## Context\n\nSearch speed matters.\n\n## Decision\n\nFTS5.\n\n\
+        ## Consequences\n\nTriggers keep it in sync.\n\n## Alternatives\n\nTantivy.\n";
+
+    /// #276: the sections of each ADR keep its title, and a heading only
+    /// one ADR has keeps its own.
+    #[test]
+    fn a_repeated_section_heading_is_titled_with_the_heading_above_it() {
+        let e = parse(FileClass::Sections(Kind::Decision), "decisions", ADRS);
+        let titles: Vec<(&str, &str)> = e
+            .iter()
+            .map(|e| match e {
+                Entry::Item {
+                    title,
+                    body: Some(b),
+                    ..
+                } => (title.as_str(), b.as_str()),
+                _ => panic!("{e:?}"),
+            })
+            .collect();
+        assert_eq!(
+            titles,
+            [
+                ("ADR-001: Use SQLite > Context", "One file."),
+                ("ADR-001: Use SQLite > Decision", "SQLite with WAL."),
+                ("ADR-001: Use SQLite > Consequences", "No server."),
+                ("ADR-002: Use FTS5 > Context", "Search speed matters."),
+                ("ADR-002: Use FTS5 > Decision", "FTS5."),
+                (
+                    "ADR-002: Use FTS5 > Consequences",
+                    "Triggers keep it in sync."
+                ),
+                ("Alternatives", "Tantivy."),
+            ]
+        );
+    }
+
+    fn items(s: &Store) -> Vec<(i64, String, Option<String>, Option<i64>)> {
+        let mut stmt = s
+            .connection()
+            .prepare("SELECT id, title, body, parent_id FROM items ORDER BY id")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    /// #276: a title the file repeats is not skipped as already there
+    /// because of the item made a moment before by the same import; a
+    /// second import still adds nothing.
+    #[test]
+    fn a_title_repeated_in_the_file_is_two_items_and_importing_again_adds_none() {
+        let mut s = Store::open_in_memory(crate::Actor::default()).unwrap();
+        let todo = "- [ ] Parser\n  - [ ] Testes\n- [ ] Docs\n  - [ ] Testes\n    - [ ] Exemplos\n";
+        let e = parse(FileClass::List(Kind::Task), "TODO", todo);
+        let r = s.import_entries("TODO.md", &e).unwrap();
+        assert_eq!((r.items, r.skipped), (5, 0), "{r:?}");
+        let got = items(&s);
+        let parents: Vec<(&str, Option<i64>)> =
+            got.iter().map(|(_, t, _, p)| (t.as_str(), *p)).collect();
+        assert_eq!(
+            parents,
+            [
+                ("Parser", None),
+                ("Testes", Some(1)),
+                ("Docs", None),
+                ("Testes", Some(3)),
+                ("Exemplos", Some(4)),
+            ]
+        );
+
+        // Two sections of the same title with nothing above them to tell
+        // them apart: two notes, each with its text.
+        let notes = "## Banco\n\nUsa WAL.\n\n## Banco\n\nCheckpoint a cada 1000 páginas.\n";
+        let e = parse(FileClass::Sections(Kind::Note), "MEMORY", notes);
+        let r = s.import_entries("MEMORY.md", &e).unwrap();
+        assert_eq!((r.items, r.skipped), (2, 0), "{r:?}");
+
+        let e = parse(FileClass::Sections(Kind::Decision), "decisions", ADRS);
+        let r = s.import_entries("decisions.md", &e).unwrap();
+        assert_eq!((r.items, r.skipped), (7, 0), "{r:?}");
+        let bodies: Vec<String> = items(&s).into_iter().filter_map(|i| i.2).collect();
+        for text in ["Checkpoint a cada", "Search speed", "Triggers keep it"] {
+            assert!(
+                bodies.iter().any(|b| b.contains(text)),
+                "{text}: {bodies:?}"
+            );
+        }
+
+        // Again, with the tasks in another order and a new subtask under
+        // the second Testes: it hangs on the Testes of its own parent.
+        let before = items(&s).len();
+        let todo = "- [ ] Docs\n  - [ ] Testes\n    - [ ] Exemplos\n    - [ ] Integração\n\
+                    - [ ] Parser\n  - [ ] Testes\n";
+        let e = parse(FileClass::List(Kind::Task), "TODO", todo);
+        let r = s.import_entries("TODO.md", &e).unwrap();
+        assert_eq!((r.items, r.skipped), (1, 5), "{r:?}");
+        let new = items(&s).pop().unwrap();
+        assert_eq!((new.1.as_str(), new.3), ("Integração", Some(4)));
+        for (file, stem, text, kind) in [
+            ("MEMORY.md", "MEMORY", notes, Kind::Note),
+            ("decisions.md", "decisions", ADRS, Kind::Decision),
+        ] {
+            let e = parse(FileClass::Sections(kind), stem, text);
+            let r = s.import_entries(file, &e).unwrap();
+            assert_eq!(r.items, 0, "{file}: {r:?}");
+            assert_eq!(r.skipped, e.len(), "{file}: {r:?}");
+        }
+        assert_eq!(items(&s).len(), before + 1);
     }
 
     #[test]
