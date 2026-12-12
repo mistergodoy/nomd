@@ -21,7 +21,9 @@
 //! - known formats, by prefix and shape: Anthropic and OpenAI-style `sk-`
 //!   keys, GitHub (`ghp_`, `github_pat_`...), GitLab, Slack, AWS access key
 //!   ids, Google API keys, Stripe, npm, PyPI, SendGrid, JWTs, PEM private
-//!   keys and passwords in URLs (`scheme://user:password@host`). A key is
+//!   keys (also indented, or on one line with its breaks written as `\n`,
+//!   as in a service account's JSON) and passwords in URLs
+//!   (`scheme://user:password@host`). A key is
 //!   found also inside a word: after `=`, `:`, `/`, `@`, `?`, `&`, `#` or
 //!   `*` (`AWS_ACCESS_KEY_ID=AKIA…`, a token as the user of a URL,
 //!   `**ghp_…**`);
@@ -487,7 +489,9 @@ fn entropy(t: &str) -> f64 {
 }
 
 /// PEM private keys: the header, then key material on the next line, up to
-/// the footer (or the end of the text).
+/// the footer (or the end of the text). The line breaks may be written as
+/// `\n` or `\r\n`, as in a service account's JSON or a one-line `.env`, and
+/// the lines may be indented (#282).
 fn private_keys(text: &str, out: &mut Vec<Secret>) {
     let mut from = 0;
     while let Some(rel) = text[from..].find("-----BEGIN ") {
@@ -501,15 +505,7 @@ fn private_keys(text: &str, out: &mut Vec<Secret>) {
         from = header_end;
         if !label.ends_with("PRIVATE KEY")
             || !label.chars().all(|c| c.is_ascii_uppercase() || c == ' ')
-        {
-            continue;
-        }
-        let body = text[header_end..].trim_start_matches(['\r', '\n']);
-        let first = body.lines().next().unwrap_or("");
-        if first.len() < 20
-            || !first
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "+/=".contains(c))
+            || !material_line(skip_breaks(&text[header_end..]))
         {
             continue;
         }
@@ -527,6 +523,51 @@ fn private_keys(text: &str, out: &mut Vec<Secret>) {
         });
         from = end;
     }
+}
+
+/// `t` without the line breaks and indentation it starts with, real or
+/// written (`\n`, `\r\n`, `\\n`).
+fn skip_breaks(t: &str) -> &str {
+    let mut rest = t;
+    loop {
+        rest = rest.trim_start_matches([' ', '\t', '\r', '\n']);
+        match escape(rest) {
+            Some((len, b'n' | b'r')) => rest = &rest[len..],
+            _ => return rest,
+        }
+    }
+}
+
+/// Whether `t` starts with a line of key material: 20 or more characters of
+/// base64 (JSON may write its `/` as `\/`), then a line break, real or
+/// written, or the end of the text.
+fn material_line(t: &str) -> bool {
+    let b = t.as_bytes();
+    let (mut at, mut chars) = (0, 0);
+    while at < b.len() {
+        if b[at].is_ascii_alphanumeric() || matches!(b[at], b'+' | b'/' | b'=') {
+            at += 1;
+        } else if let Some((len, b'/')) = escape(&t[at..]) {
+            at += len;
+        } else {
+            break;
+        }
+        chars += 1;
+    }
+    let rest = &t[at..];
+    chars >= 20
+        && (rest.is_empty()
+            || rest.starts_with(['\r', '\n'])
+            || matches!(escape(rest), Some((_, b'n' | b'r'))))
+}
+
+/// The escape `t` starts with: its length in bytes and the escaped
+/// character, after one or more backslashes (a JSON string inside another
+/// doubles them).
+fn escape(t: &str) -> Option<(usize, u8)> {
+    let slashes = t.len() - t.trim_start_matches('\\').len();
+    let c = *t.as_bytes().get(slashes)?;
+    (slashes > 0).then_some((slashes + 1, c))
 }
 
 #[cfg(test)]
@@ -580,6 +621,75 @@ mod tests {
         // Talking about the format is not a key.
         assert!(scan("-----BEGIN ... PRIVATE KEY-----").is_empty());
         assert!(scan("-----BEGIN RSA PRIVATE KEY----- headers").is_empty());
+    }
+
+    /// Synthetic key material: base64 lines with `/` and `+`, the last one
+    /// short.
+    const PEM_LINES: [&str; 3] = [
+        "MIIEvAIBADANSyntheticKey/Material0nlyForTests0123456789abcdef+AB",
+        "Fake/Key+Material0123456789ZYXWVUTSRQPONMabcdefghijklmnop/qrstuv",
+        "AbCd1234==",
+    ];
+
+    /// A PEM private key whose lines end in `br`.
+    fn pem(br: &str) -> String {
+        format!(
+            "-----BEGIN PRIVATE KEY-----{br}{}{br}-----END PRIVATE KEY-----",
+            PEM_LINES.join(br)
+        )
+    }
+
+    #[test]
+    fn private_keys_with_written_line_breaks() {
+        // #282: `\n` written, as in a service account's JSON or a `.env`.
+        let pk = "[secret: a private key]";
+        let json = |key: &str| {
+            format!(
+                r#"{{"type": "service_account", "private_key": "{key}\n", "client_email": "a@b.iam.gserviceaccount.com"}}"#
+            )
+        };
+        let cases = [
+            (json(&pem(r"\n")), json(pk)),
+            // JSON may write `/` as `\/`.
+            (json(&pem(r"\n").replace('/', r"\/")), json(pk)),
+            // The mask takes the whole block, not only `-----BEGIN`.
+            (
+                format!(r#"PRIVATE_KEY="{}""#, pem(r"\n")),
+                format!(r#"PRIVATE_KEY="{pk}""#),
+            ),
+            (
+                format!("PRIVATE_KEY={}", pem(r"\n")),
+                format!("PRIVATE_KEY={pk}"),
+            ),
+            (pem(r"\r\n"), pk.to_string()),
+            // A JSON string inside another doubles the backslashes.
+            (
+                format!(r#""{{\"private_key\": \"{}\\n\"}}""#, pem(r"\\n")),
+                format!(r#""{{\"private_key\": \"{pk}\\n\"}}""#),
+            ),
+            // Indented, as in YAML: the short last line goes with the rest.
+            (
+                format!("tls:\n  key: |\n    {}\n  cert: x", pem("\n    ")),
+                format!("tls:\n  key: |\n    {pk}\n  cert: x"),
+            ),
+            (
+                format!("key:\r\n\t{}", pem("\r\n\t")),
+                format!("key:\r\n\t{pk}"),
+            ),
+        ];
+        for (text, want) in cases {
+            assert_eq!(mask(&text), want, "{text}");
+            assert!(refuse("the body", &text).is_err(), "{text}");
+        }
+        // Talking about the format is not a key.
+        for text in [
+            r"-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----",
+            r#""private_key": "-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANSyntheticKey…""#,
+            r#""private_key": "-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANSyntheticKey\x""#,
+            r"-----BEGIN PRIVATE KEY-----\nnot the key itself\n",
+        ] {
+            assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
+        }
     }
 
     #[test]

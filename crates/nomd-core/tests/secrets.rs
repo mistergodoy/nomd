@@ -144,6 +144,38 @@ fn what_is_captured_is_masked() {
 }
 
 #[test]
+fn a_service_account_json_is_caught() {
+    // #282: the private key on one line, its line breaks written as `\n`.
+    let json = concat!(
+        r#"{"type": "service_account", "private_key": "-----BEGIN PRIVATE KEY-----\n"#,
+        r"MIIEvAIBADANSyntheticKey/Material0nlyForTests0123456789abcdef+AB\n",
+        r#"AbCd1234==\n-----END PRIVATE KEY-----\n", "client_id": "1"}"#,
+    );
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let mut new = NewItem::new(Kind::Note, "Service account");
+    new.body = Some(json.to_owned());
+    refused(s.create_item(new), "the body");
+
+    s.start_session(Some("cc-1")).unwrap();
+    s.note_activity(&Activity {
+        prompt: Some(&format!("use this: {json}")),
+        files: &[],
+        head: None,
+        branch: None,
+        transcript: None,
+    })
+    .unwrap();
+    let last: String = s
+        .connection()
+        .query_row("SELECT last_prompt FROM sessions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        last,
+        r#"use this: {"type": "service_account", "private_key": "[secret: a private key]\n", "client_id": "1"}"#
+    );
+}
+
+#[test]
 fn verify_finds_what_an_older_nomd_stored() {
     let mut s = Store::open_in_memory(Actor::default()).unwrap();
     let id = s.create_item(NewItem::new(Kind::Task, "Deploy")).unwrap();
