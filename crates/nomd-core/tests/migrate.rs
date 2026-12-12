@@ -1,9 +1,10 @@
-//! Migrating a database that more than one connection opens (#243).
+//! Migrating old databases: one that more than one connection opens
+//! (#243), one whose data a released migration does not handle (#246).
 
 use std::path::Path;
 use std::time::Duration;
 
-use nomd_core::db;
+use nomd_core::{Actor, Status, Store, db};
 use rusqlite::Connection;
 
 /// A database left at `version` by an older binary, in WAL mode like the
@@ -108,7 +109,11 @@ fn a_migration_failing_midway_keeps_the_copy_it_started_from() {
         .unwrap();
     for _ in 0..4 {
         let err = db::open(&path).unwrap_err().to_string();
-        assert!(err.contains("duplicate column"), "{err}");
+        // It says it is the migration, and which one.
+        assert!(
+            err.contains("from schema version 11 to 12") && err.contains("duplicate column"),
+            "{err}"
+        );
     }
     assert_eq!(version(&path), 11);
     let pre = pre_migration_backups(&path);
@@ -152,4 +157,69 @@ fn two_connections_creating_a_database_migrate_it_once() {
     }
     assert_eq!(version(&path), db::schema_version());
     assert!(pre_migration_backups(&path).is_empty());
+}
+
+/// Until v17 a decision or note could be in progress or blocked, with a
+/// task, bug or debt open under it, and superseded by another item (#246).
+/// 0018 discards what is superseded, after recreating the trigger that
+/// refuses to close an item with work open under it: the migration
+/// aborted, and every open failed. While that work is open the decision or
+/// note still holds: it goes back to open, in the history, and the work
+/// under it is left as it was. One with only closed work or knowledge
+/// under it is discarded, as 0018 does.
+#[test]
+fn superseded_knowledge_with_work_open_under_it_goes_back_to_open() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("state.db");
+    let conn = old_database(&path, 17);
+    conn.execute_batch(
+        "INSERT INTO items(id, kind, title, status, blocked_reason, parent_id,
+                           claimed_by, claimed_at, closed_at, search_title) VALUES
+           (2, 'decision', 'Use X', 'in_progress', NULL, NULL,
+            'session-1', '2026-12-01T00:00:00Z', NULL, 'use x'),
+           (3, 'task', 'Do X', 'open', NULL, 2, NULL, NULL, NULL, 'do x'),
+           (4, 'note', 'X measured', 'blocked', 'waits on Y', NULL, NULL, NULL, NULL, 'x measured'),
+           (5, 'bug', 'X fails', 'in_progress', NULL, 4,
+            'session-1', '2026-12-01T00:00:00Z', NULL, 'x fails'),
+           (6, 'decision', 'Use W', 'in_progress', NULL, NULL, NULL, NULL, NULL, 'use w'),
+           (7, 'task', 'Did W', 'done', NULL, 6, NULL, NULL, '2026-12-01T00:00:00Z', 'did w'),
+           (8, 'note', 'On W', 'open', NULL, 6, NULL, NULL, NULL, 'on w'),
+           (9, 'decision', 'Use Z instead', 'open', NULL, NULL, NULL, NULL, NULL, 'use z instead');
+         INSERT INTO links(src_id, dst_id, kind) VALUES
+           (9, 2, 'supersedes'), (9, 4, 'supersedes'), (9, 6, 'supersedes');",
+    )
+    .unwrap();
+    drop(conn);
+
+    let s = Store::open(&path, Actor::default()).unwrap();
+    assert_eq!(version(&path), db::schema_version());
+    let status_change = |id| {
+        s.item_events(id)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.field.as_deref() == Some("status"))
+            .map(|e| (e.old_value, e.new_value))
+            .collect::<Vec<_>>()
+    };
+    let changed = |from: &str, to: &str| vec![(Some(from.to_owned()), Some(to.to_owned()))];
+
+    let two = s.get_item(2).unwrap();
+    assert_eq!((two.status, two.claimed_by), (Status::Open, None));
+    assert_eq!(status_change(2), changed("in_progress", "open"));
+    let four = s.get_item(4).unwrap();
+    assert_eq!((four.status, four.blocked_reason), (Status::Open, None));
+    assert_eq!(status_change(4), changed("blocked", "open"));
+    // The work under them is left as it was.
+    assert_eq!(s.get_item(3).unwrap().status, Status::Open);
+    let five = s.get_item(5).unwrap();
+    assert_eq!(
+        (five.status, five.claimed_by.as_deref()),
+        (Status::InProgress, Some("session-1"))
+    );
+    // Closed work and a note under it do not hold it.
+    let six = s.get_item(6).unwrap();
+    assert_eq!(six.status, Status::Discarded);
+    assert!(six.closed_at.is_some());
+    assert_eq!(status_change(6), changed("in_progress", "discarded"));
+    assert_eq!(s.get_item(8).unwrap().status, Status::Open);
 }

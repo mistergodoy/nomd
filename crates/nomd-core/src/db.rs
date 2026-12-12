@@ -157,7 +157,9 @@ pub fn check_version(conn: &Connection) -> Result<()> {
 /// up-to-date database, the common case, opens without the write lock.
 ///
 /// The first step a connection applies backs the database up first
-/// (`pre_migration_backup`), under the same lock.
+/// (`pre_migration_backup`), under the same lock. In each step, what the
+/// released SQL of that migration does not handle comes before it, in the
+/// same transaction (`before_migration`).
 pub fn migrate(conn: &mut Connection) -> Result<()> {
     let supported = schema_version();
     let mut found = user_version(conn)?;
@@ -178,7 +180,16 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
             pre_migration_backup(&tx, found)?;
             backed_up = true;
         }
-        tx.execute_batch(sql)?;
+        // The message says it is the migration, and which one: a failure
+        // here leaves the database at `found`, and every open repeats it.
+        before_migration(&tx, found)
+            .and_then(|()| Ok(tx.execute_batch(sql)?))
+            .map_err(|e| {
+                Error::invalid(format!(
+                    "migrating the database from schema version {found} to {}: {e}",
+                    found + 1
+                ))
+            })?;
         found += 1;
         tx.pragma_update(None, "user_version", found)?;
         tx.commit()?;
@@ -188,6 +199,48 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
     }
     Ok(())
 }
+
+/// What the SQL of the migration from version `found` does not handle,
+/// done before it in its transaction (#246). A released migration is never
+/// edited: a database that already ran it would never run the edit, and its
+/// schema would drift from the one the code expects. What it misses is
+/// handled here, for the databases that have not run it yet.
+fn before_migration(conn: &Connection, found: i64) -> Result<()> {
+    if found == 17 {
+        conn.execute_batch(BEFORE_0018)?;
+    }
+    Ok(())
+}
+
+/// Before 0018 (#246). 0018 recreates the trigger that refuses to close an
+/// item with a task, bug or debt open under it, then discards the decisions
+/// and notes outside open and discarded that another item supersedes. Until
+/// v17 one could be in progress or blocked, with work open under it, and
+/// superseded: discarding it aborted the migration, and every open by a
+/// binary with 0018 failed. It cannot close while that work is open, so it
+/// still holds: back to open, in the history, as 0018 does with the ones no
+/// item supersedes. 0018 then leaves it alone, and the work under it is left
+/// as it was.
+const BEFORE_0018: &str = "
+CREATE TEMP TABLE knowledge_held AS
+SELECT i.id, i.status, i.archived
+  FROM items i
+ WHERE i.kind IN ('decision','note') AND i.status NOT IN ('open','discarded')
+   AND EXISTS (SELECT 1 FROM links l WHERE l.dst_id = i.id AND l.kind = 'supersedes')
+   AND EXISTS (SELECT 1 FROM items c
+                WHERE c.parent_id = i.id AND c.kind IN ('task','bug','debt')
+                  AND c.status NOT IN ('done','discarded'));
+INSERT INTO events(target_type, target_id, action, field, old_value, new_value)
+SELECT 'item', CAST(id AS TEXT), 'update', 'status', status, 'open' FROM knowledge_held;
+INSERT INTO events(target_type, target_id, action, field, old_value, new_value)
+SELECT 'item', CAST(id AS TEXT), 'update', 'archived', '1', '0'
+  FROM knowledge_held WHERE archived = 1;
+UPDATE items SET status = 'open', blocked_reason = NULL, closed_at = NULL, archived = 0,
+                 claimed_by = NULL, claimed_at = NULL,
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
+ WHERE id IN (SELECT id FROM knowledge_held);
+DROP TABLE knowledge_held;
+";
 
 /// Backs the database up before `conn` migrates it from version `found`
 /// (`backups/pre-v<N>-<time>.db`, `N` this binary's version). Runs under
