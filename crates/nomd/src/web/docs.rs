@@ -530,7 +530,7 @@ mod tests {
         // Short and detailed: the summary line, then the long help.
         assert!(body.contains(
             "<details class=\"cmd\" id=\"cli-search\"><summary><code>nomd search</code> \
-             <span class=\"sum\">Full-text search over titles and bodies</span></summary>\
+             <span class=\"sum\">Full-text search over titles, bodies and resolutions</span></summary>\
              <p>Words are matched by stem"
         ));
         assert!(body.contains(

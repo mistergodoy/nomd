@@ -266,7 +266,7 @@ enum Command {
     Unlink { src: i64, kind: LinkKind, dst: i64 },
     /// Rebuild the search index (normally automatic).
     Reindex,
-    /// Full-text search over titles and bodies.
+    /// Full-text search over titles, bodies and resolutions.
     ///
     /// Words are matched by stem, ignoring accents ("sessões" finds "sessao").
     /// `word*` searches by prefix; "quoted phrases" must appear in order.

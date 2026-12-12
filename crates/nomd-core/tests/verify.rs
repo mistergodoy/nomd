@@ -1,5 +1,5 @@
 use nomd_core::verify::{Finding, Severity, VerifyOptions};
-use nomd_core::{Actor, Kind, NewItem, Status, Store};
+use nomd_core::{Actor, Kept, Kind, NewItem, Status, Store};
 
 fn store() -> Store {
     Store::open_in_memory(Actor {
@@ -69,6 +69,38 @@ fn search_index_problems_are_found_and_fixed() {
     );
     assert_eq!(s.verify(None, CHECK).unwrap(), []);
     assert_eq!(s.search("sessão", 5).unwrap().len(), 1);
+}
+
+/// #288: the resolution is part of what `search_body` holds; a row
+/// without it is outdated.
+#[test]
+fn a_resolution_left_out_of_the_index_is_outdated() {
+    let mut s = store();
+    let a = s.create_item(NewItem::new(Kind::Bug, "Busca")).unwrap();
+    s.set_status(a, Status::InProgress, None).unwrap();
+    s.finish_item(
+        a,
+        Some("commit afb8b30"),
+        Some(&Kept::Nothing("nada a guardar".into())),
+    )
+    .unwrap();
+    assert_eq!(s.verify(None, CHECK).unwrap(), []);
+
+    // As v18 wrote it: the body only (none here).
+    sql(
+        &s,
+        &format!("UPDATE items SET search_body = NULL WHERE id = {a}"),
+    );
+    assert!(s.search("afb8b30", 5).unwrap().is_empty());
+    let f = s.verify(None, CHECK).unwrap();
+    let idx = find(&f, "search index").unwrap();
+    assert!(idx.message.contains("1 row(s) with outdated"), "{idx:?}");
+    assert!(
+        find(&s.verify(None, FIX).unwrap(), "search index")
+            .unwrap()
+            .fixed
+    );
+    assert_eq!(s.search("afb8b30", 5).unwrap()[0].item.id, a);
 }
 
 #[test]

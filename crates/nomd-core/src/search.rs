@@ -4,7 +4,8 @@
 //! with [`search_text`]; queries go through the same pipeline in
 //! [`fts_query`]. Keeping the normalization in Rust (instead of a custom FTS5
 //! tokenizer) means the database stays readable and repairable by any SQLite
-//! tool.
+//! tool. An item's `search_body` holds its body and its resolution
+//! ([`search_body`]).
 //!
 //! Pipeline per word: lowercase → strip accents → fold common plurals →
 //! Portuguese Snowball stemmer. Accents are stripped *before* stemming so
@@ -21,8 +22,10 @@ use unicode_normalization::char::is_combining_mark;
 use crate::Result;
 
 /// Version of the normalization below. Bump it whenever [`search_text`]
-/// changes: databases with another version are reindexed when opened.
-pub const SEARCH_VERSION: i64 = 3;
+/// changes, or what goes into the `search_*` columns: databases with
+/// another version are reindexed when opened. 4: the resolution joined the
+/// body in `search_body` (#288).
+pub const SEARCH_VERSION: i64 = 4;
 
 static STEMMER: LazyLock<Stemmer> = LazyLock::new(|| Stemmer::create(Algorithm::Portuguese));
 
@@ -124,6 +127,19 @@ pub fn search_text(text: &str) -> String {
     words(text).map(|w| stem(&w)).collect::<Vec<_>>().join(" ")
 }
 
+/// What an item's `search_body` column holds: its body and its resolution,
+/// what was done when it closed (#288). Until v17 that summary went into
+/// the body under a `Done:` line; it is still found where it was, with the
+/// body's weight. `None` when the item has neither.
+pub fn search_body(body: Option<&str>, resolution: Option<&str>) -> Option<String> {
+    match (body, resolution) {
+        (None, None) => None,
+        (Some(b), None) => Some(search_text(b)),
+        (None, Some(r)) => Some(search_text(r)),
+        (Some(b), Some(r)) => Some(search_text(&format!("{b}\n{r}"))),
+    }
+}
+
 /// Builds a safe FTS5 MATCH expression from free text.
 ///
 /// - Bare words: stemmed, stopwords dropped, joined with OR (BM25 ranks
@@ -181,8 +197,6 @@ pub fn fts_query(input: &str) -> Option<String> {
     }
 }
 
-/// Reindexes when the stored normalization version differs from
-/// [`SEARCH_VERSION`]. Returns whether it reindexed.
 /// Distinct search terms of free text (a prompt): stems without stopwords,
 /// in order of appearance, at most `max`. No query syntax: quotes and `*`
 /// are plain characters here.
@@ -251,6 +265,8 @@ pub(crate) fn index_current(conn: &Connection) -> Result<bool> {
     Ok(stored.as_deref() == Some(SEARCH_VERSION.to_string().as_str()))
 }
 
+/// Reindexes when the stored normalization version differs from
+/// [`SEARCH_VERSION`]. Returns whether it reindexed.
 pub(crate) fn ensure_index(conn: &mut Connection) -> Result<bool> {
     if index_current(conn)? {
         return Ok(false);
@@ -264,16 +280,16 @@ pub(crate) fn ensure_index(conn: &mut Connection) -> Result<bool> {
 pub(crate) fn reindex(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     {
-        let rows: Vec<(i64, String, Option<String>)> = tx
-            .prepare("SELECT id, title, body FROM items")?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        let rows: Vec<(i64, String, Option<String>, Option<String>)> = tx
+            .prepare("SELECT id, title, body, resolution FROM items")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<rusqlite::Result<_>>()?;
         let mut up =
             tx.prepare("UPDATE items SET search_title = ?1, search_body = ?2 WHERE id = ?3")?;
-        for (id, title, body) in rows {
+        for (id, title, body, resolution) in rows {
             up.execute(params![
                 search_text(&title),
-                body.as_deref().map(search_text),
+                search_body(body.as_deref(), resolution.as_deref()),
                 id
             ])?;
         }

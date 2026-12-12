@@ -175,7 +175,7 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::model::{Item, Kind, LinkKind, Status};
-use crate::search::search_text;
+use crate::search::{search_body, search_text};
 use crate::store::{NOW, Writer, blocks_cycle, check_reparent, get_item};
 use crate::{Actor, Error, Result, Store, git};
 
@@ -675,7 +675,7 @@ fn restore_item(w: &Writer<'_>, id: i64, changes: &[&FieldChange]) -> Result<()>
             next.claimed_by,
             next.archived,
             search_text(&next.title),
-            next.body.as_deref().map(search_text),
+            search_body(next.body.as_deref(), next.resolution.as_deref()),
             id,
             next.due,
             next.every,

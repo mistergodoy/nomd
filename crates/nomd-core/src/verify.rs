@@ -56,7 +56,7 @@ use std::path::Path;
 use rusqlite::OptionalExtension;
 
 use crate::branch::Verdict;
-use crate::search::search_text;
+use crate::search::{search_body, search_text};
 use crate::{Result, Store, git};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -952,16 +952,20 @@ impl Store {
     }
 
     /// Rows whose `search_*` columns differ from what the current
-    /// normalization gives.
+    /// normalization gives (an item's body with its resolution, #288).
     fn stale_search_rows(&self) -> Result<usize> {
         let conn = self.connection();
         let mut n = 0;
-        let mut stmt = conn.prepare("SELECT title, body, search_title, search_body FROM items")?;
+        let mut stmt =
+            conn.prepare("SELECT title, body, resolution, search_title, search_body FROM items")?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
-            let (title, body): (String, Option<String>) = (r.get(0)?, r.get(1)?);
-            let (st, sb): (String, Option<String>) = (r.get(2)?, r.get(3)?);
-            if st != search_text(&title) || sb != body.as_deref().map(search_text) {
+            let (title, body, resolution): (String, Option<String>, Option<String>) =
+                (r.get(0)?, r.get(1)?, r.get(2)?);
+            let (st, sb): (String, Option<String>) = (r.get(3)?, r.get(4)?);
+            if st != search_text(&title)
+                || sb != search_body(body.as_deref(), resolution.as_deref())
+            {
                 n += 1;
             }
         }

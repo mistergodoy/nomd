@@ -607,6 +607,35 @@ fn discard_puts_back_work_in_progress_without_a_holder() {
     );
 }
 
+/// #288: the resolution a discard puts back is the one searched.
+#[test]
+fn a_resolution_put_back_is_the_one_searched() {
+    let mut s = store();
+    let a = task(&mut s, Kind::Task, "Busca");
+    let finish = |s: &mut Store, summary: &str| {
+        s.set_status(a, Status::InProgress, None).unwrap();
+        s.finish_item(
+            a,
+            Some(summary),
+            Some(&nomd_core::Kept::Nothing("nada a guardar".into())),
+        )
+        .unwrap();
+    };
+    finish(&mut s, "commit afb8b30");
+
+    on(&mut s, "feat");
+    finish(&mut s, "commit cf07733");
+    assert_eq!(s.search("cf07733", 5).unwrap()[0].item.id, a);
+
+    on(&mut s, "main");
+    let done = s.discard_branch("feat").unwrap();
+    assert!(done.conflicts.is_empty(), "{:?}", done.conflicts);
+    let r = s.get_item(a).unwrap().resolution.unwrap();
+    assert!(r.starts_with("commit afb8b30"), "{r}");
+    assert!(s.search("cf07733", 5).unwrap().is_empty());
+    assert_eq!(s.search("afb8b30", 5).unwrap()[0].item.id, a);
+}
+
 /// #270: a discard run from a worktree of another branch (verify asks at
 /// the start of any session) writes its undo on `discard:<name>`, not on
 /// that branch: it is not that branch's pending work, so discarding it

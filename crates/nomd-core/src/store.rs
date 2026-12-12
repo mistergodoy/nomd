@@ -11,7 +11,7 @@ use crate::model::{
     Event, Item, ItemDetail, ItemFilter, ItemPatch, Kind, LinkInfo, LinkKind, NewItem, RefKind,
     Rule, RuleTrigger, SearchHit, Session, Status, Waiting,
 };
-use crate::search::{any_of, fts_query, search_text, terms};
+use crate::search::{any_of, fts_query, search_body, search_text, terms};
 use crate::{Error, Result, db, secrets};
 
 /// SQL expression for "now" in the stored format.
@@ -512,7 +512,7 @@ impl Store {
                     new.permanent,
                     w.actor.branch,
                     search_text(title),
-                    body.map(search_text),
+                    search_body(body, None),
                     due,
                     new.every,
                 ],
@@ -614,7 +614,7 @@ impl Store {
                     w.set_field(id, "body", &body, cur.body.as_deref(), body)?;
                     w.conn.execute(
                         "UPDATE items SET search_body = ?1 WHERE id = ?2",
-                        params![body.map(search_text), id],
+                        params![search_body(body, cur.resolution.as_deref()), id],
                     )?;
                     changed = true;
                 }
@@ -793,9 +793,13 @@ impl Store {
             if unarchive {
                 sql.push_str(", archived = 0");
             }
-            if let Some(r) = &resolution {
+            // The resolution is searched with the body (#288).
+            let indexed = resolution.and_then(|r| search_body(cur.body.as_deref(), Some(r)));
+            if let (Some(r), Some(b)) = (&resolution, &indexed) {
                 args.push(r);
                 sql.push_str(&format!(", resolution = ?{}", args.len()));
+                args.push(b);
+                sql.push_str(&format!(", search_body = ?{}", args.len()));
             }
             sql.push_str(" WHERE id = ?3");
             w.conn.execute(&sql, args.as_slice())?;
@@ -1630,7 +1634,8 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Full-text search over title and body, most relevant first.
+    /// Full-text search over title, body and resolution (#288), most
+    /// relevant first.
     /// Includes closed and archived items.
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
         self.search_tagged(query, &[], false, limit)

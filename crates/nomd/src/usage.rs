@@ -305,7 +305,7 @@ pub const CLI: &[Entry] = &[
     },
     Entry {
         name: "search",
-        pt: "Busca de texto nos títulos e corpos",
+        pt: "Busca de texto nos títulos, corpos e resumos de fechamento",
         examples: &[
             ex(
                 "nomd search upload retries",

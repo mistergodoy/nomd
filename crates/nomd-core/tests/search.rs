@@ -1,4 +1,4 @@
-use nomd_core::{Actor, ItemPatch, Kind, NewItem, Store, search};
+use nomd_core::{Actor, ItemPatch, Kept, Kind, NewItem, Status, Store, search};
 
 /// Closes work as the rules ask (#229): through in_progress, with a
 /// summary.
@@ -162,6 +162,84 @@ fn updates_and_closed_items_are_searchable() {
     assert!(ids(&s, "detalhes").is_empty());
     done(&mut s, id[0]).unwrap();
     assert_eq!(ids(&s, "falhas"), vec![id[0]]);
+}
+
+/// Closes work with `summary` as what was done (its resolution).
+fn done_with(s: &mut Store, id: i64, summary: &str) {
+    s.set_status(id, Status::InProgress, None).unwrap();
+    s.finish_item(
+        id,
+        Some(summary),
+        Some(&Kept::Nothing("nada a guardar".into())),
+    )
+    .unwrap();
+}
+
+/// #288: what was done when an item closed (its resolution, out of the body
+/// since v18) is searched with the body, and stays so when the body
+/// changes or the item reopens.
+#[test]
+fn the_resolution_is_searched_with_the_body() {
+    let (mut s, id) = store_with(&[
+        ("Busca sem resultado", Some("Detalhes do defeito")),
+        ("Outro item", None),
+    ]);
+    done_with(
+        &mut s,
+        id[0],
+        "Corrigido em store.rs, commit afb8b30; a causa era o gatilho",
+    );
+    assert_eq!(ids(&s, "afb8b30"), vec![id[0]]);
+    assert_eq!(ids(&s, "gatilhos"), vec![id[0]]);
+    assert_eq!(ids(&s, "\"causa era o gatilho\""), vec![id[0]]);
+    assert_eq!(ids(&s, "defeitos"), vec![id[0]], "the body is still there");
+
+    // A body written after it does not drop the resolution, nor does none.
+    for body in [Some("Texto novo".to_owned()), None] {
+        s.update_item(
+            id[0],
+            ItemPatch {
+                body: Some(body),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(ids(&s, "afb8b30"), vec![id[0]]);
+        assert!(ids(&s, "defeito").is_empty());
+    }
+    // Reopened, it keeps its last resolution; closed again, the new one.
+    s.set_status(id[0], Status::Open, None).unwrap();
+    assert_eq!(ids(&s, "afb8b30"), vec![id[0]]);
+    done_with(&mut s, id[0], "Refeito no commit cf07733");
+    assert_eq!(ids(&s, "cf07733"), vec![id[0]]);
+    assert!(ids(&s, "afb8b30").is_empty());
+    // The title still weighs more than the resolution.
+    done_with(&mut s, id[1], "Busca refeita");
+    assert_eq!(ids(&s, "busca"), vec![id[0], id[1]]);
+}
+
+/// #288: a database indexed before the resolution was searched gets it in
+/// when opened.
+#[test]
+fn resolutions_indexed_before_are_reindexed_on_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    {
+        let mut s = Store::open(&path, Actor::default()).unwrap();
+        let id = s.create_item(NewItem::new(Kind::Bug, "Busca")).unwrap();
+        done_with(&mut s, id, "commit afb8b30");
+    }
+    // As search version 3 left it: the body only, here none.
+    {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.execute_batch(
+            "UPDATE items SET search_body = NULL;
+             UPDATE meta SET value = '3' WHERE key = 'search_version';",
+        )
+        .unwrap();
+    }
+    let s = Store::open(&path, Actor::default()).unwrap();
+    assert_eq!(ids(&s, "afb8b30"), vec![1]);
 }
 
 #[test]
