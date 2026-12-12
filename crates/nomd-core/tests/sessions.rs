@@ -1238,3 +1238,158 @@ fn an_automatic_handoff_is_cut_to_the_room_left() {
     assert!(got.chars().count() >= 200, "{got}");
     assert_eq!(h.next_step.as_deref(), Some("Finish #1."));
 }
+
+/// Tokens the start reads whole from what was recorded: the brief and the
+/// pending handoffs (#172).
+fn start_tokens(s: &Store) -> usize {
+    use nomd_core::context::{DEFAULT_COUNTER, TokenCounter};
+    let brief = s
+        .brief()
+        .unwrap()
+        .map_or(0, |b| DEFAULT_COUNTER.tokens(&format!("{b}\n")));
+    brief
+        + s.pending_handoffs()
+            .unwrap()
+            .iter()
+            .map(|h| DEFAULT_COUNTER.tokens(&nomd_core::render::handoff(h)))
+            .sum::<usize>()
+}
+
+/// A session that changes files, with a long last message, and ends
+/// without a handoff: its draft becomes one.
+fn ends_without_a_handoff(s: &mut Store, n: usize) -> i64 {
+    let sid = s.start_session(Some(&format!("claude-{n}"))).unwrap();
+    saw(s, &[]);
+    let prompt = format!(
+        "Session {n}: {}",
+        "go on with the parser and the lexer ".repeat(10)
+    );
+    let changed = numbered(&format!("crates/parser/src/lexer_{n}_"), 1..=12);
+    s.note_activity(&Activity {
+        prompt: Some(&prompt),
+        files: &changed,
+        transcript: Some("/tmp/t.jsonl"),
+        ..Activity::default()
+    })
+    .unwrap();
+    s.end_session(None).unwrap();
+    sid
+}
+
+/// #286: sessions ending in a row without a handoff, with the start's
+/// budget all but full. Each automatic handoff used to keep 200 + 200
+/// characters however full the budget was, and they piled up past it.
+/// Now one is cut to the room left, and with too little room it is
+/// written whole but closed: in the history, not at the start.
+#[test]
+fn automatic_handoffs_never_take_the_start_past_its_budget() {
+    use nomd_core::context::START_BUDGET;
+    let mut s = store();
+    start(&mut s, "a");
+    let long = "Worked on a long piece of the parser and wrote it all down. ".repeat(100);
+    let a = s.record_session(&long, "Go on with the parser").unwrap();
+
+    let mut sessions = Vec::new();
+    for n in 1..=10 {
+        sessions.push(ends_without_a_handoff(&mut s, n));
+        assert!(
+            start_tokens(&s) <= START_BUDGET,
+            "after {n}: {}",
+            start_tokens(&s)
+        );
+    }
+    let (mut whole, mut cut, mut closed) = (0, 0, 0);
+    for &id in &sessions {
+        let h = s.get_session(id).unwrap().unwrap();
+        assert_eq!(h.handoff_source.as_deref(), Some("draft"));
+        let summary = h.summary.clone().unwrap();
+        let draft = s.draft(id).unwrap().summary();
+        match (h.taken_over_at.is_some(), summary == draft) {
+            (false, true) => whole += 1,
+            (false, false) => {
+                assert!(summary.ends_with('…'), "{summary}");
+                assert!(summary.chars().count() >= 200, "{summary}");
+                cut += 1;
+            }
+            (true, keeps_all) => {
+                assert!(keeps_all, "written whole: {summary}");
+                assert_eq!(h.taken_over_by, None, "no session took it over");
+                closed += 1;
+            }
+        }
+    }
+    assert!(whole > 0 && cut > 0 && closed > 0, "{whole} {cut} {closed}");
+    assert_eq!(whole + cut + closed, 10);
+    // The event says why: no one closed it.
+    let last = *sessions.last().unwrap();
+    let why: String = s
+        .connection()
+        .query_row(
+            "SELECT new_value FROM events
+              WHERE target_type = 'session' AND target_id = ?1 AND field = 'taken_over'",
+            [last],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(why, "no room at the start");
+    let text = start(&mut s, "b");
+    assert!(!text.contains(&format!("session {last} (")), "{text}");
+
+    // Room again: the next one is pending.
+    s.close_handoff(a).unwrap();
+    let next = ends_without_a_handoff(&mut s, 11);
+    assert!(pending(&s).contains(&next));
+    assert!(start_tokens(&s) <= START_BUDGET);
+}
+
+/// #286: the model's summary takes the place of the draft it rewrites. A
+/// draft closed for lack of room stays closed, now with the model's text
+/// whole; a pending draft whose room cannot hold 200 characters of each
+/// part of the summary stays as it is.
+#[test]
+fn a_model_summary_takes_only_the_place_of_the_draft_it_rewrites() {
+    use nomd_core::context::START_BUDGET;
+    let mut s = store();
+    start(&mut s, "a");
+    let long = "Worked on a long piece of the parser and wrote it all down. ".repeat(100);
+    s.record_session(&long, "Go on with the parser").unwrap();
+    // A short draft: it fits whole in what is left, then the rest fills.
+    let short = s.start_session(Some("claude-short")).unwrap();
+    s.note_activity(&Activity {
+        transcript: Some("/tmp/short.jsonl"),
+        ..Activity::default()
+    })
+    .unwrap();
+    s.create_item(NewItem::new(Kind::Task, "x")).unwrap();
+    s.end_session(None).unwrap();
+    let draft = s.get_session(short).unwrap().unwrap();
+    let mut n = 0;
+    let closed = loop {
+        n += 1;
+        let id = ends_without_a_handoff(&mut s, n);
+        if s.get_session(id).unwrap().unwrap().taken_over_at.is_some() {
+            break id;
+        }
+    };
+    assert!(pending(&s).contains(&short));
+
+    let summary = "The model summarized a long transcript at length. ".repeat(20);
+    let next = "Finish the lexer and its tests, then the parser's error recovery. ".repeat(5);
+    s.take_summary_job(short).unwrap().unwrap();
+    assert!(!s.set_model_handoff(short, &summary, &next).unwrap());
+    assert_eq!(
+        s.get_session(short).unwrap().unwrap(),
+        draft,
+        "the draft stays, pending"
+    );
+    assert!(start_tokens(&s) <= START_BUDGET);
+
+    s.take_summary_job(closed).unwrap().unwrap();
+    assert!(s.set_model_handoff(closed, &summary, &next).unwrap());
+    let h = s.get_session(closed).unwrap().unwrap();
+    assert_eq!(h.handoff_source.as_deref(), Some("model"));
+    assert!(h.taken_over_at.is_some(), "still closed");
+    assert_eq!(h.summary.as_deref(), Some(summary.trim()), "whole");
+    assert_eq!(h.next_step.as_deref(), Some(next.trim()));
+    assert!(start_tokens(&s) <= START_BUDGET);
+}

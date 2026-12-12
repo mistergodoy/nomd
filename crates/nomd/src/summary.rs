@@ -128,6 +128,11 @@ fn summarize(store: &mut Store, id: i64) -> Result<String> {
     let (done, next) = parse(&out).map_err(anyhow::Error::msg)?;
     if store.set_model_handoff(id, &done, &next)? {
         Ok(format!("summarized by {model}"))
+    } else if store
+        .get_session(id)?
+        .is_some_and(|s| s.handoff_source.as_deref() == Some("draft"))
+    {
+        Ok("the draft handoff stays: no room at the start for the summary".to_owned())
     } else {
         Ok("the session recorded its own handoff meanwhile".to_owned())
     }

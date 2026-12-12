@@ -362,29 +362,45 @@ impl Writer<'_> {
     /// the draft is pending again and will be asked of a model again; a
     /// model's only rewrites it. Written when a session ends, it cannot be
     /// refused like the agent's: it is cut to the room the brief and the
-    /// other pending handoffs leave in `START_BUDGET` (#172).
+    /// other pending handoffs leave in `START_BUDGET` (#172). When that
+    /// room cannot hold `FIT_MIN_CHARS` of each part (#286), a draft is
+    /// written whole but closed at once, taken over by no session: in the
+    /// history and on the web page, not at the start; and a model's text
+    /// is not written (`false`): the pending draft keeps its place. Before
+    /// #286 each one kept 200 + 200 characters however full the budget
+    /// was, and sessions ending in a row without a handoff piled them up
+    /// past it.
     pub(crate) fn auto_handoff(
         &self,
         id: i64,
         summary: &str,
         next_step: &str,
         source: &str,
-    ) -> Result<()> {
-        let (old_summary, old_next, taken_over): (Option<String>, Option<String>, bool) =
-            self.conn.query_row(
-                "SELECT summary, next_step, taken_over_at IS NOT NULL FROM sessions WHERE id = ?1",
-                [id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?;
+    ) -> Result<bool> {
+        let mut session = self.conn.query_row(
+            &format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE id = ?1"),
+            [id],
+            session_from_row,
+        )?;
+        let (old_summary, old_next) = (session.summary.take(), session.next_step.take());
         // Made by nomd, not the agent: masked, never refused (#169).
-        let summary: &str = &crate::secrets::mask(summary);
-        let next_step: &str = &crate::secrets::mask(next_step);
-        let (summary, next_step) = if source == "draft" || !taken_over {
+        let summary = crate::secrets::mask(summary).into_owned();
+        let next_step = crate::secrets::mask(next_step).into_owned();
+        // A draft is pending again; a model's text only takes the place of
+        // the draft it rewrites, pending or not.
+        let fitted = if source == "draft" || session.taken_over_at.is_none() {
             let room = START_BUDGET.saturating_sub(self.start_budget_used(Some(id))?);
-            fit_handoff(summary, next_step, room)
+            session.handoff_source = Some(source.to_owned());
+            fit_handoff(&session, &summary, &next_step, room)
         } else {
-            (summary.to_owned(), next_step.to_owned())
+            Some((summary.clone(), next_step.clone()))
         };
+        if fitted.is_none() && source != "draft" {
+            return Ok(false);
+        }
+        // No room: the draft is written whole, closed below.
+        let no_room = fitted.is_none();
+        let (summary, next_step) = fitted.unwrap_or((summary, next_step));
         let (summary, next_step) = (summary.as_str(), next_step.as_str());
         self.conn.execute(
             "UPDATE sessions SET summary = ?1, next_step = ?2, handoff_source = ?3,
@@ -415,13 +431,32 @@ impl Writer<'_> {
                 Some(next_step),
             )?;
         }
+        if no_room {
+            self.conn.execute(
+                &format!(
+                    "UPDATE sessions SET taken_over_at = {NOW}, taken_over_by = NULL
+                      WHERE id = ?1"
+                ),
+                [id],
+            )?;
+            // Not "closed": no one closed it, and discarding the branch
+            // does not make it pending again (`branch::plan`).
+            self.event(
+                "session",
+                &sid,
+                "update",
+                Some("taken_over"),
+                None,
+                Some(NO_ROOM),
+            )?;
+        }
         self.conn.execute(
             "UPDATE sessions SET handoff_event = (SELECT max(id) FROM events),
                     handoff_commit = commit_hash
               WHERE id = ?1",
             [id],
         )?;
-        Ok(())
+        Ok(true)
     }
 
     /// When session `id` ends: if it left no handoff (or only an automatic
@@ -451,28 +486,56 @@ impl Writer<'_> {
     }
 }
 
-/// An automatic handoff cut to `room` tokens (#172): the next step keeps
-/// up to a third of it, the summary the rest, each at least
-/// `FIT_MIN_CHARS` (a handoff too short to say anything helps no one).
-fn fit_handoff(summary: &str, next: &str, room: usize) -> (String, String) {
-    // The header line ("session N (time on branch, automatic: …)").
-    const HEADER: usize = 60;
-    let cost = DEFAULT_COUNTER.tokens(&format!("done: {summary}\nnext: {next}\n")) + HEADER;
-    if cost <= room {
-        return (summary.to_owned(), next.to_owned());
+/// Session `s`'s automatic handoff cut to `room` tokens, counted as
+/// `start_budget_used` counts it (#172): the next step keeps up to a third
+/// of what fits, or more if the summary needs less, and the summary the
+/// rest. `None` when that would leave a part with fewer than
+/// `FIT_MIN_CHARS` characters, or than the whole of a shorter one: a
+/// handoff too short to say anything helps no one (#286).
+fn fit_handoff(s: &Session, summary: &str, next: &str, room: usize) -> Option<(String, String)> {
+    let shown = |summary: &str, next: &str| {
+        let mut s = s.clone();
+        s.summary = Some(summary.to_owned());
+        s.next_step = Some(next.to_owned());
+        crate::render::handoff(&s)
+    };
+    if DEFAULT_COUNTER.tokens(&shown(summary, next)) <= room {
+        return Some((summary.to_owned(), next.to_owned()));
     }
-    // "done: ", "next: ", the line ends and the two "…".
-    let chars = ((room.saturating_sub(HEADER) as f64) * DEFAULT_COUNTER.0) as usize;
-    let chars = chars.saturating_sub(16);
-    let next_len = next.chars().count();
-    let next_max = next_len.min(chars / 3).max(FIT_MIN_CHARS.min(next_len));
-    let summary_max = chars.saturating_sub(next_max).max(FIT_MIN_CHARS);
-    (cut_chars(summary, summary_max), cut_chars(next, next_max))
+    let len = |t: &str| t.chars().count();
+    let (summary_len, next_len) = (len(summary), len(next));
+    let (summary_min, next_min) = (summary_len.min(FIT_MIN_CHARS), next_len.min(FIT_MIN_CHARS));
+    // What the header line, "done: ", "next: ", the line ends and the two
+    // "…" leave of the room.
+    let fixed = len(&shown("", "")) + 2;
+    let mut chars = ((room as f64 * DEFAULT_COUNTER.0) as usize).saturating_sub(fixed);
+    // The estimate is exact but for rounding: checked, one less at a time.
+    loop {
+        if chars < summary_min + next_min {
+            return None;
+        }
+        let next_max = next_len
+            .min((chars / 3).max(chars.saturating_sub(summary_len)))
+            .clamp(next_min, chars - summary_min);
+        let cut = (
+            cut_chars(summary, chars - next_max),
+            cut_chars(next, next_max),
+        );
+        if DEFAULT_COUNTER.tokens(&shown(&cut.0, &cut.1)) <= room {
+            return Some(cut);
+        }
+        chars = chars.checked_sub(1)?;
+    }
 }
 
-/// What an automatic handoff keeps of each part at least, however full
-/// the budget is.
+/// What an automatic handoff must keep of each part (or all of a shorter
+/// one) to be pending for the start: with less room, a draft is recorded
+/// closed and a model's text is not written (#286).
 const FIT_MIN_CHARS: usize = 200;
+
+/// The `taken_over` value of an automatic handoff recorded closed, with
+/// no room at the start (#286).
+const NO_ROOM: &str = "no room at the start";
 
 fn cut_chars(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
@@ -729,7 +792,9 @@ impl Store {
     }
 
     /// Replaces a draft handoff with a model's summary. `false` if it is no
-    /// longer a draft (the agent recorded one meanwhile).
+    /// longer a draft (the agent recorded one meanwhile), or if the draft
+    /// is pending and the summary does not fit in its room at the start
+    /// even cut (#286): the draft stays.
     pub fn set_model_handoff(&mut self, id: i64, summary: &str, next_step: &str) -> Result<bool> {
         let (summary, next_step) = (summary.trim(), next_step.trim());
         if summary.is_empty() || next_step.is_empty() {
@@ -741,10 +806,7 @@ impl Store {
                 [id],
                 |r| r.get(0),
             )?;
-            if draft {
-                w.auto_handoff(id, summary, next_step, "model")?;
-            }
-            Ok(draft)
+            Ok(draft && w.auto_handoff(id, summary, next_step, "model")?)
         })
     }
 }

@@ -34,7 +34,8 @@
 //! never cut. `START_BUDGET` holds the brief and the pending handoffs
 //! together, and it is checked when they are written: `Store::set_brief`
 //! and `Store::record_session` refuse what would go past it, and the
-//! automatic handoff is cut to fit when written (`Writer::auto_handoff`).
+//! automatic handoff is cut to fit when written (`Writer::auto_handoff`),
+//! or written closed when the room left cannot hold a useful one (#286).
 //! Only the title lines, a listing and not a record, have a room of their
 //! own: what the budget has left, and at least `START_TITLES_MAX` percent
 //! of it; a line says how many did not fit. Those items come
