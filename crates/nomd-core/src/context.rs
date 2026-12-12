@@ -44,7 +44,14 @@
 //! brings only the rules and handoffs not given yet: the conversation
 //! still has the rest.
 //! The MCP tool `todo` does not send again what this put in the
-//! conversation (`Store::brief_given`, `Store::handoff_given`).
+//! conversation (`Store::brief_given`, `Store::handoff_given`), and sends
+//! what it did not, recorded as given: the brief, the handoffs and, when
+//! the MCP server's instructions only point to the guide
+//! ([`GUIDE_POINTER`]), the guide (`Store::guide_given`). A start that
+//! never came (the SessionStart hook failed or timed out, and the message
+//! hook opened the session) has given none of them (#257): the message
+//! hook says so once per epoch and sends the agent to `todo`, and the
+//! `always` rules come with the message's context, as always.
 //!
 //! Claude Code passes a hook's text on whole up to 10,000 characters;
 //! past that the agent gets a file path and the first 2,000 characters,
@@ -1077,7 +1084,8 @@ is none in no_notes.";
 
 /// The MCP server's instructions when nomd's SessionStart hook is
 /// installed: that hook already opens the session with [`GUIDE`], and
-/// Claude Code would put both in the conversation (#82).
+/// Claude Code would put both in the conversation (#82). A conversation
+/// that start never reached gets the guide from `todo` (#257).
 pub const GUIDE_POINTER: &str = "\
 nomd: this project's memory (brief, rules, tasks, bugs, decisions, notes, handoffs) lives in \
 the nomd database. Its usage guide opens every session, in the context the nomd hooks inject; \
@@ -1356,22 +1364,37 @@ fn item_block(i: &Item) -> std::result::Result<String, String> {
 
 impl Store {
     /// Whether this conversation got the project brief in its current
-    /// epoch: the start context put it there, recorded as its `project`
-    /// piece. Decided by what was delivered, not by the session having
-    /// been opened by the SessionStart hook (#244, #257): a start that
-    /// left the brief out to stay under Claude Code's limit, or that never
-    /// ran, did not give it, and `todo` brings it. A subagent's
-    /// conversation starts without it.
+    /// epoch: the start context put it there, or `todo` brought it, each
+    /// recorded as the `project` piece. Decided by what was delivered, not
+    /// by the session having been opened by the SessionStart hook (#244,
+    /// #257): a start that left the brief out to stay under Claude Code's
+    /// limit, or that never ran, did not give it, and `todo` brings it. A
+    /// subagent's conversation starts without it.
     pub fn brief_given(&self) -> Result<bool> {
+        self.text_given("project")
+    }
+
+    /// Whether this conversation got nomd's usage guide in its current
+    /// epoch: the start context opens with it (its `guide` piece), the
+    /// SubagentStart hook gives a subagent its own, and `todo` brings it to
+    /// a conversation whose start never came (#257). Decided by what was
+    /// delivered, as [`Store::brief_given`].
+    pub fn guide_given(&self) -> Result<bool> {
+        self.text_given("guide")
+    }
+
+    /// Whether this conversation got the piece of text `piece` in its
+    /// current epoch (`false` without a session).
+    pub fn text_given(&self, piece: &str) -> Result<bool> {
         let Some(id) = self.actor().session_id else {
             return Ok(false);
         };
         Ok(self.connection().query_row(
             "SELECT EXISTS (SELECT 1 FROM injections
-                             WHERE session_id = ?1 AND target_type = 'text' AND piece = 'project'
-                               AND title_only = 0 AND agent IS ?2
+                             WHERE session_id = ?1 AND target_type = 'text' AND piece = ?2
+                               AND title_only = 0 AND agent IS ?3
                                AND epoch = (SELECT context_epoch FROM sessions WHERE id = ?1))",
-            params![id, self.actor().agent],
+            params![id, piece, self.actor().agent],
             |r| r.get(0),
         )?)
     }
@@ -1387,17 +1410,7 @@ impl Store {
         text: &str,
         counter: &dyn TokenCounter,
     ) -> Result<Option<String>> {
-        let Some(session) = self.actor().session_id else {
-            return Ok(None);
-        };
-        let given: bool = self.connection().query_row(
-            "SELECT EXISTS (SELECT 1 FROM injections
-                             WHERE session_id = ?1 AND piece = ?2 AND agent IS ?3
-                               AND epoch = (SELECT context_epoch FROM sessions WHERE id = ?1))",
-            params![session, piece, self.actor().agent],
-            |r| r.get(0),
-        )?;
-        if given {
+        if self.actor().session_id.is_none() || self.text_given(piece)? {
             return Ok(None);
         }
         self.record_text("pulled", piece, Some(via), text, counter)?;

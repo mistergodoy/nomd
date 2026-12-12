@@ -1701,6 +1701,7 @@ fn piece_label(piece: &str) -> &'static str {
         "compact" => t("compaction instructions"),
         "instructions" => t("MCP server instructions"),
         "claim" => t("claim with nothing related"),
+        "missed start" => t("notice of a start that did not come"),
         _ => t("text"),
     }
 }

@@ -984,16 +984,34 @@ impl Nomd {
         description = "Start here: the project brief, the handoffs not taken over yet, then the to-do list: the items that can be started now (open, no open blocker, no open child; the items in progress are not in it), most urgent first. limit: only the next N of them; tags: only some topics' items (a worktree with a focus lists only its topics unless all_topics)."
     )]
     fn todo(&self, Parameters(p): Parameters<Todo>) -> ToolResult {
+        // The instructions only point to the guide: the start brings it.
+        let pointer = self.instructions == nomd_core::context::GUIDE_POINTER;
         self.with(false, |s| {
             let mut out = String::new();
+            let counter = &nomd_core::context::DEFAULT_COUNTER;
+            // A start that never reached this conversation (the SessionStart
+            // hook failed or timed out) did not give the guide the
+            // instructions point to (#257): it comes here, once. A
+            // subagent's conversation gets the subagent's.
+            if pointer && !s.guide_given()? {
+                let guide = if s.actor().agent.is_some() {
+                    crate::hook::SUBAGENT_GUIDE
+                } else {
+                    nomd_core::context::GUIDE
+                };
+                s.record_text("pulled", "guide", Some("MCP todo"), guide, counter)?;
+                out.push_str(guide);
+                out.push_str("\n\n");
+            }
             // What the start context already put in this conversation is
             // not sent again: one line stands for it. What it left out, or
-            // a start that never came, is sent (#244).
-            let given = s.brief_given()?;
+            // a start that never came, is sent (#244), and recorded: the
+            // next call does not send it again (#257).
             if let Some(brief) = s.brief()? {
-                if given {
-                    out.push_str("project: the brief given at the start of this session\n\n");
+                if s.brief_given()? {
+                    out.push_str("project: the brief, already in this conversation\n\n");
                 } else {
+                    s.record_text("pulled", "project", Some("MCP todo"), &brief, counter)?;
                     out.push_str("project:\n");
                     out.push_str(&brief);
                     out.push_str("\n\n");

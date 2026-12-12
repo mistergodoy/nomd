@@ -911,6 +911,71 @@ fn the_start_stays_under_claude_codes_limit() {
     assert_eq!(recorded, text);
 }
 
+/// #257: the start never reached the conversation (nomd's SessionStart
+/// hook failed or timed out) and the message hook opened the session. The
+/// message says so, once per context epoch, before its context, and points
+/// to `todo`; the `always` rules come with that context. Without nomd's
+/// start hook installed, or after a start that came, no such line.
+#[test]
+fn a_message_says_when_the_start_never_came() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    ok(d, &db, &["init"]);
+    ok(d, &db, &["rule", "add", "Answer in Portuguese", "--always"]);
+    ok(d, &db, &["brief", "--set", "A parser for config files."]);
+    let cwd = d.to_str().unwrap();
+    // The user's own ~/.claude settings stay out of the test.
+    let home = [("USERPROFILE", cwd), ("HOME", cwd)];
+    let run = |event: &str, input: Value| -> String {
+        let out = nomd_env(d, &db, &["hook", event], &input.to_string(), None, &home);
+        assert!(
+            out.status.success(),
+            "hook {event}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8(out.stdout).unwrap();
+        if text.trim().is_empty() {
+            return String::new();
+        }
+        let v: Value = serde_json::from_str(&text).unwrap();
+        context(&v).to_owned()
+    };
+    let prompt = |session: &str, text: &str| {
+        run(
+            "prompt",
+            json!({"session_id": session, "cwd": cwd, "prompt": text}),
+        )
+    };
+    let missed = "did not reach this conversation";
+
+    // No start hook: nothing was meant to start the conversation.
+    let plain = prompt("plain", "hello");
+    assert!(plain.contains("Answer in Portuguese"), "{plain}");
+    assert!(!plain.contains(missed), "{plain}");
+
+    ok(d, &db, &["init", "--hooks"]);
+    let (_, last) = recorded_since(&db, 0);
+    let first = prompt("failed", "hello");
+    assert!(
+        first.starts_with("nomd: the start of this session's nomd context did not reach"),
+        "{first}"
+    );
+    assert!(first.contains("Call the nomd tool todo"), "{first}");
+    assert!(first.contains("Answer in Portuguese"), "{first}");
+    let (recorded, _) = recorded_since(&db, last);
+    assert_eq!(recorded, first, "recorded as sent (#103)");
+    assert!(!prompt("failed", "and now?").contains(missed), "once");
+
+    // A start that came gave the guide: nothing to say.
+    let start = run(
+        "session-start",
+        json!({"session_id": "fine", "cwd": cwd, "source": "startup"}),
+    );
+    assert!(start.contains("A parser for config files."), "{start}");
+    assert!(!prompt("fine", "hello").contains(missed));
+}
+
 /// #165: a database migrated by a newer nomd. The message hook warns and
 /// lets the message through instead of blocking the conversation; the
 /// start says the same; the others stay quiet.

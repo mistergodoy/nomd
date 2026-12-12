@@ -10,7 +10,9 @@
 //!   agent work without its memory. A message Claude Code writes itself
 //!   (a subagent's report, a background task's notification: see
 //!   [`automatic`]) gets nothing and does not become the session's last
-//!   request (#147).
+//!   request (#147). When the start never reached the conversation (the
+//!   SessionStart hook failed or timed out), it says so once and sends
+//!   the agent to `todo` ([`missed_start`], #257).
 //! - `stop`: if the session wrote to the database or committed (HEAD
 //!   moved) after its last handoff, asks the agent for `record_session`
 //!   before stopping. Claude Code has no hook before `/clear` in which the
@@ -344,6 +346,11 @@ fn handle(event: Event, db: Option<PathBuf>) -> Result<Option<String>> {
                 return Ok(None);
             }
             note(&mut store, Some(&prompt))?;
+            // Recorded before the message's context, as it goes before it.
+            let missed = missed_start(&store, &cwd)?;
+            if let Some(line) = missed {
+                store.record_text("prompt", MISSED_START_PIECE, None, line, &DEFAULT_COUNTER)?;
+            }
             let changed = git::changed_files(&cwd);
             let judge = crate::relevance::from_env();
             let ctx = store.context_prompt_with(
@@ -353,7 +360,8 @@ fn handle(event: Event, db: Option<PathBuf>) -> Result<Option<String>> {
                 &DEFAULT_COUNTER,
                 judge.as_deref(),
             )?;
-            Ok(context_output(event, &ctx.text))
+            let text = format!("{}{}", missed.unwrap_or_default(), ctx.text);
+            Ok(context_output(event, &text))
         }
         Event::Stop => {
             if store.attach_session(session)?.is_none() {
@@ -446,6 +454,37 @@ const AUTOMATIC: [&str; 5] = [
 fn automatic(prompt: &str) -> bool {
     let p = prompt.trim_start();
     AUTOMATIC.iter().any(|a| p.starts_with(a))
+}
+
+/// What the message hook says when the start never reached the
+/// conversation (#257), before the message's context. The `always` rules
+/// come with that context; the rest of the start, from `todo`.
+const MISSED_START: &str = "nomd: the start of this session's nomd context did not reach this \
+conversation (nomd's SessionStart hook failed or timed out), so it lacks nomd's usage guide, the \
+project brief and the pending handoffs. Call the nomd tool todo: it brings what this conversation \
+was not given (without the tool, `nomd context` prints the start).\n";
+
+/// The piece [`MISSED_START`] is recorded as.
+const MISSED_START_PIECE: &str = "missed start";
+
+/// [`MISSED_START`] when nomd's SessionStart hook is installed for the
+/// worktree and its start did not reach this conversation in its current
+/// epoch (#257): it failed or timed out (it fails without blocking, #53),
+/// and this hook opened the session. Known by what was delivered: the
+/// guide that opens every start ([`Store::guide_given`]), which `todo`
+/// also brings. Once per epoch: the conversation keeps the line. `None`
+/// otherwise; without the start hook nothing was meant to start the
+/// conversation, and the MCP server's instructions are the guide itself.
+fn missed_start(store: &Store, cwd: &Path) -> Result<Option<&'static str>> {
+    if store.guide_given()? || store.text_given(MISSED_START_PIECE)? {
+        return Ok(None);
+    }
+    let root = store
+        .actor()
+        .worktree
+        .as_deref()
+        .map_or_else(|| cwd.to_owned(), PathBuf::from);
+    Ok(start_hook_installed(&root).then_some(MISSED_START))
 }
 
 /// What a subagent's conversation starts with (#150): where the memory

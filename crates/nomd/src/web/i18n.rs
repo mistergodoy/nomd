@@ -282,6 +282,7 @@ pub fn pt(en: &str) -> Option<&'static str> {
         "compaction instructions" => "instruções para a compactação",
         "MCP server instructions" => "instruções do servidor MCP",
         "claim with nothing related" => "claim sem nada relacionado",
+        "notice of a start that did not come" => "aviso de início que não chegou",
         "text" => "texto",
         "Nothing was injected." => "Nada foi injetado.",
         "When" => "Quando",

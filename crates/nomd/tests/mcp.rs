@@ -6,6 +6,7 @@ use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
+use nomd_core::context::GUIDE;
 use nomd_core::{Actor, Store};
 use serde_json::{Value, json};
 
@@ -621,6 +622,17 @@ fn ids_sent_as_text_are_accepted() {
     c.close();
 }
 
+/// nomd's SessionStart hook in the worktree `dir`'s settings, as `init
+/// --hooks` writes it.
+fn install_start_hook(dir: &Path) {
+    std::fs::create_dir_all(dir.join(".claude")).unwrap();
+    std::fs::write(
+        dir.join(".claude").join("settings.local.json"),
+        r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"nomd hook session-start"}]}]}}"#,
+    )
+    .unwrap();
+}
+
 /// With nomd's SessionStart hook installed, the guide comes with the start
 /// context: the server's instructions only point to it (#82).
 #[test]
@@ -628,12 +640,7 @@ fn instructions_point_to_the_guide_when_the_start_hook_brings_it() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("state.db");
     drop(Store::open(&db, Actor::default()).unwrap());
-    std::fs::create_dir_all(dir.path().join(".claude")).unwrap();
-    std::fs::write(
-        dir.path().join(".claude").join("settings.local.json"),
-        r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"nomd hook session-start"}]}]}}"#,
-    )
-    .unwrap();
+    install_start_hook(dir.path());
 
     let mut c = Client::spawn(&db);
     let init = c.request(
@@ -651,12 +658,14 @@ fn instructions_point_to_the_guide_when_the_start_hook_brings_it() {
     c.close();
 }
 
-/// `todo` right after the start context (#80): the brief and the handoffs
-/// the hook injected are not sent again, and are not recorded as read.
+/// `todo` right after the start context (#80): the guide, the brief and
+/// the handoffs the hook injected are not sent again, and are not recorded
+/// as read.
 #[test]
 fn todo_does_not_repeat_the_start_context() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("state.db");
+    install_start_hook(dir.path());
     let mut s = Store::open(&db, Actor::default()).unwrap();
     s.set_brief("A parser for config files. Rust.").unwrap();
     s.start_session(Some("cc-old")).unwrap();
@@ -690,7 +699,12 @@ fn todo_does_not_repeat_the_start_context() {
     );
     c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
     let todo = c.ok("todo", json!({}));
+    assert!(!todo.contains(GUIDE), "{todo}");
     assert!(!todo.contains("A parser for config files"), "{todo}");
+    assert!(
+        todo.contains("project: the brief, already in this conversation"),
+        "{todo}"
+    );
     assert!(!todo.contains("write the hooks"), "{todo}");
     assert!(
         todo.contains(&format!("session {old}: already in this conversation")),
@@ -734,8 +748,74 @@ fn todo_brings_the_brief_the_start_did_not_give() {
     c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
     let todo = c.ok("todo", json!({}));
     assert!(todo.contains("A parser for config files"), "{todo}");
-    assert!(!todo.contains("given at the start"), "{todo}");
+    assert!(!todo.contains("already in this conversation"), "{todo}");
+    // Recorded as given (#257): the next call does not send it again.
+    let again = c.ok("todo", json!({}));
+    assert!(!again.contains("A parser for config files"), "{again}");
+    assert!(
+        again.contains("project: the brief, already in this conversation"),
+        "{again}"
+    );
     c.close();
+}
+
+/// #257: with nomd's start hook installed, the server's instructions only
+/// point to the guide. A conversation that start never reached (the hook
+/// failed or timed out, and the message hook opened the session) gets the
+/// guide from `todo`, once, recorded as given; a subagent whose
+/// SubagentStart failed gets the subagent's.
+#[test]
+fn todo_brings_the_guide_the_start_did_not_give() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    install_start_hook(dir.path());
+    let mut s = Store::open(&db, Actor::default()).unwrap();
+    let sid = s.start_session(Some("cc-new")).unwrap();
+    drop(s);
+
+    let mut c = Client::spawn_as(&db, Some("cc-new"));
+    c.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "nomd-test", "version": "0"}
+        }),
+    );
+    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let todo = c.ok("todo", json!({}));
+    assert!(todo.starts_with(GUIDE), "{todo}");
+    let again = c.ok("todo", json!({}));
+    assert!(!again.contains(GUIDE), "once: {again}");
+
+    // A subagent of the session, as the PreToolUse hook records its call.
+    pre_tool_use(&db, "cc-new", "toolu_sub", Some("a1"));
+    let sub = c.ok_call("todo", json!({}), "toolu_sub");
+    assert!(sub.starts_with("nomd: "), "{sub}");
+    assert!(sub.contains("You are a subagent"), "{sub}");
+    assert!(!sub.contains(GUIDE), "{sub}");
+    c.close();
+
+    let s = Store::open(&db, Actor::default()).unwrap();
+    let pulled: Vec<(Option<String>, String)> = s
+        .connection()
+        .prepare(
+            "SELECT agent, text FROM injections
+              WHERE session_id = ?1 AND origin = 'pulled' AND piece = 'guide'
+                AND via = 'MCP todo' ORDER BY id",
+        )
+        .unwrap()
+        .query_map([sid], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(pulled.len(), 2, "{pulled:?}");
+    assert_eq!(pulled[0], (None, GUIDE.to_owned()));
+    assert_eq!(pulled[1].0.as_deref(), Some("a1"));
+    assert!(
+        sub.starts_with(&pulled[1].1),
+        "recorded as sent: {pulled:?}"
+    );
 }
 
 /// nomd's PreToolUse hook, as Claude Code runs it before the nomd tool call
