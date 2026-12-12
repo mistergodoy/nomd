@@ -368,3 +368,248 @@ fn the_conversion_goes_agent_files_first_then_by_category() {
     let inv = mdarchive::inventory_text(&s.md_files(None).unwrap());
     assert!(inv.contains("done:\n") && inv.contains("rule R1"), "{inv}");
 }
+
+/// A symbolic link at `link` to `target`, or `false` where this machine
+/// cannot make one: Windows without the privilege (os error 1314, no
+/// Developer Mode), where the test is skipped. Anywhere else a failure
+/// fails the test.
+fn symlink(target: &Path, link: &Path, dir: bool) -> bool {
+    #[cfg(unix)]
+    {
+        let _ = dir;
+        std::os::unix::fs::symlink(target, link)
+            .unwrap_or_else(|e| panic!("symlink {}: {e}", link.display()));
+        true
+    }
+    #[cfg(windows)]
+    {
+        let made = if dir {
+            std::os::windows::fs::symlink_dir(target, link)
+        } else {
+            std::os::windows::fs::symlink_file(target, link)
+        };
+        match made {
+            Ok(()) => true,
+            Err(e) if e.raw_os_error() == Some(1314) => {
+                eprintln!("skipped: this Windows cannot make a symbolic link ({e})");
+                false
+            }
+            Err(e) => panic!("symlink {}: {e}", link.display()),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target, link, dir);
+        false
+    }
+}
+
+fn is_link(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+}
+
+#[test]
+fn a_symbolic_link_is_archived_by_its_content_and_leaves_the_worktree() {
+    // #273: AGENTS.md -> CLAUDE.md, the common case. The link came first
+    // and was moved; from the archive it pointed to a CLAUDE.md not there
+    // yet, and the archive stopped with the link gone and no row.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    write(
+        root,
+        "CLAUDE.md",
+        "# Rules\n\n- Run the tests before a commit.\n",
+    );
+    if !symlink(Path::new("CLAUDE.md"), &root.join("AGENTS.md"), false) {
+        return;
+    }
+    // A link to a live file out of the project.
+    let outside = tempfile::tempdir().unwrap();
+    write(
+        outside.path(),
+        "shared.md",
+        "# Shared\n\nFor every project.\n",
+    );
+    assert!(symlink(
+        &outside.path().join("shared.md"),
+        &root.join("shared.md"),
+        false
+    ));
+
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let archive = root.join(".git").join("nomd").join("archive");
+    let found = mdarchive::scan(&s, root, &[]).unwrap();
+    let get = |p: &str| found.iter().find(|f| f.path == p).unwrap();
+    let agents = get("AGENTS.md");
+    assert_eq!(agents.link.as_deref(), Some("CLAUDE.md"));
+    assert_eq!(agents.action, Action::Archive);
+    assert_eq!(get("CLAUDE.md").link, None);
+    assert_eq!(
+        get("CLAUDE.md").action,
+        Action::Duplicate("AGENTS.md".into())
+    );
+    assert!(get("shared.md").link.is_some());
+
+    // What the archive before #273 left there: the link itself, moved.
+    // Replaced by the content, never written through.
+    let old = archive.join(&agents.sha256[..12]).join("AGENTS.md");
+    std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+    assert!(symlink(Path::new("CLAUDE.md"), &old, false));
+
+    let rows = mdarchive::archive(&mut s, root, &archive, &found).unwrap();
+    assert_eq!(rows.len(), 3);
+    for p in ["AGENTS.md", "CLAUDE.md", "shared.md"] {
+        assert!(
+            root.join(p).symlink_metadata().is_err(),
+            "{p} left the worktree"
+        );
+    }
+    for r in &rows {
+        let copy = archive.join(&r.archive_path);
+        assert!(
+            !is_link(&copy) && copy.is_file(),
+            "{} archived as a file of its own",
+            r.path
+        );
+    }
+    assert!(
+        outside.path().join("shared.md").is_file(),
+        "what a link points to stays"
+    );
+    let row = |p: &str| rows.iter().find(|r| r.path == p).unwrap();
+    let a = row("AGENTS.md");
+    assert_eq!(a.status, "pending");
+    assert_eq!(
+        (
+            row("CLAUDE.md").status.as_str(),
+            row("CLAUDE.md").duplicate_of
+        ),
+        ("converted", Some(a.id))
+    );
+    assert!(
+        s.md_part(&archive, a.id, 1)
+            .unwrap()
+            .contains("Run the tests")
+    );
+    // The live file changes: the archived copy does not follow it.
+    write(outside.path(), "shared.md", "changed\n");
+    assert!(
+        s.md_part(&archive, row("shared.md").id, 1)
+            .unwrap()
+            .contains("For every project")
+    );
+
+    // Put back, it comes back as a file.
+    s.md_restore(root, &archive, a.id, None).unwrap();
+    let back = root.join("AGENTS.md");
+    assert!(!is_link(&back));
+    assert_eq!(
+        std::fs::read_to_string(back).unwrap(),
+        "# Rules\n\n- Run the tests before a commit.\n"
+    );
+}
+
+#[test]
+fn a_symbolic_link_that_cannot_be_archived_stays_with_nothing_recorded() {
+    // #273: whatever fails, the link is still in the worktree, and
+    // nothing in the archive or in md_files.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    write(
+        root,
+        "CLAUDE.md",
+        "# Rules\n\n- Run the tests before a commit.\n",
+    );
+    if !symlink(Path::new("CLAUDE.md"), &root.join("AGENTS.md"), false) {
+        return;
+    }
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let archive = root.join(".git").join("nomd").join("archive");
+    let found = mdarchive::scan(&s, root, &[]).unwrap();
+    let copy = archive.join(&found[0].sha256[..12]).join("AGENTS.md");
+
+    // What it points to changed since the scan.
+    write(root, "CLAUDE.md", "# Rules\n\n- Something else.\n");
+    let err = mdarchive::archive(&mut s, root, &archive, &found)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("AGENTS.md") && err.contains("changed since the scan"),
+        "{err}"
+    );
+    assert!(is_link(&root.join("AGENTS.md")));
+    assert!(copy.symlink_metadata().is_err());
+    assert!(s.md_files(None).unwrap().is_empty());
+
+    // What it points to is gone.
+    std::fs::remove_file(root.join("CLAUDE.md")).unwrap();
+    let err = mdarchive::archive(&mut s, root, &archive, &found)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("AGENTS.md") && err.contains("cannot read"),
+        "{err}"
+    );
+    assert!(is_link(&root.join("AGENTS.md")));
+    assert!(copy.symlink_metadata().is_err());
+    assert!(s.md_files(None).unwrap().is_empty());
+}
+
+#[test]
+fn a_restore_is_refused_where_a_symbolic_link_is_even_one_pointing_nowhere() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    write(
+        root,
+        "CLAUDE.md",
+        "# Rules\n\n- Run the tests before a commit.\n",
+    );
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let archive = root.join(".git").join("nomd").join("archive");
+    let found = mdarchive::scan(&s, root, &[]).unwrap();
+    let rows = mdarchive::archive(&mut s, root, &archive, &found).unwrap();
+    if !symlink(Path::new("elsewhere.md"), &root.join("CLAUDE.md"), false) {
+        return;
+    }
+    let err = s
+        .md_restore(root, &archive, rows[0].id, None)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("exists again"), "{err}");
+    assert!(
+        root.join("elsewhere.md").symlink_metadata().is_err(),
+        "not written where the link points"
+    );
+}
+
+#[test]
+fn outside_git_a_folder_link_is_not_followed_and_a_dangling_link_is_left_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    if nomd_core::git::ls_files(root).is_some() {
+        eprintln!("skipped: the temporary folder is inside a git worktree");
+        return;
+    }
+    write(root, "notes.md", "# Notes\n");
+    let other = tempfile::tempdir().unwrap();
+    write(other.path(), "theirs.md", "# Another project\n");
+    if !symlink(other.path(), &root.join("docs"), true) {
+        return;
+    }
+    // A loop: followed, the walk would never end.
+    assert!(symlink(root, &root.join("again"), true));
+    assert!(symlink(
+        Path::new("missing.md"),
+        &root.join("dangling.md"),
+        false
+    ));
+
+    let s = Store::open_in_memory(Actor::default()).unwrap();
+    let found = mdarchive::scan(&s, root, &[]).unwrap();
+    let paths: Vec<&str> = found.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, ["notes.md"]);
+}

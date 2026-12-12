@@ -267,20 +267,26 @@ pub fn md_scan(
         println!("(no markdown files in {})", root.display());
         return Ok(());
     }
-    let width = found.iter().map(|f| f.path.len()).max().unwrap_or(4).max(4);
+    let shown: Vec<String> = found
+        .iter()
+        .map(|f| match &f.link {
+            Some(to) => format!("{} -> {to}", f.path),
+            None => f.path.clone(),
+        })
+        .collect();
+    let width = shown.iter().map(String::len).max().unwrap_or(4).max(4);
     println!(
         "{:<width$}  {:>6}  {:>5}  {:<12}  action",
         "path", "lines", "parts", "sha256"
     );
-    for f in &found {
+    for (f, path) in found.iter().zip(&shown) {
         let action = match &f.action {
             Action::Archive => "archive, to convert".to_owned(),
             Action::Duplicate(of) => format!("archive, duplicate of {of}"),
             Action::Keep(why) => format!("keep: {why}"),
         };
         println!(
-            "{:<width$}  {:>6}  {:>5}  {:<12}  {action}",
-            f.path,
+            "{path:<width$}  {:>6}  {:>5}  {:<12}  {action}",
             f.lines,
             f.parts,
             &f.sha256[..12]
@@ -293,6 +299,15 @@ pub fn md_scan(
     if moving == 0 {
         println!("\nnothing to archive.");
         return Ok(());
+    }
+    if found
+        .iter()
+        .any(|f| f.link.is_some() && !matches!(f.action, Action::Keep(_)))
+    {
+        println!(
+            "\na symbolic link (->) is archived by the content it points to: the link leaves \
+             the worktree, and what it points to stays unless it is archived on its own line."
+        );
     }
     if !apply {
         println!(

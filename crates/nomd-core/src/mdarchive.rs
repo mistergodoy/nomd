@@ -38,6 +38,17 @@
 //!    ([`Store::md_restore`]) only when the user asks (decision of the
 //!    owner, 08/12/2026), and a later scan leaves it where it is.
 //!
+//! A **symbolic link** (`AGENTS.md -> CLAUDE.md`) is what Claude Code
+//! reads through it: the scan inventories the content it points to, and
+//! the archive keeps a copy of that content as a file of its own, never the
+//! link, which in the archive would point somewhere else or to a live file
+//! (#273). The content is read before anything moves (what it points to
+//! may be archived first), and the link leaves the worktree only once the
+//! copy is checked and recorded; what it points to stays where it is,
+//! unless the scan archives it on its own row. Put back, it comes back as
+//! a file. Outside git, a link to a folder is not followed, as git does
+//! not follow one.
+//!
 //! **Parts** ([`split_parts`]): a long file confuses the agent and costs a
 //! long tool result, so it is read in parts of about [`PART_CHARS`]
 //! characters. A part ends between blocks (a paragraph, a list, a code
@@ -49,6 +60,7 @@
 //! Each part says the headings it falls under. Joined, the parts are the
 //! file.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{OptionalExtension, params};
@@ -94,6 +106,9 @@ pub struct Found {
     pub sha256: String,
     pub parts: usize,
     pub action: Action,
+    /// For a symbolic link, what it points to, as written in it: the size,
+    /// lines and checksum are of that content (see the module docs).
+    pub link: Option<String>,
 }
 
 /// One row of `md_files`.
@@ -188,7 +203,10 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 
 /// Markdown files of the worktree at `root`: those git lists, or outside
 /// git every one under `root` but in hidden directories, `target` and
-/// `node_modules`.
+/// `node_modules`. Only what reads as a file: a symbolic link that points
+/// nowhere is left out. Outside git a link to a folder is not followed,
+/// as git does not follow one: it may lead out of the project, or back
+/// into it.
 fn markdown_files(root: &Path) -> Result<Vec<String>> {
     if let Some(files) = git::ls_files(root) {
         return Ok(files
@@ -203,7 +221,9 @@ fn markdown_files(root: &Path) -> Result<Vec<String>> {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
             let path = entry.path();
-            if path.is_dir() {
+            // `file_type` does not follow a link: a link to a folder is
+            // not a folder here.
+            if entry.file_type()?.is_dir() {
                 if !(name.starts_with('.') && name != ".claude")
                     && name != "target"
                     && name != "node_modules"
@@ -211,6 +231,7 @@ fn markdown_files(root: &Path) -> Result<Vec<String>> {
                     dirs.push(path);
                 }
             } else if is_markdown(&name)
+                && path.is_file()
                 && let Ok(rel) = path.strip_prefix(root)
             {
                 out.push(rel.to_string_lossy().replace('\\', "/"));
@@ -251,7 +272,15 @@ pub fn scan(store: &Store, root: &Path, exclude: &[String]) -> Result<Vec<Found>
         if inside.as_deref().is_some_and(|a| path.starts_with(a)) {
             continue;
         }
-        let raw = std::fs::read(root.join(&path))?;
+        let full = root.join(&path);
+        // Through a link: what it points to is what Claude Code reads.
+        let raw = std::fs::read(&full)?;
+        let link = is_symlink(&full).then(|| {
+            std::fs::read_link(&full).map_or_else(
+                |_| "?".to_owned(),
+                |t| t.to_string_lossy().replace('\\', "/"),
+            )
+        });
         let text = String::from_utf8_lossy(&raw);
         let sha = sha256_hex(&raw);
         let known: Option<(i64, String)> = store
@@ -287,21 +316,37 @@ pub fn scan(store: &Store, root: &Path, exclude: &[String]) -> Result<Vec<Found>
             path,
             sha256: sha,
             action,
+            link,
         });
     }
     Ok(out)
 }
 
+/// Whether `path` is a symbolic link itself (not followed).
+fn is_symlink(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+}
+
 /// Moves the files `found` marks to archive into `archive_root` and
 /// records them (see the module docs). Returns the rows written, in order.
 /// A file whose copy does not match its checksum is put back and the
-/// archive stops there with an error.
+/// archive stops there with an error. A symbolic link is archived by the
+/// content it points to, read before anything moves, and stays in place,
+/// with nothing recorded, when any step of its archive fails.
 pub fn archive(
     store: &mut Store,
     root: &Path,
     archive_root: &Path,
     found: &[Found],
 ) -> Result<Vec<MdFile>> {
+    // Read now: a link may point to a file archived before its turn, and
+    // from the archive its relative target would point elsewhere (#273).
+    let mut linked: HashMap<&str, std::io::Result<Vec<u8>>> = found
+        .iter()
+        .filter(|f| !matches!(f.action, Action::Keep(_)) && is_symlink(&root.join(&f.path)))
+        .map(|f| (f.path.as_str(), std::fs::read(root.join(&f.path))))
+        .collect();
     let mut written = Vec::new();
     for f in found {
         let duplicate_of = match &f.action {
@@ -322,42 +367,117 @@ pub fn archive(
         if let Some(dir) = to.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        move_file(&from, &to)?;
-        if sha256_hex(&std::fs::read(&to)?) != f.sha256 {
-            move_file(&to, &from)?;
-            return Err(Error::invalid(format!(
-                "{}: the archived copy does not match its checksum; left in place",
-                f.path
-            )));
-        }
-        let session = store.actor().session_id;
-        let id = {
-            let conn = store.connection();
-            conn.execute(
-                "INSERT INTO md_files(path, sha256, bytes, lines, parts, archive_path, status,
-                                      duplicate_of, done_at, session_id, note)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6,
-                         CASE WHEN ?7 IS NULL THEN 'pending' ELSE 'converted' END, ?7,
-                         CASE WHEN ?7 IS NULL THEN NULL
-                              ELSE strftime('%Y-%m-%dT%H:%M:%SZ','now') END,
-                         ?8,
-                         CASE WHEN ?7 IS NULL THEN NULL ELSE 'same content as md #' || ?7 END)",
-                params![
-                    f.path,
-                    f.sha256,
-                    f.bytes as i64,
-                    f.lines as i64,
-                    f.parts as i64,
-                    rel,
-                    duplicate_of,
-                    session
-                ],
-            )?;
-            conn.last_insert_rowid()
+        let id = if let Some(content) = linked.remove(f.path.as_str()) {
+            archive_link(store, f, &rel, duplicate_of, &from, &to, content)?
+        } else {
+            move_file(&from, &to)?;
+            if sha256_hex(&std::fs::read(&to)?) != f.sha256 {
+                move_file(&to, &from)?;
+                return Err(Error::invalid(format!(
+                    "{}: the archived copy does not match its checksum; left in place",
+                    f.path
+                )));
+            }
+            insert_md(store, f, &rel, duplicate_of)?
         };
         written.push(store.md_file(id)?);
     }
     Ok(written)
+}
+
+/// The row of `f`, archived at `rel`. Returns its id.
+fn insert_md(store: &Store, f: &Found, rel: &str, duplicate_of: Option<i64>) -> Result<i64> {
+    let conn = store.connection();
+    conn.execute(
+        "INSERT INTO md_files(path, sha256, bytes, lines, parts, archive_path, status,
+                              duplicate_of, done_at, session_id, note)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6,
+                 CASE WHEN ?7 IS NULL THEN 'pending' ELSE 'converted' END, ?7,
+                 CASE WHEN ?7 IS NULL THEN NULL
+                      ELSE strftime('%Y-%m-%dT%H:%M:%SZ','now') END,
+                 ?8,
+                 CASE WHEN ?7 IS NULL THEN NULL ELSE 'same content as md #' || ?7 END)",
+        params![
+            f.path,
+            f.sha256,
+            f.bytes as i64,
+            f.lines as i64,
+            f.parts as i64,
+            rel,
+            duplicate_of,
+            store.actor().session_id
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// Archives the symbolic link `from` by `content`, what it pointed to when
+/// the archive began: written at `to` as a file of its own and checked
+/// there, recorded, and only then the link is removed. On any failure the
+/// link stays where it was, with no row and nothing written in the archive.
+fn archive_link(
+    store: &Store,
+    f: &Found,
+    rel: &str,
+    duplicate_of: Option<i64>,
+    from: &Path,
+    to: &Path,
+    content: std::io::Result<Vec<u8>>,
+) -> Result<i64> {
+    let content = content.map_err(|e| {
+        Error::invalid(format!(
+            "{}: cannot read what the symbolic link points to ({e}); left in place",
+            f.path
+        ))
+    })?;
+    if sha256_hex(&content) != f.sha256 {
+        return Err(Error::invalid(format!(
+            "{}: what the symbolic link points to changed since the scan; left in place",
+            f.path
+        )));
+    }
+    // The same content archived before at this path stays as it is. A
+    // link here (the archive before #273 moved the link itself) is
+    // replaced, never written through.
+    let same = !is_symlink(to) && std::fs::read(to).is_ok_and(|b| sha256_hex(&b) == f.sha256);
+    let wrote = !same;
+    if wrote {
+        if is_symlink(to) {
+            std::fs::remove_file(to)?;
+        }
+        let copied = std::fs::write(to, &content)
+            .and_then(|()| std::fs::read(to))
+            .map(|b| sha256_hex(&b) == f.sha256);
+        if !matches!(copied, Ok(true)) {
+            let _ = std::fs::remove_file(to);
+            let why = copied.err().map_or_else(
+                || "it does not match its checksum".to_owned(),
+                |e| e.to_string(),
+            );
+            return Err(Error::invalid(format!(
+                "{}: cannot archive a copy of what the symbolic link points to ({why}); \
+                 left in place",
+                f.path
+            )));
+        }
+    }
+    let undo = || {
+        if wrote {
+            let _ = std::fs::remove_file(to);
+        }
+    };
+    let id = insert_md(store, f, rel, duplicate_of).inspect_err(|_| undo())?;
+    if let Err(e) = std::fs::remove_file(from) {
+        let _ = store
+            .connection()
+            .execute("DELETE FROM md_files WHERE id = ?1", [id]);
+        undo();
+        return Err(Error::invalid(format!(
+            "{}: cannot remove the symbolic link ({e}); left in place",
+            f.path
+        )));
+    }
+    Ok(id)
 }
 
 /// Renames, or copies and removes across file systems.
@@ -939,7 +1059,8 @@ impl Store {
 
     /// Puts archived file `id` back at its path in the worktree at `root`
     /// (documentation for people, or a mistake). Refused if a file is
-    /// there now. Returns the path.
+    /// there now, or a symbolic link, even one pointing nowhere: the copy
+    /// would be written where it points. Returns the path.
     pub fn md_restore(
         &mut self,
         root: &Path,
@@ -953,7 +1074,7 @@ impl Store {
             return Err(Error::invalid(format!("md #{id} was already put back")));
         }
         let to = root.join(&f.path);
-        if to.exists() {
+        if to.symlink_metadata().is_ok() {
             return Err(Error::invalid(format!(
                 "md #{id}: {} exists again; not overwritten",
                 f.path
