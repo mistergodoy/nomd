@@ -42,7 +42,8 @@
 //! as titles only (#92): the agent calls `show` for one it needs, and a
 //! message about one still brings its body. The title lines are recorded
 //! as `title_only` (see below). A resume in the same epoch (`Store::context_resume`)
-//! brings only the rules and handoffs not given yet: the conversation
+//! brings only the rules and handoffs not given yet, or changed since
+//! (a handoff rewritten after it was given, #309): the conversation
 //! still has the rest.
 //! The MCP tool `todo` does not send again what this put in the
 //! conversation (`Store::brief_given`, `Store::handoff_given`), and sends
@@ -696,11 +697,12 @@ impl<'a> Builder<'a> {
     }
 
     /// Whether this session already got `target` in the current epoch and
-    /// it has not changed since (`changed_at`, its last change, when it has
-    /// one), or wrote it itself ([`Builder::written_here`]). A change made
-    /// by this session alone does not count: the agent made it, so the
-    /// conversation has it (an update, a claim, a tag).
-    fn already(&self, target: Target, changed_at: Option<&str>) -> Result<bool> {
+    /// it has not changed since (`changed_at`, its last change), or wrote
+    /// it itself ([`Builder::written_here`]). A change made by this session
+    /// alone does not count: the agent made it, so the conversation has it
+    /// (an update, a claim, a tag). A handoff goes by
+    /// [`Store::handoff_given`] instead: its text alone counts (#309).
+    fn already(&self, target: Target, changed_at: &str) -> Result<bool> {
         let Some((session, epoch)) = self.session else {
             return Ok(false);
         };
@@ -713,7 +715,7 @@ impl<'a> Builder<'a> {
                              WHERE i.session_id = ?1 AND i.epoch = ?2 AND i.agent IS ?7
                                AND i.target_type = ?3 AND i.target_id = ?4
                                AND i.title_only = 0
-                               AND (?5 IS NULL OR (i.seen_event IS NULL AND i.at >= ?5)
+                               AND ((i.seen_event IS NULL AND i.at >= ?5)
                                     OR NOT EXISTS (
                                     SELECT 1 FROM events e
                                      WHERE (CASE WHEN i.seen_event IS NULL THEN e.at > i.at
@@ -2050,7 +2052,7 @@ impl Store {
         b.section("rules");
         for r in self.list_rules(false)?.into_iter().filter(|r| r.always) {
             let t = Target::Rule(r.id);
-            if !b.already(t, Some(&r.updated_at))?
+            if !b.already(t, &r.updated_at)?
                 && !b.push(
                     &render::rule_line(&r),
                     t,
@@ -2064,10 +2066,12 @@ impl Store {
 
         // Every handoff not taken over yet, newest first: with sessions in
         // parallel, the latest one does not carry the others' next steps.
+        // One this conversation got is left out only as it is now: one
+        // rewritten since comes again on a resume (#309), as in `todo`.
         b.section("pending handoffs");
         for s in self.pending_handoffs()? {
             let t = Target::Session(s.id);
-            if b.already(t, None)? {
+            if self.handoff_given(s.id)? {
                 continue;
             }
             if !b.push(
@@ -2163,9 +2167,7 @@ impl Store {
         let why = BTreeSet::from([Signal::Trigger]);
         for r in &rules {
             let t = Target::Rule(r.id);
-            if !b.already(t, Some(&r.updated_at))?
-                && !b.push(&render::rule_line(r), t, TRIGGER, &why)
-            {
+            if !b.already(t, &r.updated_at)? && !b.push(&render::rule_line(r), t, TRIGGER, &why) {
                 b.index(rule_index_line(r), Some(t));
             }
         }
@@ -2356,7 +2358,7 @@ impl Store {
                 let i = &items[&id];
                 if weak(&why[&id])
                     && s >= THRESHOLD
-                    && !b.already(Target::Item(id), Some(&i.updated_at))?
+                    && !b.already(Target::Item(id), &i.updated_at)?
                 {
                     weak_items.push((id, s + item_bonus(i)));
                 }
@@ -2369,7 +2371,7 @@ impl Store {
                 };
                 if weak(&rule_why[&id])
                     && s >= THRESHOLD
-                    && !b.already(Target::Rule(id), Some(&r.updated_at))?
+                    && !b.already(Target::Rule(id), &r.updated_at)?
                 {
                     weak_rules.push((id, s));
                 }
@@ -2509,7 +2511,7 @@ impl Store {
                 continue;
             };
             let t = Target::Rule(id);
-            if !b.already(t, Some(&r.updated_at))?
+            if !b.already(t, &r.updated_at)?
                 && !b.push(&render::rule_line(r), t, score, &rule_why[&id])
             {
                 b.index(rule_index_line(r), Some(t));
@@ -2520,7 +2522,7 @@ impl Store {
         for (id, score, _) in ranked {
             let i = &items[&id];
             let t = Target::Item(id);
-            if b.already(t, Some(&i.updated_at))? {
+            if b.already(t, &i.updated_at)? {
                 continue;
             }
             // Given whole in this epoch and changed since by someone else:
@@ -2676,7 +2678,7 @@ impl Store {
             };
             if !matches!(i.kind, Kind::Decision | Kind::Note)
                 || !enters_uncited(&i)
-                || b.already(Target::Item(other), Some(&i.updated_at))?
+                || b.already(Target::Item(other), &i.updated_at)?
                 || b.listed(Target::Item(other))?
             {
                 continue;

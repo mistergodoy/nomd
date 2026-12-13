@@ -353,6 +353,44 @@ fn a_handoff_rewritten_after_it_was_read_is_given_again() {
     assert_eq!(s.get_session(a).unwrap().unwrap().taken_over_by, Some(c));
 }
 
+/// #309: a resume in the same epoch leaves out a handoff the conversation
+/// got only as it is now: one rewritten since comes again, as in `todo`
+/// (#223), and recording then takes it over.
+#[test]
+fn a_resume_brings_a_handoff_rewritten_after_the_start_again() {
+    use nomd_core::context::{DEFAULT_COUNTER, START_BUDGET};
+    let resume = |s: &Store| {
+        s.context_resume(START_BUDGET, &DEFAULT_COUNTER)
+            .unwrap()
+            .text
+    };
+    let mut s = store();
+    start(&mut s, "a");
+    let a = s.record_session("did A", "do A2").unwrap();
+    assert!(start(&mut s, "c").contains("did A"));
+    let c = s.actor().session_id.unwrap();
+
+    // Unchanged: the conversation has it, the resume does not repeat it.
+    assert!(!resume(&s).contains("did A"));
+
+    // A, still open, writes it again; C is resumed.
+    s.set_session(Some(a));
+    s.record_session("did A and more", "do A3").unwrap();
+    s.set_session(Some(c));
+    let text = resume(&s);
+    assert!(
+        text.contains("did A and more") && text.contains("do A3"),
+        "{text}"
+    );
+    assert!(s.handoff_given(a).unwrap());
+    // Given now: the next resume does not repeat it.
+    assert!(!resume(&s).contains("did A"));
+
+    // C records its own and takes A's over.
+    s.record_session("did C", "do C2").unwrap();
+    assert_eq!(s.get_session(a).unwrap().unwrap().taken_over_by, Some(c));
+}
+
 /// What `todo` and `nomd handoff` do: the mark, then the read, then the
 /// record.
 fn read_handoffs(s: &mut Store) {
