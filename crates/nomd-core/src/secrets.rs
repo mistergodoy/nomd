@@ -48,11 +48,13 @@
 //!
 //! Not secrets: commit hashes, UUIDs and other hex strings (session ids,
 //! sha256), Claude Code's call and agent ids (`toolu_`, `msg_`, `agent_`),
-//! placeholders (`$TOKEN`, `<token>`, `***`, `${VAR}`) and text this module
+//! placeholders (`$TOKEN`, `<token>`, `***`, `${VAR}`), the name of a
+//! secret, or `pass`, in its place (#361: `postgres://user:password@localhost`,
+//! `mysql://root:pass@localhost`, `f(token=token)`) and text this module
 //! already masked. But a value an older nomd masked only up to its first
-//! space or delimiter (before #360) is masked whole: the rest of it after
-//! the mask (`password="[secret: …] rest"`) is part of the secret, and
-//! masking it again gives what masking the original gives now.
+//! space or delimiter (before #360) is masked whole: what follows the mask
+//! from a space or a delimiter on is the rest of the secret, and masking it
+//! again gives what masking the original gives now.
 
 use std::borrow::Cow;
 
@@ -240,9 +242,17 @@ fn secret_name(key: &str) -> bool {
     })
 }
 
+/// A value that stands for the secret instead of holding it: `$VAR`,
+/// `<x>`, `***`, `${X}`, `your_…`, a word like `example` or `changeme`, or
+/// the name of a secret, or `pass`, in its place (#361): the password of
+/// `postgres://user:password@localhost`, `mysql://root:pass@…`,
+/// `f(token=token)`.
 fn placeholder(v: &str) -> bool {
     let lower = v.to_lowercase();
+    let word = lower.replace('-', "_");
     v.starts_with(['$', '%', '<', '{', '*', '['])
+        || word == "pass"
+        || SECRET_NAMES.contains(&word.as_str())
         || v.contains("...")
         || v.contains('…')
         || v.chars().all(|c| c == v.chars().next().unwrap_or(' '))
@@ -1296,6 +1306,77 @@ mod tests {
         ] {
             assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
         }
+    }
+
+    #[test]
+    fn a_word_in_place_of_the_secret_is_not_one() {
+        // #361: the name of a secret, or `pass`, where the value goes, as in
+        // the examples of documentation and in code.
+        for text in [
+            "DATABASE_URL=postgres://user:password@localhost:5432/db",
+            "scheme://user:password@host",
+            "mysql://root:pass@localhost/app",
+            "mysql://root:PASS@localhost/app.",
+            "redis://:secret@localhost:6379",
+            "https://USER:TOKEN@github.com/o/r.git",
+            "https://oauth2:token@gitlab.com/o/r.git",
+            "postgresql://admin:senha@db:5432/app",
+            "ftp://me:pwd@ftp.example.com/",
+            "postgres://u:Password@h/db?password=password",
+            "https://u:api-key@h/",
+            "amqp://guest:passwd@rabbit:5672/",
+            "password=password",
+            "PASSWORD=secret",
+            "Client(api_key=api_key, token=token, password=pass)",
+            r#"{"password": "password", "token": "token"}"#,
+        ] {
+            assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
+        }
+        // A word with more to it is a password.
+        let url = "[secret: a password in a URL]";
+        let a = "[secret: a password or token assigned to a name]";
+        let cases = [
+            (
+                "postgres://user:password1@localhost/db".to_string(),
+                format!("postgres://user:{url}@localhost/db"),
+            ),
+            (
+                "mysql://root:passw0rd@localhost/app".to_string(),
+                format!("mysql://root:{url}@localhost/app"),
+            ),
+            (
+                "redis://:secret22@localhost".to_string(),
+                format!("redis://:{url}@localhost"),
+            ),
+            (
+                "https://user:tokens@host/".to_string(),
+                format!("https://user:{url}@host/"),
+            ),
+            ("password=passwords".to_string(), format!("password={a}")),
+            ("PASSWORD=supersecret".to_string(), format!("PASSWORD={a}")),
+            (
+                r#"password = "my password""#.to_string(),
+                format!(r#"password = "{a}""#),
+            ),
+        ];
+        for (text, want) in cases {
+            assert_eq!(mask(&text), want, "{text}");
+            assert!(refuse("the body", &text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn this_module_s_documentation_holds_no_secret() {
+        // #361: the examples of what counts as a secret in the module's
+        // documentation are written so as to be none, as a note or a
+        // README that cites them.
+        let doc = include_str!("secrets.rs")
+            .lines()
+            .filter_map(|l| l.strip_prefix("//!"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let found: Vec<&str> = scan(&doc).iter().map(|s| &doc[s.start..s.end]).collect();
+        assert!(found.is_empty(), "{found:?}");
     }
 
     #[test]

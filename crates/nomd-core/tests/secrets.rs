@@ -268,6 +268,44 @@ fn code_that_gives_a_secret_name_something_is_kept() {
     assert_eq!(last, code);
 }
 
+/// #361: a URL whose password is a word in its place, as documentation
+/// writes it, is no secret: the note that explains `DATABASE_URL` is
+/// written, the README line is imported as it is. A real one is refused.
+#[test]
+fn a_word_in_place_of_the_password_is_kept() {
+    let url = "DATABASE_URL=postgres://user:password@localhost:5432/db";
+    let body = format!("The format: {url}, or mysql://root:pass@localhost/app");
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let mut new = NewItem::new(Kind::Note, "DATABASE_URL");
+    new.body = Some(body.clone());
+    s.create_item(new).unwrap();
+    s.import_entries(
+        "README.md",
+        &[Entry::Item {
+            kind: Kind::Note,
+            title: "Setup".to_owned(),
+            body: Some(url.to_owned()),
+            done: false,
+            parent: None,
+        }],
+    )
+    .unwrap();
+    for want in [&body, url] {
+        assert_eq!(
+            count(
+                &s,
+                &format!("SELECT count(*) FROM items WHERE body = '{want}'")
+            ),
+            1,
+            "{want}"
+        );
+    }
+
+    let mut new = NewItem::new(Kind::Note, "DATABASE_URL");
+    new.body = Some("postgres://user:hunter22@localhost:5432/db".to_owned());
+    refused(s.create_item(new), "the body");
+}
+
 /// #360: a password with spaces in quotes, or with a parenthesis, is whole:
 /// refused in a body, masked whole in the user's message; and what an
 /// older nomd masked only in part is masked whole by `verify --fix`.
