@@ -2,7 +2,7 @@ use nomd_core::context::{
     DEFAULT_COUNTER, JUDGE_FAILED_PIECE, PROMPT_BUDGET, RelevanceAsk, RelevanceJudge, START_BUDGET,
     Signal,
 };
-use nomd_core::metrics::Outcome;
+use nomd_core::metrics::{ItemOutcome, Outcome};
 use nomd_core::{Actor, ItemPatch, Kind, NewItem, Status, Store};
 
 #[test]
@@ -121,6 +121,67 @@ fn a_change_after_the_delivery_is_a_hit_even_after_an_earlier_one() {
         "{st:?}"
     );
     assert_eq!(st.missed, vec![id], "{st:?}");
+}
+
+/// #301: a `show` before the delivery is the agent looking for the item (a
+/// miss), not a read of what was given; only a `show` after it is. Within
+/// one second too: the order the entries were recorded in tells.
+#[test]
+fn a_show_before_the_delivery_is_not_a_read() {
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let new = |s: &mut Store, t: &str| s.create_item(NewItem::new(Kind::Task, t)).unwrap();
+    let early = new(&mut s, "looked for an hour before it was given");
+    let close = new(&mut s, "looked for in the second it was given");
+    let sid = s.start_session(Some("claude-1")).unwrap();
+    s.record_pull(early, "MCP show", "the item").unwrap();
+    s.connection()
+        .execute(
+            "UPDATE injections SET at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 hour')",
+            [],
+        )
+        .unwrap();
+    s.record_pull(close, "MCP show", "the item").unwrap();
+    // A compaction: the conversation lost both, a message brings them
+    // whole, and the agent leaves them alone.
+    s.reset_context().unwrap();
+    let ctx = s
+        .context_prompt(
+            &format!("#{early} #{close}"),
+            &[],
+            PROMPT_BUDGET,
+            &DEFAULT_COUNTER,
+        )
+        .unwrap();
+    assert_eq!(ctx.injected, 2);
+
+    let st = s.session_stat(sid).unwrap().unwrap();
+    assert_eq!(
+        (st.injected, st.hits, st.read, st.noise),
+        (2, 0, 0, 2),
+        "{st:?}"
+    );
+    assert_eq!(st.outcomes.get(&early), Some(&ItemOutcome::Noise));
+    assert_eq!(st.outcomes.get(&close), Some(&ItemOutcome::Noise));
+    assert_eq!(
+        st.by_signal.get(&Some(Signal::Cited)),
+        Some(&Outcome {
+            given: 2,
+            hits: 0,
+            read: 0,
+            noise: 2
+        }),
+        "{st:?}"
+    );
+    // The miss still goes by the time, so whether `close` is one depends on
+    // the clock (#441).
+    assert!(st.missed.contains(&early), "{st:?}");
+
+    // Pulled again, after the delivery: now a read, and still a miss.
+    s.record_pull(early, "MCP show", "the item").unwrap();
+    let st = s.session_stat(sid).unwrap().unwrap();
+    assert_eq!((st.read, st.noise), (1, 1), "{st:?}");
+    assert_eq!(st.outcomes.get(&early), Some(&ItemOutcome::Read));
+    assert!(st.missed.contains(&early), "{st:?}");
 }
 
 #[test]

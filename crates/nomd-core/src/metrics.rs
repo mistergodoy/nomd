@@ -4,7 +4,9 @@
 //! - **hit**: an item injected (at start or by a prompt) that the session
 //!   then changed (a change after the delivery counts even if the session
 //!   had also changed it before, #248);
-//! - **read**: injected, not changed, but pulled with `show`;
+//! - **read**: injected, not changed, but pulled with `show` after it was
+//!   given. A `show` before the delivery is the agent looking for the item
+//!   (a miss), not a read of what was given (#301);
 //! - **noise**: injected and never touched;
 //! - **miss**: an item the session pulled or changed without having been
 //!   given it first (it had to look for it). Items the session created are
@@ -301,6 +303,10 @@ fn stats_of(
     let mut given: BTreeMap<i64, String> = BTreeMap::new();
     let mut why: BTreeMap<i64, Vec<Option<Signal>>> = BTreeMap::new();
     let mut pulled: BTreeMap<i64, String> = BTreeMap::new();
+    // Items pulled after they were first given: a read (#301). The rows
+    // come in the order they were recorded, so "after" holds even within
+    // one second, where comparing the times would not tell.
+    let mut pulled_after_given: BTreeSet<i64> = BTreeSet::new();
     // First time each item came as a title line only.
     let mut listed: BTreeMap<i64, String> = BTreeMap::new();
     let mut prompt_times: BTreeSet<String> = BTreeSet::new();
@@ -331,6 +337,9 @@ fn stats_of(
         if title_only {
             listed.entry(id).or_insert(at);
         } else if origin == "pulled" {
+            if given.contains_key(&id) {
+                pulled_after_given.insert(id);
+            }
             pulled.entry(id).or_insert(at);
         } else if let std::collections::btree_map::Entry::Vacant(slot) = given.entry(id) {
             slot.insert(at);
@@ -401,7 +410,7 @@ fn stats_of(
             if last_changed.get(id).is_some_and(|c| c >= at) {
                 s.hits += 1;
                 (ItemOutcome::Hit, |o| &mut o.hits)
-            } else if pulled.contains_key(id) {
+            } else if pulled_after_given.contains(id) {
                 s.read += 1;
                 (ItemOutcome::Read, |o| &mut o.read)
             } else {
