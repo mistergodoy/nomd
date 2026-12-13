@@ -289,6 +289,18 @@ nomd context --prompt "fix the upload retry" # shows what the judge kept and dro
   suggested too, without a judge: this project had 464 such citations.
   `nomd citations` lists the ones already written, item by item, to
   review: it links nothing.
+- **Contradictions**: when the new item is a decision, the same request
+  also sends the live decisions and notes closest to it in words (up to
+  6, as above) and the active rules closest to it (up to 3, the first
+  1,500 characters of each), and asks whether the new decision diverges
+  from or contradicts each. The decision is created all the same; the
+  answer names each one Jev reads so from 0.7, for the agent to look at
+  both and decide: discard the old one and link `supersedes`, correct one
+  of them, or leave both. On this project, 15 decisions written to
+  contradict one already recorded (a decision, a note or a rule) named it
+  from 0.81 in two runs; 15 written to agree with one never passed 0.61;
+  the 82 live decisions, each against its candidates, got two notes, one
+  of them a real divergence between two decisions.
 
 ## Quick start (Claude Code)
 

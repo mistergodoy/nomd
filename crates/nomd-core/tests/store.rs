@@ -1506,6 +1506,74 @@ fn related_items_are_of_any_kind_done_ones_too() {
     );
 }
 
+/// What a new decision may contradict (#494): live decisions and notes,
+/// and active rules, that share enough words.
+#[test]
+fn conflict_candidates_are_live_decisions_notes_and_rules() {
+    let mut s = store();
+    let decision = s
+        .create_item(NewItem::new(
+            Kind::Decision,
+            "Uploads retry 503 errors three times",
+        ))
+        .unwrap();
+    let note = s
+        .create_item(NewItem::new(
+            Kind::Note,
+            "Upload 503 errors seen twice a day",
+        ))
+        .unwrap();
+    let task = s
+        .create_item(NewItem::new(Kind::Task, "Retry the upload on 503 errors"))
+        .unwrap();
+    let dropped = s
+        .create_item(NewItem::new(
+            Kind::Decision,
+            "Uploads never retry 503 errors",
+        ))
+        .unwrap();
+    s.set_status(dropped, Status::Discarded, None).unwrap();
+    let mut found: Vec<i64> = s
+        .conflict_items("Uploads retry 503 errors once", None, None, 6)
+        .unwrap()
+        .into_iter()
+        .map(|h| h.item.id)
+        .collect();
+    found.sort_unstable();
+    assert_eq!(found, [decision, note]);
+    let _ = task;
+    assert_eq!(
+        s.conflict_items("Uploads retry 503 errors once", None, Some(note), 6)
+            .unwrap()
+            .into_iter()
+            .map(|h| h.item.id)
+            .collect::<Vec<_>>(),
+        [decision]
+    );
+
+    let close = s
+        .create_rule(
+            "project",
+            "Uploads that get 503 errors are never retried",
+            true,
+        )
+        .unwrap();
+    let off = s
+        .create_rule("project", "Upload 503 errors go to the retry queue", false)
+        .unwrap();
+    s.set_rule_active(off, false).unwrap();
+    s.create_rule("project", "Commit after the tests pass", true)
+        .unwrap();
+    let rules: Vec<i64> = s
+        .conflict_rules("Uploads retry 503 errors once", None, 3)
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(rules, [close]);
+    assert!(s.conflict_rules("", None, 3).unwrap().is_empty());
+}
+
 /// What a text cites as `#N` with no link (#239).
 #[test]
 fn unlinked_citations_are_the_new_ones_with_no_tie() {

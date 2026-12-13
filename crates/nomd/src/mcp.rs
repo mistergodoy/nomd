@@ -762,7 +762,7 @@ pub struct SetRuleActive {
 #[tool_router]
 impl Nomd {
     #[tool(
-        description = "Create an item: task, debt (tech debt), decision, note or bug. Search first: an item of the same kind already about the subject is complemented (update_item), not recorded twice. A judge checks it: when it reads the item as the same thing as one already recorded, it is not created and the answer names that one (not_same_as overrides, after looking). After creating, it may read it otherwise and say so in a note: another kind, another item inside it (a decision in a task, a bug in a note) to record apart, its main topic missing from tags, or items it bears on or cites as #N with no link, with the link to make. The agent decides."
+        description = "Create an item: task, debt (tech debt), decision, note or bug. Search first: an item of the same kind already about the subject is complemented (update_item), not recorded twice. A judge checks it: when it reads the item as the same thing as one already recorded, it is not created and the answer names that one (not_same_as overrides, after looking). After creating, it may read it otherwise and say so in a note: another kind, another item inside it (a decision in a task, a bug in a note) to record apart, its main topic missing from tags, or items it bears on or cites as #N with no link, with the link to make; a decision also gets the decisions, notes and rules it diverges from or contradicts, with what to do. The agent decides."
     )]
     fn create_item(&self, Parameters(p): Parameters<CreateItem>) -> ToolResult {
         let kind = match &p.kind {
@@ -806,11 +806,7 @@ impl Nomd {
                     }
                     found = f;
                 }
-                Err(e) => {
-                    warn = format!(
-                        "note: the check for the same item already recorded did not run: {e}\n"
-                    )
-                }
+                Err(e) => warn = crate::similar::not_run(kind, &e),
             }
         }
         let text = format!("{title}\n{}", body.as_deref().unwrap_or(""));
@@ -823,8 +819,10 @@ impl Nomd {
                 s.unlinked_citations(id, &text, "")?,
             ))
         })?;
+        // What a decision contradicts first (#494), then what it bears on.
         let links = format!(
-            "{}{}",
+            "{}{}{}",
+            found.conflicts(id),
             found.links(id),
             crate::similar::citation_note(id, &cited, &found.suggested())
         );

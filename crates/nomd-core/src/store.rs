@@ -1730,7 +1730,7 @@ impl Store {
         exclude: Option<i64>,
         max: usize,
     ) -> Result<Vec<SearchHit>> {
-        self.alike(Some(kind), false, title, body, exclude, max)
+        self.alike(&[kind], false, title, body, exclude, max)
     }
 
     /// Items of any kind whose text is close to `title` and `body`, the
@@ -1745,7 +1745,67 @@ impl Store {
         exclude: Option<i64>,
         max: usize,
     ) -> Result<Vec<SearchHit>> {
-        self.alike(None, true, title, body, exclude, max)
+        self.alike(&[], true, title, body, exclude, max)
+    }
+
+    /// Live decisions and notes whose text is close to `title` and `body`:
+    /// what a new decision may diverge from or contradict (#494). Close in
+    /// words as [`Store::similar_items`]; a judge decides whether one
+    /// contradicts it.
+    pub fn conflict_items(
+        &self,
+        title: &str,
+        body: Option<&str>,
+        exclude: Option<i64>,
+        max: usize,
+    ) -> Result<Vec<SearchHit>> {
+        self.alike(
+            &[Kind::Decision, Kind::Note],
+            false,
+            title,
+            body,
+            exclude,
+            max,
+        )
+    }
+
+    /// Active rules whose text is close to `title` and `body`, most alike
+    /// first, at most `max`: the rules a new decision may contradict
+    /// (#494). A rule shares at least three of the new text's terms, as an
+    /// item does in [`Store::similar_items`].
+    pub fn conflict_rules(&self, title: &str, body: Option<&str>, max: usize) -> Result<Vec<Rule>> {
+        let terms = terms(&format!("{title} {}", body.unwrap_or("")), SIMILAR_TERMS);
+        let Some(q) = any_of(&terms) else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = self.conn.prepare(
+            "SELECT r.id, r.search_text
+               FROM rules_fts JOIN rules r ON r.id = rules_fts.rowid
+              WHERE rules_fts MATCH ?1 AND r.active = 1
+              ORDER BY bm25(rules_fts), r.id
+              LIMIT ?2",
+        )?;
+        let hits = stmt
+            .query_map(params![q, SIMILAR_CANDIDATES as i64], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut out = Vec::new();
+        for (id, text) in hits {
+            let words: std::collections::HashSet<&str> = text.split(' ').collect();
+            let shared = terms.iter().filter(|t| words.contains(t.as_str())).count();
+            if shared >= SIMILAR_MIN_TERMS.min(terms.len()) {
+                out.push(self.conn.query_row(
+                    &format!("SELECT {RULE_COLUMNS} FROM rules WHERE id = ?1"),
+                    [id],
+                    rule_from_row,
+                )?);
+                if out.len() == max {
+                    break;
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Items `text` cites as `#N` and `before` did not, that item `id` has
@@ -1826,9 +1886,11 @@ impl Store {
         Ok(out)
     }
 
+    /// Items of `kinds` (any kind when empty) close in words to `title`
+    /// and `body`, for [`Store::similar_items`] and its siblings.
     fn alike(
         &self,
-        kind: Option<Kind>,
+        kinds: &[Kind],
         done_too: bool,
         title: &str,
         body: Option<&str>,
@@ -1839,25 +1901,26 @@ impl Store {
         let Some(q) = any_of(&terms) else {
             return Ok(Vec::new());
         };
+        // The kinds are this crate's own names, never input.
+        let kind_clause = if kinds.is_empty() {
+            String::new()
+        } else {
+            let names: Vec<String> = kinds.iter().map(|k| format!("'{}'", k.as_str())).collect();
+            format!("AND i.kind IN ({})", names.join(", "))
+        };
         let sql = format!(
             "SELECT {ITEM_COLUMNS}, bm25(items_fts, 10.0, 1.0) AS rank,
                     i.search_title || ' ' || coalesce(i.search_body, '')
                FROM items_fts JOIN items i ON i.id = items_fts.rowid
-              WHERE items_fts MATCH ?1 AND (?2 IS NULL OR i.kind = ?2) AND i.id <> ?3
+              WHERE items_fts MATCH ?1 {kind_clause} AND i.id <> ?2
                 AND NOT i.archived AND i.status <> 'discarded'
-                AND (?5 OR i.status <> 'done')
+                AND (?4 OR i.status <> 'done')
               ORDER BY rank, i.id
-              LIMIT ?4"
+              LIMIT ?3"
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(
-            params![
-                q,
-                kind,
-                exclude.unwrap_or(0),
-                SIMILAR_CANDIDATES as i64,
-                done_too
-            ],
+            params![q, exclude.unwrap_or(0), SIMILAR_CANDIDATES as i64, done_too],
             |r| {
                 Ok((
                     SearchHit {

@@ -1244,6 +1244,108 @@ fn create_item_checks_the_item_before_asking_the_judge() {
     assert!(got.iter().all(|r| !r.contains("ghp_")), "{got:?}");
 }
 
+/// #494: a new decision that contradicts one already recorded, or a rule,
+/// is created, and the answer names the pair with what to do; a task is
+/// asked nothing of the kind.
+#[test]
+fn create_item_points_out_what_a_decision_contradicts() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    {
+        let mut s = Store::open(&db, Actor::default()).unwrap();
+        let mut n = nomd_core::NewItem::new(
+            nomd_core::Kind::Decision,
+            "Uploads retry 503 errors three times",
+        );
+        n.body = Some("A 503 from the storage is retried three times, one second apart.".into());
+        s.create_item(n).unwrap();
+        s.create_rule(
+            "project",
+            "Every upload that gets 503 errors is retried",
+            true,
+        )
+        .unwrap();
+    }
+    let (url, got) = serve_recorded(
+        r##"{"answers": {"same": {"type": "choice", "choice": "none",
+            "probabilities": {"#1": 0.1, "none": 0.9}},
+            "related_1": {"noul": 0.99},
+            "conflict_1": {"noul": 0.97},
+            "conflict_r1": {"noul": 0.93}}}"##,
+    );
+    let mut c = Client::spawn_with(
+        &db,
+        None,
+        &[
+            ("NOMD_KIND_JUDGE", "jev"),
+            ("NOMD_KIND_JUDGE_URL", &url),
+            ("TYPESAFE_API_KEY", "test-key"),
+        ],
+    );
+    c.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "nomd-test", "version": "0"}
+        }),
+    );
+    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let out = c.ok(
+        "create_item",
+        json!({
+            "kind": "decision",
+            "title": "Uploads never retry 503 errors",
+            "body": "A 503 from the storage fails the upload at once: retries hid the outage."
+        }),
+    );
+    assert!(out.starts_with("created #2\n"), "{out}");
+    assert!(
+        out.contains(
+            "note: Jev reads decision #2 as diverging from or contradicting #1 (0.97) decision: \
+             Uploads retry 503 errors three times."
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains(r#"link {"src": 2, "kind": "supersedes", "dst": 1}"#),
+        "{out}"
+    );
+    assert!(
+        out.contains("contradicting rule R1 (0.93): Every upload that gets 503 errors"),
+        "{out}"
+    );
+    // Named as contradicted, #1 is not suggested again as related.
+    assert!(!out.contains("may bear on #1"), "{out}");
+    // A task on the same subject: no question on what it contradicts.
+    let out = c.ok(
+        "create_item",
+        json!({"title": "Measure the 503 errors of the uploads", "body": "Retry rate per day."}),
+    );
+    assert!(!out.contains("contradicting"), "{out}");
+    c.close();
+    let got = got.lock().unwrap();
+    let asked: Vec<Value> = got
+        .iter()
+        .map(|r| serde_json::from_str::<Value>(r).unwrap())
+        .filter(|r| r["state"].get("new_item").is_some())
+        .collect();
+    assert_eq!(asked.len(), 2, "{got:?}");
+    assert!(asked[0]["questions"].get("conflict_1").is_some(), "{got:?}");
+    assert_eq!(
+        asked[0]["state"]["rules"]["R1"],
+        "Every upload that gets 503 errors is retried"
+    );
+    assert!(
+        asked[1]["questions"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .all(|k| !k.starts_with("conflict_")),
+        "{got:?}"
+    );
+}
+
 /// #175: work may start from a show or a set_status, without a claim; both
 /// bring what a claim brings, once.
 #[test]

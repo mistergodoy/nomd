@@ -96,10 +96,12 @@ enum Command {
         limit: Option<usize>,
     },
     /// The live items of the same kind closest to an item, or to a text,
-    /// with how sure Jev is that each is about the same thing (#237), and
-    /// the items of any kind with how sure it is that each bears on it
-    /// (#238): what the creation checks. `nomd similar 12`, or `nomd similar --kind
-    /// bug --title "..."`.
+    /// with how sure Jev is that each is about the same thing (#237), the
+    /// items of any kind with how sure it is that each bears on it (#238)
+    /// and, for a decision, the decisions, notes and rules with how sure it
+    /// is that the decision diverges from or contradicts each (#494): what
+    /// the creation checks. `nomd similar 12`, or `nomd similar --kind bug
+    /// --title "..."`.
     Similar {
         /// An item already recorded (it is left out of the candidates).
         id: Option<i64>,
@@ -953,11 +955,7 @@ fn run(cli: Cli) -> Result<()> {
                         }
                         found = f;
                     }
-                    Err(e) => {
-                        warn = format!(
-                            "note: the check for the same item already recorded did not run: {e}\n"
-                        )
-                    }
+                    Err(e) => warn = similar::not_run(kind, &e),
                 }
             }
             let ask = (new.kind, new.title.clone(), new.body.clone());
@@ -965,8 +963,11 @@ fn run(cli: Cli) -> Result<()> {
             let id = store.create_item(new)?;
             println!("created #{id}");
             let cited = store.unlinked_citations(id, &text, "")?;
+            // What a decision contradicts first (#494), then what it bears
+            // on.
             print!(
-                "{warn}{}{}",
+                "{warn}{}{}{}",
+                found.conflicts(id),
                 found.links(id),
                 similar::citation_note(id, &cited, &found.suggested())
             );
@@ -1035,7 +1036,11 @@ fn run(cli: Cli) -> Result<()> {
                 Some(judge) => {
                     let found = similar::check(&store, judge.as_ref(), &new, id)
                         .map_err(|e| anyhow::anyhow!("the check did not run: {e}"))?;
-                    if found.judged.is_empty() && found.related.is_empty() {
+                    if found.judged.is_empty()
+                        && found.related.is_empty()
+                        && found.conflict.is_empty()
+                        && found.rule_conflict.is_empty()
+                    {
                         println!("(nothing alike)");
                     }
                     for (i, p) in &found.judged {
@@ -1057,10 +1062,35 @@ fn run(cli: Cli) -> Result<()> {
                         };
                         println!("#{} {p:.2} {}: {}{mark}", i.id, i.kind, i.title);
                     }
+                    if !found.conflict.is_empty() || !found.rule_conflict.is_empty() {
+                        println!("diverging from it (a decision), decisions, notes and rules:");
+                    }
+                    let mark = |p: f64| {
+                        if p >= similar::CONFLICT_MIN {
+                            "  contradicts"
+                        } else {
+                            ""
+                        }
+                    };
+                    for (i, p) in &found.conflict {
+                        println!("#{} {p:.2} {}: {}{}", i.id, i.kind, i.title, mark(*p));
+                    }
+                    for (r, p) in &found.rule_conflict {
+                        println!(
+                            "R{} {p:.2} rule: {}{}",
+                            r.id,
+                            similar::rule_start(&r.text),
+                            mark(*p)
+                        );
+                    }
                 }
                 None => {
                     let c = similar::candidates(&store, &new, id)?;
-                    if c.same.is_empty() && c.related.is_empty() {
+                    if c.same.is_empty()
+                        && c.related.is_empty()
+                        && c.conflict.is_empty()
+                        && c.rules.is_empty()
+                    {
                         println!("(nothing alike)");
                     }
                     for i in &c.same {
@@ -1071,6 +1101,15 @@ fn run(cli: Cli) -> Result<()> {
                     }
                     for i in &c.related {
                         println!("#{} {}: {}", i.id, i.kind, i.title);
+                    }
+                    if !c.conflict.is_empty() || !c.rules.is_empty() {
+                        println!("diverging from it (a decision), decisions, notes and rules:");
+                    }
+                    for i in &c.conflict {
+                        println!("#{} {}: {}", i.id, i.kind, i.title);
+                    }
+                    for r in &c.rules {
+                        println!("R{} rule: {}", r.id, similar::rule_start(&r.text));
                     }
                     println!("(no judge: close in words only)");
                 }
