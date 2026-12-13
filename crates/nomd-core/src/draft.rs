@@ -360,16 +360,17 @@ pub(crate) fn load(conn: &Connection, id: i64) -> Result<Draft> {
 impl Writer<'_> {
     /// Writes a handoff nomd made (`source` 'draft' or 'model'). One from
     /// the draft is pending again and will be asked of a model again; a
-    /// model's only rewrites it. Written when a session ends, it cannot be
-    /// refused like the agent's: it is cut to the room the brief and the
-    /// other pending handoffs leave in `START_BUDGET` (#172). When that
-    /// room cannot hold `FIT_MIN_CHARS` of each part (#286), a draft is
-    /// written whole but closed at once, taken over by no session: in the
-    /// history and on the web page, not at the start; and a model's text
-    /// is not written (`false`): the pending draft keeps its place. Before
-    /// #286 each one kept 200 + 200 characters however full the budget
-    /// was, and sessions ending in a row without a handoff piled them up
-    /// past it.
+    /// model's only rewrites it: taken over or not as the draft was, and
+    /// the same version for whoever got the draft (#333). Written when a
+    /// session ends, it cannot be refused like the agent's: it is cut to
+    /// the room the brief and the other pending handoffs leave in
+    /// `START_BUDGET` (#172). When that room cannot hold `FIT_MIN_CHARS` of
+    /// each part (#286), a draft is written whole but closed at once, taken
+    /// over by no session: in the history and on the web page, not at the
+    /// start; and a model's text is not written (`false`): the pending
+    /// draft keeps its place. Before #286 each one kept 200 + 200
+    /// characters however full the budget was, and sessions ending in a
+    /// row without a handoff piled them up past it.
     pub(crate) fn auto_handoff(
         &self,
         id: i64,
@@ -450,12 +451,19 @@ impl Writer<'_> {
                 Some(NO_ROOM),
             )?;
         }
-        self.conn.execute(
-            "UPDATE sessions SET handoff_event = (SELECT max(id) FROM events),
-                    handoff_commit = commit_hash
-              WHERE id = ?1",
-            [id],
-        )?;
+        // A model's text covers what the draft it rewrites covered, up to
+        // the same event and commit (#333): a session that got the draft has
+        // this handoff as it is now (`store::handoff_seen`), and what the
+        // session wrote or committed after the draft (resumed meanwhile) is
+        // still after its handoff.
+        if source == "draft" {
+            self.conn.execute(
+                "UPDATE sessions SET handoff_event = (SELECT max(id) FROM events),
+                        handoff_commit = commit_hash
+                  WHERE id = ?1",
+                [id],
+            )?;
+        }
         Ok(true)
     }
 

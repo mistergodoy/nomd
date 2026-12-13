@@ -48,8 +48,8 @@
 //! message about one still brings its body. The title lines are recorded
 //! as `title_only` (see below). A resume in the same epoch (`Store::context_resume`)
 //! brings only the rules and handoffs not given yet, or changed since
-//! (a handoff rewritten after it was given, #309): the conversation
-//! still has the rest.
+//! (a handoff rewritten after it was given, #309, but for a model's
+//! rewrite of a draft, #333): the conversation still has the rest.
 //! The MCP tool `todo` does not send again what this put in the
 //! conversation (`Store::brief_given`, `Store::handoff_given`), and sends
 //! what it did not, recorded as given: the brief, the handoffs and, when
@@ -1777,7 +1777,9 @@ impl Store {
 
     /// Whether the actor's session already has the handoff of session `id`
     /// as it is now, in its current epoch: injected at the start or read in
-    /// full since its text last changed (#223), by event id (#252).
+    /// full since its text last changed (#223), by event id (#252). A
+    /// model's rewrite of a draft handoff is the version that was given
+    /// (#333): not given again, and taken over by recording.
     pub fn handoff_given(&self, id: i64) -> Result<bool> {
         let Some(session) = self.actor().session_id else {
             return Ok(false);

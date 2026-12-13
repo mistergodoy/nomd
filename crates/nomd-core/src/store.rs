@@ -42,13 +42,24 @@ pub(crate) const ITEM_COLUMNS: &str = "i.id, i.kind, i.title, i.body, i.status, 
 /// `j.seen_event` is the last event before the text was read, and ids never
 /// tie. Rows recorded without it compare by time, where a rewrite in the
 /// same second as the delivery counts as seen.
+///
+/// A model's rewrite of a draft handoff is not a change (#333): it tells
+/// what the draft told, as for `taken_over` (#211), and it may land after
+/// the next session got the draft (the summary runs detached, after the
+/// end). Its events are those past `handoff_event`, which only the agent's
+/// handoff and the draft move (`Writer::auto_handoff`), while the handoff
+/// is the model's. A model's rewrite from before #333 moved it too, and
+/// counts as a change.
 pub(crate) fn handoff_seen(j: &str, id: &str) -> String {
     format!(
         "NOT EXISTS (SELECT 1 FROM events e
                       WHERE e.target_type = 'session' AND e.target_id = CAST({id} AS TEXT)
                         AND e.field IN ('summary', 'next_step')
                         AND (CASE WHEN {j}.seen_event IS NULL THEN e.at > {j}.at
-                                  ELSE e.id > {j}.seen_event END))"
+                                  ELSE e.id > {j}.seen_event END)
+                        AND e.id <= coalesce((SELECT h.handoff_event FROM sessions h
+                                               WHERE h.id = {id} AND h.handoff_source = 'model'),
+                                             e.id))"
     )
 }
 
@@ -2787,10 +2798,10 @@ impl Writer<'_> {
         // session there must still get its handoff. Received means
         // given since its text last changed (#211): a session that got
         // an older version did not see what was added after, even in
-        // the same second (#252). And given to the conversation that
-        // records (#258), as `handoff_given` counts it: one only a
-        // subagent read never was in the main conversation, which
-        // cannot carry it on.
+        // the same second (#252); a model's rewrite of a draft is no
+        // change (#333). And given to the conversation that records
+        // (#258), as `handoff_given` counts it: one only a subagent read
+        // never was in the main conversation, which cannot carry it on.
         let base = self
             .conn
             .query_row(

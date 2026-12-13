@@ -896,6 +896,84 @@ fn a_model_rewrites_the_draft_handoff_once() {
     );
 }
 
+/// A session that ends without a handoff and has a transcript for the
+/// model: its draft becomes its handoff.
+fn ends_with_a_draft(s: &mut Store, external: &str, title: &str) -> i64 {
+    let id = s.start_session(Some(external)).unwrap();
+    s.note_activity(&Activity {
+        transcript: Some("/tmp/t.jsonl"),
+        ..Activity::default()
+    })
+    .unwrap();
+    s.create_item(NewItem::new(Kind::Task, title)).unwrap();
+    s.end_session(None).unwrap();
+    let h = s.get_session(id).unwrap().unwrap();
+    assert_eq!(h.handoff_source.as_deref(), Some("draft"));
+    id
+}
+
+/// #333: the model's rewrite of a draft handoff is no new version. The
+/// summary runs detached after the end: a session that got the draft
+/// before it landed has the handoff as it is now, is not given it again,
+/// and takes it over when it records its own; the next start leaves it out.
+#[test]
+fn a_model_rewrite_after_the_draft_was_given_is_the_same_version() {
+    use nomd_core::context::{DEFAULT_COUNTER, START_BUDGET};
+    let mut s = store();
+    let n = ends_with_a_draft(&mut s, "claude-n", "x");
+    let draft = s.get_session(n).unwrap().unwrap().summary.unwrap();
+    assert!(start(&mut s, "claude-n1").contains(&draft));
+    let n1 = s.actor().session_id.unwrap();
+
+    assert!(s.take_summary_job(n).unwrap().is_some());
+    assert!(s.set_model_handoff(n, "Started #1.", "Finish #1.").unwrap());
+    assert!(s.handoff_given(n).unwrap(), "the version it got");
+    let resume = s
+        .context_resume(START_BUDGET, &DEFAULT_COUNTER)
+        .unwrap()
+        .text;
+    assert!(!resume.contains("Started #1."), "{resume}");
+
+    s.record_session("did N1", "do N1b").unwrap();
+    assert_eq!(s.get_session(n).unwrap().unwrap().taken_over_by, Some(n1));
+    assert_eq!(pending(&s), vec![n1]);
+    let text = start(&mut s, "claude-n2");
+    assert!(
+        text.contains("did N1") && !text.contains("Started #1."),
+        "{text}"
+    );
+}
+
+/// #333: the model's rewrite covers what its draft covered, up to the same
+/// event. What the session, resumed meanwhile, wrote after the draft still
+/// asks for a handoff, and the draft made again at its end is a new version
+/// for a session that got the first one.
+#[test]
+fn a_model_rewrite_covers_what_its_draft_covered() {
+    let mut s = store();
+    let n = ends_with_a_draft(&mut s, "claude-n", "x");
+    start(&mut s, "claude-c");
+    let c = s.actor().session_id.unwrap();
+    assert!(s.handoff_given(n).unwrap());
+
+    // N is resumed and writes before the summary lands.
+    s.start_session(Some("claude-n")).unwrap();
+    let y = s.create_item(NewItem::new(Kind::Task, "y")).unwrap();
+    assert!(s.take_summary_job(n).unwrap().is_some());
+    assert!(s.set_model_handoff(n, "Started #1.", "Finish #1.").unwrap());
+    assert!(s.needs_handoff().unwrap(), "#{y} is after the handoff");
+
+    // Its end makes the draft again, with #y: new to C.
+    s.end_session(None).unwrap();
+    let again = s.get_session(n).unwrap().unwrap();
+    assert_eq!(again.handoff_source.as_deref(), Some("draft"));
+    assert!(again.summary.unwrap().contains(&format!("#{y}")));
+    s.set_session(Some(c));
+    assert!(!s.handoff_given(n).unwrap(), "a new draft");
+    s.record_session("did C", "do C2").unwrap();
+    assert_eq!(s.get_session(n).unwrap().unwrap().taken_over_by, None);
+}
+
 #[test]
 fn open_sessions_show_as_one_line_at_the_start() {
     let mut s = store();
