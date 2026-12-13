@@ -280,6 +280,110 @@ fn the_total_is_the_sum_of_the_history_lines() {
     assert_eq!(row.tokens(), sum);
 }
 
+/// #305: the rules a shell command brings before it runs are recorded as a
+/// prompt's entries, and are no message, in a session from before the log
+/// (no message hook call) too: one message, then `git tag v1` and `gh
+/// release create v1`, each in its own second, is one message.
+#[test]
+fn the_rules_a_command_brings_are_no_message() {
+    use nomd_core::RuleTrigger::Command;
+    use nomd_core::context::{COMMAND_BUDGET, Shell};
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let id = s.create_item(NewItem::new(Kind::Task, "given")).unwrap();
+    for (text, trigger) in [
+        ("Write the release notes by hand", "git tag*"),
+        ("Publish a release only after CI", "gh release*"),
+    ] {
+        s.create_rule_with("project", text, false, &[Command(trigger.into())])
+            .unwrap();
+    }
+    let sid = s.start_session(Some("claude-1")).unwrap();
+    let at = |s: &Store, hour: u32| {
+        s.connection()
+            .execute(
+                "UPDATE injections SET at = ?1 WHERE at NOT LIKE '2000-%'",
+                [format!("2000-01-01T{hour:02}:00:00Z")],
+            )
+            .unwrap();
+    };
+    s.set_context_via(Some("UserPromptSubmit".into()));
+    s.context_prompt(&format!("#{id}"), &[], PROMPT_BUDGET, &DEFAULT_COUNTER)
+        .unwrap();
+    at(&s, 10);
+    let message_tokens = s.session_stat(sid).unwrap().unwrap().prompt_tokens;
+    s.set_context_via(Some("PreToolUse".into()));
+    for (hour, command) in [(11, "git tag v1"), (12, "gh release create v1")] {
+        let c = s
+            .context_command(command, Shell::Bash, COMMAND_BUDGET, &DEFAULT_COUNTER)
+            .unwrap();
+        assert_eq!(c.injected, 1, "{}", c.text);
+        at(&s, hour);
+    }
+
+    let st = s.session_stat(sid).unwrap().unwrap();
+    assert_eq!((st.prompts_with_context, st.rules), (1, 2), "{st:?}");
+    // Their tokens count with the messages'.
+    assert!(st.prompt_tokens > message_tokens, "{st:?}");
+}
+
+/// #305: with the session's log, a message's entries are told by its hook's
+/// call, not by their second: a message whose entries cross a second (the
+/// line of the start that did not arrive goes before the judge runs) is
+/// one, and two messages in one second are two, for the judge's failures
+/// too. A message hook that gave nothing (an automatic message) is none.
+#[test]
+fn a_message_is_told_by_its_hook_call() {
+    use nomd_core::session_log::{CallVia, NewCall};
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let new = |s: &mut Store, t: &str| s.create_item(NewItem::new(Kind::Note, t)).unwrap();
+    new(&mut s, "Sessões compartilhadas entre worktrees");
+    new(&mut s, "Parser de configuração");
+    let sid = s.start_session(Some("claude-1")).unwrap();
+    s.set_context_via(Some("UserPromptSubmit".into()));
+    let at = |s: &Store, second: u32| {
+        s.connection()
+            .execute(
+                "UPDATE injections SET at = ?1 WHERE at NOT LIKE '2000-%'",
+                [format!("2000-01-01T10:00:{second:02}Z")],
+            )
+            .unwrap();
+    };
+    let message = |s: &mut Store, text: &str, missed: bool, second: u32| {
+        let mark = s.call_mark().unwrap();
+        if missed {
+            s.record_text(
+                "prompt",
+                "missed start",
+                None,
+                "nomd: the start did not arrive",
+                &DEFAULT_COUNTER,
+            )
+            .unwrap();
+            at(s, second - 1);
+        }
+        let ctx = s
+            .context_prompt_with(text, &[], PROMPT_BUDGET, &DEFAULT_COUNTER, Some(&Failing))
+            .unwrap();
+        assert!(ctx.judge_error.is_some(), "{text}");
+        at(s, second);
+        let mut call = NewCall::new(CallVia::Hook, "UserPromptSubmit");
+        call.args = Some(text);
+        s.log_call(&mark, &call).unwrap();
+    };
+    let counts = |s: &Store| {
+        let st = s.session_stat(sid).unwrap().unwrap();
+        (st.prompts_with_context, st.prompts_judge_failed)
+    };
+    message(&mut s, "sessões em worktrees", true, 1);
+    assert_eq!(counts(&s), (1, 1), "one message over two seconds");
+    // An automatic message: its hook gives nothing.
+    let mark = s.call_mark().unwrap();
+    s.log_call(&mark, &NewCall::new(CallVia::Hook, "UserPromptSubmit"))
+        .unwrap();
+    message(&mut s, "parser de configuração", false, 1);
+    assert_eq!(counts(&s), (2, 2), "two messages in one second");
+}
+
 /// A relevance judge that fails, as a revoked key or a dead network make
 /// it fail.
 struct Failing;

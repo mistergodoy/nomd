@@ -22,14 +22,27 @@
 //! that first brought it (`None`: recorded before signals were), so one
 //! item with two signals counts under both.
 //!
+//! Messages (#305): `prompts_with_context` counts the user's messages that
+//! got anything, by the message hook's call in the session's log (#499):
+//! an entry of a message goes after the injection the call saw when it
+//! started, and before what the next message's call saw. The rules a
+//! shell command brings (`origin` `prompt`, `via` `PreToolUse`, #202) are
+//! no message: their tokens count with the messages', the delivery does
+//! not. Entries recorded before the log was kept (schema v24), or by a
+//! message hook that failed before recording its call, have no call: they
+//! go by the second they were recorded in, as all did before, so two
+//! messages in one second count one, and a message whose entries cross a
+//! second (the line of the start that did not arrive, #257, is recorded
+//! before the judge runs) counts two.
+//!
 //! The relevance judge (#291): the entries it kept carry `judged`, those
 //! it was to decide on when it failed carry `judge_failed`, so the two
 //! count apart from the weak entries no judge was asked about. The
-//! messages it failed on are counted too (`prompts_judge_failed`): those
-//! with an entry marked so, or with the hook's notice of the failure
-//! ([`JUDGE_FAILED_PIECE`]). A message whose judge answered and left
-//! everything out records nothing, so the messages it ran on cannot be
-//! counted.
+//! messages it failed on are counted too (`prompts_judge_failed`), told
+//! apart as above: those with an entry marked so, or with the hook's
+//! notice of the failure ([`JUDGE_FAILED_PIECE`]). A message whose judge
+//! answered and left everything out records nothing, so the messages it
+//! ran on cannot be counted.
 //!
 //! Subagents (#150): the context goes to the session's main conversation,
 //! so the measures are its own. A change any conversation of the session
@@ -65,13 +78,16 @@ pub struct SessionStats {
     pub session_id: i64,
     pub started_at: String,
     pub branch: Option<String>,
-    /// Tokens injected at start and by prompts (rules, handoff, items).
+    /// Tokens injected at start and by prompts (rules, handoff, items);
+    /// the prompts' include the rules shell commands brought (#202).
     pub start_tokens: i64,
     pub prompt_tokens: i64,
     /// Tokens of what the agent pulled (`show`, `todo`, `claim`…).
     pub pulled_tokens: i64,
     /// Tokens of the Stop hook's requests and of compactions.
     pub other_tokens: i64,
+    /// The user's messages that got any context; the deliveries before
+    /// shell commands are not messages (#305, see the module doc).
     pub prompts_with_context: i64,
     /// Of those, the messages the relevance judge failed on: their weak
     /// entries went in unfiltered (#291).
@@ -249,6 +265,29 @@ impl ItemOutcome {
     }
 }
 
+/// One entry of `injections`, as the stats read it.
+struct Row {
+    id: i64,
+    origin: String,
+    kind: String,
+    target: i64,
+    tokens: i64,
+    at: String,
+    signals: Option<String>,
+    title_only: bool,
+    piece: Option<String>,
+    via: Option<String>,
+}
+
+/// What tells one message's entries from another's (#305).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Message {
+    /// The message hook's call in the session's log.
+    Call(i64),
+    /// An entry with no call before it: the second it was recorded in.
+    Second(String),
+}
+
 fn stats_of(
     conn: &Connection,
     sid: i64,
@@ -263,24 +302,27 @@ fn stats_of(
     };
     // Tokens and counts by origin.
     let mut stmt = conn.prepare(
-        "SELECT origin, target_type, target_id, tokens, at, signals, title_only, agent, text,
-                piece
+        "SELECT id, origin, target_type, target_id, tokens, at, signals, title_only, agent, text,
+                piece, via
            FROM injections WHERE session_id = ?1 ORDER BY id",
     )?;
     let all = stmt
         .query_map([sid], |r| {
             Ok((
-                (
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                    entry_tokens(r.get(3)?, r.get::<_, Option<String>>(8)?.as_deref()).unwrap_or(0),
-                    r.get::<_, String>(4)?,
-                    r.get::<_, Option<String>>(5)?,
-                    r.get::<_, bool>(6)?,
-                    r.get::<_, Option<String>>(9)?,
-                ),
-                r.get::<_, Option<String>>(7)?,
+                Row {
+                    id: r.get(0)?,
+                    origin: r.get(1)?,
+                    kind: r.get(2)?,
+                    target: r.get(3)?,
+                    tokens: entry_tokens(r.get(4)?, r.get::<_, Option<String>>(9)?.as_deref())
+                        .unwrap_or(0),
+                    at: r.get(5)?,
+                    signals: r.get(6)?,
+                    title_only: r.get(7)?,
+                    piece: r.get(10)?,
+                    via: r.get(11)?,
+                },
+                r.get::<_, Option<String>>(8)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -289,8 +331,8 @@ fn stats_of(
     for (row, agent) in all {
         match agent {
             Some(a) => {
-                s.subagent_tokens += row.3;
-                if row.0 == "pulled" && row.1 == "item" {
+                s.subagent_tokens += row.tokens;
+                if row.origin == "pulled" && row.kind == "item" {
                     s.subagent_pulls += 1;
                 }
                 agents.insert(a);
@@ -298,6 +340,24 @@ fn stats_of(
             None => rows.push(row),
         }
     }
+    // The message hook's calls in the session's log (#305), in order, with
+    // the last injection each saw when it started. One message's hook ends
+    // before the next one's starts, so what they saw only grows.
+    let calls: Vec<(i64, i64)> = conn
+        .prepare(
+            "SELECT id, seen_injection FROM calls
+              WHERE session_id = ?1 AND via = 'hook' AND name = 'UserPromptSubmit'
+                AND agent IS NULL
+              ORDER BY id",
+        )?
+        .query_map([sid], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    // The message an entry answered: the last call that started before it
+    // was recorded, else (an entry from before the log) its second.
+    let message = |row: &Row| match calls.partition_point(|&(_, seen)| seen < row.id) {
+        0 => Message::Second(row.at.clone()),
+        n => Message::Call(calls[n - 1].0),
+    };
     // First time each item reached the session, given vs pulled,
     // and the signals that first brought it.
     let mut given: BTreeMap<i64, String> = BTreeMap::new();
@@ -309,22 +369,35 @@ fn stats_of(
     let mut pulled_after_given: BTreeSet<i64> = BTreeSet::new();
     // First time each item came as a title line only.
     let mut listed: BTreeMap<i64, String> = BTreeMap::new();
-    let mut prompt_times: BTreeSet<String> = BTreeSet::new();
-    let mut failed_times: BTreeSet<String> = BTreeSet::new();
-    for (origin, kind, id, tokens, at, signals, title_only, piece) in rows {
+    let mut prompts: BTreeSet<Message> = BTreeSet::new();
+    let mut failed_prompts: BTreeSet<Message> = BTreeSet::new();
+    for row in rows {
+        // A shell command's rules are no message (#305).
+        if row.origin == "prompt" && row.via.as_deref() != Some("PreToolUse") {
+            let m = message(&row);
+            let failed = row.piece.as_deref() == Some(JUDGE_FAILED_PIECE)
+                || row
+                    .signals
+                    .as_deref()
+                    .is_some_and(|l| l.split(',').any(|x| x == Signal::JudgeFailed.as_str()));
+            if failed {
+                failed_prompts.insert(m.clone());
+            }
+            prompts.insert(m);
+        }
+        let Row {
+            origin,
+            kind,
+            target: id,
+            tokens,
+            at,
+            signals,
+            title_only,
+            ..
+        } = row;
         match origin.as_str() {
             "start" => s.start_tokens += tokens,
-            "prompt" => {
-                s.prompt_tokens += tokens;
-                prompt_times.insert(at.clone());
-                let failed = piece.as_deref() == Some(JUDGE_FAILED_PIECE)
-                    || signals
-                        .as_deref()
-                        .is_some_and(|l| l.split(',').any(|x| x == Signal::JudgeFailed.as_str()));
-                if failed {
-                    failed_times.insert(at.clone());
-                }
-            }
+            "prompt" => s.prompt_tokens += tokens,
             "pulled" => s.pulled_tokens += tokens,
             _ => s.other_tokens += tokens,
         }
@@ -360,8 +433,8 @@ fn stats_of(
             );
         }
     }
-    s.prompts_with_context = prompt_times.len() as i64;
-    s.prompts_judge_failed = failed_times.len() as i64;
+    s.prompts_with_context = prompts.len() as i64;
+    s.prompts_judge_failed = failed_prompts.len() as i64;
 
     // Items the session changed, and created. The last change by any
     // conversation decides a hit (any change since the delivery, #248); the

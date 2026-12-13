@@ -1812,6 +1812,77 @@ fn a_command_brings_its_rule_before_it_runs() {
     );
 }
 
+/// #305: the messages with context are the user's messages, told apart by
+/// the message hook's call in the session's log: the rules two commands
+/// bring before they run are no message, and two messages recorded in one
+/// second are two.
+#[test]
+fn the_messages_with_context_are_the_users() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    ok(d, &db, &["init"]);
+    for title in ["Write the parser", "Write the lexer", "Write the printer"] {
+        ok(d, &db, &["add", title]);
+    }
+    for (text, command) in [
+        ("Write the release notes by hand", "git tag*"),
+        ("Publish a release only after CI", "gh release*"),
+    ] {
+        ok(d, &db, &["rule", "add", text, "--when-cmd", command]);
+    }
+    let cwd = d.to_str().unwrap();
+    let with = |more: Value| {
+        let mut v = json!({"session_id": "cc-305", "cwd": cwd});
+        v.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        v
+    };
+    hook(d, &db, "session-start", with(json!({"source": "startup"})));
+    let prompt = |text: &str| hook(d, &db, "prompt", with(json!({ "prompt": text })));
+    assert!(context(&prompt("look at #1")).contains("Write the parser"));
+    for (n, command) in ["git tag v1", "gh release create v1"].iter().enumerate() {
+        let v = hook(
+            d,
+            &db,
+            "pre-tool-use",
+            with(
+                json!({"tool_name": "Bash", "tool_use_id": format!("tu-{n}"),
+                        "tool_input": {"command": command}}),
+            ),
+        );
+        assert!(
+            context(&v).contains(&format!("R{} (project)", n + 1)),
+            "{v}"
+        );
+    }
+    let store = Store::open(&db, Actor::default()).unwrap();
+    let sid: i64 = store
+        .connection()
+        .query_row(
+            "SELECT id FROM sessions WHERE external_id = 'cc-305'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let st = store.session_stat(sid).unwrap().unwrap();
+    assert_eq!((st.prompts_with_context, st.rules), (1, 2), "{st:?}");
+
+    // Two more messages, and every entry in one second.
+    assert!(context(&prompt("and #2")).contains("Write the lexer"));
+    assert!(context(&prompt("and #3")).contains("Write the printer"));
+    store
+        .connection()
+        .execute(
+            "UPDATE injections SET at = '2026-12-13T10:00:00Z' WHERE session_id = ?1",
+            [sid],
+        )
+        .unwrap();
+    let st = store.session_stat(sid).unwrap().unwrap();
+    assert_eq!(st.prompts_with_context, 3, "{st:?}");
+}
+
 /// The session's log (#499): each hook but the one before every tool
 /// call, with the message, the subagent and the commits it saw; each
 /// command the session's agent ran, with what it failed with; nothing of a
