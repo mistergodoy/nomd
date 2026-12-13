@@ -824,12 +824,15 @@ fn run(cli: Cli, name: &str) -> Result<()> {
             refuse_second_database(&cwd, &path)?;
         }
         guard_migration(&path, explicit)?;
+        // Read before anything is made: settings the hooks cannot go into
+        // stop `init --hooks` with no database and no skill made (#375).
+        let settings = hooks.then(|| LocalSettings::read(&cwd)).transpose()?;
         init(&path, &cwd, actor)?;
-        if hooks {
+        if let Some(settings) = settings {
             // The hook before every shell command only when a rule needs
             // it (#202).
             let shell = Store::open_read_only(&path)?.has_command_triggers()?;
-            install_hooks(&cwd, !keep_auto_memory, shell)?;
+            install_hooks(settings, !keep_auto_memory, shell)?;
         }
         return Ok(());
     }
@@ -1779,19 +1782,62 @@ fn shell_hook_note(cwd: &Path, triggers: &[nomd_core::RuleTrigger]) {
     }
 }
 
-/// Adds the nomd hooks to `.claude/settings.local.json` of the worktree
-/// (personal, not committed), keeping whatever else is there.
-fn install_hooks(cwd: &Path, no_auto_memory: bool, shell: bool) -> Result<()> {
-    let root = git::info(cwd).map_or_else(|| cwd.to_path_buf(), |g| g.toplevel);
+/// The worktree's `.claude/settings.local.json` (personal, not committed),
+/// where `init --hooks` installs the hooks, read before anything is made
+/// (#375).
+struct LocalSettings {
+    /// The worktree's root, where the `/handoff` skill goes too.
+    root: PathBuf,
+    path: PathBuf,
+    /// What is in it; an empty object when there is no file, or nothing
+    /// in it ([`hook::parse_settings`]).
+    value: serde_json::Value,
+    /// The file began with a byte order mark: written back with it, as
+    /// Claude Code writes it back (#576).
+    bom: bool,
+}
+
+impl LocalSettings {
+    /// Refused, with nothing made or changed, when the hooks cannot go
+    /// into it: a file that cannot be read, is not JSON, or is JSON of
+    /// another shape (what [`hook::install`] refuses, tried on a copy).
+    fn read(cwd: &Path) -> Result<Self> {
+        let root = git::info(cwd).map_or_else(|| cwd.to_path_buf(), |g| g.toplevel);
+        let path = root.join(".claude").join("settings.local.json");
+        let (value, bom) =
+            Self::parse(&path).context("the hooks were not installed, and nothing was changed")?;
+        Ok(Self {
+            root,
+            path,
+            value,
+            bom,
+        })
+    }
+
+    fn parse(path: &Path) -> Result<(serde_json::Value, bool)> {
+        if !path.is_file() {
+            return Ok((serde_json::json!({}), false));
+        }
+        let raw =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let value = hook::parse_settings(&raw)
+            .with_context(|| format!("{} is not valid JSON", path.display()))?;
+        hook::install(&mut value.clone(), true).with_context(|| path.display().to_string())?;
+        Ok((value, raw.starts_with('\u{feff}')))
+    }
+}
+
+/// Adds the nomd hooks to the worktree's `.claude/settings.local.json`
+/// ([`LocalSettings`]), keeping whatever else is there, and the `/handoff`
+/// skill.
+fn install_hooks(settings: LocalSettings, no_auto_memory: bool, shell: bool) -> Result<()> {
+    let LocalSettings {
+        root,
+        path,
+        value: mut settings,
+        bom,
+    } = settings;
     install_handoff_skill(&root)?;
-    let path = root.join(".claude").join("settings.local.json");
-    let mut settings: serde_json::Value = if path.is_file() {
-        let raw = std::fs::read_to_string(&path)
-            .with_context(|| format!("reading {}", path.display()))?;
-        serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?
-    } else {
-        serde_json::json!({})
-    };
     let hook::Installed { added, converted } = hook::install(&mut settings, shell)
         .with_context(|| format!("updating {}", path.display()))?;
     // Claude Code's auto memory would be a second memory beside the
@@ -1809,7 +1855,8 @@ fn install_hooks(cwd: &Path, no_auto_memory: bool, shell: bool) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
-    let mut text = serde_json::to_string_pretty(&settings)?;
+    let mut text = if bom { "\u{feff}" } else { "" }.to_owned();
+    text.push_str(&serde_json::to_string_pretty(&settings)?);
     text.push('\n');
     std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
     if added > 0 {

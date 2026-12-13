@@ -1253,10 +1253,24 @@ fn hook_installed(root: &Path, event: Event, matcher: Option<&str>) -> bool {
     files.into_iter().flatten().any(|f| {
         std::fs::read_to_string(&f)
             .ok()
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|raw| parse_settings(&raw).ok())
             .and_then(|v| v["hooks"][event.name()].as_array().cloned())
             .is_some_and(|groups| has_command(&groups, event, matcher))
     })
+}
+
+/// A Claude Code settings file's text as JSON, read as Claude Code reads
+/// it (#375, #576): without the byte order mark an editor may put at its
+/// start (U+FEFF: `Set-Content -Encoding UTF8` in PowerShell 5.1), which
+/// is not whitespace to the parser; and empty, or only whitespace (a file
+/// made by `touch` or `New-Item`), as a file with no settings, an empty
+/// object.
+pub fn parse_settings(raw: &str) -> serde_json::Result<serde_json::Value> {
+    let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    if text.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_str(text)
 }
 
 /// What [`install`] changed in the settings.
@@ -1421,6 +1435,27 @@ mod tests {
         ] {
             let e = parse_input(bad).unwrap_err();
             assert!(e.downcast_ref::<BadInput>().is_some(), "{bad}: {e:#}");
+        }
+    }
+
+    /// #375: a settings file with a byte order mark, empty or only
+    /// whitespace is read as Claude Code reads it; anything else that is
+    /// not JSON is still refused.
+    #[test]
+    fn a_settings_file_is_read_with_its_bom_and_empty() {
+        let hooks = json!({"hooks": {"Stop": []}});
+        for raw in [
+            "{\"hooks\":{\"Stop\":[]}}",
+            "\u{feff}{\"hooks\":{\"Stop\":[]}}",
+            "\u{feff}\r\n  {\"hooks\":{\"Stop\":[]}}\r\n",
+        ] {
+            assert_eq!(parse_settings(raw).unwrap(), hooks, "{raw:?}");
+        }
+        for raw in ["", "\u{feff}", " \r\n\t", "\u{feff}\n"] {
+            assert_eq!(parse_settings(raw).unwrap(), json!({}), "{raw:?}");
+        }
+        for raw in ["{", "\u{feff}{\"hooks\":", "\u{feff}\u{feff}{}", "x"] {
+            assert!(parse_settings(raw).is_err(), "{raw:?}");
         }
     }
 }

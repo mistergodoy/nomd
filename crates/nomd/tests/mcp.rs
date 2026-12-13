@@ -1999,6 +1999,25 @@ fn a_command_trigger_without_the_hook_on_shell_commands_says_so() {
         json!({"id": 1, "when_command": ["git tag*", "gh release*"]}),
     );
     assert_eq!(set, "R1 comes with: `git tag*`, `gh release*`");
+
+    // #375: the same file with a byte order mark (`Set-Content -Encoding
+    // UTF8` in PowerShell 5.1), which Claude Code reads: the hook is there.
+    let groups = json!([
+        group("mcp__nomd__.*"),
+        group("Bash"),
+        group("PowerShell"),
+        group("Monitor")
+    ]);
+    std::fs::write(
+        &settings,
+        format!("\u{feff}{}", json!({"hooks": {"PreToolUse": groups}})),
+    )
+    .unwrap();
+    let set = c.ok(
+        "set_rule_triggers",
+        json!({"id": 1, "when_command": ["git tag*"]}),
+    );
+    assert_eq!(set, "R1 comes with: `git tag*`");
     c.close();
 }
 

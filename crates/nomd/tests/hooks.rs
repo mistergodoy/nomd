@@ -146,6 +146,75 @@ fn install_merges_into_existing_settings() {
     assert!(v["hooks"]["Stop"][1].get("matcher").is_none());
 }
 
+/// #375: a settings file with a byte order mark (what `Set-Content
+/// -Encoding UTF8` writes in PowerShell 5.1), empty or only whitespace
+/// takes the hooks, read as Claude Code reads it, and keeps its mark. One
+/// the hooks cannot go into stops `init --hooks` before anything is made:
+/// no database, no skill, the file as it was, and the message says so.
+#[test]
+fn init_hooks_reads_the_settings_as_claude_code_does() {
+    let permissions = r#"{"permissions":{"allow":["Bash(ls)"]}}"#;
+    for (raw, bom) in [
+        (format!("\u{feff}{permissions}"), true),
+        (format!("\u{feff}\r\n{permissions}\r\n"), true),
+        (String::new(), false),
+        ("\u{feff}".to_owned(), true),
+        (" \r\n\t".to_owned(), false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let db = d.join("state.db");
+        let settings = d.join(".claude").join("settings.local.json");
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, &raw).unwrap();
+        let out = ok(d, &db, &["init", "--hooks"]);
+        assert!(out.contains("hooks installed"), "{raw:?}: {out}");
+        let text = std::fs::read_to_string(&settings).unwrap();
+        assert_eq!(text.starts_with('\u{feff}'), bom, "{raw:?}: {text}");
+        let v: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap();
+        assert!(v["hooks"]["SessionStart"].is_array(), "{raw:?}: {v}");
+        if raw.contains("permissions") {
+            assert_eq!(v["permissions"]["allow"][0], "Bash(ls)", "{raw:?}");
+        }
+        let again = ok(d, &db, &["init", "--hooks"]);
+        assert!(
+            again.contains("hooks already installed"),
+            "{raw:?}: {again}"
+        );
+    }
+
+    for (raw, why) in [
+        (r#"{"permissions":"#, "is not valid JSON"),
+        ("\u{feff}[]", "the settings file is not a JSON object"),
+        (
+            r#"{"hooks":[]}"#,
+            "\"hooks\" in the settings file is not a JSON object",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let db = d.join("state.db");
+        let settings = d.join(".claude").join("settings.local.json");
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, raw).unwrap();
+        let out = nomd(d, &db, &["init", "--hooks"], "");
+        assert!(!out.status.success(), "{raw:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("the hooks were not installed, and nothing was changed"),
+            "{raw:?}: {err}"
+        );
+        assert!(err.contains(why), "{raw:?}: {err}");
+        assert!(out.stdout.is_empty(), "{raw:?}");
+        assert!(!db.exists(), "no database made: {raw:?}");
+        assert!(
+            !d.join(".claude").join("skills").exists(),
+            "no skill made: {raw:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), raw);
+    }
+}
+
 /// The events `init --hooks` installs: Claude Code's name, nomd's word.
 const EVENTS: [(&str, &str); 8] = [
     ("SessionStart", "session-start"),
