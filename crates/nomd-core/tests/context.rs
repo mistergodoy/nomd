@@ -1051,6 +1051,39 @@ fn relevance_judge_decides_only_on_weak_entries() {
     assert!(!ctx.dropped.contains(&format!("#{kept}")));
 }
 
+/// #389: the message goes to the judge masked whoever calls (the hook
+/// masks it before, `nomd context --prompt` gives it raw), and the
+/// selection is the one the masked message makes: a word of the key
+/// brings nothing.
+#[test]
+fn the_judge_never_gets_a_key_from_the_message() {
+    let mut s = store();
+    let parser = item(&mut s, Kind::Note, "Parser de configuração", None, &[]);
+    let in_key = item(&mut s, Kind::Note, "Rotação da Hunter22db", None, &[]);
+    s.ensure_session().unwrap();
+    let raw = "parser de configuração: postgres://app:Hunter22db@db/app e \
+               ghp_1234567890abcdefghijABCDEFGHIJ123456";
+    let judge = FakeJudge::new(&[format!("#{parser}")], false);
+    let ctx = s
+        .context_prompt_with(raw, &[], PROMPT_BUDGET, &DEFAULT_COUNTER, Some(&judge))
+        .unwrap();
+    let asked = judge.asked.borrow();
+    assert_eq!(asked.len(), 1);
+    let (message, _, keys) = &asked[0];
+    assert_eq!(
+        message,
+        "parser de configuração: postgres://app:[secret: a password in a URL]@db/app e \
+         [secret: a GitHub token]"
+    );
+    assert_eq!(
+        keys,
+        &[format!("#{parser}")],
+        "#{in_key} is in the key only"
+    );
+    assert!(ctx.text.contains("Parser de configuração"), "{}", ctx.text);
+    assert!(!ctx.text.contains("Hunter22db"), "{}", ctx.text);
+}
+
 #[test]
 fn a_failing_judge_leaves_the_mechanical_selection() {
     let mut s = store();

@@ -136,7 +136,9 @@ e `off` mantém a seleção mecânica. Se o juiz falha ou estoura o tempo, nada
 fica de fora, e o agente é avisado uma vez por conversa, com o motivo, para
 repassar a você; as entradas que entraram sem filtro ficam marcadas
 `judge_failed`, e o `nomd stats` conta as mensagens em que ele falhou. A
-mensagem, o handoff e o começo de cada candidata vão para esse provedor.
+mensagem (com uma chave que houver nela mascarada como `[secret: <tipo>]`,
+pelo hook e pelo `nomd context --prompt`), o handoff e o começo de cada
+candidata vão para esse provedor.
 
 `nomd context --prompt "<mensagem>"` mostra o que uma mensagem injetaria, sem
 gravar nada; `--judge compare` mostra o que o Jev e o Haiku aceitam cada um, e

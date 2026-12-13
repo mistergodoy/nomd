@@ -114,7 +114,11 @@
 //! match half the database. Entries brought only by a text match or a
 //! changed file (`weak`), that would enter and the session was not given
 //! yet, go to a judge with the message and the newest handoff (up to
-//! `JUDGE_MAX` items and as many rules, strongest first). When it answers,
+//! `JUDGE_MAX` items and as many rules, strongest first). The message is
+//! masked first ([`crate::secrets::mask`], #389), whoever calls: a key in
+//! it goes to the judge as `[secret: <kind>]`, and the selection is made
+//! from the masked text, as the message hook, which masks before it
+//! records, makes it. When it answers,
 //! every weak entry it did not keep stays out, those past the cap included;
 //! blockers and parents then come only for what is left. An item it left
 //! out that is the blocker or parent of one that stays comes back by that
@@ -2329,6 +2333,12 @@ impl Store {
         counter: &dyn TokenCounter,
         judge: Option<&dyn RelevanceJudge>,
     ) -> Result<Context> {
+        // Masked before anything reads it (#389), whoever calls: the judge
+        // gets `[secret: <kind>]`, never the key, and the selection is made
+        // from the message the hook sees (it masks before it records), so
+        // `nomd context --prompt` shows what the hook would bring.
+        let prompt = crate::secrets::mask(prompt);
+        let prompt = prompt.as_ref();
         // Before anything is read: a change after it is not in this text.
         let mark = self.event_mark()?;
         let conn = self.connection();

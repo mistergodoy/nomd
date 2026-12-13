@@ -23,9 +23,11 @@
 //! hook's (30 s): Claude Code kills a hook that passes its own, and the
 //! message then gets nothing at all (#265).
 //!
-//! What goes out: the message, the newest handoff and the start of each
-//! candidate (title and up to 400 characters of body), to TypeSafe's API
-//! with `jev`, to Anthropic's with `claude`.
+//! What goes out: the message, masked by `Store::context_prompt_with`
+//! before anything reads it (a key goes as `[secret: <kind>]`, #389, for the
+//! hook and `nomd context --prompt` alike), the newest handoff and the start
+//! of each candidate (title and up to 400 characters of body), to
+//! TypeSafe's API with `jev`, to Anthropic's with `claude`.
 
 use std::path::PathBuf;
 use std::time::Duration;

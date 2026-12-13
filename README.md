@@ -131,8 +131,9 @@ uses Haiku through the Claude Code CLI (3 to 6 seconds), and `off` keeps the
 mechanical selection. If the judge fails or times out, nothing is left out,
 and the agent is told so once per conversation, with the reason, to pass it
 on to you; the entries that went in unfiltered are marked `judge_failed`,
-and `nomd stats` counts the messages it failed on. The message, the handoff
-and the start of each candidate go to that provider.
+and `nomd stats` counts the messages it failed on. The message (a key in it
+masked as `[secret: <kind>]`, from the hook and from `nomd context --prompt`
+alike), the handoff and the start of each candidate go to that provider.
 
 `nomd context --prompt "<message>"` prints what a message would inject,
 without recording anything; `--judge compare` shows what Jev and Haiku each
@@ -184,8 +185,9 @@ main` after an init on `master`), `nomd verify --fix` follows the rename;
   random strings) are refused in what an agent writes, with an error that
   names the field but never echoes the value, and masked as
   `[secret: <kind>]` in what nomd captures (your messages, imported
-  markdown, the automatic handoff). `nomd verify` finds the ones an older
-  version stored.
+  markdown, the automatic handoff) and in what it sends to a model (your
+  message to the relevance judge, the transcript to the summary).
+  `nomd verify` finds the ones an older version stored.
 - Schema upgrades: a newer nomd migrates the database when it opens it, and
   older binaries then refuse it. So the hooks warn instead of blocking your
   messages when the database is newer than they are, and a running MCP

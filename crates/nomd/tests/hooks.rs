@@ -1402,9 +1402,17 @@ fn a_message_says_when_the_start_never_came() {
 /// A Jev on a local port that answers every request with 503, as a
 /// TypeSafe that is down does.
 fn jev_down() -> String {
+    jev_down_recording().0
+}
+
+/// [`jev_down`], with the body of every request it got, kept before the
+/// answer goes.
+fn jev_down_recording() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     use std::io::{BufRead, BufReader, Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/v1/systemone", listener.local_addr().unwrap());
+    let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kept = std::sync::Arc::clone(&got);
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
@@ -1424,6 +1432,9 @@ fn jev_down() -> String {
             }
             let mut req = vec![0; length];
             let _ = reader.read_exact(&mut req);
+            kept.lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&req).into_owned());
             let body = "down for maintenance";
             let _ = write!(
                 stream,
@@ -1432,7 +1443,7 @@ fn jev_down() -> String {
             );
         }
     });
-    url
+    (url, got)
 }
 
 /// #291: the relevance judge fails (here Jev answers 503). The mechanical
@@ -1571,15 +1582,15 @@ fn fake_claude_answering(dir: &Path, result: &str) -> std::path::PathBuf {
 
 /// A stand-in for the `claude` CLI that reads its stdin and prints
 /// `stdout` byte for byte (from a file, through `type` or `cat`: any byte
-/// goes, whatever the console's code page); saves its arguments next to
-/// itself.
+/// goes, whatever the console's code page); saves its arguments and the
+/// prompt it read next to itself (`args.txt`, `prompt.txt`).
 fn fake_claude_printing(dir: &Path, stdout: &[u8]) -> std::path::PathBuf {
     std::fs::write(dir.join("stdout.bin"), stdout).unwrap();
     if cfg!(windows) {
         let p = dir.join("fake-claude.cmd");
         std::fs::write(
             &p,
-            "@echo off\r\necho %* > \"%~dp0args.txt\"\r\nfindstr \"^\" > nul\r\ntype \"%~dp0stdout.bin\"\r\n",
+            "@echo off\r\necho %* > \"%~dp0args.txt\"\r\nfindstr \"^\" > \"%~dp0prompt.txt\"\r\ntype \"%~dp0stdout.bin\"\r\n",
         )
         .unwrap();
         p
@@ -1587,7 +1598,7 @@ fn fake_claude_printing(dir: &Path, stdout: &[u8]) -> std::path::PathBuf {
         let p = dir.join("fake-claude");
         std::fs::write(
             &p,
-            "#!/bin/sh\necho \"$@\" > \"$(dirname \"$0\")/args.txt\"\ncat > /dev/null\ncat \"$(dirname \"$0\")/stdout.bin\"\n",
+            "#!/bin/sh\necho \"$@\" > \"$(dirname \"$0\")/args.txt\"\ncat > \"$(dirname \"$0\")/prompt.txt\"\ncat \"$(dirname \"$0\")/stdout.bin\"\n",
         )
         .unwrap();
         #[cfg(unix)]
@@ -1701,6 +1712,118 @@ fn context_runs_the_judge_it_is_asked_for_or_says_why_not() {
     assert!(!ok_ && err.contains("--prompt only"), "{err}");
     let (ok_, _, err) = run(&["context", "--judge", "off"], &[]);
     assert!(!ok_ && err.contains("--prompt"), "{err}");
+}
+
+/// #389: the message goes to the relevance judge masked whoever gives it:
+/// `nomd context --prompt` with `--judge claude`, `jev` and `compare`, as
+/// the message hook does. What the fake `claude` read and what the fake
+/// Jev got hold `[secret: …]` where the password and the token were.
+#[test]
+fn a_key_in_the_message_never_reaches_the_relevance_judge() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    let cwd = d.to_str().unwrap();
+    ok(d, &db, &["init"]);
+    ok(d, &db, &["add", "Parser de configuração", "--kind", "note"]);
+    let fake = fake_relevance_claude(d);
+    let (url, got) = jev_down_recording();
+    let read = d.join("prompt.txt");
+    let message = "parser de configuração: postgres://app:Hunter22db@db/app e \
+                   ghp_1234567890abcdefghijABCDEFGHIJ123456";
+    // Only the fakes: no proxy in the way (#393), no model from the user's
+    // environment, and the user's own ~/.claude settings stay out.
+    let run = |args: &[&str], stdin: &str, relevance: &str| -> String {
+        let _ = std::fs::remove_file(&read);
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_nomd"));
+        for var in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "CLAUDE_CODE_SESSION_ID",
+            "CLAUDE_PROJECT_DIR",
+            "NOMD_RELEVANCE_MODEL",
+        ] {
+            cmd.env_remove(var);
+        }
+        let mut child = cmd
+            .env("NOMD_SUMMARY", "off")
+            .env("NOMD_KIND_JUDGE", "off")
+            .env("NOMD_RELEVANCE", relevance)
+            .env("NOMD_JUDGE_CMD", &fake)
+            .env("NOMD_RELEVANCE_URL", &url)
+            .env("TYPESAFE_API_KEY", "test-key")
+            .env("NOMD_DB", &db)
+            .env("USERPROFILE", cwd)
+            .env("HOME", cwd)
+            .args(args)
+            .current_dir(d)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let masked = |sent: &str| {
+        assert!(
+            !sent.contains("Hunter22db") && !sent.contains("ghp_"),
+            "{sent}"
+        );
+        assert!(
+            sent.contains("postgres://app:[secret: a password in a URL]@db/app"),
+            "{sent}"
+        );
+        assert!(sent.contains("[secret: a GitHub token]"), "{sent}");
+    };
+    let claude_read = || {
+        let sent = std::fs::read(&read).expect("the fake claude ran");
+        masked(&String::from_utf8_lossy(&sent));
+    };
+    let jev_got = || {
+        let sent = std::mem::take(&mut *got.lock().unwrap());
+        assert!(!sent.is_empty(), "the fake Jev was called");
+        for s in &sent {
+            masked(s);
+        }
+    };
+
+    let prompt = ["context", "--prompt", message, "--judge"];
+    let out = run(&[&prompt[..], &["claude"]].concat(), "", "off");
+    assert!(out.contains("(nothing to inject)"), "the judge ran: {out}");
+    claude_read();
+    run(&[&prompt[..], &["jev"]].concat(), "", "off");
+    jev_got();
+    let out = run(&[&prompt[..], &["compare"]].concat(), "", "off");
+    assert!(out.contains("judged: #1"), "{out}");
+    claude_read();
+    jev_got();
+
+    // The message hook, one conversation per judge: one that was given
+    // the item already would not ask about it again.
+    let message_hook = |session: &str, judge: &str| {
+        let input = json!({"session_id": session, "cwd": cwd, "prompt": message});
+        run(&["hook", "prompt"], &input.to_string(), judge);
+    };
+    message_hook("cc-1", "claude");
+    claude_read();
+    message_hook("cc-2", "jev");
+    jev_got();
 }
 
 /// #384: a model's answer with a `}` before its first `{` and none after

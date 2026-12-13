@@ -5,7 +5,8 @@
 //! The hooks never wait for it: they start `nomd summarize-session <id>` as
 //! a detached process, once per session, and go on. It runs the Claude
 //! Code CLI isolated, like the topic judge (`judge.rs`): no tools, no MCP,
-//! no settings (so no hooks), no saved session.
+//! no settings (so no hooks), no saved session. A key in the conversation
+//! goes to it masked, as `[secret: <kind>]` (#389).
 //!
 //! - `NOMD_SUMMARY=off`: no model; the draft handoff stays.
 //! - `NOMD_SUMMARY_CMD`: the program instead of `claude` from the PATH.
@@ -168,7 +169,8 @@ characters>\", \"next\": \"<the concrete next step, at most 300 characters>\"}";
 /// The conversation from Claude Code's transcript (JSON lines): user and
 /// assistant text, tool calls as one bracketed line, no tool results, no
 /// thinking, no subagents. The first message and as many of the last as
-/// fit in `max` characters.
+/// fit in `max` characters. Keys are masked (`[secret: <kind>]`), as in
+/// what nomd records and what goes to the relevance judge (#389).
 pub fn transcript_text(raw: &str, max: usize) -> String {
     let mut msgs: Vec<String> = Vec::new();
     for line in raw.lines() {
@@ -208,6 +210,9 @@ pub fn transcript_text(raw: &str, max: usize) -> String {
             .collect::<Vec<_>>()
             .join(" ");
         if !text.is_empty() {
+            // Masked whole, then cut (#311): a key across the cut would
+            // lose its shape and go out in part.
+            let text = nomd_core::secrets::mask(&text);
             msgs.push(format!("{who}: {}", cut(&text, MESSAGE_CHARS)));
         }
     }
@@ -263,7 +268,7 @@ fn tool_line(block: &Value) -> String {
     ]
     .iter()
     .find_map(|k| input[*k].as_str())
-    .map(|s| format!(" {}", cut(s, 100)))
+    .map(|s| format!(" {}", cut(&nomd_core::secrets::mask(s), 100)))
     .unwrap_or_default();
     format!("[{name}{about}]")
 }
@@ -306,6 +311,48 @@ mod tests {
         assert_eq!(
             transcript_text(&raw, 10_000),
             "user: Fix the upload retry\nassistant: Looking. [Edit src/upload.rs]"
+        );
+    }
+
+    /// #389: the conversation goes to the model with its keys masked, the
+    /// one across the cut of a message and of a tool call whole.
+    #[test]
+    fn keys_in_the_conversation_go_masked() {
+        let key = "ghp_1234567890abcdefghijABCDEFGHIJ123456";
+        // Each key goes past its cut (1,200 characters of a message, 100
+        // of a tool call); masked, the text fits.
+        let start = "x".repeat(MESSAGE_CHARS - 30);
+        let command = format!("{} curl -H 'Authorization: token {key}'", "y".repeat(40));
+        let raw = [
+            serde_json::json!({"type": "user", "message": {
+                "content": "deploy with postgres://app:hunter22secret@db/app now"}}),
+            serde_json::json!({"type": "assistant", "message": {"content": [
+                {"type": "text", "text": format!("{start} {key} end")}]}}),
+            serde_json::json!({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "name": "Bash", "input": {"command": command}}]}}),
+        ]
+        .map(|v| v.to_string())
+        .join("\n");
+        let text = transcript_text(&raw, 10_000);
+        assert!(
+            !text.contains("hunter22") && !text.contains("ghp_"),
+            "{text}"
+        );
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines[0],
+            "user: deploy with postgres://app:[secret: a password in a URL]@db/app now"
+        );
+        assert_eq!(
+            lines[1],
+            format!("assistant: {start} [secret: a GitHub token] end")
+        );
+        assert_eq!(
+            lines[2],
+            format!(
+                "assistant: [Bash {} curl -H 'Authorization: token [secret: a GitHub token]']",
+                "y".repeat(40)
+            )
         );
     }
 

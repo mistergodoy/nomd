@@ -649,7 +649,8 @@ fn handle(event: Event, db: Option<PathBuf>, input: Input) -> Result<Option<Stri
                 store.start_session(Some(session))?;
                 store.set_context_via(Some("UserPromptSubmit".to_owned()));
                 // A key the user pasted goes nowhere from here: not into the
-                // database, not to the relevance judge (#169).
+                // database, not to the relevance judge (#169; the context
+                // masks again for callers that give it raw, #389).
                 let prompt =
                     nomd_core::secrets::mask(&input.prompt.unwrap_or_default()).into_owned();
                 // A turn starts, or goes on if the last one never reached the
