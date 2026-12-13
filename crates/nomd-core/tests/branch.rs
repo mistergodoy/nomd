@@ -177,6 +177,113 @@ fn a_field_changed_elsewhere_is_a_conflict_not_overwritten() {
     assert_eq!(a.status, Status::Open, "the rest is reverted");
 }
 
+/// #344: the history holds values masked (#176). A body from before #169
+/// with a password in it is in the branch's first event only masked: put
+/// back, the item would hold a text it never had, with no word of it. A
+/// conflict that never shows the password; the title the branch changed
+/// with it still goes back.
+#[test]
+fn a_value_the_history_holds_masked_is_not_put_back() {
+    let mut s = store();
+    let a = task(&mut s, Kind::Task, "Deploy");
+    // Written before #169, outside the checks.
+    s.connection()
+        .execute(
+            "UPDATE items SET body = ?1 WHERE id = ?2",
+            rusqlite::params!["deploy with password=hunter2hunter2 on staging", a],
+        )
+        .unwrap();
+
+    on(&mut s, "feat");
+    s.update_item(
+        a,
+        ItemPatch {
+            title: Some("Deploy, renamed".into()),
+            body: Some(Some("rewritten on the branch".into())),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    on(&mut s, "main");
+    let plan = s.discard_plan("feat").unwrap();
+    assert_eq!(plan.conflicts.len(), 1, "{:?}", plan.conflicts);
+    let conflict = &plan.conflicts[0];
+    assert!(
+        conflict.contains(&format!("#{a} body")) && conflict.contains("masked"),
+        "{conflict}"
+    );
+    assert!(!conflict.contains("hunter2"), "{conflict}");
+    let fields: Vec<&str> = plan.restore.iter().map(|c| c.field.as_str()).collect();
+    assert_eq!(fields, ["title"], "the body is not put back");
+
+    let done = s.discard_branch("feat").unwrap();
+    assert_eq!(done.conflicts, plan.conflicts);
+    let a = s.get_item(a).unwrap();
+    assert_eq!(a.title, "Deploy", "the rest goes back");
+    assert_eq!(
+        a.body.as_deref(),
+        Some("rewritten on the branch"),
+        "kept as it is, not replaced by the masked text"
+    );
+}
+
+/// The value the branch wrote last is compared as the history holds it:
+/// an older nomd wrote a token in the body on the branch and kept it whole
+/// in the history, which `verify --fix` masked since. That is not a change
+/// elsewhere, and no conflict shows the token: the body goes back.
+#[test]
+fn the_last_value_is_compared_masked() {
+    const GH: &str = "ghp_1234567890abcdefghijABCDEFGHIJ123456";
+    let mut s = store();
+    let a = task(&mut s, Kind::Task, "Deploy");
+    s.update_item(
+        a,
+        ItemPatch {
+            body: Some(Some("before the branch".into())),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    on(&mut s, "feat");
+    s.update_item(
+        a,
+        ItemPatch {
+            title: Some("Deploy, renamed".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // Written before #169, outside the checks; its event as `verify
+    // --fix` leaves it.
+    let body = format!("deploy with {GH}");
+    s.connection()
+        .execute(
+            "UPDATE items SET body = ?1 WHERE id = ?2",
+            rusqlite::params![body, a],
+        )
+        .unwrap();
+    s.connection()
+        .execute(
+            "INSERT INTO events(target_type, target_id, action, field, old_value, new_value,
+                                branch)
+             VALUES ('item', ?1, 'update', 'body', 'before the branch', ?2, 'feat')",
+            rusqlite::params![a.to_string(), nomd_core::secrets::mask(&body)],
+        )
+        .unwrap();
+
+    on(&mut s, "main");
+    let done = s.discard_branch("feat").unwrap();
+    assert!(done.conflicts.is_empty(), "{:?}", done.conflicts);
+    let shown = format!("{:?}", done.restore);
+    assert!(shown.contains("[secret: a GitHub token]"), "{shown}");
+    assert!(!shown.contains("ghp_"), "{shown}");
+    let a = s.get_item(a).unwrap();
+    assert_eq!(a.title, "Deploy");
+    assert_eq!(a.body.as_deref(), Some("before the branch"));
+}
+
 /// #268: the parent put back is checked for a cycle, as `update_item`
 /// checks it. The change that makes it one is on another item, so the
 /// field's own history shows no conflict.

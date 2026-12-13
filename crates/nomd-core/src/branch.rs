@@ -68,9 +68,16 @@
 //! - The restored value is the `old_value` of the branch's first event on
 //!   that field. Conflict: an event from elsewhere on the same field after
 //!   it (not a reverted one, nor another discard's undo), or a current
-//!   value different from the last one the branch wrote.
+//!   value different from the last one the branch wrote (compared masked,
+//!   as the history holds values, #176).
 //!   An item created on the branch and changed outside it is a conflict
 //!   too, and is not discarded.
+//! - An `old_value` with a masked secret (`[secret: …]`) is a conflict
+//!   too (#344): text from before #169, or that the detector learned to
+//!   flag since, is in the history only masked, and the original is
+//!   nowhere else. Put back, the item would hold a text it never had,
+//!   with no word of it. A text that quotes the mark itself is taken as
+//!   masked: a conflict, never a wrong value.
 //! - An item's restored fields go in one `UPDATE`, with `closed_at`,
 //!   `claimed_at` and the search columns recomputed. Each item, link and
 //!   discard runs in a savepoint: what still fails once the others ran
@@ -215,7 +222,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::model::{Item, Kind, LinkKind, Status};
 use crate::search::{search_body, search_text};
 use crate::store::{NOW, Writer, blocks_cycle, check_reparent, get_item};
-use crate::{Actor, Error, Result, Store, git};
+use crate::{Actor, Error, Result, Store, git, secrets};
 
 /// Prefix of the name a discard's own writes are recorded on:
 /// `discard:<branch>` (#270, see the module docs). Git refuses a `:` in a
@@ -482,6 +489,9 @@ fn plan(conn: &Connection, branch: &str) -> Result<DiscardPlan> {
             let first = fevs[0];
             let last = fevs[fevs.len() - 1];
             let current = field_value(&item, field);
+            // The history holds values masked (#176): the current one is
+            // compared, and shown, as the history would hold it.
+            let masked = secrets::mask_opt(current.as_deref());
             let ids: Vec<i64> = fevs.iter().map(|e| e.id).collect();
             if touched_elsewhere(
                 conn,
@@ -490,11 +500,11 @@ fn plan(conn: &Connection, branch: &str) -> Result<DiscardPlan> {
                 &first.target_id,
                 Some(field),
                 first.id,
-            )? || current != last.new
+            )? || masked.as_deref() != last.new.as_deref()
             {
                 p.conflicts.push(format!(
                     "#{id} {field}: changed elsewhere after {branch} (now {}); kept",
-                    current.as_deref().unwrap_or("-")
+                    masked.as_deref().unwrap_or("-")
                 ));
                 continue;
             }
@@ -502,10 +512,26 @@ fn plan(conn: &Connection, branch: &str) -> Result<DiscardPlan> {
                 p.noop_events.extend(ids);
                 continue;
             }
+            // A secret in the value before the branch (text from before
+            // #169, or one the detector learned since) is in the history
+            // only masked (#344): that is not the value the item had, and
+            // the original is nowhere else.
+            if first
+                .old
+                .as_deref()
+                .is_some_and(|v| v.contains(secrets::MASK_PREFIX))
+            {
+                p.conflicts.push(format!(
+                    "#{id} {field}: its value before {branch} is in the history only with a \
+                     secret masked, not as it was; kept (to put it back by hand: show \
+                     --full-history)"
+                ));
+                continue;
+            }
             changes.push(FieldChange {
                 item: id,
                 field: field.to_owned(),
-                from: current,
+                from: masked.map(std::borrow::Cow::into_owned),
                 to: first.old.clone(),
             });
             reverts.extend(ids);
