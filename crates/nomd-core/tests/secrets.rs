@@ -143,6 +143,64 @@ fn what_is_captured_is_masked() {
     );
 }
 
+/// #311: the start of the message kept with its context is cut from the
+/// masked text: the command a rule came with (the hook gives it raw) and
+/// the message. Cut first, a key across the 120th character lost its
+/// shape, and its start was kept as it came.
+#[test]
+fn a_key_across_the_cut_of_the_message_is_masked_whole() {
+    use nomd_core::RuleTrigger::Command;
+    use nomd_core::context::{COMMAND_BUDGET, DEFAULT_COUNTER, Shell};
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    s.create_rule_with(
+        "project",
+        "Calls to the API go through the proxy",
+        false,
+        &[Command("curl*".into())],
+    )
+    .unwrap();
+    s.create_rule("project", "Commit when the checks pass", true)
+        .unwrap();
+    s.start_session(Some("cc-1")).unwrap();
+    // The key goes past the cut; masked, the text fits.
+    let across = |text: &str| {
+        let at = text.find("ghp_").unwrap();
+        assert!(at < 120 && at + GH.len() > 120, "{at}");
+    };
+    let path = "a".repeat(34);
+    let command = format!(r#"curl https://api.github.com/{path} -H "Authorization: token {GH}""#);
+    across(&format!("$ {command}"));
+    let c = s
+        .context_command(&command, Shell::Bash, COMMAND_BUDGET, &DEFAULT_COUNTER)
+        .unwrap();
+    assert!(c.text.contains("through the proxy"), "{}", c.text);
+    let start = "x".repeat(90);
+    let prompt = format!("{start} {GH} now");
+    across(&prompt);
+    let c = s
+        .context_prompt(&prompt, &[], 2000, &DEFAULT_COUNTER)
+        .unwrap();
+    assert!(c.text.contains("Commit when"), "{}", c.text);
+
+    let messages: Vec<String> = s
+        .connection()
+        .prepare("SELECT message FROM injections GROUP BY message ORDER BY min(id)")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        messages,
+        [
+            format!(
+                r#"$ curl https://api.github.com/{path} -H "Authorization: token [secret: a GitHub token]""#
+            ),
+            format!("{start} [secret: a GitHub token] now"),
+        ]
+    );
+}
+
 #[test]
 fn a_service_account_json_is_caught() {
     // #282: the private key on one line, its line breaks written as `\n`.

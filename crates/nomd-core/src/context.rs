@@ -599,7 +599,8 @@ struct Builder<'a> {
     origin: &'static str,
     /// What brings this context ([`Store::set_context_via`]).
     via: Option<String>,
-    /// The start of the message, for a prompt.
+    /// The start of the message, for a prompt: its secrets masked
+    /// ([`message_start`]).
     message: Option<String>,
     session: Option<(i64, i64)>,
     /// The conversation of the session: a subagent's id, `None` for the
@@ -1016,9 +1017,19 @@ impl<'a> Builder<'a> {
     }
 }
 
+/// The start of a message (or of a command) as kept with its injections:
+/// masked whole, then cut to [`MESSAGE_CHARS`] (#311). Cut first, a key
+/// across the cut loses its shape (and ends in `…`), the detector no longer
+/// sees it, and its start was kept as it came.
+fn message_start(text: &str) -> String {
+    crate::draft::cut(&crate::secrets::mask(text), MESSAGE_CHARS)
+}
+
 /// Writes one record to `injections` for the conversation `conv` (the
 /// session's id, its epoch and the subagent, `None` for the main one),
-/// read when `seen_event` was the last event.
+/// read when `seen_event` was the last event. `message` comes masked
+/// ([`message_start`]): masking it here, already cut, missed a key across
+/// the cut (#311).
 fn insert(
     conn: &Connection,
     conv: (i64, i64, Option<&str>),
@@ -1044,7 +1055,7 @@ fn insert(
             conv.1,
             (!r.signals.is_empty()).then_some(&r.signals),
             via,
-            crate::secrets::mask_opt(message),
+            message,
             crate::secrets::mask(&r.text),
             r.title_only,
             r.piece,
@@ -2237,7 +2248,7 @@ impl Store {
             return Ok(Context::default());
         }
         let mut b = Builder::new(self, counter, "prompt", budget, mark, COMMAND_PREAMBLE)?;
-        b.message = Some(crate::draft::cut(&format!("$ {command}"), MESSAGE_CHARS));
+        b.message = Some(message_start(&format!("$ {command}")));
         b.section("rules");
         let why = BTreeSet::from([Signal::Trigger]);
         for r in &rules {
@@ -2412,7 +2423,7 @@ impl Store {
         }
 
         let mut b = Builder::new(self, counter, "prompt", budget, mark, PROMPT_PREAMBLE)?;
-        b.message = Some(crate::draft::cut(prompt, MESSAGE_CHARS));
+        b.message = Some(message_start(prompt));
 
         // ---- relevance judge: entries only weak signals brought, that
         // would enter and the session has not been given yet.

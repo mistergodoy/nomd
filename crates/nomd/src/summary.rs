@@ -284,12 +284,14 @@ fn parse(stdout: &str) -> Result<(String, String), String> {
     };
     let answer: Value =
         serde_json::from_str(&text[a..=b]).map_err(|e| format!("unreadable answer: {e}"))?;
+    // Masked before the cut (#311): cut first, a key across it loses its
+    // shape, and the handoff, which masks what it is given, kept its start.
     let field = |k: &str, max: usize| {
         answer[k]
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| cut(s, max))
+            .map(|s| cut(&nomd_core::secrets::mask(s), max))
     };
     match (field("done", DONE_CHARS), field("next", NEXT_CHARS)) {
         (Some(d), Some(n)) => Ok((d, n)),
@@ -340,5 +342,18 @@ mod tests {
         );
         assert!(parse(r#"{"is_error":false,"result":"{\"done\": \"x\"}"}"#).is_err());
         assert!(parse(r#"{"is_error":true,"result":"rate limited"}"#).is_err());
+    }
+
+    /// #311: a key across the cut of `done` is masked whole, not cut into a
+    /// start the detector no longer sees.
+    #[test]
+    fn a_key_across_the_cut_is_masked_whole() {
+        // The key goes past the cut; masked, the text fits.
+        let start = "x".repeat(DONE_CHARS - 30);
+        let done = format!("{start} ghp_1234567890abcdefghijABCDEFGHIJ123456 end");
+        let inner = serde_json::json!({"done": done, "next": "Test it."}).to_string();
+        let out = serde_json::json!({"is_error": false, "result": inner}).to_string();
+        let (done, _) = parse(&out).unwrap();
+        assert_eq!(done, format!("{start} [secret: a GitHub token] end"));
     }
 }

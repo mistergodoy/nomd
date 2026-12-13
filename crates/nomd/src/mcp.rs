@@ -1428,12 +1428,24 @@ async fn unpanicked(
 }
 
 /// A call's arguments as kept in the session's log (#499): JSON, with
-/// each long text cut (a body is in the item's history already).
+/// each text's secrets masked and each long text cut (a body is in the
+/// item's history already). Masked before the cut (#311): cut first, a key
+/// across the cut loses its shape, and `log_call`, which masks the JSON,
+/// kept its start.
 fn call_args(args: &rmcp::model::JsonObject) -> String {
     fn shorten(v: &mut serde_json::Value) {
         match v {
-            serde_json::Value::String(s) if s.chars().count() > ARG_CHARS => {
-                *s = nomd_core::draft::cut(s, ARG_CHARS);
+            serde_json::Value::String(s) => {
+                let kept = match nomd_core::secrets::mask(s) {
+                    m if m.chars().count() > ARG_CHARS => {
+                        Some(nomd_core::draft::cut(&m, ARG_CHARS))
+                    }
+                    std::borrow::Cow::Owned(m) => Some(m),
+                    std::borrow::Cow::Borrowed(_) => None,
+                };
+                if let Some(k) = kept {
+                    *s = k;
+                }
             }
             serde_json::Value::Array(a) => a.iter_mut().for_each(shorten),
             serde_json::Value::Object(o) => o.values_mut().for_each(shorten),
@@ -1642,5 +1654,29 @@ mod tests {
             panic!("{answer:?}");
         };
         assert_ne!(result.is_error, Some(true));
+    }
+
+    /// #311: each text of a call's arguments is masked whole before it is
+    /// cut: a key across the cut no longer leaves its start in the log.
+    #[test]
+    fn a_calls_arguments_are_masked_before_the_cut() {
+        const GH: &str = "ghp_1234567890abcdefghijABCDEFGHIJ123456";
+        // The key goes past the cut; masked, the text fits.
+        let start = "y".repeat(ARG_CHARS - 30);
+        let args = serde_json::json!({
+            "body": format!("{start} {GH} end"),
+            "files": [format!("token={GH}")],
+            "title": "z".repeat(ARG_CHARS + 1),
+            "id": 7,
+        });
+        let kept: serde_json::Value =
+            serde_json::from_str(&call_args(args.as_object().unwrap())).unwrap();
+        assert_eq!(
+            kept["body"],
+            format!("{start} [secret: a GitHub token] end")
+        );
+        assert_eq!(kept["files"][0], "token=[secret: a GitHub token]");
+        assert_eq!(kept["title"], format!("{}…", "z".repeat(ARG_CHARS)));
+        assert_eq!(kept["id"], 7);
     }
 }
