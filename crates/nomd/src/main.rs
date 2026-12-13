@@ -273,7 +273,15 @@ enum Command {
     /// Full-text search over titles, bodies and resolutions.
     ///
     /// Words are matched by stem, ignoring accents ("sessões" finds "sessao").
-    /// `word*` searches by prefix; "quoted phrases" must appear in order.
+    /// `word*` searches by prefix. Words given as separate arguments are any
+    /// of them: an item with more of them ranks higher.
+    ///
+    /// A phrase (its words in that order, required) is one argument with
+    /// spaces, which the shell's quotes make: `nomd search "relevance judge"`
+    /// in bash, PowerShell or cmd. Beside it, separate words only rank. An
+    /// argument with its own `"` is read as the query syntax, the way the MCP
+    /// tool takes it; one with a `*` stays words, since a phrase holds no
+    /// prefix.
     Search {
         #[arg(required = true)]
         query: Vec<String>,
@@ -1378,9 +1386,13 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
             tags,
             all_tags,
         } => {
-            let hits = store.search_tagged(&query.join(" "), &tags, all_tags, limit)?;
+            let (query, phrases) = search_query(&query);
+            let hits = store.search_tagged(&query, &tags, all_tags, limit)?;
             if hits.is_empty() {
                 println!("(no matches)");
+                if let Some(hint) = phrase_hint(&phrases) {
+                    println!("{hint}");
+                }
             }
             for h in hits {
                 println!("{}", render::item_line(&h.item));
@@ -1675,6 +1687,47 @@ fn init(path: &Path, cwd: &Path, actor: Actor) -> Result<()> {
     Ok(())
 }
 
+/// The query `nomd search` runs, from its arguments, and the arguments it
+/// made phrases (#365). The shell takes the quotes off (bash, PowerShell
+/// and cmd alike), so `"relevance judge"` arrives as one argument with a
+/// space and no quotes: only quotes put the space there, and the query
+/// syntax reads quotes as a phrase. One with its own `"` keeps its syntax
+/// (the whole query in one argument, as the MCP tool takes it); one with a
+/// `*` stays words, since a phrase holds no prefix.
+fn search_query(args: &[String]) -> (String, Vec<&str>) {
+    let mut phrases = Vec::new();
+    let query: Vec<String> = args
+        .iter()
+        .map(|a| {
+            let t = a.trim();
+            if t.contains(char::is_whitespace) && !t.contains(['"', '*']) {
+                phrases.push(t);
+                format!("\"{t}\"")
+            } else {
+                a.clone()
+            }
+        })
+        .collect();
+    (query.join(" "), phrases)
+}
+
+/// Under `(no matches)`, when arguments became phrases: how to search for
+/// any of their words instead, the reading of `nomd search "a b c"` that
+/// an agent used to quoting may have meant.
+fn phrase_hint(phrases: &[&str]) -> Option<String> {
+    let quoted: Vec<String> = phrases.iter().map(|p| format!("\"{p}\"")).collect();
+    let (what, verb) = match quoted.len() {
+        0 => return None,
+        1 => ("a phrase", "was"),
+        _ => ("phrases", "were"),
+    };
+    Some(format!(
+        "{} {verb} searched as {what}: an argument with spaces is one, its words in that \
+         order. For any of the words, pass them as separate arguments, without quotes.",
+        quoted.join(", ")
+    ))
+}
+
 /// The triggers of `--when` (words) and `--when-cmd` (commands) (#202).
 fn rule_triggers(words: &[String], commands: &[String]) -> Vec<nomd_core::RuleTrigger> {
     use nomd_core::RuleTrigger;
@@ -1832,6 +1885,62 @@ fn compare_judges(store: &Store, prompt: &str, cwd: &Path, budget: usize) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_argument_with_spaces_is_a_phrase() {
+        let q = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            let (query, phrases) = search_query(&args);
+            let phrases: Vec<String> = phrases.into_iter().map(str::to_owned).collect();
+            (query, phrases)
+        };
+        let none: Vec<String> = Vec::new();
+        // Separate arguments: words, as before.
+        assert_eq!(
+            q(&["relevance", "judge"]),
+            ("relevance judge".into(), none.clone())
+        );
+        // What the shell leaves of `"relevance judge"` (#365).
+        assert_eq!(
+            q(&["relevance judge"]),
+            (
+                "\"relevance judge\"".into(),
+                vec!["relevance judge".to_owned()]
+            )
+        );
+        assert_eq!(
+            q(&[" banco de\tdados ", "lento"]),
+            (
+                "\"banco de\tdados\" lento".into(),
+                vec!["banco de\tdados".to_owned()]
+            )
+        );
+        // Spaces only around one word: still a word.
+        assert_eq!(q(&[" parser "]), (" parser ".into(), none.clone()));
+        // Its own quotes: the query syntax, whole, as the MCP tool takes it.
+        assert_eq!(
+            q(&["\"banco de dados\" lento"]),
+            ("\"banco de dados\" lento".into(), none.clone())
+        );
+        // A prefix: words, since a phrase holds none.
+        assert_eq!(q(&["config* parser"]), ("config* parser".into(), none));
+    }
+
+    #[test]
+    fn the_hint_names_the_phrases() {
+        assert_eq!(phrase_hint(&[]), None);
+        let one = phrase_hint(&["relevance judge"]).unwrap();
+        assert!(
+            one.starts_with("\"relevance judge\" was searched as a phrase:"),
+            "{one}"
+        );
+        let two = phrase_hint(&["a b", "c d"]).unwrap();
+        assert!(
+            two.starts_with("\"a b\", \"c d\" were searched as phrases:"),
+            "{two}"
+        );
+        assert!(two.contains("separate arguments, without quotes"), "{two}");
+    }
 
     #[test]
     fn cargo_target_directories_are_development_builds() {

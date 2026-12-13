@@ -204,6 +204,52 @@ fn due_dates_from_the_cli() {
 }
 
 #[test]
+fn an_argument_with_spaces_is_searched_as_a_phrase() {
+    // #365: the shell takes the quotes off `nomd search "relevance judge"`,
+    // which arrives as one argument with a space.
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    ok(d, &db, &["init"]);
+    ok(d, &db, &["add", "Relevance judge for the context"]);
+    ok(
+        d,
+        &db,
+        &["add", "Ranking", "-b", "The judge weighs the relevance"],
+    );
+    let ids = |out: &str| -> Vec<String> {
+        out.lines()
+            .filter_map(|l| l.split_whitespace().next())
+            .map(str::to_owned)
+            .collect()
+    };
+
+    // Separate arguments: any of the words.
+    let words = ok(d, &db, &["search", "relevance", "judge"]);
+    assert_eq!(ids(&words), ["#1", "#2"], "{words}");
+    // One argument with a space: the phrase, in order.
+    let phrase = ok(d, &db, &["search", "relevance judge"]);
+    assert_eq!(ids(&phrase), ["#1"], "{phrase}");
+    // Quotes that reach the program: the query syntax, as before.
+    assert_eq!(ok(d, &db, &["search", "\"relevance judge\""]), phrase);
+    // Beside the phrase, a word only ranks (#287).
+    assert_eq!(ok(d, &db, &["search", "relevance judge", "stale"]), phrase);
+    // With a prefix, words.
+    let prefix = ok(d, &db, &["search", "relev* judge"]);
+    assert_eq!(ids(&prefix), ["#1", "#2"], "{prefix}");
+
+    // No match for a phrase: how to search for any of its words.
+    let none = ok(d, &db, &["search", "judge relevance"]);
+    assert!(none.starts_with("(no matches)\n"), "{none}");
+    assert!(
+        none.contains("\"judge relevance\" was searched as a phrase"),
+        "{none}"
+    );
+    // Words that match nothing: no hint.
+    assert_eq!(ok(d, &db, &["search", "zebra", "quokka"]), "(no matches)\n");
+}
+
+#[test]
 fn markdown_files_are_inventoried_archived_and_converted() {
     // #133, end to end from the CLI.
     let dir = tempfile::tempdir().unwrap();

@@ -309,13 +309,13 @@ pub const CLI: &[Entry] = &[
         examples: &[
             ex(
                 "nomd search upload retries",
-                "Accents and plurals don't matter; closed items come too.",
-                "Acentos e plurais não importam; itens fechados também vêm.",
+                "Any of the words; accents and plurals don't matter; closed items come too.",
+                "Qualquer das palavras; acentos e plurais não importam; itens fechados também vêm.",
             ),
             ex(
                 r#"nomd search "relevance judge" --tag contexto -l 5"#,
-                "A phrase, in order, within one topic.",
-                "Uma frase, na ordem, dentro de um assunto.",
+                "A phrase, in order, within one topic: one argument with spaces, in any shell.",
+                "Uma frase, na ordem, dentro de um assunto: um argumento com espaço, em qualquer shell.",
             ),
         ],
     },
