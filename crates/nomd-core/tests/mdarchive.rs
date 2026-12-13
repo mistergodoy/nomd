@@ -183,6 +183,48 @@ fn a_heading_is_never_alone_in_a_part() {
     }
 }
 
+/// #353: the parts and the skim read code fences as CommonMark does: a
+/// run of backticks inside a longer fence, or inside one of tildes, does
+/// not close it; four spaces at the margin, or backticks with a backtick
+/// after them, open none that would hide the headings that follow.
+#[test]
+fn parts_and_skim_read_code_fences_as_commonmark_does() {
+    let text = "# Guide\n\n````md\n```\n## Inside four\n````\n\n~~~\n```\n## Inside tildes\n~~~\n\n\
+                Intro:\n\n    ```sh\n\n## Indented code\n\nText one.\n\nMore one.\n\n\
+                ```x``` is inline.\n\n## Inline code\n\nText two.\n\nMore two.\n";
+    let parts = split_parts(text, 20);
+    let joined: String = parts.iter().map(|p| p.text.as_str()).collect();
+    assert_eq!(joined, text);
+    let under = |start: &str| {
+        let part = parts.iter().find(|p| p.text.starts_with(start));
+        part.unwrap_or_else(|| panic!("{start}: {parts:?}"))
+            .under
+            .clone()
+    };
+    assert_eq!(under("More one."), ["# Guide", "## Indented code"]);
+    assert_eq!(under("More two."), ["# Guide", "## Inline code"]);
+    assert!(
+        parts
+            .iter()
+            .all(|p| p.under.iter().all(|h| !h.contains("Inside"))),
+        "{parts:?}"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    write(root, "guide.md", text);
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let archive = root.join(".git").join("nomd").join("archive");
+    let found = mdarchive::scan(&s, root, &[]).unwrap();
+    let f = mdarchive::archive(&mut s, root, &archive, &found).unwrap()[0].clone();
+    let skim = s.md_skim(&archive, f.id).unwrap();
+    let outline = skim.split("opening:").next().unwrap();
+    assert!(!outline.contains("Inside"), "{skim}");
+    assert!(outline.contains("## Indented code"), "{skim}");
+    assert!(outline.contains("## Inline code"), "{skim}");
+}
+
 /// #349: a file archived when the split gave more parts is read with the
 /// parts as split now, and closes once they are read.
 #[test]

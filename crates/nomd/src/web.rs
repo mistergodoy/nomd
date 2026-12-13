@@ -57,6 +57,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use nomd_core::context::GUIDE;
+use nomd_core::markdown::{Fenced, Fences};
 use nomd_core::metrics::{Injection, SessionStats};
 use nomd_core::session_log::{Call, CallVia, Change, Entry};
 use nomd_core::topics::Topic;
@@ -2818,11 +2819,16 @@ fn inline_code(html: &str) -> String {
 /// Item bodies as HTML: the Markdown agents and people already write in
 /// them, a small subset, everything escaped. Paragraphs keep their line
 /// breaks; `- `, `* ` and `1. ` lists (an indented line continues the
-/// item); ``` fences; `#`, `##` or `###` and a space start a heading;
-/// GitHub-style tables ([`table_start`]); and [`inline`] inside. Anything
-/// else is plain text.
+/// item); code fences of backticks or tildes, as CommonMark reads them
+/// ([`nomd_core::markdown`]); `#`, `##` or `###` and a space start a
+/// heading; GitHub-style tables ([`table_start`]); and [`inline`] inside.
+/// Anything else is plain text.
 fn markdown(src: &str) -> String {
     let lines: Vec<&str> = src.lines().collect();
+    let fenced: Vec<Fenced> = {
+        let mut fences = Fences::default();
+        lines.iter().map(|l| fences.read(l)).collect()
+    };
     let mut out = String::new();
     let mut para: Vec<&str> = Vec::new();
     let flush = |para: &mut Vec<&str>, out: &mut String| {
@@ -2835,14 +2841,15 @@ fn markdown(src: &str) -> String {
     while i < lines.len() {
         let line = lines[i];
         let trimmed = line.trim_start();
-        if trimmed.starts_with("```") {
+        if fenced[i] == Fenced::Open {
             flush(&mut para, &mut out);
             let mut code = Vec::new();
             i += 1;
-            while i < lines.len() && !lines[i].trim_start().starts_with("```") {
+            while i < lines.len() && fenced[i] == Fenced::Inside {
                 code.push(lines[i]);
                 i += 1;
             }
+            // Past the closing fence, if there is one.
             i += 1;
             let _ = write!(out, "<pre><code>{}</code></pre>", esc(&code.join("\n")));
             continue;
@@ -3701,6 +3708,20 @@ mod tests {
              <h4>Why</h4>\
              <pre><code>let x = &quot;&lt;y&gt;&quot;;</code></pre>\
              <p>end</p>"
+        );
+    }
+
+    /// #353: a fence of tildes, or one longer than a fence inside it,
+    /// holds its example whole.
+    #[test]
+    fn markdown_fences_of_tildes_and_longer_runs() {
+        assert_eq!(
+            markdown("~~~md\n# not a heading\n- [ ] x\n~~~\nend"),
+            "<pre><code># not a heading\n- [ ] x</code></pre><p>end</p>"
+        );
+        assert_eq!(
+            markdown("````\n```\nx\n````\n## After"),
+            "<pre><code>```\nx</code></pre><h4>After</h4>"
         );
     }
 

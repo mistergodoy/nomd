@@ -80,6 +80,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
+use crate::markdown::{Fenced, Fences};
 use crate::{Error, Result, Store, git};
 
 /// About how many characters a part holds (~2 700 tokens).
@@ -699,36 +700,34 @@ fn heading_level(line: &str) -> Option<usize> {
         .filter(|_| rest.is_empty() || rest.starts_with(' '))
 }
 
-/// The fence a line opens or closes (```` ``` ```` or `~~~`, with its length).
-fn fence(line: &str) -> Option<(char, usize)> {
-    let t = line.trim_start();
-    let c = t.chars().next()?;
-    if c != '`' && c != '~' {
-        return None;
-    }
-    let n = t.chars().take_while(|x| *x == c).count();
-    (n >= 3).then_some((c, n))
-}
-
 /// The file as blocks: paragraphs and lists up to a blank line, code
 /// blocks whole, headings alone. Blank lines stay with the block before.
 fn blocks(text: &str) -> Vec<Block> {
     let mut out: Vec<Block> = Vec::new();
     let mut under: Vec<(usize, String)> = Vec::new();
     let mut cur: Option<Block> = None;
-    let mut in_fence: Option<(char, usize)> = None;
+    let mut fences = Fences::default();
     let trail = |under: &[(usize, String)]| under.iter().map(|(_, h)| h.clone()).collect();
     for (n, line) in text.split_inclusive('\n').enumerate() {
         let line_no = n + 1;
         let bare = line.trim_end_matches(['\n', '\r']);
-        if let Some((c, len)) = in_fence {
+        let fenced = fences.read(bare);
+        if matches!(fenced, Fenced::Inside | Fenced::Close) {
             let b = cur.as_mut().expect("a fence is inside a block");
             b.text.push_str(line);
-            if fence(bare).is_some_and(|(c2, l2)| c2 == c && l2 >= len)
-                && bare.trim().chars().all(|x| x == c)
-            {
-                in_fence = None;
+            continue;
+        }
+        if fenced == Fenced::Open {
+            if let Some(b) = cur.take() {
+                out.push(b);
             }
+            cur = Some(Block {
+                text: line.to_owned(),
+                first_line: line_no,
+                heading: None,
+                code: true,
+                under: trail(&under),
+            });
             continue;
         }
         let blank = bare.trim().is_empty();
@@ -763,20 +762,6 @@ fn blocks(text: &str) -> Vec<Block> {
             });
             under.retain(|(l, _)| *l < level);
             under.push((level, bare.trim().to_owned()));
-            continue;
-        }
-        if let Some(f) = fence(bare) {
-            if let Some(b) = cur.take() {
-                out.push(b);
-            }
-            in_fence = Some(f);
-            cur = Some(Block {
-                text: line.to_owned(),
-                first_line: line_no,
-                heading: None,
-                code: true,
-                under: trail(&under),
-            });
             continue;
         }
         match cur.as_mut() {
@@ -1538,20 +1523,13 @@ const SKIM_CHARS: usize = 1500;
 /// The headings of a markdown text, outside code blocks, with their line
 /// numbers (1-based).
 fn outline(text: &str) -> Vec<(usize, String)> {
-    let mut fence: Option<&str> = None;
+    let mut fences = Fences::default();
     let mut heads = Vec::new();
     for (n, line) in text.lines().enumerate() {
+        if fences.read(line).is_code() {
+            continue;
+        }
         let t = line.trim_start();
-        if let Some(f) = fence {
-            if t.starts_with(f) {
-                fence = None;
-            }
-            continue;
-        }
-        if t.starts_with("```") || t.starts_with("~~~") {
-            fence = Some(&t[..3]);
-            continue;
-        }
         let level = t.chars().take_while(|c| *c == '#').count();
         if (1..=6).contains(&level) && t[level..].starts_with(' ') {
             heads.push((n + 1, t.trim_end().to_owned()));
