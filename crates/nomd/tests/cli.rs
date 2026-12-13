@@ -144,7 +144,17 @@ fn basic_flow() {
 
     let show = ok(d, &db, &["show", "1"]);
     assert!(show.contains("file: src/parser.rs"), "{show}");
-    assert!(show.contains("this blocks #3"), "{show}");
+    // The other item with its kind (#543), on both sides of the link.
+    assert!(
+        show.contains("  this blocks #3 task: Ship it (open)\n"),
+        "{show}"
+    );
+    let show = ok(d, &db, &["show", "3"]);
+    assert!(
+        show.contains("  #1 task blocks this: Write the parser (done)\n"),
+        "{show}"
+    );
+    let show = ok(d, &db, &["show", "1"]);
     // The history only when asked for.
     assert!(!show.contains("status: open -> blocked"), "{show}");
     assert!(show.contains("change(s), not shown"), "{show}");

@@ -245,6 +245,7 @@ pub struct LinkInfo {
     /// `true`: this item is the source (`this <kind> other`).
     pub outgoing: bool,
     pub other_id: i64,
+    pub other_kind: Kind,
     pub other_title: String,
     pub other_status: Status,
 }

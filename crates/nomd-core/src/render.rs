@@ -269,11 +269,14 @@ pub fn detail_with(d: &ItemDetail, history: History) -> String {
     }
     if !d.links.is_empty() {
         let _ = writeln!(out, "\nlinks:");
+        // The other item with its kind (#543): `this related #508 note:
+        // Title (open)`, `#3 task blocks this: Title (open)`.
         for l in &d.links {
+            let other = format!("#{} {}", l.other_id, l.other_kind);
             let (a, b) = if l.outgoing {
-                ("this".to_owned(), format!("#{}", l.other_id))
+                ("this".to_owned(), other)
             } else {
-                (format!("#{}", l.other_id), "this".to_owned())
+                (other, "this".to_owned())
             };
             let _ = writeln!(
                 out,

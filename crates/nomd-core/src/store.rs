@@ -1647,10 +1647,10 @@ impl Store {
 
         let links = {
             let mut stmt = self.conn.prepare(
-                "SELECT l.kind, 1, l.dst_id, i.title, i.status
+                "SELECT l.kind, 1, l.dst_id, i.title, i.status, i.kind
                    FROM links l JOIN items i ON i.id = l.dst_id WHERE l.src_id = ?1
                  UNION ALL
-                 SELECT l.kind, 0, l.src_id, i.title, i.status
+                 SELECT l.kind, 0, l.src_id, i.title, i.status, i.kind
                    FROM links l JOIN items i ON i.id = l.src_id WHERE l.dst_id = ?1
                  ORDER BY 1, 3",
             )?;
@@ -1659,6 +1659,7 @@ impl Store {
                     kind: r.get(0)?,
                     outgoing: r.get(1)?,
                     other_id: r.get(2)?,
+                    other_kind: r.get(5)?,
                     other_title: r.get(3)?,
                     other_status: r.get(4)?,
                 })

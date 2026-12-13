@@ -1135,12 +1135,16 @@ fn item(store: &Store, id: i64) -> Res {
         let _ = write!(c, "<dt>{}</dt><dd>{due}</dd>", t("Due"));
     }
     if let Some(p) = i.parent_id {
-        let title = store.get_item(p).map(|p| p.title).unwrap_or_default();
+        // As a link reads (#543), or the number alone if it cannot be read.
+        let shown = store
+            .get_item(p)
+            .map(|p| linked_item(p.id, p.kind, &p.title))
+            .unwrap_or_else(|_| format!("#{p}"));
         let _ = write!(
             c,
-            "<dt>{}</dt><dd><a href=\"/item/{p}\">#{p} {}</a></dd>",
+            "<dt>{}</dt><dd><a href=\"/item/{p}\">{}</a></dd>",
             t("Parent"),
-            esc(&title)
+            esc(&shown)
         );
     }
     if let Some(cl) = &i.claimed_by {
@@ -1255,9 +1259,9 @@ fn item(store: &Store, id: i64) -> Res {
             });
             let _ = write!(
                 c,
-                "<li>{verb} <a href=\"/item/{0}\">#{0} {1}</a> {2}</li>",
+                "<li>{verb} <a href=\"/item/{}\">{}</a> {}</li>",
                 l.other_id,
-                esc(&l.other_title),
+                esc(&linked_item(l.other_id, l.other_kind, &l.other_title)),
                 status_badge(l.other_status)
             );
         }
@@ -2711,6 +2715,19 @@ fn kind_label(k: Kind) -> &'static str {
     t(k.as_str())
 }
 
+/// A linked item as its link reads (#543): `#508 Note: title`, the kind
+/// capitalized after the number. The text only: the caller escapes it.
+fn linked_item(id: i64, kind: Kind, title: &str) -> String {
+    let kind = match kind {
+        Kind::Task => t("Task"),
+        Kind::Bug => t("Bug"),
+        Kind::Debt => t("Debt"),
+        Kind::Decision => t("Decision"),
+        Kind::Note => t("Note"),
+    };
+    format!("#{id} {kind}: {title}")
+}
+
 fn status_badge(s: Status) -> String {
     format!(
         "<span class=\"badge st-{}\">{}</span>",
@@ -3923,6 +3940,57 @@ mod tests {
         assert!(p.body.contains("item create"));
         assert_eq!(get(&s, "/item/99").status, 404);
         assert_eq!(get(&s, "/nowhere").status, 404);
+    }
+
+    /// A linked item reads `#N Kind: title` (#543), in the links and as
+    /// the parent, the kind translated in Portuguese.
+    #[test]
+    fn linked_items_say_their_kind() {
+        let mut s = store();
+        s.link(2, LinkKind::Related, 1).unwrap();
+        let debt = s
+            .create_item(NewItem::new(Kind::Debt, "Old reader"))
+            .unwrap();
+        s.link(debt, LinkKind::Blocks, 1).unwrap();
+        let mut child = NewItem::new(Kind::Bug, "Crash on an empty file");
+        child.parent_id = Some(1);
+        let child = s.create_item(child).unwrap();
+
+        let p = get(&s, "/item/1");
+        assert!(
+            p.body.contains(
+                "<li>related to <a href=\"/item/2\">#2 Decision: Use SQLite for state</a> \
+                 <span class=\"badge st-open\">open</span></li>"
+            ),
+            "{}",
+            p.body
+        );
+        assert!(p.body.contains(&format!(
+            "<li>blocked by <a href=\"/item/{debt}\">#{debt} Debt: Old reader</a>"
+        )));
+        // The other side, and the parent.
+        assert!(
+            get(&s, "/item/2").body.contains(
+                "<li>related to <a href=\"/item/1\">#1 Task: Write the &lt;parser&gt;</a>"
+            )
+        );
+        let p = get(&s, &format!("/item/{child}"));
+        assert!(p.body.contains(
+            "<dt>Parent</dt><dd><a href=\"/item/1\">#1 Task: Write the &lt;parser&gt;</a></dd>"
+        ));
+
+        let p = get(&s, "/pt/item/1");
+        assert!(
+            p.body.contains("#2 Decisão: Use SQLite for state</a>"),
+            "{}",
+            p.body
+        );
+        assert!(p.body.contains(&format!("#{debt} Dívida: Old reader</a>")));
+        assert!(
+            get(&s, &format!("/pt/item/{child}"))
+                .body
+                .contains("#1 Tarefa: Write the &lt;parser&gt;</a>")
+        );
     }
 
     #[test]
