@@ -816,7 +816,9 @@ pub struct CreateRule {
     #[serde(default)]
     when: Vec<String>,
     /// Patterns of the shell command that bring the rule before it runs,
-    /// `*` any characters: "git tag*", "gh release*".
+    /// `*` any characters: "git tag*", "gh release*". Each is matched with
+    /// every command of a line on its own: no `&`, `|`, `;`, braces or
+    /// parentheses.
     #[serde(default)]
     when_command: Vec<String>,
 }
@@ -828,7 +830,8 @@ pub struct SetRuleTriggers {
     /// Words or phrases of the owner's message, matched by their stems.
     #[serde(default)]
     when: Vec<String>,
-    /// Patterns of the shell command, `*` any characters.
+    /// Patterns of the shell command, `*` any characters, each matched
+    /// with every command of a line on its own.
     #[serde(default)]
     when_command: Vec<String>,
 }
@@ -1392,7 +1395,7 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Replace what brings a rule at the right moment: when, words or phrases of the owner's message (matched by their stems); when_command, patterns of the shell command the agent is about to run (`*` any characters: \"git tag*\"), brought before it runs once `nomd init --hooks` installed the hook on shell commands. Both empty: the rule comes by search only."
+        description = "Replace what brings a rule at the right moment: when, words or phrases of the owner's message (matched by their stems); when_command, patterns of the shell command the agent is about to run (`*` any characters: \"git tag*\"; each is matched with every command of a line on its own, so one with `&`, `|`, `;`, braces or parentheses is refused), brought before it runs once `nomd init --hooks` installed the hook on shell commands. Both empty: the rule comes by search only."
     )]
     fn set_rule_triggers(&self, Parameters(p): Parameters<SetRuleTriggers>) -> ToolResult {
         let triggers = rule_triggers(&p.when, &p.when_command);

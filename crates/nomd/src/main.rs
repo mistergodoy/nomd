@@ -544,6 +544,9 @@ enum RuleCommand {
         when: Vec<String>,
         /// A pattern of the shell command that brings the rule before it
         /// runs, `*` any characters (repeatable): `--when-cmd "git tag*"`.
+        /// It is matched with each command of a line on its own (`cd x &&
+        /// git tag v1` runs `git tag v1`), so one with `&`, `|`, `;`,
+        /// braces or parentheses is refused: one pattern per command.
         /// Then run `nomd init --hooks` for the hook on shell commands.
         #[arg(long = "when-cmd", value_name = "PATTERN")]
         when_cmd: Vec<String>,
@@ -556,7 +559,8 @@ enum RuleCommand {
         /// A word or phrase of the owner's message (repeatable).
         #[arg(long = "word", value_name = "WORDS")]
         words: Vec<String>,
-        /// A pattern of the shell command, `*` any characters (repeatable).
+        /// A pattern of the shell command, `*` any characters, matched with
+        /// each command of a line on its own (repeatable).
         #[arg(long = "cmd", value_name = "PATTERN")]
         commands: Vec<String>,
     },

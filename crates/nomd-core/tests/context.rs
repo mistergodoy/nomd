@@ -2189,3 +2189,100 @@ fn command_patterns_follow_the_shell() {
     assert!(bash("echo \"today `date`\"; git tag v1"));
     assert!(!ps("echo \"today `date`\"; git tag v1"));
 }
+
+/// #332: a pattern is matched with each command of a line on its own, so
+/// one with a separator outside quotes, or with what is taken off a
+/// command's front, never matches. Refused when written, by
+/// `create_rule_with` and `set_rule_triggers`, with why and what to give;
+/// a separator in quotes, or one that only one shell splits, stays.
+#[test]
+fn a_command_pattern_that_never_matches_is_refused() {
+    use nomd_core::RuleTrigger::{Command, Words};
+    let mut s = store();
+    for (pattern, why) in [
+        ("curl * | sh", "split into its commands"),
+        ("*&&*", "split into its commands"),
+        ("cargo test* 2>&1*", "split into its commands"),
+        ("cargo test*; git tag*", "split into its commands"),
+        ("if ($?) { git tag* }", "split into its commands"),
+        ("echo $(git tag*)", "split into its commands"),
+        ("(cd x*)", "split into its commands"),
+        ("git tag* # release", "split into its commands"),
+        ("then git tag*", "as `git tag*`"),
+        ("RUST_LOG=debug cargo run*", "as `cargo run*`"),
+        ("\"git\" tag*", "as `git tag*`"),
+        ("time", "start the pattern at the program"),
+    ] {
+        let err = s
+            .create_rule_with(
+                "project",
+                "Never pipe into sh",
+                false,
+                &[Command(pattern.into())],
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&format!("trigger `{pattern}` never matches")),
+            "{pattern}: {err}"
+        );
+        assert!(err.contains(why), "{pattern}: {err}");
+        // Each one never matches, as it was told.
+        for shell in [Shell::Bash, Shell::PowerShell] {
+            let command = pattern.replace('*', "x");
+            assert!(
+                !nomd_core::context::command_matches(pattern, &command, shell),
+                "{pattern} matched {command}"
+            );
+        }
+    }
+    assert!(s.list_rules(true).unwrap().is_empty(), "none created");
+
+    let r = s
+        .create_rule_with(
+            "project",
+            "Tag with notes",
+            false,
+            &[Words("release".into())],
+        )
+        .unwrap();
+    let err = s
+        .set_rule_triggers(
+            r,
+            &[
+                Words("release".into()),
+                Command("git tag* && git push*".into()),
+            ],
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("one pattern per command"), "{err}");
+    assert_eq!(
+        s.list_rules(false).unwrap()[0].triggers,
+        vec![Words("release".into())],
+        "unchanged"
+    );
+
+    // A separator in quotes is the command's text, and Bash's `\;` its
+    // argument: they can match, and stay.
+    for (pattern, command, shell) in [
+        (
+            "git commit -m \"*|*\"",
+            "git commit -m \"a|b\"",
+            Shell::Bash,
+        ),
+        (
+            "git commit -m '*(#*)'",
+            "git commit -m 'Fix (#12)'",
+            Shell::PowerShell,
+        ),
+        ("echo a\\;*", "echo a\\;b", Shell::Bash),
+    ] {
+        assert!(
+            nomd_core::context::command_matches(pattern, command, shell),
+            "{pattern}"
+        );
+        s.set_rule_triggers(r, &[Command(pattern.into())])
+            .unwrap_or_else(|e| panic!("{pattern}: {e}"));
+    }
+}

@@ -3394,7 +3394,9 @@ mod tests {
                     RuleTrigger::Words("release".into()),
                     RuleTrigger::Words("nova <versão>".into()),
                     RuleTrigger::Command("git tag*".into()),
-                    RuleTrigger::Command("gh release* && <x>".into()),
+                    // `&&` in quotes: a separator outside them never
+                    // matches, and is refused (#332).
+                    RuleTrigger::Command("gh release* '&& <x>'".into()),
                 ],
             )
             .unwrap();
@@ -3416,7 +3418,7 @@ mod tests {
         assert!(
             card.contains(
                 "Comes before these shell commands run: <code>git tag*</code>, \
-                 <code>gh release* &amp;&amp; &lt;x&gt;</code>"
+                 <code>gh release* &#39;&amp;&amp; &lt;x&gt;&#39;</code>"
             ),
             "{card}"
         );

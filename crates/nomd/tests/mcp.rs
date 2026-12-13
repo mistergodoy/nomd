@@ -1943,6 +1943,15 @@ fn a_command_trigger_without_the_hook_on_shell_commands_says_so() {
     );
     let none = c.ok("set_rule_triggers", json!({"id": 2}));
     assert_eq!(none, "R2: no triggers, it comes by search only");
+    // #332: a pattern that never matches a command is refused.
+    let err = c.refused(
+        "set_rule_triggers",
+        json!({"id": 2, "when_command": ["gh pr create* | tee x"]}),
+    );
+    assert!(
+        err.contains("trigger `gh pr create* | tee x` never matches"),
+        "{err}"
+    );
 
     // An install from before #264, on Bash only: a command run with
     // PowerShell would pass without its rules, so the note stays.

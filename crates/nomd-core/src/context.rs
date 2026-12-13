@@ -152,7 +152,10 @@
 //! message from the owner. A pattern matches each command the line runs,
 //! as Bash or PowerShell chains them ([`Shell`], #458): after `;`, `&&`,
 //! `|`, a new line, `then`, `do` or inside `if ($?) { … }`, and never in
-//! quoted text, a comment or a here-document. That hook runs
+//! quoted text, a comment or a here-document. So a pattern with one of
+//! these separators (`curl * | sh`) or a keyword in front never matches,
+//! and `create_rule` and `set_rule_triggers` refuse it
+//! (`command_pattern_problem`, #332). That hook runs
 //! before every shell command, so it is installed only when a rule has a
 //! command trigger, finds the database without git, and costs a process
 //! and a read of the rules (measured on Windows in December 2026, release
@@ -1267,6 +1270,39 @@ pub fn command_matches(pattern: &str, command: &str, shell: Shell) -> bool {
         .into_iter()
         .filter_map(command_text)
         .any(|c| wildcard(&pattern, &c.chars().collect::<Vec<_>>()))
+}
+
+/// Why command pattern `pattern` never matches (#332), or `None` when it
+/// can: [`command_matches`] matches it with each command of a line on its
+/// own, as [`command_text`] gives it. One that both shells split into
+/// commands (`curl * | sh`, `*&&*`, `if ($?) { git tag* }`) matches none
+/// of them; one that starts with what is taken off a command's front
+/// (`then git tag*`, `RUST_LOG=1 cargo run*`, `"git" tag*`), no command.
+/// A separator in quotes stays (`git commit -m "a|b"*`), and so does one
+/// that only one shell splits (Bash's `\;`). [`Store::create_rule_with`]
+/// and [`Store::set_rule_triggers`] refuse such a pattern.
+pub(crate) fn command_pattern_problem(pattern: &str) -> Option<String> {
+    let pattern = pattern.trim();
+    if [Shell::Bash, Shell::PowerShell]
+        .into_iter()
+        .all(|shell| shell_commands(pattern, shell).len() > 1)
+    {
+        return Some(
+            "a line is split into its commands at &, |, ;, (, ), {, }, a new line \
+             and a comment, outside quotes, and the pattern is matched with each \
+             command on its own: give one pattern per command, without these"
+                .into(),
+        );
+    }
+    match command_text(pattern) {
+        Some(c) if c == pattern => None,
+        c => Some(format!(
+            "a command is matched without the shell keywords (if, then, do, ...), \
+             the NAME=value assignments and the quotes of its program in front: \
+             start the pattern at the program{}",
+            c.map(|c| format!(", as `{c}`")).unwrap_or_default()
+        )),
+    }
 }
 
 /// The pieces of a command line that may each be a command (#202, #458):

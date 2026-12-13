@@ -1643,6 +1643,25 @@ fn a_command_brings_its_rule_before_it_runs() {
         "no rule with a command trigger: no hook before every command"
     );
 
+    // #332: a pattern with a separator would be listed and never match.
+    let out = nomd(
+        d,
+        &db,
+        &[
+            "rule",
+            "add",
+            "Never pipe into sh",
+            "--when-cmd",
+            "curl * | sh",
+        ],
+        "",
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("trigger `curl * | sh` never matches"), "{err}");
+    assert!(err.contains("one pattern per command"), "{err}");
+    assert_eq!(ok(d, &db, &["rule", "ls", "--all"]), "(no rules)\n");
+
     let out = ok(
         d,
         &db,

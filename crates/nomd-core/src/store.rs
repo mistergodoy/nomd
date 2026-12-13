@@ -2569,7 +2569,10 @@ pub fn conversation_holder(session_id: i64, agent: Option<&str>) -> String {
 }
 
 /// `rules.triggers` for `triggers` (#202): one per line, repeats dropped;
-/// `None` for none. Refuses a blank one or one with a line break.
+/// `None` for none. Refuses a blank one, one with a line break, and a
+/// command pattern that never matches (#332,
+/// [`command_pattern_problem`](crate::context::command_pattern_problem)):
+/// it would be listed with the rule and never bring it.
 fn triggers_text(triggers: &[RuleTrigger]) -> Result<Option<String>> {
     let mut lines: Vec<String> = Vec::new();
     for t in triggers {
@@ -2578,6 +2581,11 @@ fn triggers_text(triggers: &[RuleTrigger]) -> Result<Option<String>> {
             return Err(Error::invalid(format!(
                 "trigger {t}: one line each, not blank, without spaces around it"
             )));
+        }
+        if let RuleTrigger::Command(p) = t
+            && let Some(why) = crate::context::command_pattern_problem(p)
+        {
+            return Err(Error::invalid(format!("trigger {t} never matches: {why}")));
         }
         if !lines.contains(&line) {
             lines.push(line);
@@ -3353,7 +3361,8 @@ impl Store {
 
     /// [`Store::create_rule`] with what brings the rule at the right
     /// moment (#202, [`Store::set_rule_triggers`]). A command trigger is
-    /// refused on a rule too long to come whole before the command (#251).
+    /// refused on a rule too long to come whole before the command (#251),
+    /// and one that never matches a command (#332).
     pub fn create_rule_with(
         &mut self,
         scope: &str,
@@ -3428,7 +3437,9 @@ impl Store {
     /// the owner's message and patterns of the commands the agent runs.
     /// Empty: none, the rule comes by search only. A command trigger is
     /// refused on a rule that does not fit alone in what a command brings
-    /// ([`COMMAND_BUDGET`](crate::context::COMMAND_BUDGET), #251).
+    /// ([`COMMAND_BUDGET`](crate::context::COMMAND_BUDGET), #251), and a
+    /// pattern that never matches a command (`curl * | sh`, #332): it is
+    /// matched with each command of a line on its own.
     pub fn set_rule_triggers(&mut self, id: i64, triggers: &[RuleTrigger]) -> Result<()> {
         let new = triggers_text(triggers)?;
         self.write(|w| {
