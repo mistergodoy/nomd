@@ -38,7 +38,12 @@
 //! or written closed when the room left cannot hold a useful one (#286).
 //! Only the title lines, a listing and not a record, have a room of their
 //! own: what the budget has left, and at least `START_TITLES_MAX` percent
-//! of it; a line says how many did not fit. Those items come
+//! of it. The closing lines say, per section, how many did not fit and
+//! where they are listed (#310): `list_rules` for the rules, `list_items`
+//! by status for the items in progress or waiting on something outside,
+//! `todo` for the to-do items; a line about several items (what waits on
+//! another, how many are outside the focus) is named, not counted as an
+//! item. Those items come
 //! as titles only (#92): the agent calls `show` for one it needs, and a
 //! message about one still brings its body. The title lines are recorded
 //! as `title_only` (see below). A resume in the same epoch (`Store::context_resume`)
@@ -326,7 +331,9 @@ pub const PROMPT_BUDGET: usize = 2000;
 pub const START_CHARS: usize = 9_500;
 /// Room kept under the start's characters, while what was recorded is
 /// placed, for the closing lines (what was left out and where it is,
-/// always said): the most they take (#244).
+/// always said): the most they take (#244). The closing lines on the
+/// title lines that did not fit are measured from the titles and kept on
+/// top of it (#310).
 const START_TAIL_CHARS: usize = 700;
 /// Ids the start names per kind of what it left out, at most.
 const LEFT_OUT_IDS: usize = 8;
@@ -1481,9 +1488,67 @@ fn wildcard(p: &[char], t: &[char]) -> bool {
     p[pi..].iter().all(|&c| c == '*')
 }
 
-/// A title line of the start of a session, with the item it is about
-/// (`None` for a line about several, as the one of what waits on another).
-type TitleLine = (Option<Target>, String);
+/// A title line of the start of a session.
+enum TitleLine {
+    /// One entry's line, recorded as `title_only`.
+    Entry(Target, String),
+    /// A line about several items (what waits on another item, how many
+    /// are outside the focus), and what the closing lines say in its
+    /// place when it does not fit: it is no entry of its own (#310).
+    Summary(String, &'static str),
+}
+
+/// A section of title lines of the start of a session, and where the
+/// entries that did not fit are listed (#310): `todo` lists only what can
+/// start now, not the rules nor the items in progress or waiting on
+/// something outside. Its closing line reads `- 3 {what}: {list}`.
+struct TitleSection {
+    heading: String,
+    lines: Vec<TitleLine>,
+    /// What its entries are, plural.
+    what: &'static str,
+    /// Where those that did not fit are listed.
+    list: &'static str,
+}
+
+impl TitleSection {
+    /// Offers each line to `place`, in order, and returns the closing
+    /// lines for those it did not take: how many entries and where they
+    /// are listed, then each summary line by what it says. With `place`
+    /// taking none, the most they can be.
+    fn place(&self, mut place: impl FnMut(&TitleLine) -> bool) -> Vec<String> {
+        let mut entries = 0;
+        let mut summaries = Vec::new();
+        for line in &self.lines {
+            if !place(line) {
+                match line {
+                    TitleLine::Entry(..) => entries += 1,
+                    TitleLine::Summary(_, said) => summaries.push(format!("- {said}")),
+                }
+            }
+        }
+        let mut out = Vec::new();
+        if entries > 0 {
+            out.push(format!("- {entries} {}: {}", self.what, self.list));
+        }
+        out.extend(summaries);
+        out
+    }
+}
+
+/// The closing lines on the title lines that did not fit (`cut`, from
+/// [`TitleSection::place`]); empty when all did.
+fn titles_cut_note(cut: &[String]) -> String {
+    if cut.is_empty() {
+        return String::new();
+    }
+    let mut out = "Title lines that did not fit the budget:\n".to_owned();
+    for line in cut {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
 
 /// What the start of a session left out, whole, to stay under Claude
 /// Code's limit (#244), for its closing lines.
@@ -1499,9 +1564,10 @@ struct LeftOut {
 }
 
 impl LeftOut {
-    /// The closing lines: what was left out and where it is, then how many
-    /// title lines did not fit (`titles`). `None` when nothing was.
-    fn note(&self, titles: usize) -> Option<String> {
+    /// The closing lines: what was left out and where it is, then the
+    /// title lines that did not fit (`titles`, from
+    /// [`TitleSection::place`]). `None` when nothing was.
+    fn note(&self, titles: &[String]) -> Option<String> {
         let mut whole = Vec::new();
         if !self.lines.is_empty() {
             whole.push(format!("- the line of {}", self.lines.join(", ")));
@@ -1538,20 +1604,15 @@ impl LeftOut {
                 out.push('\n');
             }
         }
-        if titles > 0 {
-            let _ = writeln!(
-                out,
-                "{titles} more item(s) did not fit the budget: call todo to list them"
-            );
-        }
+        out.push_str(&titles_cut_note(titles));
         (!out.is_empty()).then_some(out)
     }
 
     /// The most the closing lines take, heading included, once what was
-    /// recorded has been placed: only how many titles do not fit is not
-    /// known yet.
-    fn room(&self) -> usize {
-        utf16_len("## left out\n") + self.note(usize::MAX).map_or(0, |n| utf16_len(&n))
+    /// recorded has been placed: only which titles do not fit is not known
+    /// yet, and `titles` is the most their closing lines can be.
+    fn room(&self, titles: &[String]) -> usize {
+        utf16_len("## left out\n") + self.note(titles).map_or(0, |n| utf16_len(&n))
     }
 }
 
@@ -1694,10 +1755,11 @@ impl Store {
     }
 
     /// The title sections of the start of a session, with their headings
-    /// and lines: in progress and waiting on something outside, each line
-    /// with how long it has been so (#119), then `start_todo`, then one line
-    /// for the items waiting on another item (#120).
-    fn start_titles(&self) -> Result<Vec<(String, Vec<TitleLine>)>> {
+    /// and lines: the rules that are not `always`, then in progress and
+    /// waiting on something outside, each line with how long it has been
+    /// so (#119), then `start_todo`, then one line for the items waiting on
+    /// another item (#120).
+    fn start_titles(&self) -> Result<Vec<TitleSection>> {
         let by_status = |status: Status| -> Result<Vec<TitleLine>> {
             self.list_items(&ItemFilter {
                 statuses: vec![status],
@@ -1706,7 +1768,7 @@ impl Store {
             .iter()
             .map(|i| {
                 let line = format!("{}  ({})", render::item_line(i), self.status_since(i)?);
-                Ok((Some(Target::Item(i.id)), line))
+                Ok(TitleLine::Entry(Target::Item(i.id), line))
             })
             .collect()
         };
@@ -1728,20 +1790,23 @@ impl Store {
         };
         let mut todo: Vec<TitleLine> = todo
             .iter()
-            .map(|i| (Some(Target::Item(i.id)), render::item_line(i)))
+            .map(|i| TitleLine::Entry(Target::Item(i.id), render::item_line(i)))
             .collect();
         if !focus.is_empty() {
             let outside = self.todo()?.len() - total;
             if outside > 0 {
-                todo.push((
-                    None,
+                todo.push(TitleLine::Summary(
                     format!("outside the focus: {outside} more (todo with all topics lists them)"),
+                    "the line of the to-do items outside the focus: todo with all topics lists them",
                 ));
             }
         }
         let waiting = render::waiting_line(&self.waiting_on_items()?);
         if !waiting.is_empty() {
-            todo.push((None, waiting.trim_end().to_owned()));
+            todo.push(TitleLine::Summary(
+                waiting.trim_end().to_owned(),
+                "the line of the items waiting on another item: todo ends with it",
+            ));
         }
         // Rules that are not `always` come whole only when a message points
         // at them, which misses most of the moments they are for (#170): one
@@ -1750,24 +1815,35 @@ impl Store {
             .list_rules(false)?
             .iter()
             .filter(|r| !r.always)
-            .map(|r| (Some(Target::Rule(r.id)), rule_index_line(r)))
+            .map(|r| TitleLine::Entry(Target::Rule(r.id), rule_index_line(r)))
             .collect();
         Ok(vec![
-            (
-                "other rules (the start of each: list_rules for the whole text; a message about \
-                 one brings it)"
+            TitleSection {
+                heading: "other rules (the start of each: list_rules for the whole text; a \
+                          message about one brings it)"
                     .into(),
-                rules,
-            ),
-            (
-                "in progress (titles only: call show for an item's details)".into(),
-                by_status(Status::InProgress)?,
-            ),
-            (
-                "waiting on something outside".into(),
-                by_status(Status::Blocked)?,
-            ),
-            (heading, todo),
+                lines: rules,
+                what: "other rule(s)",
+                list: "list_rules has them",
+            },
+            TitleSection {
+                heading: "in progress (titles only: call show for an item's details)".into(),
+                lines: by_status(Status::InProgress)?,
+                what: "item(s) in progress",
+                list: "list_items with status in_progress lists them",
+            },
+            TitleSection {
+                heading: "waiting on something outside".into(),
+                lines: by_status(Status::Blocked)?,
+                what: "item(s) waiting on something outside",
+                list: "list_items with status blocked lists them",
+            },
+            TitleSection {
+                heading,
+                lines: todo,
+                what: "to-do item(s)",
+                list: "call todo to list them",
+            },
         ])
     }
 
@@ -2014,6 +2090,8 @@ impl Store {
         } else {
             Vec::new()
         };
+        // The most the closing lines on the titles can take: none placed.
+        let all_cut: Vec<String> = titles.iter().flat_map(|s| s.place(|_| false)).collect();
         // What comes before the titles was recorded, and what is recorded
         // is read whole (#172): the brief and the pending handoffs were held
         // to the budget when written, the rest is short. Only Claude Code's
@@ -2022,7 +2100,8 @@ impl Store {
         // lines name it and where it is. The title lines come after it all:
         // they give way first.
         b.budget = usize::MAX;
-        b.chars_max = chars.saturating_sub(START_TAIL_CHARS);
+        b.chars_max =
+            chars.saturating_sub(START_TAIL_CHARS + utf16_len(&titles_cut_note(&all_cut)));
         let mut left = LeftOut::default();
 
         // The time, first: the handoffs and items below are dated in UTC.
@@ -2101,28 +2180,24 @@ impl Store {
         // still brings its body. Recorded as `title_only`. Their room
         // is what the budget has left, and at least `START_TITLES_MAX`
         // percent of it, under Claude Code's limit less the room the
-        // closing lines take.
-        let mut rest = 0;
+        // closing lines take. What did not fit is counted per section, as
+        // entries of its own kind, with where it is listed (#310).
+        let mut cut = Vec::new();
         if full {
             b.budget = budget.max(b.used + budget * START_TITLES_MAX / 100);
-            b.chars_max = chars.saturating_sub(left.room());
-            for (heading, lines) in &titles {
-                b.section(heading.clone());
-                for (target, line) in lines {
-                    let added = match target {
-                        Some(t) => b.push_title(line, *t),
-                        None => b.push_text(line, "waiting"),
-                    };
-                    if !added {
-                        rest += 1;
-                    }
-                }
+            b.chars_max = chars.saturating_sub(left.room(&all_cut));
+            for section in &titles {
+                b.section(section.heading.clone());
+                cut.extend(section.place(|line| match line {
+                    TitleLine::Entry(t, text) => b.push_title(text, *t),
+                    TitleLine::Summary(text, _) => b.push_text(text, "waiting"),
+                }));
             }
         }
 
         // Always said, past the budget, in the room kept for them:
         // otherwise nothing tells the agent what is missing.
-        if let Some(note) = left.note(rest) {
+        if let Some(note) = left.note(&cut) {
             b.section("left out");
             b.budget = usize::MAX;
             b.chars_max = chars;

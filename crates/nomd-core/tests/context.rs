@@ -113,7 +113,7 @@ fn start_brings_rules_handoff_and_work_in_progress_once() {
     // Fewer than five to do: all of them, P2 included (#95).
     assert!(t.contains("## todo (titles of all 2)"), "{t}");
     assert!(t.contains("Low priority chore"), "{t}");
-    assert!(!t.contains("more item(s)"), "{t}");
+    assert!(!t.contains("did not fit the budget"), "{t}");
     assert_eq!(c.injected, 2, "rule and handoff in full");
 
     // The title lines are recorded with exactly what went in.
@@ -244,7 +244,100 @@ fn a_long_handoff_does_not_push_out_the_to_do_titles() {
     s.start_session(Some("c")).unwrap();
     let t = s.context_start(budget, &DEFAULT_COUNTER).unwrap().text;
     assert!(t.contains("Go on with the parser"), "{t}");
-    assert!(t.contains("did not fit the budget: call todo"), "{t}");
+    assert!(t.contains("to-do item(s): call todo to list them\n"), "{t}");
+}
+
+#[test]
+fn title_lines_that_do_not_fit_are_counted_per_section_with_where_to_list_them() {
+    // #310: one count for every title line sent the agent to `todo` for
+    // rules, items in progress and items waiting on something outside,
+    // which it does not list, and counted a line about several items as
+    // one item. Six rules that are not `always`, one task, a small budget.
+    let mut s = store();
+    let long = "Words of a scoped instruction, long enough to fill its index line. ".repeat(3);
+    let rules: Vec<i64> = (0..6)
+        .map(|n| {
+            s.create_rule("project", &format!("Rule {n}: {long}"), false)
+                .unwrap()
+        })
+        .collect();
+    item(&mut s, Kind::Task, "The only task", None, &[]);
+    s.start_session(Some("a")).unwrap();
+    let t = s.context_start(400, &DEFAULT_COUNTER).unwrap().text;
+    let shown = rules
+        .iter()
+        .filter(|id| t.contains(&format!("R{id} (project): ")))
+        .count();
+    assert!(shown > 0 && shown < rules.len(), "{t}");
+    assert!(
+        t.contains(&format!(
+            "Title lines that did not fit the budget:\n- {} other rule(s): list_rules has them\n",
+            rules.len() - shown
+        )),
+        "{t}"
+    );
+    assert!(!t.contains("more item(s)"), "{t}");
+    assert_eq!(
+        t.contains("The only task"),
+        !t.contains("- 1 to-do item(s): call todo to list them\n"),
+        "{t}"
+    );
+
+    // Every section, nothing placed: each says how many of its own did not
+    // fit and where they are listed; a line about several is named.
+    let mut s = store();
+    for (name, description) in [
+        ("parser", "Lexer, parser and syntax errors of the input"),
+        ("cli", "Command line flags, exit codes and terminal output"),
+    ] {
+        let seen = s.list_topics().unwrap().0;
+        s.create_topic(
+            nomd_core::topics::NewTopic {
+                name: name.into(),
+                description: description.into(),
+                seen_version: Some(seen),
+                ..Default::default()
+            },
+            &nomd_core::topics::NoJudge,
+        )
+        .unwrap();
+    }
+    let tagged = |s: &mut Store, title: &str, tag: &str| {
+        let mut n = NewItem::new(Kind::Task, title);
+        n.tags = vec![tag.to_owned()];
+        s.create_item(n).unwrap()
+    };
+    for n in 0..2 {
+        s.create_rule("project", &format!("Scoped rule {n}"), false)
+            .unwrap();
+    }
+    let wip = tagged(&mut s, "Being done", "parser");
+    s.set_status(wip, Status::InProgress, None).unwrap();
+    let outside = tagged(&mut s, "Waiting for the vendor", "parser");
+    s.set_status(outside, Status::Blocked, Some("the vendor"))
+        .unwrap();
+    tagged(&mut s, "Fix the lexer", "parser");
+    tagged(&mut s, "Add --json", "cli");
+    let blocker = tagged(&mut s, "Test the grammar", "parser");
+    let after = tagged(&mut s, "Write it up", "parser");
+    s.link(blocker, LinkKind::Blocks, after).unwrap();
+    s.set_focus(&["parser".into()]).unwrap();
+    s.start_session(Some("b")).unwrap();
+    let t = s.context_start(1, &DEFAULT_COUNTER).unwrap().text;
+    assert!(
+        t.ends_with(
+            "## left out\n\
+             Title lines that did not fit the budget:\n\
+             - 2 other rule(s): list_rules has them\n\
+             - 1 item(s) in progress: list_items with status in_progress lists them\n\
+             - 1 item(s) waiting on something outside: list_items with status blocked lists them\n\
+             - 2 to-do item(s): call todo to list them\n\
+             - the line of the to-do items outside the focus: todo with all topics lists them\n\
+             - the line of the items waiting on another item: todo ends with it\n"
+        ),
+        "{t}"
+    );
+    assert!(utf16_len(&t) <= START_CHARS, "{t}");
 }
 
 #[test]
@@ -1557,7 +1650,7 @@ fn the_start_stays_under_claude_codes_limit_and_leaves_out_whole_pieces() {
     );
     assert!(!s.handoff_given(old).unwrap());
     // The title lines gave way first, and the cut is said.
-    assert!(t.contains("did not fit the budget: call todo"), "{t}");
+    assert!(t.contains("to-do item(s): call todo to list them\n"), "{t}");
     // What is recorded is what went in, and only that.
     assert_eq!(recorded(&s), t);
     let given: i64 = s
