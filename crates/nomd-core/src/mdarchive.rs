@@ -134,7 +134,13 @@ pub struct MdFile {
     /// Parts read so far (1-based).
     pub parts_read: Vec<i64>,
     pub duplicate_of: Option<i64>,
+    /// When it was converted (a duplicate: when archived); a file put back
+    /// before any conversion, when it was put back. Putting back a
+    /// converted file keeps this date and the session of the conversion
+    /// (#348).
     pub done_at: Option<String>,
+    /// What it became. Put back, the reason follows: `rule R1; put back:
+    /// for people` (#348).
     pub note: Option<String>,
     /// Its main subject, from the skim: one of [`CATEGORIES`].
     pub category: Option<String>,
@@ -1097,7 +1103,10 @@ impl Store {
     /// would be written where it points. The row and the file change
     /// together (#415): the row is updated in a transaction that takes the
     /// database first and commits once the file is back, and a failure
-    /// undoes both. Returns the path.
+    /// undoes both. A converted file keeps what it became (#348): `note`,
+    /// why it goes back, comes after the note of the conversion, which
+    /// stays, as do when and by which session it was converted. Returns
+    /// the path.
     pub fn md_restore(
         &mut self,
         root: &Path,
@@ -1122,9 +1131,18 @@ impl Store {
             self.connection(),
             rusqlite::TransactionBehavior::Immediate,
         )?;
+        // Old values on the right, whatever the order: a converted row
+        // keeps its note, its date and its session (#348).
         tx.execute(
-            "UPDATE md_files SET status = 'restored', note = ?1, session_id = ?2,
-                    done_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
+            "UPDATE md_files
+                SET status = 'restored',
+                    note = CASE WHEN ?1 IS NULL OR ?1 = note THEN note
+                                WHEN note IS NULL THEN ?1
+                                ELSE note || '; put back: ' || ?1 END,
+                    session_id = CASE WHEN status = 'converted' THEN session_id
+                                      ELSE ?2 END,
+                    done_at = CASE WHEN status = 'converted' THEN done_at
+                                   ELSE strftime('%Y-%m-%dT%H:%M:%SZ','now') END
               WHERE id = ?3",
             params![
                 note.map(str::trim).filter(|n| !n.is_empty()),

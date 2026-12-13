@@ -941,6 +941,84 @@ fn a_restore_changes_the_row_and_the_worktree_together() {
     assert!(root.join("notes.md").is_file());
 }
 
+/// #348: a converted file put back keeps what it became, when and by which
+/// session; the reason it goes back comes after. A file never converted
+/// gets the reason alone, and the date and session of the put back.
+#[test]
+fn a_converted_file_put_back_keeps_what_it_became() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    write(root, "README.md", "# The project\n");
+    write(root, "TODO.md", "- [ ] Ship it\n");
+    write(root, "docs/TODO.md", "- [ ] Ship it\n");
+    write(root, "notes.md", "# Notes\n");
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let archive = root.join(".git").join("nomd").join("archive");
+    let converting = s.start_session(Some("converting")).unwrap();
+    let found = mdarchive::scan(&s, root, &[]).unwrap();
+    let rows = mdarchive::archive(&mut s, root, &archive, &found).unwrap();
+    let id = |p: &str| rows.iter().find(|r| r.path == p).unwrap().id;
+    let (readme, notes) = (id("README.md"), id("notes.md"));
+    // One of the two TODO.md is the other's duplicate.
+    let copy = rows.iter().find(|r| r.duplicate_of.is_some()).unwrap();
+    let (copy, todo) = (copy.id, copy.duplicate_of.unwrap());
+    s.md_part(&archive, readme, 1).unwrap();
+    s.md_done(readme, "brief and notes #40-#42", false).unwrap();
+    s.md_part(&archive, todo, 1).unwrap();
+    s.md_done(todo, "task #7", false).unwrap();
+    let session = |s: &Store, id: i64| -> Option<i64> {
+        s.connection()
+            .query_row("SELECT session_id FROM md_files WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    };
+    let before = |id: i64| s.md_file(id).unwrap().done_at;
+    let (readme_at, todo_at, copy_at) = (before(readme), before(todo), before(copy));
+
+    let restoring = s.start_session(Some("restoring")).unwrap();
+    assert_ne!(converting, restoring);
+    for (id, note) in [
+        (readme, None),
+        (todo, Some("  the user wants it back ")),
+        (copy, None),
+        (notes, Some("for people")),
+    ] {
+        s.md_restore(root, &archive, id, note).unwrap();
+    }
+    let row = |id: i64| s.md_file(id).unwrap();
+    let r = row(readme);
+    assert_eq!(r.status, "restored");
+    assert_eq!(r.note.as_deref(), Some("brief and notes #40-#42"));
+    assert_eq!(
+        (r.done_at, session(&s, readme)),
+        (readme_at, Some(converting))
+    );
+    let t = row(todo);
+    assert_eq!(
+        t.note.as_deref(),
+        Some("task #7; put back: the user wants it back")
+    );
+    assert_eq!((t.done_at, session(&s, todo)), (todo_at, Some(converting)));
+    // A duplicate was converted when archived.
+    let c = row(copy);
+    assert_eq!(c.note, Some(format!("same content as md #{todo}")));
+    assert_eq!((c.done_at, session(&s, copy)), (copy_at, Some(converting)));
+    let n = row(notes);
+    assert_eq!(n.note.as_deref(), Some("for people"));
+    assert!(n.done_at.is_some());
+    assert_eq!(session(&s, notes), Some(restoring));
+
+    let inv = mdarchive::inventory_text(&s.md_files(None).unwrap());
+    assert!(
+        inv.lines().any(|l| l.contains("restored")
+            && l.contains("README.md")
+            && l.ends_with("brief and notes #40-#42")),
+        "{inv}"
+    );
+}
+
 /// #415: `nomd verify` compares the rows with the archive: a copy gone,
 /// a copy changed, a file with no row. Only the archive's layout is
 /// looked into.

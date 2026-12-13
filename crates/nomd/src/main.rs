@@ -522,6 +522,8 @@ enum MdCommand {
     /// Put an archived file back where it was, when the user wants it back.
     Restore {
         id: i64,
+        /// Why it goes back. The note of what it became, if it was
+        /// converted, stays, with this one after it.
         #[arg(long)]
         note: Option<String>,
     },

@@ -388,8 +388,8 @@ pub const CLI: &[Entry] = &[
         pt: "Devolve um arquivo arquivado ao lugar, quando o usuário quer",
         examples: &[ex(
             "nomd md restore 4",
-            "Back where it was; later scans keep it.",
-            "De volta ao lugar; as varreduras seguintes o mantêm.",
+            "Back where it was, with the note of what it became; later scans keep it.",
+            "De volta ao lugar, com a nota do que virou; as varreduras seguintes o mantêm.",
         )],
     },
     Entry {

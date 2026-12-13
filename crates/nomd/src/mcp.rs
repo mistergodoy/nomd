@@ -742,6 +742,7 @@ pub struct MdDone {
     #[serde(deserialize_with = "flex::id")]
     id: i64,
     /// One line: what the file became (rules, items #40-#52, the brief...).
+    /// With keep: why it goes back; the note of what it became stays.
     #[serde(default)]
     note: Option<String>,
     /// Only when the user asks for the file back: put it back where it was
