@@ -1675,8 +1675,9 @@ fn a_repository_without_a_database_does_not_use_one_above_it() {
 
 /// #194, #290: a database made before `git init` (`.nomd/state.db` at the
 /// root) is the repository's: found from a subfolder and from every
-/// worktree, inside the main one (`.claude/worktrees/`) or beside it, and
-/// `nomd init` in a worktree does not make a second one in git. A
+/// worktree, inside the main one (`.claude/worktrees/`) or beside it, by
+/// the hooks too (#299), and `nomd init` in a worktree does not make a
+/// second one in git. A
 /// repository nested in it is not the project's (#196): a session that
 /// starts there has no database, one that went into it keeps the
 /// project's (#261).
@@ -1708,6 +1709,27 @@ fn a_database_made_before_git_init_serves_every_worktree() {
         assert!(err.contains("already has a database"), "{err}");
     }
     assert!(!d.join(".git").join("nomd").exists());
+
+    // A call to the MCP from the worktree inside it is made there, as a
+    // command run there (#454, #299): what it writes takes the worktree's
+    // branch, not the main one's.
+    hook(&inside, "session-start", "cc-w");
+    hook_with(
+        &inside,
+        "pre-tool-use",
+        "cc-w",
+        serde_json::json!({"tool_name": "mcp__nomd__show", "tool_use_id": "tu-w",
+                           "tool_input": {"id": 1}}),
+    );
+    let call_dir: String = rusqlite::Connection::open(d.join(".nomd").join("state.db"))
+        .unwrap()
+        .query_row(
+            "SELECT dir FROM tool_calls WHERE tool_use_id = 'tu-w'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(Path::new(&call_dir), inside);
 
     let lib = d.join("vendor").join("lib");
     std::fs::create_dir_all(&lib).unwrap();

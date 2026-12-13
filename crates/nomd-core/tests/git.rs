@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use nomd_core::git;
+use nomd_core::{git, location};
 
 fn sh(dir: &Path, args: &[&str]) {
     let ok = Command::new("git")
@@ -109,4 +109,73 @@ fn outside_git_nothing_changed() {
     let dir = tempfile::tempdir().unwrap();
     assert!(git::changed_files(dir.path()).is_empty());
     assert_eq!(git::head_commit(dir.path()), None);
+}
+
+/// #299: `location::find_without_git` (the hooks before every tool call)
+/// gives the database `location::find` gives, from the main worktree and
+/// from the others, inside it (`.claude/worktrees/`) or beside it. A
+/// `.nomd` in a subfolder of the repository (a project copied into it)
+/// does not come before the database in git; without that one, the nearest
+/// `.nomd` is the database, then the one made before `git init` at the
+/// root of the main worktree (#194), which every worktree shares.
+#[test]
+fn finding_without_git_gives_what_find_gives() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path().join("repo");
+    std::fs::create_dir(&d).unwrap();
+    sh(&d, &["init", "-q", "-b", "main"]);
+    sh(&d, &["config", "user.name", "t"]);
+    sh(&d, &["config", "user.email", "t@example.invalid"]);
+    std::fs::write(d.join("a.txt"), "a\n").unwrap();
+    sh(&d, &["add", "-A"]);
+    sh(&d, &["commit", "-qm", "init"]);
+    let inside = d.join(".claude").join("worktrees").join("w");
+    let beside = tmp.path().join("repo-feat");
+    for (wt, branch) in [(&inside, "w"), (&beside, "feat")] {
+        let path = wt.to_str().unwrap();
+        sh(&d, &["worktree", "add", "-q", "-b", branch, path]);
+    }
+    let roots = [&d, &inside, &beside];
+
+    let make = |p: &Path| {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, "").unwrap();
+    };
+    let in_git = d.join(".git").join("nomd").join("state.db");
+    let copied = |root: &Path| root.join("tools").join(".nomd").join("state.db");
+    let deep = |root: &Path| root.join("tools").join("deep");
+    make(&in_git);
+    for root in roots {
+        make(&copied(root));
+        std::fs::create_dir_all(deep(root)).unwrap();
+    }
+    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap();
+    let both = |cwd: &Path| {
+        let found = location::find(cwd).map(|p| canonical(&p));
+        let without = location::find_without_git(cwd).map(|p| canonical(&p));
+        assert_eq!(without, found, "from {cwd:?}");
+        found
+    };
+    for root in roots {
+        for cwd in [root.to_path_buf(), root.join("tools"), deep(root)] {
+            assert_eq!(both(&cwd), Some(canonical(&in_git)), "{cwd:?}");
+        }
+    }
+
+    // Without the one in git: the nearest `.nomd` in the worktree.
+    std::fs::remove_file(&in_git).unwrap();
+    for root in roots {
+        assert_eq!(both(root), None, "{root:?}");
+        for cwd in [root.join("tools"), deep(root)] {
+            assert_eq!(both(&cwd), Some(canonical(&copied(root))), "{cwd:?}");
+        }
+    }
+
+    // Then the one at the root of the main worktree.
+    let before_git = d.join(".nomd").join("state.db");
+    make(&before_git);
+    for root in roots {
+        assert_eq!(both(root), Some(canonical(&before_git)), "{root:?}");
+        assert_eq!(both(&deep(root)), Some(canonical(&copied(root))));
+    }
 }

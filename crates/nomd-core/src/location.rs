@@ -16,7 +16,7 @@
 //! the nested repository (`cd`) stays in the database that knows it, and
 //! its hooks look for it above ([`all_without_git`], #261).
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::git;
 
@@ -37,10 +37,20 @@ pub fn default_path(cwd: &Path) -> PathBuf {
 /// shell command cannot pay for a git process (about 40 ms on Windows).
 /// A `.git` folder is the common dir; a `.git` file (a worktree, a
 /// submodule) points at the git dir, whose `commondir` file, if any,
-/// points at the common one. `None` when that does not lead to a
-/// database: the caller falls back to [`find`].
+/// points at the common one. A `.nomd` below the root of the repository
+/// (a project copied into it, a folder initialized before it went in) is
+/// the database only when the repository has none in git, as in [`find`]
+/// (#299). `None` when that does not lead to a database: the caller falls
+/// back to [`find`].
 pub fn find_without_git(cwd: &Path) -> Option<PathBuf> {
-    cwd.ancestors().find_map(database_in).flatten()
+    let mut nearest = None;
+    for dir in cwd.ancestors() {
+        if let Some(common) = common_dir_in(dir) {
+            return repository_database(dir, common.as_deref(), nearest);
+        }
+        nearest = nearest.or_else(|| local_in(dir));
+    }
+    nearest
 }
 
 /// Every database on the way up from `cwd`, nearest first, each with the
@@ -60,27 +70,80 @@ pub fn all_without_git(cwd: &Path) -> Vec<(PathBuf, PathBuf)> {
 /// What folder `dir` says about the database: `None` when it has no
 /// `.git` entry and no `.nomd` database; `Some(None)` when it is the root
 /// of a repository without a database (or with a `.git` file that cannot
-/// be read). At the root of a repository with none in git, a `.nomd` made
-/// before `git init` is its database, as in [`find`] (#194).
+/// be read). At the root of a worktree whose repository has none in git,
+/// the `.nomd` made before `git init` (at that root or at the main
+/// worktree's) is its database, as in [`find`] (#194).
 fn database_in(dir: &Path) -> Option<Option<PathBuf>> {
-    let local = || local_in(dir);
+    match common_dir_in(dir) {
+        Some(common) => Some(repository_database(dir, common.as_deref(), None)),
+        None => local_in(dir).map(Some),
+    }
+}
+
+/// The git common dir of the repository whose worktree root is `dir`,
+/// read from its `.git` entry: `None` when `dir` has none; `Some(None)`
+/// when its `.git` file cannot be read.
+fn common_dir_in(dir: &Path) -> Option<Option<PathBuf>> {
     let dot_git = dir.join(".git");
     if dot_git.is_dir() {
-        let p = dot_git.join(GIT_SUBDIR).join(FILE_NAME);
-        return Some(p.is_file().then_some(p).or_else(local));
+        return Some(Some(dot_git));
     }
-    if dot_git.is_file() {
-        let common = std::fs::read_to_string(&dot_git).ok().and_then(|text| {
-            let git_dir = dir.join(text.trim().strip_prefix("gitdir:")?.trim());
-            Some(match std::fs::read_to_string(git_dir.join("commondir")) {
-                Ok(c) => git_dir.join(c.trim()),
-                Err(_) => git_dir,
-            })
-        });
-        let p = common.map(|c| c.join(GIT_SUBDIR).join(FILE_NAME));
-        return Some(p.filter(|p| p.is_file()).or_else(local));
+    if !dot_git.is_file() {
+        return None;
     }
-    local().map(Some)
+    Some(std::fs::read_to_string(&dot_git).ok().and_then(|text| {
+        let git_dir = dir.join(text.trim().strip_prefix("gitdir:")?.trim());
+        Some(match std::fs::read_to_string(git_dir.join("commondir")) {
+            Ok(c) => lexical(&git_dir.join(c.trim())),
+            Err(_) => git_dir,
+        })
+    }))
+}
+
+/// The database of the repository whose worktree root is `root` and whose
+/// common dir is `common`, chosen as [`find`] chooses it: the one in git;
+/// without it, `below` (the nearest `.nomd` on the way up from the
+/// command's folder to `root`, #299), the one at `root`, then the one at
+/// the root of the main worktree, which every worktree shares (#194).
+fn repository_database(
+    root: &Path,
+    common: Option<&Path>,
+    below: Option<PathBuf>,
+) -> Option<PathBuf> {
+    common
+        .map(|c| c.join(GIT_SUBDIR).join(FILE_NAME))
+        .filter(|p| p.is_file())
+        .or(below)
+        .or_else(|| local_in(root))
+        .or_else(|| common.and_then(main_worktree_root).and_then(local_in))
+}
+
+/// The root of the main worktree, from the git common dir: the folder
+/// that holds it as `.git`. A submodule's is in the superproject's
+/// `.git/modules`, and its root is no worktree.
+fn main_worktree_root(common: &Path) -> Option<&Path> {
+    common
+        .parent()
+        .filter(|_| common.file_name() == Some(".git".as_ref()))
+}
+
+/// `path` with its `.` and `..` resolved as text, without the file system:
+/// a worktree's `commondir` says `../..`, and only the name of the common
+/// dir it leads to says whether that is a main worktree's `.git`.
+fn lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) =>
+            {
+                out.pop();
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// `dir`'s `.nomd/state.db`, if it is there.
@@ -110,14 +173,8 @@ pub fn find(cwd: &Path) -> Option<PathBuf> {
     // on GitHub's runners) and git's toplevel with the long one (#210).
     let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
     let top = canonical(&g.toplevel);
-    // The main worktree holds the common dir as `.git`; a submodule's is
-    // in the superproject's `.git/modules`, and its root is no worktree.
-    let main_root = g
-        .common_dir
-        .parent()
-        .filter(|_| g.common_dir.file_name() == Some(".git".as_ref()));
     cwd.ancestors()
         .take_while(|d| canonical(d).starts_with(&top))
         .find_map(local_in)
-        .or_else(|| main_root.and_then(local_in))
+        .or_else(|| main_worktree_root(&g.common_dir).and_then(local_in))
 }
