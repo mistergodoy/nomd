@@ -496,47 +496,146 @@ pub fn amended_from(dir: &Path) -> Vec<String> {
 /// not), a merge commit, a cherry-pick, a revert, an applied patch, or
 /// one a rebase of it rewrote (the reflog's
 /// `rebase (finish): refs/heads/<branch> onto <base>`: the commits from
-/// that base to the new tip). `Some(false)`
-/// when it only moved to commits made elsewhere (the base merged into it
-/// as a fast-forward) or its own were all dropped (a rebase that drops
-/// them, a reset): it is then inside the base without anything of it
-/// having been merged. `None` without a reflog.
-pub fn has_own_commits(dir: &Path, branch: &str, start: &str, tip: &str) -> Option<bool> {
-    let log = run(
-        dir,
-        &[
-            "reflog",
-            "show",
-            "--no-show-signature",
-            "--format=%H%x09%gs",
-            &format!("refs/heads/{branch}"),
-            "--",
-        ],
-    )?;
-    if log.is_empty() {
+/// that base to the new tip). Also one made on it in another clone (#346):
+/// a commit it moved to without making one (a `git pull`, a fast-forward
+/// merge of, a rebase on or a reset to its branch on a remote) that came
+/// from its own branch on a remote, and that the base, `base_refs` (full
+/// refs of the base, `base` its name), did not hold when it moved, by
+/// their reflogs. Came from it: a fetch, not a push from here, had brought
+/// it to `refs/remotes/*/<branch>` or to its upstream, by their reflogs;
+/// or a `git pull` with no repository named (only options) moved it, and
+/// its upstream is not the base: a `fetch --prune` takes the reflog of a
+/// remote branch deleted after the merge. `Some(false)` when it only moved
+/// to commits made elsewhere (the base merged into it as a fast-forward,
+/// here or in the remote branch it pulled) or its own were all dropped (a
+/// rebase that drops them, a reset): it is then inside the base without
+/// anything of it having been merged. `None` without a reflog.
+pub fn has_own_commits(
+    dir: &Path,
+    branch: &str,
+    start: &str,
+    tip: &str,
+    base: &str,
+    base_refs: &[String],
+) -> Option<bool> {
+    let entries = reflog(dir, &format!("refs/heads/{branch}"))?;
+    if entries.is_empty() {
         return None;
     }
     let mut own: Vec<String> = Vec::new();
-    for (commit, subject) in log.lines().filter_map(|l| l.split_once('\t')) {
+    // Where it moved to without making a commit: when, and how.
+    let mut moved: Vec<(&str, i64, &str)> = Vec::new();
+    for (commit, at, subject) in &entries {
         if subject.starts_with("commit")
             || subject.starts_with("cherry-pick")
             || subject.starts_with("revert")
             || subject.starts_with("am")
             || subject.contains("Merge made by")
         {
-            own.push(commit.to_owned());
-        } else if subject.contains("(finish): refs/heads/")
+            own.push(commit.clone());
+            continue;
+        }
+        if subject.contains("(finish): refs/heads/")
             && let Some((_, onto)) = subject.rsplit_once(" onto ")
             && let Some(list) = run(dir, &["rev-list", &format!("{onto}..{commit}")])
         {
             own.extend(list.lines().map(str::to_owned));
         }
+        moved.push((commit, *at, subject));
     }
-    if own.is_empty() {
+    let Some(range) = run(dir, &["rev-list", &format!("{start}..{tip}")]) else {
+        return if own.is_empty() { Some(false) } else { None };
+    };
+    let range: Vec<&str> = range.lines().collect();
+    if range.iter().any(|c| own.iter().any(|o| o == c)) {
+        return Some(true);
+    }
+    moved.retain(|(c, ..)| range.contains(c));
+    if moved.is_empty() {
         return Some(false);
     }
-    let range = run(dir, &["rev-list", &format!("{start}..{tip}")])?;
-    Some(range.lines().any(|c| own.iter().any(|o| o == c)))
+    let upstream = own_upstream(dir, branch, base);
+    let fetched = fetched_into(dir, branch, upstream.as_deref());
+    Some(moved.iter().any(|(c, at, subject)| {
+        let came = fetched.iter().any(|(f, when)| f == c && when <= at)
+            || (upstream.is_some() && pulled_from_upstream(subject));
+        came && !in_base_at(dir, c, *at, base_refs)
+    }))
+}
+
+/// The remote-tracking branch local branch `branch` follows
+/// (`<branch>@{upstream}`, named by the configuration even after its
+/// remote branch is gone; it keeps the old name after a `git branch -m`),
+/// unless that one follows the base, `base`.
+fn own_upstream(dir: &Path, branch: &str, base: &str) -> Option<String> {
+    let out = run(
+        dir,
+        &[
+            "for-each-ref",
+            "--format=%(upstream)%09%(upstream:remoteref)",
+            &format!("refs/heads/{branch}"),
+        ],
+    )?;
+    let (up, followed) = out.lines().next()?.split_once('\t')?;
+    (up.starts_with("refs/remotes/") && followed != format!("refs/heads/{base}"))
+        .then(|| up.to_owned())
+}
+
+/// Whether a reflog entry is a `git pull` from the upstream: no
+/// repository or branch named, only options (`pull -q --no-rebase:
+/// Fast-forward`). An option with its value apart (`--depth 1`) reads as
+/// one named, and does not count.
+fn pulled_from_upstream(subject: &str) -> bool {
+    subject
+        .strip_prefix("pull")
+        .and_then(|rest| rest.split_once(": "))
+        .is_some_and(|(args, _)| args.split_whitespace().all(|a| a.starts_with('-')))
+}
+
+/// What fetches brought to local branch `branch`'s own branch on a remote
+/// (#346), each commit with when (seconds since the epoch): by the reflog
+/// of each `refs/remotes/<remote>/<branch>` and of `upstream`, the one it
+/// follows ([`own_upstream`]). Not what a push from here wrote there
+/// (`update by push`): that went from the branch to the remote, not the
+/// other way.
+fn fetched_into(dir: &Path, branch: &str, upstream: Option<&str>) -> Vec<(String, i64)> {
+    let mut refs: Vec<String> = run(
+        dir,
+        &[
+            "for-each-ref",
+            "--format=%(refname)%09%(refname:lstrip=3)",
+            "refs/remotes",
+        ],
+    )
+    .unwrap_or_default()
+    .lines()
+    .filter_map(|l| l.split_once('\t'))
+    .filter(|(_, name)| *name == branch)
+    .map(|(r, _)| r.to_owned())
+    .collect();
+    if let Some(up) = upstream
+        && !refs.iter().any(|r| r == up)
+    {
+        refs.push(up.to_owned());
+    }
+    refs.iter()
+        .flat_map(|r| reflog(dir, r).unwrap_or_default())
+        .filter(|(_, _, subject)| !subject.starts_with("update by push"))
+        .map(|(commit, at, _)| (commit, at))
+        .collect()
+}
+
+/// Whether `commit` was in the base at `at` (seconds since the epoch):
+/// contained in what one of `base_refs` pointed to then, by its reflog
+/// (`<ref>@{@<at>}`; before its oldest entry, the oldest value it
+/// records). A ref without a reflog counts with what it points to now: in
+/// doubt, the commit was the base's.
+fn in_base_at(dir: &Path, commit: &str, at: i64, base_refs: &[String]) -> bool {
+    base_refs.iter().any(|r| {
+        commit_of(dir, &format!("{r}@{{@{at}}}"))
+            .or_else(|| commit_of(dir, r))
+            .is_some_and(|then| is_ancestor(dir, commit, &then))
+    })
 }
 
 /// How many of the base's commits [`landed_in`] compares a squash with.

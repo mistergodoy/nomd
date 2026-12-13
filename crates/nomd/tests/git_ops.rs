@@ -1912,6 +1912,124 @@ fn fetching_pulling_and_force_pushing() {
     assert_eq!(pending(d, "1"), None);
 }
 
+/// `git <args>` with its clock (of the reflog entries it writes, and of
+/// any commit) at `at`, in seconds since the epoch.
+fn git_at(dir: &Path, at: u64, args: &[&str]) {
+    let out = Command::new("git")
+        .args(args)
+        .env("GIT_COMMITTER_DATE", format!("{at} +0000"))
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// #346: a branch whose commits were made in another clone and came only
+/// by `git pull`. Merged once they are in the base, while it still exists,
+/// also when its branch on the remote was deleted after the merge and the
+/// fetch here pruned it. What its branch on the remote got from the base,
+/// pulled here, is not
+/// its own (#207 through the remote), and neither is what a push from here
+/// put there.
+#[test]
+fn pulling_a_branch_worked_on_in_another_clone() {
+    let tmp = repo();
+    let d = tmp.path();
+    let side = tempfile::tempdir().unwrap();
+    let s = side.path();
+    git(s, &["init", "-q", "--bare", "-b", "main", "remote.git"]);
+    let bare = s.join("remote.git");
+    let bare = bare.to_str().unwrap();
+    git(d, &["remote", "add", "origin", bare]);
+    git(d, &["push", "-q", "-u", "origin", "main"]);
+    git(s, &["clone", "-q", bare, "other"]);
+    let other = s.join("other");
+    git(&other, &["config", "user.name", "o"]);
+    git(&other, &["config", "user.email", "o@example.invalid"]);
+
+    // The base merged into the branch on the remote, with nothing of its
+    // own, and pulled here: inside the base and past its start, not merged.
+    git(&other, &["switch", "-q", "-c", "synced"]);
+    git(&other, &["push", "-q", "-u", "origin", "synced"]);
+    git(d, &["fetch", "-q"]);
+    git(d, &["switch", "-q", "synced"]);
+    ok(d, &["add", "On synced"]); // #1
+    git(&other, &["switch", "-q", "main"]);
+    commit(&other, "m1.txt");
+    git(&other, &["push", "-q", "origin", "main"]);
+    git(&other, &["switch", "-q", "synced"]);
+    git(&other, &["merge", "-q", "--ff-only", "main"]);
+    git(&other, &["push", "-q"]);
+    git(d, &["pull", "-q", "--no-rebase"]);
+    ok(d, &["verify", "--fix"]);
+    assert!(active(d, "synced"), "{}", ok(d, &["branch", "ls"]));
+    assert_eq!(pending(d, "1").as_deref(), Some("synced"));
+
+    // The base merged here into a pushed branch with no commit, and pushed
+    // again: what the push put on origin/pushed is not the branch's.
+    git(d, &["switch", "-q", "main"]);
+    git(d, &["pull", "-q", "--no-rebase"]);
+    git(d, &["switch", "-q", "-c", "pushed"]);
+    git(d, &["push", "-q", "-u", "origin", "pushed"]);
+    ok(d, &["add", "On pushed"]); // #2
+    git(d, &["switch", "-q", "main"]);
+    commit(d, "m2.txt");
+    git(d, &["switch", "-q", "pushed"]);
+    git(d, &["merge", "-q", "--ff-only", "main"]);
+    git(d, &["push", "-q"]);
+    ok(d, &["verify", "--fix"]);
+    assert!(active(d, "pushed"), "{}", ok(d, &["branch", "ls"]));
+    assert_eq!(pending(d, "2").as_deref(), Some("pushed"));
+
+    // Work committed in the other clone, pulled here, then merged there:
+    // `feat` stays on the remote, `gone` is deleted after the merge (a PR
+    // that deletes its branch), and the fetch here prunes it, reflog and
+    // all; the pull itself says where it came from.
+    for b in ["feat", "gone"] {
+        git(&other, &["switch", "-q", "main"]);
+        git(&other, &["switch", "-q", "-c", b]);
+        commit(&other, &format!("{b}1.txt"));
+        git(&other, &["push", "-q", "-u", "origin", b]);
+    }
+    git(d, &["fetch", "-q"]);
+    git(d, &["switch", "-q", "feat"]);
+    ok(d, &["add", "On feat"]); // #3
+    git(d, &["switch", "-q", "gone"]);
+    ok(d, &["add", "On gone"]); // #4
+    for b in ["feat", "gone"] {
+        git(&other, &["switch", "-q", b]);
+        commit(&other, &format!("{b}2.txt"));
+        git(&other, &["push", "-q"]);
+        git(d, &["switch", "-q", b]);
+        git(d, &["pull", "-q", "--no-rebase"]);
+    }
+    git(&other, &["switch", "-q", "main"]);
+    git(&other, &["merge", "-q", "--no-ff", "--no-edit", "feat"]);
+    git(&other, &["merge", "-q", "--no-ff", "--no-edit", "gone"]);
+    git(&other, &["push", "-q", "origin", "main"]);
+    git(&other, &["push", "-q", "origin", "--delete", "gone"]);
+    ok(d, &["verify", "--fix"]);
+    assert!(active(d, "feat") && active(d, "gone"), "not fetched yet");
+    // Fetched later than the pulls (reflog times are in seconds): the base
+    // did not hold the pulled commits when the branches moved to them.
+    let later = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    git_at(d, later, &["fetch", "-q", "--prune"]);
+    ok(d, &["verify", "--fix"]);
+    let ls = ok(d, &["branch", "ls"]);
+    assert!(!active(d, "feat") && !active(d, "gone"), "{ls}");
+    assert_eq!(pending(d, "3"), None);
+    assert_eq!(pending(d, "4"), None);
+    assert!(active(d, "synced") && active(d, "pushed"));
+}
+
 /// #191: `git stash` (push, pop, apply, drop). The session's changed files
 /// are git status at each hook: they leave with the stash and come back
 /// with pop or apply; the automatic handoff names what is there at the end

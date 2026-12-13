@@ -128,7 +128,20 @@
 //!   merging the base into a branch with none is a fast-forward that
 //!   leaves it inside the base, past its start (#185), and so does a
 //!   rebase that drops all of its commits (#187). Commits a rebase rewrote
-//!   count as its own.
+//!   count as its own, and so do those made on it in another clone (#346):
+//!   a commit it moved to without making one (`git pull`, a fast-forward
+//!   merge of, a rebase on or a reset to `origin/<branch>`) counts when it
+//!   came from its own branch on a remote and the base, by its refs'
+//!   reflogs, did not hold it at that moment. Came from it: a fetch (not a
+//!   push from here) had brought it to `refs/remotes/*/<branch>` or to the
+//!   branch's upstream, unless that follows the base; or a `git pull`
+//!   naming no repository moved it, for a branch whose upstream is not the
+//!   base (a `fetch --prune` takes the reflog of the remote branch a PR
+//!   deleted). What the remote branch got from the base (someone merged
+//!   the base into it and pushed) is not its own. Pulled only after the
+//!   base already held it (the branch merged on the remote before the
+//!   pull), it cannot be told from that, and stays pending until the
+//!   branch is deleted.
 //! - Last known commit: the branch tip if it exists; otherwise the newer
 //!   of the last HEAD the hooks saw on it in the newest session that
 //!   started on it (`sessions.branch_commit`) and where HEAD was the last
@@ -1162,11 +1175,16 @@ impl Store {
     /// name (#193), those that exist. Empty without a base, or when none
     /// of them exists (a base renamed or deleted, #269).
     pub fn base_commits(&self, dir: &Path) -> Vec<String> {
+        commits_of(dir, &self.base_refs(dir))
+    }
+
+    /// The refs [`Store::base_commits`] reads, whether they exist or not.
+    /// Full refs: a tag with the base's name would win over the branch in
+    /// a short one (#198).
+    fn base_refs(&self, dir: &Path) -> Vec<String> {
         let Some(base) = self.base_branch() else {
             return Vec::new();
         };
-        // Full refs: a tag with the base's name would win over the branch
-        // in a short one (#198).
         let mut names = vec![
             format!("refs/heads/{base}"),
             format!("refs/remotes/origin/{base}"),
@@ -1176,13 +1194,7 @@ impl Store {
         {
             names.push(up);
         }
-        let mut bases: Vec<String> = Vec::new();
-        for c in names.iter().filter_map(|b| git::commit_of(dir, b)) {
-            if !bases.contains(&c) {
-                bases.push(c);
-            }
-        }
-        bases
+        names
     }
 
     /// Looks at the repository in `dir` for each active branch. Nothing
@@ -1193,18 +1205,18 @@ impl Store {
     /// against itself it would be merged on every run, by a merge that is
     /// refused; verify takes the row out.
     pub fn review_branches(&self, dir: &Path) -> Result<Vec<(BranchInfo, Verdict)>> {
-        let bases = self.base_commits(dir);
-        if bases.is_empty() {
+        let base_refs = self.base_refs(dir);
+        let bases = commits_of(dir, &base_refs);
+        let Some(base) = self.base_branch().filter(|_| !bases.is_empty()) else {
             return Ok(Vec::new());
-        }
-        let base = self.base_branch();
+        };
         let mut out = Vec::new();
         // Read once, and only if some branch is gone.
         let mut renames: Option<Vec<git::Rename>> = None;
         for b in self
             .list_branches()?
             .into_iter()
-            .filter(|b| b.state == "active" && Some(b.name.as_str()) != base)
+            .filter(|b| b.state == "active" && b.name != base)
         {
             let mut tip = git::commit_of(dir, &format!("refs/heads/{}", b.name));
             // Gone: what was seen under its name counts only from when
@@ -1238,11 +1250,12 @@ impl Store {
             };
             // A branch holding no commit of its own is inside the base
             // after the base is merged into it (#185) or after a rebase
-            // dropped its commits (#187), and not merged.
+            // dropped its commits (#187), and not merged. Commits made on
+            // it in another clone and pulled are its own (#346).
             let ref_name = renamed.as_deref().unwrap_or(&b.name);
             let own = match (exists, last.first(), &b.start_commit) {
                 (true, Some(tip), Some(start)) => {
-                    git::has_own_commits(dir, ref_name, start, tip) != Some(false)
+                    git::has_own_commits(dir, ref_name, start, tip, base, &base_refs) != Some(false)
                 }
                 _ => true,
             };
@@ -1387,4 +1400,15 @@ impl Store {
 /// need not (#187).
 fn went_past(dir: &Path, c: &str, start: Option<&str>) -> bool {
     start.is_none_or(|start| c != start && !git::is_ancestor(dir, c, start))
+}
+
+/// The commits `refs` point to, those that exist, each once.
+fn commits_of(dir: &Path, refs: &[String]) -> Vec<String> {
+    let mut commits: Vec<String> = Vec::new();
+    for c in refs.iter().filter_map(|r| git::commit_of(dir, r)) {
+        if !commits.contains(&c) {
+            commits.push(c);
+        }
+    }
+    commits
 }
