@@ -679,6 +679,64 @@ fn broken_database_blocks_the_prompt_only() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("nomd init"));
 }
 
+/// #334: input serde_json refused failed the message's hook with 2, which
+/// barred the message each time it was sent. Half of an emoji's UTF-16
+/// pair, escaped alone, is U+FFFD, and a field in another shape is absent;
+/// input that cannot be read at all fails without blocking (1).
+#[test]
+fn input_the_hook_cannot_read_never_bars_the_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    ok(d, &db, &["init"]);
+    ok(d, &db, &["add", "Parser drops BOM"]);
+    let cwd = d.to_str().unwrap();
+    // `U+` for a backslash and `u`: the escape `JSON.stringify` writes.
+    let cut = |v: Value| v.to_string().replace("U+", "\\u");
+    // `nomd hook prompt`, and `nomd` alone (#519), each in its session: an
+    // item goes once per conversation.
+    for (args, session) in [(&["hook", "prompt"][..], "cc-1"), (&[][..], "cc-2")] {
+        let input = cut(
+            json!({"hook_event_name": "UserPromptSubmit", "session_id": session,
+                               "cwd": cwd, "prompt": "look at #1 U+d83d"}),
+        );
+        let from_hook = [("CLAUDE_PROJECT_DIR", cwd)];
+        let out = nomd_env(d, &db, args, &input, None, &from_hook);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{args:?}: {err}");
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(context(&v).contains("Parser drops BOM"), "{args:?}: {v}");
+    }
+    let store = Store::open(&db, Actor::default()).unwrap();
+    let prompt: String = store
+        .connection()
+        .query_row(
+            "SELECT last_prompt FROM sessions WHERE external_id = 'cc-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(prompt, "look at #1 \u{fffd}");
+    drop(store);
+
+    let stop = json!({"session_id": "cc-1", "cwd": cwd, "stop_hook_active": null});
+    hook(d, &db, "stop", stop);
+    for bad in [
+        "",
+        "not json",
+        r#"{"session_id": "cc-1""#,
+        r#"{"cwd": "."}"#,
+    ] {
+        let out = nomd(d, &db, &["hook", "prompt"], bad);
+        assert_eq!(out.status.code(), Some(1), "{bad:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("nomd: reading the hook input"),
+            "{bad:?}: {err}"
+        );
+    }
+}
+
 fn git(dir: &Path, args: &[&str]) {
     let ok = Command::new("git")
         .args(args)

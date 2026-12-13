@@ -7,7 +7,8 @@
 //!   (`Store::context_resume`).
 //! - `prompt` (UserPromptSubmit): injects what the message points at. A
 //!   broken database blocks the message (exit 2) instead of letting the
-//!   agent work without its memory. A message Claude Code writes itself
+//!   agent work without its memory; input the hook cannot read does not
+//!   (#334). A message Claude Code writes itself
 //!   (a subagent's report, a background task's notification: see
 //!   [`automatic`]) gets nothing and does not become the session's last
 //!   request (#147). When the start never reached the conversation (the
@@ -81,7 +82,12 @@
 //! Other failures exit 1: Claude Code shows them and carries on. A command
 //! line clap refuses, such as an event this nomd does not know (hooks a
 //! newer one installed), fails as its event does, not with clap's 2, which
-//! would block in Stop and PreToolUse too ([`refused`], #289).
+//! would block in Stop and PreToolUse too ([`refused`], #289). Input the
+//! hook cannot read ([`BadInput`]: not JSON, no `session_id`) exits 1 in
+//! the message's hook too: it comes the same when the message is sent
+//! again (#334). Before that, little is refused: a field in a shape nomd
+//! does not expect is absent ([`lenient`]), and half an emoji's UTF-16
+//! pair, escaped alone, is U+FFFD ([`mend_surrogates`]).
 //!
 //! `init --hooks` writes each hook in exec form ([`install`], #519):
 //! `"command": "nomd"` with `"args": ["hook", "<event>"]`, which Claude
@@ -111,7 +117,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 use clap::ValueEnum;
 use nomd_core::context::{
     COMMAND_BUDGET, DEFAULT_COUNTER, JUDGE_FAILED_PIECE, PROMPT_BUDGET, START_BUDGET, START_CHARS,
@@ -208,33 +214,154 @@ const SHELL_TOOLS: [&str; 3] = ["Bash", "PowerShell", "Monitor"];
 /// relevance judge, `relevance.rs`) stays well under it (#265).
 pub const TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The fields nomd reads; Claude Code sends more.
+/// The fields nomd reads; Claude Code sends more. Each one is read on its
+/// own ([`lenient`]): a field in a shape nomd does not expect is absent.
 #[derive(Debug, Default, Deserialize)]
 struct Input {
+    /// The event, as Claude Code names it (`UserPromptSubmit`): what
+    /// [`bare`] runs.
+    #[serde(default, deserialize_with = "lenient")]
+    hook_event_name: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
     session_id: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
     cwd: Option<PathBuf>,
     /// SessionStart: startup, resume, clear, compact, fork.
+    #[serde(default, deserialize_with = "lenient")]
     source: Option<String>,
     /// UserPromptSubmit.
+    #[serde(default, deserialize_with = "lenient")]
     prompt: Option<String>,
     /// Stop: already continuing because of a stop hook.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     stop_hook_active: bool,
     /// Claude Code's transcript (JSON lines).
+    #[serde(default, deserialize_with = "lenient")]
     transcript_path: Option<String>,
     /// PreToolUse: the call's id, which the MCP server gets in `_meta`.
+    #[serde(default, deserialize_with = "lenient")]
     tool_use_id: Option<String>,
     /// PreToolUse: the tool called (`Bash`, `PowerShell`, `mcp__nomd__show`).
+    #[serde(default, deserialize_with = "lenient")]
     tool_name: Option<String>,
     /// PreToolUse: the call's arguments; for a shell tool, its `command`.
+    #[serde(default, deserialize_with = "lenient")]
     tool_input: Option<serde_json::Value>,
     /// Set when a subagent made the call (PreToolUse and other events).
+    #[serde(default, deserialize_with = "lenient")]
     agent_id: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
     agent_type: Option<String>,
 }
 
+/// A field of the input in a shape nomd does not expect reads as absent
+/// (its default), not as input the hook cannot read (#334):
+/// `"stop_hook_active": null`, or a type a newer Claude Code changed. One
+/// such field would otherwise fail the whole hook, and bar the message.
+fn lenient<'de, D, T>(d: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
+/// Claude Code's input on stdin, which is the same each time the event
+/// comes again ([`BadInput`]). Bytes that are not UTF-8 become U+FFFD.
+fn read_input() -> Result<Input> {
+    let mut raw = Vec::new();
+    std::io::stdin().read_to_end(&mut raw).context(BadInput)?;
+    let raw = String::from_utf8(raw)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+    parse_input(&raw)
+}
+
+/// The event's JSON (empty: no field). An escaped UTF-16 surrogate that is
+/// not half of a pair is read as U+FFFD ([`mend_surrogates`]).
+fn parse_input(raw: &str) -> Result<Input> {
+    if raw.trim().is_empty() {
+        return Ok(Input::default());
+    }
+    serde_json::from_str(&mend_surrogates(raw)).context(BadInput)
+}
+
+/// `raw` (JSON) with every escaped UTF-16 surrogate that is not half of a
+/// pair written as the escape of U+FFFD: serde_json refuses the whole input
+/// with one (#334). A text cut in the middle of an emoji by whoever
+/// truncated it in UTF-16 keeps half of the pair, which `JSON.stringify`
+/// writes as `\ud83d`, alone. Unchanged (borrowed) when there is none.
+fn mend_surrogates(raw: &str) -> std::borrow::Cow<'_, str> {
+    /// The UTF-16 unit of the four hex digits at `at`.
+    fn unit(b: &[u8], at: usize) -> Option<u16> {
+        let digits = b.get(at..at + 4)?;
+        if !digits.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        u16::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
+    }
+    let b = raw.as_bytes();
+    let mut mended = String::new();
+    // Up to where `raw` is already in `mended`; 0: nothing mended.
+    let mut kept = 0;
+    let mut i = 0;
+    // A backslash only begins an escape: outside a string it is not JSON.
+    // `i` passes the end after a backslash that ends the input.
+    while let Some(at) = b
+        .get(i..)
+        .and_then(|rest| rest.iter().position(|&c| c == b'\\'))
+        .map(|p| p + i)
+    {
+        // Past the escape's two characters (`\\` is one escape, whose
+        // second backslash begins none); the hex digits hold none.
+        i = at + 2;
+        let lone = match (b.get(at + 1) == Some(&b'u'))
+            .then(|| unit(b, at + 2))
+            .flatten()
+        {
+            Some(0xD800..=0xDBFF) => {
+                let paired = b.get(at + 6..at + 8) == Some(b"\\u".as_slice())
+                    && matches!(unit(b, at + 8), Some(0xDC00..=0xDFFF));
+                if paired {
+                    i = at + 12;
+                }
+                !paired
+            }
+            Some(0xDC00..=0xDFFF) => true,
+            _ => false,
+        };
+        if lone {
+            mended.push_str(&raw[kept..at]);
+            mended.push_str("\\ufffd");
+            kept = at + 6;
+            i = kept;
+        }
+    }
+    if kept == 0 {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    mended.push_str(&raw[kept..]);
+    std::borrow::Cow::Owned(mended)
+}
+
+/// Claude Code's input that the hook cannot read (#334): not JSON, not the
+/// event's object, no `session_id`. It comes the same again when the event
+/// does (the message sent again, the next stop): no one can fix it on the
+/// spot, so it fails without blocking (#200), even the message's.
+#[derive(Debug)]
+struct BadInput;
+
+impl std::fmt::Display for BadInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("reading the hook input")
+    }
+}
+
 pub fn run(event: Event, db: Option<PathBuf>) -> ExitCode {
-    respond(event, handle(event, db, None))
+    respond(
+        event,
+        read_input().and_then(|input| handle(event, db, input)),
+    )
 }
 
 /// What a hook's run comes to: its output, and its exit code.
@@ -253,6 +380,12 @@ fn respond(event: Event, result: Result<Option<String>>) -> ExitCode {
         // versioned settings install them (#194). Blocking every message
         // until someone runs init would be worse than a warning.
         Err(e) if e.downcast_ref::<NoDatabase>().is_some() => warn(event, &e, NO_DATABASE),
+        // Input the hook cannot read (#334) comes the same again: blocking
+        // would bar the message each time it is sent.
+        Err(e) if e.downcast_ref::<BadInput>().is_some() => {
+            eprintln!("nomd: {e:#}");
+            failure(None)
+        }
         Err(e) => {
             eprintln!("nomd: {e:#}");
             failure(Some(event))
@@ -262,7 +395,8 @@ fn respond(event: Event, result: Result<Option<String>>) -> ExitCode {
 
 /// The exit code of a hook that failed. Only UserPromptSubmit blocks (2):
 /// better than letting the agent work without its memory, and the user
-/// sees why. The others exit 1, which Claude Code shows and carries on.
+/// sees why. The others exit 1, which Claude Code shows and carries on, and
+/// so does a failure of no event's (`None`), which blocks nothing.
 fn failure(event: Option<Event>) -> ExitCode {
     ExitCode::from(if event == Some(Event::Prompt) { 2 } else { 1 })
 }
@@ -313,9 +447,9 @@ pub fn refused(e: &clap::Error, event: Option<&str>) -> ExitCode {
 /// `CLAUDE_PROJECT_DIR`, which Claude Code gives hooks (since 1.0.58) and
 /// the agent's commands do not have, and by its input on stdin, which is
 /// read only then: `nomd` typed in a terminal, or run from a script, gets
-/// clap's help as before (`None`). Input that names no event of nomd's
-/// gets clap's message and the exit code of a failure that does not
-/// block (1).
+/// clap's help as before (`None`). Input that names no event of nomd's, or
+/// that cannot be read ([`BadInput`]), gets clap's message and the exit
+/// code of a failure that does not block (1).
 pub fn bare(e: &clap::Error, db: Option<PathBuf>) -> Option<ExitCode> {
     use std::io::IsTerminal as _;
     if std::env::args_os().len() != 1
@@ -324,20 +458,20 @@ pub fn bare(e: &clap::Error, db: Option<PathBuf>) -> Option<ExitCode> {
     {
         return None;
     }
-    let mut raw = String::new();
-    let event = std::io::stdin()
-        .read_to_string(&mut raw)
+    let input = read_input();
+    let event = input
+        .as_ref()
         .ok()
-        .and_then(|_| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .and_then(|v| {
-            let name = v["hook_event_name"].as_str()?.to_owned();
-            Event::ALL.into_iter().find(|e| e.name() == name)
-        });
+        .and_then(|i| i.hook_event_name.as_deref())
+        .and_then(|name| Event::ALL.into_iter().find(|e| e.name() == name));
     let Some(event) = event else {
         let _ = e.print();
+        if let Err(e) = &input {
+            eprintln!("nomd: {e:#}");
+        }
         return Some(failure(None));
     };
-    Some(respond(event, handle(event, db, Some(raw))))
+    Some(respond(event, input.and_then(|i| handle(event, db, i))))
 }
 
 /// The message goes through: the error on stderr, and for the message and
@@ -386,30 +520,13 @@ fn schema_too_new(e: &anyhow::Error) -> bool {
     })
 }
 
-/// `raw`: the event's JSON, when it was already read from stdin
-/// ([`bare`]); otherwise it is read here.
-fn handle(event: Event, db: Option<PathBuf>, raw: Option<String>) -> Result<Option<String>> {
-    let raw = match raw {
-        Some(raw) => raw,
-        None => {
-            let mut raw = String::new();
-            std::io::stdin()
-                .read_to_string(&mut raw)
-                .context("reading the hook input")?;
-            raw
-        }
-    };
-    let input: Input = if raw.trim().is_empty() {
-        Input::default()
-    } else {
-        serde_json::from_str(&raw).context("parsing the hook input")?
+fn handle(event: Event, db: Option<PathBuf>, input: Input) -> Result<Option<String>> {
+    let Some(session) = input.session_id.as_deref().filter(|s| !s.trim().is_empty()) else {
+        return Err(anyhow!("it has no session_id").context(BadInput));
     };
     let cwd = match &input.cwd {
         Some(c) => c.clone(),
         None => std::env::current_dir().context("reading the current directory")?,
-    };
-    let Some(session) = input.session_id.as_deref().filter(|s| !s.trim().is_empty()) else {
-        bail!("hook input has no session_id");
     };
     // Before every shell command or nomd tool call: without git.
     if event == Event::PreToolUse {
@@ -1237,5 +1354,73 @@ mod tests {
         assert_eq!(words("nomd --db hook stop"), None);
         assert_eq!(words("nomd add hook"), None);
         assert_eq!(words("nomd"), None);
+    }
+
+    /// #334: half of a UTF-16 pair, escaped alone, is U+FFFD; a whole pair,
+    /// an escaped backslash before `u` and other escapes stay as they are.
+    #[test]
+    fn a_lone_surrogate_is_mended_and_nothing_else() {
+        // `U+` for a backslash and `u`, so that no tool reading this file
+        // takes the escapes for the characters they stand for.
+        let json = |s: &str| s.replace("U+", "\\u");
+        let mend = |s: &str| mend_surrogates(&json(s)).into_owned();
+        for kept in [
+            r#"{"prompt":"oi U+d83dU+de00 fim"}"#,
+            r#"{"prompt":"\\ud83d is text"}"#,
+            r#"{"prompt":"U+00e9 \n \"x\" \/"}"#,
+            r#"{"prompt":"U+D83DU+DE00"}"#,
+            r#"{"prompt":"U+12"}"#,
+            "{\"prompt\":\"não 😀\"}",
+            r#""ends in \"#,
+            r#""ends in U+d8"#,
+            "",
+        ] {
+            let kept = json(kept);
+            let same = mend_surrogates(&kept);
+            assert!(matches!(same, std::borrow::Cow::Borrowed(_)), "{kept}");
+        }
+        assert_eq!(mend(r#""\"U+d83d\"""#), json(r#""\"U+fffd\"""#));
+        assert_eq!(mend(r#""U+d83dU+0041""#), json(r#""U+fffdU+0041""#));
+        assert_eq!(mend(r#""oi U+d83d fim""#), json(r#""oi U+fffd fim""#));
+        assert_eq!(mend(r#""U+de00 é U+D83D""#), json(r#""U+fffd é U+fffd""#));
+        assert_eq!(
+            mend(r#""U+d83dU+d83dU+de00""#),
+            json(r#""U+fffdU+d83dU+de00""#)
+        );
+        assert_eq!(mend(r#""U+d83d\n""#), json(r#""U+fffd\n""#));
+        assert_eq!(mend(r#""\\U+d83d""#), json(r#""\\U+fffd""#));
+        assert_eq!(mend(r#""U+d83d"#), json(r#""U+fffd"#));
+    }
+
+    /// #334: input serde_json refused, or one field in another shape,
+    /// failed the whole hook; only what cannot be read at all is refused.
+    #[test]
+    fn the_hook_input_is_read_field_by_field() {
+        let lone = r#"{"session_id":"s1","prompt":"oi U+d83d fim"}"#.replace("U+", "\\u");
+        let input = parse_input(&lone).unwrap();
+        assert_eq!(input.prompt.as_deref(), Some("oi \u{fffd} fim"));
+        assert_eq!(input.session_id.as_deref(), Some("s1"));
+        let input = parse_input(
+            r#"{"session_id":"s1","stop_hook_active":null,"prompt":["a"],"cwd":7,"more":{}}"#,
+        )
+        .unwrap();
+        assert!(!input.stop_hook_active);
+        assert_eq!((input.prompt, input.cwd), (None, None));
+        assert!(
+            parse_input(r#"{"stop_hook_active":true}"#)
+                .unwrap()
+                .stop_hook_active
+        );
+        assert!(parse_input(" \n").unwrap().session_id.is_none());
+        for bad in [
+            "not json",
+            r#"{"session_id":"s1""#,
+            "\"text\"",
+            "12",
+            r#"{"a":"\"#,
+        ] {
+            let e = parse_input(bad).unwrap_err();
+            assert!(e.downcast_ref::<BadInput>().is_some(), "{bad}: {e:#}");
+        }
     }
 }
