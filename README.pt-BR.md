@@ -206,8 +206,9 @@ cargo install nomd
 ```
 
 ou baixe um binário para Windows, Linux ou macOS nas
-[releases](../../releases). Precisa do git no `PATH` para acompanhar as
-branches.
+[releases](../../releases). Os de Linux (x86_64 e aarch64) são estáticos
+(musl): rodam em qualquer distribuição, seja qual for a versão da glibc.
+Precisa do git no `PATH` para acompanhar as branches.
 
 ### O juiz de relevância: Jev
 

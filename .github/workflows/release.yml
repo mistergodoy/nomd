@@ -21,8 +21,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Linux is built for musl and linked statically. A glibc build asks
+          # for the runner's glibc: built with glibc 2.38 or newer, the C of
+          # aws-lc-sys calls __isoc23_sscanf and __isoc23_strtol@GLIBC_2.38,
+          # and the binary does not start on Debian 12 or Ubuntu 22.04.
           - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, musl: true }
-          - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm, musl: true }
           - { target: x86_64-pc-windows-msvc, os: windows-latest }
           - { target: aarch64-apple-darwin, os: macos-latest }
           - { target: x86_64-apple-darwin, os: macos-latest }
@@ -37,9 +41,24 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      # musl-dev brings <arch>-linux-musl-gcc, the C compiler the cc crate
+      # looks for when aws-lc-sys builds for a musl target.
       - if: matrix.musl
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - run: cargo build --release --locked -p nomd --target ${{ matrix.target }}
+      - name: Linux binary is static and starts
+        if: matrix.musl
+        shell: bash
+        run: |
+          bin="target/${{ matrix.target }}/release/nomd"
+          file "$bin"
+          # No program interpreter and no shared library: the binary runs
+          # whatever the glibc of the system, or without one.
+          if readelf -lW "$bin" | grep INTERP || readelf -dW "$bin" | grep NEEDED; then
+            echo "::error::$bin is linked dynamically"
+            exit 1
+          fi
+          "$bin" --version
       - name: Package
         shell: bash
         run: |
