@@ -163,7 +163,7 @@ main` after an init on `master`), `nomd verify --fix` follows the rename;
 
 - `nomd verify [--fix] [--quick]`: SQLite integrity, foreign keys, FTS
   consistency, stale search columns, dependency cycles, stale claims and
-  sessions, branches to resolve.
+  sessions, branches to resolve, the markdown archive against its inventory.
 - `nomd backup`: consistent copies with `VACUUM INTO`, rotated (7 daily, 10
   manual, 3 before each schema migration).
 - `nomd export`: the whole database as deterministic text, for reading and
@@ -351,9 +351,10 @@ nomd md scan --exclude "docs/site/**"
 nomd md scan --apply
 ```
 
-Each file moves to `.git/nomd/archive/<first 12 of its SHA-256>/<its path>`
-and is checked against its checksum there (if the copy does not match, it
-goes back and the archive stops). A file with the same content as another is
+Each file is copied to `.git/nomd/archive/<first 12 of its SHA-256>/<its path>`,
+checked against its checksum there and recorded, and only then leaves the
+worktree: if any step fails, the file stays where it was and the archive
+stops there, naming it. A file with the same content as another is
 archived too, but the agent reads it only once. Claude Code stops loading them, so nothing comes twice. Tracked
 files now show as deleted in `git status`; the history still has them.
 

@@ -26,7 +26,10 @@
 //! the values).
 //! In the full run, file references of open items whose file is gone:
 //! one renamed by `git mv`, staged or committed, is moved to the new path
-//! with `--fix`; one removed is only reported (#197).
+//! with `--fix`; one removed is only reported (#197). Also in the full
+//! run, the markdown archive against `md_files` (#415): a row whose copy
+//! is gone or changed, and a file in the archive with no row, which
+//! nothing else finds; only reported.
 //! It fails only if an `error` is left.
 //!
 //! A session ends at `SessionEnd`, which does not run when the desktop app
@@ -774,6 +777,52 @@ impl Store {
                 format!("{name} got writes after it was resolved"),
                 false,
             );
+        }
+
+        // ---- the markdown archive against its rows (#415). Full run only:
+        // every copy is read.
+        if opts.full
+            && let Ok(archive) = self.md_archive_dir()
+        {
+            let check = self.md_archive_check(&archive)?;
+            if !check.missing.is_empty() {
+                push(
+                    Severity::Warning,
+                    "md archive",
+                    format!(
+                        "archived file(s) whose copy is gone from {}: {}",
+                        archive.display(),
+                        check.missing.join(", ")
+                    ),
+                    false,
+                );
+            }
+            if !check.changed.is_empty() {
+                push(
+                    Severity::Warning,
+                    "md archive",
+                    format!(
+                        "archived copy(ies) that no longer match their checksum, so md read \
+                         refuses them: {}",
+                        check.changed.join(", ")
+                    ),
+                    false,
+                );
+            }
+            if !check.unrecorded.is_empty() {
+                push(
+                    Severity::Warning,
+                    "md archive",
+                    format!(
+                        "file(s) in {} with no row in the inventory, left by an archive that \
+                         stopped: {}; to convert one, put it back at its path (what follows \
+                         the first folder) if it is not there, and run nomd md scan --apply",
+                        archive.display(),
+                        check.unrecorded.join(", ")
+                    ),
+                    false,
+                );
+            }
         }
 
         // ---- secrets stored before #169 (or written outside the core)

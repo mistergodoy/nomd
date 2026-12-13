@@ -703,3 +703,299 @@ fn outside_git_a_folder_link_is_not_followed_and_a_dangling_link_is_left_out() {
     let paths: Vec<&str> = found.iter().map(|f| f.path.as_str()).collect();
     assert_eq!(paths, ["notes.md"]);
 }
+
+/// The copy of `path` (content `text`) in `archive`.
+fn copy_of(archive: &Path, path: &str, text: &str) -> std::path::PathBuf {
+    archive
+        .join(&mdarchive::sha256_hex(text.as_bytes())[..12])
+        .join(path)
+}
+
+/// #415: a file leaves the worktree only once its copy is checked and
+/// recorded. A failure stops the archive at that file, left in place
+/// with nothing recorded and nothing in the archive; those before it stay
+/// archived, and a later scan archives the rest.
+#[test]
+fn a_file_that_cannot_be_recorded_stays_in_the_worktree_with_nothing_archived() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    write(root, "a.md", "# A\n");
+    write(root, "b.md", "# B\n");
+    write(root, "c.md", "# C\n");
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let archive = root.join(".git").join("nomd").join("archive");
+    // The INSERT of b.md fails, as a busy or full database would.
+    s.connection()
+        .execute_batch(
+            "CREATE TEMP TRIGGER no_b BEFORE INSERT ON md_files WHEN NEW.path = 'b.md'
+             BEGIN SELECT RAISE(ABORT, 'database is locked'); END;",
+        )
+        .unwrap();
+    let found = mdarchive::scan(&s, root, &[]).unwrap();
+    let err = mdarchive::archive(&mut s, root, &archive, &found)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.starts_with("b.md: cannot record it (database is locked)")
+            && err.contains("left in place")
+            && err.contains("1 file(s) archived before it"),
+        "{err}"
+    );
+    assert_eq!(std::fs::read_to_string(root.join("b.md")).unwrap(), "# B\n");
+    assert!(
+        copy_of(&archive, "b.md", "# B\n")
+            .symlink_metadata()
+            .is_err()
+    );
+    assert!(root.join("c.md").is_file(), "the archive stopped at b.md");
+    let rows = s.md_files(None).unwrap();
+    assert_eq!(
+        rows.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
+        ["a.md"]
+    );
+    assert!(!root.join("a.md").exists());
+
+    s.connection().execute_batch("DROP TRIGGER no_b").unwrap();
+    let again = mdarchive::scan(&s, root, &[]).unwrap();
+    assert_eq!(
+        again.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+        ["b.md", "c.md"]
+    );
+    mdarchive::archive(&mut s, root, &archive, &again).unwrap();
+    assert!(!root.join("b.md").exists() && !root.join("c.md").exists());
+    assert_eq!(s.md_files(Some("pending")).unwrap().len(), 3);
+}
+
+#[test]
+fn a_file_changed_since_the_scan_or_whose_copy_cannot_be_written_stays_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    write(root, "notes.md", "# Notes\n");
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let archive = root.join(".git").join("nomd").join("archive");
+    let found = mdarchive::scan(&s, root, &[]).unwrap();
+    let copy = copy_of(&archive, "notes.md", "# Notes\n");
+
+    write(root, "notes.md", "# Notes\n\n- edited since the scan\n");
+    let err = mdarchive::archive(&mut s, root, &archive, &found)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("notes.md: it changed since the scan; left in place"),
+        "{err}"
+    );
+    assert!(
+        std::fs::read_to_string(root.join("notes.md"))
+            .unwrap()
+            .contains("edited")
+    );
+    assert!(copy.symlink_metadata().is_err());
+    assert!(s.md_files(None).unwrap().is_empty());
+
+    // Something else where the copy goes: it is not written there.
+    write(root, "notes.md", "# Notes\n");
+    std::fs::create_dir_all(&copy).unwrap();
+    let err = mdarchive::archive(&mut s, root, &archive, &found)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("notes.md: cannot write its copy in the archive"),
+        "{err}"
+    );
+    assert!(root.join("notes.md").is_file() && copy.is_dir());
+    assert!(s.md_files(None).unwrap().is_empty());
+}
+
+/// Makes removing `path` fail: on Windows a handle that does not share
+/// deletion, on Unix a read-only folder (`None` where that does not
+/// stop it, as for root). Undone when the guard drops.
+struct Unremovable {
+    #[cfg(windows)]
+    _held: std::fs::File,
+    #[cfg(unix)]
+    folder: std::path::PathBuf,
+}
+
+impl Unremovable {
+    fn new(path: &Path) -> Option<Self> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_READ: u32 = 1;
+            let held = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(path)
+                .unwrap();
+            Some(Self { _held: held })
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let folder = path.parent().unwrap().to_path_buf();
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let guard = Self { folder };
+            let probe = guard.folder.join("probe");
+            if std::fs::write(&probe, "").is_ok() {
+                let _ = std::fs::remove_file(probe);
+                eprintln!("skipped: a read-only folder does not stop this user");
+                return None;
+            }
+            Some(guard)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = path;
+            None
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Unremovable {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.folder, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+#[test]
+fn a_file_that_cannot_be_removed_stays_with_nothing_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    write(root, "docs/notes.md", "# Notes\n");
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let archive = root.join(".git").join("nomd").join("archive");
+    let found = mdarchive::scan(&s, root, &[]).unwrap();
+    let Some(held) = Unremovable::new(&root.join("docs/notes.md")) else {
+        return;
+    };
+    let err = mdarchive::archive(&mut s, root, &archive, &found)
+        .unwrap_err()
+        .to_string();
+    drop(held);
+    assert!(
+        err.contains("docs/notes.md: cannot remove it from the worktree")
+            && err.contains("left in place"),
+        "{err}"
+    );
+    assert!(root.join("docs/notes.md").is_file());
+    assert!(
+        copy_of(&archive, "docs/notes.md", "# Notes\n")
+            .symlink_metadata()
+            .is_err()
+    );
+    assert!(s.md_files(None).unwrap().is_empty());
+}
+
+/// #415: a restore that cannot be recorded leaves nothing in the
+/// worktree, and one whose copy cannot be put back changes no row.
+#[test]
+fn a_restore_changes_the_row_and_the_worktree_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    write(root, "notes.md", "# Notes\n");
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let archive = root.join(".git").join("nomd").join("archive");
+    let found = mdarchive::scan(&s, root, &[]).unwrap();
+    let id = mdarchive::archive(&mut s, root, &archive, &found).unwrap()[0].id;
+
+    s.connection()
+        .execute_batch(
+            "CREATE TEMP TRIGGER no_restore BEFORE UPDATE ON md_files
+             BEGIN SELECT RAISE(ABORT, 'database is locked'); END;",
+        )
+        .unwrap();
+    let err = s
+        .md_restore(root, &archive, id, Some("for people"))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("database is locked"), "{err}");
+    assert!(root.join("notes.md").symlink_metadata().is_err());
+    assert_eq!(s.md_file(id).unwrap().status, "pending");
+    s.connection()
+        .execute_batch("DROP TRIGGER no_restore")
+        .unwrap();
+
+    let copy = archive.join(s.md_file(id).unwrap().archive_path);
+    std::fs::rename(&copy, root.join("elsewhere")).unwrap();
+    let err = s
+        .md_restore(root, &archive, id, None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("cannot put notes.md back") && err.contains("still archived"),
+        "{err}"
+    );
+    assert!(root.join("notes.md").symlink_metadata().is_err());
+    assert_eq!(s.md_file(id).unwrap().status, "pending");
+
+    std::fs::rename(root.join("elsewhere"), &copy).unwrap();
+    s.md_restore(root, &archive, id, Some("for people"))
+        .unwrap();
+    assert_eq!(s.md_file(id).unwrap().status, "restored");
+    assert!(root.join("notes.md").is_file());
+}
+
+/// #415: `nomd verify` compares the rows with the archive: a copy gone,
+/// a copy changed, a file with no row. Only the archive's layout is
+/// looked into.
+#[test]
+fn verify_compares_the_inventory_with_the_archive() {
+    use nomd_core::verify::{Severity, VerifyOptions};
+    let full = VerifyOptions {
+        full: true,
+        fix: false,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    write(root, "a.md", "# A\n");
+    write(root, "b.md", "# B\n");
+    write(root, "docs/c.md", "# C\n");
+    let db = tempfile::tempdir().unwrap();
+    let mut s = Store::open(&db.path().join("state.db"), Actor::default()).unwrap();
+    let archive = s.md_archive_dir().unwrap();
+    let found = mdarchive::scan(&s, root, &[]).unwrap();
+    let rows = mdarchive::archive(&mut s, root, &archive, &found).unwrap();
+    let md = |s: &mut Store| -> Vec<String> {
+        s.verify(None, full)
+            .unwrap()
+            .into_iter()
+            .filter(|f| f.check == "md archive")
+            .inspect(|f| assert_eq!(f.severity, Severity::Warning))
+            .map(|f| f.message)
+            .collect()
+    };
+    write(&archive, "README.txt", "not of the layout\n");
+    assert_eq!(md(&mut s), Vec::<String>::new());
+
+    let id = |p: &str| rows.iter().find(|r| r.path == p).unwrap().id;
+    std::fs::remove_file(copy_of(&archive, "a.md", "# A\n")).unwrap();
+    std::fs::write(copy_of(&archive, "b.md", "# B\n"), "# B, edited\n").unwrap();
+    write(&archive, "0123456789ab/docs/lost.md", "# Lost\n");
+    let found = md(&mut s);
+    assert_eq!(found.len(), 3, "{found:?}");
+    assert!(
+        found[0].contains("copy is gone")
+            && found[0].ends_with(&format!("md #{} a.md", id("a.md"))),
+        "{}",
+        found[0]
+    );
+    assert!(
+        found[1].contains("no longer match")
+            && found[1].ends_with(&format!("md #{} b.md", id("b.md"))),
+        "{}",
+        found[1]
+    );
+    assert!(
+        found[2].contains("no row") && found[2].contains("0123456789ab/docs/lost.md"),
+        "{}",
+        found[2]
+    );
+    assert!(!found.iter().any(|m| m.contains("c.md")), "{found:?}");
+}

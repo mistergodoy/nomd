@@ -171,7 +171,8 @@ branch base main` a troca à mão.
 
 - `nomd verify [--fix] [--quick]`: integridade do SQLite, chaves
   estrangeiras, consistência do FTS, colunas de busca desatualizadas, ciclos
-  de dependência, claims e sessões abandonados, branches a resolver.
+  de dependência, claims e sessões abandonados, branches a resolver, o
+  arquivo morto dos .md contra o inventário.
 - `nomd backup`: cópias consistentes com `VACUUM INTO`, em rodízio (7
   diárias, 10 manuais, 3 antes de cada migração de esquema).
 - `nomd export`: o banco inteiro como texto determinístico, para ler e
@@ -313,9 +314,10 @@ nomd md scan --exclude "docs/site/**"
 nomd md scan --apply
 ```
 
-Cada arquivo vai para `.git/nomd/archive/<12 primeiros do SHA-256>/<caminho>`
-e é conferido pelo checksum lá (se a cópia não bate, ele volta e o
-arquivamento para). Um arquivo com o mesmo conteúdo de outro também é
+Cada arquivo é copiado para `.git/nomd/archive/<12 primeiros do SHA-256>/<caminho>`,
+conferido pelo checksum lá e registrado, e só então sai da worktree: se
+algum passo falha, ele fica onde estava e o arquivamento para ali, dizendo
+qual. Um arquivo com o mesmo conteúdo de outro também é
 arquivado, mas o agente o lê uma vez só. O Claude Code deixa de carregá-los,
 então nada vem em dobro. Os arquivos versionados aparecem como apagados no
 `git status`; o histórico ainda os tem.
