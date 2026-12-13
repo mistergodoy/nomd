@@ -1298,11 +1298,18 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
             notes,
             no_notes,
         } => {
+            // An option left empty is not given, and one given with a
+            // status it does not go with is refused by name (#315).
+            let (reason, summary) = (mcp::given(reason), mcp::given(summary));
+            let no_notes = mcp::given(no_notes);
+            if reason.is_some() && status != Status::Blocked {
+                anyhow::bail!("--reason is only accepted with blocked, not {status}");
+            }
             // Whoever closes a piece of work says what was done (#215);
             // the database refuses it without that since v18 (#225). And
             // what it leaves to remember (#236).
             let mut note = String::new();
-            if status == Status::Done && reason.is_none() {
+            if status == Status::Done {
                 let kept = mcp::kept(notes, no_notes)?;
                 let before = mcp::before_text(&store.get_item(id)?);
                 store.finish_item(id, summary.as_deref(), kept.as_ref())?;

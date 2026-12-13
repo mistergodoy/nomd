@@ -626,6 +626,71 @@ fn ids_sent_as_text_are_accepted() {
     c.close();
 }
 
+/// #315: models fill optional fields with "". An empty option of
+/// set_status is not given, and one given with a status it does not go
+/// with is refused by name.
+#[test]
+fn set_status_reads_an_empty_option_as_not_given() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    drop(Store::open(&db, Actor::default()).unwrap());
+    let mut c = Client::spawn(&db);
+    c.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "nomd-test", "version": "0"}
+        }),
+    );
+    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    c.ok(
+        "create_item",
+        json!({"title": "Fix the parser", "kind": "bug"}),
+    );
+    c.ok("create_item", json!({"title": "Ship"}));
+
+    // Blocked with an empty summary: the summary is not there.
+    c.ok(
+        "set_status",
+        json!({"id": 2, "status": "blocked", "reason": "waits for the review", "summary": ""}),
+    );
+    // A real reason with done is the option out of place, named.
+    c.ok("start", json!({"id": 1}));
+    let err = c.refused(
+        "set_status",
+        json!({"id": 1, "status": "done", "summary": "Fixed", "no_notes": "x", "reason": "r"}),
+    );
+    assert!(
+        err.contains("reason is only accepted with status blocked, not done"),
+        "{err}"
+    );
+    let err = c.refused(
+        "set_status",
+        json!({"id": 1, "status": "open", "reason": "r"}),
+    );
+    assert!(err.contains("reason is only accepted"), "{err}");
+    // An empty no_notes beside notes is not a second answer.
+    let err = c.refused(
+        "set_status",
+        json!({"id": 1, "status": "done", "summary": "Fixed", "notes": [2], "no_notes": ""}),
+    );
+    assert!(
+        err.contains("not a note") && !err.contains("not both"),
+        "{err}"
+    );
+    // An empty reason with done closes it.
+    c.ok(
+        "set_status",
+        json!({"id": 1, "status": "done", "summary": "Fixed (abc1234)", "no_notes": "a typo", "reason": ""}),
+    );
+    assert!(
+        c.ok("show", json!({"id": 1, "full": true}))
+            .contains("Done: Fixed (abc1234)")
+    );
+    c.close();
+}
+
 /// #296: with no hooks, the session the server opens never gets
 /// `activity_at`. Opened more than a day ago and still calling, it is not
 /// ended by `verify --fix` (which every other conversation's SessionStart

@@ -620,6 +620,35 @@ fn done_names_the_notes_taken_from_the_work() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("only accepted with done"));
 }
 
+/// #315: an option left empty is not given, and one given with a status
+/// it does not go with is refused by name.
+#[test]
+fn status_reads_an_empty_option_as_not_given() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let d = dir.path();
+    ok(d, &db, &["init"]);
+    ok(d, &db, &["add", "Fix the parser", "-k", "bug"]); // #1
+    ok(d, &db, &["start", "1"]);
+    let done = [
+        "status",
+        "1",
+        "done",
+        "--summary",
+        "fixed",
+        "--no-notes",
+        "a typo",
+    ];
+    let out = nomd(d, &db, &[&done[..], &["--reason", "r"]].concat());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("--reason is only accepted with blocked, not done"),
+        "{err}"
+    );
+    ok(d, &db, &[&done[..], &["--reason", ""]].concat());
+    assert!(ok(d, &db, &["show", "1"]).contains("Done: fixed"));
+}
+
 /// A Jev that answers every request with `body`.
 fn serve_always(body: String) -> String {
     serve_recorded(body).0

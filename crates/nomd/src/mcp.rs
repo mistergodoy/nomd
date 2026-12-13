@@ -415,8 +415,6 @@ mod flex {
     }
 }
 
-/// What closing a piece of work leaves to remember (#236): notes or why
-/// there are none, never both.
 /// What an item already said before a write: title, body and resolution,
 /// so that only new citations get a note (#239).
 pub fn before_text(i: &nomd_core::Item) -> String {
@@ -428,6 +426,16 @@ pub fn before_text(i: &nomd_core::Item) -> String {
     )
 }
 
+/// An optional text left empty is not given (#315): models fill optional
+/// fields with "", and the store reads an empty text as none. Checked
+/// before deciding what a status change carries, so that an empty
+/// `reason` does not send done down the wrong path.
+pub fn given(text: Option<String>) -> Option<String> {
+    text.filter(|t| !t.trim().is_empty())
+}
+
+/// What closing a piece of work leaves to remember (#236): notes or why
+/// there are none, never both.
 pub fn kept(notes: Vec<i64>, no_notes: Option<String>) -> nomd_core::Result<Option<Kept>> {
     match (notes.is_empty(), no_notes) {
         (true, None) => Ok(None),
@@ -974,28 +982,38 @@ impl Nomd {
     )]
     fn set_status(&self, Parameters(p): Parameters<SetStatus>) -> ToolResult {
         let status = parse::<Status>(&p.status)?;
+        let (reason, summary) = (given(p.reason), given(p.summary));
+        let no_notes = given(p.no_notes);
+        // Each option goes with one status, and a refusal names the one
+        // out of place (#315): the reason with blocked; the summary, notes
+        // and no_notes with done.
+        if reason.is_some() && status != Status::Blocked {
+            return Err(format!(
+                "reason is only accepted with status blocked, not {status}"
+            ));
+        }
         self.with(true, |s| {
             let before = s.get_item(p.id)?;
             // Done says what was done (#215): required on work items.
             let mut note = String::new();
-            if status == Status::Done && p.reason.is_none() {
-                let kept = kept(p.notes.clone(), p.no_notes.clone())?;
-                s.finish_item(p.id, p.summary.as_deref(), kept.as_ref())?;
+            if status == Status::Done {
+                let kept = kept(p.notes.clone(), no_notes.clone())?;
+                s.finish_item(p.id, summary.as_deref(), kept.as_ref())?;
                 note = crate::similar::citation_note(
                     p.id,
                     &s.unlinked_citations(
                         p.id,
-                        p.summary.as_deref().unwrap_or(""),
+                        summary.as_deref().unwrap_or(""),
                         &before_text(&before),
                     )?,
                     &[],
                 );
-            } else if p.summary.is_some() || !p.notes.is_empty() || p.no_notes.is_some() {
+            } else if summary.is_some() || !p.notes.is_empty() || no_notes.is_some() {
                 return Err(nomd_core::Error::Invalid(
                     "summary, notes and no_notes are only accepted with status done".into(),
                 ));
             } else {
-                s.set_status(p.id, status, p.reason.as_deref())?;
+                s.set_status(p.id, status, reason.as_deref())?;
             }
             let done = format!("#{} -> {status}\n{note}", p.id)
                 .trim_end()
