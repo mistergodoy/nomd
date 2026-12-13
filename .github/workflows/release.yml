@@ -1,8 +1,9 @@
 name: Release
 
-# Push a tag such as v0.1.0: builds nomd for each target and publishes a
-# GitHub release with the archives and their SHA-256 sums. Publishing to
-# crates.io is done by hand (cargo publish --workspace).
+# Push a tag such as v0.1.0 on a commit of main: runs the CI on it, builds
+# nomd for each target, starts each binary, and publishes a GitHub release
+# with the archives and their SHA-256 sums. Nothing is published if a step
+# fails. Publishing to crates.io is done by hand (cargo publish --workspace).
 
 on:
   push:
@@ -15,7 +16,33 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  tag:
+    name: tag
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The history of main too, for the ancestry check.
+          fetch-depth: 0
+      - name: Tag matches the crate version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          test "v$version" = "$GITHUB_REF_NAME" || { echo "::error::tag $GITHUB_REF_NAME, Cargo.toml $version"; exit 1; }
+      # A tag on a branch or on a commit main does not have is refused: only
+      # what went to main is released.
+      - name: Tag is on main
+        run: |
+          git merge-base --is-ancestor HEAD origin/main || { echo "::error::$GITHUB_REF_NAME ($(git rev-parse --short HEAD)) is not on main"; exit 1; }
+
+  # The whole CI on the tagged commit (fmt, clippy, the tests on every
+  # release target, doc, MSRV): a tag pushed with its commit would not wait
+  # for the CI of that push.
+  ci:
+    needs: tag
+    uses: ./.github/workflows/ci.yml
+
   build:
+    needs: ci
     name: build (${{ matrix.target }})
     strategy:
       fail-fast: false
@@ -33,11 +60,6 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-      - name: Tag matches the crate version
-        shell: bash
-        run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME, Cargo.toml $version"; exit 1; }
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -46,7 +68,7 @@ jobs:
       - if: matrix.musl
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - run: cargo build --release --locked -p nomd --target ${{ matrix.target }}
-      - name: Linux binary is static and starts
+      - name: Linux binary is static
         if: matrix.musl
         shell: bash
         run: |
@@ -58,7 +80,22 @@ jobs:
             echo "::error::$bin is linked dynamically"
             exit 1
           fi
+      # x86_64 macOS is built on Apple silicon and starts under Rosetta 2.
+      - name: Rosetta 2
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: arch -x86_64 /usr/bin/true || sudo softwareupdate --install-rosetta --agree-to-license
+      # The binary that goes into the archive, not the tests' build: it
+      # starts, creates a database, and keeps and lists an item.
+      - name: Binary starts and keeps an item
+        shell: bash
+        run: |
+          bin="$PWD/target/${{ matrix.target }}/release/nomd"
+          if [[ "$RUNNER_OS" == Windows ]]; then bin="$bin.exe"; fi
           "$bin" --version
+          cd "$(mktemp -d)"
+          "$bin" --db smoke.db init
+          "$bin" --db smoke.db add "release smoke test"
+          "$bin" --db smoke.db todo | grep "release smoke test"
       - name: Package
         shell: bash
         run: |
