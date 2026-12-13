@@ -237,8 +237,8 @@ impl Store {
         }
         let mut to: Vec<String> = git::renames(repo)
             .into_iter()
-            .filter(|(old, _)| *old == base)
-            .map(|(_, new)| new)
+            .filter(|r| r.from == base)
+            .map(|r| r.to)
             .collect();
         to.sort();
         to.dedup();

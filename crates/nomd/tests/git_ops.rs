@@ -366,7 +366,9 @@ fn commit(d: &Path, file: &str) {
 /// merged: by the commit of the last session that ended on it, or, with
 /// no session ended there, by where HEAD was when the worktree left it.
 /// Deleted unmerged (-D), verify asks, and a discard reverts the work but
-/// keeps the knowledge (#14).
+/// keeps the knowledge (#14). Where HEAD left the branch before its work,
+/// or what an older branch of the same name reached, does not make it
+/// merged (#413).
 #[test]
 fn deleting_merged_and_unmerged_branches() {
     let tmp = repo();
@@ -430,6 +432,33 @@ fn deleting_merged_and_unmerged_branches() {
         "knowledge kept"
     );
     assert!(ok(d, &["show", "2"]).contains("status: open"), "reverted");
+
+    // 4. There and back before its first commit (#413): HEAD left it on
+    // the base's tip, which is no commit of its work. Deleted unmerged,
+    // verify asks.
+    git(d, &["switch", "-q", "-c", "back"]);
+    git(d, &["switch", "-q", "main"]);
+    git(d, &["switch", "-q", "back"]);
+    commit(d, "e.txt");
+    ok(d, &["add", "Try a queue"]); // #6
+    commit(d, "f.txt");
+    git(d, &["switch", "-q", "main"]);
+    git(d, &["branch", "-q", "-D", "back"]);
+    let report = ok(d, &["verify", "--fix"]);
+    assert!(report.contains("back is gone"), "{report}");
+    assert_eq!(pending(d, "6").as_deref(), Some("back"));
+
+    // 5. A name used again (#413): feat, merged in 1 and seen there by a
+    // session, now a new branch from the base, deleted unmerged.
+    git(d, &["switch", "-q", "-c", "feat"]);
+    ok(d, &["add", "Try feat again"]); // #7
+    commit(d, "g.txt");
+    git(d, &["switch", "-q", "main"]);
+    git(d, &["branch", "-q", "-D", "feat"]);
+    let report = ok(d, &["verify", "--fix"]);
+    assert!(report.contains("feat is gone"), "{report}");
+    assert_eq!(pending(d, "7").as_deref(), Some("feat"));
+    assert_eq!(pending(d, "1"), None, "merged before");
 }
 
 /// #266: a session that began on a branch and left it for the base. Its

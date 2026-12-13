@@ -529,6 +529,186 @@ fn review_reads_the_repository() {
     assert_eq!(verdict("merged-deleted"), Verdict::Merged { commit: tip });
 }
 
+/// A repository on `main` with one commit, and a store on it with `main`
+/// as the base. Returns the folder, the store and the first commit.
+fn repository(tmp: &tempfile::TempDir) -> (std::path::PathBuf, Store, String) {
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.name", "t"]);
+    git(&repo, &["config", "user.email", "t@example.invalid"]);
+    commit(&repo, "a");
+    let mut s = Store::open(
+        &tmp.path().join("state.db"),
+        Actor {
+            branch: Some("main".into()),
+            worktree: Some(repo.display().to_string()),
+            ..Actor::default()
+        },
+    )
+    .unwrap();
+    s.set_base_branch("main").unwrap();
+    let first = nomd_core::git::head_commit(&repo).unwrap();
+    (repo, s, first)
+}
+
+/// What `review_branches` says of branch `name`.
+fn verdict(s: &Store, dir: &Path, name: &str) -> Verdict {
+    s.review_branches(dir)
+        .unwrap()
+        .into_iter()
+        .find(|(b, _)| b.name == name)
+        .map(|(_, v)| v)
+        .unwrap()
+}
+
+/// #413: where HEAD was when the worktree left a branch before its work (a
+/// round trip before its first commit) is inside the base, but it is not
+/// what the branch reached: deleted unmerged, it is gone, not merged. Nor
+/// does a name used again after a merge take the old branch's commits,
+/// from where HEAD left it or from a session that saw it, for its own.
+#[test]
+fn an_old_departure_does_not_merge_a_branch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, mut s, _) = repository(&tmp);
+    let repo = &repo;
+    let wt = repo.display().to_string();
+    let head = || nomd_core::git::head_commit(repo).unwrap();
+
+    // There and back before the first commit: HEAD left feat on the
+    // base's tip. Tracking starts at its first commit.
+    git(repo, &["switch", "-q", "-c", "feat"]);
+    git(repo, &["switch", "-q", "main"]);
+    git(repo, &["switch", "-q", "feat"]);
+    commit(repo, "f1");
+    s.set_location(Some("feat".into()), Some(wt.clone()));
+    s.create_item(NewItem::new(Kind::Task, "Try a cache"))
+        .unwrap();
+    commit(repo, "f2");
+    let f2 = head();
+    git(repo, &["switch", "-q", "main"]);
+    git(repo, &["branch", "-q", "-D", "feat"]);
+    s.set_location(Some("main".into()), Some(wt.clone()));
+    assert_eq!(
+        verdict(&s, repo, "feat"),
+        Verdict::Gone {
+            last_commit: Some(f2)
+        }
+    );
+
+    // spike: a session sees its commit, it is merged and deleted.
+    git(repo, &["switch", "-q", "-c", "spike"]);
+    s.set_location(Some("spike".into()), Some(wt.clone()));
+    s.start_session(Some("spike")).unwrap();
+    s.create_item(NewItem::new(Kind::Task, "Try a queue"))
+        .unwrap();
+    commit(repo, "s1");
+    let s1 = seen(&mut s, repo);
+    s.end_session(Some(&s1)).unwrap();
+    git(repo, &["switch", "-q", "main"]);
+    git(repo, &["merge", "-q", "--no-ff", "-m", "merge", "spike"]);
+    git(repo, &["branch", "-q", "-d", "spike"]);
+    s.set_location(Some("main".into()), Some(wt.clone()));
+    assert!(matches!(verdict(&s, repo, "spike"), Verdict::Merged { .. }));
+    s.merge_branch("spike").unwrap();
+    // A new spike from the base, abandoned: the old one's commit is in
+    // the base, but this one never had it past its start.
+    git(repo, &["switch", "-q", "-c", "spike"]);
+    s.set_location(Some("spike".into()), Some(wt.clone()));
+    s.create_item(NewItem::new(Kind::Task, "Try a queue again"))
+        .unwrap();
+    commit(repo, "s2");
+    let s2 = head();
+    git(repo, &["switch", "-q", "main"]);
+    git(repo, &["branch", "-q", "-D", "spike"]);
+    s.set_location(Some("main".into()), Some(wt.clone()));
+    assert_eq!(
+        verdict(&s, repo, "spike"),
+        Verdict::Gone {
+            last_commit: Some(s2)
+        }
+    );
+}
+
+/// `git` with its clock at `date`: the reflog's entries and the commits
+/// are dated then.
+fn git_at(dir: &Path, date: &str, args: &[&str]) {
+    let out = Command::new("git")
+        .args(args)
+        .env("GIT_COMMITTER_DATE", date)
+        .env("GIT_AUTHOR_DATE", date)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// #413: a branch is judged by what it did since its first write. Years
+/// before, other branches had its name: one was left at a commit that was
+/// merged, another renamed to a branch that was merged. Both commits are
+/// in the base and past where the new branches started (they started
+/// further back), but neither is theirs: deleted unmerged, in a worktree
+/// since removed, they are gone with nothing known, not merged nor
+/// following the rename.
+#[test]
+fn what_a_name_did_before_the_branch_was_written_on_does_not_count() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, mut s, first) = repository(&tmp);
+    let repo = &repo;
+    let old = "2001-01-01T00:00:00Z";
+    git_at(repo, old, &["switch", "-q", "-c", "feat"]);
+    std::fs::write(repo.join("x"), "x").unwrap();
+    git_at(repo, old, &["add", "-A"]);
+    git_at(repo, old, &["commit", "-qm", "x"]);
+    git_at(repo, old, &["switch", "-q", "main"]);
+    git_at(
+        repo,
+        old,
+        &["merge", "-q", "--no-ff", "-m", "merge", "feat"],
+    );
+    git_at(repo, old, &["branch", "-q", "-d", "feat"]);
+    git_at(repo, old, &["switch", "-q", "-c", "spike"]);
+    std::fs::write(repo.join("y"), "y").unwrap();
+    git_at(repo, old, &["add", "-A"]);
+    git_at(repo, old, &["commit", "-qm", "y"]);
+    git_at(repo, old, &["switch", "-q", "main"]);
+    git_at(
+        repo,
+        old,
+        &["merge", "-q", "--no-ff", "-m", "merge", "spike"],
+    );
+    git_at(repo, old, &["branch", "-q", "-m", "spike", "kept"]);
+
+    // Now: both names again, from the first commit, in another worktree.
+    let other = tmp.path().join("other");
+    let wt = other.display().to_string();
+    git(repo, &["worktree", "add", "-q", "-b", "feat", &wt, &first]);
+    s.set_location(Some("feat".into()), Some(wt.clone()));
+    s.create_item(NewItem::new(Kind::Task, "Try a cache"))
+        .unwrap();
+    commit(&other, "f");
+    git(&other, &["switch", "-q", "-c", "spike", &first]);
+    s.set_location(Some("spike".into()), Some(wt.clone()));
+    s.create_item(NewItem::new(Kind::Task, "Try a queue"))
+        .unwrap();
+    commit(&other, "s");
+    git(repo, &["worktree", "remove", "--force", &wt]);
+    git(repo, &["branch", "-q", "-D", "feat", "spike"]);
+    s.set_location(Some("main".into()), Some(repo.display().to_string()));
+
+    for name in ["feat", "spike"] {
+        assert_eq!(
+            verdict(&s, repo, name),
+            Verdict::Gone { last_commit: None },
+            "{name}"
+        );
+    }
+}
+
 /// What a branch not merged yet wrote shows marked with it everywhere an
 /// item is listed or shown (#148): another branch's agent must not take it
 /// as definitive. A merge or a discard takes the mark away.

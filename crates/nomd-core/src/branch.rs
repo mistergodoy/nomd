@@ -93,23 +93,39 @@
 //!
 //! - `branches.start_commit` keeps the worktree's HEAD at the branch's first
 //!   write. "Contained in the base" only counts if the last known commit
-//!   **went past** that point: a branch just created from the base is
-//!   contained in it and was not merged.
+//!   **went past** that point, being neither it nor one of its ancestors
+//!   (#413): a branch just created from the base is contained in it and was
+//!   not merged, and neither was one left on the base's tip before its
+//!   first commit. Not "descends from it": a rebase rewrites the branch,
+//!   and its commits need not (#187).
 //! - Nor does it count for a branch that holds, between its start and its
 //!   tip, no commit made on it, by its reflog (`git::has_own_commits`):
 //!   merging the base into a branch with none is a fast-forward that
 //!   leaves it inside the base, past its start (#185), and so does a
 //!   rebase that drops all of its commits (#187). Commits a rebase rewrote
 //!   count as its own.
-//! - Last known commit: the branch tip if it exists; otherwise the last
-//!   HEAD the hooks saw on it in the newest session that started on it
-//!   (`sessions.branch_commit`), and where HEAD was each time this
-//!   worktree left the branch (its reflog's `checkout: moving from
-//!   <branch>`, #183: commits no such session saw), so a merged and
-//!   deleted branch is still recognized. Any of them past `start_commit`
-//!   and contained in the base makes it merged. With none past it, it is
-//!   gone and verify asks: a branch deleted with nothing known after its
-//!   start may have been abandoned, and only a person can tell.
+//! - Last known commit: the branch tip if it exists; otherwise the newer
+//!   of the last HEAD the hooks saw on it in the newest session that
+//!   started on it (`sessions.branch_commit`) and where HEAD was the last
+//!   time this worktree left the branch (its reflog's `checkout: moving
+//!   from <branch>`, #183: commits no such session saw), so a merged and
+//!   deleted branch is still recognized. Only the newer counts (#413): an
+//!   older one may be from before the branch's work, or from work dropped
+//!   since. Newer by time when the departure came after the session's
+//!   last hook, otherwise the one that contains the other; with neither
+//!   containing the other (history rewritten in between) both must be in
+//!   the base, by history or by content. With nothing known past the
+//!   start, it is gone and verify asks: a branch deleted with nothing
+//!   known after its start may have been abandoned, and only a person can
+//!   tell.
+//! - All of it goes by the name, and a name can be used again (#413): a
+//!   branch merged and deleted, a new one of the same name created later.
+//!   What was seen under the name counts only from when this branch began
+//!   (its first write, or the one that made it active again, #219):
+//!   sessions whose last hook came before, departures and renames
+//!   (`git::renames`) the reflog dates before. Older ones are another
+//!   branch's: inside the base, and maybe past where this one started
+//!   (one created from an older commit), they would make it merged.
 //! - A session's HEAD counts for its branch only while the worktree is on
 //!   that branch (#266). `commit_hash`, which the handoff uses, follows
 //!   HEAD anywhere: a session that left its branch for the base and
@@ -1038,94 +1054,191 @@ impl Store {
         }
         let mut out = Vec::new();
         // Read once, and only if some branch is gone.
-        let mut renames: Option<Vec<(String, String)>> = None;
+        let mut renames: Option<Vec<git::Rename>> = None;
         for b in self
             .list_branches()?
             .into_iter()
             .filter(|b| b.state == "active")
         {
             let mut tip = git::commit_of(dir, &format!("refs/heads/{}", b.name));
+            // Gone: what was seen under its name counts only from when
+            // this branch began (#413); before, the name may have been
+            // another branch's.
+            let since = match tip {
+                None => self.tracked_since(&b.name)?,
+                Some(_) => None,
+            };
+            let since_at = since.as_ref().and_then(|(_, at)| *at);
             // Gone under its name, maybe renamed: it is the branch it
             // became, and asking whether to discard it would revert live
             // work.
             let mut renamed = None;
             if tip.is_none() {
                 let renames = renames.get_or_insert_with(|| git::renames(dir));
-                if let Some((_, to)) = renames.iter().find(|(old, _)| *old == b.name) {
-                    tip = git::commit_of(dir, &format!("refs/heads/{to}"));
-                    renamed = Some(to.clone());
+                if let Some(r) = renames
+                    .iter()
+                    .find(|r| r.from == b.name && since_at.is_none_or(|s| r.at >= s))
+                {
+                    tip = git::commit_of(dir, &format!("refs/heads/{}", r.to));
+                    renamed = Some(r.to.clone());
                 }
             }
             let exists = tip.is_some();
-            // What the branch is known to have reached: its tip; once it
-            // is gone, the last HEAD the hooks saw on it in the newest
-            // session that started on it (only while HEAD was on it,
-            // #266: one that went on to the base would give the base's
-            // tip), then where HEAD was each time this worktree left it
-            // (#183: commits no such session saw, made by a person or by
-            // a session that started on another branch).
-            let known: Vec<String> = match tip {
+            // What the branch last reached: its tip; once it is gone,
+            // what was last seen of it (`last_reached`).
+            let last: Vec<String> = match tip {
                 Some(t) => vec![t],
-                None => {
-                    let mut known: Vec<String> = self
-                        .connection()
-                        .query_row(
-                            "SELECT branch_commit FROM sessions
-                              WHERE branch = ?1 AND branch_commit IS NOT NULL
-                              ORDER BY id DESC LIMIT 1",
-                            [&b.name],
-                            |r| r.get::<_, String>(0),
-                        )
-                        .optional()?
-                        .into_iter()
-                        .collect();
-                    for c in git::left_commits(dir, &b.name) {
-                        if !known.contains(&c) {
-                            known.push(c);
-                        }
-                    }
-                    known
-                }
+                None => self.last_reached(dir, &b, since.as_ref())?,
             };
-            let last = known.first().cloned();
             // A branch holding no commit of its own is inside the base
             // after the base is merged into it (#185) or after a rebase
             // dropped its commits (#187), and not merged.
             let ref_name = renamed.as_deref().unwrap_or(&b.name);
-            let own = match (exists, &last, &b.start_commit) {
+            let own = match (exists, last.first(), &b.start_commit) {
                 (true, Some(tip), Some(start)) => {
                     git::has_own_commits(dir, ref_name, start, tip) != Some(false)
                 }
                 _ => true,
             };
-            let merged = known.iter().find(|c| {
-                own && Some(c.as_str()) != b.start_commit.as_deref()
-                    && bases.iter().any(|base| git::is_ancestor(dir, c, base))
-            });
-            // Not merged by history: maybe by content (#186).
-            let landed = match (merged, known.first()) {
-                (None, Some(tip)) if own => bases.iter().find_map(|base| {
-                    let start = b
-                        .start_commit
-                        .clone()
-                        .or_else(|| git::merge_base(dir, tip, base))?;
-                    git::landed_in(dir, exists.then_some(ref_name), &start, tip, base)
-                }),
-                _ => None,
-            };
-            let verdict = match (merged, exists) {
-                (Some(c), _) => Verdict::Merged { commit: c.clone() },
-                (None, _) if landed.is_some() => Verdict::Landed {
-                    commit: landed.unwrap_or_default(),
-                },
-                (None, true) => match renamed {
+            let start = b.start_commit.as_deref();
+            // Merged: what it last reached went past its start and is in
+            // the base (each, when which came last is unknown).
+            let in_history: Vec<bool> = last
+                .iter()
+                .map(|c| {
+                    bases.iter().any(|base| git::is_ancestor(dir, c, base))
+                        && went_past(dir, c, start)
+                })
+                .collect();
+            let merged =
+                (own && !last.is_empty() && in_history.iter().all(|m| *m)).then(|| last[0].clone());
+            // Not merged by history: maybe by content (#186), each one
+            // that is not in the base's history.
+            let mut landed = None;
+            if merged.is_none() && own {
+                for (c, _) in last.iter().zip(&in_history).filter(|(_, m)| !**m) {
+                    let found = bases.iter().find_map(|base| {
+                        let start = b
+                            .start_commit
+                            .clone()
+                            .or_else(|| git::merge_base(dir, c, base))?;
+                        git::landed_in(dir, exists.then_some(ref_name), &start, c, base)
+                    });
+                    match found {
+                        Some(at) => {
+                            landed.get_or_insert(at);
+                        }
+                        None => {
+                            landed = None;
+                            break;
+                        }
+                    }
+                }
+            }
+            let verdict = match (merged, landed, exists) {
+                (Some(commit), ..) => Verdict::Merged { commit },
+                (None, Some(commit), _) => Verdict::Landed { commit },
+                (None, None, true) => match renamed {
                     Some(to) => Verdict::Renamed { to },
                     None => Verdict::Pending,
                 },
-                (None, false) => Verdict::Gone { last_commit: last },
+                (None, None, false) => Verdict::Gone {
+                    last_commit: last.into_iter().next(),
+                },
             };
             out.push((b, verdict));
         }
         Ok(out)
     }
+
+    /// When branch `name` began (#413): its first write, or the one that
+    /// made it active again after it was resolved (#219). As stored, and
+    /// in seconds since the epoch.
+    fn tracked_since(&self, name: &str) -> Result<Option<(String, Option<i64>)>> {
+        Ok(self
+            .connection()
+            .query_row(
+                "SELECT t, CAST(strftime('%s', t) AS INTEGER) FROM (
+                   SELECT max(b.created_at,
+                              coalesce((SELECT max(e.at) FROM events e
+                                         WHERE e.target_type = 'branch'
+                                           AND e.target_id = b.name
+                                           AND e.field = 'state'
+                                           AND e.new_value = 'active'), '')) AS t
+                     FROM branches b WHERE b.name = ?1)",
+                [name],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    /// What branch `b`, gone from the repository, last reached, by what
+    /// was seen of it since it began (`since`, [`Store::tracked_since`]):
+    /// the last HEAD the hooks saw on it in the newest session that
+    /// started on it (only while HEAD was on it, #266: one that went on
+    /// to the base would give the base's tip), and where HEAD was the
+    /// last time this worktree left it (#183: commits no such session
+    /// saw, made by a person or by a session that started on another
+    /// branch). Only the newer of the two (#413): an older one may be from
+    /// before the branch's work, or from work dropped since. Newer by time
+    /// when the departure came after the session's last hook, otherwise
+    /// the one that contains the other; when neither does (history
+    /// rewritten in between), both, less one that did not go past the
+    /// start.
+    fn last_reached(
+        &self,
+        dir: &Path,
+        b: &BranchInfo,
+        since: Option<&(String, Option<i64>)>,
+    ) -> Result<Vec<String>> {
+        let session: Option<(String, Option<i64>)> = self
+            .connection()
+            .query_row(
+                "SELECT branch_commit, CAST(strftime('%s', seen) AS INTEGER) FROM (
+                   SELECT id, branch_commit,
+                          max(started_at, coalesce(activity_at, ''),
+                              coalesce(ended_at, '')) AS seen
+                     FROM sessions
+                    WHERE branch = ?1 AND branch_commit IS NOT NULL)
+                  WHERE ?2 IS NULL OR seen >= ?2
+                  ORDER BY id DESC LIMIT 1",
+                params![b.name, since.map(|(t, _)| t)],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let since_at = since.and_then(|(_, at)| *at);
+        let left = git::left_commits(dir, &b.name)
+            .into_iter()
+            .find(|(_, at)| since_at.is_none_or(|s| *at >= s));
+        Ok(match (session, left) {
+            (Some((s, seen)), Some((l, at))) => {
+                if s == l || seen.is_some_and(|seen| at > seen) || git::is_ancestor(dir, &s, &l) {
+                    vec![l]
+                } else if git::is_ancestor(dir, &l, &s) {
+                    vec![s]
+                } else {
+                    let start = b.start_commit.as_deref();
+                    [s, l]
+                        .into_iter()
+                        .filter(|c| went_past(dir, c, start))
+                        .collect()
+                }
+            }
+            (s, l) => s
+                .map(|(c, _)| c)
+                .or(l.map(|(c, _)| c))
+                .into_iter()
+                .collect(),
+        })
+    }
+}
+
+/// Whether commit `c` went past `start`, where tracking a branch began
+/// (#413): it is neither `start` nor one of its ancestors. A branch left
+/// on the base before its work (a round trip before its first commit) was
+/// at an ancestor of its start, inside the base and different from it.
+/// Not "descends from it": a rebase rewrites the branch, and its commits
+/// need not (#187).
+fn went_past(dir: &Path, c: &str, start: Option<&str>) -> bool {
+    start.is_none_or(|start| c != start && !git::is_ancestor(dir, c, start))
 }

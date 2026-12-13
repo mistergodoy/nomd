@@ -273,45 +273,96 @@ pub fn commit_of(dir: &Path, rev: &str) -> Option<String> {
     .filter(|c| !c.is_empty())
 }
 
+/// The reflog of `reference`, newest first: each entry's commit (where it
+/// moved to), when (seconds since the epoch, by the clock of whoever
+/// moved it; 0 if unreadable) and subject. Every entry is kept, so the
+/// one after an entry is where the reference was before it. `None`
+/// without one.
+fn reflog(dir: &Path, reference: &str) -> Option<Vec<(String, i64, String)>> {
+    // With --date=unix, %gd is `<ref>@{<seconds>}`.
+    let log = run(
+        dir,
+        &[
+            "reflog",
+            "show",
+            "--date=unix",
+            "--format=%H%x09%gd%x09%gs",
+            reference,
+            "--",
+        ],
+    )?;
+    Some(
+        log.lines()
+            .filter(|l| !l.is_empty())
+            .map(|l| {
+                let mut f = l.splitn(3, '\t');
+                let commit = f.next().unwrap_or_default();
+                let at = f
+                    .next()
+                    .and_then(|s| s.rsplit_once("@{"))
+                    .and_then(|(_, t)| t.strip_suffix('}'))
+                    .and_then(|t| t.parse().ok())
+                    .unwrap_or(0);
+                let subject = f.next().unwrap_or_default();
+                (commit.to_owned(), at, subject.to_owned())
+            })
+            .collect(),
+    )
+}
+
+/// [`renamed_from`], with when the branch lost each name (seconds since
+/// the epoch).
+fn renamed_from_at(dir: &Path, branch: &str) -> Vec<(String, i64)> {
+    let mut names: Vec<(String, i64)> = reflog(dir, &format!("refs/heads/{branch}"))
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(_, at, subject)| {
+            let (old, _) = subject
+                .strip_prefix("Branch: renamed refs/heads/")?
+                .split_once(" to refs/heads/")?;
+            (old != branch).then(|| (old.to_owned(), at))
+        })
+        .collect();
+    names.reverse();
+    names
+}
+
 /// The names local branch `branch` had before, oldest first, from its
 /// reflog (#182): `git branch -m old new` moves the reflog to the new
 /// name and writes "Branch: renamed refs/heads/old to refs/heads/new" in
 /// it. Empty without a reflog (expired, or `core.logAllRefUpdates` off).
 pub fn renamed_from(dir: &Path, branch: &str) -> Vec<String> {
-    let Some(log) = run(
-        dir,
-        &[
-            "reflog",
-            "show",
-            "--format=%gs",
-            &format!("refs/heads/{branch}"),
-            "--",
-        ],
-    ) else {
-        return Vec::new();
-    };
-    // Newest first in the reflog.
-    let mut names: Vec<String> = log
-        .lines()
-        .filter_map(|l| l.strip_prefix("Branch: renamed refs/heads/"))
-        .filter_map(|l| l.split_once(" to refs/heads/"))
-        .map(|(old, _)| old.to_owned())
-        .filter(|old| old != branch)
+    let mut names: Vec<String> = renamed_from_at(dir, branch)
+        .into_iter()
+        .map(|(old, _)| old)
         .collect();
-    names.reverse();
     names.dedup();
     names
 }
 
-/// Local branches by the names they had before (#182): old name →
-/// current one, from each branch's reflog ([`renamed_from`]).
-pub fn renames(dir: &Path) -> Vec<(String, String)> {
+/// A local branch that had another name before (#182).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rename {
+    pub from: String,
+    pub to: String,
+    /// When, in seconds since the epoch: a branch with the old name
+    /// written on only after this is another branch (#413).
+    pub at: i64,
+}
+
+/// Local branches by the names they had before (#182), from each
+/// branch's reflog ([`renamed_from`]).
+pub fn renames(dir: &Path) -> Vec<Rename> {
     local_branches(dir)
         .into_iter()
         .flat_map(|b| {
-            renamed_from(dir, &b)
+            renamed_from_at(dir, &b)
                 .into_iter()
-                .map(move |old| (old, b.clone()))
+                .map(move |(from, at)| Rename {
+                    from,
+                    to: b.clone(),
+                    at,
+                })
         })
         .collect()
 }
@@ -368,23 +419,21 @@ pub fn worktrees(dir: &Path) -> Vec<(String, Option<String>)> {
     list
 }
 
-/// Where HEAD was each time this worktree left `branch`, newest first
-/// (#183): in HEAD's reflog, the entry before each `checkout: moving from
-/// <branch> to …` (`git switch` writes the same). What a deleted branch
-/// had reached, when no session recorded it.
-pub fn left_commits(dir: &Path, branch: &str) -> Vec<String> {
-    let Some(log) = run(dir, &["reflog", "show", "--format=%H%x09%gs", "HEAD", "--"]) else {
-        return Vec::new();
-    };
-    let entries: Vec<(&str, &str)> = log.lines().filter_map(|l| l.split_once('\t')).collect();
+/// Where HEAD was each time this worktree left `branch`, and when it left
+/// (seconds since the epoch), newest first (#183): in HEAD's reflog, the
+/// entry before each `checkout: moving from <branch> to …` (`git switch`
+/// writes the same). What a deleted branch had reached, when no session
+/// recorded it; the name only, so a departure may be from an older branch
+/// of that name (#413).
+pub fn left_commits(dir: &Path, branch: &str) -> Vec<(String, i64)> {
+    let entries = reflog(dir, "HEAD").unwrap_or_default();
     let leaving = format!("checkout: moving from {branch} to ");
-    let mut out: Vec<String> = Vec::new();
-    for (i, (_, subject)) in entries.iter().enumerate() {
+    let mut out = Vec::new();
+    for (i, (_, at, subject)) in entries.iter().enumerate() {
         if subject.starts_with(&leaving)
-            && let Some((before, _)) = entries.get(i + 1)
-            && !out.iter().any(|c| c == before)
+            && let Some((before, ..)) = entries.get(i + 1)
         {
-            out.push((*before).to_owned());
+            out.push((before.clone(), *at));
         }
     }
     out
