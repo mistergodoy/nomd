@@ -218,25 +218,29 @@ enum Command {
     /// link suggested.
     Update(UpdateArgs),
     /// Add or remove an item's tags: `nomd tag 3 --add busca --remove decisao`.
+    // At least one of the two (#379), here and in `file`: without them the
+    // answer was `#N: nothing changed`, as if the item were already so.
+    #[command(group(clap::ArgGroup::new("change").required(true).multiple(true)))]
     Tag {
         id: i64,
         /// Topic to add (repeatable).
-        #[arg(long = "add")]
+        #[arg(long = "add", group = "change")]
         add: Vec<String>,
         /// Tag to remove (repeatable), applied before --add.
-        #[arg(long = "remove")]
+        #[arg(long = "remove", group = "change")]
         remove: Vec<String>,
     },
     /// Add or remove an item's file references:
     /// `nomd file 3 --add src/retry.rs --remove docs/DESIGN.md`.
+    #[command(group(clap::ArgGroup::new("change").required(true).multiple(true)))]
     File {
         id: i64,
         /// Repository-relative path to add (repeatable).
-        #[arg(long = "add")]
+        #[arg(long = "add", group = "change")]
         add: Vec<String>,
         /// Reference to remove (repeatable), as `show` lists it; applied
         /// before --add.
-        #[arg(long = "remove")]
+        #[arg(long = "remove", group = "change")]
         remove: Vec<String>,
     },
     /// Set, change or clear an item's due date, or mark a recurring one
@@ -897,28 +901,11 @@ fn update(store: &mut Store, a: UpdateArgs) -> Result<()> {
         remove_tags: a.remove_tags,
         add_tags: a.add_tags,
     };
-    if nothing_given(&patch) {
+    if patch.is_empty() {
         bail!("give what changes: `nomd update --help` lists the options");
     }
     outln!("{}", mcp::update(store, a.id, patch, Via::Cli)?);
     Ok(())
-}
-
-/// No field, tag, reference or review in `patch`.
-fn nothing_given(p: &ItemPatch) -> bool {
-    p.kind.is_none()
-        && p.title.is_none()
-        && p.body.is_none()
-        && p.priority.is_none()
-        && p.parent_id.is_none()
-        && p.permanent.is_none()
-        && p.due.is_none()
-        && p.every.is_none()
-        && !p.reviewed
-        && p.remove_refs.is_empty()
-        && p.add_refs.is_empty()
-        && p.remove_tags.is_empty()
-        && p.add_tags.is_empty()
 }
 
 /// The text of a file given for a body (`--body-file`): UTF-8, or UTF-16

@@ -226,6 +226,27 @@ pub struct ItemPatch {
     pub add_tags: Vec<String>,
 }
 
+impl ItemPatch {
+    /// No field, reference, tag or review asked for. The interfaces refuse
+    /// it rather than answer `nothing changed`, which reads as "the item is
+    /// already so" (#379): the option forgotten or misnamed.
+    pub fn is_empty(&self) -> bool {
+        self.kind.is_none()
+            && self.title.is_none()
+            && self.body.is_none()
+            && self.priority.is_none()
+            && self.parent_id.is_none()
+            && self.permanent.is_none()
+            && self.due.is_none()
+            && self.every.is_none()
+            && !self.reviewed
+            && self.remove_refs.is_empty()
+            && self.add_refs.is_empty()
+            && self.remove_tags.is_empty()
+            && self.add_tags.is_empty()
+    }
+}
+
 /// Filter for [`crate::Store::list_items`]. Empty `statuses` means "not closed".
 #[derive(Debug, Clone, Default)]
 pub struct ItemFilter {

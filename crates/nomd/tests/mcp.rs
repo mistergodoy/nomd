@@ -770,6 +770,41 @@ fn update_item_reviewed_writes_the_other_fields_with_it() {
     c.close();
 }
 
+/// #379: an update_item with no field to change is refused, naming the
+/// fields, instead of answering `nothing changed` as if the item were
+/// already so: the call that sends the status here, or only a field
+/// misnamed. An item that does not exist is still not found.
+#[test]
+fn update_item_with_nothing_to_change_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    drop(Store::open(&db, Actor::default()).unwrap());
+    let mut c = Client::spawn(&db);
+    c.initialize();
+    c.ok("create_item", json!({"title": "Renew the certificate"}));
+
+    for args in [
+        json!({"id": 1}),
+        json!({"id": 1, "status": "done"}),
+        json!({"id": 1, "tags": ["net"], "add_tags": []}),
+        json!({"id": 999}),
+    ] {
+        let err = c.refused("update_item", args.clone());
+        assert!(
+            err.starts_with("nothing to change: give title, body,") && err.contains("set_status"),
+            "{args}: {err}"
+        );
+    }
+    let err = c.refused("update_item", json!({"id": 999, "priority": 1}));
+    assert!(err.contains("item 999 not found"), "{err}");
+    // A field already so is still an answer.
+    assert_eq!(
+        c.ok("update_item", json!({"id": 1, "priority": 2})),
+        "#1: nothing changed"
+    );
+    c.close();
+}
+
 /// #296: with no hooks, the session the server opens never gets
 /// `activity_at`. Opened more than a day ago and still calling, it is not
 /// ended by `verify --fix` (which every other conversation's SessionStart

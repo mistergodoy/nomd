@@ -604,6 +604,50 @@ fn tag_refused_keeps_the_tag_removed_before() {
     assert_eq!(ok(d, &db, &["tag", "1", "--remove", "net"]), "updated #1\n");
 }
 
+/// #379: a change that asks for nothing is refused, on an item that exists
+/// and on one that does not, instead of `#N: nothing changed` with code 0;
+/// and a change asked of an item that does not exist says so.
+#[test]
+fn a_change_with_nothing_to_change_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let d = dir.path();
+    ok(d, &db, &["init"]);
+    ok(d, &db, &["add", "Pilot"]);
+
+    for id in ["1", "999"] {
+        for (args, says) in [
+            (vec!["tag", id], "--add"),
+            (vec!["file", id], "--add"),
+            (vec!["update", id], "give what changes"),
+            (vec!["due", id], "give a date"),
+        ] {
+            let out = nomd(d, &db, &args);
+            assert!(!out.status.success(), "{args:?}");
+            assert!(out.stdout.is_empty(), "{args:?}");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.contains(says), "{args:?}: {err}");
+        }
+    }
+    for args in [
+        vec!["tag", "999", "--add", "x"],
+        vec!["file", "999", "--remove", "x"],
+        vec!["update", "999", "--kind", "bug"],
+        vec!["due", "999", "--clear"],
+        vec!["due", "999", "--reviewed"],
+    ] {
+        let out = nomd(d, &db, &args);
+        assert!(!out.status.success(), "{args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("item 999 not found"), "{args:?}: {err}");
+    }
+    // What is already so stays an answer, not an error.
+    assert_eq!(
+        ok(d, &db, &["due", "1", "--clear"]),
+        "#1: nothing changed\n"
+    );
+}
+
 /// Serves one HTTP response with `body` on a local port.
 fn serve_once(body: String) -> String {
     use std::io::{BufRead, BufReader, Read, Write};

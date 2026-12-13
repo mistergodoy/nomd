@@ -477,6 +477,12 @@ pub fn update(s: &mut Store, id: i64, patch: ItemPatch, via: Via) -> nomd_core::
     Ok(format!("{head}\n{note}").trim_end().to_owned())
 }
 
+/// The refusal of an update_item with no field to change (#379), naming
+/// the ones it takes: the CLI's `nomd update` refuses the same call.
+const NOTHING_TO_CHANGE: &str = "nothing to change: give title, body, kind, priority, \
+    parent_id or clear_parent, permanent, add_tags, remove_tags, add_files, remove_files, \
+    due, every or reviewed (the status changes by set_status)";
+
 /// An optional text left empty is not given (#315): models fill optional
 /// fields with "", and the store reads an empty text as none. Checked
 /// before deciding what a status change carries, so that an empty
@@ -1008,6 +1014,12 @@ impl Nomd {
             remove_tags: p.remove_tags,
             add_tags: p.add_tags,
         };
+        // A call with nothing to change is a field forgotten or misnamed
+        // (`status`, `tags`), and `nothing changed` would read as the item
+        // already being so (#379).
+        if patch.is_empty() {
+            return Err(NOTHING_TO_CHANGE.into());
+        }
         self.with(true, |s| update(s, p.id, patch, Via::Mcp))
     }
 
