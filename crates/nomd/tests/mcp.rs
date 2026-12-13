@@ -622,6 +622,74 @@ fn ids_sent_as_text_are_accepted() {
     c.close();
 }
 
+/// #296: with no hooks, the session the server opens never gets
+/// `activity_at`. Opened more than a day ago and still calling, it is not
+/// ended by `verify --fix` (which every other conversation's SessionStart
+/// runs), and keeps what it holds.
+#[test]
+fn a_session_without_hooks_is_alive_while_it_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    drop(Store::open(&db, Actor::default()).unwrap());
+    let mut c = Client::spawn(&db);
+    c.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "nomd-test", "version": "0"}
+        }),
+    );
+    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    c.ok("create_item", json!({"title": "held"}));
+    c.ok("start", json!({"id": 1}));
+    let s = Store::open(&db, Actor::default()).unwrap();
+    s.connection()
+        .execute(
+            "UPDATE sessions
+                SET started_at = strftime('%Y-%m-%dT%H:%M:%SZ','now','-30 hours')",
+            [],
+        )
+        .unwrap();
+    let verify = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_nomd"))
+            .args(["verify", "--fix"])
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env("NOMD_DB", &db)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let report = verify();
+    assert!(!report.contains("never ended"), "{report}");
+    let session = |s: &Store| -> (Option<String>, Option<String>) {
+        s.connection()
+            .query_row(
+                "SELECT s.ended_at, i.claimed_by FROM sessions s, items i WHERE i.id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+    };
+    assert_eq!(session(&s), (None, Some("session-1".into())));
+    // The same session goes on.
+    c.ok("claim", json!({"id": 1}));
+    c.close();
+
+    // Quiet for a day, it ends.
+    s.connection()
+        .execute(
+            "UPDATE calls SET at = strftime('%Y-%m-%dT%H:%M:%SZ','now','-25 hours')",
+            [],
+        )
+        .unwrap();
+    let report = verify();
+    assert!(report.contains("quiet for a day"), "{report}");
+    let (ended, held) = session(&s);
+    assert!(ended.is_some() && held.is_none(), "{report}");
+}
+
 /// nomd's SessionStart hook in the worktree `dir`'s settings, as `init
 /// --hooks` writes it: exec form (#519).
 fn install_start_hook(dir: &Path) {

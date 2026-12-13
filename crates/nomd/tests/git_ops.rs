@@ -1754,14 +1754,15 @@ fn adding_moving_and_removing_worktrees() {
     assert!(report.contains("follows its branch"), "{report}");
     assert_eq!(ok(&moved, &["focus"]), "focus: imported\n");
 
-    // Removed: the session left open there ends (after its quiet minute).
+    // Removed: the session left open there ends (after its quiet minute:
+    // no hook and no call, #296).
     let db = d.join(".git").join("nomd").join("state.db");
     rusqlite::Connection::open(&db)
         .unwrap()
-        .execute(
+        .execute_batch(
             "UPDATE sessions SET activity_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-5 minutes')
-              WHERE ended_at IS NULL",
-            [],
+              WHERE ended_at IS NULL;
+             UPDATE calls SET at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-5 minutes');",
         )
         .unwrap();
     git(

@@ -429,11 +429,12 @@ fn what_nomd_writes_in_a_sessions_name_is_not_its_work() {
     let dead = s.attach_session("claude-dead").unwrap().unwrap();
     s.claim(1, &session_holder(dead)).unwrap();
     s.connection()
-        .execute(
+        .execute_batch(&format!(
             "UPDATE sessions SET activity_at = strftime('%Y-%m-%dT%H:%M:%SZ','now','-2 days')
-              WHERE id = ?1",
-            [dead],
-        )
+              WHERE id = {dead};
+             UPDATE calls SET at = strftime('%Y-%m-%dT%H:%M:%SZ','now','-2 days')
+              WHERE session_id = {dead};"
+        ))
         .unwrap();
     drop(s);
 

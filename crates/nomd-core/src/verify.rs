@@ -11,13 +11,15 @@
 //! Checks: `integrity_check` (`quick_check` with `--quick`),
 //! `foreign_key_check`, `integrity-check` of both FTS tables, stale
 //! `search_*` columns, cycles in `blocks` and `parent_id`, items
-//! `in_progress` untouched for 14+ days, sessions never ended (no activity
-//! for more than a day, or their transcript deleted), claims of ended
-//! sessions, claims 3+ days old, the base branch gone from the repository
-//! (renamed, it is followed; #269), branches to resolve (`branch.rs`),
-//! branches written to after being resolved, worktrees gone (the focus of
-//! one that was moved follows it, by its branch; sessions left open in one
-//! that was removed are ended), tags that are not topics, and
+//! `in_progress` untouched for 14+ days, sessions never ended (no hook
+//! and no call for more than a day, or their transcript deleted: a client
+//! of the MCP server with no hooks shows it is alive only by its calls,
+//! #296), claims of ended sessions, claims 3+ days old, the base branch
+//! gone from the repository (renamed, it is followed; #269), branches to
+//! resolve (`branch.rs`), branches written to after being resolved,
+//! worktrees gone (the focus of one that was moved follows it, by its
+//! branch; sessions left open in one that was removed are ended), tags
+//! that are not topics, and
 //! keys, tokens or passwords stored before nomd refused them ([`crate::secrets`]):
 //! in what was written on purpose always, in the captured messages, injected
 //! texts and history only in the full run (`--fix` masks them; for the
@@ -35,10 +37,11 @@
 //! A session ends at `SessionEnd`, which does not run when the desktop app
 //! quits: the app stops the CLI at once. Deleting the session afterwards
 //! removes its transcript, so an open session that had a prompt, has been
-//! quiet for a minute and whose transcript file is gone (its folder still
-//! there) is ended without waiting the day. A run with
-//! `--no-session-persistence` never writes the file: if it outlasts that
-//! minute without a hook, it is ended too, and its next prompt reopens it.
+//! quiet (no hook, no call) for a minute and whose transcript file is
+//! gone (its folder still there) is ended without waiting the day. A run
+//! with `--no-session-persistence` never writes the file: if it outlasts
+//! that minute without a hook or a call, it is ended too, and its next
+//! prompt reopens it.
 //!
 //! With `fix`, only safe repairs are made: rebuilding the search index,
 //! ending those sessions (and releasing their claims), releasing claims of
@@ -109,6 +112,15 @@ fn ago(days: i64) -> String {
 fn minutes_ago(minutes: i64) -> String {
     format!("strftime('%Y-%m-%dT%H:%M:%SZ','now','-{minutes} minutes')")
 }
+
+/// When the session of a `sessions` row was last seen, in SQL: its last
+/// hook (`activity_at`, or its start before any) or its last call
+/// (`calls`, #499), whichever came later. A client of the MCP server with
+/// no hooks leaves only calls: by the hooks alone, its session was dead a
+/// day after it opened, however busy (#296).
+const SEEN: &str = "max(coalesce(activity_at, started_at),
+                        coalesce((SELECT max(c.at) FROM calls c
+                                   WHERE c.session_id = sessions.id), ''))";
 
 /// The transcript was there and is not: an absolute path (one written on
 /// another system, such as a Windows path read from WSL, is not judged)
@@ -336,7 +348,7 @@ impl Store {
             .prepare(&format!(
                 "SELECT id, worktree FROM sessions
                   WHERE ended_at IS NULL AND worktree IS NOT NULL
-                    AND coalesce(activity_at, started_at) < {}
+                    AND {SEEN} < {}
                     AND id IS NOT ?1 ORDER BY id",
                 minutes_ago(GONE_TRANSCRIPT_MINUTES)
             ))?
@@ -565,7 +577,7 @@ impl Store {
             .connection()
             .prepare(&format!(
                 "SELECT id FROM sessions
-                  WHERE ended_at IS NULL AND coalesce(activity_at, started_at) < {}
+                  WHERE ended_at IS NULL AND {SEEN} < {}
                     AND id IS NOT ?1 ORDER BY id",
                 ago(OPEN_SESSION_DAYS)
             ))?
@@ -596,8 +608,7 @@ impl Store {
             .prepare(&format!(
                 "SELECT id, transcript FROM sessions
                   WHERE ended_at IS NULL AND transcript IS NOT NULL AND last_prompt IS NOT NULL
-                    AND coalesce(activity_at, started_at) < {}
-                    AND coalesce(activity_at, started_at) >= {}
+                    AND {SEEN} < {} AND {SEEN} >= {}
                     AND id IS NOT ?1 ORDER BY id",
                 minutes_ago(GONE_TRANSCRIPT_MINUTES),
                 ago(OPEN_SESSION_DAYS)

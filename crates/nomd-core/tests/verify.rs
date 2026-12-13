@@ -1,3 +1,4 @@
+use nomd_core::session_log::{CallVia, NewCall};
 use nomd_core::verify::{Finding, Severity, VerifyOptions};
 use nomd_core::{Actor, Kept, Kind, NewItem, Status, Store};
 
@@ -180,6 +181,64 @@ fn stale_work_sessions_and_claims() {
     assert!(s.get_session(current).unwrap().unwrap().ended_at.is_none());
 }
 
+/// Logs a call of session `id` that started `ago` (SQL modifier, such as
+/// `-2 minutes`), as the MCP server does for each tool call.
+fn call(s: &mut Store, id: i64, ago: &str) {
+    let before = s.actor().session_id;
+    s.set_session(Some(id));
+    let mark = s.call_mark().unwrap();
+    s.log_call(&mark, &NewCall::new(CallVia::Mcp, "start"))
+        .unwrap();
+    s.set_session(before);
+    sql(
+        s,
+        &format!(
+            "UPDATE calls SET at = strftime('%Y-%m-%dT%H:%M:%SZ','now','{ago}')
+              WHERE id = (SELECT max(id) FROM calls)"
+        ),
+    );
+}
+
+/// #296: a client of the MCP server with no hooks never sets
+/// `activity_at`. Its session, opened a day and more ago, is alive while
+/// its calls come, and its claims stay; quiet for a day, it ends.
+#[test]
+fn a_session_without_hooks_is_seen_by_its_calls() {
+    let mut s = store();
+    let held = s.create_item(NewItem::new(Kind::Task, "held")).unwrap();
+    let busy = s.start_session(None).unwrap();
+    s.set_status(held, Status::InProgress, None).unwrap();
+    let idle = s.start_session(None).unwrap();
+    let never = s.start_session(None).unwrap();
+    s.set_session(None);
+    call(&mut s, busy, "-2 hours");
+    call(&mut s, busy, "-1 minutes");
+    call(&mut s, idle, "-25 hours");
+    sql(
+        &s,
+        &format!(
+            "UPDATE sessions SET started_at = strftime('%Y-%m-%dT%H:%M:%SZ','now','-30 hours')
+              WHERE id IN ({busy}, {idle}, {never})"
+        ),
+    );
+
+    let f = s.verify(None, CHECK).unwrap();
+    let sessions = find(&f, "sessions").unwrap();
+    assert!(
+        sessions.message.ends_with(&format!(": {idle}, {never}")),
+        "{sessions:?}"
+    );
+
+    s.verify(None, FIX).unwrap();
+    let ended = |id| s.get_session(id).unwrap().unwrap().ended_at.is_some();
+    assert!(!ended(busy), "a call a minute ago");
+    assert!(ended(idle) && ended(never));
+    assert_eq!(
+        s.get_item(held).unwrap().claimed_by,
+        Some(nomd_core::session_holder(busy))
+    );
+}
+
 #[test]
 fn sessions_whose_transcript_was_deleted_are_ended() {
     let tmp = tempfile::tempdir().unwrap();
@@ -193,6 +252,7 @@ fn sessions_whose_transcript_was_deleted_are_ended() {
     let no_prompt = s.start_session(Some("no-prompt")).unwrap();
     let no_folder = s.start_session(Some("no-folder")).unwrap();
     let relative = s.start_session(Some("relative")).unwrap();
+    let calling = s.start_session(Some("calling")).unwrap();
     let current = s.start_session(Some("current")).unwrap();
     let quiet = "strftime('%Y-%m-%dT%H:%M:%SZ','now','-10 minutes')";
     let now = "strftime('%Y-%m-%dT%H:%M:%SZ','now')";
@@ -203,6 +263,7 @@ fn sessions_whose_transcript_was_deleted_are_ended() {
         (no_prompt, path("no-prompt.jsonl"), "NULL", quiet),
         (no_folder, path("missing/x.jsonl"), "'x'", quiet),
         (relative, "projects/x.jsonl".to_string(), "'x'", quiet),
+        (calling, path("calling.jsonl"), "'x'", quiet),
         (current, path("current.jsonl"), "'x'", quiet),
     ] {
         sql(
@@ -213,6 +274,8 @@ fn sessions_whose_transcript_was_deleted_are_ended() {
             ),
         );
     }
+    // No hook for minutes, but a call now (#296).
+    call(&mut s, calling, "-10 seconds");
 
     let f = s.verify(None, CHECK).unwrap();
     let sessions = find(&f, "sessions").unwrap();
@@ -228,7 +291,9 @@ fn sessions_whose_transcript_was_deleted_are_ended() {
     s.verify(None, FIX).unwrap();
     let ended = |id| s.get_session(id).unwrap().unwrap().ended_at.is_some();
     assert!(ended(gone));
-    for id in [alive, fresh, no_prompt, no_folder, relative, current] {
+    for id in [
+        alive, fresh, no_prompt, no_folder, relative, calling, current,
+    ] {
         assert!(!ended(id), "session {id} is not judged dead");
     }
 }
