@@ -11,6 +11,9 @@
 //! Portuguese Snowball stemmer. Accents are stripped *before* stemming so
 //! that "configuração" and "configuracao" reach the same stem; the plural
 //! folding covers what Snowball misses (-ões/-ão, -ens/-em, English -s).
+//! A word is a run of letters, digits and combining marks: an accent
+//! written apart from its letter (decomposed, NFD) stays in the word, and
+//! stripping the accents drops it (#367).
 
 use std::sync::LazyLock;
 
@@ -24,8 +27,9 @@ use crate::Result;
 /// Version of the normalization below. Bump it whenever [`search_text`]
 /// changes, or what goes into the `search_*` columns: databases with
 /// another version are reindexed when opened. 4: the resolution joined the
-/// body in `search_body` (#288).
-pub const SEARCH_VERSION: i64 = 4;
+/// body in `search_body` (#288). 5: a decomposed accent no longer splits a
+/// word (#367).
+pub const SEARCH_VERSION: i64 = 5;
 
 static STEMMER: LazyLock<Stemmer> = LazyLock::new(|| Stemmer::create(Algorithm::Portuguese));
 
@@ -68,11 +72,22 @@ pub(crate) fn fold(word: &str) -> String {
         .collect()
 }
 
-/// Lowercased, accent-free words of `text`.
+/// Whether `c` belongs to a word: a letter, a digit or a combining mark
+/// (#367). Text that comes decomposed (NFD: the letter, then its accent
+/// as a mark of its own, as in file names from macOS and text copied from
+/// some PDFs) keeps the accent inside the word, where [`fold`] drops it;
+/// split there, "relevância" would be "releva" and "ncia", found by
+/// neither form of the word.
+fn word_char(c: char) -> bool {
+    c.is_alphanumeric() || is_combining_mark(c)
+}
+
+/// Lowercased, accent-free words of `text`. A run of marks alone folds to
+/// nothing and is no word.
 fn words(text: &str) -> impl Iterator<Item = String> + '_ {
-    text.split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
+    text.split(|c: char| !word_char(c))
         .map(fold)
+        .filter(|w| !w.is_empty())
 }
 
 /// Whether prose leaves out a folded word: [`STOPWORDS`] and
@@ -186,11 +201,14 @@ pub fn fts_query(input: &str) -> Option<String> {
             }
             continue;
         }
-        for raw in segment.split(|c: char| !(c.is_alphanumeric() || c == '*')) {
+        for raw in segment.split(|c: char| !(word_char(c) || c == '*')) {
             let prefix = raw.ends_with('*');
             let parts: Vec<&str> = raw.split('*').filter(|p| !p.is_empty()).collect();
             for (j, part) in parts.iter().enumerate() {
                 let folded = fold(part);
+                if folded.is_empty() {
+                    continue;
+                }
                 if prefix && j == parts.len() - 1 {
                     let s = stem(&folded);
                     optional.push(format!("\"{s}\"*"));
@@ -250,7 +268,7 @@ fn collect_terms(text: &str, max: usize, stopword: impl Fn(&str) -> bool) -> Vec
 /// sentence can start with any of them.
 pub fn name_terms(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for w in text.split(|c: char| !c.is_alphanumeric()) {
+    for w in text.split(|c: char| !word_char(c)) {
         let upper = w.chars().filter(|c| c.is_uppercase()).count();
         let letters = w.chars().any(char::is_alphabetic);
         let digits = w.chars().any(|c| c.is_ascii_digit());
@@ -421,6 +439,44 @@ mod tests {
         ] {
             same(a, b);
         }
+    }
+
+    /// #367: an accent written apart from its letter (NFD) stays in the
+    /// word, in the index, the query, the terms and the names; a mark on
+    /// its own is no word.
+    #[test]
+    fn decomposed_accents_do_not_split_words() {
+        use unicode_normalization::UnicodeNormalization;
+        for w in [
+            "migração",
+            "relevância",
+            "Configurações",
+            "índice",
+            "pendências do usuário",
+        ] {
+            let nfd: String = w.nfd().collect();
+            assert_ne!(nfd, w);
+            same(&nfd, w);
+            assert_eq!(fts_query(&nfd), fts_query(w), "{w}");
+            assert_eq!(
+                fts_query(&format!("\"{nfd}\"")),
+                fts_query(&format!("\"{w}\""))
+            );
+            assert_eq!(fts_query(&format!("{nfd}*")), fts_query(&format!("{w}*")));
+            assert_eq!(terms(&nfd, 10), terms(w, 10), "{w}");
+            assert_eq!(name_words(&nfd, 16), name_words(w, 16), "{w}");
+        }
+        let nfd: String = "MIGRAÇÃO do ÍNDICE".nfd().collect();
+        assert_eq!(name_terms(&nfd), name_terms("MIGRAÇÃO do ÍNDICE"));
+        assert_eq!(name_terms(&nfd), terms("migracao indice", 10));
+        // A mark with no letter before it.
+        assert_eq!(
+            search_text("banco \u{301} lento"),
+            search_text("banco lento")
+        );
+        assert_eq!(fts_query("\u{301} \u{303}*"), None);
+        assert!(terms("\u{301}", 10).is_empty());
+        assert!(name_terms("\u{301}\u{301}").is_empty());
     }
 
     #[test]

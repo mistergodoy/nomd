@@ -54,6 +54,62 @@ fn plural_singular_and_accents() {
     assert_eq!(ids(&s, "BANCOS"), vec![id[0]]);
 }
 
+/// The text decomposed (NFD): each accent a mark after its letter.
+fn nfd(s: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    s.nfd().collect()
+}
+
+/// #367: text written decomposed (pasted from a PDF, a file name from
+/// macOS) is found by the word typed on a keyboard, and the other way
+/// round, phrases and prefixes too.
+#[test]
+fn decomposed_text_and_queries_meet_the_composed() {
+    let (title, body) = (nfd("Migração do banco"), nfd("Juiz de relevância lento"));
+    let (s, id) = store_with(&[
+        (title.as_str(), Some(body.as_str())),
+        ("Relevância do juiz", None),
+    ]);
+    assert_eq!(ids(&s, "migração"), vec![id[0]]);
+    assert_eq!(ids(&s, "migracoes"), vec![id[0]]);
+    assert_eq!(ids(&s, "\"juiz de relevância\""), vec![id[0]]);
+    assert_eq!(ids(&s, "migraç*"), vec![id[0]]);
+    let mut both = ids(&s, "relevância");
+    both.sort();
+    assert_eq!(both, vec![id[0], id[1]]);
+    let mut both = ids(&s, &nfd("relevância"));
+    both.sort();
+    assert_eq!(both, vec![id[0], id[1]]);
+    assert_eq!(ids(&s, &nfd("\"relevância do juiz\"")), vec![id[1]]);
+    // The pieces the split used to leave are no words of it.
+    assert!(ids(&s, "ncia").is_empty());
+}
+
+/// #367: a database indexed when a decomposed accent split the word is
+/// reindexed when opened.
+#[test]
+fn decomposed_text_indexed_before_is_reindexed_on_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    {
+        let mut s = Store::open(&path, Actor::default()).unwrap();
+        s.create_item(NewItem::new(Kind::Bug, nfd("Migração lenta")))
+            .unwrap();
+    }
+    // As search version 4 left it: the word in pieces.
+    {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.execute_batch(
+            "UPDATE items SET search_title = 'migrac a o lent';
+             INSERT INTO items_fts(items_fts) VALUES ('rebuild');
+             UPDATE meta SET value = '4' WHERE key = 'search_version';",
+        )
+        .unwrap();
+    }
+    let s = Store::open(&path, Actor::default()).unwrap();
+    assert_eq!(ids(&s, "migração"), vec![1]);
+}
+
 #[test]
 fn stopwords_do_not_match_everything() {
     let (s, id) = store_with(&[
