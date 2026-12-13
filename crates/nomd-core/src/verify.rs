@@ -15,6 +15,7 @@
 //! and no call for more than a day, or their transcript deleted: a client
 //! of the MCP server with no hooks shows it is alive only by its calls,
 //! #296), claims of ended sessions, claims 3+ days old, the base branch
+//! registered as a branch with pending writes (#330), the base branch
 //! gone from the repository (renamed, it is followed; #269), branches to
 //! resolve (`branch.rs`), branches written to after being resolved,
 //! worktrees gone (the focus of one that was moved follows it, by its
@@ -45,8 +46,9 @@
 //!
 //! With `fix`, only safe repairs are made: rebuilding the search index,
 //! ending those sessions (and releasing their claims), releasing claims of
-//! ended sessions, making the branch the base was renamed to the base, and
-//! marking branches the repository shows as merged. The rest is reported.
+//! ended sessions, taking the base out of the branches, making the branch
+//! the base was renamed to the base, and marking branches the repository
+//! shows as merged. The rest is reported.
 //! The repairs are nomd's upkeep, signed by no session (#285): the session
 //! that runs them, at its start or by hand, did not work by them, and they
 //! are not in its draft nor make the Stop hook ask it for a handoff.
@@ -701,6 +703,27 @@ impl Store {
         }
 
         // ---- branches
+        // The base registered as a branch (#330), by a binary from before
+        // #269: no git needed to tell, nor to take it out. Before a rename
+        // of the base is followed, which would leave the row as a branch
+        // of the old name.
+        if let Some(base) = self.registered_base()? {
+            let fixed = opts.fix && self.unregister_base().is_ok();
+            push(
+                Severity::Info,
+                "branches",
+                format!(
+                    "the base branch {base} was registered as a branch with pending writes \
+                     (by a process opened before the base was set){}",
+                    if fixed {
+                        ": taken out, its writes are definitive"
+                    } else {
+                        "; nomd verify --fix takes it out"
+                    }
+                ),
+                fixed,
+            );
+        }
         if let Some(repo) = repo {
             // First the base (#269): a rename is followed here, so the
             // review below compares with the branch it became.

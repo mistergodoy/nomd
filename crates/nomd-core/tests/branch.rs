@@ -959,3 +959,81 @@ fn a_store_opened_before_the_base_changed_writes_on_the_new_one() {
         plan.restore
     );
 }
+
+/// #330: a store opened while no base was set (a database made with a
+/// detached HEAD and no origin/HEAD, then `nomd init` on main while the MCP
+/// server lived) does not register the base set since at its next write
+/// on it. A row of the base that an older binary left is never judged
+/// (merged into itself on every run, by a merge that is refused), and
+/// verify takes it out.
+#[test]
+fn the_base_is_never_a_branch_to_resolve() {
+    use nomd_core::verify::VerifyOptions;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = &tmp.path().join("repo");
+    std::fs::create_dir(repo).unwrap();
+    git(repo, &["init", "-q", "-b", "main"]);
+    git(repo, &["config", "user.name", "t"]);
+    git(repo, &["config", "user.email", "t@example.invalid"]);
+    commit(repo, "a");
+    let db = tmp.path().join("state.db");
+    let actor = Actor {
+        branch: Some("main".into()),
+        worktree: Some(repo.display().to_string()),
+        ..Actor::default()
+    };
+    let mut server = Store::open(&db, actor.clone()).unwrap();
+    assert_eq!(server.base_branch(), None);
+    let mut cli = Store::open(&db, actor).unwrap();
+    cli.set_base_branch("main").unwrap();
+    let item = task(&mut server, Kind::Task, "Written on main, the base now");
+    assert_eq!(server.base_branch(), Some("main"));
+    assert!(
+        server.list_branches().unwrap().is_empty(),
+        "main registered"
+    );
+
+    // What a binary from before #269 left: the base as an active branch,
+    // tracked from the first commit, and the base moving past it.
+    let first = nomd_core::git::head_commit(repo).unwrap();
+    cli.connection()
+        .execute(
+            "INSERT INTO branches(name, worktree, start_commit) VALUES ('main', ?1, ?2)",
+            [repo.display().to_string(), first],
+        )
+        .unwrap();
+    server.set_status(item, Status::InProgress, None).unwrap();
+    commit(repo, "b");
+    assert!(server.get_item(item).unwrap().pending_on.is_empty());
+    assert!(server.review_branches(repo).unwrap().is_empty(), "judged");
+    assert!(server.merge_branch("main").is_err());
+
+    let branches = |s: &mut Store, fix: bool| {
+        s.verify(Some(repo), VerifyOptions { full: true, fix })
+            .unwrap()
+            .into_iter()
+            .filter(|f| f.check == "branches")
+            .collect::<Vec<_>>()
+    };
+    let found = branches(&mut server, false);
+    assert!(
+        matches!(found.as_slice(), [f] if f.message.contains("base branch main was registered")
+            && !f.fixed),
+        "{found:?}"
+    );
+    let found = branches(&mut server, true);
+    assert!(matches!(found.as_slice(), [f] if f.fixed), "{found:?}");
+    assert!(server.list_branches().unwrap().is_empty());
+    assert_eq!(branches(&mut server, false), []);
+    let state: String = server
+        .connection()
+        .query_row(
+            "SELECT old_value || ' -> ' || new_value FROM events
+              WHERE target_type = 'branch' AND target_id = 'main' AND field = 'state'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "active -> base");
+}

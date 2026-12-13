@@ -90,6 +90,7 @@
 //! | branch gone and not contained in the base | **asks** (it may have been a squash merge, and reverting would undo work that landed) |
 //! | the base renamed (`git branch -M`) | the new name becomes the base, automatically |
 //! | the base gone, no rename known | **says so**; no branch is judged until `nomd branch base NAME` |
+//! | the base registered as a branch (#330) | taken out of `branches`, automatically; never judged |
 //!
 //! - `branches.start_commit` keeps the worktree's HEAD at the branch's first
 //!   write. "Contained in the base" only counts if the last known commit
@@ -146,7 +147,11 @@
 //!   and `nomd branch base NAME` sets it. While no base exists in the
 //!   repository, no branch is judged: there is nothing to compare with.
 //!   Each write reads the base under the lock, so a long-lived process
-//!   (the MCP server) sees the change at once.
+//!   (the MCP server) sees the change at once. Before that, one opened
+//!   while no base was set kept none, and at its next write on the base
+//!   set since registered it as a pending branch (#330): a row that merge
+//!   and discard refuse, and that verify takes out
+//!   (`Store::unregister_base`).
 //! - Commits git no longer has (#195): `gc --prune=now` after a branch was
 //!   deleted unmerged, or the whole history rewritten (`filter-branch`,
 //!   `filter-repo`). What cannot be read proves nothing: a deleted branch
@@ -797,6 +802,11 @@ fn savepoint(w: &Writer<'_>, f: impl FnOnce() -> Result<()>) -> Result<()> {
     }
 }
 
+/// The name and state of the row of `branches` that is the base (#330):
+/// none, as long as nothing registered it.
+const BASE_ROW: &str = "SELECT b.name, b.state FROM branches b
+                          JOIN meta m ON m.key = 'base_branch' AND m.value = b.name";
+
 fn resolve(w: &Writer<'_>, name: &str, state: &str) -> Result<()> {
     w.conn.execute(
         &format!("UPDATE branches SET state = ?1, resolved_at = {NOW} WHERE name = ?2"),
@@ -1015,6 +1025,49 @@ impl Store {
         })
     }
 
+    /// The base, when `branches` holds a row of it (#330). The base is
+    /// never pending, and [`Store::set_base_branch`] takes its row out, but
+    /// a process opened before any base was set, on a binary from before
+    /// #269 (which kept the base read at the open), registered the base as
+    /// a branch at its next write on it, and nothing took that row out:
+    /// merging or discarding it is refused, and the review judged the base
+    /// against itself on every run.
+    pub(crate) fn registered_base(&self) -> Result<Option<String>> {
+        Ok(self
+            .connection()
+            .query_row(BASE_ROW, [], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// Takes the base's row out of `branches` (#330, see
+    /// [`Store::registered_base`]), with a `branch`/`state` event to
+    /// `base`. What the base wrote was definitive all along
+    /// (`ITEM_COLUMNS` leaves it out by `meta`): nothing else changes.
+    pub(crate) fn unregister_base(&mut self) -> Result<()> {
+        self.write_with(false, |w| {
+            // Under the lock: another process may have taken it out.
+            let Some((name, state)) = w
+                .conn
+                .query_row(BASE_ROW, [], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .optional()?
+            else {
+                return Ok(());
+            };
+            w.conn
+                .execute("DELETE FROM branches WHERE name = ?1", [&name])?;
+            w.event(
+                "branch",
+                &name,
+                "update",
+                Some("state"),
+                Some(&state),
+                Some("base"),
+            )
+        })
+    }
+
     /// The commits the base is at in the repository in `dir`: the local
     /// branch, origin's, and the one it follows on a remote with another
     /// name (#193), those that exist. Empty without a base, or when none
@@ -1046,19 +1099,23 @@ impl Store {
     /// Looks at the repository in `dir` for each active branch. Nothing
     /// when the base is not in it (#269): with nothing to compare to, no
     /// branch can be told merged, and asking about each one gone would
-    /// lead to discarding work that landed. Verify says why.
+    /// lead to discarding work that landed. Verify says why. Never the
+    /// base (#330): a row of it is not a branch to resolve, and judged
+    /// against itself it would be merged on every run, by a merge that is
+    /// refused; verify takes the row out.
     pub fn review_branches(&self, dir: &Path) -> Result<Vec<(BranchInfo, Verdict)>> {
         let bases = self.base_commits(dir);
         if bases.is_empty() {
             return Ok(Vec::new());
         }
+        let base = self.base_branch();
         let mut out = Vec::new();
         // Read once, and only if some branch is gone.
         let mut renames: Option<Vec<git::Rename>> = None;
         for b in self
             .list_branches()?
             .into_iter()
-            .filter(|b| b.state == "active")
+            .filter(|b| b.state == "active" && Some(b.name.as_str()) != base)
         {
             let mut tip = git::commit_of(dir, &format!("refs/heads/{}", b.name));
             // Gone: what was seen under its name counts only from when
