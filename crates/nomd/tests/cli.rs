@@ -225,6 +225,8 @@ fn markdown_files_are_inventoried_archived_and_converted() {
     std::fs::write(d.join("README.md"), "# Project\n").unwrap();
     std::fs::write(d.join("CLAUDE.md"), "# Rules\n\n- Answer in Portuguese.\n").unwrap();
     std::fs::write(d.join("TODO.md"), "- [ ] Ship it\n").unwrap();
+    // Empty: archived as converted, nothing to read (#354).
+    std::fs::write(d.join("zz-empty.md"), "\n").unwrap();
     std::fs::create_dir_all(d.join(".claude/skills/x")).unwrap();
     std::fs::write(d.join(".claude/skills/x/SKILL.md"), "a skill\n").unwrap();
     ok(d, &db, &["init"]);
@@ -232,21 +234,29 @@ fn markdown_files_are_inventoried_archived_and_converted() {
     let plan = ok(d, &db, &["md", "scan"]);
     assert!(plan.contains("archive, to convert"), "{plan}");
     assert!(plan.contains("keep: Claude Code configuration"), "{plan}");
+    assert!(
+        plan.contains("archive, empty: nothing to convert"),
+        "{plan}"
+    );
     assert!(plan.contains("nothing moved yet"), "{plan}");
     assert!(d.join("CLAUDE.md").exists());
 
     // README too: the agent judges it by its content, not its name.
     let done = ok(d, &db, &["md", "scan", "--apply"]);
-    assert!(done.contains("moved 3 file(s)"), "{done}");
+    assert!(done.contains("moved 4 file(s)"), "{done}");
+    assert!(done.contains("3 to convert"), "{done}");
     assert!(!d.join("CLAUDE.md").exists() && !d.join("README.md").exists());
     assert!(d.join(".claude/skills/x/SKILL.md").exists());
     assert!(d.join("archive").is_dir());
     // Scanning again finds nothing new: the archive is skipped.
     assert!(ok(d, &db, &["md", "scan"]).contains("nothing to archive"));
 
-    // The start tells the agent.
+    // The start tells the agent, of the files to convert only.
     let start = ok(d, &db, &["context"]);
     assert!(start.contains("3 markdown file(s) archived"), "{start}");
+    assert!(!start.contains("zz-empty.md"), "{start}");
+    let empty = ok(d, &db, &["md", "read", "4"]);
+    assert!(empty.contains("md #4 zz-empty.md is empty"), "{empty}");
 
     // The skim and the category (#136): CLAUDE.md first, then by category.
     assert!(ok(d, &db, &["md", "read", "3", "--skim"]).contains("not counted as read"));

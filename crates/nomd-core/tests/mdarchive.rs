@@ -254,6 +254,98 @@ fn the_part_count_follows_the_split_when_a_part_is_read() {
     s.md_done(f.id, "the log, into a note", false).unwrap();
 }
 
+/// #354: a file with nothing to read (no bytes, blank lines alone, a byte
+/// order mark alone) has no part and is archived already converted, never
+/// a duplicate; one an older version left to convert reads as empty and
+/// closes. Put back, it stays at the next scan.
+#[test]
+fn an_empty_file_is_archived_as_converted_and_reads_as_empty() {
+    for blank in ["", "\n", " \n\n\t\n", "\u{a0}\r\n"] {
+        assert!(split_parts(blank, PART_CHARS).is_empty(), "{blank:?}");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    let empty = ["NOTES.md", "TODO.md", "bom.md", "docs/blank.md"];
+    write(root, "TODO.md", "");
+    write(root, "NOTES.md", "");
+    write(root, "docs/blank.md", " \n\n\t\n");
+    std::fs::write(root.join("bom.md"), b"\xef\xbb\xbf").unwrap();
+    write(root, "CLAUDE.md", "# Rules\n\n- Test first.\n");
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let archive = root.join(".git").join("nomd").join("archive");
+    let found = mdarchive::scan(&s, root, &[]).unwrap();
+    for p in empty {
+        let f = found.iter().find(|f| f.path == p).unwrap();
+        assert_eq!((&f.action, f.parts), (&Action::Empty, 0), "{p}");
+    }
+    let rows = mdarchive::archive(&mut s, root, &archive, &found).unwrap();
+    assert_eq!(rows.len(), 5);
+    let row = |s: &Store, p: &str| {
+        let rows = s.md_files(None).unwrap();
+        rows.into_iter().find(|r| r.path == p).unwrap()
+    };
+    for p in empty {
+        let r = row(&s, p);
+        assert_eq!(r.status, "converted", "{p}");
+        assert_eq!(r.note.as_deref(), Some(mdarchive::EMPTY_NOTE), "{p}");
+        assert!(r.duplicate_of.is_none() && r.done_at.is_some(), "{p}");
+        assert!(!root.join(p).exists(), "{p}");
+    }
+    let line = s.md_pending_line().unwrap().unwrap();
+    assert!(line.starts_with("1 markdown file(s)"), "{line}");
+    let todo = row(&s, "TODO.md");
+    let read = s.md_part(&archive, todo.id, 1).unwrap();
+    assert!(read.contains("TODO.md is empty"), "{read}");
+    assert!(!read.contains("md_done"), "already converted: {read}");
+
+    // As an older version left them: pending, with no part (the file of
+    // no bytes) or with one of blank lines.
+    let blank = row(&s, "docs/blank.md");
+    for (id, parts) in [(todo.id, 0), (blank.id, 1)] {
+        s.connection()
+            .execute(
+                "UPDATE md_files SET status = 'pending', note = NULL, done_at = NULL,
+                        parts = ?1 WHERE id = ?2",
+                [parts, id],
+            )
+            .unwrap();
+    }
+    let line = s.md_pending_line().unwrap().unwrap();
+    assert!(
+        line.contains(&format!("md #{} TODO.md (empty)", todo.id)),
+        "{line}"
+    );
+    let skim = s.md_skim(&archive, blank.id).unwrap();
+    assert!(
+        skim.contains("is empty") && skim.contains("md_done"),
+        "{skim}"
+    );
+    let err = s.md_done(blank.id, "empty", false).unwrap_err().to_string();
+    assert!(err.contains("not read"), "{err}");
+    for (id, part) in [(todo.id, 1), (blank.id, 2)] {
+        let read = s.md_part(&archive, id, part).unwrap();
+        assert!(
+            read.contains("is empty") && read.contains("md_done"),
+            "{read}"
+        );
+        s.md_done(id, mdarchive::EMPTY_NOTE, false).unwrap();
+        assert_eq!(s.md_file(id).unwrap().parts, 0);
+    }
+    assert!(s.md_pending_line().unwrap().unwrap().starts_with("1 "));
+
+    s.md_restore(root, &archive, todo.id, Some("wanted"))
+        .unwrap();
+    assert_eq!(std::fs::read(root.join("TODO.md")).unwrap(), b"");
+    let again = mdarchive::scan(&s, root, &[]).unwrap();
+    let f = again.iter().find(|f| f.path == "TODO.md").unwrap();
+    assert!(
+        matches!(&f.action, Action::Keep(why) if why.contains("put back")),
+        "{:?}",
+        f.action
+    );
+}
+
 fn git(dir: &Path, args: &[&str]) {
     let ok = Command::new("git")
         .args(args)

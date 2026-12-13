@@ -385,7 +385,9 @@ Each file is copied to `.git/nomd/archive/<first 12 of its SHA-256>/<its path>`,
 checked against its checksum there and recorded, and only then leaves the
 worktree: if any step fails, the file stays where it was and the archive
 stops there, naming it. A file with the same content as another is
-archived too, but the agent reads it only once. Claude Code stops loading them, so nothing comes twice. Tracked
+archived too, but the agent reads it only once; an empty one (nothing but
+blank lines, or nothing at all) is archived as already converted, since
+there is nothing in it to read. Claude Code stops loading them, so nothing comes twice. Tracked
 files now show as deleted in `git status`; the history still has them.
 
 **4. Open a new Claude Code session.** Its start says how many files wait.

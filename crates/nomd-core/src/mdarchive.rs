@@ -17,9 +17,11 @@
 //!    before with the same content, at the path it was put back to, and a
 //!    file that does not read as text whole ([`decode`]: CP1252, say), which
 //!    stays with the reason until saved as UTF-8 (#351). A README
-//!    goes too, and stays archived. Any other file whose content is
-//!    already in the inventory is a duplicate, a copy of a file put back
-//!    included.
+//!    goes too, and stays archived. A file with nothing but blank space in
+//!    it, or nothing at all (a `TODO.md` created and never filled), is
+//!    empty: there is nothing in it to read or convert (#354). Any other
+//!    file whose content is already in the inventory is a duplicate, a
+//!    copy of a file put back included.
 //! 2. **Archive** ([`archive`]): each file to convert is copied to
 //!    `<database dir>/archive/<first 12 of its SHA-256>/<its path>` (inside
 //!    `.git`, so out of the worktree and of what Claude Code loads), the
@@ -28,7 +30,9 @@
 //!    or stops the process, a file is in the worktree or recorded with its
 //!    copy, never in the archive alone, where nothing would find it; `nomd
 //!    verify` compares the rows with the archive. A duplicate is archived
-//!    as converted, pointing at the first copy.
+//!    as converted, pointing at the first copy, and an empty file as
+//!    converted too, with the note [`EMPTY_NOTE`]: a session is never told
+//!    to read a file with no part.
 //! 3. **Conversion, by the agent**: the start of the next session says
 //!    what is pending ([`Store::md_pending_line`]). The agent reads the
 //!    inventory first, then works in a fixed order (decision of the owner,
@@ -69,7 +73,9 @@
 //! past the size. A part starts at a heading when it is already well filled.
 //! Each part says the headings it falls under. Joined, the parts are the
 //! file, less the byte order mark an editor may put at its start: the
-//! copy in the archive keeps it, the text read from it does not. A file in
+//! copy in the archive keeps it, the text read from it does not. An empty
+//! file has no part: one an older version left to convert reads as empty,
+//! and closes with `md_done` (#354). A file in
 //! UTF-16 is archived as it is and read as text. One that does not read
 //! whole but was archived anyway, by a version before #351, is read with a
 //! warning first.
@@ -109,6 +115,18 @@ pub enum Action {
     Keep(String),
     /// Same content as another file: archived as converted.
     Duplicate(String),
+    /// Nothing but blank space, or nothing ([`is_empty_text`]): archived as
+    /// converted, with [`EMPTY_NOTE`] (#354).
+    Empty,
+}
+
+/// The note of an empty file, archived as converted (#354).
+pub const EMPTY_NOTE: &str = "empty: nothing to convert";
+
+/// Whether `text` has nothing to read: nothing but blank space, or
+/// nothing (#354). It has no part.
+pub fn is_empty_text(text: &str) -> bool {
+    text.trim().is_empty()
 }
 
 /// One markdown file of the worktree.
@@ -444,6 +462,10 @@ pub fn scan(store: &Store, root: &Path, exclude: &[String]) -> Result<Vec<Found>
             Action::Keep("--exclude".to_owned())
         } else if let Some(id) = put_back {
             Action::Keep(format!("put back before (md #{id})"))
+        } else if is_empty_text(&text) {
+            // Before the duplicates: every file of zero bytes has the same
+            // checksum, and "empty" says more than "same content as md #N".
+            Action::Empty
         } else if let Some(id) = known {
             Action::Duplicate(format!("md #{id}"))
         } else if let Some((first, _)) = seen.iter().find(|(_, s)| *s == sha) {
@@ -503,7 +525,7 @@ pub fn archive(
     for f in found {
         let duplicate_of = match &f.action {
             Action::Keep(_) => continue,
-            Action::Archive => None,
+            Action::Archive | Action::Empty => None,
             Action::Duplicate(of) => Some(match of.strip_prefix("md #") {
                 Some(id) => id.parse::<i64>().map_err(|_| Error::invalid(of.clone()))?,
                 None => written
@@ -538,16 +560,21 @@ pub fn archive(
 
 /// The row of `f`, archived at `rel`. Returns its id.
 fn insert_md(store: &Store, f: &Found, rel: &str, duplicate_of: Option<i64>) -> Result<i64> {
+    // Converted as it is archived: a duplicate, read in its first copy, and
+    // an empty file, with nothing to read (#354).
+    let converted: Option<String> = match duplicate_of {
+        Some(of) => Some(format!("same content as md #{of}")),
+        None => (f.action == Action::Empty).then(|| EMPTY_NOTE.to_owned()),
+    };
     let conn = store.connection();
     conn.execute(
         "INSERT INTO md_files(path, sha256, bytes, lines, parts, archive_path, status,
                               duplicate_of, done_at, session_id, note)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6,
-                 CASE WHEN ?7 IS NULL THEN 'pending' ELSE 'converted' END, ?7,
-                 CASE WHEN ?7 IS NULL THEN NULL
+                 CASE WHEN ?9 IS NULL THEN 'pending' ELSE 'converted' END, ?7,
+                 CASE WHEN ?9 IS NULL THEN NULL
                       ELSE strftime('%Y-%m-%dT%H:%M:%SZ','now') END,
-                 ?8,
-                 CASE WHEN ?7 IS NULL THEN NULL ELSE 'same content as md #' || ?7 END)",
+                 ?8, ?9)",
         params![
             f.path,
             f.sha256,
@@ -556,7 +583,8 @@ fn insert_md(store: &Store, f: &Found, rel: &str, duplicate_of: Option<i64>) -> 
             f.parts as i64,
             rel,
             duplicate_of,
-            store.actor().session_id
+            store.actor().session_id,
+            converted
         ],
     )?;
     Ok(conn.last_insert_rowid())
@@ -893,8 +921,12 @@ fn cut_block(b: &Block, max: usize) -> Vec<Block> {
 }
 
 /// `text` in parts of about `max` characters (see the module docs).
-/// Joined, the parts are `text`.
+/// Joined, the parts are `text`; an empty one ([`is_empty_text`]) has none
+/// (#354).
 pub fn split_parts(text: &str, max: usize) -> Vec<Part> {
+    if is_empty_text(text) {
+        return Vec::new();
+    }
     let mut all: Vec<Block> = Vec::new();
     for b in blocks(text) {
         if b.chars() > max {
@@ -1042,12 +1074,24 @@ impl Store {
     /// Part `part` (1-based) of archived file `id`, with a header saying
     /// where it is and what comes next, and a warning when its text is not
     /// the file whole ([`decode`]); the part counts as read. The copy must
-    /// still match its checksum.
+    /// still match its checksum. An empty file, which has no part, says so
+    /// whatever part is asked for (#354).
     pub fn md_part(&mut self, archive_root: &Path, id: i64, part: i64) -> Result<String> {
         let f = self.md_file(id)?;
         let Text { text, lost } = archived_text(archive_root, &f)?;
         let parts = split_parts(&text, PART_CHARS);
         let total = parts.len() as i64;
+        if parts.is_empty() {
+            // Archived by an older version, left to convert (#354): with no
+            // part counted, `md_done` closes it.
+            if f.parts != 0 || !f.parts_read.is_empty() {
+                self.connection().execute(
+                    "UPDATE md_files SET parts = 0, parts_read = '' WHERE id = ?1",
+                    [id],
+                )?;
+            }
+            return self.md_empty(&f);
+        }
         let Some(p) = usize::try_from(part - 1).ok().and_then(|k| parts.get(k)) else {
             return Err(Error::invalid(format!(
                 "md #{id} has {total} part(s); ask for 1 to {total}"
@@ -1098,14 +1142,7 @@ impl Store {
             .map(|k| k.to_string())
             .collect();
         if unread.is_empty() {
-            let pending = self.md_files(Some("pending"))?;
-            let next = queue(&pending)
-                .into_iter()
-                .find(|n| n.id != id)
-                .map_or_else(
-                    || " It is the last file to convert.".to_owned(),
-                    |n| format!(" Next in the order: md #{} {}.", n.id, n.path),
-                );
+            let next = self.md_next(id)?;
             out.push_str(&format!(
                 "\n(end of md #{id}: every part read. {FILE_DONE}{next})\n"
             ));
@@ -1118,12 +1155,47 @@ impl Store {
         Ok(out)
     }
 
+    /// What follows file `id` in the order of the conversion, for the
+    /// end of a file: the next pending file, or that none is left.
+    fn md_next(&self, id: i64) -> Result<String> {
+        let pending = self.md_files(Some("pending"))?;
+        Ok(queue(&pending)
+            .into_iter()
+            .find(|n| n.id != id)
+            .map_or_else(
+                || " It is the last file to convert.".to_owned(),
+                |n| format!(" Next in the order: md #{} {}.", n.id, n.path),
+            ))
+    }
+
+    /// What reading or skimming empty file `f` says (#354): nothing to
+    /// read and, left to convert by an older version, how to close it.
+    fn md_empty(&self, f: &MdFile) -> Result<String> {
+        let close = if f.status == "pending" {
+            format!(
+                " Close it with `md_done` and the note \"{EMPTY_NOTE}\".{}",
+                self.md_next(f.id)?
+            )
+        } else {
+            String::new()
+        };
+        Ok(format!(
+            "md #{} {} is empty (nothing but blank space): no part to read, nothing to \
+             convert.{close}\n",
+            f.id, f.path
+        ))
+    }
+
     /// A skim of archived file `id`, to classify it before converting
     /// (#136): its size, the outline of its headings and its opening.
-    /// Nothing counts as read.
+    /// Nothing counts as read. An empty file says so instead (#354): there
+    /// is nothing to classify.
     pub fn md_skim(&self, archive_root: &Path, id: i64) -> Result<String> {
         let f = self.md_file(id)?;
         let Text { text, lost } = archived_text(archive_root, &f)?;
+        if is_empty_text(&text) {
+            return self.md_empty(&f);
+        }
         let mut out = format!(
             "md #{id} {} (skim: {} lines, {} part(s){}):\n",
             f.path,
@@ -1312,14 +1384,11 @@ impl Store {
         let mut names: Vec<String> = q
             .iter()
             .take(LISTED)
-            .map(|f| {
-                format!(
-                    "md #{} {} ({} part{})",
-                    f.id,
-                    f.path,
-                    f.parts,
-                    if f.parts == 1 { "" } else { "s" }
-                )
+            .map(|f| match f.parts {
+                // Archived by an older version (#354).
+                0 => format!("md #{} {} (empty)", f.id, f.path),
+                1 => format!("md #{} {} (1 part)", f.id, f.path),
+                n => format!("md #{} {} ({n} parts)", f.id, f.path),
             })
             .collect();
         if q.len() > LISTED {

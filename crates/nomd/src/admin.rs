@@ -283,6 +283,7 @@ pub fn md_scan(
         let action = match &f.action {
             Action::Archive => "archive, to convert".to_owned(),
             Action::Duplicate(of) => format!("archive, duplicate of {of}"),
+            Action::Empty => "archive, empty: nothing to convert".to_owned(),
             Action::Keep(why) => format!("keep: {why}"),
         };
         println!(
