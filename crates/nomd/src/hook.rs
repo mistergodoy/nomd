@@ -38,9 +38,11 @@
 //!   only.
 //! - `pre-tool-use` (PreToolUse) on nomd's MCP tools: records which
 //!   conversation makes the call (`tool_calls`, by Claude Code's
-//!   `tool_use_id`): its session, and its subagent when one makes it. The
-//!   MCP server reads the call's id in its `_meta` and works in that
-//!   conversation. Its process outlives a `/clear`, after which Claude
+//!   `tool_use_id`): its session, its subagent when one makes it, and the
+//!   folder it is made from. The MCP server reads the call's id in its
+//!   `_meta` and works in that conversation, on the branch of that folder's
+//!   worktree, not of the one the server started in (#454). Its process
+//!   outlives a `/clear`, after which Claude
 //!   Code goes on in another session (#254); a subagent shares the session
 //!   and the MCP server with the agent that started it, not what it was
 //!   given or what it wrote (#146). Without git, like the one on shell
@@ -808,7 +810,7 @@ fn command_rules(
     else {
         return Ok(None);
     };
-    let mut store = open_without_git(cwd, db, session)?;
+    let (mut store, _) = open_without_git(cwd, db, session)?;
     if store.attach_session(session)?.is_none() {
         return Ok(None);
     }
@@ -823,8 +825,11 @@ fn command_rules(
 /// the subagent when one makes it (#146). The MCP server reads it back
 /// from the call's `_meta`: after a `/clear` its process goes on in
 /// another session than the one it started in, and only the call says
-/// which (#254). No output: the call goes on as Claude Code would let it.
-/// A session the hooks did not open records nothing.
+/// which (#254). Also the folder git is read in for it ([`locate`]): the
+/// server stays in the folder it started in, and what the call writes
+/// takes the branch of the worktree the conversation is in (#454). No
+/// output: the call goes on as Claude Code would let it. A session the
+/// hooks did not open records nothing.
 fn record_call(
     cwd: &Path,
     db: Option<PathBuf>,
@@ -838,9 +843,14 @@ fn record_call(
     else {
         return Ok(None);
     };
-    let mut store = open_without_git(cwd, db, session)?;
+    let (mut store, dir) = open_without_git(cwd, db, session)?;
     if store.attach_session(session)?.is_some() {
-        store.record_call(call, input.agent_id.as_deref(), input.agent_type.as_deref())?;
+        store.record_call(
+            call,
+            input.agent_id.as_deref(),
+            input.agent_type.as_deref(),
+            Some(&dir.to_string_lossy()),
+        )?;
     }
     Ok(None)
 }
@@ -848,12 +858,13 @@ fn record_call(
 /// The database for a hook of session `session` that runs before every
 /// tool call it matches (#202, #254): found from the `.git` entries,
 /// without starting git ([`locate`]); the actor has no branch, so it
-/// writes no events.
-fn open_without_git(cwd: &Path, db: Option<PathBuf>, session: &str) -> Result<Store> {
+/// writes no events. With the folder git would be read in.
+fn open_without_git(cwd: &Path, db: Option<PathBuf>, session: &str) -> Result<(Store, PathBuf)> {
     let place = locate(cwd, db, session, false)?;
     crate::guard_migration(&place.db, place.explicit)?;
-    Store::open(&place.db, Actor::default())
-        .with_context(|| format!("opening {}", place.db.display()))
+    let store = Store::open(&place.db, Actor::default())
+        .with_context(|| format!("opening {}", place.db.display()))?;
+    Ok((store, place.dir))
 }
 
 fn context_output(event: Event, text: &str) -> Option<String> {

@@ -1314,6 +1314,204 @@ fn a_session_in_another_worktree_is_asked_once() {
     assert!(!hook(d, "stop", "cc-a").contains("record_session"));
 }
 
+/// `nomd mcp` started by Claude Code in `dir` for session `session`,
+/// talked to over stdio the way Claude Code does.
+struct Mcp {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+    next_id: i64,
+}
+
+impl Mcp {
+    fn start(dir: &Path, session: &str) -> Self {
+        use std::process::Stdio;
+        let mut child = Command::new(env!("CARGO_BIN_EXE_nomd"))
+            .arg("mcp")
+            .env("CLAUDE_CODE_SESSION_ID", session)
+            .env("NOMD_KIND_JUDGE", "off")
+            .env("NOMD_JUDGE", "off")
+            .env("NOMD_RELEVANCE", "off")
+            .env_remove("NOMD_DB")
+            .current_dir(dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let mut mcp = Self {
+            stdin: child.stdin.take().unwrap(),
+            stdout: std::io::BufReader::new(child.stdout.take().unwrap()),
+            child,
+            next_id: 1,
+        };
+        mcp.request(
+            "initialize",
+            serde_json::json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "nomd-test", "version": "0"}
+            }),
+        );
+        mcp.send(serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        mcp
+    }
+
+    fn send(&mut self, msg: serde_json::Value) {
+        use std::io::Write;
+        writeln!(self.stdin, "{msg}").unwrap();
+        self.stdin.flush().unwrap();
+    }
+
+    fn request(&mut self, method: &str, params: serde_json::Value) -> serde_json::Value {
+        use std::io::BufRead;
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(
+            serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
+        );
+        loop {
+            let mut line = String::new();
+            assert!(
+                self.stdout.read_line(&mut line).unwrap() > 0,
+                "server closed"
+            );
+            let msg: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if msg["id"] == serde_json::json!(id) {
+                return msg;
+            }
+        }
+    }
+
+    /// Calls `tool`, with the call's id in `_meta` when Claude Code's
+    /// PreToolUse hook recorded it (`call`); the call must succeed.
+    fn call(&mut self, tool: &str, args: serde_json::Value, call: Option<&str>) -> String {
+        let mut params = serde_json::json!({"name": tool, "arguments": args});
+        if let Some(c) = call {
+            params["_meta"] = serde_json::json!({"claudecode/toolUseId": c});
+        }
+        let resp = self.request("tools/call", params);
+        let result = &resp["result"];
+        assert!(
+            result.is_object() && !result["isError"].as_bool().unwrap_or(false),
+            "{tool}: {resp}"
+        );
+        result["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    /// Calls `tool` from the folder `dir`, as Claude Code does: its
+    /// PreToolUse hook runs there first, with the call's id.
+    fn call_from(
+        &mut self,
+        dir: &Path,
+        session: &str,
+        call: &str,
+        tool: &str,
+        args: serde_json::Value,
+    ) -> String {
+        hook_with(
+            dir,
+            "pre-tool-use",
+            session,
+            serde_json::json!({"tool_name": format!("mcp__nomd__{tool}"),
+                               "tool_use_id": call, "tool_input": args.clone()}),
+        );
+        self.call(tool, args, Some(call))
+    }
+
+    fn close(mut self) {
+        drop(self.stdin);
+        let status = self.child.wait().unwrap();
+        assert!(status.success(), "nomd mcp exited with {status}");
+    }
+}
+
+/// The id `create_item` answered with (`created #N ...`).
+fn created(text: &str) -> String {
+    text.split('#')
+        .nth(1)
+        .and_then(|t| t.split(|c: char| !c.is_ascii_digit()).next())
+        .unwrap_or_else(|| panic!("no id in: {text}"))
+        .to_owned()
+}
+
+/// #454: the MCP server stays in the folder Claude Code started it in
+/// (the root, on main), while the session goes into another worktree.
+/// What a call writes from there takes that worktree's branch, as the CLI
+/// in the agent's shell does: it shows pending on it, and the branch's
+/// discard reverts it. `todo` goes by that worktree's focus. Without the
+/// hook's record of the call, the worktree the session's hooks last read
+/// HEAD in.
+#[test]
+fn mcp_writes_take_the_branch_of_the_worktree_the_call_comes_from() {
+    let tmp = repo();
+    let d = tmp.path();
+    hook(d, "session-start", "cc-a");
+    hook(d, "prompt", "cc-a");
+    let mut mcp = Mcp::start(d, "cc-a");
+    let wt = d.join(".claude").join("worktrees").join("feat");
+    git(
+        d,
+        &["worktree", "add", "-q", "-b", "feat", wt.to_str().unwrap()],
+    );
+
+    // Into the worktree in the same turn (EnterWorktree): no hook read
+    // HEAD there yet.
+    let there = created(&mcp.call_from(
+        &wt,
+        "cc-a",
+        "tu-1",
+        "create_item",
+        serde_json::json!({"title": "Retry the upload from the worktree"}),
+    ));
+    assert_eq!(pending(d, &there).as_deref(), Some("feat"));
+    // Back at the root: the base's, definitive.
+    let root = created(&mcp.call_from(
+        d,
+        "cc-a",
+        "tu-2",
+        "create_item",
+        serde_json::json!({"title": "Retry the download from the root"}),
+    ));
+    assert_eq!(pending(d, &root), None);
+
+    // Each worktree's focus.
+    assert_eq!(ok(&wt, &["focus", "imported"]), "focus: imported\n");
+    let todo = mcp.call_from(&wt, "cc-a", "tu-3", "todo", serde_json::json!({}));
+    assert!(todo.contains("focus: imported"), "{todo}");
+    let todo = mcp.call_from(d, "cc-a", "tu-4", "todo", serde_json::json!({}));
+    assert!(!todo.contains("focus:"), "{todo}");
+
+    // No record of the call (the PreToolUse hook not installed): where
+    // the session's hooks last read HEAD.
+    hook(&wt, "prompt", "cc-a");
+    let guessed = created(&mcp.call(
+        "create_item",
+        serde_json::json!({"title": "Retry the sync without the hook"}),
+        None,
+    ));
+    assert_eq!(pending(d, &guessed).as_deref(), Some("feat"));
+    mcp.close();
+
+    // The branch's discard reverts what was written from its worktree.
+    ok(d, &["branch", "discard", "feat", "--yes"]);
+    let status = |id: &str| {
+        ok(d, &["show", id, "--full"])
+            .lines()
+            .find_map(|l| l.strip_prefix("kind: task   status: ").map(str::to_owned))
+            .unwrap_or_default()
+    };
+    assert!(
+        status(&there).starts_with("discarded"),
+        "{}",
+        status(&there)
+    );
+    assert!(status(&root).starts_with("open"), "{}", status(&root));
+}
+
 /// #261: a session that goes into a repository nested in its project (a
 /// clone in vendor/, with no database of its own) keeps its database: no
 /// warning at every message, the project's commits make its Stop ask,
@@ -1376,6 +1574,17 @@ fn a_session_inside_a_nested_repository_keeps_its_database() {
         ),
         1
     );
+    // Made from the project's worktree (#454): what it writes takes the
+    // project's branch, not the nested repository's.
+    let call_dir: String = rusqlite::Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT dir FROM tool_calls WHERE tool_use_id = 'tu-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(Path::new(&call_dir), d);
 
     // A session that starts inside the nested repository: no database.
     let out = hook(&lib, "session-start", "cc-in");

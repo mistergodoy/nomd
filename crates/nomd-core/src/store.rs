@@ -90,6 +90,21 @@ pub struct Actor {
     pub worktree: Option<String>,
 }
 
+/// Where a nomd tool call comes from, as the PreToolUse hook recorded it
+/// ([`Store::call_origin`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallOrigin {
+    /// The session whose conversation made the call (#254).
+    pub session: i64,
+    /// Its subagent, if one made it; `None` for the main conversation
+    /// (#146).
+    pub agent: Option<String>,
+    /// The folder it was made from (#454): the event's `cwd`, or the
+    /// worktree whose database knows the session (#261). `None` when the
+    /// hook did not record it.
+    pub dir: Option<String>,
+}
+
 impl Actor {
     /// The claim holder this actor works as: its conversation's in a
     /// session ([`conversation_holder`]), `cli` without one.
@@ -251,37 +266,60 @@ impl Store {
 
     /// Records that the nomd tool call `tool_use_id` comes from the actor's
     /// session, made by its subagent `agent_id` or, with `None`, by its
-    /// main conversation (the PreToolUse hook, #146, #254). No-op without
-    /// a session.
+    /// main conversation (the PreToolUse hook, #146, #254), from the
+    /// folder `dir` (#454). No-op without a session.
     pub fn record_call(
         &mut self,
         tool_use_id: &str,
         agent_id: Option<&str>,
         agent_type: Option<&str>,
+        dir: Option<&str>,
     ) -> Result<()> {
         let Some(session) = self.actor.session_id else {
             return Ok(());
         };
         self.conn.execute(
-            "INSERT OR REPLACE INTO tool_calls(tool_use_id, session_id, agent_id, agent_type)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![tool_use_id, session, agent_id, agent_type],
+            "INSERT OR REPLACE INTO tool_calls(tool_use_id, session_id, agent_id, agent_type, dir)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![tool_use_id, session, agent_id, agent_type, dir],
         )?;
         Ok(())
     }
 
-    /// The conversation that made the tool call `tool_use_id`, as the
-    /// PreToolUse hook recorded it: its session, and its subagent (`None`
-    /// for the main conversation). `None` without a record (no hook).
-    pub fn call_origin(&self, tool_use_id: &str) -> Result<Option<(i64, Option<String>)>> {
+    /// The conversation that made the tool call `tool_use_id`, and where,
+    /// as the PreToolUse hook recorded it. `None` without a record (no
+    /// hook).
+    pub fn call_origin(&self, tool_use_id: &str) -> Result<Option<CallOrigin>> {
         Ok(self
             .conn
             .query_row(
-                "SELECT session_id, agent_id FROM tool_calls WHERE tool_use_id = ?1",
+                "SELECT session_id, agent_id, dir FROM tool_calls WHERE tool_use_id = ?1",
                 [tool_use_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| {
+                    Ok(CallOrigin {
+                        session: r.get(0)?,
+                        agent: r.get(1)?,
+                        dir: r.get(2)?,
+                    })
+                },
             )
             .optional()?)
+    }
+
+    /// The worktree the hooks of session `id` last read HEAD in
+    /// (`commit_worktree`, #261): where the session was at the last hook
+    /// that reads git (not the ones before each tool call). `None` before
+    /// any hook read HEAD.
+    pub fn hooks_worktree(&self, id: i64) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT commit_worktree FROM sessions WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten())
     }
 
     pub fn base_branch(&self) -> Option<&str> {
@@ -2845,16 +2883,7 @@ impl Store {
     /// the folder it started in while the session goes to another
     /// worktree. Before any hook read HEAD, the actor's worktree.
     fn handoff_head(&self, id: i64) -> Result<Option<String>> {
-        let hooks: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT commit_worktree FROM sessions WHERE id = ?1",
-                [id],
-                |r| r.get(0),
-            )
-            .optional()?
-            .flatten();
-        Ok(match hooks {
+        Ok(match self.hooks_worktree(id)? {
             Some(w) => crate::git::head_commit(Path::new(&w)),
             None => self.head(),
         })

@@ -22,8 +22,21 @@
 //! open session of its worktree opened by a hook, which may be another
 //! conversation's; without hooks, it starts its own. It does so on the
 //! first tool call, not on `initialize`, so a health check opens no
-//! session. Every event it writes carries that session, and the branch is
-//! read at each write, since it can change while the server runs.
+//! session. Every event it writes carries that session.
+//!
+//! Each call also works where its conversation is (#454): the server stays
+//! in the folder it started in, while the session goes into another
+//! worktree (`cd`, EnterWorktree) and a subagent may work in one of its
+//! own. The hook records the folder the call is made from, and git is read
+//! there: what the call writes takes that worktree's branch, as the CLI in
+//! the agent's shell does, so `nomd branch discard` reverts it with the
+//! rest of the branch's work; `todo` goes by that worktree's focus, and an
+//! archived markdown file goes back into it. Without the record, the
+//! worktree the session's hooks last read HEAD in (`commit_worktree`,
+//! #261), which lags a move made during the turn; without either, the
+//! server's folder. The branch is read again at each write, since it can
+//! change while the server runs; a read reads git only when the folder
+//! changed.
 //!
 //! A panic in a tool (a bug in nomd) answers that call with a tool error
 //! carrying the panic's message, instead of a call that never answers
@@ -32,7 +45,7 @@
 //! every call sets the session, subagent and branch again.
 
 use std::panic::AssertUnwindSafe;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
@@ -58,17 +71,37 @@ pub struct Nomd {
     state: Arc<Mutex<State>>,
     /// The guide, or a pointer to it when the SessionStart hook brings it.
     instructions: &'static str,
-    /// The worktree root: where an archived markdown file goes back, and
-    /// whose settings say which nomd hooks are installed.
+    /// The root of the worktree the server started in, whose settings say
+    /// which nomd hooks are installed; where an archived markdown file goes
+    /// back outside git.
     root: PathBuf,
 }
 
 struct State {
     store: Store,
+    /// The folder the server started in.
     cwd: PathBuf,
+    /// The folder the store's branch and worktree were last read from.
+    at: PathBuf,
     /// The conversation (session and subagent) the instructions were last
     /// recorded for.
     told: Option<(i64, Option<String>)>,
+}
+
+impl State {
+    /// Points the store's branch and worktree at the folder `dir`, where
+    /// the call works (#454). A write reads them again once per call: the
+    /// branch may have changed since (`fresh`, #61). A read only when the
+    /// folder changed: it goes by the worktree (its focus), which a folder
+    /// keeps.
+    fn go_to(&mut self, dir: &Path, write: bool, fresh: &mut bool) {
+        if self.at != dir || (write && !*fresh) {
+            let (branch, worktree) = crate::location_of(dir);
+            self.store.set_location(branch, worktree);
+            self.at = dir.to_owned();
+            *fresh = true;
+        }
+    }
 }
 
 type ToolResult = Result<String, String>;
@@ -94,6 +127,8 @@ impl Nomd {
         Self {
             state: Arc::new(Mutex::new(State {
                 store,
+                // The store's location was read in `cwd` when it opened.
+                at: cwd.clone(),
                 cwd,
                 told: None,
             })),
@@ -102,8 +137,9 @@ impl Nomd {
         }
     }
 
-    /// Runs `f` on the store. Writes first refresh the branch: it may have
-    /// changed since the server started.
+    /// Runs `f` on the store, in the conversation that makes the call and
+    /// on the branch of the worktree it makes it from (#454). Writes read
+    /// the branch again: it may have changed since the last call.
     fn with<T>(
         &self,
         write: bool,
@@ -115,40 +151,57 @@ impl Nomd {
             self.state.clear_poison();
             poisoned.into_inner()
         });
-        let State { store, cwd, told } = &mut *guard;
+        let state = &mut *guard;
+        let err = |e: nomd_core::Error| e.to_string();
         // A newer nomd may have migrated the database under this server
         // (#165): nothing is read or written in a schema it does not know.
-        store.check_version().map_err(|e| {
+        state.store.check_version().map_err(|e| {
             format!("{e}. This MCP server is an older nomd than the database: restart it (/mcp) after installing the new nomd")
         })?;
-        if write {
-            let (branch, worktree) = crate::location_of(cwd);
-            store.set_location(branch, worktree);
-        }
         // The conversation the call comes from, as nomd's PreToolUse hook
         // recorded it: its session (#254) and its subagent, if one made it
         // (#146). It holds after a /clear, when this process goes on in
         // another session and another conversation may have the newest.
         let origin = match CALL.try_with(Clone::clone).ok().flatten() {
-            Some(call) => store.call_origin(&call).map_err(|e| e.to_string())?,
+            Some(call) => state.store.call_origin(&call).map_err(err)?,
             None => None,
         };
-        let agent = match origin {
-            Some((session, agent)) => {
-                store.set_session(Some(session));
-                agent
+        let mut fresh = false;
+        let (agent, recorded) = match origin {
+            Some(o) => {
+                state.store.set_session(Some(o.session));
+                (o.agent, o.dir)
             }
             None => {
                 // Without the hook: Claude Code's session, while open.
-                // After a /clear it has ended, and ensure_session guesses.
+                // After a /clear it has ended, and ensure_session guesses
+                // from this server's worktree, where a new session opens.
+                let cwd = state.cwd.clone();
+                state.go_to(&cwd, write, &mut fresh);
                 if let Some(ext) = crate::claude_session() {
-                    store.join_open_session(&ext).map_err(|e| e.to_string())?;
+                    state.store.join_open_session(&ext).map_err(err)?;
                 }
-                store.ensure_session().map_err(|e| e.to_string())?;
-                None
+                state.store.ensure_session().map_err(err)?;
+                (None, None)
             }
         };
-        store.set_agent(agent);
+        state.store.set_agent(agent);
+        // Where the call works (#454): this server stays in the folder it
+        // started in, while the session goes to another worktree (`cd`,
+        // EnterWorktree) or a subagent works in its own. The folder the
+        // hook saw the call made from; without it, the worktree the
+        // session's hooks last read HEAD in (#261); without either, the
+        // server's own.
+        let dir = match (recorded, state.store.actor().session_id) {
+            (Some(d), _) => PathBuf::from(d),
+            (None, Some(id)) => match state.store.hooks_worktree(id).map_err(err)? {
+                Some(w) => PathBuf::from(w),
+                None => state.cwd.clone(),
+            },
+            (None, None) => state.cwd.clone(),
+        };
+        state.go_to(&dir, write, &mut fresh);
+        let State { store, told, .. } = state;
         // The instructions are in every conversation this server serves;
         // recorded once per conversation, at its first call (#103).
         let conv = store
@@ -156,7 +209,6 @@ impl Nomd {
             .session_id
             .map(|id| (id, store.actor().agent.clone()));
         if conv.is_some() && conv != *told {
-            let err = |e: nomd_core::Error| e.to_string();
             if !store.has_text("instructions").map_err(err)? {
                 store
                     .record_text(
@@ -170,7 +222,7 @@ impl Nomd {
             }
             *told = conv;
         }
-        f(store).map_err(|e| e.to_string())
+        f(store).map_err(err)
     }
 
     /// The decisions and notes the work on item `id` needs (#97), as
@@ -1126,6 +1178,9 @@ impl Nomd {
         let root = self.root.clone();
         self.with(true, |s| {
             if p.keep {
+                // Into the worktree the call comes from (#454), as the CLI
+                // puts it back into the one it runs in.
+                let root = s.actor().worktree.as_ref().map_or(root, PathBuf::from);
                 let dir = s.md_archive_dir()?;
                 let path = s.md_restore(&root, &dir, p.id, p.note.as_deref())?;
                 Ok(format!("md #{}: put back at {path}", p.id))

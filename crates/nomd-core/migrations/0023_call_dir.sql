@@ -1,0 +1,12 @@
+-- The folder each nomd tool call was made from (#454), as nomd's
+-- PreToolUse hook saw it: the event's `cwd`, which follows the session's
+-- `cd` and EnterWorktree (or a subagent's own worktree), or the worktree
+-- whose database knows the session when the call comes from a repository
+-- nested in the project (#261). The MCP server stays in the folder it
+-- started in: it reads the branch and the worktree of what the call
+-- writes here, so a session working in another worktree writes on that
+-- worktree's branch, as the CLI in its shell does. NULL: not recorded
+-- (the call's hook ran before this column); the server then reads git
+-- where the session's hooks last read HEAD (`sessions.commit_worktree`),
+-- or in its own folder.
+ALTER TABLE tool_calls ADD COLUMN dir TEXT;
