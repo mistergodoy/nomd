@@ -205,13 +205,14 @@ main` after an init on `master`), `nomd verify --fix` follows the rename;
 ## Install
 
 ```sh
-cargo install nomd
+cargo install --locked --git https://github.com/mistergodoy/nomd nomd
 ```
 
-or download a binary for Windows, Linux or macOS from the
-[releases](../../releases). The Linux ones (x86_64 and aarch64) are static
-(musl): they run on any distribution, whatever its glibc version. Requires git
-on the `PATH` for branch tracking.
+builds the latest commit on `main` with Rust 1.89 or newer (`--tag vX.Y.Z`
+builds a release instead). Or download a binary for Windows, Linux or macOS
+from the [releases](../../releases). The Linux ones (x86_64 and aarch64) are
+static (musl): they run on any distribution, whatever its glibc version.
+Requires git on the `PATH` for branch tracking.
 
 ### The relevance judge: Jev
 

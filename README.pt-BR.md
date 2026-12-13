@@ -204,10 +204,11 @@ branch base main` a troca à mão.
 ## Instalação
 
 ```sh
-cargo install nomd
+cargo install --locked --git https://github.com/mistergodoy/nomd nomd
 ```
 
-ou baixe um binário para Windows, Linux ou macOS nas
+compila o último commit da `main` com Rust 1.89 ou mais novo (`--tag vX.Y.Z`
+compila uma release). Ou baixe um binário para Windows, Linux ou macOS nas
 [releases](../../releases). Os de Linux (x86_64 e aarch64) são estáticos
 (musl): rodam em qualquer distribuição, seja qual for a versão da glibc.
 Precisa do git no `PATH` para acompanhar as branches.
