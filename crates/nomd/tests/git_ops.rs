@@ -1374,6 +1374,120 @@ fn a_session_inside_a_nested_repository_keeps_its_database() {
     );
 }
 
+/// #290: a repository never initialized, below a folder with a database
+/// of its own (`nomd init` run outside git, in a folder of projects): its
+/// commands ask for `nomd init` instead of writing in the folder's
+/// database, and a session that starts in it gets the warning of a
+/// missing database, not the folder's brief. A session that started in
+/// the folder and went into the repository keeps the folder's (#261).
+/// Its own `nomd init` makes its database in git.
+#[test]
+fn a_repository_without_a_database_does_not_use_one_above_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let outer = tmp.path();
+    ok(outer, &["init"]);
+    ok(outer, &["brief", "--set", "Brief of the folder above"]);
+    let outer_db = outer.join(".nomd").join("state.db");
+    assert!(outer_db.is_file());
+    let app = outer.join("app");
+    let src = app.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    git(&app, &["init", "-q", "-b", "main"]);
+    git(&app, &["config", "user.name", "t"]);
+    git(&app, &["config", "user.email", "t@example.invalid"]);
+    commit(&app, "a.txt");
+
+    for dir in [&app, &src] {
+        let out = run(dir, &["add", "Inside the repository"]);
+        assert!(!out.status.success(), "written above from {dir:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("nomd init"), "{err}");
+    }
+    let out = hook(&app, "session-start", "cc-app");
+    assert!(out.contains("no nomd database yet"), "{out}");
+    assert!(!out.contains("Brief of the folder above"), "{out}");
+    let out = hook(&src, "prompt", "cc-app");
+    assert!(out.contains("no nomd database yet"), "{out}");
+
+    // Nothing of the repository's in the folder's database.
+    assert!(!ok(outer, &["ls", "--all"]).contains("Inside the repository"));
+    let count = |db: &Path, sql: &str| -> i64 {
+        rusqlite::Connection::open(db)
+            .unwrap()
+            .query_row(sql, [], |r| r.get(0))
+            .unwrap()
+    };
+    let app_session = "SELECT count(*) FROM sessions WHERE external_id = 'cc-app'";
+    assert_eq!(count(&outer_db, app_session), 0);
+    assert!(!ok(outer, &["branch", "ls"]).contains("main"));
+
+    // The folder's session, gone into the repository, keeps its database.
+    hook(outer, "session-start", "cc-out");
+    let out = hook(&app, "prompt", "cc-out");
+    assert!(!out.contains("nomd init"), "{out}");
+
+    // Its own init is not refused for the folder's database.
+    ok(&app, &["init"]);
+    let app_db = app.join(".git").join("nomd").join("state.db");
+    assert!(app_db.is_file());
+    ok(&src, &["add", "Inside the repository"]);
+    assert!(ok(&app, &["ls"]).contains("Inside the repository"));
+    assert!(!ok(outer, &["ls", "--all"]).contains("Inside the repository"));
+}
+
+/// #194, #290: a database made before `git init` (`.nomd/state.db` at the
+/// root) is the repository's: found from a subfolder and from every
+/// worktree, inside the main one (`.claude/worktrees/`) or beside it, and
+/// `nomd init` in a worktree does not make a second one in git. A
+/// repository nested in it is not the project's (#196): a session that
+/// starts there has no database, one that went into it keeps the
+/// project's (#261).
+#[test]
+fn a_database_made_before_git_init_serves_every_worktree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path().join("proj");
+    std::fs::create_dir(&d).unwrap();
+    ok(&d, &["init"]);
+    ok(&d, &["add", "Before git"]);
+    git(&d, &["init", "-q", "-b", "main"]);
+    git(&d, &["config", "user.name", "t"]);
+    git(&d, &["config", "user.email", "t@example.invalid"]);
+    std::fs::write(d.join(".gitignore"), ".nomd/\n.claude/\n").unwrap();
+    commit(&d, "a.txt");
+    let sub = d.join("src");
+    std::fs::create_dir(&sub).unwrap();
+    assert!(ok(&sub, &["ls"]).contains("Before git"));
+
+    let inside = d.join(".claude").join("worktrees").join("w");
+    let beside = tmp.path().join("proj-feat");
+    for (wt, branch) in [(&inside, "w"), (&beside, "feat")] {
+        let path = wt.to_str().unwrap();
+        git(&d, &["worktree", "add", "-q", "-b", branch, path]);
+        assert!(ok(wt, &["ls"]).contains("Before git"), "from {wt:?}");
+        let out = run(wt, &["init"]);
+        assert!(!out.status.success(), "a second database from {wt:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("already has a database"), "{err}");
+    }
+    assert!(!d.join(".git").join("nomd").exists());
+
+    let lib = d.join("vendor").join("lib");
+    std::fs::create_dir_all(&lib).unwrap();
+    git(&lib, &["init", "-q", "-b", "main"]);
+    git(&lib, &["config", "user.name", "t"]);
+    git(&lib, &["config", "user.email", "t@example.invalid"]);
+    commit(&lib, "l.txt");
+    assert!(
+        !run(&lib, &["ls"]).status.success(),
+        "lib is not the project"
+    );
+    let out = hook(&lib, "session-start", "cc-lib");
+    assert!(out.contains("no nomd database yet"), "{out}");
+    hook(&d, "session-start", "cc-proj");
+    let out = hook(&lib, "prompt", "cc-proj");
+    assert!(!out.contains("nomd init"), "{out}");
+}
+
 /// #192: worktrees. One added finds the same database and writes on its
 /// branch; its focus (kept by its root, #167) follows it when it is moved,
 /// by its branch; a session left open in it ends once it is removed; a

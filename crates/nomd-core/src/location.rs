@@ -2,7 +2,10 @@
 //!
 //! Inside a git repository: `<git-common-dir>/nomd/state.db`, outside version
 //! control and shared by every worktree. Elsewhere: `.nomd/state.db` in the
-//! directory (or an ancestor).
+//! directory (or an ancestor). A repository keeps using a `.nomd` made
+//! before `git init` inside it (#194), but never the `.nomd` of a folder
+//! above it (#290): one never initialized asks for `nomd init` and its
+//! hooks warn, instead of writing in another project's memory ([`find`]).
 //!
 //! A submodule is a repository of its own, with its own history and
 //! branches (#196): inside it, the git common dir is
@@ -57,12 +60,14 @@ pub fn all_without_git(cwd: &Path) -> Vec<(PathBuf, PathBuf)> {
 /// What folder `dir` says about the database: `None` when it has no
 /// `.git` entry and no `.nomd` database; `Some(None)` when it is the root
 /// of a repository without a database (or with a `.git` file that cannot
-/// be read).
+/// be read). At the root of a repository with none in git, a `.nomd` made
+/// before `git init` is its database, as in [`find`] (#194).
 fn database_in(dir: &Path) -> Option<Option<PathBuf>> {
+    let local = || local_in(dir);
     let dot_git = dir.join(".git");
     if dot_git.is_dir() {
         let p = dot_git.join(GIT_SUBDIR).join(FILE_NAME);
-        return Some(p.is_file().then_some(p));
+        return Some(p.is_file().then_some(p).or_else(local));
     }
     if dot_git.is_file() {
         let common = std::fs::read_to_string(&dot_git).ok().and_then(|text| {
@@ -73,21 +78,46 @@ fn database_in(dir: &Path) -> Option<Option<PathBuf>> {
             })
         });
         let p = common.map(|c| c.join(GIT_SUBDIR).join(FILE_NAME));
-        return Some(p.filter(|p| p.is_file()));
+        return Some(p.filter(|p| p.is_file()).or_else(local));
     }
-    let local = dir.join(LOCAL_DIR).join(FILE_NAME);
-    local.is_file().then_some(Some(local))
+    local().map(Some)
 }
 
-/// Existing database for a command run in `cwd`, if any.
+/// `dir`'s `.nomd/state.db`, if it is there.
+fn local_in(dir: &Path) -> Option<PathBuf> {
+    let p = dir.join(LOCAL_DIR).join(FILE_NAME);
+    p.is_file().then_some(p)
+}
+
+/// Existing database for a command run in `cwd`, if any. Outside git:
+/// `.nomd/state.db` in `cwd` or its nearest ancestor that has one. In a
+/// repository: the one in its git common dir or, without it, a `.nomd`
+/// made before the folder became a repository (#194), looked for from
+/// `cwd` up to the root of its worktree, then at the root of the main
+/// worktree, which every worktree shares (#12). Never one above the
+/// repository (#290): a repository with no database of its own, below a
+/// folder that has one (the home, a folder of projects), would write in
+/// that folder's memory and get its context; it asks for `nomd init`.
 pub fn find(cwd: &Path) -> Option<PathBuf> {
-    if let Some(g) = git::info(cwd) {
-        let p = g.common_dir.join(GIT_SUBDIR).join(FILE_NAME);
-        if p.is_file() {
-            return Some(p);
-        }
+    let Some(g) = git::info(cwd) else {
+        return cwd.ancestors().find_map(local_in);
+    };
+    let p = g.common_dir.join(GIT_SUBDIR).join(FILE_NAME);
+    if p.is_file() {
+        return Some(p);
     }
+    // Canonical: on Windows `cwd` may come with a short 8.3 name (RUNNER~1
+    // on GitHub's runners) and git's toplevel with the long one (#210).
+    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
+    let top = canonical(&g.toplevel);
+    // The main worktree holds the common dir as `.git`; a submodule's is
+    // in the superproject's `.git/modules`, and its root is no worktree.
+    let main_root = g
+        .common_dir
+        .parent()
+        .filter(|_| g.common_dir.file_name() == Some(".git".as_ref()));
     cwd.ancestors()
-        .map(|d| d.join(LOCAL_DIR).join(FILE_NAME))
-        .find(|p| p.is_file())
+        .take_while(|d| canonical(d).starts_with(&top))
+        .find_map(local_in)
+        .or_else(|| main_root.and_then(local_in))
 }

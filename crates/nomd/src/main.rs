@@ -780,18 +780,12 @@ fn run(cli: Cli) -> Result<()> {
         // A database made before this folder became a git repository
         // (`.nomd/state.db`) is still the one every command finds: a second
         // one in the git directory would split the memory in two (#194).
+        // In a repository, `find` gives only one of its own, never the
+        // `.nomd` of a folder above it (#290).
         if !explicit
             && !path.is_file()
-            && let Some(repo) = git::info(&cwd)
+            && git::info(&cwd).is_some()
             && let Some(found) = location::find(&cwd)
-            // Canonical: on Windows the folder may come as a short 8.3
-            // name (RUNNER~1 on GitHub's runners) and git's toplevel as
-            // the long one.
-            && let (Ok(found_c), Ok(top_c)) = (
-                std::fs::canonicalize(&found),
-                std::fs::canonicalize(&repo.toplevel),
-            )
-            && found_c.starts_with(&top_c)
         {
             bail!(
                 "this project already has a database at {}, made before it was a git \
