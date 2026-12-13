@@ -436,6 +436,59 @@ mod flex {
             Some(OneOrMany::Many(v)) => v,
         })
     }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum RawChoice {
+        Full {
+            label: String,
+            #[serde(default, alias = "description", alias = "means")]
+            text: Option<String>,
+        },
+        Line(String),
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum RawChoices {
+        Many(Vec<RawChoice>),
+        /// The list sent as JSON text, as models sometimes send arrays.
+        Text(String),
+    }
+
+    fn choice(raw: RawChoice) -> nomd_core::Choice {
+        match raw {
+            RawChoice::Full { label, text } => nomd_core::Choice::new(
+                label.trim(),
+                text.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()),
+            ),
+            RawChoice::Line(line) => crate::choice_from_line(&line),
+        }
+    }
+
+    /// The alternatives for the owner (#554): objects with a label and a
+    /// text, or lines `label: text`; also the list as JSON text, or null.
+    pub fn choices<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<nomd_core::Choice>, D::Error> {
+        Ok(match Option::<RawChoices>::deserialize(d)? {
+            None => Vec::new(),
+            Some(RawChoices::Many(v)) => v.into_iter().map(choice).collect(),
+            Some(RawChoices::Text(t)) => match serde_json::from_str::<Vec<RawChoice>>(&t) {
+                Ok(v) => v.into_iter().map(choice).collect(),
+                Err(_) => vec![crate::choice_from_line(&t)],
+            },
+        })
+    }
+}
+
+/// One alternative for the owner (#554), as the schema shows it.
+#[derive(Deserialize, schemars::JsonSchema)]
+#[allow(dead_code)]
+pub struct ChoiceParam {
+    /// A short name, one line: what the owner picks.
+    label: String,
+    /// What it means or implies, one line.
+    #[serde(default)]
+    text: Option<String>,
 }
 
 /// What an item already said before a write: title, body and resolution,
@@ -508,6 +561,76 @@ fn search_limit(limit: Option<usize>) -> Result<usize, String> {
 /// `reason` does not send done down the wrong path.
 pub fn given(text: Option<String>) -> Option<String> {
     text.filter(|t| !t.trim().is_empty())
+}
+
+/// What `set_status` awaiting_owner says to do next (#554).
+pub const OWNER_NEXT: &str = "Show the owner the question and the alternatives (in Claude Code, \
+AskUserQuestion, with one option per alternative), then record the answer: set_status in_progress \
+(or open) with choice, the letter they picked, and answer for what they added; answer alone for \
+something else. They may also answer on nomd web, or with nomd answer.";
+
+/// The owner's answer from `choice` (a letter) and `answer` (their
+/// words), as set_status and `nomd answer` take them.
+pub fn owner_answer(
+    choice: Option<&str>,
+    answer: Option<String>,
+) -> nomd_core::Result<nomd_core::OwnerAnswer> {
+    match (choice, answer) {
+        (Some(c), more) => match nomd_core::Choice::index(c) {
+            Some(i) => Ok(nomd_core::OwnerAnswer::Choice(i, more)),
+            None => Err(nomd_core::Error::Invalid(format!(
+                "choice is the letter of an alternative (a, b, ...), not {c:?}"
+            ))),
+        },
+        (None, Some(text)) => Ok(nomd_core::OwnerAnswer::Other(text)),
+        (None, None) => Err(nomd_core::Error::Invalid(
+            "the owner's answer is a choice (a letter) or their words in answer".into(),
+        )),
+    }
+}
+
+/// What recording the owner's answer did, in one or two lines.
+pub fn answered_line(id: i64, given: &nomd_core::OwnerAnswer, r: &nomd_core::Answered) -> String {
+    let mut line = match given {
+        nomd_core::OwnerAnswer::Choice(i, _) => format!(
+            "#{id} -> {}: the owner chose {}",
+            r.status,
+            nomd_core::Choice::letter(*i)
+        ),
+        nomd_core::OwnerAnswer::Other(_) => format!(
+            "#{id} -> {}: the owner wants something else (in its body); make the proposal \
+             again with it",
+            r.status
+        ),
+    };
+    if !r.waiting.is_empty() {
+        let ids: Vec<String> = r.waiting.iter().map(|n| format!("#{n}")).collect();
+        line.push_str(&format!(
+            "\nwaiting on it: {} (they start once #{id} is done)",
+            ids.join(", ")
+        ));
+    }
+    line
+}
+
+/// Where work returned from review went (#553), asked to go `to`.
+pub fn returned_line(id: i64, to: Status, i: &nomd_core::Item) -> String {
+    match (&i.status, &i.claimed_by) {
+        (Status::InProgress, Some(h)) => {
+            format!("#{id} returned from review -> in_progress, claimed by {h}")
+        }
+        _ if to == Status::Open => {
+            format!(
+                "#{id} returned from review -> {}: in the to-do list",
+                i.status
+            )
+        }
+        _ => format!(
+            "#{id} returned from review -> {}: in the to-do list (the conversation that \
+             submitted it is over, or it waits on another item)",
+            i.status
+        ),
+    }
 }
 
 /// What closing a piece of work leaves to remember (#236): notes or why
@@ -614,22 +737,26 @@ pub struct UpdateItem {
 pub struct SetStatus {
     #[serde(alias = "item", alias = "item_id", deserialize_with = "flex::id")]
     id: i64,
-    /// One of: open, in_progress, blocked, done, discarded.
+    /// One of: open, in_progress, review, awaiting_owner, blocked, done,
+    /// discarded.
     status: String,
-    /// Required for blocked (and only for it): what the item waits on outside the
-    /// tracker, in one line. Blocking by another item is a `blocks` link instead.
+    /// One line. Required for blocked: what the item waits on outside the
+    /// tracker (blocking by another item is a `blocks` link instead). For
+    /// awaiting_owner: the question for the owner. Returning work from review
+    /// (in_progress or open): what the review found missing.
     #[serde(default)]
     reason: Option<String>,
-    /// Required for done on a task, bug or debt (and only with done): what
-    /// was done, fixed or implemented, with commits and files. Kept as the
-    /// item's resolution, which show prints under a `Done:` line.
+    /// Required for done and review on a task, bug or debt: what was done,
+    /// fixed or implemented, with commits and files. Kept as the item's
+    /// resolution, which show prints under a `Done:` line. Approving work in
+    /// review (done): what the review checked.
     #[serde(default)]
     summary: Option<String>,
-    /// With done on a task, bug or debt, this or no_notes is required: the
-    /// notes recorded from this work (create_item with kind note), each a
-    /// finding worth keeping once it closes (a measurement, how something
-    /// behaved, the cause of a defect, a reference, a limit met). They are
-    /// linked to it as related.
+    /// With done or review on a task, bug or debt, this or no_notes is
+    /// required: the notes recorded from this work (create_item with kind
+    /// note), each a finding worth keeping once it closes (a measurement, how
+    /// something behaved, the cause of a defect, a reference, a limit met).
+    /// They are linked to it as related.
     #[serde(
         default,
         alias = "note",
@@ -637,10 +764,26 @@ pub struct SetStatus {
         deserialize_with = "flex::ids"
     )]
     notes: Vec<i64>,
-    /// With done on a task, bug or debt, instead of notes: why nothing in
-    /// this work is worth keeping once it closes.
+    /// With done or review on a task, bug or debt, instead of notes: why
+    /// nothing in this work is worth keeping once it closes.
     #[serde(default)]
     no_notes: Option<String>,
+    /// Required for awaiting_owner: the alternatives the owner picks from, two
+    /// to eight, in order (shown as a, b, ...): each a short label and what it
+    /// means.
+    #[serde(default, deserialize_with = "flex::choices")]
+    #[schemars(with = "Vec<ChoiceParam>")]
+    choices: Vec<nomd_core::Choice>,
+    /// Recording the owner's answer to an item awaiting_owner, with status
+    /// in_progress (this conversation takes the work) or open (back to the
+    /// to-do list): the letter of the alternative they picked (a, b, ...).
+    #[serde(default)]
+    choice: Option<String>,
+    /// Recording the owner's answer, in their words: with choice, what they
+    /// added; alone, what they want instead of the alternatives (the proposal
+    /// is made again with it).
+    #[serde(default)]
+    answer: Option<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -648,6 +791,12 @@ pub struct Start {
     /// The item to start; default: the first of the to-do list.
     #[serde(default, deserialize_with = "flex::opt_id")]
     id: Option<i64>,
+    /// Take work in review to review it instead (the item given, or the first
+    /// in review that this conversation did not submit): approve it with
+    /// set_status done and a summary of what you checked, or return it with
+    /// set_status in_progress and what is missing in reason.
+    #[serde(default)]
+    review: bool,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -694,7 +843,8 @@ pub struct Todo {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct ListItems {
-    /// Filter by status (open, in_progress, blocked, done, discarded). Default: not closed.
+    /// Filter by status (open, in_progress, review, awaiting_owner, blocked, done,
+    /// discarded). Default: not closed.
     #[serde(default)]
     status: Vec<String>,
     /// Filter by kind (task, debt, decision, note, bug).
@@ -1043,51 +1193,114 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Move an item to open, in_progress, blocked (with reason), done (a task, bug or debt only from in_progress, with a summary of what was done and what it leaves to remember: the ids of the notes recorded from it in notes, or why there is nothing in no_notes) or discarded. in_progress on an item no one holds also claims it for this session, with what claim brings. Refused on an item another session holds: its status is that session's."
+        description = "Move an item to open, in_progress, blocked (with reason), done (a task, bug or debt only from in_progress, with a summary of what was done and what it leaves to remember: the ids of the notes recorded from it in notes, or why there is nothing in no_notes) or discarded. review: done, waiting for another conversation to approve it (required where the project turned review on), with what done takes. awaiting_owner: waits on a choice or go-ahead only the owner gives, the question in reason and the alternatives in choices; show them to the owner (in Claude Code, AskUserQuestion) and record the answer here with choice or answer. in_progress on an item no one holds also claims it for this session, with what claim brings. Refused on an item another session holds: its status is that session's."
     )]
     fn set_status(&self, Parameters(p): Parameters<SetStatus>) -> ToolResult {
         let status = parse::<Status>(&p.status)?;
         let (reason, summary) = (given(p.reason), given(p.summary));
         let no_notes = given(p.no_notes);
+        let (choice, answer) = (given(p.choice), given(p.answer));
         // Each option goes with one status, and a refusal names the one
-        // out of place (#315): the reason with blocked; the summary, notes
-        // and no_notes with done.
-        if reason.is_some() && status != Status::Blocked {
+        // out of place (#315): the reason with blocked, awaiting_owner or
+        // a return from review; the summary, notes and no_notes with done
+        // or review; the choices with awaiting_owner; the owner's answer
+        // when leaving it.
+        if reason.is_some()
+            && !matches!(
+                status,
+                Status::Blocked | Status::AwaitingOwner | Status::InProgress | Status::Open
+            )
+        {
             return Err(format!(
-                "reason is only accepted with status blocked, not {status}"
+                "reason is only accepted with status blocked or awaiting_owner (or in_progress \
+                 or open, returning work from review), not {status}"
             ));
+        }
+        if !p.choices.is_empty() && status != Status::AwaitingOwner {
+            return Err(format!(
+                "choices are only accepted with status awaiting_owner, not {status}"
+            ));
+        }
+        if (choice.is_some() || answer.is_some())
+            && !matches!(status, Status::InProgress | Status::Open)
+        {
+            return Err(format!(
+                "choice and answer record the owner's answer to an item awaiting_owner, with \
+                 status in_progress (this conversation takes the work) or open, not {status}"
+            ));
+        }
+        let closing = matches!(status, Status::Done | Status::Review);
+        if !closing && (summary.is_some() || !p.notes.is_empty() || no_notes.is_some()) {
+            return Err(
+                "summary, notes and no_notes are only accepted with status done or review".into(),
+            );
         }
         self.with(true, |s| {
             let before = s.get_item(p.id)?;
-            // Done says what was done (#215): required on work items.
             let mut note = String::new();
-            if status == Status::Done {
-                let kept = kept(p.notes.clone(), no_notes.clone())?;
-                s.finish_item(p.id, summary.as_deref(), kept.as_ref())?;
-                note = crate::similar::citation_note(
-                    p.id,
-                    &s.unlinked_citations(
+            let mut done = format!("#{} -> {status}", p.id);
+            match status {
+                Status::Done | Status::Review => {
+                    let kept = kept(p.notes.clone(), no_notes.clone())?;
+                    if status == Status::Done {
+                        // Done says what was done (#215): required on work.
+                        s.finish_item(p.id, summary.as_deref(), kept.as_ref())?;
+                        if before.status == Status::Review {
+                            done = format!("#{} -> done: approved", p.id);
+                        }
+                    } else {
+                        s.submit_review(p.id, summary.as_deref(), kept.as_ref())?;
+                        done = format!(
+                            "#{} -> review: another conversation approves it (start with \
+                             review; a reviewer subagent counts), or the owner",
+                            p.id
+                        );
+                    }
+                    note = crate::similar::citation_note(
                         p.id,
-                        summary.as_deref().unwrap_or(""),
-                        &before_text(&before),
-                    )?,
-                    &[],
-                    Via::Mcp,
-                );
-            } else if summary.is_some() || !p.notes.is_empty() || no_notes.is_some() {
-                return Err(nomd_core::Error::Invalid(
-                    "summary, notes and no_notes are only accepted with status done".into(),
-                ));
-            } else {
-                s.set_status(p.id, status, reason.as_deref())?;
+                        &s.unlinked_citations(
+                            p.id,
+                            summary.as_deref().unwrap_or(""),
+                            &before_text(&before),
+                        )?,
+                        &[],
+                        Via::Mcp,
+                    );
+                }
+                Status::AwaitingOwner => {
+                    s.ask_owner(p.id, reason.as_deref().unwrap_or(""), &p.choices)?;
+                    done = format!("#{} -> awaiting_owner\n{}", p.id, OWNER_NEXT);
+                }
+                _ if before.status == Status::AwaitingOwner
+                    && (choice.is_some() || answer.is_some()) =>
+                {
+                    let given = owner_answer(choice.as_deref(), answer.clone())?;
+                    let r = s.answer_owner(p.id, &given, "chat", status == Status::InProgress)?;
+                    done = answered_line(p.id, &given, &r);
+                }
+                _ if choice.is_some() || answer.is_some() => {
+                    return Err(nomd_core::Error::Invalid(format!(
+                        "#{} is {}: choice and answer record the owner's answer to an item \
+                         awaiting_owner",
+                        p.id, before.status
+                    )));
+                }
+                _ => {
+                    s.set_status(p.id, status, reason.as_deref())?;
+                    if before.status == Status::Review {
+                        done = returned_line(p.id, status, &s.get_item(p.id)?);
+                    }
+                }
             }
-            let done = format!("#{} -> {status}\n{note}", p.id)
-                .trim_end()
-                .to_owned();
+            let done = format!("{done}\n{note}").trim_end().to_owned();
             // Starting work on a free item claims it (the store does, #225),
             // with what a claim brings (#175): work need not go through
             // claim.
-            if status != Status::InProgress || before.claimed_by.is_some() || !before.kind.is_work()
+            if status != Status::InProgress
+                || before.claimed_by.is_some()
+                || !before.kind.is_work()
+                || before.status == Status::Review
+                || s.get_item(p.id)?.status != Status::InProgress
             {
                 return Ok(done);
             }
@@ -1099,10 +1312,13 @@ impl Nomd {
                 "MCP set_status",
                 nomd_core::context::HINT_DONE,
             );
+            let claimed = if done.contains(", claimed by ") {
+                done
+            } else {
+                format!("{done}, claimed by {holder}")
+            };
             Ok(Self::with_hint(
-                format!("{done}, claimed by {holder}\n{related}")
-                    .trim_end()
-                    .to_owned(),
+                format!("{claimed}\n{related}").trim_end().to_owned(),
                 hint,
             ))
         })
@@ -1123,9 +1339,12 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Start work: the item given, or the first of the to-do list (the next one). Claims it for this session and moves it to in_progress in one step, then shows it as show does (whole, or only what changed if this conversation already got it), with the decisions and notes related to it. Fails if another session holds it."
+        description = "Start work: the item given, or the first of the to-do list (the next one). Claims it for this session and moves it to in_progress in one step, then shows it as show does (whole, or only what changed if this conversation already got it), with the decisions and notes related to it. Fails if another session holds it. With review: takes work in review to review it instead (the item given, or the first that this conversation did not submit)."
     )]
     fn start(&self, Parameters(p): Parameters<Start>) -> ToolResult {
+        if p.review {
+            return self.start_review(p.id);
+        }
         self.with(true, |s| {
             let holder = Self::holder(s);
             let id = s.start_item(p.id, &holder)?;
@@ -1143,6 +1362,37 @@ impl Nomd {
                 format!("#{id} -> in_progress, claimed by {holder}\n\n{text}\n{related}")
                     .trim_end()
                     .to_owned(),
+                hint,
+            ))
+        })
+    }
+
+    /// `start` with review (#553): takes work in review for this
+    /// conversation to review, shown as `start` shows work.
+    fn start_review(&self, id: Option<i64>) -> ToolResult {
+        self.with(true, |s| {
+            let holder = Self::holder(s);
+            let id = s.start_review(id, &holder)?;
+            let mark = s.event_mark()?;
+            let text = s.show_text(id, render::History::from_flags(false, false), false)?;
+            let related = Self::related(s, id, "MCP start");
+            s.record_pull_seen(id, "MCP start", &text, mark)?;
+            let by = s
+                .review_submitter(id)?
+                .unwrap_or_else(|| "the owner".to_owned());
+            let hint = Self::hint(
+                s,
+                "hint-review",
+                "MCP start",
+                nomd_core::context::HINT_REVIEW,
+            );
+            Ok(Self::with_hint(
+                format!(
+                    "#{id} in review (submitted by {by}), taken by {holder} to review it\n\n\
+                     {text}\n{related}"
+                )
+                .trim_end()
+                .to_owned(),
                 hint,
             ))
         })
@@ -1186,7 +1436,7 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Start here: the project brief, the handoffs not taken over yet, then the to-do list: the items that can be started now (open, no open blocker, no open child; the items in progress are not in it), most urgent first. limit: only the next N of them; tags: only some topics' items (a worktree with a focus lists only its topics unless all_topics)."
+        description = "Start here: the project brief, the handoffs not taken over yet, the work in progress, awaiting review, waiting on the owner and waiting on something outside, then the to-do list: the items that can be started now (open, no open blocker, no open child), most urgent first. limit: only the next N of them; tags: only some topics' items (a worktree with a focus lists only its topics unless all_topics)."
     )]
     fn todo(&self, Parameters(p): Parameters<Todo>) -> ToolResult {
         // The instructions only point to the guide: the start brings it.
@@ -1250,6 +1500,11 @@ impl Nomd {
                 }
                 out.push('\n');
             }
+            // What is started or waits comes first, in the order the start
+            // shows it (#591).
+            out.push_str(&render::work_sections(
+                &s.work_sections(&p.tags, p.all_tags)?,
+            ));
             out.push_str("todo:\n");
             out.push_str(&render::todo_view(
                 &s.todo_view(&p.tags, p.all_tags, p.all_topics)?,

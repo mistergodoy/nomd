@@ -130,6 +130,11 @@ pub const CLI: &[Entry] = &[
                 "What waits on something outside, about one topic.",
                 "O que espera algo de fora, num assunto.",
             ),
+            ex(
+                "nomd ls -s awaiting_owner",
+                "What waits on the owner's answer.",
+                "O que espera a resposta do dono.",
+            ),
         ],
     },
     Entry {
@@ -138,8 +143,8 @@ pub const CLI: &[Entry] = &[
         examples: &[
             ex(
                 "nomd todo",
-                "Most urgent first (at the same priority bugs, then debts, then tasks), then oldest; a last line lists what waits on another item.",
-                "Mais urgente primeiro (na mesma prioridade, bugs, depois dívidas, depois tasks), depois mais antigo; uma última linha lista o que espera outro item.",
+                "What is in progress, in review, waiting on the owner and on something outside; then the to-do list, most urgent first (at the same priority bugs, then debts, then tasks), then oldest; a last line lists what waits on another item.",
+                "O que está em andamento, em revisão, esperando o dono e algo de fora; depois a lista A Fazer, mais urgente primeiro (na mesma prioridade, bugs, depois dívidas, depois tasks), depois mais antigo; uma última linha lista o que espera outro item.",
             ),
             ex(
                 "nomd todo 3",
@@ -291,6 +296,26 @@ pub const CLI: &[Entry] = &[
                 "Done with nothing to keep: say why.",
                 "Pronto sem nada a guardar: diga por quê.",
             ),
+            ex(
+                r#"nomd status 12 review --summary "Parser rewritten (abc1234)" --note 30"#,
+                "Done, for another conversation to approve: what done takes (required where review is on).",
+                "Pronto, para outra conversa aprovar: o mesmo que o done pede (obrigatório onde a revisão está ligada).",
+            ),
+            ex(
+                r#"nomd status 12 done --summary "Read the diff, ran the tests""#,
+                "Approves work in review: what the review checked.",
+                "Aprova o trabalho em revisão: o que a revisão conferiu.",
+            ),
+            ex(
+                r#"nomd status 12 in_progress --reason "no test for empty input""#,
+                "Returns work from review to whoever submitted it, with what is missing.",
+                "Devolve da revisão para quem enviou, com o que falta.",
+            ),
+            ex(
+                r#"nomd status 12 awaiting_owner --reason "Which storage?" --choice "SQLite: one file" --choice "Postgres: a server""#,
+                "Waits on the owner's choice: the question and the alternatives (nomd answer, the web page or the chat records it).",
+                "Espera a escolha do dono: a pergunta e as alternativas (nomd answer, a página web ou o chat registram).",
+            ),
         ],
     },
     Entry {
@@ -303,7 +328,67 @@ pub const CLI: &[Entry] = &[
                 "O próximo item da lista A Fazer que nenhuma outra sessão segura.",
             ),
             ex("nomd start 12", "Item 12.", "O item 12."),
+            ex(
+                "nomd start --review",
+                "Takes work in review that this conversation did not submit, to review it.",
+                "Pega trabalho em revisão que esta conversa não enviou, para revisar.",
+            ),
         ],
+    },
+    Entry {
+        name: "answer",
+        pt: "A resposta do dono a um item que espera por ele: a alternativa escolhida ou outra coisa; sem resposta, mostra o que espera o dono",
+        examples: &[
+            ex(
+                "nomd answer",
+                "Every item waiting on the owner, with its question and alternatives.",
+                "Todo item que espera o dono, com a pergunta e as alternativas.",
+            ),
+            ex(
+                r#"nomd answer 12 b --text "keep it simple""#,
+                "Picks b, with a word more: the item goes back to the to-do list.",
+                "Escolhe a b, com uma palavra a mais: o item volta para a lista A Fazer.",
+            ),
+            ex(
+                r#"nomd answer 12 --text "neither: use a file""#,
+                "Something else: the proposal is made again with it.",
+                "Outra coisa: a proposta é refeita com ela.",
+            ),
+        ],
+    },
+    Entry {
+        name: "review",
+        pt: "Revisão antes de done: os tipos que precisam dela neste projeto e o que está em revisão",
+        examples: &[ex(
+            "nomd review",
+            "Shows whether review is required, and for which kinds.",
+            "Mostra se a revisão é obrigatória, e para quais tipos.",
+        )],
+    },
+    Entry {
+        name: "review on",
+        pt: "Exige revisão antes de done (padrão: task, bug e dívida)",
+        examples: &[
+            ex(
+                "nomd review on",
+                "Tasks, bugs and debts are done only out of review.",
+                "Tasks, bugs e dívidas só ficam prontos saindo da revisão.",
+            ),
+            ex(
+                "nomd review on task bug",
+                "Only tasks and bugs.",
+                "Só tasks e bugs.",
+            ),
+        ],
+    },
+    Entry {
+        name: "review off",
+        pt: "Deixa de exigir revisão: o trabalho fica pronto saindo de em andamento",
+        examples: &[ex(
+            "nomd review off",
+            "Done from in progress again.",
+            "Pronto saindo de em andamento de novo.",
+        )],
     },
     Entry {
         name: "link",
@@ -843,7 +928,7 @@ pub const MCP: &[Entry] = &[
     },
     Entry {
         name: "set_status",
-        pt: "Move um item para open, in_progress, blocked (com motivo), done (com resumo e as notas tiradas dele, ou por que não há) ou discarded",
+        pt: "Move um item para open, in_progress, review (pronto, à espera de outra conversa aprovar), awaiting_owner (pergunta e alternativas para o dono), blocked (com motivo), done (com resumo e as notas tiradas dele, ou por que não há) ou discarded",
         examples: &[
             ex(
                 r#"{"id": 12, "status": "done", "summary": "Fixed the parser (abc1234, src/parse.rs)", "notes": [30]}"#,
@@ -859,6 +944,26 @@ pub const MCP: &[Entry] = &[
                 r#"{"id": 12, "status": "blocked", "reason": "the vendor's API key"}"#,
                 "Waiting on something outside; another item is a blocks link instead.",
                 "Esperando algo de fora; outro item é um link blocks.",
+            ),
+            ex(
+                r#"{"id": 12, "status": "review", "summary": "Parser rewritten (abc1234)", "notes": [30]}"#,
+                "Done, for another conversation to approve (required where review is on).",
+                "Pronto, para outra conversa aprovar (obrigatório onde a revisão está ligada).",
+            ),
+            ex(
+                r#"{"id": 12, "status": "in_progress", "reason": "no test for empty input"}"#,
+                "Returns work from review, with what is missing.",
+                "Devolve da revisão, com o que falta.",
+            ),
+            ex(
+                r#"{"id": 12, "status": "awaiting_owner", "reason": "Which storage?", "choices": [{"label": "SQLite", "text": "one file"}, {"label": "Postgres", "text": "a server"}]}"#,
+                "Waits on the owner's choice: show them the alternatives, then record the answer.",
+                "Espera a escolha do dono: mostre as alternativas, depois registre a resposta.",
+            ),
+            ex(
+                r#"{"id": 12, "status": "in_progress", "choice": "a", "answer": "keep it simple"}"#,
+                "Records the owner's choice and takes the work back.",
+                "Registra a escolha do dono e retoma o trabalho.",
             ),
         ],
     },
@@ -881,6 +986,11 @@ pub const MCP: &[Entry] = &[
                 "O próximo item da lista A Fazer, com claim e em andamento, mostrado inteiro.",
             ),
             ex(r#"{"id": 12}"#, "Item 12.", "O item 12."),
+            ex(
+                r#"{"review": true}"#,
+                "Work in review this conversation did not submit, to approve or return.",
+                "Trabalho em revisão que esta conversa não enviou, para aprovar ou devolver.",
+            ),
         ],
     },
     Entry {
@@ -894,7 +1004,7 @@ pub const MCP: &[Entry] = &[
     },
     Entry {
         name: "todo",
-        pt: "Comece aqui: o resumo do projeto, os handoffs pendentes e a lista A Fazer",
+        pt: "Comece aqui: o resumo do projeto, os handoffs pendentes, o que está em andamento, em revisão e esperando, e a lista A Fazer",
         examples: &[
             ex(
                 "{}",

@@ -847,7 +847,8 @@ fn status_reads_an_empty_option_as_not_given() {
     let out = nomd(d, &db, &[&done[..], &["--reason", "r"]].concat());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
-        err.contains("--reason is only accepted with blocked, not done"),
+        err.contains("--reason is only accepted with blocked or awaiting_owner")
+            && err.contains("not done"),
         "{err}"
     );
     ok(d, &db, &[&done[..], &["--reason", ""]].concat());
@@ -1549,4 +1550,96 @@ fn add_reads_the_body_from_a_file() {
     );
     let out = nomd(d, &db, &["add", "Both", "-b", "x", "--body-file", path]);
     assert!(!out.status.success());
+}
+
+/// #553, #554 from the command line (decision #591): review turned on
+/// for a kind refuses a direct done; the owner, at a terminal, approves
+/// work in review; a question for the owner takes its alternatives as
+/// `label: text`, `nomd todo` shows the sections before the list, and
+/// `nomd answer` records the choice.
+#[test]
+fn review_and_the_owners_answer_from_the_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let (d, db) = (dir.path(), dir.path().join("state.db"));
+    ok(d, &db, &["init"]);
+    ok(d, &db, &["add", "Write the parser"]); // #1
+    ok(d, &db, &["add", "Pick a storage"]); // #2
+    ok(d, &db, &["add", "Later"]); // #3
+    assert!(ok(d, &db, &["review"]).contains("review: off"));
+    let on = ok(d, &db, &["review", "on", "task"]);
+    assert!(on.contains("review: required for task"), "{on}");
+    let out = nomd(d, &db, &["review", "on", "note"]);
+    assert!(!out.status.success());
+
+    ok(d, &db, &["start", "1"]);
+    let done = [
+        "status",
+        "1",
+        "done",
+        "--summary",
+        "written",
+        "--no-notes",
+        "x",
+    ];
+    let out = nomd(d, &db, &done);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("set_status review"), "{err}");
+    let r = ok(
+        d,
+        &db,
+        &[
+            "status",
+            "1",
+            "review",
+            "--summary",
+            "written",
+            "--no-notes",
+            "x",
+        ],
+    );
+    assert!(r.contains("#1 -> review"), "{r}");
+    assert!(ok(d, &db, &["show", "1"]).contains("Submitted for review: written"));
+
+    ok(d, &db, &["start", "2"]);
+    let r = ok(
+        d,
+        &db,
+        &[
+            "status",
+            "2",
+            "awaiting_owner",
+            "--reason",
+            "Which storage?",
+            "--choice",
+            "SQLite: one file",
+            "--choice",
+            "Postgres",
+        ],
+    );
+    assert!(r.contains("#2 -> awaiting_owner"), "{r}");
+    let todo = ok(d, &db, &["todo"]);
+    let at = |w: &str| todo.find(w).unwrap_or_else(|| panic!("{w}: {todo}"));
+    assert!(
+        at("awaiting review:\n#1") < at("waiting on the owner:\n#2"),
+        "{todo}"
+    );
+    assert!(at("waiting on the owner:") < at("todo:\n#3"), "{todo}");
+    let asked = ok(d, &db, &["answer"]);
+    assert!(
+        asked.contains("Which storage?\n    a) SQLite: one file\n    b) Postgres\n"),
+        "{asked}"
+    );
+    let r = ok(d, &db, &["answer", "2", "a", "--text", "keep it small"]);
+    assert!(r.contains("#2 -> open: the owner chose a"), "{r}");
+    let shown = ok(d, &db, &["show", "2"]);
+    assert!(
+        shown.contains("cli) to: Which storage?\na) SQLite: one file\nkeep it small"),
+        "{shown}"
+    );
+
+    // The owner approves at a terminal (no session).
+    let r = ok(d, &db, &["status", "1", "done", "--summary", "read it"]);
+    assert!(r.contains("#1 -> done: approved"), "{r}");
+    assert!(ok(d, &db, &["show", "1"]).contains("Reviewed by the owner: read it"));
+    assert!(ok(d, &db, &["review", "off"]).contains("review: off"));
 }

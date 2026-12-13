@@ -1191,6 +1191,10 @@ found that is worth keeping (a measurement, how something behaved, the cause of 
 complement a note already on the subject, and pass their ids in `notes`, or say why there is none in `no_notes`. `blocked` needs a reason; one item waiting \
 on another is a `blocks` link, and work that waits does not start. Decisions and notes are \
 not claimed: open while they hold, discarded (then linked as superseded) when they no longer do.
+- What only the owner decides waits as `awaiting_owner`: the question in `reason`, two or \
+more `choices`; ask the owner (AskUserQuestion) and record the answer (`choice`, or their \
+words in `answer`). Where `nomd review` is on, work goes to `review`, and another conversation \
+approves or returns it (`start` with `review`).
 - Record decisions, bugs, debts and notes as items as soon as they come up, tagged with one to \
 three of the project's topics (`list_topics`). Standing instructions are rules (`create_rule`); `when` (words) or `when_command` (shell commands) bring one at the moment it matters.
 - Never write TODO.md, HANDOFF.md, NOTES.md, CLAUDE.md or similar files.

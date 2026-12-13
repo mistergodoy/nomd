@@ -459,10 +459,11 @@ fn full_agent_flow_over_stdio() {
         "(no matches)\n"
     );
     // The to-do list by topic (#167). #1, the parser's, is in progress
-    // (claimed above): already started, so not in the list (#233).
+    // (claimed above): already started, so in its section above the list,
+    // not in it (#233, #591).
     let todo = c.ok("todo", json!({"tags": ["parser"]}));
     assert!(
-        todo.starts_with("todo:\n(nothing)\n") && !todo.contains("Write the parser"),
+        todo.starts_with("in progress:\n#1 ") && todo.contains("\n\ntodo:\n(nothing)\n"),
         "{todo}"
     );
     assert!(
@@ -684,7 +685,8 @@ fn set_status_reads_an_empty_option_as_not_given() {
         json!({"id": 1, "status": "done", "summary": "Fixed", "no_notes": "x", "reason": "r"}),
     );
     assert!(
-        err.contains("reason is only accepted with status blocked, not done"),
+        err.contains("reason is only accepted with status blocked or awaiting_owner")
+            && err.contains("not done"),
         "{err}"
     );
     let err = c.refused(
@@ -2349,4 +2351,98 @@ fn a_show_cancelled_while_judged_leaves_the_item_not_given() {
         c.skipped
     );
     c.close();
+}
+
+/// #553, #554 over MCP (decision #591): with review required, done is
+/// refused and work goes to review; the conversation that submitted it
+/// does not review it, another one takes it with start and review and
+/// approves it. A question for the owner carries its alternatives; todo
+/// shows the sections in order; the owner's answer recorded in another
+/// conversation sends the work back to it, naming what waits.
+#[test]
+fn review_and_the_owners_answer_over_mcp() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let mut s = Store::open(&db, Actor::default()).unwrap();
+    for title in ["Write the parser", "Pick a storage", "Build on it"] {
+        s.create_item(nomd_core::NewItem::new(nomd_core::Kind::Task, title))
+            .unwrap();
+    }
+    s.link(2, nomd_core::LinkKind::Blocks, 3).unwrap();
+    s.set_review_kinds(&[nomd_core::Kind::Task]).unwrap();
+    let first = s.start_session(Some("cc-a")).unwrap();
+    s.start_session(Some("cc-b")).unwrap();
+    drop(s);
+
+    let mut a = Client::spawn_as(&db, Some("cc-a"));
+    a.initialize();
+    a.ok("start", json!({"id": 1}));
+    let err = a.refused(
+        "set_status",
+        json!({"id": 1, "status": "done", "summary": "Parser written", "no_notes": "x"}),
+    );
+    assert!(err.contains("set_status review"), "{err}");
+    let r = a.ok(
+        "set_status",
+        json!({"id": 1, "status": "review", "summary": "Parser written (abc1234)", "no_notes": "x"}),
+    );
+    assert!(r.contains("#1 -> review"), "{r}");
+    let err = a.refused("start", json!({"review": true}));
+    assert!(err.contains("nothing to review"), "{err}");
+
+    a.ok("start", json!({"id": 2}));
+    let err = a.refused(
+        "set_status",
+        json!({"id": 2, "status": "awaiting_owner", "reason": "Which storage?"}),
+    );
+    assert!(err.contains("at least two"), "{err}");
+    let err = a.refused(
+        "set_status",
+        json!({"id": 2, "status": "blocked", "reason": "x", "choices": ["a", "b"]}),
+    );
+    assert!(err.contains("choices are only accepted"), "{err}");
+    let r = a.ok(
+        "set_status",
+        json!({
+            "id": 2,
+            "status": "awaiting_owner",
+            "reason": "Which storage?",
+            "choices": [{"label": "SQLite", "text": "one file"}, "Postgres: a server"]
+        }),
+    );
+    assert!(r.contains("AskUserQuestion"), "{r}");
+    let todo = a.ok("todo", json!({}));
+    let at = |w: &str| todo.find(w).unwrap_or_else(|| panic!("{w}: {todo}"));
+    assert!(at("awaiting review:\n#1") < at("waiting on the owner:\n#2"));
+    assert!(at("waiting on the owner:") < at("todo:\n"));
+    assert!(todo.contains("(asks the owner: Which storage?)"), "{todo}");
+    let shown = a.ok("show", json!({"id": 2, "full": true}));
+    assert!(shown.contains("  b) Postgres: a server"), "{shown}");
+    a.close();
+
+    let mut b = Client::spawn_as(&db, Some("cc-b"));
+    b.initialize();
+    let r = b.ok("start", json!({"review": true}));
+    assert!(
+        r.contains(&format!("#1 in review (submitted by session-{first})")),
+        "{r}"
+    );
+    assert!(r.contains("To review it:"), "{r}");
+    let r = b.ok(
+        "set_status",
+        json!({"id": 1, "status": "done", "summary": "Read the diff, ran the tests"}),
+    );
+    assert!(r.contains("#1 -> done: approved"), "{r}");
+    let r = b.ok(
+        "set_status",
+        json!({"id": 2, "status": "in_progress", "choice": "b", "answer": "a small one"}),
+    );
+    assert!(r.contains("#2 -> in_progress: the owner chose b"), "{r}");
+    assert!(r.contains("waiting on it: #3"), "{r}");
+    let shown = b.ok("show", json!({"id": 2, "full": true}));
+    assert!(
+        shown.contains("b) Postgres: a server\na small one"),
+        "{shown}"
+    );
+    b.close();
 }

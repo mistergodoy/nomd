@@ -146,8 +146,10 @@ enum Command {
     },
     /// The to-do list: what can be started now (open, no open blocker, no open child).
     ///
-    /// Most urgent first (by priority; inside one, bugs, then debts, then
-    /// tasks), then oldest. `nomd todo 3` (or `-l 3`) lists only
+    /// First what is started or waits, a heading each: in progress,
+    /// awaiting review, waiting on the owner, waiting on something outside.
+    /// Then the list, most urgent first (by priority; inside one, bugs,
+    /// then debts, then tasks), then oldest. `nomd todo 3` (or `-l 3`) lists only
     /// the next 3, and a line says how many more there are; the line of
     /// what waits on another item always comes whole.
     ///
@@ -268,30 +270,71 @@ enum Command {
     Status {
         id: i64,
         status: Status,
-        /// Required for `blocked`: what the item is waiting on, in one line.
+        /// One line. Required for `blocked`: what the item is waiting on.
+        /// For `awaiting_owner`: the question for the owner. Returning work
+        /// from review (`in_progress` or `open`): what the review found
+        /// missing.
         #[arg(long)]
         reason: Option<String>,
-        /// With `done`: what was done, fixed or implemented (commits,
-        /// files), kept as the item's resolution. Required on a task, bug
-        /// or debt, which is done only from in_progress (`nomd start`).
+        /// With `done` or `review`: what was done, fixed or implemented
+        /// (commits, files), kept as the item's resolution. Required on a
+        /// task, bug or debt, which is done only from in_progress (`nomd
+        /// start`), or from review. Approving work in review: what the
+        /// review checked.
         #[arg(long)]
         summary: Option<String>,
-        /// With `done` on a task, bug or debt, this or --no-notes is
-        /// required: a note recorded from this work (`nomd add --kind
-        /// note`, or one already on the subject complemented with `nomd
-        /// update ID --append`), something worth keeping once it closes (a
-        /// measurement, how something behaved, the cause of a defect).
-        /// Repeatable; linked to it as related.
+        /// With `done` or `review` on a task, bug or debt, this or
+        /// --no-notes is required: a note recorded from this work (`nomd
+        /// add --kind note`, or one already on the subject complemented
+        /// with `nomd update ID --append`), something worth keeping once it
+        /// closes (a measurement, how something behaved, the cause of a
+        /// defect). Repeatable; linked to it as related.
         #[arg(long = "note")]
         notes: Vec<i64>,
-        /// With `done`, instead of --note: why nothing in this work is
-        /// worth keeping once it closes.
+        /// With `done` or `review`, instead of --note: why nothing in this
+        /// work is worth keeping once it closes.
         #[arg(long)]
         no_notes: Option<String>,
+        /// With `awaiting_owner`, repeated for each alternative the owner
+        /// picks from (two to eight, shown as a, b, ...): `label: what it
+        /// means`, or only the label.
+        #[arg(long = "choice")]
+        choices: Vec<String>,
     },
     /// Start work: the item given, or the first of the to-do list. Claims
     /// it and moves it to in_progress, then shows it.
-    Start { id: Option<i64> },
+    Start {
+        id: Option<i64>,
+        /// Take work in review to review it instead: the item given, or the
+        /// first that this conversation did not submit. Approve it with
+        /// `nomd status ID done --summary`, return it with `nomd status ID
+        /// in_progress --reason`.
+        #[arg(long)]
+        review: bool,
+    },
+    /// The owner's answer to an item waiting on them: the alternative
+    /// picked, or something else. Without an answer, shows what waits on
+    /// the owner.
+    Answer {
+        /// The item; without it, every item waiting on the owner.
+        id: Option<i64>,
+        /// The letter of the alternative picked (a, b, ...).
+        choice: Option<String>,
+        /// What the owner adds to the alternative; without one, what they
+        /// want instead of the alternatives (the proposal is made again).
+        #[arg(long)]
+        text: Option<String>,
+        /// Take the work in progress for this conversation; otherwise it
+        /// goes back to the to-do list.
+        #[arg(long)]
+        start: bool,
+    },
+    /// Review before done (#553): which kinds need it in this project, and
+    /// what is in review.
+    Review {
+        #[command(subcommand)]
+        action: Option<ReviewCommand>,
+    },
     /// Link two items: `nomd link 3 blocks 5`.
     Link { src: i64, kind: LinkKind, dst: i64 },
     /// Remove a link: `nomd unlink 3 blocks 5`.
@@ -753,6 +796,129 @@ enum TopicCommand {
 
 /// A count of 1 or more (#380), with a message clap's open range would
 /// write as `1..18446744073709551615`.
+#[derive(Subcommand)]
+enum ReviewCommand {
+    /// Require review before done for these kinds (default: task, bug and
+    /// debt): done on them comes only out of review, approved by another
+    /// conversation or the owner.
+    On {
+        #[arg(value_parser = work_kind)]
+        kinds: Vec<Kind>,
+    },
+    /// No review required: work is done from in progress.
+    Off,
+}
+
+/// A kind that is reviewed: task, bug or debt.
+fn work_kind(s: &str) -> Result<Kind, String> {
+    match s.parse::<Kind>() {
+        Ok(k) if k.is_work() => Ok(k),
+        Ok(k) => Err(format!(
+            "a {k} is never done, so it has no review: task, bug or debt"
+        )),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// One alternative for the owner from `label: what it means` (#554): the
+/// label is what comes before the first `: `, or the whole line.
+pub(crate) fn choice_from_line(line: &str) -> nomd_core::Choice {
+    let line = line.trim();
+    match line.split_once(": ") {
+        Some((label, text)) if !label.trim().is_empty() && !text.trim().is_empty() => {
+            nomd_core::Choice::new(label.trim(), Some(text.trim().to_owned()))
+        }
+        _ => nomd_core::Choice::new(line.trim_end_matches(':').trim(), None),
+    }
+}
+
+/// `nomd answer`: the owner's answer to an item waiting on them (#554),
+/// or, without one, what waits on them. Out of `run`, whose frame is
+/// already large.
+fn answer_owner(
+    store: &mut Store,
+    id: Option<i64>,
+    choice: Option<String>,
+    text: Option<String>,
+    start: bool,
+) -> Result<()> {
+    let (choice, text) = (mcp::given(choice), mcp::given(text));
+    let Some(id) = id else {
+        let waiting = store.awaiting_owner()?;
+        if waiting.is_empty() {
+            outln!("nothing waits on the owner");
+        }
+        for i in waiting {
+            out!("{}", owner_question(&i));
+        }
+        return Ok(());
+    };
+    if choice.is_none() && text.is_none() {
+        out!("{}", owner_question(&store.get_item(id)?));
+        return Ok(());
+    }
+    let given = mcp::owner_answer(choice.as_deref(), text)?;
+    // In an agent's conversation the owner answered in its chat.
+    let via = if store.actor().session_id.is_some() {
+        "chat"
+    } else {
+        "cli"
+    };
+    let r = store.answer_owner(id, &given, via, start)?;
+    outln!("{}", mcp::answered_line(id, &given, &r));
+    Ok(())
+}
+
+/// An item waiting on the owner: its line, the question, the
+/// alternatives and how to answer.
+fn owner_question(i: &nomd_core::Item) -> String {
+    let mut out = format!(
+        "#{} {}\n  {}\n",
+        i.id,
+        i.title,
+        i.blocked_reason.as_deref().unwrap_or("")
+    );
+    for (n, c) in i.choices.iter().enumerate() {
+        out.push_str(&format!("    {}\n", nomd_core::choice_line(n, c)));
+    }
+    out.push_str(&format!(
+        "  answer: nomd answer {} LETTER [--text \"...\"], or nomd answer {} --text \"...\"\n",
+        i.id, i.id
+    ));
+    out
+}
+
+/// `nomd review`: shows or sets the kinds that need review (#553).
+fn review(store: &mut Store, action: Option<ReviewCommand>) -> Result<()> {
+    let kinds = match action {
+        None => store.review_kinds()?,
+        Some(ReviewCommand::Off) => store.set_review_kinds(&[])?,
+        Some(ReviewCommand::On { kinds }) if kinds.is_empty() => {
+            store.set_review_kinds(&[Kind::Task, Kind::Bug, Kind::Debt])?
+        }
+        Some(ReviewCommand::On { kinds }) => store.set_review_kinds(&kinds)?,
+    };
+    if kinds.is_empty() {
+        outln!("review: off (work is done from in progress)");
+    } else {
+        let names: Vec<&str> = kinds.iter().map(|k| k.as_str()).collect();
+        outln!(
+            "review: required for {} (done only out of review, approved by another \
+             conversation or the owner)",
+            names.join(", ")
+        );
+    }
+    let waiting = store.list_items(&ItemFilter {
+        statuses: vec![Status::Review],
+        ..ItemFilter::default()
+    })?;
+    if !waiting.is_empty() {
+        outln!("in review:");
+        out!("{}", render::item_list(&waiting));
+    }
+    Ok(())
+}
+
 fn at_least_one(s: &str) -> Result<usize, String> {
     match s.parse() {
         Ok(0) => Err("give 1 or more".to_owned()),
@@ -852,10 +1018,20 @@ fn refused(e: &clap::Error) -> ExitCode {
 /// shows it as `nomd show` does: in an agent's session, an item its
 /// conversation already got comes as what changed since (#493). Out of
 /// `run`, whose frame is already large.
-fn start(store: &mut Store, id: Option<i64>) -> Result<()> {
+fn start(store: &mut Store, id: Option<i64>, review: bool) -> Result<()> {
     let holder = store.actor().holder();
-    let id = store.start_item(id, &holder)?;
-    outln!("#{id} -> in_progress, claimed by {holder}\n");
+    let id = if review {
+        let id = store.start_review(id, &holder)?;
+        let by = store
+            .review_submitter(id)?
+            .unwrap_or_else(|| "the owner".to_owned());
+        outln!("#{id} in review (submitted by {by}), taken by {holder} to review it\n");
+        id
+    } else {
+        let id = store.start_item(id, &holder)?;
+        outln!("#{id} -> in_progress, claimed by {holder}\n");
+        id
+    };
     let mark = store.event_mark()?;
     let text = store.show_text(id, render::History::from_flags(false, false), false)?;
     out!("{text}");
@@ -1503,14 +1679,20 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
             tags,
             all_tags,
             all_topics,
-        } => out!(
-            "{}{}",
-            render::todo_view(
-                &store.todo_view(&tags, all_tags, all_topics)?,
-                count.or(limit)
-            ),
-            render::waiting_line(&store.waiting_on_items()?)
-        ),
+        } => {
+            // What is started or waits comes first (#591); the to-do list
+            // has a heading when something came before it.
+            let sections = render::work_sections(&store.work_sections(&tags, all_tags)?);
+            let heading = if sections.is_empty() { "" } else { "todo:\n" };
+            out!(
+                "{sections}{heading}{}{}",
+                render::todo_view(
+                    &store.todo_view(&tags, all_tags, all_topics)?,
+                    count.or(limit)
+                ),
+                render::waiting_line(&store.waiting_on_items()?)
+            )
+        }
         Command::Focus { topics, clear } => {
             let focus = if clear || !topics.is_empty() {
                 store.set_focus(&topics)?
@@ -1569,34 +1751,77 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
             summary,
             notes,
             no_notes,
+            choices,
         } => {
             // An option left empty is not given, and one given with a
             // status it does not go with is refused by name (#315).
             let (reason, summary) = (mcp::given(reason), mcp::given(summary));
             let no_notes = mcp::given(no_notes);
-            if reason.is_some() && status != Status::Blocked {
-                anyhow::bail!("--reason is only accepted with blocked, not {status}");
+            if reason.is_some()
+                && !matches!(
+                    status,
+                    Status::Blocked | Status::AwaitingOwner | Status::InProgress | Status::Open
+                )
+            {
+                anyhow::bail!(
+                    "--reason is only accepted with blocked or awaiting_owner (or in_progress or \
+                     open, returning work from review), not {status}"
+                );
+            }
+            if !choices.is_empty() && status != Status::AwaitingOwner {
+                anyhow::bail!("--choice is only accepted with awaiting_owner, not {status}");
             }
             // Whoever closes a piece of work says what was done (#215);
             // the database refuses it without that since v18 (#225). And
             // what it leaves to remember (#236).
             let mut note = String::new();
-            if status == Status::Done {
+            let before = store.get_item(id)?;
+            let mut done = format!("#{id} -> {status}");
+            if matches!(status, Status::Done | Status::Review) {
                 let kept = mcp::kept(notes, no_notes)?;
-                let before = mcp::before_text(&store.get_item(id)?);
-                store.finish_item(id, summary.as_deref(), kept.as_ref())?;
-                let cited =
-                    store.unlinked_citations(id, summary.as_deref().unwrap_or(""), &before)?;
+                if status == Status::Done {
+                    store.finish_item(id, summary.as_deref(), kept.as_ref())?;
+                    if before.status == Status::Review {
+                        done = format!("#{id} -> done: approved");
+                    }
+                } else {
+                    store.submit_review(id, summary.as_deref(), kept.as_ref())?;
+                    done = format!(
+                        "#{id} -> review: another conversation approves it (nomd start --review), \
+                         or the owner"
+                    );
+                }
+                let cited = store.unlinked_citations(
+                    id,
+                    summary.as_deref().unwrap_or(""),
+                    &mcp::before_text(&before),
+                )?;
                 note = similar::citation_note(id, &cited, &[], Via::Cli);
             } else if summary.is_some() || !notes.is_empty() || no_notes.is_some() {
-                anyhow::bail!("--summary, --note and --no-notes are only accepted with done");
+                anyhow::bail!(
+                    "--summary, --note and --no-notes are only accepted with done or review"
+                );
+            } else if status == Status::AwaitingOwner {
+                let choices: Vec<nomd_core::Choice> =
+                    choices.iter().map(|c| choice_from_line(c)).collect();
+                store.ask_owner(id, reason.as_deref().unwrap_or(""), &choices)?;
             } else {
                 store.set_status(id, status, reason.as_deref())?;
+                if before.status == Status::Review {
+                    done = mcp::returned_line(id, status, &store.get_item(id)?);
+                }
             }
-            outln!("#{id} -> {status}");
+            outln!("{done}");
             out!("{note}");
         }
-        Command::Start { id } => start(store, id)?,
+        Command::Start { id, review } => start(store, id, review)?,
+        Command::Answer {
+            id,
+            choice,
+            text,
+            start,
+        } => answer_owner(store, id, choice, text, start)?,
+        Command::Review { action } => review(store, action)?,
         Command::Link { src, kind, dst } => {
             store.link(src, kind, dst)?;
             outln!("#{src} {kind} #{dst}");

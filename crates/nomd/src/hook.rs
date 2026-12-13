@@ -872,7 +872,9 @@ database. Use the nomd MCP tools (without them, the `nomd` CLI). You are a subag
 conversation starts without the session's nomd context.
 - `show` an item for its body; `search` before creating one: one already about the subject \
 complemented (`update_item`; in the CLI, `nomd update ID --append`), not recorded twice.
-- `start` an item (or `claim` it) before changing it: another subagent may be working on it.
+- `start` an item (or `claim` it) before changing it: another subagent may be working on it. \
+A reviewer takes work in review with `start` and `review`, then approves it (`set_status` \
+done, with what it checked) or returns it (in_progress, what is missing in `reason`).
 - Record what you find as items (bug, debt, decision, note), tagged with one to three of the \
 project's topics (`list_topics`).
 - Do not call `record_session`: the agent that started you records the session's handoff. \
