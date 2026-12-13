@@ -1782,6 +1782,78 @@ fn an_answer_with_braces_out_of_order_fails_the_judge_without_a_panic() {
     );
 }
 
+/// A stand-in for the `claude` CLI that fails at once without reading its
+/// stdin, as one whose login expired does: `reason` on stderr (through
+/// `echo`, as in [`fake_claude_answering`]) and exit code 1.
+fn fake_claude_failing(dir: &Path, reason: &str) -> std::path::PathBuf {
+    if cfg!(windows) {
+        let p = dir.join("fake-claude.cmd");
+        std::fs::write(
+            &p,
+            format!("@echo off\r\necho {reason} 1>&2\r\nexit /b 1\r\n"),
+        )
+        .unwrap();
+        p
+    } else {
+        let p = dir.join("fake-claude");
+        std::fs::write(&p, format!("#!/bin/sh\necho '{reason}' >&2\nexit 1\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        p
+    }
+}
+
+/// #385: the kind judge's claude fails without reading a prompt longer
+/// than the pipe's buffer (a long body): the note says the real reason,
+/// not `writing the prompt: ...`, and the item is created.
+#[test]
+fn a_claude_that_fails_before_reading_a_long_prompt_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    let cwd = d.to_str().unwrap();
+    ok(d, &db, &["init"]);
+    let fake = fake_claude_failing(d, "Invalid API key. Please run /login");
+    let body = d.join("body.md");
+    std::fs::write(&body, "A line of the body of a long item.\n".repeat(8_000)).unwrap();
+    let out = nomd_env(
+        d,
+        &db,
+        &[
+            "add",
+            "Lexer drops the BOM",
+            "--kind",
+            "bug",
+            "--body-file",
+            body.to_str().unwrap(),
+        ],
+        "",
+        None,
+        &[
+            ("NOMD_KIND_JUDGE", "claude"),
+            ("NOMD_JUDGE_CMD", fake.to_str().unwrap()),
+            // The user's own ~/.claude settings stay out.
+            ("USERPROFILE", cwd),
+            ("HOME", cwd),
+        ],
+    );
+    let (stdout, stderr) = (
+        String::from_utf8(out.stdout).unwrap(),
+        String::from_utf8(out.stderr).unwrap(),
+    );
+    assert!(out.status.success(), "{stderr}");
+    assert!(stdout.contains("created #1"), "{stdout}{stderr}");
+    assert!(
+        stdout.contains("the second opinion on the kind did not run: claude exited with ")
+            && stdout.contains(": Invalid API key. Please run /login\n"),
+        "{stdout}{stderr}"
+    );
+    assert!(!stdout.contains("writing the prompt"), "{stdout}");
+}
+
 /// #165: a database migrated by a newer nomd. The message hook warns and
 /// lets the message through instead of blocking the conversation; the
 /// start says the same; the others stay quiet.

@@ -136,13 +136,21 @@ pub(crate) fn run_claude(program: &Path, model: &str, prompt: &str) -> Result<St
     run_claude_within(program, model, prompt, TIMEOUT)
 }
 
-/// [`run_claude`] with its own time limit.
+/// [`run_claude`] with its own time limit, counted from the start of the
+/// child: writing the prompt is inside it.
+///
+/// The prompt goes on a thread of its own, after the threads that read
+/// stdout and stderr (#385). A child that stops reading it (stuck before
+/// it, or gone without it, as with an expired login) never blocks the
+/// caller: past the limit it is killed, and one that exits says why with
+/// its status and the end of its stderr, not with the failed write.
 pub(crate) fn run_claude_within(
     program: &Path,
     model: &str,
     prompt: &str,
     timeout: Duration,
 ) -> Result<String, String> {
+    let start = Instant::now();
     let mut child = Command::new(program)
         .args([
             "-p",
@@ -165,12 +173,6 @@ pub(crate) fn run_claude_within(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("could not start {}: {e}", program.display()))?;
-    {
-        let mut stdin = child.stdin.take().expect("piped");
-        stdin
-            .write_all(prompt.as_bytes())
-            .map_err(|e| format!("writing the prompt: {e}"))?;
-    }
     // Read both pipes on threads so a full pipe never blocks the child.
     let mut stdout = child.stdout.take().expect("piped");
     let mut stderr = child.stderr.take().expect("piped");
@@ -184,11 +186,17 @@ pub(crate) fn run_claude_within(
         let _ = stderr.read_to_string(&mut s);
         s
     });
-    let start = Instant::now();
+    // The prompt on a thread too: a child that does not read it blocks
+    // only that thread. Closing stdin when done is the child's EOF.
+    let mut stdin = child.stdin.take().expect("piped");
+    let prompt = prompt.to_owned();
+    let written = std::thread::spawn(move || stdin.write_all(prompt.as_bytes()));
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if start.elapsed() > timeout => {
+                // The threads are not waited for: on Windows the child of
+                // a `claude.cmd` may outlive it holding the pipes (#335).
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(format!("no answer in {} s", timeout.as_secs()));
@@ -199,6 +207,11 @@ pub(crate) fn run_claude_within(
     };
     let out = out.join().unwrap_or_default();
     let err = err.join().unwrap_or_default();
+    let written = written
+        .join()
+        .unwrap_or_else(|_| Err(std::io::Error::other("the writing thread panicked")));
+    // A child that failed says why on stderr, whether it read the prompt
+    // or not.
     if !status.success() {
         let tail: String = err
             .trim()
@@ -211,6 +224,8 @@ pub(crate) fn run_claude_within(
             .collect();
         return Err(format!("claude exited with {status}: {tail}"));
     }
+    // One that succeeded without reading it all answered another prompt.
+    written.map_err(|e| format!("claude did not read the whole prompt: {e}"))?;
     Ok(out)
 }
 
@@ -303,5 +318,84 @@ mod tests {
             answer("A } from a quote, then {\"kind\": \"bug\"} and prose.").unwrap(),
             serde_json::json!({"kind": "bug"})
         );
+    }
+
+    /// A stand-in for the `claude` CLI running `windows` (batch lines) or
+    /// `unix` (shell lines).
+    fn fake_claude(dir: &Path, windows: &str, unix: &str) -> PathBuf {
+        if cfg!(windows) {
+            let p = dir.join("fake-claude.cmd");
+            std::fs::write(&p, format!("@echo off\r\n{windows}\r\n")).unwrap();
+            p
+        } else {
+            let p = dir.join("fake-claude");
+            std::fs::write(&p, format!("#!/bin/sh\n{unix}\n")).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            p
+        }
+    }
+
+    /// A prompt far past a pipe's buffer (64 KiB on Linux; on Windows 60 KB
+    /// went and 90 KB did not), in lines, as a long item body comes.
+    fn long_prompt() -> String {
+        (0..16_000)
+            .map(|i| format!("line {i:05} of a long item body\n"))
+            .collect()
+    }
+
+    /// The prompt goes whole to a claude that reads it, and its answer
+    /// comes back.
+    #[test]
+    fn a_long_prompt_reaches_claude_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = fake_claude(
+            dir.path(),
+            "findstr \"^\" > \"%~dp0prompt.txt\"\r\necho {\"result\": \"ok\"}",
+            "cat > \"$(dirname \"$0\")/prompt.txt\"\necho '{\"result\": \"ok\"}'",
+        );
+        let prompt = long_prompt();
+        let out = run_claude_within(&fake, "haiku", &prompt, Duration::from_secs(30)).unwrap();
+        assert_eq!(out.trim(), r#"{"result": "ok"}"#);
+        let got = std::fs::read_to_string(dir.path().join("prompt.txt")).unwrap();
+        assert!(got.replace("\r\n", "\n") == prompt, "{} bytes", got.len());
+    }
+
+    /// #385: a claude that exits without reading a prompt longer than the
+    /// pipe's buffer (expired login, refused flag) says why, with its
+    /// status and stderr, instead of `writing the prompt: ...`.
+    #[test]
+    fn a_claude_that_exits_without_reading_the_prompt_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = fake_claude(
+            dir.path(),
+            "echo Invalid API key. Please run /login 1>&2\r\nexit /b 3",
+            "echo 'Invalid API key. Please run /login' >&2\nexit 3",
+        );
+        let err =
+            run_claude_within(&fake, "haiku", &long_prompt(), Duration::from_secs(30)).unwrap_err();
+        assert!(
+            err.starts_with("claude exited with ")
+                && err.ends_with(": Invalid API key. Please run /login"),
+            "{err}"
+        );
+    }
+
+    /// #385: a claude stuck before reading the prompt gets the time limit,
+    /// counted from its start, instead of a write that blocks until it
+    /// ends.
+    #[test]
+    fn a_claude_stuck_before_reading_the_prompt_gets_the_time_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        // About 5 s without reading stdin.
+        let fake = fake_claude(dir.path(), "ping -n 6 127.0.0.1 > nul", "exec sleep 5");
+        let start = Instant::now();
+        let got = run_claude_within(&fake, "haiku", &long_prompt(), Duration::from_secs(1));
+        let took = start.elapsed();
+        assert_eq!(got, Err("no answer in 1 s".to_owned()));
+        assert!(took < Duration::from_secs(4), "{took:?}");
     }
 }
