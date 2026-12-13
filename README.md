@@ -136,7 +136,9 @@ and the start of each candidate go to that provider.
 
 `nomd context --prompt "<message>"` prints what a message would inject,
 without recording anything; `--judge compare` shows what Jev and Haiku each
-keep, and how long they took.
+keep, and how long they took. `--judge jev` or `claude` runs that judge, with
+the model `NOMD_RELEVANCE_MODEL` gives it when `NOMD_RELEVANCE` picks it, and
+fails when it is not available.
 
 ### Branches and worktrees
 

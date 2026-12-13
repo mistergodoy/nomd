@@ -140,7 +140,9 @@ mensagem, o handoff e o começo de cada candidata vão para esse provedor.
 
 `nomd context --prompt "<mensagem>"` mostra o que uma mensagem injetaria, sem
 gravar nada; `--judge compare` mostra o que o Jev e o Haiku aceitam cada um, e
-quanto tempo levaram.
+quanto tempo levaram. `--judge jev` ou `claude` roda esse juiz, com o modelo
+que o `NOMD_RELEVANCE_MODEL` dá a ele quando o `NOMD_RELEVANCE` o escolhe, e
+falha quando ele não está disponível.
 
 ### Branches e worktrees
 

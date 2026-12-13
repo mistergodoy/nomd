@@ -1555,6 +1555,142 @@ fn a_failing_relevance_judge_is_said_once_and_recorded() {
     assert!(stats.contains("judge_failed"), "{stats}");
 }
 
+/// A stand-in for the `claude` CLI as the relevance judge: saves its
+/// arguments next to itself and keeps no entry.
+fn fake_relevance_claude(dir: &Path) -> std::path::PathBuf {
+    let answer = r#"{"is_error":false,"result":"{\"needed\": []}"}"#;
+    if cfg!(windows) {
+        let p = dir.join("fake-claude.cmd");
+        std::fs::write(
+            &p,
+            format!(
+                "@echo off\r\necho %* > \"%~dp0args.txt\"\r\nfindstr \"^\" > nul\r\necho {answer}\r\n"
+            ),
+        )
+        .unwrap();
+        p
+    } else {
+        let p = dir.join("fake-claude");
+        std::fs::write(
+            &p,
+            format!(
+                "#!/bin/sh\necho \"$@\" > \"$(dirname \"$0\")/args.txt\"\ncat > /dev/null\necho '{answer}'\n"
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        p
+    }
+}
+
+/// #377: `nomd context --judge jev|claude` runs that judge or fails, with
+/// the model NOMD_RELEVANCE_MODEL gives the judge NOMD_RELEVANCE picks, as
+/// the hook does; `compare` names the judge it could not run and why, and
+/// works with --prompt only; --judge needs --prompt or --claim.
+#[test]
+fn context_runs_the_judge_it_is_asked_for_or_says_why_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    ok(d, &db, &["init"]);
+    ok(d, &db, &["add", "Parser de configuração", "--kind", "note"]);
+    let fake = fake_relevance_claude(d);
+    let fake = fake.to_str().unwrap();
+    let args = d.join("args.txt");
+    // No key and no judge from the user's environment: nothing here
+    // reaches a real judge.
+    let run = |cmd: &[&str], env: &[(&str, &str)]| -> (bool, String, String) {
+        let _ = std::fs::remove_file(&args);
+        let mut c = Command::new(env!("CARGO_BIN_EXE_nomd"));
+        for var in [
+            "CLAUDE_CODE_SESSION_ID",
+            "CLAUDE_PROJECT_DIR",
+            "TYPESAFE_API_KEY",
+            "NOMD_JUDGE_CMD",
+            "NOMD_RELEVANCE",
+            "NOMD_RELEVANCE_MODEL",
+        ] {
+            c.env_remove(var);
+        }
+        c.env("NOMD_SUMMARY", "off")
+            .env("NOMD_KIND_JUDGE", "off")
+            .env("NOMD_DB", &db);
+        for (k, v) in env {
+            c.env(k, v);
+        }
+        let out = c.args(cmd).current_dir(d).output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    let model = || std::fs::read_to_string(&args).unwrap();
+    let prompt = ["context", "--prompt", "parser de configuração"];
+    let with = |judge: &'static str| [&prompt[..], &["--judge", judge]].concat();
+
+    // Asked for by name and not available: an error, not the mechanical
+    // selection as if the judge had kept everything.
+    let (ok_, out, err) = run(&with("jev"), &[]);
+    assert!(!ok_ && out.is_empty(), "{out}");
+    assert!(
+        err.contains("--judge jev: TYPESAFE_API_KEY is not set"),
+        "{err}"
+    );
+    let (ok_, _, err) = run(&with("claude"), &[("PATH", d.to_str().unwrap())]);
+    assert!(!ok_, "{err}");
+    assert!(
+        err.contains("--judge claude: the claude command was not found"),
+        "{err}"
+    );
+    let (ok_, _, err) = run(&["context", "--claim", "1", "--judge", "jev"], &[]);
+    assert!(!ok_ && err.contains("TYPESAFE_API_KEY"), "{err}");
+
+    // The model the hook would use: NOMD_RELEVANCE's judge gets
+    // NOMD_RELEVANCE_MODEL, the other its default.
+    let claude = [
+        ("NOMD_JUDGE_CMD", fake),
+        ("NOMD_RELEVANCE", "claude"),
+        ("NOMD_RELEVANCE_MODEL", "sonnet-test"),
+    ];
+    let (ok_, out, err) = run(&with("claude"), &claude);
+    assert!(ok_, "{err}");
+    assert!(model().contains("--model sonnet-test"), "{}", model());
+    // The fake keeps nothing: the judge ran.
+    assert!(out.contains("(nothing to inject)"), "{out}");
+    assert!(err.contains("left out by the relevance judge: #1"), "{err}");
+    let jev = [
+        ("NOMD_JUDGE_CMD", fake),
+        ("NOMD_RELEVANCE", "jev"),
+        ("NOMD_RELEVANCE_MODEL", "jev-test"),
+    ];
+    let (ok_, _, err) = run(&with("claude"), &jev);
+    assert!(ok_, "{err}");
+    assert!(model().contains("--model haiku"), "{}", model());
+
+    // compare: Jev unavailable, and why; Haiku with the hook's model, and
+    // the entries judged listed before it.
+    let (ok_, out, err) = run(&with("compare"), &claude);
+    assert!(ok_, "{err}");
+    assert!(
+        out.contains("jev    unavailable: TYPESAFE_API_KEY is not set"),
+        "{out}"
+    );
+    assert!(out.contains("judged: #1"), "{out}");
+    assert!(out.contains("keeps: -"), "{out}");
+    assert!(model().contains("--model sonnet-test"), "{}", model());
+
+    // compare is for --prompt; --judge needs --prompt or --claim.
+    let (ok_, _, err) = run(&["context", "--claim", "1", "--judge", "compare"], &claude);
+    assert!(!ok_ && err.contains("--prompt only"), "{err}");
+    let (ok_, _, err) = run(&["context", "--judge", "off"], &[]);
+    assert!(!ok_ && err.contains("--prompt"), "{err}");
+}
+
 /// #165: a database migrated by a newer nomd. The message hook warns and
 /// lets the message through instead of blocking the conversation; the
 /// start says the same; the others stay quiet.

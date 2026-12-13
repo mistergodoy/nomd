@@ -360,19 +360,32 @@ enum Command {
     Context {
         /// Context for this message (UserPromptSubmit); without it, the
         /// start of a session.
-        #[arg(long)]
+        #[arg(long, group = "judged")]
         prompt: Option<String>,
         /// What the MCP tool `claim` would list for this item: the related
         /// decisions and notes (the item is not claimed).
-        #[arg(long, value_name = "ID", conflicts_with_all = ["prompt", "budget"])]
+        #[arg(
+            long,
+            value_name = "ID",
+            conflicts_with_all = ["prompt", "budget"],
+            group = "judged"
+        )]
         claim: Option<i64>,
         /// Token budget.
         #[arg(long)]
         budget: Option<usize>,
-        /// With --prompt: the relevance judge (default: NOMD_RELEVANCE, as
-        /// the hook). `compare` shows the mechanical selection and what Jev
-        /// and Haiku each keep, with the time they took.
-        #[arg(long, value_parser = ["jev", "claude", "off", "compare"])]
+        /// With --prompt or --claim: the relevance judge (default:
+        /// NOMD_RELEVANCE, as the hook and the MCP server). `jev` or
+        /// `claude` runs that one, and fails when it is not available (no
+        /// TYPESAFE_API_KEY, no claude in the PATH); NOMD_RELEVANCE_MODEL
+        /// goes to the judge NOMD_RELEVANCE picks, as in the hook. With
+        /// --prompt only, `compare` shows the mechanical selection and what
+        /// Jev and Haiku each keep, with the time they took.
+        #[arg(
+            long,
+            value_parser = ["jev", "claude", "off", "compare"],
+            requires = "judged"
+        )]
         judge: Option<String>,
     },
     /// Release an item's claim (whoever holds it).
@@ -923,14 +936,33 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
             judge,
         } => {
             use nomd_core::context::{DEFAULT_COUNTER, PROMPT_BUDGET, START_BUDGET};
-            let pick = |judge: Option<&str>| match judge {
-                None => relevance::from_env(),
-                Some("jev") => relevance::jev_from_env(None),
-                Some("claude") => relevance::claude_from_env(None),
-                _ => None,
+            // Clap only sees that --judge has --prompt or --claim: a
+            // requirement on a value is waived when the argument it asks
+            // for conflicts with one given, as --prompt with --claim.
+            if claim.is_some() && judge.as_deref() == Some("compare") {
+                bail!(
+                    "--judge compare works with --prompt only; with --claim, use jev, claude or off"
+                );
+            }
+            // A judge asked for by name runs or the command fails: the
+            // mechanical selection in its place would read as the judge
+            // keeping everything (#377).
+            let pick = |judge: Option<&str>| -> Result<_> {
+                let Some(name) = judge else {
+                    return Ok(relevance::from_env());
+                };
+                let which = match name {
+                    "jev" => relevance::Which::Jev,
+                    "claude" => relevance::Which::Claude,
+                    _ => return Ok(None),
+                };
+                match relevance::named(which) {
+                    Ok(judge) => Ok(Some(judge)),
+                    Err(e) => bail!("--judge {name}: {e}"),
+                }
             };
             if let Some(id) = claim {
-                let judge = pick(judge.as_deref());
+                let judge = pick(judge.as_deref())?;
                 let ctx = store.context_claim(id, &DEFAULT_COUNTER, judge.as_deref())?;
                 if let Some(e) = &ctx.judge_error {
                     eprintln!("nomd: the relevance judge failed, nothing was left out: {e}");
@@ -952,7 +984,7 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
                     return compare_judges(store, &p, cwd, budget.unwrap_or(PROMPT_BUDGET));
                 }
                 Some(p) => {
-                    let judge = pick(judge.as_deref());
+                    let judge = pick(judge.as_deref())?;
                     let ctx = store.context_prompt_with(
                         &p,
                         &git::changed_files(cwd),
@@ -1925,14 +1957,19 @@ fn compare_judges(store: &Store, prompt: &str, cwd: &Path, budget: usize) -> Res
         plain.injected,
         plain.indexed
     );
+    // Each with the model the hook would give it (#377).
     let judges = [
-        ("jev", relevance::jev_from_env(None)),
-        ("haiku", relevance::claude_from_env(None)),
+        ("jev", relevance::named(relevance::Which::Jev)),
+        ("haiku", relevance::named(relevance::Which::Claude)),
     ];
+    let mut judged_shown = false;
     for (name, judge) in &judges {
-        let Some(judge) = judge else {
-            outln!("{name:<6} unavailable (no TYPESAFE_API_KEY, or no claude in the PATH)");
-            continue;
+        let judge = match judge {
+            Ok(judge) => judge,
+            Err(e) => {
+                outln!("{name:<6} unavailable: {e}");
+                continue;
+            }
         };
         let start = Instant::now();
         let ctx = store.context_prompt_with(
@@ -1947,8 +1984,11 @@ fn compare_judges(store: &Store, prompt: &str, cwd: &Path, budget: usize) -> Res
             outln!("judged: (nothing: no entry came only from weak signals)");
             return Ok(());
         }
-        if *name == "jev" {
+        // Both judges get the same entries: listed once, before the first
+        // that ran (Haiku's when Jev is unavailable).
+        if !judged_shown {
             outln!("judged: {}", ctx.judged.join(" "));
+            judged_shown = true;
         }
         match &ctx.judge_error {
             Some(e) => outln!("{name:<6} {secs:>5.1} s  failed: {e}"),

@@ -14,7 +14,9 @@
 //!   (`judge.rs`), model `haiku`;
 //! - `off`: no judge, the mechanical selection only.
 //!
-//! `NOMD_RELEVANCE_MODEL` changes the model. A failure or a timeout keeps
+//! `NOMD_RELEVANCE_MODEL` changes the model of the judge `NOMD_RELEVANCE`
+//! picks; `nomd context --judge` gives it to that judge too, and leaves
+//! the other with its default (#377). A failure or a timeout keeps
 //! the mechanical selection: the message is never left without context
 //! because the judge did not answer. For that the judge's time limit (15 s
 //! for Jev, its retry included; 20 s for the CLI) stays well under the
@@ -70,25 +72,61 @@ to do or know now. Sharing words with the message is not enough. A short message
 continues, approves, answers a question or says thanks (\"continuar\", \"sim\", \"ok, faz\", \
 \"pode seguir\") needs no entry: the agent already has the handoff and the conversation.";
 
-/// The judge the hook and `nomd context` use, if any.
-pub fn from_env() -> Option<Box<dyn RelevanceJudge>> {
-    let model = std::env::var("NOMD_RELEVANCE_MODEL").ok();
-    let choice = std::env::var("NOMD_RELEVANCE").unwrap_or_default();
-    match choice.trim().to_ascii_lowercase().as_str() {
-        "" | "jev" => jev_from_env(model),
-        "claude" | "haiku" => claude_from_env(model),
-        _ => None,
+/// One of the two judges, by name (`nomd context --judge`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Which {
+    Jev,
+    Claude,
+}
+
+impl Which {
+    /// The judge a value of `NOMD_RELEVANCE` picks: unset or `jev`, Jev;
+    /// `claude` or `haiku`, the CLI; `off` (or anything else), none.
+    fn picked(choice: &str) -> Option<Which> {
+        match choice.trim().to_ascii_lowercase().as_str() {
+            "" | "jev" => Some(Which::Jev),
+            "claude" | "haiku" => Some(Which::Claude),
+            _ => None,
+        }
     }
 }
 
+/// The judge the hook and `nomd context` use, if any.
+pub fn from_env() -> Option<Box<dyn RelevanceJudge>> {
+    let choice = std::env::var("NOMD_RELEVANCE").unwrap_or_default();
+    named(Which::picked(&choice)?).ok()
+}
+
+/// That judge, with the model the hook would give it (#377); `Err` says
+/// why it is not available (no key, no CLI).
+pub fn named(which: Which) -> Result<Box<dyn RelevanceJudge>, String> {
+    let model = model_for(
+        which,
+        &std::env::var("NOMD_RELEVANCE").unwrap_or_default(),
+        std::env::var("NOMD_RELEVANCE_MODEL").ok(),
+    );
+    match which {
+        Which::Jev => jev(model),
+        Which::Claude => claude(model),
+    }
+}
+
+/// `NOMD_RELEVANCE_MODEL` names a model of the judge `NOMD_RELEVANCE`
+/// picks, as in the hook: that judge gets it, and the other keeps its
+/// default, since a Jev model means nothing to the Claude CLI and the
+/// reverse.
+fn model_for(which: Which, choice: &str, model: Option<String>) -> Option<String> {
+    model.filter(|_| Which::picked(choice) == Some(which))
+}
+
 /// Jev, if the key is set.
-pub fn jev_from_env(model: Option<String>) -> Option<Box<dyn RelevanceJudge>> {
-    let key = std::env::var("TYPESAFE_API_KEY").ok()?;
+fn jev(model: Option<String>) -> Result<Box<dyn RelevanceJudge>, String> {
+    let key = std::env::var("TYPESAFE_API_KEY").unwrap_or_default();
     let key = key.trim();
     if key.is_empty() {
-        return None;
+        return Err("TYPESAFE_API_KEY is not set".to_owned());
     }
-    Some(Box::new(Jev {
+    Ok(Box::new(Jev {
         key: key.to_owned(),
         model: model.unwrap_or_else(|| JEV_MODEL.to_owned()),
         url: std::env::var("NOMD_RELEVANCE_URL").unwrap_or_else(|_| JEV_URL.to_owned()),
@@ -96,11 +134,12 @@ pub fn jev_from_env(model: Option<String>) -> Option<Box<dyn RelevanceJudge>> {
 }
 
 /// The Claude Code CLI, if it is in the PATH (or `NOMD_JUDGE_CMD`).
-pub fn claude_from_env(model: Option<String>) -> Option<Box<dyn RelevanceJudge>> {
+fn claude(model: Option<String>) -> Result<Box<dyn RelevanceJudge>, String> {
     let program = std::env::var_os("NOMD_JUDGE_CMD")
         .map(PathBuf::from)
-        .or_else(find_claude)?;
-    Some(Box::new(Claude {
+        .or_else(find_claude)
+        .ok_or("the claude command was not found in the PATH (nor NOMD_JUDGE_CMD)")?;
+    Ok(Box::new(Claude {
         program,
         model: model.unwrap_or_else(|| CLAUDE_MODEL.to_owned()),
     }))
@@ -274,6 +313,33 @@ mod tests {
         let answer = json!({"answers": {"needed_0": {"noul": 0.59}, "needed_1": {"noul": 0.6}}});
         assert_eq!(jev_parse(&answer, &c).unwrap(), ["R3"]);
         assert!(jev_parse(&json!({"answers": {"needed_0": {"noul": 0.9}}}), &c).is_err());
+    }
+
+    /// #377: the model goes to the judge `NOMD_RELEVANCE` picks, the one it
+    /// names a model of; the other keeps its default, and so do both with
+    /// the judge off.
+    #[test]
+    fn the_model_goes_to_the_judge_the_hook_would_run() {
+        let model = || Some("m".to_owned());
+        for (choice, jev, claude) in [
+            ("", true, false),
+            (" JEV ", true, false),
+            ("claude", false, true),
+            ("Haiku", false, true),
+            ("off", false, false),
+        ] {
+            assert_eq!(
+                model_for(Which::Jev, choice, model()).is_some(),
+                jev,
+                "{choice:?}"
+            );
+            assert_eq!(
+                model_for(Which::Claude, choice, model()).is_some(),
+                claude,
+                "{choice:?}"
+            );
+        }
+        assert_eq!(model_for(Which::Jev, "jev", None), None);
     }
 
     #[test]
