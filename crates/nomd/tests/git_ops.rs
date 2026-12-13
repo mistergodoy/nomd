@@ -1018,6 +1018,37 @@ fn writing_on_a_branch_after_it_was_merged() {
     assert!(ok(d, &["show", "1"]).contains("status: open"));
 }
 
+/// #338: a session takes a task on a branch, the branch is merged and the
+/// start of another session marks it so, and the first one ends still on
+/// it, holding the task. Its claim goes, and the branch stays merged: not
+/// pending again from HEAD, nor asked about once deleted.
+#[test]
+fn a_session_ending_with_a_claim_on_a_merged_branch() {
+    let tmp = repo();
+    let d = tmp.path();
+    git(d, &["switch", "-q", "-c", "feat"]);
+    hook(d, "session-start", "cc-1");
+    ok_as(d, &["add", "On feat"], Some("cc-1")); // #1
+    ok_as(d, &["start", "1"], Some("cc-1"));
+    commit(d, "b.txt");
+    git(d, &["switch", "-q", "main"]);
+    git(d, &["merge", "-q", "--no-ff", "--no-edit", "feat"]);
+    hook(d, "session-start", "cc-2");
+    assert!(!active(d, "feat"), "{}", ok(d, &["branch", "ls"]));
+
+    git(d, &["switch", "-q", "feat"]);
+    hook(d, "session-end", "cc-1");
+    assert!(!active(d, "feat"), "{}", ok(d, &["branch", "ls"]));
+    let show = ok(d, &["show", "1", "--full"]);
+    assert!(!show.contains("claimed by"), "{show}");
+    assert_eq!(pending(d, "1"), None);
+
+    git(d, &["switch", "-q", "main"]);
+    git(d, &["branch", "-q", "-d", "feat"]);
+    let report = ok(d, &["verify", "--fix"]);
+    assert!(!report.contains("feat"), "{report}");
+}
+
 /// #189: resets and restore. A branch reset to the base (past where it
 /// started) is inside the base with nothing of it merged: still pending. A
 /// base reset to before a merge already resolved leaves the branch merged

@@ -654,7 +654,7 @@ impl Store {
             let mut fixed = opts.fix;
             if opts.fix {
                 for (id, holder) in &orphan {
-                    fixed &= self.release(*id, Some(holder)).is_ok();
+                    fixed &= self.release_for_upkeep(*id, holder).is_ok();
                 }
             }
             let list: Vec<i64> = orphan.iter().map(|o| o.0).collect();

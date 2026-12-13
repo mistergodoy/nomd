@@ -30,6 +30,16 @@
 //! counts as pending or is reverted by a discard (`resolved_mark`): what
 //! came before stays as that resolution left it.
 //!
+//! Nor is a claim nomd releases on its own (at the end of a session or
+//! subagent, or when verify finds its session over) the work of the branch
+//! the command runs on (#338, `Writer::release_claim`): the release is
+//! recorded on the branch whose pending work the claim is, if it still is,
+//! and on the base otherwise, where the claim, and its release, are
+//! definitive. A session that ends on a branch merged meanwhile leaves it
+//! merged; one that ends on an active branch leaves no pending work there,
+//! and the discard of the branch where it claimed sees the claim come and
+//! go: no claim of a session that is over put back, no conflict.
+//!
 //! With a detached HEAD (#184, `git::write_branch`) a write goes to the
 //! branch a rebase in progress is rewriting, or the one a bisect started
 //! from, since both come back to it. A plain checkout of a commit writes
