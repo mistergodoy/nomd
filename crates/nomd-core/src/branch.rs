@@ -73,8 +73,9 @@
 //!   too, and is not discarded.
 //! - An item's restored fields go in one `UPDATE`, with `closed_at`,
 //!   `claimed_at` and the search columns recomputed. Each item, link and
-//!   discard runs in a savepoint: what fails (a trigger, a cycle in
-//!   `blocks` or in the parents) becomes a conflict and the rest goes on.
+//!   discard runs in a savepoint: what still fails once the others ran
+//!   (a trigger, a cycle in `blocks` or in the parents; see the order
+//!   below) becomes a conflict and the rest goes on.
 //!   The parent put back is checked as `update_item` checks it: a change
 //!   on another item, elsewhere, may have made it a child of this one.
 //! - What is put back is not moving work (the `restoring` mark lets it
@@ -84,7 +85,13 @@
 //!   content, so a task the branch released and made a note stays a note,
 //!   and its status and claim do not go back: a conflict, shown by the
 //!   plan already, and the item stays as it is.
-//! - Items are discarded in decreasing id order (children before parents).
+//! - Items are discarded in decreasing id order (children before parents,
+//!   as they usually come), then fields are put back, then links. A step
+//!   may wait on one after it (#339): a parent created after its child,
+//!   one that took an existing task as its child (the child leaves when
+//!   its parent goes back), a `blocks` link the branch turned around. So
+//!   the steps that failed run again while a pass gets any through; only
+//!   what still fails is a conflict.
 //! - `nomd branch discard <name>` only shows the plan; `--yes` applies it.
 //!
 //! # Detection (run by `nomd verify` at the start of every session)
@@ -200,7 +207,7 @@
 //! - The state of the PR on GitHub is not consulted: verify runs at the
 //!   start of every session and must not depend on the network.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -516,7 +523,9 @@ fn plan(conn: &Connection, branch: &str) -> Result<DiscardPlan> {
             Err(e) => p.conflicts.push(format!("#{id}: not restored: {e}")),
         }
     }
-    // Children before parents: closing a parent with open children fails.
+    // Children before parents, as they usually come: closing a parent with
+    // open children fails. Not always (#339): `apply` runs again what had
+    // to wait.
     p.discard.sort_by_key(|i| std::cmp::Reverse(i.id));
 
     // ---- links
@@ -812,6 +821,63 @@ fn savepoint(w: &Writer<'_>, f: impl FnOnce() -> Result<()>) -> Result<()> {
     }
 }
 
+/// One action of a discard: an item discarded, an item's fields put back,
+/// a link put back.
+enum Step<'p> {
+    Discard(&'p Item),
+    Restore(i64, Vec<&'p FieldChange>),
+    Link(&'p LinkChange),
+}
+
+impl Step<'_> {
+    fn run(&self, w: &Writer<'_>) -> Result<()> {
+        match self {
+            Step::Discard(item) => discard_item(w, item),
+            Step::Restore(id, changes) => restore_item(w, *id, changes),
+            Step::Link(l) => restore_link(w, l),
+        }
+    }
+
+    fn failure(&self, e: &Error) -> String {
+        match self {
+            Step::Discard(item) => {
+                format!("#{} \"{}\": not discarded: {e}", item.id, item.title)
+            }
+            Step::Restore(id, _) => format!("#{id}: not restored: {e}"),
+            Step::Link(l) => format!("link #{} {} #{}: not restored: {e}", l.src, l.kind, l.dst),
+        }
+    }
+}
+
+/// Runs each step in its savepoint and marks the events it reverts once it
+/// went through. A step may have to wait for one that comes after it
+/// (#339): a parent created after its child is discarded first in
+/// decreasing id order; one that took an existing task as its child keeps
+/// it until the child's parent goes back, a restore; a `blocks` link put
+/// back closes a cycle until the one the branch made the other way round
+/// is undone. So the steps that failed run again, as long as a pass gets
+/// one through; what still fails is returned, one conflict each.
+fn apply(w: &Writer<'_>, mut pending: Vec<(Step<'_>, &[i64])>) -> Result<Vec<String>> {
+    loop {
+        let before = pending.len();
+        let mut failed = Vec::new();
+        let mut errors = Vec::new();
+        for (step, events) in pending {
+            match savepoint(w, || step.run(w)) {
+                Ok(()) => mark_reverted(w, events)?,
+                Err(e) => {
+                    errors.push(step.failure(&e));
+                    failed.push((step, events));
+                }
+            }
+        }
+        if failed.is_empty() || failed.len() == before {
+            return Ok(errors);
+        }
+        pending = failed;
+    }
+}
+
 /// The name and state of the row of `branches` that is the base (#330):
 /// none, as long as nothing registered it.
 const BASE_ROW: &str = "SELECT b.name, b.state FROM branches b
@@ -974,45 +1040,32 @@ impl Store {
                 actor: &undo,
             };
             let mut p = plan(w.conn, name)?;
-            let mut failed: BTreeSet<i64> = BTreeSet::new();
-
-            for item in &p.discard {
-                if let Err(e) = savepoint(w, || discard_item(w, item)) {
-                    p.conflicts.push(format!(
-                        "#{} \"{}\": not discarded: {e}",
-                        item.id, item.title
-                    ));
-                    failed.insert(item.id);
-                }
-            }
-            let mut by_item: BTreeMap<i64, Vec<&FieldChange>> = BTreeMap::new();
-            for c in &p.restore {
-                if !failed.contains(&c.item) {
+            let failed = {
+                // An item is either discarded or restored, never both:
+                // `plan` restores nothing of an item it discards.
+                let events = |id: i64| p.item_events.get(&id).map_or(&[][..], Vec::as_slice);
+                let mut by_item: BTreeMap<i64, Vec<&FieldChange>> = BTreeMap::new();
+                for c in &p.restore {
                     by_item.entry(c.item).or_default().push(c);
                 }
-            }
-            for (id, changes) in by_item {
-                if let Err(e) = savepoint(w, || restore_item(w, id, &changes)) {
-                    p.conflicts.push(format!("#{id}: not restored: {e}"));
-                    failed.insert(id);
-                }
-            }
-            for (id, ids) in &p.item_events {
-                if !failed.contains(id) {
-                    mark_reverted(w, ids)?;
-                }
-            }
-            let mut link_failed = Vec::new();
-            for (l, ids) in &p.link_events {
-                match savepoint(w, || restore_link(w, l)) {
-                    Ok(()) => mark_reverted(w, ids)?,
-                    Err(e) => link_failed.push(format!(
-                        "link #{} {} #{}: not restored: {e}",
-                        l.src, l.kind, l.dst
-                    )),
-                }
-            }
-            p.conflicts.extend(link_failed);
+                let steps = p
+                    .discard
+                    .iter()
+                    .map(|i| (Step::Discard(i), events(i.id)))
+                    .chain(
+                        by_item
+                            .into_iter()
+                            .map(|(id, changes)| (Step::Restore(id, changes), events(id))),
+                    )
+                    .chain(
+                        p.link_events
+                            .iter()
+                            .map(|(l, ids)| (Step::Link(l), ids.as_slice())),
+                    )
+                    .collect();
+                apply(w, steps)?
+            };
+            p.conflicts.extend(failed);
             mark_reverted(w, &p.noop_events)?;
             for id in &p.handoffs {
                 w.conn.execute(

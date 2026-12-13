@@ -330,6 +330,128 @@ fn states_from_before_v18_are_held_only_where_the_restore_touches_them() {
     assert_eq!(a.claimed_by.as_deref(), Some("session-old"), "untouched");
 }
 
+fn reparent(s: &mut Store, id: i64, parent: Option<i64>) {
+    s.update_item(
+        id,
+        ItemPatch {
+            parent_id: Some(parent),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+}
+
+/// The events of `branch` the discard left unreverted.
+fn unreverted(s: &Store, branch: &str) -> i64 {
+    s.connection()
+        .query_row(
+            "SELECT count(*) FROM events
+              WHERE branch = ?1 AND target_type IN ('item', 'link') AND reverted_at IS NULL",
+            [branch],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// #339: two tasks of the branch, the older moved under the newer. In
+/// decreasing id order the parent comes first, with its child still open:
+/// it goes once the child has.
+#[test]
+fn a_parent_created_after_its_child_is_discarded() {
+    let mut s = store();
+    on(&mut s, "feat");
+    let child = task(&mut s, Kind::Task, "Older, the child");
+    let parent = task(&mut s, Kind::Task, "Newer, the parent");
+    reparent(&mut s, child, Some(parent));
+
+    on(&mut s, "main");
+    let done = s.discard_branch("feat").unwrap();
+    assert!(done.conflicts.is_empty(), "{:?}", done.conflicts);
+    for id in [child, parent] {
+        assert_eq!(s.get_item(id).unwrap().status, Status::Discarded, "#{id}");
+    }
+    assert_eq!(unreverted(&s, "feat"), 0);
+}
+
+/// #339, the scenario of the bug: a task created on the branch that took
+/// an existing one as its child. The child leaves it only when its parent
+/// goes back, which comes after the discards.
+#[test]
+fn a_parent_that_adopted_an_existing_task_is_discarded() {
+    let mut s = store();
+    let old = task(&mut s, Kind::Task, "Old parent");
+    let mut c = NewItem::new(Kind::Task, "Existing task");
+    c.parent_id = Some(old);
+    let existing = s.create_item(c).unwrap();
+
+    on(&mut s, "feat");
+    let new = task(&mut s, Kind::Task, "Created on the branch");
+    reparent(&mut s, existing, Some(new));
+
+    on(&mut s, "main");
+    assert!(s.discard_plan("feat").unwrap().conflicts.is_empty());
+    let done = s.discard_branch("feat").unwrap();
+    assert!(done.conflicts.is_empty(), "{:?}", done.conflicts);
+    assert_eq!(s.get_item(new).unwrap().status, Status::Discarded);
+    let existing = s.get_item(existing).unwrap();
+    assert_eq!(
+        (existing.parent_id, existing.status),
+        (Some(old), Status::Open)
+    );
+    assert_eq!(unreverted(&s, "feat"), 0);
+}
+
+/// The other way round from #339: an existing task closed on main that the
+/// branch reopened and gave a child. It closes again only once the child
+/// is discarded, so restoring every field before discarding would not do.
+#[test]
+fn a_parent_reopened_on_the_branch_closes_after_its_new_child() {
+    let mut s = store();
+    let parent = task(&mut s, Kind::Task, "Closed on main");
+    done(&mut s, parent).unwrap();
+
+    on(&mut s, "feat");
+    s.set_status(parent, Status::Open, None).unwrap();
+    let mut c = NewItem::new(Kind::Task, "Child on the branch");
+    c.parent_id = Some(parent);
+    let child = s.create_item(c).unwrap();
+
+    on(&mut s, "main");
+    let d = s.discard_branch("feat").unwrap();
+    assert!(d.conflicts.is_empty(), "{:?}", d.conflicts);
+    assert_eq!(s.get_item(child).unwrap().status, Status::Discarded);
+    assert_eq!(s.get_item(parent).unwrap().status, Status::Done);
+}
+
+/// Links wait on each other too: the branch turned `a blocks b` around.
+/// Putting `a blocks b` back first would close a cycle with `b blocks a`,
+/// which goes in the same discard.
+#[test]
+fn blocks_turned_around_on_the_branch_go_back() {
+    let mut s = store();
+    let a = task(&mut s, Kind::Task, "A");
+    let b = task(&mut s, Kind::Task, "B");
+    s.link(a, LinkKind::Blocks, b).unwrap();
+
+    on(&mut s, "feat");
+    s.unlink(a, LinkKind::Blocks, b).unwrap();
+    s.link(b, LinkKind::Blocks, a).unwrap();
+
+    on(&mut s, "main");
+    let d = s.discard_branch("feat").unwrap();
+    assert!(d.conflicts.is_empty(), "{:?}", d.conflicts);
+    let blocks: Vec<(i64, i64)> = s
+        .connection()
+        .prepare("SELECT src_id, dst_id FROM links WHERE kind = 'blocks'")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(blocks, [(a, b)]);
+    assert_eq!(unreverted(&s, "feat"), 0);
+}
+
 #[test]
 fn merge_keeps_everything() {
     let mut s = store();
