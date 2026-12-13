@@ -235,7 +235,8 @@ fn parse(stdout: &str) -> Result<Verdict, String> {
 }
 
 /// The model's JSON answer inside the CLI's JSON result (`result`,
-/// sometimes inside a code fence).
+/// sometimes inside a code fence): what the three judges that run the
+/// `claude` CLI and the session summary (`summary.rs`) read.
 pub(crate) fn answer_json(stdout: &str) -> Result<Value, String> {
     let outer: Value =
         serde_json::from_str(stdout.trim()).map_err(|e| format!("unexpected output: {e}"))?;
@@ -246,10 +247,19 @@ pub(crate) fn answer_json(stdout: &str) -> Result<Value, String> {
         ));
     }
     let text = outer["result"].as_str().ok_or("no result in the output")?;
-    let (Some(a), Some(b)) = (text.find('{'), text.rfind('}')) else {
-        return Err("the answer had no JSON".to_owned());
-    };
-    serde_json::from_str(&text[a..=b]).map_err(|e| format!("unreadable answer: {e}"))
+    json_object(text)
+}
+
+/// The JSON object in a model's text: from its first `{` to the last `}`
+/// after it, so a code fence or a sentence around it does not matter. A
+/// `}` only before the first `{` (`} see {`) is no JSON, not a slice that
+/// ends before it starts and panics (#384).
+fn json_object(text: &str) -> Result<Value, String> {
+    let object = text
+        .find('{')
+        .and_then(|a| text[a..].rfind('}').map(|b| &text[a..=a + b]))
+        .ok_or("the answer had no JSON")?;
+    serde_json::from_str(object).map_err(|e| format!("unreadable answer: {e}"))
 }
 
 #[cfg(test)]
@@ -270,5 +280,28 @@ mod tests {
         assert_eq!(parse(none).unwrap(), Verdict::default());
         assert!(parse(r#"{"is_error":true,"result":"rate limited"}"#).is_err());
         assert!(parse("not json").is_err());
+    }
+
+    /// #384: braces out of order in the model's text are an error the
+    /// caller reports, never a panic; the object after a stray `}` is read.
+    #[test]
+    fn braces_out_of_order_are_no_json_not_a_panic() {
+        let answer = |text: &str| answer_json(&serde_json::json!({"result": text}).to_string());
+        for text in ["} see {", "}{", "} {\"kind\": \"bug\"", "no braces", "{"] {
+            assert_eq!(
+                answer(text),
+                Err("the answer had no JSON".to_owned()),
+                "{text:?}"
+            );
+        }
+        assert!(
+            answer("{not json}")
+                .unwrap_err()
+                .starts_with("unreadable answer")
+        );
+        assert_eq!(
+            answer("A } from a quote, then {\"kind\": \"bug\"} and prose.").unwrap(),
+            serde_json::json!({"kind": "bug"})
+        );
     }
 }

@@ -1558,7 +1558,15 @@ fn a_failing_relevance_judge_is_said_once_and_recorded() {
 /// A stand-in for the `claude` CLI as the relevance judge: saves its
 /// arguments next to itself and keeps no entry.
 fn fake_relevance_claude(dir: &Path) -> std::path::PathBuf {
-    let answer = r#"{"is_error":false,"result":"{\"needed\": []}"}"#;
+    fake_claude_answering(dir, r#"{"needed": []}"#)
+}
+
+/// A stand-in for the `claude` CLI whose model answers `result` (no `%`,
+/// `<`, `>`, `|`, `&`, `^` nor `'`: it goes through `echo`), wrapped as
+/// `claude -p --output-format json` wraps it; saves its arguments next to
+/// itself.
+fn fake_claude_answering(dir: &Path, result: &str) -> std::path::PathBuf {
+    let answer = json!({"is_error": false, "result": result}).to_string();
     if cfg!(windows) {
         let p = dir.join("fake-claude.cmd");
         std::fs::write(
@@ -1689,6 +1697,89 @@ fn context_runs_the_judge_it_is_asked_for_or_says_why_not() {
     assert!(!ok_ && err.contains("--prompt only"), "{err}");
     let (ok_, _, err) = run(&["context", "--judge", "off"], &[]);
     assert!(!ok_ && err.contains("--prompt"), "{err}");
+}
+
+/// #384: a model's answer with a `}` before its first `{` and none after
+/// it is a judge that failed, not a panic: the item and the topic are
+/// created with the note that says why, and the message gets the
+/// mechanical selection.
+#[test]
+fn an_answer_with_braces_out_of_order_fails_the_judge_without_a_panic() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    let cwd = d.to_str().unwrap();
+    ok(d, &db, &["init"]);
+    ok(d, &db, &["add", "Parser de configuração", "--kind", "note"]);
+    let fake = fake_claude_answering(d, "} see {");
+    let fake = fake.to_str().unwrap();
+    // The user's own ~/.claude settings stay out.
+    let base = [
+        ("NOMD_JUDGE_CMD", fake),
+        ("USERPROFILE", cwd),
+        ("HOME", cwd),
+    ];
+    let run = |args: &[&str], stdin: &str, env: &[(&str, &str)]| -> (String, String) {
+        let out = nomd_env(d, &db, args, stdin, None, &[&base[..], env].concat());
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "nomd {args:?}: {err}");
+        (String::from_utf8(out.stdout).unwrap(), err)
+    };
+    let no_json = "the answer had no JSON";
+
+    // The kind judge (`nomd add`, like create_item).
+    let (out, err) = run(
+        &["add", "Lexer drops the BOM", "--kind", "bug"],
+        "",
+        &[("NOMD_KIND_JUDGE", "claude")],
+    );
+    assert!(out.contains("created #2"), "{out}{err}");
+    assert!(
+        out.contains(&format!(
+            "the second opinion on the kind did not run: {no_json}"
+        )),
+        "{out}{err}"
+    );
+
+    // The topic judge (`nomd topic add`, like create_topic).
+    let topic = |name: &str, desc: &str, seen: &str, judge: &str| {
+        run(
+            &["topic", "add", name, desc, "--seen", seen],
+            "",
+            &[("NOMD_JUDGE", judge)],
+        )
+    };
+    topic(
+        "rede",
+        "Networking: uploads, retries, HTTP errors and timeouts.",
+        "1",
+        "off",
+    );
+    let (out, err) = topic(
+        "lexer",
+        "Tokenizer of the configuration language: BOM, escapes.",
+        "2",
+        "claude",
+    );
+    assert!(out.contains("lexer"), "{out}{err}");
+    assert!(
+        format!("{out}{err}").contains(&format!("the semantic check did not run ({no_json})")),
+        "{out}{err}"
+    );
+
+    // The relevance judge (the message hook): the mechanical selection.
+    let relevance = [("NOMD_RELEVANCE", "claude")];
+    let start = json!({"session_id": "cc-1", "cwd": cwd, "source": "startup"});
+    run(&["hook", "session-start"], &start.to_string(), &relevance);
+    let prompt = json!({"session_id": "cc-1", "cwd": cwd, "prompt": "parser de configuração"});
+    let (out, err) = run(&["hook", "prompt"], &prompt.to_string(), &relevance);
+    let v: Value = serde_json::from_str(&out).unwrap_or(Value::Null);
+    let ctx = context(&v);
+    assert!(ctx.contains("Parser de configuração"), "{out}{err}");
+    assert!(
+        ctx.contains("the relevance judge failed on this message") && ctx.contains(no_json),
+        "{ctx}"
+    );
 }
 
 /// #165: a database migrated by a newer nomd. The message hook warns and

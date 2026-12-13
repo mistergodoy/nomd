@@ -268,22 +268,10 @@ fn tool_line(block: &Value) -> String {
     format!("[{name}{about}]")
 }
 
-/// The CLI's JSON result, whose `result` holds `{"done", "next"}`.
+/// The CLI's JSON result, whose `result` holds `{"done", "next"}`, read as
+/// the judges read theirs (#384).
 fn parse(stdout: &str) -> Result<(String, String), String> {
-    let outer: Value =
-        serde_json::from_str(stdout.trim()).map_err(|e| format!("unexpected output: {e}"))?;
-    if outer["is_error"].as_bool() == Some(true) {
-        return Err(format!(
-            "claude reported an error: {}",
-            outer["result"].as_str().unwrap_or("?")
-        ));
-    }
-    let text = outer["result"].as_str().ok_or("no result in the output")?;
-    let (Some(a), Some(b)) = (text.find('{'), text.rfind('}')) else {
-        return Err("the answer had no JSON".to_owned());
-    };
-    let answer: Value =
-        serde_json::from_str(&text[a..=b]).map_err(|e| format!("unreadable answer: {e}"))?;
+    let answer = crate::judge::answer_json(stdout)?;
     // Masked before the cut (#311): cut first, a key across it loses its
     // shape, and the handoff, which masks what it is given, kept its start.
     let field = |k: &str, max: usize| {
@@ -342,6 +330,12 @@ mod tests {
         );
         assert!(parse(r#"{"is_error":false,"result":"{\"done\": \"x\"}"}"#).is_err());
         assert!(parse(r#"{"is_error":true,"result":"rate limited"}"#).is_err());
+        // #384: a `}` before the first `{` is no JSON, not a panic that
+        // leaves the run without its line in summary.log.
+        assert_eq!(
+            parse(r#"{"is_error":false,"result":"} see {"}"#),
+            Err("the answer had no JSON".to_owned())
+        );
     }
 
     /// #311: a key across the cut of `done` is masked whole, not cut into a
