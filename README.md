@@ -109,7 +109,9 @@ session that ends without `record_session`, or dies, still leaves a pending
 handoff, marked *automatic*: first from the draft, then summarized by Haiku
 from the transcript (about US$ 0.01, run outside the session;
 `NOMD_SUMMARY=off` keeps only the draft). A session that only answered
-questions leaves none. When the brief and the pending handoffs leave less
+questions leaves none. Resumed, a session with an automatic handoff gets a
+new one when it ends again if it wrote to the database, committed or changed
+files since; otherwise the old one stays. When the brief and the pending handoffs leave less
 room than 200 characters of each part, the automatic handoff is recorded
 whole but closed: it is on the web page, not at the start.
 

@@ -223,3 +223,44 @@ fn superseded_knowledge_with_work_open_under_it_goes_back_to_open() {
     assert_eq!(status_change(6), changed("in_progress", "discarded"));
     assert_eq!(s.get_item(8).unwrap().status, Status::Open);
 }
+
+/// #362: 0026 keeps with each handoff the files it named. A handoff
+/// recorded before takes the files of the session's last hook, those of
+/// its end when nomd wrote it: resumed with nothing new, the session keeps
+/// its automatic handoff. Without them, its files read as new.
+#[test]
+fn a_handoff_before_0026_names_the_files_of_the_sessions_last_hook() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("state.db");
+    let conn = old_database(&path, 25);
+    conn.execute_batch(
+        "INSERT INTO sessions(id, external_id, ended_at, summary, next_step, handoff_source,
+                              start_files, files, start_commit, commit_hash, handoff_commit)
+         VALUES (1, 'claude-old', '2026-12-01T00:00:00Z', 'last request: \"x\"', 'check',
+                 'draft', '', 'src/a.rs', 'aaa', 'aaa', 'aaa'),
+                (2, 'claude-none', '2026-12-01T00:00:00Z', NULL, NULL, NULL,
+                 '', 'src/b.rs', 'aaa', 'aaa', NULL);",
+    )
+    .unwrap();
+    drop(conn);
+
+    let mut s = Store::open(&path, Actor::default()).unwrap();
+    assert_eq!(version(&path), db::schema_version());
+    let named = |s: &Store, id: i64| -> Option<String> {
+        s.connection()
+            .query_row(
+                "SELECT handoff_files FROM sessions WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(named(&s, 1).as_deref(), Some("src/a.rs"));
+    assert_eq!(named(&s, 2), None, "no handoff");
+
+    s.start_session(Some("claude-old")).unwrap();
+    s.end_session(None).unwrap();
+    let h = s.get_session(1).unwrap().unwrap();
+    assert_eq!(h.summary.as_deref(), Some("last request: \"x\""));
+    assert_eq!(h.next_step.as_deref(), Some("check"));
+}

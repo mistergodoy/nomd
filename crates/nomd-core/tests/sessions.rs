@@ -1177,6 +1177,124 @@ fn a_session_resumed_with_nothing_new_keeps_its_handoff() {
     assert!(!s.needs_handoff().unwrap());
 }
 
+/// What one hook sees, recorded as hook.rs does: a hook that can run
+/// between turns (`between`: the message, the start, the end) first leaves
+/// out what moved while the session was idle.
+fn hook(s: &mut Store, between: bool, prompt: Option<&str>, files: &[String], head: &str) {
+    let seen = Activity {
+        prompt,
+        files,
+        head: Some(head),
+        transcript: Some("/tmp/t.jsonl"),
+        ..Activity::default()
+    };
+    if between {
+        s.note_idle(&seen).unwrap();
+    }
+    s.note_activity(&seen).unwrap();
+}
+
+/// A resume of session `ext`, then one turn: the message `prompt` with the
+/// worktree as `before`, the turn leaving it as `after`, and the end of the
+/// process (the agent records no handoff). Answers the session's handoff.
+fn resumed_turn(
+    s: &mut Store,
+    ext: &str,
+    prompt: &str,
+    before: (&[String], &str),
+    after: (&[String], &str),
+) -> nomd_core::Session {
+    let id = s.start_session(Some(ext)).unwrap();
+    hook(s, true, None, before.0, before.1);
+    s.set_turn_open(false).unwrap();
+    hook(s, true, Some(prompt), before.0, before.1);
+    s.set_turn_open(true).unwrap();
+    // The Stop hook: what moved in the turn is the session's.
+    hook(s, false, None, after.0, after.1);
+    s.set_turn_open(false).unwrap();
+    hook(s, true, None, after.0, after.1);
+    s.end_session(Some(after.1)).unwrap();
+    s.get_session(id).unwrap().unwrap()
+}
+
+/// #362: a session resumed after nomd wrote its automatic handoff gets a
+/// new one at its end when it did something since, as `did_something`
+/// counts it: wrote to the database, committed, or changed files. It used
+/// to be made again only after a write: one that only edited files and
+/// committed kept the last request, the files and the commits of before
+/// the resume. One that only answered a question keeps its handoff.
+#[test]
+fn a_resumed_session_that_only_changes_files_or_commits_gets_a_new_handoff() {
+    let (a, b, c) = ("1111111aaaa", "2222222bbbb", "3333333cccc");
+    let none: &[String] = &[];
+    let new = files(&["src/new.rs"]);
+    let mut s = store();
+    let sid = s.start_session(Some("claude-r")).unwrap();
+    hook(&mut s, true, None, none, a);
+    hook(&mut s, true, Some("first request"), none, a);
+    s.set_turn_open(true).unwrap();
+    let one = s.create_item(NewItem::new(Kind::Task, "one")).unwrap();
+    hook(&mut s, false, None, none, a);
+    s.set_turn_open(false).unwrap();
+    s.end_session(Some(a)).unwrap();
+    let first = s.get_session(sid).unwrap().unwrap().summary.unwrap();
+    assert!(first.contains("\"first request\""), "{first}");
+
+    // It only makes a file.
+    let h = resumed_turn(&mut s, "claude-r", "second request", (none, a), (&new, a));
+    let summary = h.summary.unwrap();
+    assert_eq!(h.handoff_source.as_deref(), Some("draft"));
+    assert!(
+        summary.contains("\"second request\"")
+            && summary.contains(&format!("created #{one}"))
+            && summary.contains("src/new.rs"),
+        "{summary}"
+    );
+    assert_eq!(pending(&s), vec![sid]);
+
+    // It only commits it.
+    let h = resumed_turn(&mut s, "claude-r", "third request", (&new, a), (none, b));
+    let summary = h.summary.unwrap();
+    assert!(
+        summary.contains("\"third request\"")
+            && summary.contains("commits: 1111111..2222222")
+            && !summary.contains("src/new.rs"),
+        "{summary}"
+    );
+
+    // It only answers a question: the handoff stays.
+    let h = resumed_turn(&mut s, "claude-r", "a question", (none, b), (none, b));
+    assert_eq!(h.summary.as_deref(), Some(summary.as_str()));
+
+    // Rewritten by the model, it is made from the draft again after a
+    // file changed.
+    assert!(s.take_summary_job(sid).unwrap().is_some());
+    assert!(s.set_model_handoff(sid, "Made #1.", "Go on.").unwrap());
+    let h = resumed_turn(&mut s, "claude-r", "fourth request", (none, b), (&new, b));
+    assert_eq!(h.handoff_source.as_deref(), Some("draft"));
+    assert!(
+        h.summary.as_deref().unwrap().contains("\"fourth request\""),
+        "{:?}",
+        h.summary
+    );
+
+    // Someone else commits its file while it is idle: not its work. HEAD
+    // and the file left the handoff, which stays.
+    let before = s.get_session(sid).unwrap().unwrap().summary;
+    let h = resumed_turn(&mut s, "claude-r", "another question", (none, c), (none, c));
+    assert_eq!(h.summary, before);
+
+    // It restores a file it had changed: the handoff names it no more.
+    let h = resumed_turn(&mut s, "claude-r", "fifth request", (none, c), (&new, c));
+    assert!(h.summary.unwrap().contains("src/new.rs"));
+    let h = resumed_turn(&mut s, "claude-r", "undo it", (&new, c), (none, c));
+    let summary = h.summary.unwrap();
+    assert!(
+        summary.contains("\"undo it\"") && !summary.contains("src/new.rs"),
+        "{summary}"
+    );
+}
+
 /// #285: the claims of a subagent released when it stops are not a write
 /// of the session's: a handoff recorded before is still current.
 #[test]

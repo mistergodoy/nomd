@@ -2897,7 +2897,7 @@ impl Writer<'_> {
         }
         self.conn.execute(
             "UPDATE sessions SET handoff_event = (SELECT max(id) FROM events),
-                    handoff_commit = coalesce(?2, commit_hash)
+                    handoff_commit = coalesce(?2, commit_hash), handoff_files = files
               WHERE id = ?1",
             params![id, head],
         )?;
@@ -3053,20 +3053,7 @@ impl Store {
         let Some(id) = self.actor.session_id else {
             return Ok(false);
         };
-        Ok(self.conn.query_row(
-            "SELECT EXISTS (
-                 SELECT 1 FROM events e
-                  WHERE e.session_id = ?1
-                    AND e.id > coalesce((SELECT handoff_event FROM sessions WHERE id = ?1), 0)
-                    AND e.target_type <> 'session')
-                 OR EXISTS (
-                 SELECT 1 FROM sessions
-                  WHERE id = ?1 AND commit_hash IS NOT NULL
-                    AND coalesce(handoff_commit, start_commit) IS NOT NULL
-                    AND commit_hash <> coalesce(handoff_commit, start_commit))",
-            [id],
-            |r| r.get(0),
-        )?)
+        crate::draft::wrote_or_committed_since_handoff(&self.conn, id)
     }
 
     /// Context epoch of the actor's session (0 without one).

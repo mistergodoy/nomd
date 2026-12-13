@@ -51,6 +51,17 @@
 //! the base would have the base's tip there, which made a branch deleted
 //! unmerged read as merged.
 //!
+//! A session resumed after nomd wrote its automatic handoff gets a new one
+//! at its end when it did something since, as [`Draft::did_something`]
+//! counts work (#362): it wrote, committed (as the Stop hook counts both),
+//! or its own changed files are not those the handoff named
+//! (`handoff_files`). Only a write counted before, and one that only
+//! edited files and committed kept the handoff of before the resume. The
+//! files of the handoff that leave the status while the session is idle
+//! leave what it names, as HEAD moved while idle moves the commit it names
+//! (`Store::note_idle`). Names, not contents: more changes to a file the
+//! handoff already named are not seen.
+//!
 //! What the session wrote is what its events say: those signed by it that
 //! are not about sessions. What nomd writes on its own is signed by no
 //! session (#285): the claims released when a session or a subagent ends,
@@ -261,9 +272,19 @@ fn file_list(files: &[String]) -> Vec<&str> {
     files
 }
 
-fn lines(text: Option<String>) -> Vec<String> {
-    text.map(|t| t.lines().map(str::to_owned).collect())
+/// The session's own files in `files` (one per line, as `sessions.files`
+/// and `handoff_files` keep them): those not in its baseline
+/// `start_files`. `files` leaves the baseline out since #284; a row
+/// written before it has every changed file there, and the baseline may
+/// have grown since (`note_idle`).
+fn own_files(start_files: Option<&str>, files: Option<&str>) -> Vec<String> {
+    let before: BTreeSet<&str> = start_files.unwrap_or_default().lines().collect();
+    files
         .unwrap_or_default()
+        .lines()
+        .filter(|f| !before.contains(f))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// The draft of session `id`.
@@ -281,14 +302,7 @@ pub(crate) fn load(conn: &Connection, id: i64) -> Result<Draft> {
         [id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     )?;
-    // `files` leaves the baseline out since #284; a row written before it
-    // has every changed file there, and the baseline may have grown since
-    // (`note_idle`).
-    let before: BTreeSet<String> = lines(start_files).into_iter().collect();
-    let files = lines(files)
-        .into_iter()
-        .filter(|f| !before.contains(f))
-        .collect();
+    let files = own_files(start_files.as_deref(), files.as_deref());
 
     let mut created = BTreeSet::new();
     let mut changed = BTreeSet::new();
@@ -452,14 +466,14 @@ impl Writer<'_> {
             )?;
         }
         // A model's text covers what the draft it rewrites covered, up to
-        // the same event and commit (#333): a session that got the draft has
-        // this handoff as it is now (`store::handoff_seen`), and what the
-        // session wrote or committed after the draft (resumed meanwhile) is
-        // still after its handoff.
+        // the same event, commit and files (#333): a session that got the
+        // draft has this handoff as it is now (`store::handoff_seen`), and
+        // what the session wrote, committed or changed after the draft
+        // (resumed meanwhile) is still after its handoff.
         if source == "draft" {
             self.conn.execute(
                 "UPDATE sessions SET handoff_event = (SELECT max(id) FROM events),
-                        handoff_commit = commit_hash
+                        handoff_commit = commit_hash, handoff_files = files
                   WHERE id = ?1",
                 [id],
             )?;
@@ -468,7 +482,8 @@ impl Writer<'_> {
     }
 
     /// When session `id` ends: if it left no handoff (or only an automatic
-    /// one, and wrote since), and did something, its draft becomes one.
+    /// one, and did something since: [`worked_since_handoff`]), and did
+    /// something, its draft becomes one.
     pub(crate) fn handoff_from_draft(&self, id: i64) -> Result<bool> {
         let (summary, source): (Option<String>, Option<String>) = self.conn.query_row(
             "SELECT summary, handoff_source FROM sessions WHERE id = ?1",
@@ -479,8 +494,8 @@ impl Writer<'_> {
             (None, _) => true,
             (Some(_), None) => false,
             // An automatic handoff is made again if the session (resumed)
-            // wrote after it.
-            (Some(_), Some(_)) => wrote_since_handoff(self.conn, id)?,
+            // did something after it (#362).
+            (Some(_), Some(_)) => worked_since_handoff(self.conn, id)?,
         };
         if !due {
             return Ok(false);
@@ -554,16 +569,49 @@ fn cut_chars(text: &str, max: usize) -> String {
     s
 }
 
-fn wrote_since_handoff(conn: &Connection, id: i64) -> Result<bool> {
+/// Whether session `id` wrote something, or committed, after its last
+/// handoff: what the Stop hook asks a handoff for
+/// ([`Store::needs_handoff`]). The commit is the HEAD the hooks last saw
+/// (`commit_hash`), against the one at the handoff, or at the start
+/// without one.
+pub(crate) fn wrote_or_committed_since_handoff(conn: &Connection, id: i64) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS (
              SELECT 1 FROM events e
               WHERE e.session_id = ?1
                 AND e.id > coalesce((SELECT handoff_event FROM sessions WHERE id = ?1), 0)
-                AND e.target_type <> 'session')",
+                AND e.target_type <> 'session')
+             OR EXISTS (
+             SELECT 1 FROM sessions
+              WHERE id = ?1 AND commit_hash IS NOT NULL
+                AND coalesce(handoff_commit, start_commit) IS NOT NULL
+                AND commit_hash <> coalesce(handoff_commit, start_commit))",
         [id],
         |r| r.get(0),
     )?)
+}
+
+/// Whether session `id` did something after its last handoff, as
+/// [`Draft::did_something`] counts work (#362): it wrote or committed
+/// ([`wrote_or_committed_since_handoff`]), or its own changed files are
+/// not those the handoff named (`handoff_files`). Names only: more
+/// changes to a file the handoff named are not seen. Files alone do not
+/// make the Stop hook ask for a handoff: only the end counts them, whose
+/// draft takes the place of an automatic handoff.
+fn worked_since_handoff(conn: &Connection, id: i64) -> Result<bool> {
+    if wrote_or_committed_since_handoff(conn, id)? {
+        return Ok(true);
+    }
+    type Row = (Option<String>, Option<String>, Option<String>);
+    let (start, now, named): Row = conn.query_row(
+        "SELECT start_files, files, handoff_files FROM sessions WHERE id = ?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let own = |files: Option<&str>| -> BTreeSet<String> {
+        own_files(start.as_deref(), files).into_iter().collect()
+    };
+    Ok(own(now.as_deref()) != own(named.as_deref()))
 }
 
 /// What the summarizer needs: the transcript, and the draft handoff it
@@ -665,27 +713,28 @@ impl Store {
     /// session's last hook were moved by someone else: another session in
     /// the same folder, or the person. A handoff that was up to date (or a
     /// session that had not committed yet) then counts from the new HEAD,
-    /// and the files changed since join those already changed when the
-    /// session started: neither the Stop hook nor the draft counts them as
-    /// its work. With a turn open they are the session's, also when the
-    /// turn ended without the Stop hook (interrupted) or a message came in
-    /// the middle of it (#263).
+    /// the files changed since join those already changed when the
+    /// session started, and the handoff's files that left the status leave
+    /// what it names (#362): neither the Stop hook nor the draft counts
+    /// them as its work. With a turn open they are the session's, also when
+    /// the turn ended without the Stop hook (interrupted) or a message came
+    /// in the middle of it (#263).
     pub fn note_idle(&mut self, a: &Activity<'_>) -> Result<()> {
         let Some(id) = self.actor().session_id else {
             return Ok(());
         };
-        type Row = (bool, Option<String>, Option<String>);
+        type Row = (bool, Option<String>, Option<String>, Option<String>);
         let row: Option<Row> = self
             .connection()
             .query_row(
-                "SELECT turn_open, start_files, files FROM sessions WHERE id = ?1",
+                "SELECT turn_open, start_files, files, handoff_files FROM sessions WHERE id = ?1",
                 [id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
         // A turn is open, or no hook has seen the session yet (its first
         // one sets the baseline).
-        let Some((false, Some(start_files), last_files)) = row else {
+        let Some((false, Some(start_files), last_files, named)) = row else {
             return Ok(());
         };
         if let Some(head) = a.head.map(str::trim).filter(|h| !h.is_empty()) {
@@ -705,15 +754,34 @@ impl Store {
         // written before #284 has every changed file in `files`: the same
         // test, as those also in the baseline are there already.
         let own: BTreeSet<&str> = last_files.as_deref().unwrap_or("").lines().collect();
+        let now = file_list(a.files);
         let mut base: BTreeSet<&str> = start_files.lines().collect();
         let before = base.len();
-        base.extend(file_list(a.files).into_iter().filter(|f| !own.contains(f)));
+        base.extend(now.iter().copied().filter(|f| !own.contains(f)));
         if base.len() > before {
             let base = base.into_iter().collect::<Vec<_>>().join("\n");
             self.connection().execute(
                 "UPDATE sessions SET start_files = ?1 WHERE id = ?2",
                 params![base, id],
             )?;
+        }
+        // A file the handoff names that was the session's at its last hook
+        // and is no longer changed left the status since then (committed or
+        // restored by someone else): the handoff names it no more, and the
+        // end does not take that for the session's work (#362). One that
+        // left in a turn of the session's is its own doing, and stays.
+        if let Some(named) = named {
+            let now: BTreeSet<&str> = now.into_iter().collect();
+            let kept: Vec<&str> = named
+                .lines()
+                .filter(|f| now.contains(f) || !own.contains(f))
+                .collect();
+            if kept.len() < named.lines().count() {
+                self.connection().execute(
+                    "UPDATE sessions SET handoff_files = ?1 WHERE id = ?2",
+                    params![kept.join("\n"), id],
+                )?;
+            }
         }
         Ok(())
     }

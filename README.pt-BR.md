@@ -111,7 +111,9 @@ banco. Uma sessão que termina sem `record_session`, ou que morre, ainda deixa
 um handoff pendente, marcado como *automático*: primeiro a partir do
 rascunho, depois resumido pelo Haiku a partir da transcrição (cerca de
 US$ 0,01, fora da sessão; `NOMD_SUMMARY=off` fica só com o rascunho). Uma
-sessão que só respondeu perguntas não deixa nenhum. Quando o brief e os
+sessão que só respondeu perguntas não deixa nenhum. Retomada, uma sessão com
+handoff automático ganha um novo quando termina de novo se escreveu no banco,
+commitou ou mudou arquivos desde ele; senão, o antigo fica. Quando o brief e os
 handoffs pendentes deixam menos espaço que 200 caracteres de cada parte, o
 handoff automático é gravado inteiro, mas já fechado: fica na página web,
 não no início.
