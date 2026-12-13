@@ -148,6 +148,74 @@ fn names_are_slugs_and_kinds_or_statuses_are_reserved() {
     assert!(refused(create(&mut s, topic("ui", "curta"))).contains("description"));
 }
 
+/// #368: a kind or status is compared without the stemmer, which is
+/// Portuguese: `dono` is not `done`, `progresso` is not `in-progress`,
+/// `notar` is not `note`. Plurals, accents, the feminine and the
+/// stopwords of the status still make the same word.
+#[test]
+fn kinds_and_statuses_are_compared_without_the_stem() {
+    let mut s = store();
+    for (name, description) in [
+        ("dono", "Pedidos e decisões do dono do projeto, com a data"),
+        ("progresso", "Medidas de avanço do roadmap entre as versões"),
+        (
+            "notar",
+            "Sinais que o agente deve perceber sozinho na conversa",
+        ),
+    ] {
+        assert_eq!(create(&mut s, topic(name, description)).unwrap(), name);
+    }
+    // As an alias too (in another project: here it would be `dono`).
+    let mut other = store();
+    let t = NewTopic {
+        aliases: vec!["dona".into()],
+        ..topic(
+            "responsavel",
+            "Quem responde por cada parte do código e revisa as mudanças",
+        )
+    };
+    assert_eq!(create(&mut other, t).unwrap(), "responsavel");
+    let (_, topics) = other.list_topics().unwrap();
+    let t = topics.iter().find(|t| t.name == "responsavel").unwrap();
+    assert_eq!(t.aliases, ["dona"]);
+
+    for name in [
+        "notas",
+        "Notes",
+        "bugs",
+        "tarefas",
+        "tasks",
+        "feitos",
+        "Feitas",
+        "Concluídas",
+        "aberta",
+        "bloqueadas",
+        "descartada",
+        "Dívidas",
+        "Done",
+        "in-progress",
+        "em andamento",
+        "decisions",
+    ] {
+        let m = refused(create(
+            &mut s,
+            topic(name, "Qualquer coisa que se queira marcar"),
+        ));
+        assert!(m.contains("kind or status"), "{name}: {m}");
+    }
+    for alias in ["concluidos", "Pendências", "done"] {
+        let m = refused(other.update_topic(
+            "responsavel",
+            TopicPatch {
+                add_aliases: vec![alias.into()],
+                ..Default::default()
+            },
+            &NoJudge,
+        ));
+        assert!(m.contains("kind or status"), "{alias}: {m}");
+    }
+}
+
 /// #366: `todo` is a name (the product's list), not a stopword; a name of
 /// stopwords only is still refused.
 #[test]

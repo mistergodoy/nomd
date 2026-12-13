@@ -8,8 +8,11 @@
 //! 1. **Read the list first**: the caller passes the `topics_version` it got
 //!    from [`Store::list_topics`]; any topic change since bumps it.
 //! 2. **Same name**: once normalized like the search (accents, plurals,
-//!    stem), a name equal to an existing topic, alias, kind or status is
-//!    refused outright.
+//!    stem), a name equal to an existing topic or alias is refused
+//!    outright. So is a kind or status (`bugs`, `Decisões`, `em andamento`),
+//!    compared without the stem (#368): the search's stemmer is Portuguese,
+//!    and on the English kinds and statuses it refused Portuguese words
+//!    that are no form of them (`dono` as `done`).
 //! 3. **Close**: a name a typo away, one name containing the other, one
 //!    named in the other's description, or descriptions sharing most of
 //!    their words. Refused unless the caller says, for each close topic,
@@ -30,7 +33,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 
-use crate::search::{name_words, terms};
+use crate::search::{name_words, name_words_unstemmed, terms};
 use crate::store::Writer;
 use crate::{Error, Result, Status, Store};
 
@@ -52,7 +55,9 @@ const DESCRIPTION_OVERLAP: f64 = 0.5;
 const DESCRIPTION_MIN_COMMON: usize = 3;
 
 /// Kinds and statuses, in English and Portuguese: they already have their
-/// own fields, a topic must not repeat them.
+/// own fields, a topic must not repeat them. A name is compared with them
+/// by [`reserved_key`], without the stemmer (#368), so the feminine of each
+/// Portuguese participle is a word of its own here (aberta, feita).
 const RESERVED: &[&str] = &[
     "task",
     "debt",
@@ -72,11 +77,16 @@ const RESERVED: &[&str] = &[
     "erro",
     "defeito",
     "aberto",
+    "aberta",
     "andamento",
     "bloqueado",
+    "bloqueada",
     "feito",
+    "feita",
     "concluido",
+    "concluida",
     "descartado",
+    "descartada",
     "pendente",
     "pendencia",
 ];
@@ -269,9 +279,22 @@ fn check_slug(s: &str, what: &str, raw: &str) -> Result<()> {
 /// leading zeros: the search drops one-character terms, and fase-6 and
 /// fase-7 are not the same name.
 fn key(slug: &str) -> Vec<String> {
+    key_by(slug, name_words)
+}
+
+/// [`key`] without the stemmer: accents, plurals and stopwords only. What
+/// a name is compared with [`RESERVED`] by (#368): the stemmer is
+/// Portuguese and the list has English words, which it joined with
+/// Portuguese ones that are no form of them (dono refused as done,
+/// progresso as in-progress, notar as note).
+fn reserved_key(slug: &str) -> Vec<String> {
+    key_by(slug, name_words_unstemmed)
+}
+
+fn key_by(slug: &str, words: fn(&str, usize) -> Vec<String>) -> Vec<String> {
     let is_number = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
-    let words: Vec<&str> = slug.split('-').filter(|p| !is_number(p)).collect();
-    let mut k = name_words(&words.join(" "), 16);
+    let parts: Vec<&str> = slug.split('-').filter(|p| !is_number(p)).collect();
+    let mut k = words(&parts.join(" "), 16);
     for part in slug.split('-').filter(|p| is_number(p)) {
         let n = part.trim_start_matches('0');
         let n = if n.is_empty() { "0" } else { n };
@@ -289,8 +312,10 @@ fn without_digits(slug: &str) -> String {
     slug.chars().filter(|c| !c.is_ascii_digit()).collect()
 }
 
-fn reserved(k: &[String]) -> Option<&'static str> {
-    RESERVED.iter().copied().find(|r| key(r) == k)
+/// The kind or status a name repeats, if any.
+fn reserved(slug: &str) -> Option<&'static str> {
+    let k = reserved_key(slug);
+    RESERVED.iter().copied().find(|r| reserved_key(r) == k)
 }
 
 fn levenshtein(a: &str, b: &str) -> usize {
@@ -567,7 +592,7 @@ fn check_alias(raw: &str, own: &str, all: &[Known]) -> Result<String> {
             "alias {raw:?} has no meaningful word"
         )));
     }
-    if let Some(r) = reserved(&k) {
+    if let Some(r) = reserved(&a) {
         return Err(Error::invalid(format!(
             "alias '{a}' repeats '{r}', a kind or status: items already have that field"
         )));
@@ -728,7 +753,7 @@ impl Store {
                 new.name
             )));
         }
-        if let Some(r) = reserved(&k) {
+        if let Some(r) = reserved(&name) {
             return Err(Error::invalid(format!(
                 "'{name}' repeats '{r}', a kind or status: items already have that field \
                  (list_items filters by kind and status)"

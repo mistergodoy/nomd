@@ -236,22 +236,36 @@ pub fn fts_query(input: &str) -> Option<String> {
 /// those of prose included (`todo`, #366), in order of appearance, at most
 /// `max`. No query syntax: quotes and `*` are plain characters here.
 pub fn terms(text: &str, max: usize) -> Vec<String> {
-    collect_terms(text, max, prose_stopword)
+    collect_terms(text, max, prose_stopword, stem)
 }
 
 /// Terms of a name, a topic's or an alias's: as [`terms`], with the
 /// [`PROSE_STOPWORDS`] kept (#366): a topic `todo` is about the list.
 pub(crate) fn name_words(name: &str, max: usize) -> Vec<String> {
-    collect_terms(name, max, |w| STOPWORDS.contains(&w))
+    collect_terms(name, max, |w| STOPWORDS.contains(&w), stem)
 }
 
-fn collect_terms(text: &str, max: usize, stopword: impl Fn(&str) -> bool) -> Vec<String> {
+/// As [`name_words`], with the plurals joined but no stemmer: for a name
+/// compared with words of both languages, the kinds and statuses a topic
+/// must not repeat (#368). The stemmer is Portuguese: on an English word it
+/// meets Portuguese ones that are no form of it (done and dono, note and
+/// notar, progress and progresso).
+pub(crate) fn name_words_unstemmed(name: &str, max: usize) -> Vec<String> {
+    collect_terms(name, max, |w| STOPWORDS.contains(&w), fold_plural)
+}
+
+fn collect_terms(
+    text: &str,
+    max: usize,
+    stopword: impl Fn(&str) -> bool,
+    normal: fn(&str) -> String,
+) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for w in words(text) {
         if stopword(&w) {
             continue;
         }
-        let s = stem(&w);
+        let s = normal(&w);
         if s.len() > 1 && !out.contains(&s) {
             out.push(s);
             if out.len() == max {
