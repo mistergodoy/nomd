@@ -1561,19 +1561,25 @@ fn fake_relevance_claude(dir: &Path) -> std::path::PathBuf {
     fake_claude_answering(dir, r#"{"needed": []}"#)
 }
 
-/// A stand-in for the `claude` CLI whose model answers `result` (no `%`,
-/// `<`, `>`, `|`, `&`, `^` nor `'`: it goes through `echo`), wrapped as
+/// A stand-in for the `claude` CLI whose model answers `result`, wrapped as
 /// `claude -p --output-format json` wraps it; saves its arguments next to
 /// itself.
 fn fake_claude_answering(dir: &Path, result: &str) -> std::path::PathBuf {
     let answer = json!({"is_error": false, "result": result}).to_string();
+    fake_claude_printing(dir, format!("{answer}\n").as_bytes())
+}
+
+/// A stand-in for the `claude` CLI that reads its stdin and prints
+/// `stdout` byte for byte (from a file, through `type` or `cat`: any byte
+/// goes, whatever the console's code page); saves its arguments next to
+/// itself.
+fn fake_claude_printing(dir: &Path, stdout: &[u8]) -> std::path::PathBuf {
+    std::fs::write(dir.join("stdout.bin"), stdout).unwrap();
     if cfg!(windows) {
         let p = dir.join("fake-claude.cmd");
         std::fs::write(
             &p,
-            format!(
-                "@echo off\r\necho %* > \"%~dp0args.txt\"\r\nfindstr \"^\" > nul\r\necho {answer}\r\n"
-            ),
+            "@echo off\r\necho %* > \"%~dp0args.txt\"\r\nfindstr \"^\" > nul\r\ntype \"%~dp0stdout.bin\"\r\n",
         )
         .unwrap();
         p
@@ -1581,9 +1587,7 @@ fn fake_claude_answering(dir: &Path, result: &str) -> std::path::PathBuf {
         let p = dir.join("fake-claude");
         std::fs::write(
             &p,
-            format!(
-                "#!/bin/sh\necho \"$@\" > \"$(dirname \"$0\")/args.txt\"\ncat > /dev/null\necho '{answer}'\n"
-            ),
+            "#!/bin/sh\necho \"$@\" > \"$(dirname \"$0\")/args.txt\"\ncat > /dev/null\ncat \"$(dirname \"$0\")/stdout.bin\"\n",
         )
         .unwrap();
         #[cfg(unix)]
@@ -1783,20 +1787,25 @@ fn an_answer_with_braces_out_of_order_fails_the_judge_without_a_panic() {
 }
 
 /// A stand-in for the `claude` CLI that fails at once without reading its
-/// stdin, as one whose login expired does: `reason` on stderr (through
-/// `echo`, as in [`fake_claude_answering`]) and exit code 1.
-fn fake_claude_failing(dir: &Path, reason: &str) -> std::path::PathBuf {
+/// stdin, as one whose login expired does: `reason` on stderr, byte for
+/// byte (as in [`fake_claude_printing`]), and exit code 1.
+fn fake_claude_failing(dir: &Path, reason: &[u8]) -> std::path::PathBuf {
+    std::fs::write(dir.join("stderr.bin"), [reason, b"\n"].concat()).unwrap();
     if cfg!(windows) {
         let p = dir.join("fake-claude.cmd");
         std::fs::write(
             &p,
-            format!("@echo off\r\necho {reason} 1>&2\r\nexit /b 1\r\n"),
+            "@echo off\r\ntype \"%~dp0stderr.bin\" 1>&2\r\nexit /b 1\r\n",
         )
         .unwrap();
         p
     } else {
         let p = dir.join("fake-claude");
-        std::fs::write(&p, format!("#!/bin/sh\necho '{reason}' >&2\nexit 1\n")).unwrap();
+        std::fs::write(
+            &p,
+            "#!/bin/sh\ncat \"$(dirname \"$0\")/stderr.bin\" >&2\nexit 1\n",
+        )
+        .unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1816,7 +1825,7 @@ fn a_claude_that_fails_before_reading_a_long_prompt_says_why() {
     let db = d.join("state.db");
     let cwd = d.to_str().unwrap();
     ok(d, &db, &["init"]);
-    let fake = fake_claude_failing(d, "Invalid API key. Please run /login");
+    let fake = fake_claude_failing(d, b"Invalid API key. Please run /login");
     let body = d.join("body.md");
     std::fs::write(&body, "A line of the body of a long item.\n".repeat(8_000)).unwrap();
     let out = nomd_env(
@@ -1852,6 +1861,87 @@ fn a_claude_that_fails_before_reading_a_long_prompt_says_why() {
         "{stdout}{stderr}"
     );
     assert!(!stdout.contains("writing the prompt"), "{stdout}");
+}
+
+/// #386: on Windows a broken `claude.cmd` says why in the OEM code page
+/// (`ã` is 0xC6 in CP850). The topic judge's note carries that reason, read
+/// with losses, instead of `claude exited with exit code: 1: ` and
+/// nothing; and an answer with such a byte is still read (the synonym is
+/// refused), instead of `unexpected output: EOF while parsing a value`.
+#[test]
+fn claude_output_that_is_not_utf8_is_read_not_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    let cwd = d.to_str().unwrap();
+    ok(d, &db, &["init"]);
+    let topic = |name: &str, desc: &str, seen: &str, judge: &str, fake: &Path| {
+        let out = nomd_env(
+            d,
+            &db,
+            &["topic", "add", name, desc, "--seen", seen],
+            "",
+            None,
+            &[
+                ("NOMD_JUDGE", judge),
+                ("NOMD_JUDGE_CMD", fake.to_str().unwrap()),
+                // The user's own ~/.claude settings stay out.
+                ("USERPROFILE", cwd),
+                ("HOME", cwd),
+            ],
+        );
+        let text = format!(
+            "{}{}",
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap()
+        );
+        (out.status.success(), text)
+    };
+    let rede = "Networking: uploads, retries, HTTP errors and timeouts.";
+    let (created, out) = topic("rede", rede, "1", "off", d);
+    assert!(created, "{out}");
+
+    // The failure says why.
+    let fake = fake_claude_failing(
+        d,
+        b"O sistema n\xc6o pode encontrar o caminho especificado.",
+    );
+    let (created, out) = topic(
+        "lexer",
+        "Tokenizer of the configuration language: BOM, escapes.",
+        "2",
+        "claude",
+        &fake,
+    );
+    assert!(created, "{out}");
+    assert!(
+        out.contains("the semantic check did not run (claude exited with ")
+            && out.contains(": O sistema n\u{FFFD}o pode encontrar o caminho especificado.)"),
+        "{out}"
+    );
+
+    // The answer is read.
+    let answer = [
+        &br#"{"is_error": false, "result": "Mesmo assunto, n"#[..],
+        b"\xc6",
+        br#"o outro: {\"same_as\": \"rede\", \"close\": []}"}"#,
+        b"\n",
+    ]
+    .concat();
+    let fake = fake_claude_printing(d, &answer);
+    let (created, out) = topic(
+        "conexoes",
+        "Connections to remote servers: sockets, proxies and handshakes.",
+        "3",
+        "claude",
+        &fake,
+    );
+    assert!(!created, "{out}");
+    assert!(
+        out.contains("judged 'conexoes' the same subject as the topic 'rede'"),
+        "{out}"
+    );
+    assert!(!out.contains("did not run"), "{out}");
 }
 
 /// #165: a database migrated by a newer nomd. The message hook warns and

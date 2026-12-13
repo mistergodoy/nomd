@@ -174,18 +174,10 @@ pub(crate) fn run_claude_within(
         .spawn()
         .map_err(|e| format!("could not start {}: {e}", program.display()))?;
     // Read both pipes on threads so a full pipe never blocks the child.
-    let mut stdout = child.stdout.take().expect("piped");
-    let mut stderr = child.stderr.take().expect("piped");
-    let out = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = stdout.read_to_string(&mut s);
-        s
-    });
-    let err = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = stderr.read_to_string(&mut s);
-        s
-    });
+    let stdout = child.stdout.take().expect("piped");
+    let stderr = child.stderr.take().expect("piped");
+    let out = std::thread::spawn(move || read_lossy(stdout));
+    let err = std::thread::spawn(move || read_lossy(stderr));
     // The prompt on a thread too: a child that does not read it blocks
     // only that thread. Closing stdin when done is the child's EOF.
     let mut stdin = child.stdin.take().expect("piped");
@@ -227,6 +219,18 @@ pub(crate) fn run_claude_within(
     // One that succeeded without reading it all answered another prompt.
     written.map_err(|e| format!("claude did not read the whole prompt: {e}"))?;
     Ok(out)
+}
+
+/// All a pipe of the child brought, as text. Bytes that are not UTF-8
+/// become U+FFFD instead of emptying it (#386): on Windows the messages of
+/// `cmd.exe` and of the system come in the OEM code page (`ã` is 0xC6 in
+/// CP850), and with `read_to_string` a broken `claude.cmd` said nothing on
+/// stderr, and one such byte on stdout lost the whole answer. Valid UTF-8,
+/// what the CLI writes, comes as it was.
+fn read_lossy(mut pipe: impl Read) -> String {
+    let mut bytes = Vec::new();
+    let _ = pipe.read_to_end(&mut bytes);
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// The CLI's JSON result, whose `result` holds the model's JSON answer
@@ -381,6 +385,52 @@ mod tests {
             err.starts_with("claude exited with ")
                 && err.ends_with(": Invalid API key. Please run /login"),
             "{err}"
+        );
+    }
+
+    /// #386: what the pipes bring that is not UTF-8 (`ã` in CP850, as
+    /// `cmd.exe` writes it) is read with losses, not dropped: the failure
+    /// says why, and an answer with such a byte is still read. `type` and
+    /// `cat` copy the file byte for byte, whatever the console's code page.
+    #[test]
+    fn output_that_is_not_utf8_is_read_with_losses() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, bytes: &[u8]| std::fs::write(dir.path().join(name), bytes).unwrap();
+        let run = |windows: &str, unix: &str| {
+            let fake = fake_claude(dir.path(), windows, unix);
+            run_claude_within(&fake, "haiku", "a prompt", Duration::from_secs(30))
+        };
+
+        file(
+            "reason.bin",
+            b"O sistema n\xc6o pode encontrar o caminho especificado.\r\n",
+        );
+        let err = run(
+            "type \"%~dp0reason.bin\" 1>&2\r\nexit /b 1",
+            "cat \"$(dirname \"$0\")/reason.bin\" >&2\nexit 1",
+        )
+        .unwrap_err();
+        assert!(
+            err.starts_with("claude exited with ")
+                && err.ends_with(": O sistema n\u{FFFD}o pode encontrar o caminho especificado."),
+            "{err}"
+        );
+
+        file(
+            "answer.bin",
+            b"{\"is_error\": false, \"result\": \"N\xc6o: {\\\"same_as\\\": \\\"busca\\\", \\\"close\\\": []}\"}\r\n",
+        );
+        let out = run(
+            "findstr \"^\" > nul\r\ntype \"%~dp0answer.bin\"",
+            "cat > /dev/null\ncat \"$(dirname \"$0\")/answer.bin\"",
+        )
+        .unwrap();
+        assert_eq!(
+            parse(&out).unwrap(),
+            Verdict {
+                same_as: Some("busca".into()),
+                close: vec![]
+            }
         );
     }
 
