@@ -856,6 +856,82 @@ fn stop_asks_for_a_handoff_after_a_commit() {
     assert_eq!(hook(d, &db, "stop", input.clone())["decision"], "block");
 }
 
+/// The turn that leaves an item waiting on the owner ends with it shown
+/// to them (#554, decision #591): a `systemMessage` with the question and
+/// its alternatives, beside the handoff request when there is one, once:
+/// the next Stop does not show it again, and an answered item is not shown.
+#[test]
+fn stop_shows_the_owner_what_the_turn_left_waiting_on_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    ok(d, &db, &["init"]);
+    let input = json!({"session_id": "cc-ask", "cwd": d.to_str().unwrap()});
+    hook(d, &db, "session-start", input.clone());
+    ok(d, &db, &["add", "Pick a storage"]);
+    ok(d, &db, &["add", "Pick a name"]);
+    let ask = |id: &str, q: &str| {
+        ok_as(d, &db, &["start", id], "cc-ask");
+        ok_as(
+            d,
+            &db,
+            &[
+                "status",
+                id,
+                "awaiting_owner",
+                "--reason",
+                q,
+                "--choice",
+                "SQLite: one file",
+                "--choice",
+                "Postgres",
+            ],
+            "cc-ask",
+        );
+    };
+    ask("1", "Which storage?");
+
+    // With the handoff request: both, the request to the agent.
+    let stop = hook(d, &db, "stop", input.clone());
+    assert_eq!(stop["decision"], "block", "{stop}");
+    let shown = stop["systemMessage"].as_str().unwrap();
+    assert!(
+        shown.starts_with(
+            "nomd: waiting on you:\n#1 Pick a storage: Which storage? (a) SQLite; b) Postgres)\n"
+        ),
+        "{shown}"
+    );
+    assert!(shown.contains("nomd answer"), "{shown}");
+    assert!(!stop["reason"].as_str().unwrap().contains("waiting on you"));
+    // The agent's next stop: shown already.
+    let mut again = input.clone();
+    again["stop_hook_active"] = json!(true);
+    assert_eq!(hook(d, &db, "stop", again), Value::Null);
+
+    // Without the handoff request: the notice alone, for this turn's
+    // question; an answered one is not shown.
+    ok_as(
+        d,
+        &db,
+        &["handoff", "--summary", "asked", "--next", "wait"],
+        "cc-ask",
+    );
+    ask("2", "Which name?");
+    ok(d, &db, &["answer", "1", "b"]);
+    ok_as(
+        d,
+        &db,
+        &["handoff", "--summary", "asked again", "--next", "wait"],
+        "cc-ask",
+    );
+    let stop = hook(d, &db, "stop", input.clone());
+    assert!(stop.get("decision").is_none(), "{stop}");
+    let shown = stop["systemMessage"].as_str().unwrap();
+    assert!(shown.contains("#2 Pick a name: Which name?"), "{shown}");
+    assert!(!shown.contains("#1"), "{shown}");
+    assert_eq!(hook(d, &db, "stop", input), Value::Null);
+}
+
 #[test]
 fn init_hooks_installs_the_handoff_skill_once() {
     let dir = tempfile::tempdir().unwrap();

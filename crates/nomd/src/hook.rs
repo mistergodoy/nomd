@@ -24,7 +24,9 @@
 //!   agent can still act (its SessionEnd cannot block, and the model never
 //!   sees its output), so the handoff must already be current when a turn
 //!   ends; the `/handoff` skill that `init --hooks` installs asks for one
-//!   by hand.
+//!   by hand. When the turn left items waiting on the owner (#554), it
+//!   also shows them to the owner, without blocking: a `systemMessage`
+//!   with each question and its alternatives ([`owner_notice`]).
 //! - `pre-compact` (PreCompact, manual or automatic): prints instructions
 //!   for the compaction summary, which Claude Code takes from stdout: the
 //!   items the conversation has, with their current state, named instead
@@ -707,20 +709,24 @@ fn handle(event: Event, db: Option<PathBuf>, input: Input) -> Result<Option<Stri
                     return Ok(None);
                 }
                 commits = note(&mut store, None, false)?;
+                // What the turn left waiting on the owner (#554): shown to
+                // them, without holding the turn.
+                let asked = owner_notice(&store.asked_since_stop()?);
                 if input.stop_hook_active || !store.needs_handoff()? {
                     // The turn ends. Asking for the handoff keeps it open: the
                     // agent goes on, and the Stop hook runs again.
                     store.set_turn_open(false)?;
-                    break 'hook Ok(None);
+                    break 'hook Ok(asked.map(|m| json!({ "systemMessage": m }).to_string()));
                 }
                 store.record_text("stop", "stop", Some("Stop"), STOP_REASON, &DEFAULT_COUNTER)?;
-                Ok(Some(
-                    json!({
-                        "decision": "block",
-                        "reason": STOP_REASON,
-                    })
-                    .to_string(),
-                ))
+                let mut out = json!({
+                    "decision": "block",
+                    "reason": STOP_REASON,
+                });
+                if let Some(m) = asked {
+                    out["systemMessage"] = json!(m);
+                }
+                Ok(Some(out.to_string()))
             }
             Event::PreCompact => {
                 if store.attach_session(session)?.is_none() {
@@ -879,6 +885,34 @@ done, with what it checked) or returns it (in_progress, what is missing in `reas
 project's topics (`list_topics`).
 - Do not call `record_session`: the agent that started you records the session's handoff. \
 Never write TODO.md, NOTES.md or similar files.";
+
+/// What the Stop hook shows the owner when the turn left items waiting on
+/// them (#554, decision #591): each with its question and alternatives,
+/// and where to answer. A `systemMessage`: the owner reads it, the agent is
+/// not given it, and the turn is not held. `None` without items.
+fn owner_notice(asked: &[nomd_core::Item]) -> Option<String> {
+    if asked.is_empty() {
+        return None;
+    }
+    let mut out = String::from("nomd: waiting on you:");
+    for i in asked {
+        let choices: Vec<String> = i
+            .choices
+            .iter()
+            .enumerate()
+            .map(|(n, c)| format!("{}) {}", nomd_core::Choice::letter(n), c.label))
+            .collect();
+        out.push_str(&format!(
+            "\n#{} {}: {} ({})",
+            i.id,
+            i.title,
+            i.blocked_reason.as_deref().unwrap_or_default(),
+            choices.join("; ")
+        ));
+    }
+    out.push_str("\nAnswer in this chat, with `nomd answer`, or in `nomd web` (Waiting on you).");
+    Some(out)
+}
 
 /// What the Stop hook asks the agent, when it asks (recorded as the
 /// session's `stop` piece).

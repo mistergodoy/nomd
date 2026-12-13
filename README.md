@@ -193,7 +193,7 @@ main` after an init on `master`), `nomd verify --fix` follows the rename;
   messages when the database is newer than they are, and a running MCP
   server refuses its calls until you restart it (`/mcp`) with the new
   binary.
-- `nomd web`: a read-only page on `http://127.0.0.1:7700/` laid out like the
+- `nomd web`: a page on `http://127.0.0.1:7700/` laid out like the
   files nomd replaces (rules, handoff, TODO, decisions, debts, notes, topics),
   with filters by kind, status, topic, priority, branch and text. Item bodies
   are rendered from Markdown (lists, code, bold, links, headings), with their
@@ -208,7 +208,10 @@ main` after an init on `master`), `nomd verify --fix` follows the rename;
   conversation (main or a subagent), a page at a time. A Docs tab lists every
   command and MCP tool with a summary and, opened, its usage and arguments,
   read from the binary's own definitions. Every page is also in Portuguese,
-  under `/pt/`, with a link to switch.
+  under `/pt/`, with a link to switch. It only reads, but for one tab:
+  **Waiting on you** lists the questions the agents left for you, each a
+  form whose answer is written to the database (from this machine and this
+  page only: the `Host`, the `Origin` and a per-process token are checked).
 - `nomd attach 12 screen.png`: an image (PNG, JPEG, GIF, WebP) for an item,
   copied into `files/` next to the database; the body names it as
   `![alt](name)`. The page shows it; the agent's context carries only the
@@ -533,6 +536,41 @@ nomd status 12 done --summary "Fixed the parser (abc1234)" --note 30
 nomd status 13 done --summary "Renamed the flag (def5678)" --no-notes "a rename"
 ```
 
+### Review, and questions only you answer
+
+Two statuses keep work from ending, or stalling, out of sight:
+
+- **`review`**: where review is on (`nomd review on`; `nomd review on bug`
+  for some kinds only; off by default), a task, bug or debt is not done
+  directly: the agent submits it with the same summary and notes
+  (`set_status` `review`), and another conversation approves it, a
+  reviewer subagent included, never the one that submitted it. The
+  reviewer takes the next item in review with `start` and `review`
+  (`nomd start --review`), checks it against what the summary names, and
+  approves it (`done`, with what it checked) or returns it (`in_progress`
+  with what is missing in `reason`, which goes back to the conversation
+  that submitted it, if still open). You approve or return from the CLI.
+- **`awaiting_owner`**: what only you decide waits with its question and
+  two or more alternatives, each a label and what it means:
+
+  ```sh
+  nomd status 7 awaiting_owner --reason "Which storage?" \
+    --choice "SQLite: one file, no server" --choice "Postgres: needs a server"
+  nomd answer                 # what waits on you, with the alternatives
+  nomd answer 7 a --text "keep it small"   # pick one (and add to it)
+  nomd answer 7 --text "neither: a flat file"   # something else: the agent makes a new proposal
+  ```
+
+  The agent shows you the question in the chat (AskUserQuestion) and
+  records your choice; the Stop hook shows, without holding the turn, what
+  the turn left waiting on you; and `nomd web` has a **Waiting on you** tab
+  where each question is a form. An answer goes into the item's body with
+  the question, and the item goes back to the to-do list (or to the
+  conversation that records it). The items it blocks start once it is done.
+
+Sessions start, and `todo` lists, in this order: in progress, awaiting
+review, waiting on you, waiting on something outside, then the to-do list.
+
 `claim` also answers with the decisions and notes the work on the item
 needs, one title line each: the ones linked to it, plus those sharing a file
 or topic with it or matching its text that the relevance judge keeps.
@@ -599,7 +637,8 @@ The main ones:
 
 - Rules no longer diff in git: `nomd export` gives the whole database as
   deterministic text.
-- Editing by hand goes through the CLI (or `nomd web` to read).
+- Editing by hand goes through the CLI (`nomd web` reads, and takes only
+  your answers to the agents' questions).
 - An agent or person without the binary sees nothing: a one-line
   `AGENTS.md` pointing at `nomd context` helps, if needed.
 - The database stays out of git, so it does not travel between machines on

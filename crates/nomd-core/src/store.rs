@@ -1789,6 +1789,39 @@ impl Store {
         })
     }
 
+    /// The items the actor's session left waiting on the owner since its
+    /// last Stop hook (#554, decision #591), still waiting: the Stop hook
+    /// names them to the owner, so a question asked in a turn is not lost
+    /// in the conversation's scroll. A subagent's count (it shares the
+    /// session). None without a session.
+    pub fn asked_since_stop(&self) -> Result<Vec<Item>> {
+        let Some(session) = self.actor.session_id else {
+            return Ok(Vec::new());
+        };
+        let ids: Vec<i64> = self
+            .conn
+            .prepare(
+                "SELECT DISTINCT CAST(e.target_id AS INTEGER) FROM events e
+                  WHERE e.target_type = 'item' AND e.field = 'status'
+                    AND e.new_value = 'awaiting_owner' AND e.reverted_at IS NULL
+                    AND e.session_id = ?1
+                    AND e.id > COALESCE((SELECT MAX(c.seen_event) FROM calls c
+                                          WHERE c.session_id = ?1 AND c.via = 'hook'
+                                            AND c.name = 'Stop'), 0)
+                  ORDER BY 1",
+            )?
+            .query_map([session], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut asked = Vec::new();
+        for id in ids {
+            let item = get_item(&self.conn, id)?;
+            if item.status == Status::AwaitingOwner {
+                asked.push(item);
+            }
+        }
+        Ok(asked)
+    }
+
     /// Whether two items are linked, either way, by any kind.
     fn links_between(&self, a: i64, b: i64) -> Result<bool> {
         Ok(self.conn.query_row(

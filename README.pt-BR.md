@@ -189,7 +189,7 @@ branch base main` a troca à mão.
   diárias, 10 manuais, 3 antes de cada migração de esquema).
 - `nomd export`: o banco inteiro como texto determinístico, para ler e
   comparar.
-- `nomd web`: uma página só de leitura em `http://127.0.0.1:7700/`, organizada
+- `nomd web`: uma página em `http://127.0.0.1:7700/`, organizada
   como os arquivos que o nomd substitui (regras, handoff, TODO, decisões,
   dívidas, notas, assuntos), com filtros por tipo, status, assunto,
   prioridade, branch e texto. O corpo dos itens é renderizado a partir de
@@ -206,7 +206,10 @@ branch base main` a troca à mão.
   comando e ferramenta MCP com um
   resumo e, aberto, o uso e os argumentos, lidos das próprias definições do
   binário. Toda página também existe em português, em `/pt/`, com um link
-  para trocar.
+  para trocar. Ela só lê, menos numa aba: **Esperando você** lista as
+  perguntas que os agentes deixaram para você, cada uma um formulário cuja
+  resposta é gravada no banco (só desta máquina e desta página: o `Host`, o
+  `Origin` e um token por processo são conferidos).
 - `nomd attach 12 tela.png`: uma imagem (PNG, JPEG, GIF, WebP) para um item,
   copiada para `files/` ao lado do banco; o corpo a cita como
   `![alt](nome)`. A página a mostra; o contexto do agente leva só o texto.
@@ -463,6 +466,40 @@ branch e a sessão, e o valor de antes e o de depois (valores longos cortados,
 mudou?" ou "o que era antes?" pelo banco, pagando pelo histórico só quando
 pede.
 
+### Revisão, e perguntas que só você responde
+
+Dois status evitam que trabalho termine, ou pare, fora de vista:
+
+- **`review`**: onde a revisão está ligada (`nomd review on`;
+  `nomd review on bug` para só alguns tipos; desligada por padrão), uma
+  task, bug ou debt não vai direto para done: o agente a envia com o mesmo
+  resumo e as notas (`set_status` `review`), e outra conversa aprova,
+  inclusive um subagente revisor, nunca a que enviou. O revisor pega o
+  próximo item em revisão com `start` e `review` (`nomd start --review`),
+  confere com o que o resumo cita e aprova (`done`, com o que conferiu) ou
+  devolve (`in_progress` com o que falta em `reason`, que volta para a
+  conversa que enviou, se ainda aberta). Você aprova ou devolve pela CLI.
+- **`awaiting_owner`**: o que só você decide espera com a pergunta e duas
+  ou mais alternativas, cada uma com um rótulo e o que quer dizer:
+
+  ```sh
+  nomd status 7 awaiting_owner --reason "Qual armazenamento?" \
+    --choice "SQLite: um arquivo, sem servidor" --choice "Postgres: precisa de servidor"
+  nomd answer                 # o que espera você, com as alternativas
+  nomd answer 7 a --text "pequeno"   # escolhe uma (e acrescenta)
+  nomd answer 7 --text "nenhuma: um arquivo simples"   # outra coisa: o agente refaz a proposta
+  ```
+
+  O agente mostra a pergunta no chat (AskUserQuestion) e grava a sua
+  escolha; o hook de Stop mostra, sem segurar o turno, o que o turno deixou
+  esperando você; e o `nomd web` tem uma aba **Esperando você** em que cada
+  pergunta é um formulário. A resposta vai para o corpo do item com a
+  pergunta, e o item volta para a lista (ou para a conversa que a grava).
+  Os itens que ele bloqueia começam quando ele termina.
+
+O início da sessão e o `todo` seguem esta ordem: em andamento, esperando
+revisão, esperando você, esperando algo de fora, e a lista a fazer.
+
 O `claim` também responde com as decisões e notas de que o trabalho no item
 precisa, uma linha de título cada: as ligadas a ele, mais as que dividem um
 arquivo ou assunto com ele ou combinam com o texto dele e que o juiz de
@@ -531,7 +568,8 @@ módulo. As principais:
 
 - As regras deixam de aparecer em diffs do git: `nomd export` dá o banco
   inteiro como texto determinístico.
-- Editar à mão passa pela CLI (ou `nomd web` para ler).
+- Editar à mão passa pela CLI (o `nomd web` lê, e só recebe as suas
+  respostas às perguntas dos agentes).
 - Um agente ou uma pessoa sem o binário não vê nada: um `AGENTS.md` de uma
   linha apontando para `nomd context` ajuda, se precisar.
 - O banco fica fora do git, então não viaja sozinho entre máquinas;
