@@ -88,8 +88,8 @@
 //! of the prompt's terms (or the only one), or a matching term is written
 //! in its title as a name (two capitals, or a letter next to a digit:
 //! PostgreSQL, FTS5): one common word alone is noise. Paths match by suffix
-//! (`store.rs` matches `crates/nomd-core/src/store.rs`; `file.rs:42` counts
-//! as `file.rs`).
+//! (`store.rs` matches `crates/nomd-core/src/store.rs`; `file.rs:42` and
+//! `file.rs:42:7`, line and column, count as `file.rs`).
 //!
 //! Priority and in-progress bonuses only reorder; they are not signals
 //! (#250). The signals' points alone decide what reaches `THRESHOLD`:
@@ -2772,15 +2772,18 @@ fn normalize_path(p: &str) -> String {
 }
 
 /// Things in the prompt that look like file paths: contain a slash, or end
-/// in `.ext`. A `:line` suffix is dropped.
+/// in `.ext`. The `:line` and `:line:column` suffixes (rustc, clippy and
+/// test output) are dropped before the test.
 fn paths_in(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for raw in text.split(|c: char| c.is_whitespace() || "\"'`()[]{}<>,;".contains(c)) {
-        let w = raw.trim_end_matches(['.', ':', '!', '?']);
-        let w = match w.rsplit_once(':') {
-            Some((p, line)) if line.chars().all(|c| c.is_ascii_digit()) => p,
-            _ => w,
-        };
+        let mut w = raw.trim_end_matches(['.', ':', '!', '?']);
+        while let Some((p, n)) = w.rsplit_once(':')
+            && !n.is_empty()
+            && n.chars().all(|c| c.is_ascii_digit())
+        {
+            w = p;
+        }
         if w.contains("://") || w.is_empty() {
             continue;
         }
@@ -2884,6 +2887,12 @@ mod tests {
     fn paths() {
         let p = paths_in("look at `crates/nomd/src/main.rs:42` and store.rs, see https://x.y/z.");
         assert_eq!(p, ["crates/nomd/src/main.rs", "store.rs"]);
+        // Line and column, as rustc, clippy and the tests write them (#302):
+        // with a slash, and without one (the extension is `rs`, not `rs:120`).
+        let p = paths_in("error at a.rs:1:2, src/store.rs:120:9: and store.rs:120:9.");
+        assert_eq!(p, ["a.rs", "src/store.rs", "store.rs"]);
+        assert_eq!(paths_in(r"see C:\x\y.rs:3:4"), ["C:/x/y.rs"]);
+        assert!(paths_in("at 10:30:15 and std::fs::read").is_empty());
         assert!(paths_in("version 1.2 is out. Done.").is_empty());
         assert!(same_file("crates/nomd-core/src/store.rs", "store.rs"));
         assert!(same_file("store.rs", "src/store.rs"));

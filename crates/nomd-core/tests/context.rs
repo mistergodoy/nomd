@@ -335,6 +335,54 @@ fn changed_files_and_path_rules() {
     assert!(!c.text.contains("Docs rule"), "{}", c.text);
 }
 
+/// #302: a path with line and column, as rustc, clippy and the tests write
+/// it, is the file: the item that refers to it and the rule scoped to it
+/// come.
+#[test]
+fn path_with_line_and_column_is_the_file() {
+    let mut s = store();
+    item(
+        &mut s,
+        Kind::Decision,
+        "Signals with points and a threshold",
+        None,
+        &["crates/nomd-core/src/context.rs"],
+    );
+    s.create_rule("**/*.rs", "Rust changes need clippy", false)
+        .unwrap();
+
+    // Created before the session: not by it.
+    s.ensure_session().unwrap();
+    let c = s
+        .context_prompt(
+            "corrige o erro em crates/nomd-core/src/context.rs:1290:27",
+            &[],
+            PROMPT_BUDGET,
+            &DEFAULT_COUNTER,
+        )
+        .unwrap();
+    assert!(c.text.contains("Signals with points"), "{}", c.text);
+    assert!(c.text.contains("need clippy"), "{}", c.text);
+    let signals: Vec<(String, String)> = s
+        .connection()
+        .prepare(
+            "SELECT target_type, signals FROM injections
+              WHERE target_type <> 'text' ORDER BY target_type",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        signals,
+        [
+            ("item".to_owned(), "path_in_prompt".to_owned()),
+            ("rule".to_owned(), "path_in_prompt".to_owned())
+        ]
+    );
+}
+
 #[test]
 fn blockers_and_parent_come_along() {
     let mut s = store();
