@@ -219,6 +219,36 @@ fn import_md_keeps_a_handoff_the_start_cannot_hold_as_a_note() {
     assert!(!again.contains("kept as note"), "{again}");
 }
 
+/// #351: import-md reads a file in UTF-16 (the `>` of Windows PowerShell
+/// 5.1) as text, and refuses one that is not UTF-8, saying where, rather
+/// than import its letters lost.
+#[test]
+fn import_md_reads_utf16_and_refuses_what_is_not_utf8() {
+    let tmp = repo();
+    let d = tmp.path();
+    let docs = d.join("docs");
+    std::fs::create_dir(&docs).unwrap();
+    let todo: Vec<u8> = std::iter::once(0xFEFF)
+        .chain("# TODO\r\n\r\n- [ ] Revisar a ação\r\n".encode_utf16())
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    std::fs::write(docs.join("TODO.md"), todo).unwrap();
+    let applied = ok(d, &["import-md", "docs/TODO.md", "--apply"]);
+    assert!(applied.contains("1 item(s)"), "{applied}");
+    assert!(ok(d, &["ls"]).contains("Revisar a ação"));
+
+    std::fs::write(docs.join("notes.md"), b"- [ ] a\xe7\xe3o\n").unwrap();
+    let out = run(d, &["import-md", "docs/notes.md", "--apply"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success()
+            && err.contains("not UTF-8: byte 0xE7 on line 1, and 1 more")
+            && err.contains("save it as UTF-8"),
+        "{err}"
+    );
+    assert!(!ok(d, &["ls"]).contains("a\u{fffd}"), "nothing imported");
+}
+
 /// #278: a checked task over an unchecked subtask does not stop the
 /// import: it stays open and is named, the checked ones before it close,
 /// the next file is read; checking the subtask and importing again

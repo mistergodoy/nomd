@@ -337,8 +337,13 @@ pub fn import_md(store: &mut Store, paths: &[PathBuf], apply: bool) -> Result<()
         return Ok(());
     }
     for file in files {
-        let text = std::fs::read_to_string(&file)
-            .with_context(|| format!("reading {}", file.display()))?;
+        let raw = std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
+        // UTF-16 read as text; what does not read whole is refused, never
+        // imported with letters lost (#351).
+        let nomd_core::mdarchive::Text { text, lost } = nomd_core::mdarchive::decode(&raw);
+        if let Some(why) = lost {
+            bail!("{}: {why}; save it as UTF-8", file.display());
+        }
         let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
         let stem = file.file_stem().and_then(|n| n.to_str()).unwrap_or(name);
         let class = classify(name);

@@ -596,6 +596,177 @@ fn a_byte_order_mark_hides_no_heading_and_the_archive_keeps_it() {
     );
 }
 
+/// `text` in UTF-16 with its byte order mark, little or big endian.
+fn utf16(text: &str, little: bool) -> Vec<u8> {
+    std::iter::once(0xFEFF)
+        .chain(text.encode_utf16())
+        .flat_map(|u| {
+            if little {
+                u.to_le_bytes()
+            } else {
+                u.to_be_bytes()
+            }
+        })
+        .collect()
+}
+
+/// #351: UTF-8 and UTF-16 with a byte order mark read whole; bytes that
+/// are not UTF-8 (CP1252) and NUL characters (UTF-16 with no byte order
+/// mark) are said, with where.
+#[test]
+fn decode_reads_utf16_and_says_what_is_not_text() {
+    let whole = |raw: &[u8]| {
+        let t = mdarchive::decode(raw);
+        assert_eq!(t.lost, None, "{raw:?}");
+        t.text
+    };
+    let text = "# Decisões\r\n\r\n- ação\r\n";
+    assert_eq!(whole(text.as_bytes()), text);
+    assert_eq!(whole(format!("\u{feff}{text}").as_bytes()), text);
+    assert_eq!(whole(&utf16(text, true)), text);
+    assert_eq!(whole(&utf16(text, false)), text);
+    assert_eq!(whole(&utf16("𝄞 clef\n", true)), "𝄞 clef\n");
+    assert_eq!(whole(b""), "");
+
+    // CP1252: "ação" on line 3.
+    let cp = b"# Notes\n\n- a\xe7\xe3o\n";
+    let t = mdarchive::decode(cp);
+    assert_eq!(t.text, "# Notes\n\n- a\u{fffd}\u{fffd}o\n");
+    assert_eq!(
+        t.lost.as_deref(),
+        Some("not UTF-8: byte 0xE7 on line 3, and 1 more (CP1252 or Latin-1?)")
+    );
+
+    // UTF-16LE with no byte order mark passes for UTF-8 with NULs.
+    let no_bom: Vec<u8> = "# A\nb\n"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let t = mdarchive::decode(&no_bom);
+    assert!(
+        t.lost
+            .as_deref()
+            .is_some_and(|w| w.starts_with("NUL characters, the first on line 1")),
+        "{:?}",
+        t.lost
+    );
+
+    // An unpaired surrogate on line 2, and an odd last byte.
+    let mut bad = utf16("a\nb", true);
+    bad.extend_from_slice(&0xD800u16.to_le_bytes());
+    bad.push(b'c');
+    let t = mdarchive::decode(&bad);
+    assert_eq!(t.text, "a\nb\u{fffd}\u{fffd}");
+    assert_eq!(
+        t.lost.as_deref(),
+        Some("not UTF-16LE: a unit that is not text on line 2, and 1 more")
+    );
+}
+
+/// #351: a file in UTF-16 (the `>` of Windows PowerShell 5.1) is archived
+/// as it is and read as text, its lines and parts counted on the text; a
+/// file in CP1252 stays in the worktree with the reason, and once saved
+/// as UTF-8 a scan archives it.
+#[test]
+fn a_utf16_file_reads_as_text_and_one_not_utf8_stays_with_the_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    let doc = document().replace('\n', "\r\n");
+    let raw = utf16(&format!("# Decisões\r\n\r\n{doc}"), true);
+    std::fs::write(root.join("notas.md"), &raw).unwrap();
+    std::fs::write(root.join("cp.md"), b"# Notes\n\n- a\xe7\xe3o\n").unwrap();
+
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let archive = root.join(".git").join("nomd").join("archive");
+    let found = mdarchive::scan(&s, root, &[]).unwrap();
+    let cp = found.iter().find(|f| f.path == "cp.md").unwrap();
+    assert_eq!(
+        cp.action,
+        Action::Keep(
+            "not UTF-8: byte 0xE7 on line 3, and 1 more (CP1252 or Latin-1?); \
+             save it as UTF-8 and scan again"
+                .into()
+        )
+    );
+    let notas = found.iter().find(|f| f.path == "notas.md").unwrap();
+    assert_eq!(notas.action, Action::Archive);
+    assert_eq!(notas.lines, doc.lines().count() + 2);
+    assert_eq!(notas.bytes, raw.len() as u64);
+
+    let rows = mdarchive::archive(&mut s, root, &archive, &found).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(root.join("cp.md").is_file(), "kept where it is");
+    let f = &rows[0];
+    assert!(f.parts > 1, "{}", f.parts);
+    let first = s.md_part(&archive, f.id, 1).unwrap();
+    assert!(
+        first.contains("lines 1-") && first.contains("\n\n# Decisões\r\n"),
+        "{first}"
+    );
+    assert!(
+        !first.contains('\0') && !first.contains('\u{fffd}') && !first.contains("warning"),
+        "{first}"
+    );
+    let skim = s.md_skim(&archive, f.id).unwrap();
+    assert!(
+        skim.contains("    1  # Decisões") && skim.contains("    3  # Project notes"),
+        "{skim}"
+    );
+    for k in 2..=f.parts {
+        s.md_part(&archive, f.id, k).unwrap();
+    }
+    s.md_done(f.id, "decisions, into items", false).unwrap();
+
+    // Put back, it is the same bytes.
+    s.md_restore(root, &archive, f.id, None).unwrap();
+    assert_eq!(std::fs::read(root.join("notas.md")).unwrap(), raw);
+
+    // Saved as UTF-8, the CP1252 file goes.
+    std::fs::write(root.join("cp.md"), "# Notes\n\n- ação\n").unwrap();
+    let found = mdarchive::scan(&s, root, &[]).unwrap();
+    let cp = found.iter().find(|f| f.path == "cp.md").unwrap();
+    assert_eq!(cp.action, Action::Archive);
+}
+
+/// #351: a file that does not read whole but was archived anyway (by a
+/// version before the scan kept such files) is read with a warning that
+/// says why and how to read it whole, in each part and in the skim.
+#[test]
+fn a_file_archived_before_that_is_not_utf8_reads_with_a_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    let raw = b"# Notes\n\n- a\xe7\xe3o\n";
+    std::fs::write(root.join("cp.md"), raw).unwrap();
+
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let archive = root.join(".git").join("nomd").join("archive");
+    // As an older scan found it: to archive.
+    let mut found = mdarchive::scan(&s, root, &[]).unwrap();
+    assert!(matches!(found[0].action, Action::Keep(_)));
+    found[0].action = Action::Archive;
+    let rows = mdarchive::archive(&mut s, root, &archive, &found).unwrap();
+    let id = rows[0].id;
+
+    let warning = format!(
+        "(warning: md #{id}: not UTF-8: byte 0xE7 on line 3, and 1 more (CP1252 or \
+         Latin-1?). What is not text in it reads as U+FFFD or NUL here; the archived copy \
+         keeps the bytes. Before converting it, tell the user: put back (`nomd md restore \
+         {id}`), saved as UTF-8 and scanned again, it reads whole.)"
+    );
+    let part = s.md_part(&archive, id, 1).unwrap();
+    assert!(
+        part.contains(&format!("{warning}\n\n# Notes\n\n- a\u{fffd}\u{fffd}o\n")),
+        "{part}"
+    );
+    let skim = s.md_skim(&archive, id).unwrap();
+    assert!(
+        skim.contains(&format!("\n\n{warning}\n\noutline:")),
+        "{skim}"
+    );
+}
+
 /// A symbolic link at `link` to `target`, or `false` where this machine
 /// cannot make one: Windows without the privilege (os error 1314, no
 /// Developer Mode), where the test is skipped. Anywhere else a failure

@@ -13,8 +13,10 @@
 //!    SHA-256. Every one is archived but Claude Code's own configuration
 //!    (`.claude/skills`, `commands`, `agents`, `output-styles`,
 //!    `plugins`, in a `.claude` folder at any depth, a package's in a
-//!    monorepo included), what `--exclude` names, and a file put back
-//!    before with the same content, at the path it was put back to. A README
+//!    monorepo included), what `--exclude` names, a file put back
+//!    before with the same content, at the path it was put back to, and a
+//!    file that does not read as text whole ([`decode`]: CP1252, say), which
+//!    stays with the reason until saved as UTF-8 (#351). A README
 //!    goes too, and stays archived. Any other file whose content is
 //!    already in the inventory is a duplicate, a copy of a file put back
 //!    included.
@@ -67,7 +69,10 @@
 //! past the size. A part starts at a heading when it is already well filled.
 //! Each part says the headings it falls under. Joined, the parts are the
 //! file, less the byte order mark an editor may put at its start: the
-//! copy in the archive keeps it, the text read from it does not.
+//! copy in the archive keeps it, the text read from it does not. A file in
+//! UTF-16 is archived as it is and read as text. One that does not read
+//! whole but was archived anyway, by a version before #351, is read with a
+//! warning first.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -222,6 +227,113 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+// -------------------------------------------------------------- encoding
+
+/// The text of a markdown file, from its bytes (#351).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Text {
+    /// Without the byte order mark at its start (#275).
+    pub text: String,
+    /// Why `text` is not the file whole, `None` when it is: what is not
+    /// text in the file reads as U+FFFD in `text`, or as NUL.
+    pub lost: Option<String>,
+}
+
+/// Reads `raw`, the bytes of a markdown file, as text (#351). UTF-8 is
+/// read whole, and UTF-16 with its byte order mark too: the `>` of
+/// Windows PowerShell 5.1 and `Out-File -Encoding unicode` write it. Two
+/// cases are not text, and [`Text::lost`] says which and where: bytes that
+/// are not UTF-8 (a file saved in CP1252 or Latin-1: `ação` would read
+/// `a��o`), and NUL characters (UTF-16 without a byte order mark: every
+/// other byte of ASCII text is NUL, and it passes for UTF-8). Not guessed:
+/// CP1252 read as such would turn a file in any other legacy encoding
+/// into other letters with nothing to show it.
+pub fn decode(raw: &[u8]) -> Text {
+    let (text, mut lost) = if raw.starts_with(&[0xFF, 0xFE]) {
+        utf16(raw, u16::from_le_bytes, "UTF-16LE")
+    } else if raw.starts_with(&[0xFE, 0xFF]) {
+        utf16(raw, u16::from_be_bytes, "UTF-16BE")
+    } else {
+        utf8(raw)
+    };
+    if lost.is_none()
+        && let Some(at) = text.find('\0')
+    {
+        lost = Some(format!(
+            "NUL characters, the first on line {} (UTF-16 without a byte order mark?)",
+            line_after(&text.as_bytes()[..at])
+        ));
+    }
+    let text = match text.strip_prefix('\u{feff}') {
+        Some(rest) => rest.to_owned(),
+        None => text,
+    };
+    Text { text, lost }
+}
+
+/// The line (1-based) that starts after `before`.
+fn line_after(before: &[u8]) -> usize {
+    before.iter().filter(|b| **b == b'\n').count() + 1
+}
+
+/// `raw` as UTF-8, and where it is not.
+fn utf8(raw: &[u8]) -> (String, Option<String>) {
+    match std::str::from_utf8(raw) {
+        Ok(t) => (t.to_owned(), None),
+        Err(e) => {
+            let at = e.valid_up_to();
+            let line = line_after(&raw[..at]);
+            let more = raw
+                .utf8_chunks()
+                .filter(|c| !c.invalid().is_empty())
+                .count()
+                - 1;
+            let more = match more {
+                0 => String::new(),
+                n => format!(", and {n} more"),
+            };
+            (
+                String::from_utf8_lossy(raw).into_owned(),
+                Some(format!(
+                    "not UTF-8: byte 0x{:02X} on line {line}{more} (CP1252 or Latin-1?)",
+                    raw[at]
+                )),
+            )
+        }
+    }
+}
+
+/// `raw` as UTF-16 in the byte order of `unit`, the byte order mark
+/// included (read as U+FEFF), and where it is not.
+fn utf16(raw: &[u8], unit: fn([u8; 2]) -> u16, name: &str) -> (String, Option<String>) {
+    let (units, odd) = raw.as_chunks::<2>();
+    let mut text = String::with_capacity(raw.len());
+    let mut bad = 0usize;
+    let mut first: Option<usize> = None;
+    let mut push_bad = |text: &mut String| {
+        bad += 1;
+        first.get_or_insert_with(|| line_after(text.as_bytes()));
+        text.push('\u{fffd}');
+    };
+    for c in char::decode_utf16(units.iter().map(|u| unit(*u))) {
+        match c {
+            Ok(c) => text.push(c),
+            Err(_) => push_bad(&mut text),
+        }
+    }
+    if !odd.is_empty() {
+        push_bad(&mut text);
+    }
+    let lost = first.map(|line| {
+        let more = match bad - 1 {
+            0 => String::new(),
+            n => format!(", and {n} more"),
+        };
+        format!("not {name}: a unit that is not text on line {line}{more}")
+    });
+    (text, lost)
+}
+
 /// Markdown files of the worktree at `root`: those git lists, or outside
 /// git every one under `root` but in hidden directories, `target` and
 /// `node_modules`. Only what reads as a file: a symbolic link that points
@@ -302,8 +414,7 @@ pub fn scan(store: &Store, root: &Path, exclude: &[String]) -> Result<Vec<Found>
                 |t| t.to_string_lossy().replace('\\', "/"),
             )
         });
-        let text = String::from_utf8_lossy(&raw);
-        let text = crate::import::strip_bom(&text);
+        let Text { text, lost } = decode(&raw);
         let sha = sha256_hex(&raw);
         // Put back at this path with this content: decided by the rows of
         // that path, not by the first row with the content, which may be
@@ -336,6 +447,10 @@ pub fn scan(store: &Store, root: &Path, exclude: &[String]) -> Result<Vec<Found>
             Action::Duplicate(format!("md #{id}"))
         } else if let Some((first, _)) = seen.iter().find(|(_, s)| *s == sha) {
             Action::Duplicate(first.clone())
+        } else if let Some(why) = lost {
+            // Archived, it would be read with what is not text lost
+            // (#351): the agent would convert the rest without knowing.
+            Action::Keep(format!("{why}; save it as UTF-8 and scan again"))
         } else {
             Action::Archive
         };
@@ -345,7 +460,7 @@ pub fn scan(store: &Store, root: &Path, exclude: &[String]) -> Result<Vec<Found>
         out.push(Found {
             bytes: raw.len() as u64,
             lines: text.lines().count(),
-            parts: split_parts(text, PART_CHARS).len(),
+            parts: split_parts(&text, PART_CHARS).len(),
             path,
             sha256: sha,
             action,
@@ -940,11 +1055,13 @@ impl Store {
     }
 
     /// Part `part` (1-based) of archived file `id`, with a header saying
-    /// where it is and what comes next; the part counts as read. The copy
-    /// must still match its checksum.
+    /// where it is and what comes next, and a warning when its text is not
+    /// the file whole ([`decode`]); the part counts as read. The copy must
+    /// still match its checksum.
     pub fn md_part(&mut self, archive_root: &Path, id: i64, part: i64) -> Result<String> {
         let f = self.md_file(id)?;
-        let parts = split_parts(&archived_text(archive_root, &f)?, PART_CHARS);
+        let Text { text, lost } = archived_text(archive_root, &f)?;
+        let parts = split_parts(&text, PART_CHARS);
         let total = parts.len() as i64;
         let Some(p) = usize::try_from(part - 1).ok().and_then(|k| parts.get(k)) else {
             return Err(Error::invalid(format!(
@@ -981,8 +1098,11 @@ impl Store {
             format!("; under: {}", p.under.join(" > "))
         };
         let mut out = format!(
-            "md #{id} {}, part {part} of {total} (lines {}-{}{under}):\n\n",
-            f.path, p.first_line, p.last_line
+            "md #{id} {}, part {part} of {total} (lines {}-{}{under}):\n\n{}",
+            f.path,
+            p.first_line,
+            p.last_line,
+            lost_warning(id, lost.as_deref())
         );
         out.push_str(&p.text);
         if !out.ends_with('\n') {
@@ -1018,7 +1138,7 @@ impl Store {
     /// Nothing counts as read.
     pub fn md_skim(&self, archive_root: &Path, id: i64) -> Result<String> {
         let f = self.md_file(id)?;
-        let text = archived_text(archive_root, &f)?;
+        let Text { text, lost } = archived_text(archive_root, &f)?;
         let mut out = format!(
             "md #{id} {} (skim: {} lines, {} part(s){}):\n",
             f.path,
@@ -1029,6 +1149,11 @@ impl Store {
                 .map(|c| format!(", classified {c}"))
                 .unwrap_or_default()
         );
+        if lost.is_some() {
+            out.push('\n');
+            out.push_str(lost_warning(id, lost.as_deref()).trim_end());
+            out.push('\n');
+        }
         let heads = outline(&text);
         if heads.is_empty() {
             out.push_str("\noutline: no headings\n");
@@ -1372,10 +1497,11 @@ pub fn inventory_text(files: &[MdFile]) -> String {
     out
 }
 
-/// The text of the archived copy of `f`, checked against its checksum,
-/// without a byte order mark at its start (#275), which would hide the
-/// first heading from the outline and from what the parts fall under.
-fn archived_text(archive_root: &Path, f: &MdFile) -> Result<String> {
+/// The text of the archived copy of `f`, checked against its checksum
+/// ([`decode`]): without a byte order mark at its start (#275), which
+/// would hide the first heading from the outline and from what the parts
+/// fall under, and UTF-16 read as such (#351).
+fn archived_text(archive_root: &Path, f: &MdFile) -> Result<Text> {
     let raw = std::fs::read(archive_root.join(&f.archive_path)).map_err(|e| {
         Error::invalid(format!(
             "md #{}: cannot read its archived copy {}: {e}",
@@ -1388,7 +1514,20 @@ fn archived_text(archive_root: &Path, f: &MdFile) -> Result<String> {
             f.id
         )));
     }
-    Ok(crate::import::strip_bom(&String::from_utf8_lossy(&raw)).to_owned())
+    Ok(decode(&raw))
+}
+
+/// What a part or a skim of file `id` says first when its text is not
+/// the file whole (#351): only a file archived before the scan kept such
+/// files where they are.
+fn lost_warning(id: i64, lost: Option<&str>) -> String {
+    lost.map_or_else(String::new, |why| {
+        format!(
+            "(warning: md #{id}: {why}. What is not text in it reads as U+FFFD or NUL here; \
+             the archived copy keeps the bytes. Before converting it, tell the user: put back \
+             (`nomd md restore {id}`), saved as UTF-8 and scanned again, it reads whole.)\n\n"
+        )
+    })
 }
 
 /// How many headings a skim lists, and about how many characters of the
