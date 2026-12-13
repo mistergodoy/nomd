@@ -30,6 +30,8 @@ fn nomd_env(
 ) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_nomd"));
     cmd.env_remove("CLAUDE_CODE_SESSION_ID");
+    // Only Claude Code's hooks have it (#519, `nomd` alone).
+    cmd.env_remove("CLAUDE_PROJECT_DIR");
     cmd.env("NOMD_SUMMARY", "off");
     cmd.env("NOMD_RELEVANCE", "off");
     cmd.env("NOMD_KIND_JUDGE", "off");
@@ -127,19 +129,14 @@ fn install_merges_into_existing_settings() {
     let stop = v["hooks"]["Stop"].as_array().unwrap();
     assert_eq!(stop.len(), 2, "existing hook kept: {stop:?}");
     assert_eq!(stop[0]["hooks"][0]["command"], "echo bye");
-    for (event, arg) in [
-        ("SessionStart", "session-start"),
-        ("UserPromptSubmit", "prompt"),
-        ("Stop", "stop"),
-        ("PreCompact", "pre-compact"),
-        ("PreToolUse", "pre-tool-use"),
-        ("SubagentStart", "subagent-start"),
-        ("SubagentStop", "subagent-stop"),
-        ("SessionEnd", "session-end"),
-    ] {
+    for (event, arg) in EVENTS {
         let groups = v["hooks"][event].as_array().unwrap();
-        let cmd = &groups.last().unwrap()["hooks"][0]["command"];
-        assert_eq!(cmd, &json!(format!("nomd hook {arg}")), "{event}");
+        // Exec form (#519): Claude Code starts nomd with no shell.
+        assert_eq!(
+            groups.last().unwrap()["hooks"][0],
+            json!({"type": "command", "command": "nomd", "args": ["hook", arg], "timeout": 30}),
+            "{event}"
+        );
     }
     // Only nomd's own tools: the hook records which subagent called (#146).
     assert_eq!(
@@ -147,6 +144,148 @@ fn install_merges_into_existing_settings() {
         json!("mcp__nomd__.*")
     );
     assert!(v["hooks"]["Stop"][1].get("matcher").is_none());
+}
+
+/// The events `init --hooks` installs: Claude Code's name, nomd's word.
+const EVENTS: [(&str, &str); 8] = [
+    ("SessionStart", "session-start"),
+    ("UserPromptSubmit", "prompt"),
+    ("Stop", "stop"),
+    ("PreCompact", "pre-compact"),
+    ("PreToolUse", "pre-tool-use"),
+    ("SubagentStart", "subagent-start"),
+    ("SubagentStop", "subagent-stop"),
+    ("SessionEnd", "session-end"),
+];
+
+/// #519: an install in shell form (`"command": "nomd hook <event>"`, what
+/// `init --hooks` wrote before) moves to exec form in place, not beside it:
+/// the two forms are two commands, and Claude Code would run both. Its
+/// other fields and the user's own hooks stay where they were; a group of a
+/// shell tool moves too, though no rule asks for one now.
+#[test]
+fn an_install_in_shell_form_moves_to_exec_form() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    let settings = d.join(".claude").join("settings.local.json");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let shell = |arg: &str| json!({"type": "command", "command": format!("nomd hook {arg}"), "timeout": 30});
+    let exec = |arg: &str| json!({"type": "command", "command": "nomd", "args": ["hook", arg], "timeout": 30});
+    let mut hooks = serde_json::Map::new();
+    for (event, arg) in EVENTS {
+        hooks.insert(event.to_owned(), json!([{"hooks": [shell(arg)]}]));
+    }
+    hooks["PreToolUse"] = json!([
+        {"matcher": "mcp__nomd__.*", "hooks": [shell("pre-tool-use")]},
+        {"matcher": "Bash", "hooks": [shell("pre-tool-use")]},
+    ]);
+    let echo = json!({"type": "command", "command": "echo bye"});
+    hooks["Stop"] = json!([{"hooks": [echo, shell("stop")]}]);
+    std::fs::write(
+        &settings,
+        json!({"hooks": hooks, "autoMemoryEnabled": false}).to_string(),
+    )
+    .unwrap();
+
+    let out = ok(d, &db, &["init", "--hooks"]);
+    assert!(out.contains("9 nomd hook(s) moved to exec form"), "{out}");
+    assert!(!out.contains("hooks installed"), "nothing added: {out}");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+    for (event, arg) in EVENTS {
+        let want = match event {
+            "Stop" => json!([{"hooks": [echo, exec(arg)]}]),
+            "PreToolUse" => json!([
+                {"matcher": "mcp__nomd__.*", "hooks": [exec(arg)]},
+                {"matcher": "Bash", "hooks": [exec(arg)]},
+            ]),
+            _ => json!([{"hooks": [exec(arg)]}]),
+        };
+        assert_eq!(v["hooks"][event], want, "{event}");
+    }
+    // `args` right after `command`, where a reader looks for it.
+    let keys: Vec<&String> = v["hooks"]["SessionStart"][0]["hooks"][0]
+        .as_object()
+        .unwrap()
+        .keys()
+        .collect();
+    assert_eq!(keys, ["type", "command", "args", "timeout"]);
+    assert!(ok(d, &db, &["init", "--hooks"]).contains("hooks already installed"));
+}
+
+/// #519: a Claude Code older than 2.1.139 does not know `args`, and would
+/// run an exec-form hook's `command` alone, `nomd`, through the shell.
+/// From a hook (`CLAUDE_PROJECT_DIR`, the event's JSON on stdin) that is
+/// the hook of the event the input names, not clap's 2, which would bar
+/// the message and keep the agent from stopping. Elsewhere, clap's help
+/// as before.
+#[test]
+fn nomd_alone_from_a_hook_is_the_hook_its_input_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    ok(d, &db, &["init"]);
+    ok(d, &db, &["add", "Parser drops BOM"]);
+    let cwd = d.to_str().unwrap();
+    let from_hook = [("CLAUDE_PROJECT_DIR", cwd)];
+    let alone = |input: &Value| nomd_env(d, &db, &[], &input.to_string(), None, &from_hook);
+    let succeeds = |input: Value| {
+        let out = alone(&input);
+        assert!(
+            out.status.success(),
+            "{input}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8(out.stdout).unwrap();
+        if text.trim().is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str(&text).unwrap_or_else(|e| panic!("{input} ({e}): {text}"))
+        }
+    };
+    let input = |event: &str, more: Value| {
+        let mut v = json!({"hook_event_name": event, "session_id": "cc-1", "cwd": cwd});
+        v.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        v
+    };
+
+    let p = succeeds(input("UserPromptSubmit", json!({"prompt": "look at #1"})));
+    assert_eq!(p["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit");
+    assert!(context(&p).contains("Parser drops BOM"), "{p}");
+    succeeds(input(
+        "PreToolUse",
+        json!({"tool_name": "mcp__nomd__show", "tool_input": {"id": 1}, "tool_use_id": "toolu_1"}),
+    ));
+    let query = |sql: &str| -> i64 {
+        let store = Store::open(&db, Actor::default()).unwrap();
+        store.connection().query_row(sql, [], |r| r.get(0)).unwrap()
+    };
+    let calls = "SELECT count(*) FROM tool_calls WHERE tool_use_id = 'toolu_1'";
+    assert_eq!(query(calls), 1, "the PreToolUse hook recorded the call");
+    succeeds(input("Stop", json!({"stop_hook_active": false})));
+    succeeds(input("SessionEnd", json!({"reason": "other"})));
+    let ended = "SELECT count(*) FROM sessions WHERE external_id = 'cc-1' AND ended_at IS NOT NULL";
+    assert_eq!(query(ended), 1, "the SessionEnd hook ran");
+
+    // Input that names no event of nomd's: clap's message, and 1, which
+    // blocks nothing.
+    for bad in [
+        json!({"session_id": "cc-1"}),
+        input("Notification", json!({})),
+    ] {
+        let out = alone(&bad);
+        assert_eq!(out.status.code(), Some(1), "{bad}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("Usage"),
+            "{bad}"
+        );
+    }
+    // Not from a hook: clap's help and its 2, as before.
+    let out = nomd(d, &db, &[], &input("Stop", json!({})).to_string());
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Usage"));
 }
 
 /// A message Claude Code writes itself (a subagent's report, a task's
@@ -1521,7 +1660,8 @@ fn a_command_brings_its_rule_before_it_runs() {
     let shell_groups = || -> Vec<Value> {
         let groups = read()["hooks"]["PreToolUse"].as_array().unwrap().clone();
         for g in &groups {
-            assert_eq!(g["hooks"][0]["command"], json!("nomd hook pre-tool-use"));
+            assert_eq!(g["hooks"][0]["command"], json!("nomd"));
+            assert_eq!(g["hooks"][0]["args"], json!(["hook", "pre-tool-use"]));
         }
         groups
             .into_iter()

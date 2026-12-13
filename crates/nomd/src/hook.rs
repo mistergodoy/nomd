@@ -83,6 +83,15 @@
 //! newer one installed), fails as its event does, not with clap's 2, which
 //! would block in Stop and PreToolUse too ([`refused`], #289).
 //!
+//! `init --hooks` writes each hook in exec form ([`install`], #519):
+//! `"command": "nomd"` with `"args": ["hook", "<event>"]`, which Claude
+//! Code starts directly. In shell form (`"command": "nomd hook <event>"`,
+//! what it wrote before) the command goes through a shell first: Git Bash
+//! on Windows, about 50 ms more per hook, and the PreToolUse hook runs
+//! before every shell command. A Claude Code older than 2.1.139, which
+//! does not know `args`, would run `nomd` alone through the shell: that
+//! is the hook its input names ([`bare`]), not clap's 2.
+//!
 //! Everything a hook sends the agent is recorded in `injections` first,
 //! so the session page shows exactly what reached it (#103): the context
 //! records itself as it is built, and what the hook adds (the `nomd
@@ -225,7 +234,12 @@ struct Input {
 }
 
 pub fn run(event: Event, db: Option<PathBuf>) -> ExitCode {
-    match handle(event, db) {
+    respond(event, handle(event, db, None))
+}
+
+/// What a hook's run comes to: its output, and its exit code.
+fn respond(event: Event, result: Result<Option<String>>) -> ExitCode {
+    match result {
         Ok(Some(out)) => {
             println!("{out}");
             ExitCode::SUCCESS
@@ -289,6 +303,43 @@ pub fn refused(e: &clap::Error, event: Option<&str>) -> ExitCode {
     failure(known)
 }
 
+/// `nomd` with no word at all, which clap refuses for lacking a command,
+/// run as a hook: the hook `init --hooks` writes in exec form (`args`,
+/// #519) as a Claude Code older than 2.1.139 would run it, `command` alone
+/// through the shell, since it does not know `args`. Clap's 2 would bar
+/// the message and keep the agent from stopping; instead it is the hook of
+/// the event the input names (`hook_event_name`, sent since Claude Code
+/// 1.0.41), as if `nomd hook <event>` had run. A hook is told by
+/// `CLAUDE_PROJECT_DIR`, which Claude Code gives hooks (since 1.0.58) and
+/// the agent's commands do not have, and by its input on stdin, which is
+/// read only then: `nomd` typed in a terminal, or run from a script, gets
+/// clap's help as before (`None`). Input that names no event of nomd's
+/// gets clap's message and the exit code of a failure that does not
+/// block (1).
+pub fn bare(e: &clap::Error, db: Option<PathBuf>) -> Option<ExitCode> {
+    use std::io::IsTerminal as _;
+    if std::env::args_os().len() != 1
+        || std::env::var_os("CLAUDE_PROJECT_DIR").is_none()
+        || std::io::stdin().is_terminal()
+    {
+        return None;
+    }
+    let mut raw = String::new();
+    let event = std::io::stdin()
+        .read_to_string(&mut raw)
+        .ok()
+        .and_then(|_| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| {
+            let name = v["hook_event_name"].as_str()?.to_owned();
+            Event::ALL.into_iter().find(|e| e.name() == name)
+        });
+    let Some(event) = event else {
+        let _ = e.print();
+        return Some(failure(None));
+    };
+    Some(respond(event, handle(event, db, Some(raw))))
+}
+
 /// The message goes through: the error on stderr, and for the message and
 /// the start, `text` for the agent.
 fn warn(event: Event, e: &anyhow::Error, text: &str) -> ExitCode {
@@ -335,11 +386,19 @@ fn schema_too_new(e: &anyhow::Error) -> bool {
     })
 }
 
-fn handle(event: Event, db: Option<PathBuf>) -> Result<Option<String>> {
-    let mut raw = String::new();
-    std::io::stdin()
-        .read_to_string(&mut raw)
-        .context("reading the hook input")?;
+/// `raw`: the event's JSON, when it was already read from stdin
+/// ([`bare`]); otherwise it is read here.
+fn handle(event: Event, db: Option<PathBuf>, raw: Option<String>) -> Result<Option<String>> {
+    let raw = match raw {
+        Some(raw) => raw,
+        None => {
+            let mut raw = String::new();
+            std::io::stdin()
+                .read_to_string(&mut raw)
+                .context("reading the hook input")?;
+            raw
+        }
+    };
     let input: Input = if raw.trim().is_empty() {
         Input::default()
     } else {
@@ -959,16 +1018,73 @@ conversation (/clear) or stop, and what is not recorded is lost.
    handoff is recorded and they can run /clear.
 ";
 
-/// Whether a group of a hook group list (`hooks.<Event>`) runs `command`;
-/// with `matcher`, a group of that matcher (the PreToolUse hook has
-/// several, #202).
-fn has_command(groups: &[serde_json::Value], command: &str, matcher: Option<&str>) -> bool {
+/// The program a nomd hook runs.
+const PROGRAM: &str = "nomd";
+
+/// How a hook entry (one of a group's `hooks`) runs nomd's hook for an
+/// event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Form {
+    /// `"command": "nomd", "args": ["hook", "<event>"]`: Claude Code
+    /// (2.1.139 and newer) starts nomd itself, with no shell in between
+    /// (#519). What `init --hooks` writes.
+    Exec,
+    /// `"command": "nomd hook <event>"`, no `args`: through a shell (`sh
+    /// -c`; on Windows Git Bash, or PowerShell without it), which on
+    /// Windows costs about 50 ms more per hook. What `init --hooks` wrote
+    /// before #519.
+    Shell,
+}
+
+/// Whether the hook entry `hook` runs nomd's hook for `event`, and in
+/// which form.
+fn form(hook: &serde_json::Value, event: Event) -> Option<Form> {
+    let command = hook["command"].as_str()?.trim();
+    match hook.get("args") {
+        Some(args) => {
+            (command == PROGRAM && *args == json!(["hook", event.arg()])).then_some(Form::Exec)
+        }
+        None => (command == format!("{PROGRAM} hook {}", event.arg())).then_some(Form::Shell),
+    }
+}
+
+/// The hook entry `init --hooks` writes for `event`: exec form.
+fn entry(event: Event) -> serde_json::Value {
+    json!({
+        "type": "command",
+        "command": PROGRAM,
+        "args": ["hook", event.arg()],
+        "timeout": TIMEOUT.as_secs(),
+    })
+}
+
+/// A nomd hook entry in shell form moved to exec form, in place: its other
+/// fields (the timeout) kept, `args` right after `command`.
+fn to_exec(hook: &mut serde_json::Value, event: Event) {
+    let Some(fields) = hook.as_object() else {
+        return;
+    };
+    let mut exec = serde_json::Map::new();
+    for (key, value) in fields {
+        if key == "command" {
+            exec.insert(key.clone(), json!(PROGRAM));
+            exec.insert("args".to_owned(), json!(["hook", event.arg()]));
+        } else {
+            exec.insert(key.clone(), value.clone());
+        }
+    }
+    *hook = serde_json::Value::Object(exec);
+}
+
+/// Whether a group of a hook group list (`hooks.<Event>`) runs nomd's hook
+/// for `event`, in either form; with `matcher`, a group of that matcher
+/// (the PreToolUse hook has several, #202).
+fn has_command(groups: &[serde_json::Value], event: Event, matcher: Option<&str>) -> bool {
     groups.iter().any(|g| {
         (matcher.is_none() || g["matcher"].as_str() == matcher)
-            && g["hooks"].as_array().is_some_and(|hs| {
-                hs.iter()
-                    .any(|h| h["command"].as_str().is_some_and(|c| c.trim() == command))
-            })
+            && g["hooks"]
+                .as_array()
+                .is_some_and(|hs| hs.iter().any(|h| form(h, event).is_some()))
     })
 }
 
@@ -1009,7 +1125,6 @@ pub fn shell_hook_note(root: &Path, triggers: &[nomd_core::RuleTrigger]) -> Opti
 }
 
 fn hook_installed(root: &Path, event: Event, matcher: Option<&str>) -> bool {
-    let command = format!("nomd hook {}", event.arg());
     let home = std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from);
@@ -1023,18 +1138,30 @@ fn hook_installed(root: &Path, event: Event, matcher: Option<&str>) -> bool {
             .ok()
             .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
             .and_then(|v| v["hooks"][event.name()].as_array().cloned())
-            .is_some_and(|groups| has_command(&groups, &command, matcher))
+            .is_some_and(|groups| has_command(&groups, event, matcher))
     })
 }
 
-/// Hook settings for Claude Code, merged into the JSON object `settings`.
-/// Existing nomd hooks are left alone; other hooks are kept. Returns how
-/// many events were added.
+/// What [`install`] changed in the settings.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Installed {
+    /// Hook groups added: an event, or a PreToolUse matcher, that had no
+    /// nomd hook.
+    pub added: usize,
+    /// nomd hooks moved from shell form to exec form (#519).
+    pub converted: usize,
+}
+
+/// Hook settings for Claude Code, merged into the JSON object `settings`,
+/// in exec form ([`Form::Exec`], #519). Existing nomd hooks stay where they
+/// are; those in shell form, from an earlier `init --hooks`, move to exec
+/// form in place, not beside it: the two forms are two commands, and
+/// Claude Code would run both. Other hooks are kept.
 ///
 /// `shell`: also the PreToolUse hook on shell commands, for the rules
 /// with a command trigger (#202, [`SHELL_TOOLS`]); without them, no
 /// process runs before every shell command.
-pub fn install(settings: &mut serde_json::Value, shell: bool) -> Result<usize> {
+pub fn install(settings: &mut serde_json::Value, shell: bool) -> Result<Installed> {
     let Some(root) = settings.as_object_mut() else {
         bail!("the settings file is not a JSON object");
     };
@@ -1043,29 +1170,37 @@ pub fn install(settings: &mut serde_json::Value, shell: bool) -> Result<usize> {
         .or_insert_with(|| json!({}))
         .as_object_mut()
         .context("\"hooks\" in the settings file is not a JSON object")?;
-    let mut added = 0;
+    let mut done = Installed::default();
     for event in Event::ALL {
-        let command = format!("nomd hook {}", event.arg());
         let groups = hooks
             .entry(event.name())
             .or_insert_with(|| json!([]))
             .as_array_mut()
             .with_context(|| format!("hooks.{} is not a JSON array", event.name()))?;
+        // Every group's, also of a matcher this install does not add.
+        for hook in groups
+            .iter_mut()
+            .filter_map(|g| g.get_mut("hooks").and_then(|h| h.as_array_mut()))
+            .flatten()
+        {
+            if form(hook, event) == Some(Form::Shell) {
+                to_exec(hook, event);
+                done.converted += 1;
+            }
+        }
         for matcher in event.matchers(shell) {
-            if has_command(groups, &command, matcher) {
+            if has_command(groups, event, matcher) {
                 continue;
             }
-            let mut group = json!({
-                "hooks": [{ "type": "command", "command": command, "timeout": TIMEOUT.as_secs() }]
-            });
+            let mut group = json!({ "hooks": [entry(event)] });
             if let Some(m) = matcher {
                 group["matcher"] = json!(m);
             }
             groups.push(group);
-            added += 1;
+            done.added += 1;
         }
     }
-    Ok(added)
+    Ok(done)
 }
 
 #[cfg(test)]

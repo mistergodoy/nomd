@@ -679,11 +679,20 @@ fn parse() -> Result<(Cli, String), clap::Error> {
 /// for --help and --version. A hook's exit code is Claude Code's verdict,
 /// and 2 would stop the Stop hook from letting the agent stop and refuse
 /// every nomd tool in PreToolUse: `nomd hook` exits as its other failures
-/// do instead ([`hook::refused`], #289).
+/// do instead ([`hook::refused`], #289). `nomd` alone, run as a hook by a
+/// Claude Code that does not know the exec form `init --hooks` writes, is
+/// the hook its input names ([`hook::bare`], #519).
 fn refused(e: &clap::Error) -> ExitCode {
     match hook::invoked(std::env::args_os()) {
         Some(event) if e.use_stderr() => hook::refused(e, event.as_deref()),
-        _ => e.exit(),
+        Some(_) => e.exit(),
+        None => {
+            // What clap would take from `NOMD_DB` (empty: not set).
+            let db = std::env::var_os(DB_ENV)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from);
+            hook::bare(e, db).unwrap_or_else(|| e.exit())
+        }
     }
 }
 
@@ -1661,7 +1670,7 @@ fn install_hooks(cwd: &Path, no_auto_memory: bool, shell: bool) -> Result<()> {
     } else {
         serde_json::json!({})
     };
-    let added = hook::install(&mut settings, shell)
+    let hook::Installed { added, converted } = hook::install(&mut settings, shell)
         .with_context(|| format!("updating {}", path.display()))?;
     // Claude Code's auto memory would be a second memory beside the
     // database. An explicit value already in the file is respected.
@@ -1671,7 +1680,7 @@ fn install_hooks(cwd: &Path, no_auto_memory: bool, shell: bool) -> Result<()> {
             .as_object_mut()
             .map(|o| o.insert("autoMemoryEnabled".into(), false.into()))
             .is_some();
-    if added == 0 && !memory_off {
+    if added == 0 && converted == 0 && !memory_off {
         println!("hooks already installed: {}", path.display());
         return Ok(());
     }
@@ -1683,6 +1692,13 @@ fn install_hooks(cwd: &Path, no_auto_memory: bool, shell: bool) -> Result<()> {
     std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
     if added > 0 {
         println!("hooks installed: {}", path.display());
+    }
+    if converted > 0 {
+        println!(
+            "{converted} nomd hook(s) moved to exec form (\"command\": \"nomd\" with \"args\"), \
+             which Claude Code starts without a shell: {}",
+            path.display()
+        );
     }
     if memory_off {
         println!("Claude Code auto memory turned off for this project (autoMemoryEnabled: false)");

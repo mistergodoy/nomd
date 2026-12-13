@@ -321,6 +321,14 @@ a `/handoff` skill in `.claude/skills/handoff/`: type `/handoff` before
 `/clear` and the agent records its handoff while it still has the context.
 An existing file there is never overwritten.
 
+The hooks are written in exec form (`"command": "nomd", "args": ["hook",
+"<event>"]`), which Claude Code 2.1.139 and newer starts with no shell in
+between: on Windows, about 50 ms less per hook than through Git Bash. Hooks
+an earlier `init --hooks` wrote as `"command": "nomd hook <event>"` are moved
+to that form, not added twice. If an older Claude Code ignores `args` and
+runs `nomd` alone, nomd takes the event from the hook's input, so the hooks
+still work.
+
 Claude Code reads MCP servers when a session starts and hooks right away:
 after `claude mcp add`, open a new session to get the tools. Without them the
 agent is told to use the CLI, which does the same, handoff included

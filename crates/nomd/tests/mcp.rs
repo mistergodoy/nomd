@@ -623,39 +623,55 @@ fn ids_sent_as_text_are_accepted() {
 }
 
 /// nomd's SessionStart hook in the worktree `dir`'s settings, as `init
-/// --hooks` writes it.
+/// --hooks` writes it: exec form (#519).
 fn install_start_hook(dir: &Path) {
+    install_start_hook_as(
+        dir,
+        json!({"type": "command", "command": "nomd", "args": ["hook", "session-start"]}),
+    );
+}
+
+/// nomd's SessionStart hook in the worktree `dir`'s settings, as `hook`.
+fn install_start_hook_as(dir: &Path, hook: Value) {
     std::fs::create_dir_all(dir.join(".claude")).unwrap();
     std::fs::write(
         dir.join(".claude").join("settings.local.json"),
-        r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"nomd hook session-start"}]}]}}"#,
+        json!({"hooks": {"SessionStart": [{"hooks": [hook]}]}}).to_string(),
     )
     .unwrap();
 }
 
 /// With nomd's SessionStart hook installed, the guide comes with the start
-/// context: the server's instructions only point to it (#82).
+/// context: the server's instructions only point to it (#82). In either
+/// form: exec, or shell, what `init --hooks` wrote before #519.
 #[test]
 fn instructions_point_to_the_guide_when_the_start_hook_brings_it() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    drop(Store::open(&db, Actor::default()).unwrap());
-    install_start_hook(dir.path());
+    let shell = json!({"type": "command", "command": "nomd hook session-start"});
+    for shell_form in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        drop(Store::open(&db, Actor::default()).unwrap());
+        if shell_form {
+            install_start_hook_as(dir.path(), shell.clone());
+        } else {
+            install_start_hook(dir.path());
+        }
 
-    let mut c = Client::spawn(&db);
-    let init = c.request(
-        "initialize",
-        json!({
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": {"name": "nomd-test", "version": "0"}
-        }),
-    );
-    let text = init["result"]["instructions"].as_str().unwrap();
-    assert!(text.contains("opens every session"), "{init}");
-    assert!(!text.contains("record_session"), "the guide itself: {init}");
-    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
-    c.close();
+        let mut c = Client::spawn(&db);
+        let init = c.request(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "nomd-test", "version": "0"}
+            }),
+        );
+        let text = init["result"]["instructions"].as_str().unwrap();
+        assert!(text.contains("opens every session"), "{shell_form}: {init}");
+        assert!(!text.contains("record_session"), "the guide itself: {init}");
+        c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        c.close();
+    }
 }
 
 /// `todo` right after the start context (#80): the guide, the brief and
@@ -1549,7 +1565,13 @@ fn a_command_trigger_without_the_hook_on_shell_commands_says_so() {
         )
         .unwrap();
     };
+    // Exec form (#519); `shell_group`, the shell form of the installs
+    // before it.
     let group = |matcher: &str| {
+        json!({"matcher": matcher,
+               "hooks": [{"type": "command", "command": "nomd", "args": ["hook", "pre-tool-use"]}]})
+    };
+    let shell_group = |matcher: &str| {
         json!({"matcher": matcher,
                "hooks": [{"type": "command", "command": "nomd hook pre-tool-use"}]})
     };
@@ -1591,12 +1613,26 @@ fn a_command_trigger_without_the_hook_on_shell_commands_says_so() {
 
     // An install from before #264, on Bash only: a command run with
     // PowerShell would pass without its rules, so the note stays.
-    pre_tool_use(json!([group("mcp__nomd__.*"), group("Bash")]));
+    pre_tool_use(json!([shell_group("mcp__nomd__.*"), shell_group("Bash")]));
     let set = c.ok(
         "set_rule_triggers",
         json!({"id": 2, "when_command": ["gh pr*"]}),
     );
     assert_eq!(set, format!("R2 comes with: `gh pr*`\n{note}"));
+
+    // Every tool in shell form, as `init --hooks` wrote it before #519: the
+    // hook is there.
+    pre_tool_use(json!([
+        shell_group("mcp__nomd__.*"),
+        shell_group("Bash"),
+        shell_group("PowerShell"),
+        shell_group("Monitor")
+    ]));
+    let set = c.ok(
+        "set_rule_triggers",
+        json!({"id": 2, "when_command": ["gh pr create*"]}),
+    );
+    assert_eq!(set, "R2 comes with: `gh pr create*`");
 
     // `init --hooks` again: the hook on shell commands is there, for every
     // tool that runs one, and the server sees it without a restart.
