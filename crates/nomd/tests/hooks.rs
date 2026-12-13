@@ -1486,7 +1486,8 @@ fn an_empty_nomd_db_is_the_default_database() {
 /// command (PreToolUse on shell commands), once per conversation; `init
 /// --hooks` adds the hook on shell commands only once a rule needs it.
 /// #264: for every tool that runs one (Bash, PowerShell, Monitor), and an
-/// install with only `Bash` gets the others.
+/// install with only `Bash` gets the others. #458: each tool's command
+/// read as its shell writes it.
 #[test]
 fn a_command_brings_its_rule_before_it_runs() {
     let dir = tempfile::tempdir().unwrap();
@@ -1631,6 +1632,39 @@ fn a_command_brings_its_rule_before_it_runs() {
     );
     assert_eq!(ws, Value::Null);
     let v = run("claude-2", "Monitor", "cd x && git tag v4");
+    assert!(
+        context(&v).contains("R1 (project): Write the release notes"),
+        "{v}"
+    );
+
+    // #458: each tool's command is read as its shell writes it. In
+    // PowerShell `` `" `` is an escaped quote, and its 5.1 chain is
+    // `A; if ($?) { B }`; in Bash the backtick escapes nothing, and a
+    // here-document is text.
+    let start = |session: &str| {
+        hook(
+            d,
+            &db,
+            "session-start",
+            json!({"session_id": session, "cwd": cwd, "source": "startup"}),
+        );
+    };
+    let quoted = "git commit -m \"not yet`\"; git tag v5\"";
+    start("claude-3");
+    assert_eq!(run("claude-3", "PowerShell", quoted), Value::Null);
+    let v = run(
+        "claude-3",
+        "PowerShell",
+        "cargo test; if ($?) { git tag v1.2.0 }",
+    );
+    assert!(
+        context(&v).contains("R1 (project): Write the release notes"),
+        "{v}"
+    );
+    start("claude-4");
+    let heredoc = "python - <<'EOF'\nprint(\"cd x && git tag v4\")\nEOF";
+    assert_eq!(run("claude-4", "Bash", heredoc), Value::Null);
+    let v = run("claude-4", "Bash", quoted);
     assert!(
         context(&v).contains("R1 (project): Write the release notes"),
         "{v}"

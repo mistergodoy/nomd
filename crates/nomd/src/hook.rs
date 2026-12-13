@@ -99,7 +99,7 @@ use anyhow::{Context as _, Result, bail};
 use clap::ValueEnum;
 use nomd_core::context::{
     COMMAND_BUDGET, DEFAULT_COUNTER, JUDGE_FAILED_PIECE, PROMPT_BUDGET, START_BUDGET, START_CHARS,
-    utf16_len,
+    Shell, utf16_len,
 };
 use nomd_core::draft::Activity;
 use nomd_core::verify::{Severity, VerifyOptions};
@@ -816,7 +816,14 @@ fn command_rules(
     }
     store.set_agent(input.agent_id.clone());
     store.set_context_via(Some(Event::PreToolUse.name().to_owned()));
-    let ctx = store.context_command(command, COMMAND_BUDGET, &DEFAULT_COUNTER)?;
+    // The command is read as its tool's shell writes it (#458): the
+    // Monitor's runs "in the same shell environment as Bash" (its
+    // description in Claude Code).
+    let shell = match input.tool_name.as_deref() {
+        Some("PowerShell") => Shell::PowerShell,
+        _ => Shell::Bash,
+    };
+    let ctx = store.context_command(command, shell, COMMAND_BUDGET, &DEFAULT_COUNTER)?;
     Ok(context_output(Event::PreToolUse, &ctx.text))
 }
 

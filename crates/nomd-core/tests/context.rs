@@ -1,6 +1,6 @@
 use nomd_core::context::{
     CharRatio, DEFAULT_COUNTER, GUIDE, PROMPT_BUDGET, RelevanceAsk, RelevanceJudge, START_BUDGET,
-    START_CHARS, TokenCounter, utf16_len,
+    START_CHARS, Shell, TokenCounter, utf16_len,
 };
 use nomd_core::{Actor, ItemPatch, Kind, LinkKind, NewItem, RefKind, Status, Store};
 
@@ -1663,9 +1663,14 @@ fn a_rule_comes_with_its_words_and_its_commands() {
 
     // Commands: once per conversation.
     let command = |s: &Store, c: &str| {
-        s.context_command(c, nomd_core::context::COMMAND_BUDGET, &DEFAULT_COUNTER)
-            .unwrap()
-            .text
+        s.context_command(
+            c,
+            Shell::Bash,
+            nomd_core::context::COMMAND_BUDGET,
+            &DEFAULT_COUNTER,
+        )
+        .unwrap()
+        .text
     };
     assert_eq!(command(&s, "git status"), "");
     let t = command(&s, "cd repo && git tag -a v0.4.0 -m 'v0.4.0'");
@@ -1739,7 +1744,7 @@ fn a_rule_that_does_not_fit_is_named_by_its_start() {
     s.start_session(Some("cmd")).unwrap();
     for _ in 0..2 {
         let c = s
-            .context_command("git tag v1", COMMAND_BUDGET, &DEFAULT_COUNTER)
+            .context_command("git tag v1", Shell::Bash, COMMAND_BUDGET, &DEFAULT_COUNTER)
             .unwrap();
         assert_eq!((c.injected, c.indexed), (0, 1), "{}", c.text);
         assert!(c.text.contains(&format!("R{r} {start}")), "{}", c.text);
@@ -1781,7 +1786,7 @@ fn a_rule_that_does_not_fit_is_named_by_its_start() {
         .unwrap();
     s.start_session(Some("two")).unwrap();
     let command = |s: &Store| {
-        s.context_command("git tag v1", COMMAND_BUDGET, &DEFAULT_COUNTER)
+        s.context_command("git tag v1", Shell::Bash, COMMAND_BUDGET, &DEFAULT_COUNTER)
             .unwrap()
             .text
     };
@@ -1801,7 +1806,8 @@ fn a_rule_that_does_not_fit_is_named_by_its_start() {
 /// without the assignments in front.
 #[test]
 fn command_patterns() {
-    use nomd_core::context::command_matches as m;
+    use nomd_core::context::command_matches;
+    let m = |p: &str, c: &str| command_matches(p, c, Shell::Bash);
     assert!(m("git tag*", "git tag v1"));
     assert!(m("git tag*", "cd x && git tag v1 && git push --tags"));
     assert!(m("git tag*", "git status; git tag"));
@@ -1816,4 +1822,75 @@ fn command_patterns() {
     );
     assert!(!m("git tag", "git tag v1"), "no star, the exact command");
     assert!(!m("", "git tag"));
+}
+
+/// #458: a pattern matches each command the line runs, as Bash or
+/// PowerShell chains them (`if ($?) { … }`, `then`, `do`, `& "git"`), and
+/// never what is only text (quotes, comments, here-documents).
+#[test]
+fn command_patterns_follow_the_shell() {
+    use nomd_core::context::command_matches;
+    let bash = |c: &str| command_matches("git tag*", c, Shell::Bash);
+    let ps = |c: &str| command_matches("git tag*", c, Shell::PowerShell);
+
+    // PowerShell 5.1 has no `&&`: the chaining its tool teaches.
+    assert!(ps("cargo test; if ($?) { git tag v1.2.0 }"));
+    assert!(ps("cargo test\nif ($?) {\n    git tag v1\n}"));
+    assert!(ps("if (Test-Path x) { echo y } else { git tag v1 }"));
+    assert!(ps("if (Test-Path x) { echo y } Else {git tag v1}"));
+    assert!(ps("& \"git\" tag v1"));
+    assert!(ps("& 'git' tag v1"));
+    assert!(ps("$v = 1; foreach ($t in $tags) { git tag $t }"));
+    // Bash's compound commands.
+    assert!(bash("if cargo test; then git tag v1; fi"));
+    assert!(bash("if true\nthen\n  git tag v1\nfi"));
+    assert!(bash("for t in v1 v2; do git tag $t; done"));
+    assert!(bash("cargo test || { echo no; exit 1; } && git tag v1"));
+    assert!(bash("(cd x && git tag v1)"));
+    assert!(bash("echo $(git tag -l)"));
+    assert!(bash("! git tag v1"));
+    assert!(bash("echo ${#a}; git tag v1"));
+
+    // Quoted text is not a command: the false positive of #264's work.
+    let heredoc = "python - <<'EOF'\nprint(\"cd x && git tag v4\")\nEOF";
+    assert!(!bash(heredoc));
+    assert!(bash(&format!("{heredoc}\ngit tag v1")), "after the text");
+    assert!(bash("python - <<'EOF' && git tag v1\nprint(1)\nEOF"));
+    assert!(!bash("cat <<EOF\ngit tag v1\nEOF"));
+    assert!(!bash("cat <<-\"END\" | sh -n\n\tx; git tag v1\n\tEND"));
+    assert!(!bash("cat <<A <<B\ngit tag v1\nA\ngit tag v2\nB"));
+    assert!(bash("cat <<A <<B\nx\nA\ny\nB\ngit tag v3"));
+    assert!(!bash("cat <<< 'a; git tag v1'"));
+    assert!(!bash("echo $((1<<2)); echo 'x; git tag v1'"));
+    assert!(bash("echo $((1<<2)); git tag v1"), "a shift, not a heredoc");
+    assert!(!bash("echo \"a; git tag v1\""));
+    assert!(!bash("echo 'a && git tag v1'"));
+    assert!(!bash("python -c \"print(\\\"x; git tag v1\\\")\""));
+    assert!(bash("echo \"it's\"; git tag v1"), "an apostrophe in quotes");
+    assert!(bash("echo it\\'s; git tag v1"), "an escaped one");
+    assert!(!bash("echo $'a\\'; git tag v1'"));
+    assert!(!bash("cargo build # then; git tag v1"));
+    assert!(
+        bash("# let's tag it\ngit tag v1"),
+        "an apostrophe in a comment"
+    );
+    assert!(bash("echo a#b; git tag v1"), "# inside a word");
+    assert!(command_matches(
+        "git commit*",
+        "git commit -m \"a; b\"",
+        Shell::Bash
+    ));
+    assert!(!ps("$m = @'\ngit tag v4; git tag v5\n'@\ngit status"));
+    assert!(ps("@\"\nnotes\n\"@ | Out-File n.txt; git tag v1"));
+    assert!(!ps("echo \"a`\"; git tag v1\""));
+    assert!(!ps("echo 'it''s; git tag v1'"));
+    assert!(!ps("<# don't; git tag v1 #> git status"));
+    assert!(ps("cargo test <# ok #>; git tag v1"));
+
+    // The same text, read by the other shell: the escapes differ.
+    assert!(bash("echo \"a`\"; git tag v1\""));
+    assert!(ps("Get-ChildItem \"C:\\x\\\"; git tag v1"));
+    assert!(!bash("Get-ChildItem \"C:\\x\\\"; git tag v1"));
+    assert!(bash("echo \"today `date`\"; git tag v1"));
+    assert!(!ps("echo \"today `date`\"; git tag v1"));
 }
