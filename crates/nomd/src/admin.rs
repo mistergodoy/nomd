@@ -10,6 +10,8 @@ use nomd_core::import::{classify, describe, parse, source_path};
 use nomd_core::verify::{Severity, VerifyOptions};
 use nomd_core::{Store, db, git, render};
 
+use crate::output::{out, outln};
+
 /// `2026-12-05T21:04:00Z` → `2026-12-05 18:04` in the local time zone.
 pub fn local_time(t: &str) -> String {
     DateTime::parse_from_rfc3339(t).map_or_else(
@@ -22,19 +24,19 @@ pub fn verify(store: &mut Store, cwd: &Path, fix: bool, quick: bool) -> Result<(
     let repo = git::info(cwd).map(|g| g.toplevel);
     let findings = store.verify(repo.as_deref(), VerifyOptions { full: !quick, fix })?;
     if findings.is_empty() {
-        println!("ok: no problems found");
+        outln!("ok: no problems found");
         return Ok(());
     }
     for f in &findings {
         let fixed = if f.fixed { "  (fixed)" } else { "" };
-        println!("{:<7} [{}] {}{fixed}", f.severity, f.check, f.message);
+        outln!("{:<7} [{}] {}{fixed}", f.severity, f.check, f.message);
     }
     let errors = findings
         .iter()
         .filter(|f| f.severity == Severity::Error && !f.fixed)
         .count();
     if !fix && findings.iter().any(|f| f.severity != Severity::Error) {
-        println!("\n--fix makes the safe repairs");
+        outln!("\n--fix makes the safe repairs");
     }
     if errors > 0 {
         bail!("{errors} error(s) found");
@@ -47,11 +49,11 @@ pub fn verify(store: &mut Store, cwd: &Path, fix: bool, quick: bool) -> Result<(
 /// refused: a typo would leave every write pending.
 pub fn base(store: &mut Store, cwd: &Path, name: Option<&str>) -> Result<()> {
     let Some(name) = name.map(str::trim) else {
-        println!("base branch: {}", store.base_branch().unwrap_or("-"));
+        outln!("base branch: {}", store.base_branch().unwrap_or("-"));
         return Ok(());
     };
     if store.base_branch() == Some(name) {
-        println!("base branch: {name} (unchanged)");
+        outln!("base branch: {name} (unchanged)");
         return Ok(());
     }
     if let Some(g) = git::info(cwd)
@@ -68,11 +70,11 @@ pub fn base(store: &mut Store, cwd: &Path, name: Option<&str>) -> Result<()> {
     let old = store.base_branch().map(str::to_owned);
     store.set_base_branch(name)?;
     match old {
-        Some(old) => println!("base branch: {name} (was {old})"),
-        None => println!("base branch: {name}"),
+        Some(old) => outln!("base branch: {name} (was {old})"),
+        None => outln!("base branch: {name}"),
     }
     if pending > 0 {
-        println!("{pending} pending event(s) written on {name} are definitive now");
+        outln!("{pending} pending event(s) written on {name} are definitive now");
     }
     Ok(())
 }
@@ -80,13 +82,13 @@ pub fn base(store: &mut Store, cwd: &Path, name: Option<&str>) -> Result<()> {
 pub fn branches(store: &Store, cwd: &Path) -> Result<()> {
     let list = store.list_branches()?;
     if list.is_empty() {
-        println!(
+        outln!(
             "(no branches with writes; base: {})",
             store.base_branch().unwrap_or("-")
         );
         return Ok(());
     }
-    println!("base: {}", store.base_branch().unwrap_or("-"));
+    outln!("base: {}", store.base_branch().unwrap_or("-"));
     let review = match git::info(cwd) {
         Some(g) => store.review_branches(&g.toplevel)?,
         None => Vec::new(),
@@ -115,9 +117,11 @@ pub fn branches(store: &Store, cwd: &Path) -> Result<()> {
             .as_deref()
             .map(|r| format!(" {}", render::time(r)))
             .unwrap_or_default();
-        println!(
+        outln!(
             "{:<24} {:<9}{when}  {} pending event(s){verdict}",
-            b.name, b.state, b.events
+            b.name,
+            b.state,
+            b.events
         );
     }
     Ok(())
@@ -125,19 +129,19 @@ pub fn branches(store: &Store, cwd: &Path) -> Result<()> {
 
 fn print_plan(p: &DiscardPlan) {
     if p.is_empty() {
-        println!("nothing to revert on {}", p.branch);
+        outln!("nothing to revert on {}", p.branch);
         return;
     }
     if !p.discard.is_empty() {
-        println!("discarded (created on {}):", p.branch);
+        outln!("discarded (created on {}):", p.branch);
         for i in &p.discard {
-            println!("  {}", render::item_line(i));
+            outln!("  {}", render::item_line(i));
         }
     }
     if !p.restore.is_empty() {
-        println!("restored:");
+        outln!("restored:");
         for c in &p.restore {
-            println!(
+            outln!(
                 "  #{} {}: {} -> {}",
                 c.item,
                 c.field,
@@ -147,34 +151,34 @@ fn print_plan(p: &DiscardPlan) {
         }
     }
     if !p.links.is_empty() {
-        println!("links:");
+        outln!("links:");
         for l in &p.links {
             let what = if l.recreate { "recreate" } else { "remove" };
-            println!("  {what} #{} {} #{}", l.src, l.kind, l.dst);
+            outln!("  {what} #{} {} #{}", l.src, l.kind, l.dst);
         }
     }
     if !p.kept_items.is_empty() || !p.kept_rules.is_empty() {
-        println!("kept (came from {}; review them):", p.branch);
+        outln!("kept (came from {}; review them):", p.branch);
         for i in &p.kept_items {
-            println!("  {}", render::item_line(i));
+            outln!("  {}", render::item_line(i));
         }
         for (id, text) in &p.kept_rules {
-            println!("  R{id}: {text}");
+            outln!("  R{id}: {text}");
         }
     }
     if !p.handoffs.is_empty() {
-        println!(
+        outln!(
             "handoffs pending again (taken over or closed on {}):",
             p.branch
         );
         for id in &p.handoffs {
-            println!("  session {id}");
+            outln!("  session {id}");
         }
     }
     if !p.conflicts.is_empty() {
-        println!("conflicts (left as they are):");
+        outln!("conflicts (left as they are):");
         for c in &p.conflicts {
-            println!("  {c}");
+            outln!("  {c}");
         }
     }
 }
@@ -183,12 +187,12 @@ pub fn discard(store: &mut Store, name: &str, yes: bool) -> Result<()> {
     if !yes {
         let plan = store.discard_plan(name)?;
         print_plan(&plan);
-        println!("\nnothing changed yet: nomd branch discard {name} --yes applies it");
+        outln!("\nnothing changed yet: nomd branch discard {name} --yes applies it");
         return Ok(());
     }
     let done = store.discard_branch(name)?;
     print_plan(&done);
-    println!("\n{name}: discarded");
+    outln!("\n{name}: discarded");
     Ok(())
 }
 
@@ -206,16 +210,16 @@ pub fn backup(store: &Store, list: bool, keep: usize) -> Result<()> {
         };
         files.sort();
         if files.is_empty() {
-            println!("(no backups in {})", dir.display());
+            outln!("(no backups in {})", dir.display());
         }
         for f in files {
             let size = std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0);
-            println!("{}  {} KB", f.display(), size.div_ceil(1024));
+            outln!("{}  {} KB", f.display(), size.div_ceil(1024));
         }
         return Ok(());
     }
     let file = db::backup(conn, "manual", keep)?;
-    println!("backup: {}", file.display());
+    outln!("backup: {}", file.display());
     Ok(())
 }
 
@@ -264,7 +268,7 @@ pub fn md_scan(
     use nomd_core::mdarchive::{self, Action};
     let found = mdarchive::scan(store, root, exclude)?;
     if found.is_empty() {
-        println!("(no markdown files in {})", root.display());
+        outln!("(no markdown files in {})", root.display());
         return Ok(());
     }
     let shown: Vec<String> = found
@@ -275,9 +279,12 @@ pub fn md_scan(
         })
         .collect();
     let width = shown.iter().map(String::len).max().unwrap_or(4).max(4);
-    println!(
+    outln!(
         "{:<width$}  {:>6}  {:>5}  {:<12}  action",
-        "path", "lines", "parts", "sha256"
+        "path",
+        "lines",
+        "parts",
+        "sha256"
     );
     for (f, path) in found.iter().zip(&shown) {
         let action = match &f.action {
@@ -286,7 +293,7 @@ pub fn md_scan(
             Action::Empty => "archive, empty: nothing to convert".to_owned(),
             Action::Keep(why) => format!("keep: {why}"),
         };
-        println!(
+        outln!(
             "{path:<width$}  {:>6}  {:>5}  {:<12}  {action}",
             f.lines,
             f.parts,
@@ -298,20 +305,20 @@ pub fn md_scan(
         .filter(|f| !matches!(f.action, Action::Keep(_)))
         .count();
     if moving == 0 {
-        println!("\nnothing to archive.");
+        outln!("\nnothing to archive.");
         return Ok(());
     }
     if found
         .iter()
         .any(|f| f.link.is_some() && !matches!(f.action, Action::Keep(_)))
     {
-        println!(
+        outln!(
             "\na symbolic link (->) is archived by the content it points to: the link leaves \
              the worktree, and what it points to stays unless it is archived on its own line."
         );
     }
     if !apply {
-        println!(
+        outln!(
             "\nnothing moved yet: add --apply to move {moving} file(s) to {}. \
              Keep one where it is with --exclude GLOB.",
             archive.display()
@@ -320,7 +327,7 @@ pub fn md_scan(
     }
     let rows = mdarchive::archive(store, root, archive, &found)?;
     let pending = rows.iter().filter(|r| r.status == "pending").count();
-    println!(
+    outln!(
         "\nmoved {} file(s) to {} (each checked against its checksum); {pending} to convert.\n\
          The next session is told and converts them, reading each in parts; `nomd md ls` \
          follows it. Tracked files now show as deleted in `git status`: commit that once \
@@ -337,7 +344,7 @@ pub fn import_md(store: &mut Store, cwd: &Path, paths: &[PathBuf], apply: bool) 
     let root = git::info(cwd).map_or_else(|| cwd.to_path_buf(), |g| g.toplevel);
     let files = md_files(paths)?;
     if files.is_empty() {
-        println!("(no markdown files)");
+        outln!("(no markdown files)");
         return Ok(());
     }
     for file in files {
@@ -354,27 +361,31 @@ pub fn import_md(store: &mut Store, cwd: &Path, paths: &[PathBuf], apply: bool) 
         let stem = path.file_stem().and_then(|n| n.to_str()).unwrap_or(name);
         let class = classify(name);
         let entries = parse(class, stem, &text);
-        println!("{source} ({class:?}): {} entr(ies)", entries.len());
-        print!("{}", describe(&entries));
+        outln!("{source} ({class:?}): {} entr(ies)", entries.len());
+        out!("{}", describe(&entries));
         if apply {
             let r = store.import_entries(&source, &entries)?;
             let brief = if r.brief { ", the brief" } else { "" };
-            println!(
+            outln!(
                 "  imported: {} item(s), {} rule(s), {} handoff(s){brief}; {} already there; \
                  {} closed as checked",
-                r.items, r.rules, r.handoffs, r.skipped, r.closed
+                r.items,
+                r.rules,
+                r.handoffs,
+                r.skipped,
+                r.closed
             );
             if !r.left_open.is_empty() {
-                println!(
+                outln!(
                     "  checked but left open (work closes after what it waits on; import \
                      again once that is closed):"
                 );
                 for l in &r.left_open {
-                    println!("    #{} {}: {}", l.id, l.title, l.waits_on);
+                    outln!("    #{} {}: {}", l.id, l.title, l.waits_on);
                 }
             }
             for n in &r.as_notes {
-                println!(
+                outln!(
                     "  the {} is kept as note #{}: with the brief and the pending handoffs it \
                      would pass the {} tokens the start of every session reads whole",
                     n.what,
@@ -385,7 +396,7 @@ pub fn import_md(store: &mut Store, cwd: &Path, paths: &[PathBuf], apply: bool) 
         }
     }
     if !apply {
-        println!("\nnothing written yet: add --apply. The .md files are never changed or deleted.");
+        outln!("\nnothing written yet: add --apply. The .md files are never changed or deleted.");
     }
     Ok(())
 }
@@ -395,9 +406,9 @@ pub fn stats(store: &Store, limit: usize, baseline: &[PathBuf]) -> Result<()> {
 
     let sessions = store.session_stats(limit)?;
     if sessions.is_empty() {
-        println!("(no sessions with context yet)");
+        outln!("(no sessions with context yet)");
     } else {
-        println!(
+        outln!(
             "{:>7}  {:<16}  {:>6} {:>6} {:>6} {:>5}  {:>7}  {:>5} {:>4} {:>4} {:>5} {:>4}",
             "session",
             "started",
@@ -413,7 +424,7 @@ pub fn stats(store: &Store, limit: usize, baseline: &[PathBuf]) -> Result<()> {
             "miss"
         );
         for s in &sessions {
-            println!(
+            outln!(
                 "{:>7}  {:<16}  {:>6} {:>6} {:>6} {:>5}  {:>7}  {:>5} {:>4} {:>4} {:>5} {:>4}",
                 s.session_id,
                 render::time(&s.started_at),
@@ -447,7 +458,7 @@ pub fn stats(store: &Store, limit: usize, baseline: &[PathBuf]) -> Result<()> {
                 format!("{:.0}%", 100.0 * a as f64 / injected as f64)
             }
         };
-        println!(
+        outln!(
             "\n{} session(s): ~{:.0} tokens of context per session; of {injected} items given, \
              {} changed ({}), {} read ({}), {} noise ({}); {misses} looked up without being given",
             sessions.len(),
@@ -462,7 +473,7 @@ pub fn stats(store: &Store, limit: usize, baseline: &[PathBuf]) -> Result<()> {
         // The judge's failures count apart from what it filtered (#291).
         let failed = sum(|s| s.prompts_judge_failed);
         if failed > 0 {
-            println!(
+            outln!(
                 "relevance judge: failed on {failed} of {} message(s) with context; what it was \
                  to decide on went in unfiltered (signal judge_failed)",
                 sum(|s| s.prompts_with_context),
@@ -471,7 +482,7 @@ pub fn stats(store: &Store, limit: usize, baseline: &[PathBuf]) -> Result<()> {
         // Subagents get no context: their share stays apart (#150).
         let subagents = sum(|s| s.subagents);
         if subagents > 0 {
-            println!(
+            outln!(
                 "subagents: {subagents} (not in the numbers above), ~{} tokens, {} item(s) pulled",
                 sum(|s| s.subagent_tokens),
                 sum(|s| s.subagent_pulls),
@@ -491,13 +502,18 @@ pub fn stats(store: &Store, limit: usize, baseline: &[PathBuf]) -> Result<()> {
             }
         }
         if !by_signal.is_empty() {
-            println!(
+            outln!(
                 "\n{:<15} {:>5} {:>4} {:>4} {:>5} {:>6}",
-                "signal", "items", "hit", "read", "noise", "noise%"
+                "signal",
+                "items",
+                "hit",
+                "read",
+                "noise",
+                "noise%"
             );
             for (signal, o) in &by_signal {
                 let name = signal.map_or("(not recorded)", |s| s.as_str());
-                println!(
+                outln!(
                     "{:<15} {:>5} {:>4} {:>4} {:>5} {:>5.0}%",
                     name,
                     o.given,
@@ -507,7 +523,7 @@ pub fn stats(store: &Store, limit: usize, baseline: &[PathBuf]) -> Result<()> {
                     100.0 * o.noise as f64 / o.given as f64
                 );
             }
-            println!("(an item brought by more than one signal counts under each)");
+            outln!("(an item brought by more than one signal counts under each)");
         }
     }
     if !baseline.is_empty() {
@@ -516,10 +532,10 @@ pub fn stats(store: &Store, limit: usize, baseline: &[PathBuf]) -> Result<()> {
             let text =
                 std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?;
             let t = DEFAULT_COUNTER.tokens(&text);
-            println!("baseline {}: ~{t} tokens", f.display());
+            outln!("baseline {}: ~{t} tokens", f.display());
             total += t;
         }
-        println!("baseline: ~{total} tokens loaded every session (and every message, if re-read)");
+        outln!("baseline: ~{total} tokens loaded every session (and every message, if re-read)");
     }
     Ok(())
 }

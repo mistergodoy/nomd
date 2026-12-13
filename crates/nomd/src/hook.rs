@@ -364,7 +364,10 @@ pub fn run(event: Event, db: Option<PathBuf>) -> ExitCode {
     )
 }
 
-/// What a hook's run comes to: its output, and its exit code.
+/// What a hook's run comes to: its output, and its exit code. The output
+/// goes with `println!`, not `outln!` ([`crate::output`]): Claude Code reads
+/// it to the end, and a write that fails is a hook that failed.
+#[allow(clippy::print_stdout, reason = "the hook's stdout is Claude Code's")]
 fn respond(event: Event, result: Result<Option<String>>) -> ExitCode {
     match result {
         Ok(Some(out)) => {
@@ -475,7 +478,8 @@ pub fn bare(e: &clap::Error, db: Option<PathBuf>) -> Option<ExitCode> {
 }
 
 /// The message goes through: the error on stderr, and for the message and
-/// the start, `text` for the agent.
+/// the start, `text` for the agent (with `println!`, as [`respond`]).
+#[allow(clippy::print_stdout, reason = "the hook's stdout is Claude Code's")]
 fn warn(event: Event, e: &anyhow::Error, text: &str) -> ExitCode {
     eprintln!("nomd: {e:#}");
     if matches!(event, Event::Prompt | Event::SessionStart)

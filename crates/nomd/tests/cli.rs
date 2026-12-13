@@ -1198,3 +1198,45 @@ fn start_in_a_session_brings_only_what_changed_since_a_show() {
     assert!(ok(d, &db, &["show", "2"]).contains("the docs body"));
     assert!(ok(d, &db, &["start", "2"]).contains("the docs body"));
 }
+
+/// #376: a reader that closes the pipe before the end (`nomd export | head`,
+/// a pager quit with `q`) stops the output: no panic message on stderr, and
+/// exit code 0, which `set -o pipefail` does not take for a failure of
+/// nomd's. The output is longer than any pipe's buffer, and the pipe is
+/// closed before nomd writes, so the write fails however the two race.
+#[test]
+fn a_reader_that_closes_the_pipe_ends_the_output_quietly() {
+    use std::process::Stdio;
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    let body: String = (0..12_000)
+        .map(|n| format!("line {n} of a long body\n"))
+        .collect();
+    let mut s = nomd_core::Store::open(&db, nomd_core::Actor::default()).unwrap();
+    s.create_item(nomd_core::NewItem {
+        body: Some(body),
+        ..nomd_core::NewItem::new(nomd_core::Kind::Note, "A long note")
+    })
+    .unwrap();
+    drop(s);
+    for args in [&["export"][..], &["show", "1", "--full"]] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_nomd"))
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env("NOMD_DB", &db)
+            .args(args)
+            .current_dir(d)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stdout.take());
+        let out = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && stderr.is_empty(),
+            "nomd {args:?}: {:?}, stderr: {stderr}",
+            out.status
+        );
+    }
+}

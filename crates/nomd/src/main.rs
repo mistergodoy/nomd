@@ -1,10 +1,14 @@
 //! `nomd`: command-line interface and MCP server.
 
+// A command writes its output with `out!`/`outln!` (#376, see `output`).
+#![warn(clippy::print_stdout)]
+
 mod admin;
 mod hook;
 mod judge;
 mod kind_judge;
 mod mcp;
+mod output;
 mod relevance;
 mod similar;
 mod summary;
@@ -21,6 +25,8 @@ use nomd_core::{
     Actor, ItemFilter, ItemPatch, Kind, LinkKind, NewItem, RefKind, Status, Store, git, location,
     mdarchive, render,
 };
+
+use output::{out, outln};
 
 #[derive(Parser)]
 #[command(
@@ -642,12 +648,13 @@ fn parse_distinct(s: &str) -> Result<(String, String), String> {
 const STACK: usize = 8 * 1024 * 1024;
 
 fn main() -> ExitCode {
-    std::thread::Builder::new()
-        .stack_size(STACK)
-        .spawn(main_on_big_stack)
-        .expect("the command's thread")
-        .join()
-        .unwrap_or(ExitCode::FAILURE)
+    output::exit_code(
+        std::thread::Builder::new()
+            .stack_size(STACK)
+            .spawn(main_on_big_stack)
+            .expect("the command's thread")
+            .join(),
+    )
 }
 
 fn main_on_big_stack() -> ExitCode {
@@ -723,10 +730,10 @@ fn refused(e: &clap::Error) -> ExitCode {
 fn start(store: &mut Store, id: Option<i64>) -> Result<()> {
     let holder = store.actor().holder();
     let id = store.start_item(id, &holder)?;
-    println!("#{id} -> in_progress, claimed by {holder}\n");
+    outln!("#{id} -> in_progress, claimed by {holder}\n");
     let mark = store.event_mark()?;
     let text = store.show_text(id, render::History::from_flags(false, false), false)?;
-    print!("{text}");
+    out!("{text}");
     store.record_pull_seen(id, "nomd start", &text, mark)?;
     Ok(())
 }
@@ -908,7 +915,7 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
         Command::Init { .. } | Command::Hook { .. } | Command::Web { .. } | Command::Mcp => {
             unreachable!()
         }
-        Command::SummarizeSession { id } => println!("{}", summary::run(store, path, id)?),
+        Command::SummarizeSession { id } => outln!("{}", summary::run(store, path, id)?),
         Command::Context {
             prompt,
             claim,
@@ -934,9 +941,9 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
                     );
                 }
                 if ctx.text.is_empty() {
-                    println!("(no related decision or note)");
+                    outln!("(no related decision or note)");
                 } else {
-                    print!("{}", ctx.text);
+                    out!("{}", ctx.text);
                 }
                 return Ok(());
             }
@@ -966,12 +973,14 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
                 None => store.context_start(budget.unwrap_or(START_BUDGET), &DEFAULT_COUNTER)?,
             };
             if ctx.text.is_empty() {
-                println!("(nothing to inject)");
+                outln!("(nothing to inject)");
             } else {
-                print!("{}", ctx.text);
-                println!(
+                out!("{}", ctx.text);
+                outln!(
                     "-- ~{} tokens, {} in full, {} as titles",
-                    ctx.tokens, ctx.injected, ctx.indexed
+                    ctx.tokens,
+                    ctx.injected,
+                    ctx.indexed
                 );
             }
         }
@@ -1022,11 +1031,11 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
             let ask = (new.kind, new.title.clone(), new.body.clone());
             let text = format!("{}\n{}", ask.1, ask.2.as_deref().unwrap_or(""));
             let id = store.create_item(new)?;
-            println!("created #{id}");
+            outln!("created #{id}");
             let cited = store.unlinked_citations(id, &text, "")?;
             // What a decision contradicts first (#494), then what it bears
             // on.
-            print!(
+            out!(
                 "{warn}{}{}{}",
                 found.conflicts(id),
                 found.links(id),
@@ -1043,7 +1052,7 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
                 topics: &topics,
             };
             let tags = store.show(id)?.tags;
-            print!(
+            out!(
                 "{}",
                 kind_judge::second_opinion(judge.as_deref(), id, &ask, &tags)
             );
@@ -1051,12 +1060,12 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
         Command::Citations { id, limit } => {
             let found = store.citations_without_links(id)?;
             if found.is_empty() {
-                println!("(every citation has a link)");
+                outln!("(every citation has a link)");
             }
             let total: usize = found.iter().map(|(_, c)| c.len()).sum();
             let shown = limit.unwrap_or(found.len()).min(found.len());
             for (item, cited) in &found[..shown] {
-                println!(
+                outln!(
                     "#{} {}/{}: {}",
                     item.id,
                     item.kind,
@@ -1064,7 +1073,7 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
                     render::one_line(&item.title)
                 );
                 for c in cited {
-                    println!(
+                    outln!(
                         "  cites #{} {}/{}: {}",
                         c.id,
                         c.kind,
@@ -1074,10 +1083,10 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
                 }
             }
             if shown < found.len() {
-                println!("... and {} more item(s)", found.len() - shown);
+                outln!("... and {} more item(s)", found.len() - shown);
             }
             if let Some((item, cited)) = found.first() {
-                println!(
+                outln!(
                     "{total} citation(s) with no link in {} item(s). A suggestion: link the ones \
                      that bear on each other (nomd link {} related {}); a passing mention needs \
                      nothing.",
@@ -1114,7 +1123,7 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
                         && found.conflict.is_empty()
                         && found.rule_conflict.is_empty()
                     {
-                        println!("(nothing alike)");
+                        outln!("(nothing alike)");
                     }
                     for (i, p) in &found.judged {
                         let mark = if *p >= similar::SAME_MIN {
@@ -1122,10 +1131,10 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
                         } else {
                             ""
                         };
-                        println!("#{} {p:.2} {}{mark}", i.id, render::one_line(&i.title));
+                        outln!("#{} {p:.2} {}{mark}", i.id, render::one_line(&i.title));
                     }
                     if !found.related.is_empty() {
-                        println!("bearing on it, any kind:");
+                        outln!("bearing on it, any kind:");
                     }
                     for (i, p) in &found.related {
                         let mark = if *p >= similar::RELATED_MIN {
@@ -1133,7 +1142,7 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
                         } else {
                             ""
                         };
-                        println!(
+                        outln!(
                             "#{} {p:.2} {}: {}{mark}",
                             i.id,
                             i.kind,
@@ -1141,7 +1150,7 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
                         );
                     }
                     if !found.conflict.is_empty() || !found.rule_conflict.is_empty() {
-                        println!("diverging from it (a decision), decisions, notes and rules:");
+                        outln!("diverging from it (a decision), decisions, notes and rules:");
                     }
                     let mark = |p: f64| {
                         if p >= similar::CONFLICT_MIN {
@@ -1151,7 +1160,7 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
                         }
                     };
                     for (i, p) in &found.conflict {
-                        println!(
+                        outln!(
                             "#{} {p:.2} {}: {}{}",
                             i.id,
                             i.kind,
@@ -1160,7 +1169,7 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
                         );
                     }
                     for (r, p) in &found.rule_conflict {
-                        println!(
+                        outln!(
                             "R{} {p:.2} rule: {}{}",
                             r.id,
                             similar::rule_start(&r.text),
@@ -1175,27 +1184,27 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
                         && c.conflict.is_empty()
                         && c.rules.is_empty()
                     {
-                        println!("(nothing alike)");
+                        outln!("(nothing alike)");
                     }
                     for i in &c.same {
-                        println!("#{} {}", i.id, render::one_line(&i.title));
+                        outln!("#{} {}", i.id, render::one_line(&i.title));
                     }
                     if !c.related.is_empty() {
-                        println!("bearing on it, any kind:");
+                        outln!("bearing on it, any kind:");
                     }
                     for i in &c.related {
-                        println!("#{} {}: {}", i.id, i.kind, render::one_line(&i.title));
+                        outln!("#{} {}: {}", i.id, i.kind, render::one_line(&i.title));
                     }
                     if !c.conflict.is_empty() || !c.rules.is_empty() {
-                        println!("diverging from it (a decision), decisions, notes and rules:");
+                        outln!("diverging from it (a decision), decisions, notes and rules:");
                     }
                     for i in &c.conflict {
-                        println!("#{} {}: {}", i.id, i.kind, render::one_line(&i.title));
+                        outln!("#{} {}: {}", i.id, i.kind, render::one_line(&i.title));
                     }
                     for r in &c.rules {
-                        println!("R{} rule: {}", r.id, similar::rule_start(&r.text));
+                        outln!("R{} rule: {}", r.id, similar::rule_start(&r.text));
                     }
-                    println!("(no judge: close in words only)");
+                    outln!("(no judge: close in words only)");
                 }
             }
         }
@@ -1208,7 +1217,7 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
         } => {
             if reviewed {
                 let next = store.reviewed(id)?;
-                println!("#{id}: reviewed, next due {next}");
+                outln!("#{id}: reviewed, next due {next}");
             } else {
                 if !clear && date.is_none() && every.is_none() {
                     anyhow::bail!("give a date, --every, --clear or --reviewed");
@@ -1221,15 +1230,15 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
                 if store.update_item(id, patch)? {
                     let i = store.get_item(id)?;
                     match &i.due {
-                        Some(d) => println!(
+                        Some(d) => outln!(
                             "#{id}: due {d}{}",
                             i.every
                                 .map_or(String::new(), |n| format!(", every {n} days"))
                         ),
-                        None => println!("#{id}: no due date"),
+                        None => outln!("#{id}: no due date"),
                     }
                 } else {
-                    println!("#{id}: nothing changed");
+                    outln!("#{id}: nothing changed");
                 }
             }
         }
@@ -1247,7 +1256,7 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
                 all_tags,
                 include_archived: all,
             };
-            print!("{}", render::item_list(&store.list_items(&filter)?));
+            out!("{}", render::item_list(&store.list_items(&filter)?));
         }
         Command::Todo {
             count,
@@ -1255,7 +1264,7 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
             tags,
             all_tags,
             all_topics,
-        } => print!(
+        } => out!(
             "{}{}",
             render::todo_view(
                 &store.todo_view(&tags, all_tags, all_topics)?,
@@ -1270,9 +1279,9 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
                 store.focus()?
             };
             if focus.is_empty() {
-                println!("no focus: todo lists every topic");
+                outln!("no focus: todo lists every topic");
             } else {
-                println!("focus: {}", focus.join(", "));
+                outln!("focus: {}", focus.join(", "));
             }
         }
         Command::Show {
@@ -1284,7 +1293,7 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
             let mark = store.event_mark()?;
             let text =
                 store.show_text(id, render::History::from_flags(history, full_history), full)?;
-            print!("{text}");
+            out!("{text}");
             // Counts as a pull for the metrics, inside a session.
             store.record_pull_seen(id, "nomd show", &text, mark)?;
         }
@@ -1296,9 +1305,9 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
                 ..Default::default()
             };
             if store.update_item(id, patch)? {
-                println!("updated #{id}");
+                outln!("updated #{id}");
             } else {
-                println!("#{id}: nothing changed");
+                outln!("#{id}: nothing changed");
             }
         }
         Command::File { id, add, remove } => {
@@ -1308,9 +1317,9 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
                 ..Default::default()
             };
             if store.update_item(id, patch)? {
-                println!("updated #{id}");
+                outln!("updated #{id}");
             } else {
-                println!("#{id}: nothing changed");
+                outln!("#{id}: nothing changed");
             }
         }
         Command::Status {
@@ -1344,21 +1353,21 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
             } else {
                 store.set_status(id, status, reason.as_deref())?;
             }
-            println!("#{id} -> {status}");
-            print!("{note}");
+            outln!("#{id} -> {status}");
+            out!("{note}");
         }
         Command::Start { id } => start(store, id)?,
         Command::Link { src, kind, dst } => {
             store.link(src, kind, dst)?;
-            println!("#{src} {kind} #{dst}");
+            outln!("#{src} {kind} #{dst}");
         }
         Command::Unlink { src, kind, dst } => {
             store.unlink(src, kind, dst)?;
-            println!("removed #{src} {kind} #{dst}");
+            outln!("removed #{src} {kind} #{dst}");
         }
         Command::Reindex => {
             store.reindex()?;
-            println!("search index rebuilt");
+            outln!("search index rebuilt");
         }
         Command::Search {
             query,
@@ -1369,13 +1378,13 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
             let (query, phrases) = search_query(&query);
             let hits = store.search_tagged(&query, &tags, all_tags, limit)?;
             if hits.is_empty() {
-                println!("(no matches)");
+                outln!("(no matches)");
                 if let Some(hint) = phrase_hint(&phrases) {
-                    println!("{hint}");
+                    outln!("{hint}");
                 }
             }
             for h in hits {
-                println!("{}", render::item_line(&h.item));
+                outln!("{}", render::item_line(&h.item));
             }
         }
         Command::Md { command } => {
@@ -1386,13 +1395,13 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
                     admin::md_scan(store, &root, &archive, &exclude, apply)?;
                 }
                 MdCommand::Ls => {
-                    print!("{}", mdarchive::inventory_text(&store.md_files(None)?));
+                    out!("{}", mdarchive::inventory_text(&store.md_files(None)?));
                 }
                 MdCommand::Read { id, part, skim } => {
                     if skim {
-                        print!("{}", store.md_skim(&archive, id)?);
+                        out!("{}", store.md_skim(&archive, id)?);
                     } else {
-                        print!("{}", store.md_part(&archive, id, part)?);
+                        out!("{}", store.md_part(&archive, id, part)?);
                     }
                 }
                 MdCommand::Classify {
@@ -1401,15 +1410,15 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
                     summary,
                 } => {
                     store.md_classify(id, &category, &summary)?;
-                    println!("md #{id}: {}", category.trim().to_lowercase());
+                    outln!("md #{id}: {}", category.trim().to_lowercase());
                 }
                 MdCommand::Done { id, note, force } => {
                     store.md_done(id, &note, force)?;
-                    println!("md #{id}: converted");
+                    outln!("md #{id}: converted");
                 }
                 MdCommand::Restore { id, note } => {
                     let path = store.md_restore(&root, &archive, id, note.as_deref())?;
-                    println!("md #{id}: put back at {path}");
+                    outln!("md #{id}: put back at {path}");
                 }
             }
         }
@@ -1423,7 +1432,7 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
             } => {
                 let triggers = rule_triggers(&when, &when_cmd);
                 let id = store.create_rule_with(&scope, &text, always, &triggers)?;
-                println!("created rule R{id}");
+                outln!("created rule R{id}");
                 shell_hook_note(cwd, &triggers);
             }
             RuleCommand::When {
@@ -1434,27 +1443,27 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
                 let triggers = rule_triggers(&words, &commands);
                 store.set_rule_triggers(id, &triggers)?;
                 if triggers.is_empty() {
-                    println!("R{id}: no triggers, it comes by search only");
+                    outln!("R{id}: no triggers, it comes by search only");
                 } else {
                     let list: Vec<String> = triggers.iter().map(ToString::to_string).collect();
-                    println!("R{id} comes with: {}", list.join(", "));
+                    outln!("R{id} comes with: {}", list.join(", "));
                 }
                 shell_hook_note(cwd, &triggers);
             }
-            RuleCommand::Ls { all } => print!("{}", render::rule_list(&store.list_rules(all)?)),
+            RuleCommand::Ls { all } => out!("{}", render::rule_list(&store.list_rules(all)?)),
             RuleCommand::Off { id } => {
                 store.set_rule_active(id, false)?;
-                println!("R{id} deactivated");
+                outln!("R{id} deactivated");
             }
             RuleCommand::On { id } => {
                 store.set_rule_active(id, true)?;
-                println!("R{id} activated");
+                outln!("R{id} activated");
             }
         },
         Command::Topic { command } => match command {
             TopicCommand::Ls => {
                 let (version, topics) = store.list_topics()?;
-                print!("{}", render::topic_list(version, &topics));
+                out!("{}", render::topic_list(version, &topics));
             }
             TopicCommand::Add {
                 name,
@@ -1474,9 +1483,9 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
                     },
                     judge.as_ref(),
                 )?;
-                println!("created topic {}", created.value);
+                outln!("created topic {}", created.value);
                 if let Some(note) = created.note {
-                    println!("note: {note}");
+                    outln!("note: {note}");
                 }
             }
             TopicCommand::Update {
@@ -1497,35 +1506,35 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
                 let judge = judge::from_env();
                 let updated = store.update_topic(&name, patch, judge.as_ref())?;
                 if updated.value {
-                    println!("updated topic {name}");
+                    outln!("updated topic {name}");
                 } else {
-                    println!("{name}: nothing changed");
+                    outln!("{name}: nothing changed");
                 }
                 if let Some(note) = updated.note {
-                    println!("note: {note}");
+                    outln!("note: {note}");
                 }
             }
             TopicCommand::Merge { from, into } => {
                 let n = store.merge_topic(&from, &into)?;
-                println!("merged {from} into {into} ({n} item(s) retagged)");
+                outln!("merged {from} into {into} ({n} item(s) retagged)");
             }
         },
         Command::Release { id } => {
             store.release(id, None)?;
-            println!("#{id} released");
+            outln!("#{id} released");
         }
         Command::Attach { id, file } => {
             let name = store.attach_image(id, &file)?;
-            println!("#{id}: image {name}");
+            outln!("#{id}: image {name}");
             let alt = file.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
-            println!("in the body: ![{alt}]({name})");
+            outln!("in the body: ![{alt}]({name})");
         }
         Command::Verify { fix, quick } => admin::verify(store, cwd, fix, quick)?,
         Command::Branch { command } => match command {
             BranchCommand::Ls => admin::branches(store, cwd)?,
             BranchCommand::Merged { name } => {
                 store.merge_branch(&name)?;
-                println!("{name}: merged; its writes are definitive");
+                outln!("{name}: merged; its writes are definitive");
             }
             BranchCommand::Discard { name, yes } => admin::discard(store, &name, yes)?,
             BranchCommand::Base { name } => admin::base(store, cwd, name.as_deref())?,
@@ -1537,9 +1546,9 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
                 Some(path) => {
                     std::fs::write(&path, text)
                         .with_context(|| format!("writing {}", path.display()))?;
-                    println!("exported to {}", path.display());
+                    outln!("exported to {}", path.display());
                 }
-                None => print!("{text}"),
+                None => out!("{text}"),
             }
         }
         Command::Stats { limit, baseline } => admin::stats(store, limit, &baseline)?,
@@ -1561,21 +1570,21 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
             };
             if store.actor().session_id.is_some() {
                 let id = store.record_session(&summary, &next)?;
-                println!("session {id} recorded");
+                outln!("session {id} recorded");
             } else if let (Some(ext), Some(open)) = (ext, guess) {
                 // Run by Claude Code, but its session is not open here (it
                 // ended, or no hook opened it): the newest open session
                 // of the worktree is a guess, said as one (#61).
                 store.set_session(Some(open));
                 let id = store.record_session(&summary, &next)?;
-                println!("session {id} recorded");
+                outln!("session {id} recorded");
                 eprintln!(
                     "nomd: Claude Code session {ext} is not open in this database: the handoff \
                      went to session {id}, the newest open one in this worktree"
                 );
             } else {
                 let id = store.record_handoff_apart(None, &summary, &next)?;
-                println!(
+                outln!(
                     "session {id} recorded, a session of its own, already ended: \
                      not run by an open Claude Code session"
                 );
@@ -1585,28 +1594,28 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
             close: Some(id), ..
         } => {
             store.close_handoff(id)?;
-            println!("handoff of session {id} closed");
+            outln!("handoff of session {id} closed");
         }
         Command::Handoff { .. } => {
             // Taken before the read: a rewrite after it is not in it (#252).
             let mark = store.event_mark()?;
             let pending = store.pending_handoffs()?;
             if pending.is_empty() {
-                println!("(no pending handoff)");
+                outln!("(no pending handoff)");
             }
             for (n, s) in pending.iter().enumerate() {
                 if n > 0 {
-                    println!();
+                    outln!();
                 }
-                print!("{}", render::handoff(s));
+                out!("{}", render::handoff(s));
             }
             // Inside a session: recording its own takes these over.
             store.record_handoffs_read(&pending, "nomd handoff", mark)?;
             let open = store.open_sessions()?;
             if !open.is_empty() {
-                println!("\nother open sessions (no handoff yet):");
+                outln!("\nother open sessions (no handoff yet):");
                 for o in &open {
-                    println!("{}", render::open_session(o, &store.draft(o.id)?));
+                    outln!("{}", render::open_session(o, &store.draft(o.id)?));
                 }
             }
         }
@@ -1628,14 +1637,14 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
                         "updated"
                     };
                     if store.set_brief(&t)? {
-                        println!("brief {what}");
+                        outln!("brief {what}");
                     } else {
-                        println!("brief unchanged");
+                        outln!("brief unchanged");
                     }
                 }
                 None => match store.brief()? {
-                    Some(b) => println!("{b}"),
-                    None => println!("(no brief yet: nomd brief --set TEXT or --file PATH)"),
+                    Some(b) => outln!("{b}"),
+                    None => outln!("(no brief yet: nomd brief --set TEXT or --file PATH)"),
                 },
             }
         }
@@ -1710,9 +1719,9 @@ fn init(path: &Path, cwd: &Path, actor: Actor) -> Result<()> {
     } else {
         "initialized"
     };
-    println!("{verb}: {}", path.display());
+    outln!("{verb}: {}", path.display());
     if let Some(base) = store.base_branch() {
-        println!("base branch: {base}");
+        outln!("base branch: {base}");
     }
     Ok(())
 }
@@ -1778,7 +1787,7 @@ fn rule_triggers(words: &[String], commands: &[String]) -> Vec<nomd_core::RuleTr
 fn shell_hook_note(cwd: &Path, triggers: &[nomd_core::RuleTrigger]) {
     let root = git::info(cwd).map_or_else(|| cwd.to_path_buf(), |g| g.toplevel);
     if let Some(note) = hook::shell_hook_note(&root, triggers) {
-        println!("{note}");
+        outln!("{note}");
     }
 }
 
@@ -1849,7 +1858,7 @@ fn install_hooks(settings: LocalSettings, no_auto_memory: bool, shell: bool) -> 
             .map(|o| o.insert("autoMemoryEnabled".into(), false.into()))
             .is_some();
     if added == 0 && converted == 0 && !memory_off {
-        println!("hooks already installed: {}", path.display());
+        outln!("hooks already installed: {}", path.display());
         return Ok(());
     }
     if let Some(dir) = path.parent() {
@@ -1860,20 +1869,20 @@ fn install_hooks(settings: LocalSettings, no_auto_memory: bool, shell: bool) -> 
     text.push('\n');
     std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
     if added > 0 {
-        println!("hooks installed: {}", path.display());
+        outln!("hooks installed: {}", path.display());
     }
     if converted > 0 {
-        println!(
+        outln!(
             "{converted} nomd hook(s) moved to exec form (\"command\": \"nomd\" with \"args\"), \
              which Claude Code starts without a shell: {}",
             path.display()
         );
     }
     if memory_off {
-        println!("Claude Code auto memory turned off for this project (autoMemoryEnabled: false)");
+        outln!("Claude Code auto memory turned off for this project (autoMemoryEnabled: false)");
     }
-    println!("MCP server, if not registered yet: claude mcp add --scope local nomd -- nomd mcp");
-    println!(
+    outln!("MCP server, if not registered yet: claude mcp add --scope local nomd -- nomd mcp");
+    outln!(
         "Claude Code reads MCP servers when a session starts: open a new session to get the \
          nomd tools (the hooks apply right away)"
     );
@@ -1895,7 +1904,7 @@ fn install_handoff_skill(root: &Path) -> Result<()> {
     }
     std::fs::write(&path, hook::HANDOFF_SKILL)
         .with_context(|| format!("writing {}", path.display()))?;
-    println!(
+    outln!(
         "skill installed: {} (type /handoff before /clear to record the handoff)",
         path.display()
     );
@@ -1909,9 +1918,12 @@ fn compare_judges(store: &Store, prompt: &str, cwd: &Path, budget: usize) -> Res
     use std::time::Instant;
     let changed = git::changed_files(cwd);
     let plain = store.context_prompt(prompt, &changed, budget, &DEFAULT_COUNTER)?;
-    println!(
+    outln!(
         "off    {:>7}  ~{} tokens injected, {} in full, {} as titles",
-        "", plain.tokens, plain.injected, plain.indexed
+        "",
+        plain.tokens,
+        plain.injected,
+        plain.indexed
     );
     let judges = [
         ("jev", relevance::jev_from_env(None)),
@@ -1919,7 +1931,7 @@ fn compare_judges(store: &Store, prompt: &str, cwd: &Path, budget: usize) -> Res
     ];
     for (name, judge) in &judges {
         let Some(judge) = judge else {
-            println!("{name:<6} unavailable (no TYPESAFE_API_KEY, or no claude in the PATH)");
+            outln!("{name:<6} unavailable (no TYPESAFE_API_KEY, or no claude in the PATH)");
             continue;
         };
         let start = Instant::now();
@@ -1932,16 +1944,16 @@ fn compare_judges(store: &Store, prompt: &str, cwd: &Path, budget: usize) -> Res
         )?;
         let secs = start.elapsed().as_secs_f64();
         if ctx.judged.is_empty() {
-            println!("judged: (nothing: no entry came only from weak signals)");
+            outln!("judged: (nothing: no entry came only from weak signals)");
             return Ok(());
         }
         if *name == "jev" {
-            println!("judged: {}", ctx.judged.join(" "));
+            outln!("judged: {}", ctx.judged.join(" "));
         }
         match &ctx.judge_error {
-            Some(e) => println!("{name:<6} {secs:>5.1} s  failed: {e}"),
+            Some(e) => outln!("{name:<6} {secs:>5.1} s  failed: {e}"),
             None => {
-                println!(
+                outln!(
                     "{name:<6} {secs:>5.1} s  keeps: {}  (~{} tokens injected)",
                     if ctx.kept.is_empty() {
                         "-".to_owned()

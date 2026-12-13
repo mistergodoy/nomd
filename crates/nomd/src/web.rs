@@ -66,6 +66,8 @@ use nomd_core::{
     Store, images, render,
 };
 
+use crate::output::outln;
+
 mod docs;
 mod i18n;
 
@@ -87,7 +89,7 @@ pub fn serve(store: Store, port: u16) -> Result<()> {
         format!("listening on 127.0.0.1:{port} (another port: nomd web --port N)")
     })?;
     let port = listener.local_addr()?.port();
-    println!("nomd web: http://127.0.0.1:{port}/  (read-only; Ctrl+C stops it)");
+    outln!("nomd web: http://127.0.0.1:{port}/  (read-only; Ctrl+C stops it)");
     std::io::stdout().flush()?;
     // A connection waits for its request without holding the database:
     // browsers open idle connections ahead of time.
