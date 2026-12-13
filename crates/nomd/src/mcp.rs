@@ -24,6 +24,19 @@
 //! first tool call, not on `initialize`, so a health check opens no
 //! session. Every event it writes carries that session.
 //!
+//! The session it started itself it also ends (#317): no SessionEnd hook
+//! will, and its claims would keep the items it left in progress from
+//! every later conversation. It does so when the client goes, closing
+//! stdin (how the MCP specification has a client stop a stdio server),
+//! once the calls under way have stopped, as SessionEnd does: its claims
+//! released, its draft made its handoff if it left none, which the next
+//! conversation gets as pending. A session it joined is left to its
+//! hooks. A server killed instead, or crashed, leaves its session open
+//! until `verify --fix` finds it quiet for a day (by its calls, #296).
+//! Without hooks a session lasts as long as the process: a conversation
+//! compacted under it stays in it (no hook says so), and `show` gives only
+//! what changed since unless asked `full`.
+//!
 //! Each call also works where its conversation is (#454): the server stays
 //! in the folder it started in, while the session goes into another
 //! worktree (`cd`, EnterWorktree) and a subagent may work in one of its
@@ -127,6 +140,9 @@ struct State {
     /// The conversation (session and subagent) the instructions were last
     /// recorded for.
     told: Option<(i64, Option<String>)>,
+    /// The session this server started itself, with no hook to open one:
+    /// it ends it when it stops (#317).
+    own: Option<i64>,
 }
 
 impl State {
@@ -172,6 +188,7 @@ impl Nomd {
                 at: cwd.clone(),
                 cwd,
                 told: None,
+                own: None,
             })),
             instructions,
             root,
@@ -224,13 +241,17 @@ impl Nomd {
             None => {
                 // Without the hook: Claude Code's session, while open.
                 // After a /clear it has ended, and ensure_session guesses
-                // from this server's worktree, where a new session opens.
+                // from this server's worktree, where a new session opens:
+                // this server's own, which it ends when it stops (#317).
                 let cwd = state.cwd.clone();
                 state.go_to(&cwd, write, &mut fresh);
                 if let Some(ext) = crate::claude_session() {
                     state.store.join_open_session(&ext).map_err(err)?;
                 }
-                state.store.ensure_session().map_err(err)?;
+                let (id, started) = state.store.join_or_start_session().map_err(err)?;
+                if started {
+                    state.own = Some(id);
+                }
                 (None, None)
             }
         };
@@ -1630,6 +1651,36 @@ impl Nomd {
             eprintln!("nomd: recording {tool} in the session's log: {e}");
         }
     }
+
+    /// Ends the session this server started itself, once its client is
+    /// gone (#317): with no hooks, no SessionEnd will, and its claims would
+    /// keep the items it left in progress from every later conversation.
+    /// As SessionEnd does: at the commit the server's worktree is on, its
+    /// claims released, and its draft made its handoff if it left none. A
+    /// session it joined, a hook's, is left to its hooks. A failure goes to
+    /// stderr: the session stays open, for `verify --fix`.
+    fn end_own_session(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|poisoned| {
+            self.state.clear_poison();
+            poisoned.into_inner()
+        });
+        let state = &mut *guard;
+        let Some(id) = state.own.take() else {
+            return;
+        };
+        let cwd = state.cwd.clone();
+        state.go_to(&cwd, true, &mut false);
+        let store = &mut state.store;
+        store.set_interrupt(None);
+        store.set_session(Some(id));
+        store.set_agent(None);
+        let ended = store
+            .check_version()
+            .and_then(|()| store.close_session(id, nomd_core::git::head_commit(&cwd).as_deref()));
+        if let Err(e) = ended {
+            eprintln!("nomd: ending session {id}, which this server started: {e}");
+        }
+    }
 }
 
 /// Every tool this server offers (name, description, input schema), sorted
@@ -1680,19 +1731,28 @@ impl ServerHandler for Nomd {
     }
 }
 
-/// Serves MCP on stdin/stdout until the client disconnects. Nothing else may
-/// write to stdout while it runs.
+/// Serves MCP on stdin/stdout until the client disconnects (closes stdin),
+/// then ends the session the server started itself, if it did (#317).
+/// Nothing else may write to stdout while it runs.
 pub fn serve(store: Store, cwd: PathBuf) -> anyhow::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(async move {
-        let service = Nomd::new(store, cwd)
-            .serve(rmcp::transport::stdio())
-            .await?;
-        service.waiting().await?;
-        anyhow::Ok(())
-    })
+    let nomd = Nomd::new(store, cwd);
+    let served = runtime.block_on({
+        let nomd = nomd.clone();
+        async move {
+            let service = nomd.serve(rmcp::transport::stdio()).await?;
+            service.waiting().await?;
+            anyhow::Ok(())
+        }
+    });
+    // Dropping the runtime waits for the calls still under way, which the
+    // service's end cancelled: they stop before their next write and go
+    // into the session's log before it ends.
+    drop(runtime);
+    nomd.end_own_session();
+    served
 }
 
 #[cfg(test)]

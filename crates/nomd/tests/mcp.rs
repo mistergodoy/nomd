@@ -135,10 +135,30 @@ impl Client {
         text
     }
 
+    /// The `initialize` handshake, as every client starts.
+    fn initialize(&mut self) {
+        self.request(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "nomd-test", "version": "0"}
+            }),
+        );
+        self.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    }
+
     fn close(mut self) {
         drop(self.stdin);
         let status = self.child.wait().unwrap();
         assert!(status.success(), "nomd mcp exited with {status}");
+    }
+
+    /// Stops the server without closing its stdin, as a client that kills
+    /// it does (or a crash): nothing of the server's runs at the end.
+    fn kill(mut self) {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
     }
 }
 
@@ -500,9 +520,11 @@ fn full_agent_flow_over_stdio() {
         todo.contains("done: Parser started") && todo.contains("next: Finish #1"),
         "{todo}"
     );
+    // The first server ended the session it started when it stopped
+    // (#317): the claim went with it, and this session takes the item.
     assert!(
-        c.refused("claim", json!({"id": 1}))
-            .contains("claimed by session-1")
+        c.ok("claim", json!({"id": 1}))
+            .starts_with("#1 claimed by session-2")
     );
     // Read through todo: recording this session's handoff takes it over.
     c.ok(
@@ -801,9 +823,9 @@ fn a_session_without_hooks_is_alive_while_it_calls() {
     assert_eq!(session(&s), (None, Some("session-1".into())));
     // The same session goes on.
     c.ok("claim", json!({"id": 1}));
-    c.close();
-
-    // Quiet for a day, it ends.
+    // Killed, the server does not end its session (#317): quiet for a day,
+    // verify does.
+    c.kill();
     s.connection()
         .execute(
             "UPDATE calls SET at = strftime('%Y-%m-%dT%H:%M:%SZ','now','-25 hours')",
@@ -814,6 +836,62 @@ fn a_session_without_hooks_is_alive_while_it_calls() {
     assert!(report.contains("quiet for a day"), "{report}");
     let (ended, held) = session(&s);
     assert!(ended.is_some() && held.is_none(), "{report}");
+}
+
+/// #317: with no hooks, the server ends the session it started when its
+/// client goes (closes stdin), as SessionEnd would. The next conversation,
+/// another process, finds the item the first left in progress free to
+/// take, the first's draft as its pending handoff, and no other session
+/// open.
+#[test]
+fn a_server_without_hooks_ends_its_session_when_the_client_goes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    drop(Store::open(&db, Actor::default()).unwrap());
+    let mut c = Client::spawn(&db);
+    c.initialize();
+    c.ok("create_item", json!({"title": "Retry the upload"}));
+    c.ok("start", json!({"id": 1}));
+    c.close();
+
+    let s = Store::open(&db, Actor::default()).unwrap();
+    type Row = (Option<String>, bool, Option<String>);
+    let session = |id: i64| -> Row {
+        s.connection()
+            .query_row(
+                "SELECT external_id, ended_at IS NOT NULL, handoff_source
+                   FROM sessions WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+    };
+    let item = || -> (String, Option<String>) {
+        s.connection()
+            .query_row(
+                "SELECT status, claimed_by FROM items WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+    };
+    assert_eq!(session(1), (None, true, Some("draft".into())));
+    assert_eq!(item(), ("in_progress".into(), None));
+
+    let mut c = Client::spawn(&db);
+    c.initialize();
+    let todo = c.ok("todo", json!({}));
+    assert!(
+        todo.contains("pending handoffs:\nsession 1 ") && !todo.contains("other open sessions"),
+        "{todo}"
+    );
+    assert!(
+        c.ok("claim", json!({"id": 1}))
+            .starts_with("#1 claimed by session-2")
+    );
+    c.close();
+    assert!(session(2).1, "session 2 not ended");
+    assert_eq!(item(), ("in_progress".into(), None));
 }
 
 /// nomd's SessionStart hook in the worktree `dir`'s settings, as `init
@@ -1102,6 +1180,16 @@ fn server_started_by_claude_code_joins_that_session() {
         )
         .unwrap();
     assert_eq!(by, Some(older));
+    // The session it joined is its hooks' to end, not the server's (#317).
+    let open: i64 = s
+        .connection()
+        .query_row(
+            "SELECT count(*) FROM sessions WHERE ended_at IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(open, 2);
 }
 
 /// #254: after a `/clear`, Claude Code goes on in another session, but

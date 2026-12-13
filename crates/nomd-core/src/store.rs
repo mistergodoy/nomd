@@ -2882,6 +2882,13 @@ impl Store {
     /// not know its conversation's session: with two conversations open in
     /// the worktree it may take the other's (#254).
     pub fn ensure_session(&mut self) -> Result<i64> {
+        self.join_or_start_session().map(|(id, _)| id)
+    }
+
+    /// [`Store::ensure_session`], also saying whether it started the
+    /// session (`true`) instead of finding one open: the MCP server with no
+    /// hooks ends the session it started itself when it stops (#317).
+    pub fn join_or_start_session(&mut self) -> Result<(i64, bool)> {
         if let Some(id) = self.actor.session_id {
             let ended: Option<Option<String>> = self
                 .conn
@@ -2890,15 +2897,15 @@ impl Store {
                 })
                 .optional()?;
             if matches!(ended, Some(None)) {
-                return Ok(id);
+                return Ok((id, false));
             }
         }
         match self.newest_open_session()? {
             Some(id) => {
                 self.actor.session_id = Some(id);
-                Ok(id)
+                Ok((id, false))
             }
-            None => self.start_session(None),
+            None => Ok((self.start_session(None)?, true)),
         }
     }
 
