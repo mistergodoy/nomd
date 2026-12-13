@@ -106,21 +106,68 @@ impl TopicJudge for Claude {
         name: &str,
         description: &str,
     ) -> Result<Verdict, String> {
-        let pool: String = existing
-            .iter()
-            .map(|(n, d)| format!("- {n}: {}\n", one_line(d)))
-            .collect();
-        let prompt = PROMPT
-            .replace("{pool}", pool.trim_end())
-            .replace("{name}", name)
-            .replace("{desc}", &one_line(description));
-        let out = self.run(&prompt)?;
+        let out = self.run(&claude_prompt(existing, name, description))?;
         parse(&out)
     }
 }
 
+/// The topics and the proposal in [`PROMPT`], filled in one pass (#391):
+/// a `{name}` written in an existing topic's description stays as written.
+fn claude_prompt(existing: &[(String, String)], name: &str, description: &str) -> String {
+    let pool: String = existing
+        .iter()
+        .map(|(n, d)| format!("- {n}: {}\n", one_line(d)))
+        .collect();
+    fill(
+        PROMPT,
+        &[
+            ("pool", pool.trim_end()),
+            ("name", name),
+            ("desc", &one_line(description)),
+        ],
+    )
+}
+
 fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// `template` with each `{key}` of `values` in place of its value, in one
+/// pass over the template: a value is never searched for keys (#391).
+/// Replaced one key after another, a key written in an earlier value (a
+/// `{name}` in a topic's description, a `{conversation}` in the summary's
+/// draft) became the later value. Braces that do not hold a key, as the
+/// JSON of the answer's shape, stay as they are. Used by the prompts kept
+/// as templates (the topic judge's, the summary's).
+pub(crate) fn fill(template: &str, values: &[(&str, &str)]) -> String {
+    debug_assert!(
+        values
+            .iter()
+            .all(|(k, _)| template.contains(&format!("{{{k}}}"))),
+        "a key that is not in the template"
+    );
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(at) = rest.find('{') {
+        out.push_str(&rest[..at]);
+        let open = &rest[at + 1..];
+        let hit = values.iter().find_map(|(k, v)| {
+            let after = open.strip_prefix(k)?.strip_prefix('}')?;
+            Some((v, after))
+        });
+        match hit {
+            Some((value, after)) => {
+                out.push_str(value);
+                rest = after;
+            }
+            None => {
+                out.push('{');
+                rest = open;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 impl Claude {
@@ -322,6 +369,39 @@ mod tests {
             answer("A } from a quote, then {\"kind\": \"bug\"} and prose.").unwrap(),
             serde_json::json!({"kind": "bug"})
         );
+    }
+
+    /// #391: only the template is searched for keys. A key inside a value
+    /// stays as written, whatever its order; other braces stay.
+    #[test]
+    fn fill_searches_only_the_template() {
+        let values = [("a", "1 {b} {a}"), ("b", "2 {a}")];
+        assert_eq!(
+            fill("{a}|{b}|{c}|{\"x\": {a}}|{{b}}|{", &values),
+            "1 {b} {a}|2 {a}|{c}|{\"x\": 1 {b} {a}}|{2 {a}}|{"
+        );
+        assert_eq!(fill("ã {a} é", &[("a", "ç")]), "ã ç é");
+        assert_eq!(fill("no keys", &[]), "no keys");
+    }
+
+    /// #391: a `{name}` or a `{desc}` written in an existing topic's
+    /// description reaches the judge as written, not as the proposal.
+    #[test]
+    fn the_topic_prompt_keeps_keys_written_in_the_topics() {
+        let existing = [(
+            "modelos".to_owned(),
+            "Prompt templates:\n{name}, {desc} and {pool}.".to_owned(),
+        )];
+        let prompt = claude_prompt(&existing, "lexer", "Tokenizer: {pool}, {name}.");
+        assert!(
+            prompt.contains(
+                "Existing topics (name: description):\n- modelos: Prompt templates: {name}, \
+                 {desc} and {pool}.\n\nProposed new topic: lexer: Tokenizer: {pool}, {name}.\n"
+            ),
+            "{prompt}"
+        );
+        assert_eq!(prompt.matches("lexer").count(), 1, "{prompt}");
+        assert!(prompt.contains("{\"same_as\": \"<existing name>\" or null"));
     }
 
     /// A stand-in for the `claude` CLI running `windows` (batch lines) or

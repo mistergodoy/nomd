@@ -2144,6 +2144,147 @@ fn claude_output_that_is_not_utf8_is_read_not_dropped() {
     assert!(!out.contains("did not run"), "{out}");
 }
 
+/// #391: the topic judge's prompt is filled in one pass. A `{name}` or a
+/// `{desc}` written in an existing topic's description reaches the model as
+/// written, not as the proposed topic's name and description.
+#[test]
+fn keys_written_in_a_topic_reach_the_topic_judge_as_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    let cwd = d.to_str().unwrap();
+    ok(d, &db, &["init"]);
+    let fake = fake_claude_answering(d, r#"{"same_as": null, "close": []}"#);
+    let topic = |name: &str, desc: &str, seen: &str, judge: &str| {
+        let out = nomd_env(
+            d,
+            &db,
+            &["topic", "add", name, desc, "--seen", seen],
+            "",
+            None,
+            &[
+                ("NOMD_JUDGE", judge),
+                ("NOMD_JUDGE_CMD", fake.to_str().unwrap()),
+                // The user's own ~/.claude settings stay out.
+                ("USERPROFILE", cwd),
+                ("HOME", cwd),
+            ],
+        );
+        let text = format!(
+            "{}{}",
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap()
+        );
+        assert!(out.status.success(), "{text}");
+        text
+    };
+    topic(
+        "modelos",
+        "Prompt templates: {name}, {desc} and {pool} are filled in one pass.",
+        "1",
+        "off",
+    );
+    let out = topic(
+        "lexer",
+        "Tokenizer of the configuration language: BOM, escapes.",
+        "2",
+        "claude",
+    );
+    assert!(!out.contains("did not run"), "{out}");
+    let prompt = std::fs::read_to_string(d.join("prompt.txt")).unwrap();
+    assert!(
+        prompt.contains(
+            "- modelos: Prompt templates: {name}, {desc} and {pool} are filled in one pass."
+        ),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains(
+            "Proposed new topic: lexer: Tokenizer of the configuration language: BOM, escapes."
+        ),
+        "{prompt}"
+    );
+    assert_eq!(prompt.matches("lexer").count(), 1, "{prompt}");
+}
+
+/// #391: the summary's prompt is filled in one pass. A `{conversation}` in
+/// the draft (the user's last message) stays as written, instead of
+/// becoming a second copy of the transcript.
+#[test]
+fn keys_written_in_the_draft_reach_the_summary_as_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    ok(d, &db, &["init"]);
+    let message = "fill {conversation} and {draft} in one pass";
+    let transcript = d.join("transcript.jsonl");
+    std::fs::write(
+        &transcript,
+        [
+            json!({"type": "user", "message": {"role": "user", "content": message}}),
+            json!({"type": "assistant", "message": {"content": [
+                {"type": "text", "text": "Filled in src/prompt.rs."}]}}),
+        ]
+        .map(|v| v.to_string())
+        .join("\n"),
+    )
+    .unwrap();
+    let fake = fake_claude(d);
+    let env = [
+        ("NOMD_SUMMARY", "claude"),
+        ("NOMD_SUMMARY_CMD", fake.to_str().unwrap()),
+    ];
+    let run = |event: &str, extra: Value| {
+        let mut input = json!({
+            "session_id": "cc-auto",
+            "cwd": d.to_str().unwrap(),
+            "transcript_path": transcript.to_str().unwrap(),
+        });
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let out = nomd_env(d, &db, &["hook", event], &input.to_string(), None, &env);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run("session-start", json!({"source": "startup"}));
+    run("prompt", json!({"prompt": message}));
+    ok_as(
+        d,
+        &db,
+        &["add", "Fill prompts in one pass", "-k", "bug"],
+        "cc-auto",
+    );
+    run("session-end", json!({"reason": "prompt_input_exit"}));
+
+    // The summary runs in the background; its line in summary.log ends it.
+    let log = || std::fs::read_to_string(d.join("summary.log")).unwrap_or_default();
+    for _ in 0..200 {
+        if log().ends_with('\n') {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let logged = log();
+    assert!(logged.contains(": summarized by "), "{logged}");
+    let prompt = std::fs::read_to_string(d.join("prompt.txt")).unwrap();
+    assert!(
+        prompt.contains(&format!("last request: \"{message}\"")),
+        "{prompt}"
+    );
+    assert_eq!(
+        prompt
+            .matches("assistant: Filled in src/prompt.rs.")
+            .count(),
+        1,
+        "{prompt}"
+    );
+}
+
 /// #165: a database migrated by a newer nomd. The message hook warns and
 /// lets the message through instead of blocking the conversation; the
 /// start says the same; the others stay quiet.

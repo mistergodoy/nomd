@@ -121,9 +121,12 @@ fn summarize(store: &mut Store, id: i64) -> Result<String> {
     if conversation.trim().is_empty() {
         bail!("the transcript has no messages");
     }
-    let prompt = PROMPT
-        .replace("{draft}", &job.draft)
-        .replace("{conversation}", &conversation);
+    // In one pass (#391): a `{conversation}` in the draft (the user's last
+    // message) stays, instead of becoming a second copy of the transcript.
+    let prompt = crate::judge::fill(
+        PROMPT,
+        &[("draft", &job.draft), ("conversation", &conversation)],
+    );
     let model = std::env::var("NOMD_SUMMARY_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_owned());
     let out = crate::judge::run_claude(&program, &model, &prompt).map_err(anyhow::Error::msg)?;
     let (done, next) = parse(&out).map_err(anyhow::Error::msg)?;
