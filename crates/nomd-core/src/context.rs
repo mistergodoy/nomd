@@ -119,7 +119,10 @@
 //! blockers and parents then come only for what is left. An item it left
 //! out that is the blocker or parent of one that stays comes back by that
 //! signal alone, recorded without the match the judge refused, and is not
-//! listed as left out (`Context::dropped`, #303). What it keeps
+//! listed as left out (`Context::dropped`, #303). A weak entry the session
+//! was given already is not judged, since it is not given again, and
+//! brings no blocker or parent either, even when there is nothing else to
+//! judge and the judge is not called (#312). What it keeps
 //! goes in with the `judged` signal too, so the metrics split the judge's
 //! hits and noise from entries that went in without one. A `#N` or a path
 //! the user wrote is never judged. If the judge fails, the mechanical
@@ -2440,13 +2443,17 @@ impl Store {
             // signals decide which reach the threshold, the bonuses only
             // order them, as in the text (#250).
             let mut weak_items: Vec<(i64, f64)> = Vec::new();
+            // Those the conversation has: not judged, since they are not
+            // given again.
+            let mut weak_given: Vec<i64> = Vec::new();
             for (&id, &s) in &scores {
                 let i = &items[&id];
-                if weak(&why[&id])
-                    && s >= THRESHOLD
-                    && !b.already(Target::Item(id), &i.updated_at)?
-                {
-                    weak_items.push((id, s + item_bonus(i)));
+                if weak(&why[&id]) && s >= THRESHOLD {
+                    if b.already(Target::Item(id), &i.updated_at)? {
+                        weak_given.push(id);
+                    } else {
+                        weak_items.push((id, s + item_bonus(i)));
+                    }
                 }
             }
             weak_items.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
@@ -2534,6 +2541,16 @@ impl Store {
                     }
                 }
                 judged = candidates.into_iter().map(|c| c.key).collect();
+            }
+            // A weak entry the conversation has brings no blocker or parent
+            // either: they come only for what the judge kept, and it was
+            // not asked, nor called when there was nothing else to ask
+            // (#312). If it failed, the mechanical selection stands.
+            if judge_error.is_none() {
+                for id in weak_given {
+                    scores.remove(&id);
+                    why.remove(&id);
+                }
             }
         }
 

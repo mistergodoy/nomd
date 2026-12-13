@@ -1160,6 +1160,102 @@ fn what_the_judge_left_out_comes_back_by_the_graph_alone() {
 }
 
 #[test]
+fn a_weak_entry_the_conversation_has_brings_no_blocker_or_parent() {
+    // #312: the session showed a task, and a message matches it by its
+    // words alone. It is not judged (it is not given again), and with a
+    // judge it brings neither its parent nor its blocker: those come only
+    // for what the judge kept, also when the judge is not called. With no
+    // judge, or one that failed, the mechanical selection brings them.
+    use nomd_core::render::History;
+    let ask = "retentativa do upload na fila";
+    let setup = || {
+        let mut s = store();
+        filler(&mut s);
+        let parent = item(
+            &mut s,
+            Kind::Task,
+            "Migrar o painel administrativo",
+            None,
+            &[],
+        );
+        let mut n = NewItem::new(Kind::Task, "Retentativa do upload na fila de envio");
+        n.parent_id = Some(parent);
+        let child = s.create_item(n).unwrap();
+        let blocker = item(
+            &mut s,
+            Kind::Task,
+            "Escolher o servidor de arquivos",
+            None,
+            &[],
+        );
+        s.link(blocker, LinkKind::Blocks, child).unwrap();
+        let note = item(&mut s, Kind::Note, "Limites da fila de upload", None, &[]);
+        // Created before the session: not by it.
+        s.ensure_session().unwrap();
+        let text = s.show_text(child, History::Hidden, false).unwrap();
+        s.record_pull(child, "MCP show", &text).unwrap();
+        (s, parent, blocker, note)
+    };
+    let came = |s: &Store, id: i64| -> bool {
+        s.connection()
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM injections
+                                 WHERE origin = 'prompt' AND target_type = 'item'
+                                   AND target_id = ?1)",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+
+    // The judge answers on the note alone and keeps it.
+    let (s, parent, blocker, note) = setup();
+    let judge = FakeJudge::new(&[format!("#{note}")], false);
+    let ctx = s
+        .context_prompt_with(ask, &[], PROMPT_BUDGET, &DEFAULT_COUNTER, Some(&judge))
+        .unwrap();
+    assert_eq!(judge.asked.borrow().len(), 1);
+    assert_eq!(judge.asked.borrow()[0].2, [format!("#{note}")]);
+    assert!(ctx.text.contains("Limites da fila"), "{}", ctx.text);
+    for (id, title) in [
+        (parent, "Migrar o painel"),
+        (blocker, "Escolher o servidor"),
+    ] {
+        assert!(!ctx.text.contains(title), "{}", ctx.text);
+        assert!(!came(&s, id), "{title}");
+    }
+    assert!(ctx.dropped.is_empty(), "{:?}", ctx.dropped);
+
+    // Nothing else to judge: not called, and still nothing by the graph.
+    let quiet = FakeJudge::new(&[], false);
+    let ctx = s
+        .context_prompt_with(ask, &[], PROMPT_BUDGET, &DEFAULT_COUNTER, Some(&quiet))
+        .unwrap();
+    assert!(quiet.asked.borrow().is_empty());
+    assert!(ctx.judged.is_empty());
+    for (id, title) in [
+        (parent, "Migrar o painel"),
+        (blocker, "Escolher o servidor"),
+    ] {
+        assert!(!ctx.text.contains(title), "{}", ctx.text);
+        assert!(!came(&s, id), "{title}");
+    }
+
+    // No judge, or one that failed: the mechanical selection.
+    let failing = FakeJudge::new(&[], true);
+    for judge in [None, Some(&failing as &dyn RelevanceJudge)] {
+        let (s, parent, blocker, _) = setup();
+        let ctx = s
+            .context_prompt_with(ask, &[], PROMPT_BUDGET, &DEFAULT_COUNTER, judge)
+            .unwrap();
+        assert_eq!(ctx.judge_error.is_some(), judge.is_some());
+        assert!(ctx.text.contains("Migrar o painel"), "{}", ctx.text);
+        assert_eq!(score_and_signals(&s, parent), (4.0, "parent".to_owned()));
+        assert_eq!(score_and_signals(&s, blocker), (6.0, "blocker".to_owned()));
+    }
+}
+
+#[test]
 fn claim_lists_related_decisions_and_notes() {
     // #97: linked, same file, text; only decisions and notes.
     let mut s = store();
