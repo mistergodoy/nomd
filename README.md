@@ -185,11 +185,14 @@ main` after an init on `master`), `nomd verify --fix` follows the rename;
   with filters by kind, status, topic, priority, branch and text. Item bodies
   are rendered from Markdown (lists, code, bold, links, headings), with their
   images. A Sessions tab lists every session with the `nomd stats` numbers,
-  and each session's page shows its context history: everything nomd put
-  into the conversation, the usage guide, headings, the Stop hook's request
-  and the MCP server's instructions included, in order, with what brought it (the hook and its source, under the message
-  it answered, or the MCP tool or CLI command the agent called), why it came
-  (signals, score), its tokens and what became of it. A Docs tab lists every
+  and each session's page shows its whole log, in order: every call (each MCP
+  tool with its arguments, each CLI command the agent ran, each hook with the
+  message and the commits it saw, read-only calls included, with what it
+  failed with), everything nomd put into the conversation (the usage guide,
+  headings, the Stop hook's request and the MCP server's instructions
+  included) with why it came (signals, score), its tokens and what became of
+  it, and every change the session wrote; filtered by kind, item and
+  conversation (main or a subagent), a page at a time. A Docs tab lists every
   command and MCP tool with a summary and, opened, its usage and arguments,
   read from the binary's own definitions. Every page is also in Portuguese,
   under `/pt/`, with a link to switch.

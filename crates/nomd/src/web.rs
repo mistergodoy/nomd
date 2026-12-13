@@ -12,7 +12,7 @@
 //! | `/item/N` | — | the whole item and its event history (newest first; reverted ones struck through) |
 //! | `/topics` | — | topics with description, aliases and counts by status |
 //! | `/sessions` | `nomd stats` | every session that got context or wrote, newest first: tokens at start, by messages, pulled by the agent and from the Stop hook and compactions (their sum is the history's, #212), items given and what became of them (hit, read, noise, miss), handoff by the agent or automatic |
-//! | `/session/N` | — | the session's handoff (or draft, if open), its numbers by signal, and the context history: everything nomd put into the conversation, in order (the guide, headings, notes, the Stop request and the MCP instructions included, #103), with what brought it (`SessionStart` and its source, `UserPromptSubmit` under the message, or `MCP show`, `nomd show`, `MCP todo`, `nomd handoff`), signals, score, tokens and outcome, and where a compaction started a new context window |
+//! | `/session/N` | — | the session's handoff (or draft, if open), its numbers by signal, and its log (#499, `nomd_core::session_log`), in order: every call (an MCP tool with its arguments, a CLI command, a hook with the message and the commits it saw; read-only ones included; what it failed with, what its answer weighed), everything nomd put into the conversation (the guide, headings, notes, the Stop request and the MCP instructions included, #103) with what brought it, signals, score, tokens and outcome, every change the session wrote (and the claims nomd let go at its end), and where a compaction started a new context window. Filtered by kind (`show`: calls, context, changes), item (`item`) and conversation (`who`: main or a subagent), 300 entries a page (`page`) |
 //! | `/docs` | `nomd --help` | every command (CLI and MCP tools), each with a summary and, opened, its details: read from the binary's own definitions, see [`docs`] |
 //! | `/files/<name>` | — | an image attached to an item (`nomd attach`, see `nomd_core::images`); 404 for any name no item has |
 //!
@@ -57,7 +57,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use nomd_core::context::GUIDE;
-use nomd_core::metrics::Injection;
+use nomd_core::metrics::{Injection, SessionStats};
+use nomd_core::session_log::{Call, CallVia, Change, Entry};
 use nomd_core::topics::Topic;
 use nomd_core::{
     Error, Event, Item, ItemFilter, Kind, LinkKind, RefKind, Rule, RuleTrigger, Session, Status,
@@ -377,7 +378,7 @@ pub fn route(store: &Store, path: &str, q: &Query) -> Page {
             };
             match (id("/item/"), id("/session/")) {
                 (Some(id), _) => item(store, id),
-                (_, Some(id)) => session(store, id),
+                (_, Some(id)) => session(store, id, q),
                 _ => Err(Error::Invalid(String::new())),
             }
         }
@@ -1429,7 +1430,7 @@ fn handoff_badge(s: &Session) -> String {
 
 /// `/session/N`: the session, its handoff, its numbers and every entry of
 /// context it got, in order.
-fn session(store: &Store, id: i64) -> Res {
+fn session(store: &Store, id: i64, q: &Query) -> Res {
     let (Some(s), Some(st)) = (store.get_session(id)?, store.session_stat(id)?) else {
         return Err(Error::Invalid(String::new()));
     };
@@ -1516,122 +1517,594 @@ fn session(store: &Store, id: i64) -> Res {
     }
     c.push_str("</section>");
 
-    let log = store.injection_log(id)?;
-    let _ = write!(
-        c,
-        "<section><h2>{} <span class=\"count\">{}</span></h2><p class=\"note\">{}</p>",
-        t("Context history"),
+    c.push_str(&log_section(store, id, &st, q)?);
+    Ok(layout(store, &tf("Session {}", &[&id]), "sessions", "", &c))
+}
+
+/// Entries of the session's log on one page of `/session/N`.
+const LOG_PAGE: usize = 300;
+
+/// Which entries of the session's log the page shows: by kind (`show`:
+/// `calls`, `context`, `changes`; none given, all), by item (`item`), by
+/// conversation (`who`: `main` or a subagent's id), and the page.
+struct LogFilter {
+    calls: bool,
+    context: bool,
+    changes: bool,
+    item: Option<i64>,
+    who: Option<String>,
+    page: usize,
+}
+
+impl LogFilter {
+    fn from(q: &Query) -> Self {
+        let show: Vec<&str> = q.all("show").collect();
+        let all = show.is_empty();
+        Self {
+            calls: all || show.contains(&"calls"),
+            context: all || show.contains(&"context"),
+            changes: all || show.contains(&"changes"),
+            item: q
+                .get("item")
+                .and_then(|i| i.trim_start_matches('#').parse().ok()),
+            who: q.get("who").map(str::to_owned),
+            page: q
+                .get("page")
+                .and_then(|p| p.parse().ok())
+                .filter(|p| *p > 0)
+                .unwrap_or(1),
+        }
+    }
+
+    fn filtered(&self) -> bool {
+        !(self.calls && self.context && self.changes) || self.item.is_some() || self.who.is_some()
+    }
+
+    fn keeps(&self, e: &Entry) -> bool {
+        let kind = match e {
+            Entry::Call(_) => self.calls,
+            Entry::Context(_) => self.context,
+            Entry::Change(_) => self.changes,
+        };
+        let who = match self.who.as_deref() {
+            None => true,
+            Some("main") => e.agent().is_none(),
+            Some(a) => e.agent() == Some(a),
+        };
+        kind && who && self.item.is_none_or(|n| about_item(e, n))
+    }
+
+    /// The query string of this filter on page `page`.
+    fn query(&self, page: usize) -> String {
+        let mut q = Vec::new();
+        if self.filtered() {
+            for (on, name) in [
+                (self.calls, "calls"),
+                (self.context, "context"),
+                (self.changes, "changes"),
+            ] {
+                if on {
+                    q.push(format!("show={name}"));
+                }
+            }
+        }
+        if let Some(n) = self.item {
+            q.push(format!("item={n}"));
+        }
+        if let Some(w) = &self.who {
+            q.push(format!("who={}", encode(w)));
+        }
+        q.push(format!("page={page}"));
+        q.join("&amp;")
+    }
+}
+
+/// Whether a log entry is about item `n`: given or pulled, changed (its
+/// links, files and topics included), or named in a call's arguments (an
+/// id of a tool, a number of a command, `#n` in a message).
+fn about_item(e: &Entry, n: i64) -> bool {
+    match e {
+        Entry::Context(j) => j.target_type == "item" && j.target_id == n,
+        Entry::Change(c) => event_items(&c.event).contains(&n),
+        Entry::Call(c) => c
+            .args
+            .as_deref()
+            .is_some_and(|a| call_items(c.via, a).contains(&n)),
+    }
+}
+
+/// The items an event is about (`events.target_id`: `N`, `src:dst:kind`,
+/// `N:value`).
+fn event_items(e: &Event) -> Vec<i64> {
+    let id = &e.target_id;
+    match e.target_type.as_str() {
+        "item" => id.parse().ok().into_iter().collect(),
+        "ref" | "tag" => id
+            .split(':')
+            .next()
+            .and_then(|n| n.parse().ok())
+            .into_iter()
+            .collect(),
+        "link" => id
+            .split(':')
+            .take(2)
+            .filter_map(|n| n.parse().ok())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Keys of a tool's arguments that hold item ids.
+const ID_KEYS: &[&str] = &[
+    "id",
+    "item",
+    "item_id",
+    "src",
+    "dst",
+    "parent_id",
+    "ids",
+    "notes",
+];
+
+/// The items a call's arguments name.
+fn call_items(via: CallVia, args: &str) -> Vec<i64> {
+    let number = |s: &str| s.trim().trim_start_matches('#').parse::<i64>().ok();
+    match via {
+        CallVia::Mcp => {
+            fn ids(
+                v: &serde_json::Value,
+                number: &dyn Fn(&str) -> Option<i64>,
+                out: &mut Vec<i64>,
+            ) {
+                match v {
+                    serde_json::Value::Number(n) => out.extend(n.as_i64()),
+                    serde_json::Value::String(s) => out.extend(number(s)),
+                    serde_json::Value::Array(a) => a.iter().for_each(|v| ids(v, number, out)),
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            if let Ok(serde_json::Value::Object(o)) = serde_json::from_str(args) {
+                for (k, v) in &o {
+                    if ID_KEYS.contains(&k.as_str()) {
+                        ids(v, &number, &mut out);
+                    }
+                }
+            }
+            out
+        }
+        // The numbers of the command line, but an option's value.
+        CallVia::Cli => {
+            let words: Vec<&str> = args.split_whitespace().collect();
+            words
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i == 0 || !words[i - 1].starts_with('-'))
+                .filter_map(|(_, w)| number(w))
+                .collect()
+        }
+        // `#N` in the message.
+        CallVia::Hook => args
+            .split(|c: char| !(c.is_ascii_digit() || c == '#'))
+            .filter(|w| w.starts_with('#'))
+            .filter_map(number)
+            .collect(),
+    }
+}
+
+/// The session's log (#499): every call, every entry of context and every
+/// change, in order, filtered and a page at a time.
+fn log_section(store: &Store, id: i64, st: &SessionStats, q: &Query) -> Res {
+    let log = store.session_log(id)?;
+    let f = LogFilter::from(q);
+    let mut c = format!(
+        "<section id=\"log\"><h2>{} <span class=\"count\">{}</span></h2><p class=\"note\">{}</p>",
+        t("Log"),
         log.len(),
         t(
-            "Every entry injected into this session, in order. How says what \
-           brought it: a hook (<code>SessionStart</code> with its source, <code>UserPromptSubmit</code> \
-           under the message it answered) or what the agent called (<code>MCP show</code>, \
-           <code>nomd show</code>, <code>MCP todo</code>, <code>MCP claim</code>, \
-           <code>nomd handoff</code>). What shows exactly the text that went in: a title line \
-           only, or the whole entry (open it to read). A title line does not count as given: it \
-           is neither hit nor noise. An item is not given twice in one context window; after a \
-           compaction the window starts over. Everything nomd put into the conversation is \
-           here, in pieces that add up to exactly what each call sent: the usage guide, \
-           headings, notes, the <code>Stop</code> hook's request and the MCP server's \
-           instructions (recorded at the server's first call in the session) included."
+            "Everything that happened in this session, in order. Calls: each nomd tool the \
+           agent called over MCP (<code>MCP show</code>) with its arguments, each command it \
+           ran (<code>nomd show</code>) and each hook (<code>SessionStart</code> with its \
+           source, the message, <code>Stop</code> at the end of a turn, a compaction, a \
+           subagent's start and end), with what it failed with, what its answer weighed and \
+           the commits a hook saw; calls that only read are here too. Context: everything \
+           nomd put into the conversation, under what brought it; What shows exactly the \
+           text that went in (a title line only, or the whole entry: open it to read), and a \
+           title line does not count as given, neither hit nor noise. An item is not given \
+           twice in one context window; after a compaction the window starts over. \
+           Changes: everything the session wrote, and the claims nomd let go when it or a \
+           subagent ended. Calls are recorded from schema v24 on; entries of the \
+           same second from two conversations may interleave."
         )
     );
-    if log.is_empty() {
-        let _ = write!(c, "<p class=\"empty\">{}</p>", t("Nothing was injected."));
-    } else {
-        let rules: BTreeMap<i64, Rule> = store
-            .list_rules(true)?
-            .into_iter()
-            .map(|r| (r.id, r))
-            .collect();
-        let mut titles: BTreeMap<i64, String> = BTreeMap::new();
-        let mut missed: BTreeSet<i64> = st.missed.iter().copied().collect();
+    let (mut calls, mut context, mut changes) = (0, 0, 0);
+    let mut agents: BTreeMap<&str, usize> = BTreeMap::new();
+    for e in &log {
+        match e {
+            Entry::Call(_) => calls += 1,
+            Entry::Context(_) => context += 1,
+            Entry::Change(_) => changes += 1,
+        }
+        if let Some(a) = e.agent() {
+            *agents.entry(a).or_default() += 1;
+        }
+    }
+    let shown: Vec<&Entry> = log.iter().filter(|e| f.keeps(e)).collect();
+    let pages = shown.len().div_ceil(LOG_PAGE).max(1);
+    let page = f.page.min(pages);
+    let _ = write!(
+        c,
+        "<p class=\"count-line\">{}",
+        tf(
+            "{} calls, {} context entries, {} changes",
+            &[&calls, &context, &changes]
+        )
+    );
+    if f.filtered() {
+        let _ = write!(c, "; {}", tf("{} match the filter", &[&shown.len()]));
+    }
+    if pages > 1 {
+        let _ = write!(c, "; {}", tf("page {} of {}", &[&page, &pages]));
+    }
+    c.push_str("</p>");
+
+    // The filter.
+    let _ = write!(
+        c,
+        "<form class=\"filters\" method=\"get\" action=\"/session/{id}#log\">\
+         <fieldset><legend>{}</legend>",
+        t("Show")
+    );
+    for (on, name, label) in [
+        (f.calls, "calls", t("calls")),
+        (f.context, "context", t("context")),
+        (f.changes, "changes", t("changes")),
+    ] {
         let _ = write!(
             c,
-            "<table class=\"context\"><thead><tr><th>{}</th><th>{}</th><th>{}</th>\
-             <th>{}</th><th class=\"num\">{}</th><th class=\"num\">{}</th>\
-             <th>{}</th></tr></thead><tbody>",
-            t("When"),
-            t("How"),
-            t("What"),
-            t("Signals"),
-            t("Score"),
-            t("Tokens"),
-            t("Outcome")
+            "<label><input type=\"checkbox\" name=\"show\" value=\"{name}\"{}> {label}</label>",
+            checked(on && f.filtered())
         );
-        let mut epoch = log[0].epoch;
-        let mut message: Option<&str> = None;
-        for j in &log {
-            // The message a run of prompt entries answered, once above them.
-            let m = j.message.as_deref();
-            if let Some(text) = m.filter(|_| m != message) {
-                let _ = write!(
-                    c,
-                    "<tr class=\"message\"><td colspan=\"7\">{}: <q>{}</q></td></tr>",
-                    t("Message"),
-                    esc(text)
-                );
+    }
+    c.push_str("</fieldset>");
+    let _ = write!(
+        c,
+        "<label>{} <input type=\"text\" name=\"item\" size=\"6\" value=\"{}\" \
+         placeholder=\"#N\"></label>",
+        t("About item"),
+        f.item.map(|n| n.to_string()).unwrap_or_default()
+    );
+    let mut whos: Vec<(String, String)> =
+        vec![("main".to_owned(), t("main conversation").to_owned())];
+    whos.extend(
+        agents
+            .iter()
+            .map(|(a, n)| (a.to_string(), format!("{} ({n})", tf("subagent {}", &[a])))),
+    );
+    c.push_str(&select(
+        "who",
+        t("Conversation"),
+        t("any"),
+        f.who.as_deref(),
+        whos.iter().map(|(v, l)| (v.as_str(), l.as_str())),
+    ));
+    let _ = write!(
+        c,
+        "<button>{}</button> <a href=\"/session/{id}#log\">{}</a></form>",
+        t("Apply"),
+        t("Clear")
+    );
+
+    let pager = if pages > 1 {
+        let mut p = format!("<nav class=\"pager\">{} ", t("Page"));
+        for n in 1..=pages {
+            if n == page {
+                let _ = write!(p, "<strong>{n}</strong> ");
+            } else {
+                let _ = write!(p, "<a href=\"/session/{id}?{}#log\">{n}</a> ", f.query(n));
             }
-            message = m;
-            if j.epoch != epoch {
-                epoch = j.epoch;
-                let _ = write!(
-                    c,
-                    "<tr class=\"reset\"><td colspan=\"7\">{}</td></tr>",
-                    tf(
-                        "Context window {}: the conversation was compacted, everything may \
-                         come again",
-                        &[&epoch]
-                    )
-                );
+        }
+        p.push_str("</nav>");
+        p
+    } else {
+        String::new()
+    };
+    c.push_str(&pager);
+    if shown.is_empty() {
+        let _ = write!(
+            c,
+            "<p class=\"empty\">{}</p></section>",
+            if log.is_empty() {
+                t("Nothing was recorded in this session.")
+            } else {
+                t("Nothing in this session matches the filter.")
             }
-            let what = what_cell(j, || match j.target_type.as_str() {
-                "item" => {
-                    let title = titles.entry(j.target_id).or_insert_with(|| {
-                        store
-                            .get_item(j.target_id)
-                            .map(|i| i.title)
-                            .unwrap_or_default()
-                    });
-                    format!(" {}", esc(title))
+        );
+        return Ok(c);
+    }
+    let from = (page - 1) * LOG_PAGE;
+    let rows = &shown[from..(from + LOG_PAGE).min(shown.len())];
+
+    // What the agent went for without being given it, the first time: over
+    // the whole log, whatever page shows it.
+    let mut missed: BTreeSet<i64> = st.missed.iter().copied().collect();
+    let misses: BTreeSet<i64> = log
+        .iter()
+        .filter_map(|e| match e {
+            Entry::Context(j)
+                if j.target_type == "item"
+                    && j.origin == "pulled"
+                    && missed.remove(&j.target_id) =>
+            {
+                Some(j.id)
+            }
+            _ => None,
+        })
+        .collect();
+    // The context window the page starts in.
+    let context_of = |e: &&Entry| match e {
+        Entry::Context(j) => Some(j.epoch),
+        _ => None,
+    };
+    let mut epoch = shown[..from]
+        .iter()
+        .rev()
+        .find_map(context_of)
+        .or_else(|| shown.iter().find_map(context_of))
+        .unwrap_or_default();
+
+    let rules: BTreeMap<i64, Rule> = store
+        .list_rules(true)?
+        .into_iter()
+        .map(|r| (r.id, r))
+        .collect();
+    let mut titles: BTreeMap<i64, String> = BTreeMap::new();
+    let _ = write!(
+        c,
+        "<table class=\"context log\"><thead><tr><th>{}</th><th>{}</th><th>{}</th>\
+         <th>{}</th><th class=\"num\">{}</th><th class=\"num\">{}</th>\
+         <th>{}</th></tr></thead><tbody>",
+        t("When"),
+        t("How"),
+        t("What"),
+        t("Signals"),
+        t("Score"),
+        t("Tokens"),
+        t("Outcome")
+    );
+    let mut message: Option<&str> = None;
+    // Right after the message hook's call, which shows the message.
+    let mut after_message = false;
+    for e in rows {
+        match e {
+            Entry::Call(call) => {
+                after_message = call.via == CallVia::Hook && call.name == "UserPromptSubmit";
+                c.push_str(&call_row(call));
+            }
+            Entry::Change(ch) => c.push_str(&change_row(ch)),
+            Entry::Context(j) => {
+                // The message a run of prompt entries answered, once above
+                // them, unless its hook's call just showed it.
+                let m = j.message.as_deref();
+                let shown_above = after_message && j.via.as_deref() == Some("UserPromptSubmit");
+                if let Some(text) = m.filter(|_| m != message && !shown_above) {
+                    let _ = write!(
+                        c,
+                        "<tr class=\"message\"><td colspan=\"7\">{}: <q>{}</q></td></tr>",
+                        t("Message"),
+                        esc(text)
+                    );
                 }
-                "rule" => rules.get(&j.target_id).map_or_else(String::new, |r| {
-                    format!(
-                        " <span class=\"muted\">{}</span>",
-                        esc(&nomd_core::draft::cut(&r.text, 90))
-                    )
-                }),
-                _ => String::new(),
-            });
-            let badge = |o: &'static str| format!("<span class=\"badge oc-{o}\">{}</span>", t(o));
-            let outcome = match (j.target_type.as_str(), j.origin.as_str()) {
-                // A missed item, the first time the agent went for it.
-                ("item", "pulled") if missed.remove(&j.target_id) => badge("miss"),
-                ("item", "pulled") => String::new(),
-                // A title line is not given: no outcome of its own.
-                ("item", _) if j.title_only => String::new(),
-                ("item", _) => st
-                    .outcomes
-                    .get(&j.target_id)
-                    .map_or_else(String::new, |o| badge(o.as_str())),
-                _ => String::new(),
-            };
-            let signals: Vec<&str> = j.signals.iter().map(|s| s.as_str()).collect();
+                message = m;
+                if j.epoch != epoch {
+                    epoch = j.epoch;
+                    let _ = write!(
+                        c,
+                        "<tr class=\"reset\"><td colspan=\"7\">{}</td></tr>",
+                        tf(
+                            "Context window {}: the conversation was compacted, everything may \
+                             come again",
+                            &[&epoch]
+                        )
+                    );
+                }
+                c.push_str(&context_row(store, j, st, &misses, &rules, &mut titles));
+            }
+        }
+    }
+    c.push_str("</tbody></table>");
+    c.push_str(&pager);
+    c.push_str("</section>");
+    Ok(c)
+}
+
+/// A call's row in the session's log. The message hook's shows the
+/// message, as the line above what it brought.
+fn call_row(call: &Call) -> String {
+    let when = esc(&render::time(&call.at));
+    let mut what = String::new();
+    if call.via == CallVia::Hook && call.name == "UserPromptSubmit" {
+        let text = call.args.as_deref().unwrap_or_default();
+        let _ = write!(what, "{}: <q>{}</q>", t("Message"), esc(text));
+        if crate::hook::automatic(text) {
             let _ = write!(
-                c,
-                "<tr><td class=\"when\">{}</td><td>{}</td><td>{what}</td><td>{}</td>\
-                 <td class=\"num\">{}</td><td class=\"num\">{}</td><td>{outcome}</td></tr>",
-                esc(&render::time(&j.at)),
-                how(j),
-                esc(&signals.join(", ")),
-                j.score.map_or_else(String::new, |s| format!("{s:.1}")),
-                j.tokens.map_or_else(String::new, |t| t.to_string()),
+                what,
+                " <span class=\"badge\">{}</span>",
+                t("automatic message")
             );
         }
-        c.push_str("</tbody></table>");
+        what.push_str(&call_outcome(call));
+        return format!(
+            "<tr class=\"message call\"><td class=\"when\">{when}</td><td>UserPromptSubmit</td>\
+             <td colspan=\"5\">{what}</td></tr>"
+        );
     }
-    c.push_str("</section>");
-    Ok(layout(store, &tf("Session {}", &[&id]), "sessions", "", &c))
+    let how = match call.via {
+        CallVia::Mcp => format!("MCP {}", call.name),
+        CallVia::Cli => format!("nomd {}", call.name),
+        CallVia::Hook => call.name.clone(),
+    };
+    match (call.via, call.args.as_deref()) {
+        (CallVia::Cli, Some(a)) => {
+            let _ = write!(what, "<code>nomd {}</code>", esc(a));
+        }
+        (CallVia::Hook, Some(a)) => {
+            let _ = write!(what, "<span class=\"muted\">{}</span>", esc(a));
+        }
+        (_, Some(a)) if a != "{}" => {
+            let _ = write!(what, "<code>{}</code>", esc(a));
+        }
+        _ => {}
+    }
+    what.push_str(&call_outcome(call));
+    format!(
+        "<tr class=\"call\"><td class=\"when\">{when}</td><td>{}</td><td>{what}</td>\
+         <td></td><td></td><td class=\"num\">{}</td><td></td></tr>",
+        whose(esc(&how), call.agent.as_deref()),
+        call.tokens.map_or_else(String::new, |t| t.to_string())
+    )
+}
+
+/// What a call failed with, and the commits a hook saw.
+fn call_outcome(call: &Call) -> String {
+    let mut out = String::new();
+    if let Some(e) = &call.error {
+        let _ = write!(
+            out,
+            " <span class=\"badge oc-miss\">{}</span> <span class=\"muted\">{}</span>",
+            t("failed"),
+            esc(e)
+        );
+    }
+    if let Some(commits) = &call.commits {
+        let _ = write!(
+            out,
+            "<div class=\"commits\">{}<pre class=\"sent\">{}</pre></div>",
+            t("Commits seen since the previous hook:"),
+            esc(commits)
+        );
+    }
+    out
+}
+
+/// A change's row in the session's log: what it was about, and the value
+/// before and after. A claim nomd let go at the end says so.
+fn change_row(ch: &Change) -> String {
+    let e = &ch.event;
+    let target = match e.target_type.as_str() {
+        "item" => format!("<a href=\"/item/{0}\">#{0}</a>", esc(&e.target_id)),
+        "link" => {
+            let parts: Vec<&str> = e.target_id.split(':').collect();
+            match parts.as_slice() {
+                [src, dst, kind] => format!(
+                    "{} <a href=\"/item/{src}\">#{src}</a> {} <a href=\"/item/{dst}\">#{dst}</a>",
+                    t("link"),
+                    esc(kind)
+                ),
+                _ => format!("{} {}", t("link"), esc(&e.target_id)),
+            }
+        }
+        "ref" | "tag" => match e.target_id.split_once(':') {
+            Some((n, _)) => format!("<a href=\"/item/{n}\">#{n}</a> {}", esc(&e.target_type)),
+            None => esc(&e.target_id),
+        },
+        "rule" => tf("rule R{}", &[&esc(&e.target_id)]),
+        "session" => format!(
+            "<a href=\"/session/{0}\">{1}</a>",
+            esc(&e.target_id),
+            tf("session {}", &[&esc(&e.target_id)])
+        ),
+        other => format!("{} {}", esc(other), esc(&e.target_id)),
+    };
+    let action = match &e.field {
+        Some(f) => format!("{} <code>{}</code>", esc(&e.action), esc(f)),
+        None => esc(&e.action),
+    };
+    let how = if ch.by_nomd {
+        format!(
+            "<span class=\"muted\">{}</span>",
+            t("released by nomd at the end")
+        )
+    } else {
+        t("change").to_owned()
+    };
+    let reverted = if e.reverted_at.is_some() {
+        " reverted"
+    } else {
+        ""
+    };
+    format!(
+        "<tr class=\"change{reverted}\"><td class=\"when\">{}</td><td>{}</td>\
+         <td>{target} <span class=\"muted\">{action}</span> {}</td>\
+         <td></td><td></td><td></td><td></td></tr>",
+        esc(&render::time(&e.at)),
+        whose(how, ch.agent.as_deref()),
+        change(e.old_value.as_deref(), e.new_value.as_deref())
+    )
+}
+
+/// An entry of context's row in the session's log.
+fn context_row(
+    store: &Store,
+    j: &Injection,
+    st: &SessionStats,
+    misses: &BTreeSet<i64>,
+    rules: &BTreeMap<i64, Rule>,
+    titles: &mut BTreeMap<i64, String>,
+) -> String {
+    let what = what_cell(j, || match j.target_type.as_str() {
+        "item" => {
+            let title = titles.entry(j.target_id).or_insert_with(|| {
+                store
+                    .get_item(j.target_id)
+                    .map(|i| i.title)
+                    .unwrap_or_default()
+            });
+            format!(" {}", esc(title))
+        }
+        "rule" => rules.get(&j.target_id).map_or_else(String::new, |r| {
+            format!(
+                " <span class=\"muted\">{}</span>",
+                esc(&nomd_core::draft::cut(&r.text, 90))
+            )
+        }),
+        _ => String::new(),
+    });
+    let badge = |o: &'static str| format!("<span class=\"badge oc-{o}\">{}</span>", t(o));
+    let outcome = match (j.target_type.as_str(), j.origin.as_str()) {
+        // A missed item, the first time the agent went for it.
+        ("item", "pulled") if misses.contains(&j.id) => badge("miss"),
+        ("item", "pulled") => String::new(),
+        // A title line is not given: no outcome of its own.
+        ("item", _) if j.title_only => String::new(),
+        ("item", _) => st
+            .outcomes
+            .get(&j.target_id)
+            .map_or_else(String::new, |o| badge(o.as_str())),
+        _ => String::new(),
+    };
+    let signals: Vec<&str> = j.signals.iter().map(|s| s.as_str()).collect();
+    format!(
+        "<tr><td class=\"when\">{}</td><td>{}</td><td>{what}</td><td>{}</td>\
+         <td class=\"num\">{}</td><td class=\"num\">{}</td><td>{outcome}</td></tr>",
+        esc(&render::time(&j.at)),
+        how(j),
+        esc(&signals.join(", ")),
+        j.score.map_or_else(String::new, |s| format!("{s:.1}")),
+        j.tokens.map_or_else(String::new, |t| t.to_string()),
+    )
+}
+
+/// What made an entry, and the subagent whose it is (#150).
+fn whose(how: String, agent: Option<&str>) -> String {
+    match agent {
+        Some(a) => format!(
+            "{how} <span class=\"muted\">({} {})</span>",
+            t("subagent"),
+            esc(a)
+        ),
+        None => how,
+    }
 }
 
 /// The What cell of the context history: what the entry is about and
@@ -1723,15 +2196,7 @@ fn piece_label(piece: &str) -> &'static str {
 fn how(j: &Injection) -> String {
     if let Some(via) = &j.via {
         // A subagent's entry says whose it is (#150).
-        return match &j.agent {
-            Some(a) => format!(
-                "{} <span class=\"muted\">({} {})</span>",
-                esc(via),
-                t("subagent"),
-                esc(a)
-            ),
-            None => esc(via),
-        };
+        return whose(esc(via), j.agent.as_deref());
     }
     let guess = match (j.origin.as_str(), j.target_type.as_str()) {
         ("start", _) => "SessionStart",
@@ -2669,6 +3134,8 @@ tr.closed td{opacity:.65}tr.reverted td{text-decoration:line-through;opacity:.6}
 figure{margin:.5rem 0}figcaption{font-size:.8rem;color:var(--muted)}
 tr.reset td{background:var(--soft);color:var(--muted);font-size:.85rem}
 tr.message td{color:var(--muted);font-size:.85rem;padding-top:.6rem}
+tr.call td{background:var(--soft)}tr.call code{overflow-wrap:anywhere}.commits{margin-top:.25rem;font-size:.85rem;color:var(--muted)}
+nav.pager{margin:.5rem 0;font-size:.9rem;color:var(--muted)}nav.pager a,nav.pager strong{padding:0 .2rem}
 .oc-hit{background:#e2f5e6;color:#1e6b31;border-color:#b9e3c3}.oc-read{background:#e7f0ff;color:#1d4fae;border-color:#c7dafc}.oc-noise{color:var(--muted)}.oc-miss{background:#ffe3e3;color:#a11d1d;border-color:#f5bcbc}
 table.signals{width:auto;margin-top:.5rem}
 main>.md{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:.75rem 1rem}
@@ -3069,7 +3536,7 @@ mod tests {
         let p = get(&s, &format!("/session/{sid}"));
         assert_eq!(p.status, 200);
         assert!(p.body.contains("Did the first part"), "the handoff");
-        assert!(p.body.contains("Context history"));
+        assert!(p.body.contains("<section id=\"log\">"));
         assert!(p.body.contains("rule R1"), "{}", p.body);
         // What: exactly the text that went in.
         // #1 is to do at P1: a title line at start, then in full for the
@@ -3106,6 +3573,99 @@ mod tests {
                 .body
                 .contains(&format!("<a href=\"/session/{sid}\">Session {sid}</a>"))
         );
+    }
+
+    /// The session's log (#499): calls, context and changes in order,
+    /// filtered by kind, item and conversation, a page at a time.
+    #[test]
+    fn session_log_has_calls_changes_and_context_in_order() {
+        use nomd_core::session_log::{CallVia, NewCall};
+        let mut s = store();
+        let sid = s.actor().session_id.unwrap();
+        // The message hook, with the commit it saw.
+        let mark = s.call_mark().unwrap();
+        let mut hook = NewCall::new(CallVia::Hook, "UserPromptSubmit");
+        hook.args = Some("look at #1");
+        hook.commits = Some("abc1234 Parse the header");
+        s.log_call(&mark, &hook).unwrap();
+        // A show over MCP and what it gave.
+        let mark = s.call_mark().unwrap();
+        s.record_pull(1, "MCP show", "#1 Write the parser").unwrap();
+        let mut show = NewCall::new(CallVia::Mcp, "show");
+        show.args = Some(r#"{"id":1}"#);
+        show.answer = Some("#1 Write the parser");
+        s.log_call(&mark, &show).unwrap();
+        // A search by a subagent, which only read, and a command that
+        // failed.
+        s.set_agent(Some("agent-a".into()));
+        let mark = s.call_mark().unwrap();
+        let mut search = NewCall::new(CallVia::Mcp, "search");
+        search.args = Some(r#"{"query":"parser","limit":2}"#);
+        search.answer = Some("#1 Write the parser");
+        s.log_call(&mark, &search).unwrap();
+        s.set_agent(None);
+        let mark = s.call_mark().unwrap();
+        let mut cli = NewCall::new(CallVia::Cli, "status");
+        cli.args = Some("status 2 nonsense");
+        cli.error = Some("unknown status: nonsense");
+        s.log_call(&mark, &cli).unwrap();
+        // The agent starts #1; the session ends and nomd lets the claim go.
+        let mark = s.call_mark().unwrap();
+        let holder = s.actor().holder();
+        s.start_item(Some(1), &holder).unwrap();
+        let mut start = NewCall::new(CallVia::Mcp, "start");
+        start.args = Some(r#"{"id":1}"#);
+        s.log_call(&mark, &start).unwrap();
+        s.end_session(None).unwrap();
+
+        let b = get(&s, &format!("/session/{sid}")).body;
+        assert!(b.contains("<section id=\"log\">"), "{b}");
+        // The message, once, with the commit the hook saw.
+        assert_eq!(b.matches("look at #1").count(), 1, "{b}");
+        assert!(b.contains("abc1234 Parse the header"));
+        // Each call with its arguments, before what it gave and wrote.
+        let call = b.find("<code>{&quot;id&quot;:1}</code>").expect(&b);
+        let pulled = b.find("<pre class=\"sent\">#1 Write the parser").unwrap();
+        assert!(call < pulled, "{b}");
+        let search = b.find("MCP search").unwrap();
+        assert!(pulled < search, "what the show gave, before the next call");
+        assert!(b.contains("MCP search <span class=\"muted\">(subagent agent-a)</span>"));
+        assert!(b.contains(
+            "<code>nomd status 2 nonsense</code> <span class=\"badge oc-miss\">failed</span>"
+        ));
+        let started = b.find("MCP start").unwrap();
+        let claimed = b.find("<code>claimed_by</code>").unwrap();
+        assert!(started < claimed, "{b}");
+        assert!(b.contains("released by nomd at the end"), "{b}");
+
+        // Filters: kind, item, conversation.
+        let calls = get(&s, &format!("/session/{sid}?show=calls")).body;
+        assert!(calls.contains("MCP search") && !calls.contains("#1 Write the parser"));
+        assert!(!calls.contains("<code>claimed_by</code>"));
+        let about = get(&s, &format!("/session/{sid}?item=2")).body;
+        assert!(about.contains("nomd status 2") && !about.contains("MCP search"));
+        let sub = get(&s, &format!("/session/{sid}?who=agent-a")).body;
+        assert!(sub.contains("MCP search") && !sub.contains("nomd status"));
+        assert!(
+            get(&s, &format!("/session/{sid}?item=99"))
+                .body
+                .contains("Nothing in this session matches the filter.")
+        );
+
+        // A page at a time.
+        for _ in 0..LOG_PAGE {
+            let mark = s.call_mark().unwrap();
+            s.log_call(&mark, &NewCall::new(CallVia::Mcp, "todo"))
+                .unwrap();
+        }
+        let first = get(&s, &format!("/session/{sid}")).body;
+        assert!(first.contains("page 1 of 2"), "{first}");
+        assert!(first.contains(&format!("<a href=\"/session/{sid}?page=2#log\">2</a>")));
+        assert!(!first.contains("MCP todo <span") && first.contains("look at #1"));
+        let second = get(&s, &format!("/session/{sid}?page=2")).body;
+        assert!(second.contains("page 2 of 2") && !second.contains("look at #1"));
+        let pt = get(&s, &format!("/pt/session/{sid}?page=2")).body;
+        assert!(pt.contains("página 2 de 2"), "{pt}");
     }
 
     #[test]

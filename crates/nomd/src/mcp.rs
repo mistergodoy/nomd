@@ -38,6 +38,13 @@
 //! change while the server runs; a read reads git only when the folder
 //! changed.
 //!
+//! Each call also goes into the session's log (`calls`, #499,
+//! `nomd_core::session_log`) once answered: the tool, its arguments as
+//! JSON (long texts cut), what it failed with or what its answer weighed,
+//! with the time and the last event of when it started. A call refused
+//! before its work (arguments that do not parse) goes there in the
+//! conversation the PreToolUse hook recorded for it.
+//!
 //! A panic in a tool (a bug in nomd) answers that call with a tool error
 //! carrying the panic's message, instead of a call that never answers
 //! (#255); the server goes on. The lock the panic left poisoned is taken
@@ -47,9 +54,10 @@
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use futures::FutureExt;
+use nomd_core::session_log::{CallVia, NewCall};
 use nomd_core::topics::{NewTopic, TopicPatch};
 use nomd_core::{
     ItemFilter, ItemPatch, Kept, Kind, LinkKind, NewItem, RefKind, Status, Store, render,
@@ -59,8 +67,23 @@ use rmcp::{ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router}
 use serde::Deserialize;
 
 tokio::task_local! {
-    /// The `tool_use_id` of the tool call being served (from its `_meta`).
-    static CALL: Option<String>;
+    /// The tool call being served.
+    static CALL: CallScope;
+}
+
+/// The tool call being served: its `tool_use_id` (from its `_meta`), and
+/// where [`Nomd::with`] leaves the conversation it works in and when it
+/// started, to record it in the session's log once answered (#499).
+struct CallScope {
+    id: Option<String>,
+    started: Arc<Mutex<Option<Started>>>,
+}
+
+/// A call's conversation and start, for `calls`.
+struct Started {
+    session: i64,
+    agent: Option<String>,
+    mark: nomd_core::session_log::CallMark,
 }
 
 /// Where Claude Code puts the tool call's id in `_meta`.
@@ -162,7 +185,7 @@ impl Nomd {
         // recorded it: its session (#254) and its subagent, if one made it
         // (#146). It holds after a /clear, when this process goes on in
         // another session and another conversation may have the newest.
-        let origin = match CALL.try_with(Clone::clone).ok().flatten() {
+        let origin = match CALL.try_with(|c| c.id.clone()).ok().flatten() {
             Some(call) => state.store.call_origin(&call).map_err(err)?,
             None => None,
         };
@@ -202,6 +225,21 @@ impl Nomd {
         };
         state.go_to(&dir, write, &mut fresh);
         let State { store, told, .. } = state;
+        // When the call started, in its conversation: the session's log
+        // records it once answered (#499), before what it gave and wrote.
+        if let Some(session) = store.actor().session_id {
+            let slot = CALL.try_with(|c| Arc::clone(&c.started)).ok();
+            if let Some(slot) = slot {
+                let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+                if slot.is_none() {
+                    *slot = Some(Started {
+                        session,
+                        agent: store.actor().agent.clone(),
+                        mark: store.call_mark().map_err(err)?,
+                    });
+                }
+            }
+        }
         // The instructions are in every conversation this server serves;
         // recorded once per conversation, at its first call (#103).
         let conv = store
@@ -1389,6 +1427,91 @@ async fn unpanicked(
     }
 }
 
+/// A call's arguments as kept in the session's log (#499): JSON, with
+/// each long text cut (a body is in the item's history already).
+fn call_args(args: &rmcp::model::JsonObject) -> String {
+    fn shorten(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::String(s) if s.chars().count() > ARG_CHARS => {
+                *s = nomd_core::draft::cut(s, ARG_CHARS);
+            }
+            serde_json::Value::Array(a) => a.iter_mut().for_each(shorten),
+            serde_json::Value::Object(o) => o.values_mut().for_each(shorten),
+            _ => {}
+        }
+    }
+    let mut v = serde_json::Value::Object(args.clone());
+    shorten(&mut v);
+    v.to_string()
+}
+
+/// How much of each text argument the session's log keeps.
+const ARG_CHARS: usize = 160;
+
+/// The text of an answer, and whether it is an error.
+fn answer_text(answer: &Result<rmcp::model::CallToolResponse, rmcp::ErrorData>) -> (String, bool) {
+    match answer {
+        Ok(rmcp::model::CallToolResponse::Complete(r)) => (
+            r.content
+                .iter()
+                .filter_map(|c| c.as_text().map(|t| t.text.as_str()))
+                .collect(),
+            r.is_error == Some(true),
+        ),
+        Ok(_) => (String::new(), false),
+        Err(e) => (e.message.to_string(), true),
+    }
+}
+
+impl Nomd {
+    /// The conversation of a call refused before [`Nomd::with`] (its
+    /// arguments did not parse), as the PreToolUse hook recorded it, so the
+    /// session's log has it too; `None` without that record.
+    fn refused_call(&self, call: Option<&str>) -> Option<Started> {
+        let guard = self.state.lock().unwrap_or_else(|poisoned| {
+            self.state.clear_poison();
+            poisoned.into_inner()
+        });
+        let store = &guard.store;
+        store.check_version().ok()?;
+        let origin = store.call_origin(call?).ok()??;
+        Some(Started {
+            session: origin.session,
+            agent: origin.agent,
+            mark: store.call_mark().ok()?,
+        })
+    }
+
+    /// Records the call that started as `started` in the session's log
+    /// (#499). A failure goes to stderr: the call was answered.
+    fn log_call(
+        &self,
+        started: Started,
+        tool: &str,
+        args: Option<&str>,
+        answer: &Result<rmcp::model::CallToolResponse, rmcp::ErrorData>,
+    ) {
+        let (text, failed) = answer_text(answer);
+        let mut guard = self.state.lock().unwrap_or_else(|poisoned| {
+            self.state.clear_poison();
+            poisoned.into_inner()
+        });
+        let store = &mut guard.store;
+        store.set_session(Some(started.session));
+        store.set_agent(started.agent);
+        let mut call = NewCall::new(CallVia::Mcp, tool);
+        call.args = args;
+        if failed {
+            call.error = Some(&text);
+        } else {
+            call.answer = Some(&text);
+        }
+        if let Err(e) = store.log_call(&started.mark, &call) {
+            eprintln!("nomd: recording {tool} in the session's log: {e}");
+        }
+    }
+}
+
 /// Every tool this server offers (name, description, input schema), sorted
 /// by name: what `nomd web` documents.
 pub(crate) fn tools() -> Vec<rmcp::model::Tool> {
@@ -1412,9 +1535,25 @@ impl ServerHandler for Nomd {
             .get(TOOL_USE_ID)
             .and_then(|v| v.as_str())
             .map(str::to_owned);
+        let call_id = call.clone();
         let tool = request.name.clone();
+        let args = request.arguments.as_ref().map(call_args);
+        let started = Arc::new(Mutex::new(None));
+        let scope = CallScope {
+            id: call,
+            started: Arc::clone(&started),
+        };
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-        unpanicked(&tool, CALL.scope(call, Self::tool_router().call(tcc))).await
+        let answer = unpanicked(&tool, CALL.scope(scope, Self::tool_router().call(tcc))).await;
+        let started = started
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .or_else(|| self.refused_call(call_id.as_deref()));
+        if let Some(started) = started {
+            self.log_call(started, &tool, args.as_deref(), &answer);
+        }
+        answer
     }
 
     fn get_info(&self) -> rmcp::model::ServerConfig {

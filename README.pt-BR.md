@@ -183,12 +183,15 @@ branch base main` a troca à mão.
   prioridade, branch e texto. O corpo dos itens é renderizado a partir de
   Markdown (listas, código, negrito, links, títulos), com as imagens. Uma aba
   Sessões lista cada sessão com os números do `nomd stats`, e a página de cada
-  sessão mostra o histórico de contexto: tudo o que o nomd pôs na conversa,
-  inclusive o guia de uso, os cabeçalhos, o pedido do hook Stop e as
-  instruções do servidor MCP, em ordem, com o que trouxe cada coisa (o hook e
-  a origem, sob a mensagem que respondeu, ou a ferramenta MCP ou o comando da
-  CLI que o agente chamou), por que veio (sinais, pontuação), os tokens e o
-  que foi feito dela. Uma aba Docs lista cada comando e ferramenta MCP com um
+  sessão mostra o log inteiro dela, em ordem: cada chamada (cada ferramenta MCP
+  com os argumentos, cada comando da CLI que o agente rodou, cada hook com a
+  mensagem e os commits que viu, inclusive as chamadas que só leem, com o erro
+  que deram), tudo o que o nomd pôs na conversa (inclusive o guia de uso, os
+  cabeçalhos, o pedido do hook Stop e as instruções do servidor MCP) com por
+  que veio (sinais, pontuação), os tokens e o que foi feito dela, e cada
+  mudança que a sessão gravou; com filtro por tipo, item e conversa (a
+  principal ou um subagente), uma página por vez. Uma aba Docs lista cada
+  comando e ferramenta MCP com um
   resumo e, aberto, o uso e os argumentos, lidos das próprias definições do
   binário. Toda página também existe em português, em `/pt/`, com um link
   para trocar.

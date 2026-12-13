@@ -1670,3 +1670,108 @@ fn a_command_brings_its_rule_before_it_runs() {
         "{v}"
     );
 }
+
+/// The session's log (#499): each hook but the one before every tool
+/// call, with the message, the subagent and the commits it saw; each
+/// command the session's agent ran, with what it failed with; nothing of a
+/// person's command at a terminal.
+#[test]
+fn hooks_and_commands_go_into_the_sessions_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    git(d, &["init", "-q", "-b", "main"]);
+    git(d, &["config", "user.name", "t"]);
+    git(d, &["config", "user.email", "t@example.invalid"]);
+    git(d, &["commit", "-q", "--allow-empty", "-m", "first"]);
+    ok(d, &db, &["init"]);
+    let cwd = d.to_str().unwrap();
+    let input = json!({"session_id": "cc-log", "cwd": cwd});
+    let with = |more: Value| {
+        let mut v = input.clone();
+        v.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        v
+    };
+    hook(d, &db, "session-start", with(json!({"source": "startup"})));
+    hook(
+        d,
+        &db,
+        "prompt",
+        with(json!({"prompt": "write the parser"})),
+    );
+    ok_as(d, &db, &["add", "Write the parser"], "cc-log");
+    assert!(
+        !nomd_as(d, &db, &["show", "99"], "", Some("cc-log"))
+            .status
+            .success()
+    );
+    ok(d, &db, &["ls"]);
+    git(d, &["commit", "-q", "--allow-empty", "-m", "second"]);
+    hook(d, &db, "stop", input.clone());
+    let sub = json!({"agent_id": "agent-1", "agent_type": "Explore"});
+    hook(d, &db, "subagent-start", with(sub.clone()));
+    let pre = json!({"tool_name": "mcp__nomd__show", "tool_use_id": "tu-1",
+                     "tool_input": {"id": 1}});
+    assert_eq!(hook(d, &db, "pre-tool-use", with(pre)), Value::Null);
+    hook(d, &db, "subagent-stop", with(sub));
+    hook(d, &db, "session-end", input);
+
+    let store = Store::open(&db, Actor::default()).unwrap();
+    let sid: i64 = store
+        .connection()
+        .query_row(
+            "SELECT id FROM sessions WHERE external_id = 'cc-log'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let calls = store.session_calls(sid).unwrap();
+    let seen: Vec<String> = calls
+        .iter()
+        .map(|c| format!("{} {}", c.via.as_str(), c.name))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            "hook SessionStart startup",
+            "hook UserPromptSubmit",
+            "cli add",
+            "cli show",
+            "hook Stop",
+            "hook SubagentStart",
+            "hook SubagentStop",
+            "hook SessionEnd",
+        ]
+    );
+    assert_eq!(calls[1].args.as_deref(), Some("write the parser"));
+    assert_eq!(calls[2].args.as_deref(), Some("add \"Write the parser\""));
+    assert_eq!(calls[2].error, None);
+    assert!(
+        calls[3].error.as_deref().unwrap().contains("99"),
+        "{calls:?}"
+    );
+    // HEAD moved between the message and the end of the turn.
+    assert_eq!(calls[0].commits, None);
+    let stop = calls[4].commits.as_deref().unwrap();
+    assert!(
+        stop.ends_with(" second") && !stop.contains("first"),
+        "{stop}"
+    );
+    for c in &calls[5..7] {
+        assert_eq!(
+            (c.agent.as_deref(), c.args.as_deref()),
+            (Some("agent-1"), Some("Explore"))
+        );
+    }
+    // Each comes before what it did: the command before the item it added.
+    let log = store.session_log(sid).unwrap();
+    let at = |f: &dyn Fn(&nomd_core::session_log::Entry) -> bool| log.iter().position(f).unwrap();
+    use nomd_core::session_log::Entry;
+    let add = at(&|e| matches!(e, Entry::Call(c) if c.name == "add"));
+    let created = at(
+        &|e| matches!(e, Entry::Change(c) if c.event.target_type == "item" && c.event.action == "create"),
+    );
+    assert!(add < created, "{log:#?}");
+}

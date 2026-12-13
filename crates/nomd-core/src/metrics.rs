@@ -141,7 +141,7 @@ impl Store {
     pub fn injection_log(&self, id: i64) -> Result<Vec<Injection>> {
         let mut stmt = self.connection().prepare(
             "SELECT id, origin, target_type, target_id, score, tokens, at, epoch, signals,
-                    via, message, text, title_only, piece, agent
+                    via, message, text, title_only, piece, agent, seen_event
                FROM injections WHERE session_id = ?1 ORDER BY id",
         )?;
         let rows = stmt
@@ -167,6 +167,7 @@ impl Store {
                     title_only: r.get(12)?,
                     piece: r.get(13)?,
                     agent: r.get(14)?,
+                    seen_event: r.get(15)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -222,6 +223,10 @@ pub struct Injection {
     /// The subagent whose conversation it reached; `None` for the main
     /// one (#146).
     pub agent: Option<String>,
+    /// The last event when its text was read: it goes after that event
+    /// and before the next. `None` in entries recorded before nomd kept
+    /// it.
+    pub seen_event: Option<i64>,
 }
 
 /// What became of one given item in a session.

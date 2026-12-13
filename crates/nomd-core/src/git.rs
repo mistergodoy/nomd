@@ -634,6 +634,43 @@ pub fn merge_base(dir: &Path, a: &str, b: &str) -> Option<String> {
     run(dir, &["merge-base", a, b]).filter(|c| !c.is_empty())
 }
 
+/// How HEAD went from `old` to `new`, for the session's log (#499): the
+/// commits after `old` up to `new`, newest first, as `<short hash>
+/// <subject>`, at most `max` and a last `…` line if there are more; or,
+/// when `new` does not come from `old` (an amend, a reset, another
+/// branch) or git cannot tell, the line `<old>..<new>` in short hashes.
+pub fn head_moves(dir: &Path, old: &str, new: &str, max: usize) -> Vec<String> {
+    let short = |c: &str| c.get(..7).unwrap_or(c).to_owned();
+    let range = format!("{old}..{new}");
+    let listed = is_ancestor(dir, old, new)
+        .then(|| {
+            run(
+                dir,
+                &[
+                    "log",
+                    "--format=%h %s",
+                    "-n",
+                    &(max + 1).to_string(),
+                    &range,
+                ],
+            )
+        })
+        .flatten();
+    let mut lines: Vec<String> = listed
+        .iter()
+        .flat_map(|l| l.lines())
+        .map(str::to_owned)
+        .collect();
+    if lines.is_empty() {
+        return vec![format!("{}..{}", short(old), short(new))];
+    }
+    if lines.len() > max {
+        lines.truncate(max);
+        lines.push("…".to_owned());
+    }
+    lines
+}
+
 /// Whether commit `a` is contained in `b`.
 pub fn is_ancestor(dir: &Path, a: &str, b: &str) -> bool {
     Command::new("git")

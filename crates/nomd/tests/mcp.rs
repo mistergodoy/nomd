@@ -1618,3 +1618,96 @@ fn a_command_trigger_without_the_hook_on_shell_commands_says_so() {
     assert_eq!(set, "R1 comes with: `git tag*`, `gh release*`");
     c.close();
 }
+
+/// Every call goes into the session's log (#499), in its conversation:
+/// the ones that only read, and those refused by their work or before it
+/// (arguments that do not parse), with their arguments and what they
+/// failed with or what their answer weighed.
+#[test]
+fn every_call_goes_into_the_sessions_log() {
+    use nomd_core::session_log::Entry;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let mut s = Store::open(&db, Actor::default()).unwrap();
+    let id = s
+        .create_item(nomd_core::NewItem::new(
+            nomd_core::Kind::Task,
+            "Log the calls",
+        ))
+        .unwrap();
+    let sid = s.start_session(Some("cc-log")).unwrap();
+    drop(s);
+
+    let mut c = Client::spawn_as(&db, Some("cc-log"));
+    c.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "nomd-test", "version": "0"}
+        }),
+    );
+    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    // Whether the call failed.
+    let mut call = |tool: &str, args: Value, tu: &str, agent: Option<&str>| -> bool {
+        pre_tool_use(&db, "cc-log", tu, agent);
+        let resp = c.request(
+            "tools/call",
+            json!({"name": tool, "arguments": args,
+                   "_meta": {"claudecode/toolUseId": tu}}),
+        );
+        resp.get("error").is_some() || resp["result"]["isError"].as_bool().unwrap_or(false)
+    };
+    assert!(!call("search", json!({"query": "calls"}), "tu-1", None));
+    assert!(!call("show", json!({"id": id}), "tu-2", Some("agent-a")));
+    let done = json!({"id": id, "status": "done", "summary": "s", "no_notes": "n"});
+    assert!(call("set_status", done, "tu-3", None), "done from open");
+    let bad = json!({"id": id, "status": "nonsense"});
+    assert!(call("set_status", bad, "tu-4", None));
+    assert!(call("show", json!({"id": "not a number"}), "tu-5", None));
+    c.close();
+
+    let store = Store::open(&db, Actor::default()).unwrap();
+    let calls = store.session_calls(sid).unwrap();
+    let seen: Vec<(&str, Option<&str>, bool, Option<&str>)> = calls
+        .iter()
+        .map(|c| {
+            (
+                c.name.as_str(),
+                c.args.as_deref(),
+                c.error.is_some(),
+                c.agent.as_deref(),
+            )
+        })
+        .collect();
+    let show = format!(r#"{{"id":{id}}}"#);
+    let done = format!(r#"{{"id":{id},"status":"done","summary":"s","no_notes":"n"}}"#);
+    let bad = format!(r#"{{"id":{id},"status":"nonsense"}}"#);
+    assert_eq!(
+        seen,
+        [
+            ("search", Some(r#"{"query":"calls"}"#), false, None),
+            ("show", Some(show.as_str()), false, Some("agent-a")),
+            ("set_status", Some(done.as_str()), true, None),
+            ("set_status", Some(bad.as_str()), true, None),
+            ("show", Some(r#"{"id":"not a number"}"#), true, None),
+        ]
+    );
+    assert!(calls.iter().all(|c| c.via.as_str() == "mcp"));
+    assert!(calls[0].tokens.is_some() && calls[2].tokens.is_none());
+    assert!(
+        calls[2].error.as_deref().unwrap().contains("in_progress"),
+        "{calls:?}"
+    );
+    // The show comes before the item it gave.
+    let log = store.session_log(sid).unwrap();
+    let show_call = log
+        .iter()
+        .position(|e| matches!(e, Entry::Call(c) if c.name == "show"))
+        .unwrap();
+    let given = log
+        .iter()
+        .position(|e| matches!(e, Entry::Context(j) if j.target_type == "item"))
+        .unwrap();
+    assert!(show_call < given, "{log:#?}");
+}

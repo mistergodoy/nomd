@@ -21,6 +21,7 @@ mod model;
 pub mod render;
 pub mod search;
 pub mod secrets;
+pub mod session_log;
 mod store;
 pub mod topics;
 pub mod verify;

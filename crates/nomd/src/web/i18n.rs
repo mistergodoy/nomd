@@ -264,20 +264,45 @@ pub fn pt(en: &str) -> Option<&'static str> {
         "Missed" => "Faltas",
         "Signal" => "Sinal",
         "(not recorded)" => "(não gravado)",
-        "Context history" => "Histórico de contexto",
-        "Every entry injected into this session, in order. How says what brought it: a hook (<code>SessionStart</code> with its source, <code>UserPromptSubmit</code> under the message it answered) or what the agent called (<code>MCP show</code>, <code>nomd show</code>, <code>MCP todo</code>, <code>MCP claim</code>, <code>nomd handoff</code>). What shows exactly the text that went in: a title line only, or the whole entry (open it to read). A title line does not count as given: it is neither hit nor noise. An item is not given twice in one context window; after a compaction the window starts over. Everything nomd put into the conversation is here, in pieces that add up to exactly what each call sent: the usage guide, headings, notes, the <code>Stop</code> hook's request and the MCP server's instructions (recorded at the server's first call in the session) included." => {
-            "Toda entrada injetada nesta sessão, em ordem. Como diz o que a trouxe: um hook \
-             (<code>SessionStart</code> com a sua origem, <code>UserPromptSubmit</code> abaixo da \
-             mensagem que respondeu) ou o que o agente chamou (<code>MCP show</code>, \
-             <code>nomd show</code>, <code>MCP todo</code>, <code>MCP claim</code>, \
-             <code>nomd handoff</code>). O quê mostra exatamente o texto que entrou: só uma linha \
-             de título ou a entrada inteira (abra para ler). Uma linha de título não conta como \
-             entregue: não é acerto nem ruído. Um item não é entregue duas vezes na mesma janela \
-             de contexto; depois de uma compactação, a janela recomeça. Tudo o que o nomd pôs \
-             na conversa está aqui, em pedaços que somam exatamente o que cada chamada enviou: o \
-             guia de uso, os cabeçalhos, as notas, o pedido do hook <code>Stop</code> e as \
-             instruções do servidor MCP (gravadas na primeira chamada dele na sessão)."
+        "Log" => "Log",
+        "Everything that happened in this session, in order. Calls: each nomd tool the agent called over MCP (<code>MCP show</code>) with its arguments, each command it ran (<code>nomd show</code>) and each hook (<code>SessionStart</code> with its source, the message, <code>Stop</code> at the end of a turn, a compaction, a subagent's start and end), with what it failed with, what its answer weighed and the commits a hook saw; calls that only read are here too. Context: everything nomd put into the conversation, under what brought it; What shows exactly the text that went in (a title line only, or the whole entry: open it to read), and a title line does not count as given, neither hit nor noise. An item is not given twice in one context window; after a compaction the window starts over. Changes: everything the session wrote, and the claims nomd let go when it or a subagent ended. Calls are recorded from schema v24 on; entries of the same second from two conversations may interleave." => {
+            "Tudo o que aconteceu nesta sessão, em ordem. Chamadas: cada ferramenta do nomd que \
+             o agente chamou pelo MCP (<code>MCP show</code>) com os seus argumentos, cada \
+             comando que rodou (<code>nomd show</code>) e cada hook (<code>SessionStart</code> \
+             com a sua origem, a mensagem, <code>Stop</code> no fim de um turno, uma \
+             compactação, o início e o fim de um subagente), com o erro que deu, quanto pesou a \
+             resposta e os commits que um hook viu; as chamadas que só leem também estão aqui. \
+             Contexto: tudo o que o nomd pôs na conversa, abaixo do que o trouxe; O quê mostra \
+             exatamente o texto que entrou (só uma linha de título ou a entrada inteira: abra \
+             para ler), e uma linha de título não conta como entregue, nem acerto nem ruído. Um \
+             item não é entregue duas vezes na mesma janela de contexto; depois de uma \
+             compactação, a janela recomeça. Mudanças: tudo o que a sessão gravou, e os claims \
+             que o nomd soltou quando ela ou um subagente terminou. As chamadas são gravadas \
+             a partir do esquema v24; entradas do mesmo segundo de duas conversas podem \
+             se intercalar."
         }
+        "{} calls, {} context entries, {} changes" => {
+            "{} chamadas, {} entradas de contexto, {} mudanças"
+        }
+        "{} match the filter" => "{} passam no filtro",
+        "page {} of {}" => "página {} de {}",
+        "Page" => "Página",
+        "Show" => "Mostrar",
+        "calls" => "chamadas",
+        "context" => "contexto",
+        "changes" => "mudanças",
+        "About item" => "Sobre o item",
+        "main conversation" => "conversa principal",
+        "subagent {}" => "subagente {}",
+        "Conversation" => "Conversa",
+        "Nothing was recorded in this session." => "Nada foi gravado nesta sessão.",
+        "Nothing in this session matches the filter." => "Nada nesta sessão passa no filtro.",
+        "automatic message" => "mensagem automática",
+        "failed" => "falhou",
+        "Commits seen since the previous hook:" => "Commits vistos desde o hook anterior:",
+        "link" => "link",
+        "released by nomd at the end" => "solto pelo nomd no fim",
+        "change" => "mudança",
         "usage guide" => "guia de uso",
         "opening line" => "linha de abertura",
         "heading" => "cabeçalho",

@@ -88,6 +88,13 @@
 //! records itself as it is built, and what the hook adds (the `nomd
 //! verify` notes, the Stop request) goes through `Store::record_text`.
 //! A test checks that what each hook sent equals what it recorded.
+//!
+//! Each hook run but `pre-tool-use` also goes into the session's log
+//! (`calls`, #499, `nomd_core::session_log`): the event (the start with
+//! its source), the message for `prompt`, the subagent's type for
+//! `subagent-start` and `subagent-stop`, and the commits HEAD moved by
+//! since the session's previous hook (`git::head_moves`), with the time
+//! and the last event of when it started.
 
 use std::ffi::OsString;
 use std::io::Read as _;
@@ -102,6 +109,7 @@ use nomd_core::context::{
     Shell, utf16_len,
 };
 use nomd_core::draft::Activity;
+use nomd_core::session_log::{COMMITS_MAX, CallVia, NewCall};
 use nomd_core::verify::{Severity, VerifyOptions};
 use nomd_core::{Actor, Store, db, git, location};
 use serde::Deserialize;
@@ -362,16 +370,30 @@ fn handle(event: Event, db: Option<PathBuf>) -> Result<Option<String>> {
     // From here on, `cwd` is where git is read: the event's folder, or the
     // worktree whose database knows the session (#261).
     let (path, mut store, cwd) = open(&cwd, db, session)?;
+    // When the hook started, for the session's log (#499).
+    let mark = store.call_mark()?;
     let transcript = input.transcript_path.as_deref();
     // What the hook sees goes into the session's draft. `between`: the
     // hook can run between the session's turns, so what moved since its
     // last hook with no turn open is left out (#222, #262); the Stop hook
-    // ends a turn, and what moved before it is the session's.
-    let note = |store: &mut Store, prompt: Option<&str>, between: bool| -> Result<()> {
+    // ends a turn, and what moved before it is the session's. It answers
+    // the commits HEAD moved by since the session's previous hook, for its
+    // log (#499).
+    let note = |store: &mut Store, prompt: Option<&str>, between: bool| -> Result<Option<String>> {
         let files = git::changed_files(&cwd);
         // The branch too: HEAD counts for the session's branch only while
         // it is on it (#266).
         let head = git::head_and_branch(&cwd);
+        let before = match store.actor().session_id {
+            Some(id) => store.get_session(id)?.and_then(|s| s.commit_hash),
+            None => None,
+        };
+        let moved = match (&before, &head) {
+            (Some(b), Some((h, _))) if b != h => {
+                Some(git::head_moves(&cwd, b, h, COMMITS_MAX).join("\n"))
+            }
+            _ => None,
+        };
         let seen = Activity {
             prompt,
             files: &files,
@@ -386,181 +408,206 @@ fn handle(event: Event, db: Option<PathBuf>) -> Result<Option<String>> {
         if let Some((h, _)) = &head {
             store.note_amend(h, &git::amended_from(&cwd))?;
         }
-        Ok(())
+        Ok(moved)
     };
 
-    match event {
-        Event::SessionStart => {
-            // The session started before and its conversation was not
-            // compacted (a resume): the first start is still in it.
-            let compact = input.source.as_deref() == Some("compact");
-            let again = store.attach_session(session)?.is_some() && !compact;
-            store.start_session(Some(session))?;
-            store.set_context_via(Some(match input.source.as_deref() {
-                Some(s) => format!("SessionStart {s}"),
-                None => "SessionStart".to_owned(),
-            }));
-            if compact {
-                store.reset_context()?;
-            }
-            note(&mut store, None, true)?;
-            // A new process: no turn runs until the first message. A
-            // compaction can come in the middle of one.
-            if !compact {
-                store.set_turn_open(false)?;
-            }
-            // First: it closes dead sessions, whose drafts become handoffs
-            // this start then shows. What it writes is signed by no session:
-            // not this one's work (#285).
-            let notes = maintenance(&mut store, &cwd);
-            // The notes go after the context, in the same text, which
-            // must stay under Claude Code's limit (#244): the context gets
-            // what they leave.
-            let attention = attention(&notes);
-            let chars = START_CHARS.saturating_sub(utf16_len(&attention) + "nomd:\n".len());
-            let mut text = store
-                .context_start_within(again, START_BUDGET, chars, &DEFAULT_COUNTER)?
-                .text;
-            if !attention.is_empty() {
-                let mut more = String::new();
-                if text.is_empty() {
-                    more.push_str("nomd:\n");
+    // The hook's entry in the session's log (#499): its name, what it was
+    // given, the commits it saw.
+    let mut name = event.name().to_owned();
+    let mut args: Option<String> = None;
+    let mut commits: Option<String> = None;
+    let out = 'hook: {
+        match event {
+            Event::SessionStart => {
+                // The session started before and its conversation was not
+                // compacted (a resume): the first start is still in it.
+                let compact = input.source.as_deref() == Some("compact");
+                let again = store.attach_session(session)?.is_some() && !compact;
+                store.start_session(Some(session))?;
+                if let Some(s) = input.source.as_deref() {
+                    name = format!("SessionStart {s}");
                 }
-                more.push_str(&attention);
-                store.record_text("start", "verify", None, &more, &DEFAULT_COUNTER)?;
-                text.push_str(&more);
+                store.set_context_via(Some(name.clone()));
+                if compact {
+                    store.reset_context()?;
+                }
+                commits = note(&mut store, None, true)?;
+                // A new process: no turn runs until the first message. A
+                // compaction can come in the middle of one.
+                if !compact {
+                    store.set_turn_open(false)?;
+                }
+                // First: it closes dead sessions, whose drafts become handoffs
+                // this start then shows. What it writes is signed by no session:
+                // not this one's work (#285).
+                let notes = maintenance(&mut store, &cwd);
+                // The notes go after the context, in the same text, which
+                // must stay under Claude Code's limit (#244): the context gets
+                // what they leave.
+                let attention = attention(&notes);
+                let chars = START_CHARS.saturating_sub(utf16_len(&attention) + "nomd:\n".len());
+                let mut text = store
+                    .context_start_within(again, START_BUDGET, chars, &DEFAULT_COUNTER)?
+                    .text;
+                if !attention.is_empty() {
+                    let mut more = String::new();
+                    if text.is_empty() {
+                        more.push_str("nomd:\n");
+                    }
+                    more.push_str(&attention);
+                    store.record_text("start", "verify", None, &more, &DEFAULT_COUNTER)?;
+                    text.push_str(&more);
+                }
+                // Sessions that ended without a handoff and were never
+                // summarized (dead ones, or the summary did not start).
+                if let Ok(due) = store.sessions_to_summarize() {
+                    crate::summary::spawn(&path, &due);
+                }
+                Ok(context_output(event, &text))
             }
-            // Sessions that ended without a handoff and were never
-            // summarized (dead ones, or the summary did not start).
-            if let Ok(due) = store.sessions_to_summarize() {
-                crate::summary::spawn(&path, &due);
-            }
-            Ok(context_output(event, &text))
-        }
-        Event::Prompt => {
-            store.start_session(Some(session))?;
-            store.set_context_via(Some("UserPromptSubmit".to_owned()));
-            // A key the user pasted goes nowhere from here: not into the
-            // database, not to the relevance judge (#169).
-            let prompt = nomd_core::secrets::mask(&input.prompt.unwrap_or_default()).into_owned();
-            // A turn starts, or goes on if the last one never reached the
-            // Stop hook (#263): what moved before it, with none open, is
-            // not the session's (#222).
-            let auto = automatic(&prompt);
-            note(&mut store, (!auto).then_some(prompt.as_str()), true)?;
-            store.set_turn_open(true)?;
-            if auto {
-                return Ok(None);
-            }
-            // Recorded before the message's context, as it goes before it.
-            let missed = missed_start(&store, &cwd)?;
-            if let Some(line) = missed {
-                store.record_text("prompt", MISSED_START_PIECE, None, line, &DEFAULT_COUNTER)?;
-            }
-            let changed = git::changed_files(&cwd);
-            let judge = crate::relevance::from_env();
-            let ctx = store.context_prompt_with(
-                &prompt,
-                &changed,
-                PROMPT_BUDGET,
-                &DEFAULT_COUNTER,
-                judge.as_deref(),
-            )?;
-            let mut text = format!("{}{}", missed.unwrap_or_default(), ctx.text);
-            // The judge failed: the conversation is told once, and the
-            // failure is recorded (#291).
-            if let Some(e) = &ctx.judge_error {
-                eprintln!("nomd: the relevance judge failed, nothing was left out: {e}");
-                if !store.text_given(JUDGE_FAILED_PIECE)? {
-                    let line = judge_failed(e);
+            Event::Prompt => {
+                store.start_session(Some(session))?;
+                store.set_context_via(Some("UserPromptSubmit".to_owned()));
+                // A key the user pasted goes nowhere from here: not into the
+                // database, not to the relevance judge (#169).
+                let prompt =
+                    nomd_core::secrets::mask(&input.prompt.unwrap_or_default()).into_owned();
+                // A turn starts, or goes on if the last one never reached the
+                // Stop hook (#263): what moved before it, with none open, is
+                // not the session's (#222).
+                let auto = automatic(&prompt);
+                commits = note(&mut store, (!auto).then_some(prompt.as_str()), true)?;
+                args = Some(prompt.clone());
+                store.set_turn_open(true)?;
+                if auto {
+                    break 'hook Ok(None);
+                }
+                // Recorded before the message's context, as it goes before it.
+                let missed = missed_start(&store, &cwd)?;
+                if let Some(line) = missed {
                     store.record_text(
                         "prompt",
-                        JUDGE_FAILED_PIECE,
+                        MISSED_START_PIECE,
                         None,
-                        &line,
+                        line,
                         &DEFAULT_COUNTER,
                     )?;
-                    text.push_str(&line);
                 }
-            }
-            Ok(context_output(event, &text))
-        }
-        Event::Stop => {
-            if store.attach_session(session)?.is_none() {
-                return Ok(None);
-            }
-            note(&mut store, None, false)?;
-            if input.stop_hook_active || !store.needs_handoff()? {
-                // The turn ends. Asking for the handoff keeps it open: the
-                // agent goes on, and the Stop hook runs again.
-                store.set_turn_open(false)?;
-                return Ok(None);
-            }
-            store.record_text("stop", "stop", Some("Stop"), STOP_REASON, &DEFAULT_COUNTER)?;
-            Ok(Some(
-                json!({
-                    "decision": "block",
-                    "reason": STOP_REASON,
-                })
-                .to_string(),
-            ))
-        }
-        Event::PreCompact => {
-            if store.attach_session(session)?.is_none() {
-                return Ok(None);
-            }
-            // Manual between turns, automatic in the middle of one.
-            note(&mut store, None, true)?;
-            let Some(text) = store.compact_instructions()? else {
-                return Ok(None);
-            };
-            // Plain stdout: Claude Code adds it to the summary's
-            // instructions.
-            store.record_text(
-                "compact",
-                "compact",
-                Some("PreCompact"),
-                &text,
-                &DEFAULT_COUNTER,
-            )?;
-            Ok(Some(text.trim_end().to_owned()))
-        }
-        Event::PreToolUse => unreachable!("handled before the database is opened"),
-        Event::SubagentStart => {
-            if store.attach_session(session)?.is_none() {
-                return Ok(None);
-            }
-            store.set_agent(input.agent_id.clone());
-            store.record_text(
-                "start",
-                "guide",
-                Some("SubagentStart"),
-                SUBAGENT_GUIDE,
-                &DEFAULT_COUNTER,
-            )?;
-            Ok(context_output(event, SUBAGENT_GUIDE))
-        }
-        Event::SubagentStop => {
-            if store.attach_session(session)?.is_none() {
-                return Ok(None);
-            }
-            if let Some(agent) = &input.agent_id {
-                store.end_agent(agent)?;
-            }
-            Ok(None)
-        }
-        Event::SessionEnd => {
-            if let Some(id) = store.attach_session(session)? {
-                note(&mut store, None, true)?;
-                store.set_turn_open(false)?;
-                store.end_session(git::head_commit(&cwd).as_deref())?;
-                if store.sessions_to_summarize()?.contains(&id) {
-                    crate::summary::spawn(&path, &[id]);
+                let changed = git::changed_files(&cwd);
+                let judge = crate::relevance::from_env();
+                let ctx = store.context_prompt_with(
+                    &prompt,
+                    &changed,
+                    PROMPT_BUDGET,
+                    &DEFAULT_COUNTER,
+                    judge.as_deref(),
+                )?;
+                let mut text = format!("{}{}", missed.unwrap_or_default(), ctx.text);
+                // The judge failed: the conversation is told once, and the
+                // failure is recorded (#291).
+                if let Some(e) = &ctx.judge_error {
+                    eprintln!("nomd: the relevance judge failed, nothing was left out: {e}");
+                    if !store.text_given(JUDGE_FAILED_PIECE)? {
+                        let line = judge_failed(e);
+                        store.record_text(
+                            "prompt",
+                            JUDGE_FAILED_PIECE,
+                            None,
+                            &line,
+                            &DEFAULT_COUNTER,
+                        )?;
+                        text.push_str(&line);
+                    }
                 }
+                Ok(context_output(event, &text))
             }
-            Ok(None)
+            Event::Stop => {
+                if store.attach_session(session)?.is_none() {
+                    return Ok(None);
+                }
+                commits = note(&mut store, None, false)?;
+                if input.stop_hook_active || !store.needs_handoff()? {
+                    // The turn ends. Asking for the handoff keeps it open: the
+                    // agent goes on, and the Stop hook runs again.
+                    store.set_turn_open(false)?;
+                    break 'hook Ok(None);
+                }
+                store.record_text("stop", "stop", Some("Stop"), STOP_REASON, &DEFAULT_COUNTER)?;
+                Ok(Some(
+                    json!({
+                        "decision": "block",
+                        "reason": STOP_REASON,
+                    })
+                    .to_string(),
+                ))
+            }
+            Event::PreCompact => {
+                if store.attach_session(session)?.is_none() {
+                    return Ok(None);
+                }
+                // Manual between turns, automatic in the middle of one.
+                commits = note(&mut store, None, true)?;
+                let Some(text) = store.compact_instructions()? else {
+                    break 'hook Ok(None);
+                };
+                // Plain stdout: Claude Code adds it to the summary's
+                // instructions.
+                store.record_text(
+                    "compact",
+                    "compact",
+                    Some("PreCompact"),
+                    &text,
+                    &DEFAULT_COUNTER,
+                )?;
+                Ok(Some(text.trim_end().to_owned()))
+            }
+            Event::PreToolUse => unreachable!("handled before the database is opened"),
+            Event::SubagentStart => {
+                if store.attach_session(session)?.is_none() {
+                    return Ok(None);
+                }
+                store.set_agent(input.agent_id.clone());
+                args.clone_from(&input.agent_type);
+                store.record_text(
+                    "start",
+                    "guide",
+                    Some("SubagentStart"),
+                    SUBAGENT_GUIDE,
+                    &DEFAULT_COUNTER,
+                )?;
+                Ok(context_output(event, SUBAGENT_GUIDE))
+            }
+            Event::SubagentStop => {
+                if store.attach_session(session)?.is_none() {
+                    return Ok(None);
+                }
+                if let Some(agent) = &input.agent_id {
+                    store.end_agent(agent)?;
+                }
+                store.set_agent(input.agent_id.clone());
+                args.clone_from(&input.agent_type);
+                Ok(None)
+            }
+            Event::SessionEnd => {
+                if let Some(id) = store.attach_session(session)? {
+                    commits = note(&mut store, None, true)?;
+                    store.set_turn_open(false)?;
+                    store.end_session(git::head_commit(&cwd).as_deref())?;
+                    if store.sessions_to_summarize()?.contains(&id) {
+                        crate::summary::spawn(&path, &[id]);
+                    }
+                }
+                Ok(None)
+            }
         }
+    };
+    let mut call = NewCall::new(CallVia::Hook, &name);
+    call.args = args.as_deref();
+    call.commits = commits.as_deref();
+    if let Err(e) = store.log_call(&mark, &call) {
+        eprintln!("nomd: recording the hook in the session's log: {e}");
     }
+    out
 }
 
 /// How the messages Claude Code writes into the conversation by itself
@@ -578,7 +625,7 @@ const AUTOMATIC: [&str; 5] = [
 ];
 
 /// Whether `prompt` is a message Claude Code wrote itself ([`AUTOMATIC`]).
-fn automatic(prompt: &str) -> bool {
+pub(crate) fn automatic(prompt: &str) -> bool {
     let p = prompt.trim_start();
     AUTOMATIC.iter().any(|a| p.starts_with(a))
 }

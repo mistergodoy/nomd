@@ -16,6 +16,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+use nomd_core::session_log::{CallVia, NewCall};
 use nomd_core::{
     Actor, ItemFilter, ItemPatch, Kind, LinkKind, NewItem, RefKind, Status, Store, git, location,
     mdarchive, render,
@@ -630,8 +631,8 @@ fn main() -> ExitCode {
 }
 
 fn main_on_big_stack() -> ExitCode {
-    let cli = match parse() {
-        Ok(cli) => cli,
+    let (cli, name) = match parse() {
+        Ok(parsed) => parsed,
         Err(e) => return refused(&e),
     };
     // Humans read local time; the hooks and the MCP server keep UTC.
@@ -641,7 +642,7 @@ fn main_on_big_stack() -> ExitCode {
     if let Command::Hook { event } = cli.command {
         return hook::run(event, cli.db);
     }
-    match run(cli) {
+    match run(cli, &name) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("nomd: {e:#}");
@@ -656,13 +657,22 @@ const DB_ENV: &str = "NOMD_DB";
 /// The command line: the derive's parser, with each command's examples in
 /// its --help. `NOMD_DB` set but empty counts as not set (#289): what
 /// `export NOMD_DB=` or `"NOMD_DB": ""` in Claude Code's settings mean is
-/// the default database, not the empty `--db` clap would refuse.
-fn parse() -> Result<Cli, clap::Error> {
+/// the default database, not the empty `--db` clap would refuse. With the
+/// command's name (`show`, `rule add`), for the session's log (#499).
+fn parse() -> Result<(Cli, String), clap::Error> {
     let mut cmd = usage::with_examples(Cli::command());
     if std::env::var_os(DB_ENV).is_some_and(|v| v.is_empty()) {
         cmd = cmd.mut_arg("db", |a| a.env(None));
     }
-    Cli::from_arg_matches(&cmd.try_get_matches()?)
+    let matches = cmd.try_get_matches()?;
+    let mut name: Vec<&str> = Vec::new();
+    let mut sub = matches.subcommand();
+    while let Some((n, m)) = sub {
+        name.push(n);
+        sub = m.subcommand();
+    }
+    let name = name.join(" ");
+    Ok((Cli::from_arg_matches(&matches)?, name))
 }
 
 /// A command line clap refused: its message, and its exit code (2), or 0
@@ -764,7 +774,7 @@ pub(crate) fn location_of(cwd: &Path) -> (Option<String>, Option<String>) {
     )
 }
 
-fn run(cli: Cli) -> Result<()> {
+fn run(cli: Cli, name: &str) -> Result<()> {
     let cwd = std::env::current_dir().context("reading the current directory")?;
     let (branch, worktree) = location_of(&cwd);
     let actor = Actor {
@@ -844,10 +854,52 @@ fn run(cli: Cli) -> Result<()> {
         store.join_open_session(&ext)?;
     }
 
-    match cli.command {
-        Command::Init { .. } | Command::Hook { .. } | Command::Web { .. } => unreachable!(),
-        Command::Mcp => return mcp::serve(store, cwd),
-        Command::SummarizeSession { id } => println!("{}", summary::run(&mut store, &path, id)?),
+    if let Command::Mcp = cli.command {
+        return mcp::serve(store, cwd);
+    }
+    // In a session, the command goes into its log (#499), with what it
+    // failed with; the time and the last event before it, so it comes
+    // before what it did.
+    let mark = match store.actor().session_id {
+        Some(_) => Some(store.call_mark()?),
+        None => None,
+    };
+    let result = dispatch(cli.command, &mut store, &path, &cwd);
+    if let Some(mark) = mark {
+        let error = result.as_ref().err().map(|e| format!("{e:#}"));
+        let args = command_line();
+        let mut call = NewCall::new(CallVia::Cli, name);
+        call.args = Some(&args);
+        call.error = error.as_deref();
+        if let Err(e) = store.log_call(&mark, &call) {
+            eprintln!("nomd: recording the command in the session's log: {e}");
+        }
+    }
+    result
+}
+
+/// The command line after `nomd`, as the session's log keeps it.
+fn command_line() -> String {
+    std::env::args()
+        .skip(1)
+        .map(|a| {
+            if a.is_empty() || a.contains(char::is_whitespace) {
+                format!("\"{a}\"")
+            } else {
+                a
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Runs a command other than init, hook, web and mcp.
+fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Result<()> {
+    match command {
+        Command::Init { .. } | Command::Hook { .. } | Command::Web { .. } | Command::Mcp => {
+            unreachable!()
+        }
+        Command::SummarizeSession { id } => println!("{}", summary::run(store, path, id)?),
         Command::Context {
             prompt,
             claim,
@@ -881,13 +933,13 @@ fn run(cli: Cli) -> Result<()> {
             }
             let ctx = match prompt {
                 Some(p) if judge.as_deref() == Some("compare") => {
-                    return compare_judges(&store, &p, &cwd, budget.unwrap_or(PROMPT_BUDGET));
+                    return compare_judges(store, &p, cwd, budget.unwrap_or(PROMPT_BUDGET));
                 }
                 Some(p) => {
                     let judge = pick(judge.as_deref());
                     let ctx = store.context_prompt_with(
                         &p,
-                        &git::changed_files(&cwd),
+                        &git::changed_files(cwd),
                         budget.unwrap_or(PROMPT_BUDGET),
                         &DEFAULT_COUNTER,
                         judge.as_deref(),
@@ -948,7 +1000,7 @@ fn run(cli: Cli) -> Result<()> {
                     title: &new.title,
                     body: new.body.as_deref(),
                 };
-                match similar::check(&store, judge.as_ref(), &ask, None) {
+                match similar::check(store, judge.as_ref(), &ask, None) {
                     Ok(f) => {
                         if let Some(no) = f.refusal(&not_same_as, true) {
                             anyhow::bail!("{no}");
@@ -974,7 +1026,7 @@ fn run(cli: Cli) -> Result<()> {
             // A second opinion on the kind and the topic (#231, #238), after
             // the item exists.
             let judge = kind_judge::from_env();
-            let topics = kind_judge::topics(&store)?;
+            let topics = kind_judge::topics(store)?;
             let ask = kind_judge::Ask {
                 kind: ask.0,
                 title: &ask.1,
@@ -1034,7 +1086,7 @@ fn run(cli: Cli) -> Result<()> {
             };
             match similar::from_env() {
                 Some(judge) => {
-                    let found = similar::check(&store, judge.as_ref(), &new, id)
+                    let found = similar::check(store, judge.as_ref(), &new, id)
                         .map_err(|e| anyhow::anyhow!("the check did not run: {e}"))?;
                     if found.judged.is_empty()
                         && found.related.is_empty()
@@ -1085,7 +1137,7 @@ fn run(cli: Cli) -> Result<()> {
                     }
                 }
                 None => {
-                    let c = similar::candidates(&store, &new, id)?;
+                    let c = similar::candidates(store, &new, id)?;
                     if c.same.is_empty()
                         && c.related.is_empty()
                         && c.conflict.is_empty()
@@ -1256,7 +1308,7 @@ fn run(cli: Cli) -> Result<()> {
             println!("#{id} -> {status}");
             print!("{note}");
         }
-        Command::Start { id } => start(&mut store, id)?,
+        Command::Start { id } => start(store, id)?,
         Command::Link { src, kind, dst } => {
             store.link(src, kind, dst)?;
             println!("#{src} {kind} #{dst}");
@@ -1284,11 +1336,11 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Command::Md { command } => {
-            let root = git::info(&cwd).map_or_else(|| cwd.clone(), |g| g.toplevel);
+            let root = git::info(cwd).map_or_else(|| cwd.to_path_buf(), |g| g.toplevel);
             let archive = store.md_archive_dir()?;
             match command {
                 MdCommand::Scan { apply, exclude } => {
-                    admin::md_scan(&mut store, &root, &archive, &exclude, apply)?;
+                    admin::md_scan(store, &root, &archive, &exclude, apply)?;
                 }
                 MdCommand::Ls => {
                     print!("{}", mdarchive::inventory_text(&store.md_files(None)?));
@@ -1329,7 +1381,7 @@ fn run(cli: Cli) -> Result<()> {
                 let triggers = rule_triggers(&when, &when_cmd);
                 let id = store.create_rule_with(&scope, &text, always, &triggers)?;
                 println!("created rule R{id}");
-                shell_hook_note(&cwd, &triggers);
+                shell_hook_note(cwd, &triggers);
             }
             RuleCommand::When {
                 id,
@@ -1344,7 +1396,7 @@ fn run(cli: Cli) -> Result<()> {
                     let list: Vec<String> = triggers.iter().map(ToString::to_string).collect();
                     println!("R{id} comes with: {}", list.join(", "));
                 }
-                shell_hook_note(&cwd, &triggers);
+                shell_hook_note(cwd, &triggers);
             }
             RuleCommand::Ls { all } => print!("{}", render::rule_list(&store.list_rules(all)?)),
             RuleCommand::Off { id } => {
@@ -1425,19 +1477,19 @@ fn run(cli: Cli) -> Result<()> {
             let alt = file.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
             println!("in the body: ![{alt}]({name})");
         }
-        Command::Verify { fix, quick } => admin::verify(&mut store, &cwd, fix, quick)?,
+        Command::Verify { fix, quick } => admin::verify(store, cwd, fix, quick)?,
         Command::Branch { command } => match command {
-            BranchCommand::Ls => admin::branches(&store, &cwd)?,
+            BranchCommand::Ls => admin::branches(store, cwd)?,
             BranchCommand::Merged { name } => {
                 store.merge_branch(&name)?;
                 println!("{name}: merged; its writes are definitive");
             }
-            BranchCommand::Discard { name, yes } => admin::discard(&mut store, &name, yes)?,
-            BranchCommand::Base { name } => admin::base(&mut store, &cwd, name.as_deref())?,
+            BranchCommand::Discard { name, yes } => admin::discard(store, &name, yes)?,
+            BranchCommand::Base { name } => admin::base(store, cwd, name.as_deref())?,
         },
-        Command::Backup { list, keep } => admin::backup(&store, list, keep)?,
+        Command::Backup { list, keep } => admin::backup(store, list, keep)?,
         Command::Export { out } => {
-            let text = nomd_core::export::export(&store)?;
+            let text = nomd_core::export::export(store)?;
             match out {
                 Some(path) => {
                     std::fs::write(&path, text)
@@ -1447,8 +1499,8 @@ fn run(cli: Cli) -> Result<()> {
                 None => print!("{text}"),
             }
         }
-        Command::Stats { limit, baseline } => admin::stats(&store, limit, &baseline)?,
-        Command::ImportMd { paths, apply } => admin::import_md(&mut store, &paths, apply)?,
+        Command::Stats { limit, baseline } => admin::stats(store, limit, &baseline)?,
+        Command::ImportMd { paths, apply } => admin::import_md(store, &paths, apply)?,
         Command::Handoff {
             summary: Some(summary),
             next: Some(next),
