@@ -130,7 +130,7 @@ fn main_worktree_root(common: &Path) -> Option<&Path> {
 /// `path` with its `.` and `..` resolved as text, without the file system:
 /// a worktree's `commondir` says `../..`, and only the name of the common
 /// dir it leads to says whether that is a main worktree's `.git`.
-fn lexical(path: &Path) -> PathBuf {
+pub(crate) fn lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in path.components() {
         match c {

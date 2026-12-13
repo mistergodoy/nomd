@@ -411,11 +411,13 @@ enum Command {
     /// anything else → one note per section.
     ///
     /// Checkboxes become tasks in any file. Everything gets the `imported`
-    /// topic and a reference to its file; importing again does not
-    /// duplicate (same kind and title, same rule text), and closes what the
-    /// file checks and an earlier import left open. In a directory only
-    /// its own *.md files are read, without README, CHANGELOG, LICENSE and
-    /// CONTRIBUTING. The markdown files are never changed.
+    /// topic and a reference to its file, by its path from the root of the
+    /// repository wherever the command runs; importing again does not
+    /// duplicate (same kind and title, same rule text, a handoff from the
+    /// same file), and closes what the file checks and an earlier import
+    /// left open. In a directory only its own *.md files are read, without
+    /// README, CHANGELOG, LICENSE and CONTRIBUTING. The markdown files are
+    /// never changed.
     ImportMd {
         /// Markdown files, or directories (their *.md files).
         #[arg(required = true)]
@@ -1525,7 +1527,7 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
             }
         }
         Command::Stats { limit, baseline } => admin::stats(store, limit, &baseline)?,
-        Command::ImportMd { paths, apply } => admin::import_md(store, &paths, apply)?,
+        Command::ImportMd { paths, apply } => admin::import_md(store, cwd, &paths, apply)?,
         Command::Handoff {
             summary: Some(summary),
             next: Some(next),

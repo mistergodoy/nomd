@@ -16,9 +16,10 @@
 //! marker, is one text: one rule, or the title of one item. What a task
 //! has indented under it after a blank line (paragraphs, a code block) is
 //! its body. Every imported item is tagged `imported` and references its
-//! file. A section heading the file repeats (`## Context` in each ADR) is
-//! titled with the level-1 heading it falls under (`ADR-002: Use FTS5 >
-//! Context`).
+//! file by its path from the root of the worktree, however the command
+//! named it ([`source_path`]). A section heading the file repeats
+//! (`## Context` in each ADR) is titled with the level-1 heading it falls
+//! under (`ADR-002: Use FTS5 > Context`).
 //!
 //! Importing twice adds nothing new: titles (and rule texts) already in
 //! the database are skipped. Each item there stands for one entry, so a
@@ -42,6 +43,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::path::Path;
 
 use rusqlite::OptionalExtension;
 
@@ -143,17 +145,58 @@ pub(crate) fn strip_bom(text: &str) -> &str {
 
 /// The file name of `source`, a path as the import was given it.
 fn name(source: &str) -> &str {
-    let path = std::path::Path::new(source);
+    let path = Path::new(source);
     path.file_name().and_then(|n| n.to_str()).unwrap_or(source)
 }
 
 /// The file name of `source` without its extension, as the stem [`parse`]
 /// is given.
 fn stem(source: &str) -> &str {
-    let path = std::path::Path::new(source);
+    let path = Path::new(source);
     path.file_stem()
         .and_then(|n| n.to_str())
         .unwrap_or_else(|| name(source))
+}
+
+/// How an import records `file`, a path as the command line gave it
+/// (relative to `cwd`, or absolute): from `root`, the root of the
+/// worktree, with forward slashes, as git names it and as the other file
+/// references are (#352). It is the reference of every item the file
+/// gives and the key that keeps its handoff from coming in twice, so
+/// `docs/HANDOFF.md`, `./docs/HANDOFF.md`, `HANDOFF.md` from inside
+/// `docs`, its absolute path and, on Windows, `docs\HANDOFF.md` or the
+/// drive letter in the other case all record one `docs/HANDOFF.md`.
+///
+/// Read through the file system: `..`, a short 8.3 name and a case
+/// Windows ignores come out as the disk has them. A link keeps its own
+/// name, not that of what it points to. A file outside `root` keeps its
+/// absolute path.
+pub fn source_path(root: &Path, cwd: &Path, file: &Path) -> String {
+    let given = cwd.join(file);
+    let canonical = |p: &Path| std::fs::canonicalize(p).ok();
+    let is_link = std::fs::symlink_metadata(&given).is_ok_and(|m| m.file_type().is_symlink());
+    let resolved = if is_link {
+        given
+            .parent()
+            .and_then(canonical)
+            .zip(given.file_name())
+            .map(|(dir, name)| dir.join(name))
+    } else {
+        canonical(&given)
+    };
+    let lexical = crate::location::lexical(&given);
+    let inside = resolved
+        .as_deref()
+        .zip(canonical(root))
+        .and_then(|(f, r)| f.strip_prefix(r).ok())
+        .or_else(|| lexical.strip_prefix(root).ok());
+    let path = inside.unwrap_or_else(|| resolved.as_deref().unwrap_or(&lexical));
+    let text = path.to_string_lossy().replace('\\', "/");
+    // `canonicalize` gives `\\?\C:\...` on Windows: the drive is enough.
+    match text.strip_prefix("//?/") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.to_owned(),
+        _ => text,
+    }
 }
 
 fn heading(line: &str) -> Option<(usize, &str)> {
@@ -1417,5 +1460,77 @@ mod tests {
         let (t, b) = title_and_body(&long);
         assert!(t.chars().count() <= TITLE_MAX && t.ends_with('…'));
         assert_eq!(b.as_deref(), Some(long.trim()));
+    }
+
+    /// #352: one file, however the command names it and from wherever it
+    /// runs, is recorded as one path from the root of the worktree.
+    #[test]
+    fn a_source_is_its_path_from_the_root_however_given() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let docs = root.join("docs");
+        std::fs::create_dir(&docs).unwrap();
+        let file = docs.join("HANDOFF.md");
+        std::fs::write(&file, "Fiz o lexer.\n").unwrap();
+        let absolute = file.to_string_lossy().into_owned();
+        // As git prints the root: forward slashes, even on Windows.
+        let git_root = root.to_string_lossy().replace('\\', "/");
+        let mut given = vec![
+            (root, "docs/HANDOFF.md".to_owned()),
+            (root, "./docs/HANDOFF.md".to_owned()),
+            (root, "docs/../docs/HANDOFF.md".to_owned()),
+            (root, absolute.clone()),
+            (docs.as_path(), "HANDOFF.md".to_owned()),
+            (docs.as_path(), "./HANDOFF.md".to_owned()),
+            (docs.as_path(), "../docs/HANDOFF.md".to_owned()),
+            (docs.as_path(), absolute.clone()),
+        ];
+        if cfg!(windows) {
+            let swapped: String = absolute
+                .chars()
+                .take(1)
+                .map(|c| {
+                    if c.is_ascii_uppercase() {
+                        c.to_ascii_lowercase()
+                    } else {
+                        c.to_ascii_uppercase()
+                    }
+                })
+                .chain(absolute.chars().skip(1))
+                .collect();
+            given.extend([
+                (root, "docs\\HANDOFF.md".to_owned()),
+                (root, ".\\docs\\HANDOFF.md".to_owned()),
+                (root, "docs/handoff.md".to_owned()),
+                (root, swapped.clone()),
+                (root, absolute.replace('\\', "/")),
+                (docs.as_path(), "..\\docs\\HANDOFF.md".to_owned()),
+                (docs.as_path(), swapped),
+            ]);
+        }
+        for (cwd, path) in &given {
+            for r in [root, Path::new(&git_root)] {
+                assert_eq!(
+                    source_path(r, cwd, Path::new(path)),
+                    "docs/HANDOFF.md",
+                    "{path:?} from {cwd:?}, root {r:?}"
+                );
+            }
+        }
+
+        // Outside the root: its absolute path, with forward slashes.
+        let other = tempfile::tempdir().unwrap();
+        let elsewhere = other.path().join("notes.md");
+        std::fs::write(&elsewhere, "x").unwrap();
+        let s = source_path(root, &docs, &elsewhere);
+        assert!(
+            Path::new(&s).is_absolute()
+                && Path::new(&s).is_file()
+                && s.ends_with("/notes.md")
+                && !s.contains('\\')
+                && !s.starts_with("//?/"),
+            "{s}"
+        );
+        assert_eq!(source_path(root, other.path(), Path::new("notes.md")), s);
     }
 }

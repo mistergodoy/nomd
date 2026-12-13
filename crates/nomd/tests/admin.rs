@@ -174,6 +174,72 @@ fn import_markdown_files() {
     assert!(docs.join("TODO.md").is_file(), "files are kept");
 }
 
+/// #352: a file is recorded by its path from the root of the repository,
+/// however the command names it and from wherever it runs. Imported again
+/// from inside its folder, by `.` or by its absolute path, its handoff
+/// does not come in a second time; a task it gives then references
+/// `docs/TODO.md`, which verify finds in the worktree.
+#[test]
+fn import_md_records_a_file_by_its_path_from_the_root() {
+    let tmp = repo();
+    let d = tmp.path();
+    let docs = d.join("docs");
+    std::fs::create_dir(&docs).unwrap();
+    std::fs::write(
+        docs.join("HANDOFF.md"),
+        "Fiz o lexer.\n\n## Próximo passo\n\nTerminar o parser.\n",
+    )
+    .unwrap();
+    std::fs::write(docs.join("TODO.md"), "- [ ] Parser\n").unwrap();
+
+    let applied = ok(d, &["import-md", "./docs", "--apply"]);
+    assert!(
+        applied.contains("docs/HANDOFF.md (Handoff)") && applied.contains("1 handoff(s)"),
+        "{applied}"
+    );
+    assert!(!applied.contains("./docs"), "{applied}");
+
+    let absolute = docs.join("HANDOFF.md").to_string_lossy().into_owned();
+    let mut again = vec![
+        ok(&docs, &["import-md", ".", "--apply"]),
+        ok(&docs, &["import-md", "HANDOFF.md", "--apply"]),
+        ok(d, &["import-md", &absolute, "--apply"]),
+    ];
+    if cfg!(windows) {
+        let lower = absolute[..1].to_ascii_lowercase() + &absolute[1..];
+        let upper = absolute[..1].to_ascii_uppercase() + &absolute[1..];
+        again.push(ok(d, &["import-md", "docs\\HANDOFF.md", "--apply"]));
+        again.push(ok(&docs, &["import-md", &lower, "--apply"]));
+        again.push(ok(&docs, &["import-md", &upper, "--apply"]));
+    }
+    for out in &again {
+        assert!(
+            out.contains("docs/HANDOFF.md (Handoff)")
+                && out.contains("0 handoff(s); 1 already there"),
+            "{out}"
+        );
+    }
+    let h = ok(d, &["handoff"]);
+    assert_eq!(h.matches("Fiz o lexer").count(), 1, "one handoff: {h}");
+
+    std::fs::write(docs.join("TODO.md"), "- [ ] Parser\n- [ ] Lexer\n").unwrap();
+    let applied = ok(&docs, &["import-md", "TODO.md", "--apply"]);
+    assert!(
+        applied.contains("docs/TODO.md (List(Task))") && applied.contains("1 item(s)"),
+        "{applied}"
+    );
+    let lexer = ok(d, &["ls"])
+        .lines()
+        .find(|l| l.contains("Lexer"))
+        .and_then(|l| l.split_whitespace().next())
+        .map(|id| id.trim_start_matches('#').to_owned())
+        .unwrap();
+    let show = ok(d, &["show", &lexer]);
+    assert!(show.contains("file: docs/TODO.md"), "{show}");
+    let verify = ok(d, &["verify"]);
+    assert!(!verify.contains("no longer in the worktree"), "{verify}");
+}
+
 /// #279: a progress.md too long for the start of a session does not stop
 /// the import: it is kept as a note, named, with no session left behind,
 /// and the next file is read. Importing again adds nothing.

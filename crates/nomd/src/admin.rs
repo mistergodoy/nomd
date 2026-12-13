@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Local};
 use nomd_core::branch::{DiscardPlan, Verdict};
-use nomd_core::import::{classify, describe, parse};
+use nomd_core::import::{classify, describe, parse, source_path};
 use nomd_core::verify::{Severity, VerifyOptions};
 use nomd_core::{Store, db, git, render};
 
@@ -330,7 +330,10 @@ pub fn md_scan(
     Ok(())
 }
 
-pub fn import_md(store: &mut Store, paths: &[PathBuf], apply: bool) -> Result<()> {
+/// `nomd import-md`. Each file is recorded by its path from the root of
+/// the worktree, however it was given (#352).
+pub fn import_md(store: &mut Store, cwd: &Path, paths: &[PathBuf], apply: bool) -> Result<()> {
+    let root = git::info(cwd).map_or_else(|| cwd.to_path_buf(), |g| g.toplevel);
     let files = md_files(paths)?;
     if files.is_empty() {
         println!("(no markdown files)");
@@ -344,11 +347,12 @@ pub fn import_md(store: &mut Store, paths: &[PathBuf], apply: bool) -> Result<()
         if let Some(why) = lost {
             bail!("{}: {why}; save it as UTF-8", file.display());
         }
-        let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        let stem = file.file_stem().and_then(|n| n.to_str()).unwrap_or(name);
+        let source = source_path(&root, cwd, &file);
+        let path = Path::new(&source);
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let stem = path.file_stem().and_then(|n| n.to_str()).unwrap_or(name);
         let class = classify(name);
         let entries = parse(class, stem, &text);
-        let source = file.display().to_string().replace('\\', "/");
         println!("{source} ({class:?}): {} entr(ies)", entries.len());
         print!("{}", describe(&entries));
         if apply {
