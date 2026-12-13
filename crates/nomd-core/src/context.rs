@@ -823,17 +823,21 @@ impl<'a> Builder<'a> {
             .as_ref()
             .map(|s| format!("## {s}\n"))
             .unwrap_or_default();
-        let cost = self.counter.tokens(&header) + self.counter.tokens(text);
-        let chars = utf16_len(&header) + utf16_len(text) + usize::from(!text.ends_with('\n'));
+        // Costed as it goes out, with the line break it may get: what
+        // `emit` records, so `used` is the sum of the records' tokens and
+        // the whole text, which never costs more than its pieces, fits the
+        // budget (#307).
+        let mut text = text.to_owned();
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        let cost = self.counter.tokens(&header) + self.counter.tokens(&text);
+        let chars = utf16_len(&header) + utf16_len(&text);
         if self.used + cost > self.budget || self.chars + chars > self.chars_max {
             return false;
         }
         if self.section.take().is_some() {
             self.emit(header, None, Some("heading"), None, String::new(), false);
-        }
-        let mut text = text.to_owned();
-        if !text.ends_with('\n') {
-            text.push('\n');
         }
         self.emit(
             text,
@@ -1174,7 +1178,7 @@ pub const COMMAND_BUDGET: usize = 600;
 pub(crate) fn command_cost(r: &Rule, counter: &dyn TokenCounter) -> usize {
     counter.tokens(&format!("{COMMAND_PREAMBLE}\n"))
         + counter.tokens("## rules\n")
-        + counter.tokens(&render::rule_line(r))
+        + counter.tokens(&format!("{}\n", render::rule_line(r)))
 }
 
 /// A rule's line where it is only named (#251): the index of what did not
@@ -2936,6 +2940,33 @@ mod tests {
     fn char_ratio() {
         assert_eq!(CharRatio(3.0).tokens("abcd"), 2);
         assert_eq!(CharRatio(3.0).tokens("ção"), 1);
+    }
+
+    /// The line break `add` puts at the end of an entry counts against the
+    /// budget (#307): two entries of 11 characters cost 5 tokens each as
+    /// written, but go out as 12 characters, 6 tokens each, so only one
+    /// fits a budget of 10.
+    #[test]
+    fn the_added_line_break_counts() {
+        let s = Store::open_in_memory(crate::Actor {
+            session_id: None,
+            agent: None,
+            branch: Some("main".into()),
+            worktree: None,
+        })
+        .unwrap();
+        let counter = CharRatio(2.2);
+        let mut b = Builder::new(&s, &counter, "prompt", 10, 0, "").unwrap();
+        assert!(b.push_text("abcdefghijk", "note"));
+        assert!(!b.push_text("lmnopqrstuv", "note"));
+        assert_eq!(b.used, b.records.iter().map(|r| r.tokens).sum::<usize>());
+        // Under a section too: 6 + 3 for "## x\n" + 2 for "ab\n" (1 as
+        // written) is past 10.
+        b.section("x");
+        assert!(!b.push_text("ab", "note"));
+        let c = b.finish(false).unwrap();
+        assert_eq!(c.text, "abcdefghijk\n");
+        assert!(c.tokens <= 10, "{c:?}");
     }
 
     #[test]
