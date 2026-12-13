@@ -148,6 +148,28 @@ fn names_are_slugs_and_kinds_or_statuses_are_reserved() {
     assert!(refused(create(&mut s, topic("ui", "curta"))).contains("description"));
 }
 
+/// #366: `todo` is a name (the product's list), not a stopword; a name of
+/// stopwords only is still refused.
+#[test]
+fn todo_is_a_name() {
+    let mut s = store();
+    let t = topic(
+        "todo",
+        "A lista do que dá para fazer agora, com o foco e os bloqueados",
+    );
+    assert_eq!(create(&mut s, t).unwrap(), "todo");
+    let m = refused(create(
+        &mut s,
+        topic("TODO", "Algo bem diferente de tudo o que existe aqui"),
+    ));
+    assert!(m.contains("same name"), "{m}");
+    let m = refused(create(
+        &mut s,
+        topic("de-o", "Qualquer coisa que se queira marcar"),
+    ));
+    assert!(m.contains("no meaningful word"), "{m}");
+}
+
 #[test]
 fn the_same_name_is_refused_even_with_a_reason() {
     let mut s = seeded();

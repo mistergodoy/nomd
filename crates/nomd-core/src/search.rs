@@ -30,7 +30,8 @@ pub const SEARCH_VERSION: i64 = 4;
 static STEMMER: LazyLock<Stemmer> = LazyLock::new(|| Stemmer::create(Algorithm::Portuguese));
 
 /// Words ignored in queries (still indexed, so phrases keep working).
-/// Already lowercase and without accents.
+/// Already lowercase and without accents. "todo" is not one: see
+/// [`PROSE_STOPWORDS`].
 #[rustfmt::skip]
 const STOPWORDS: &[&str] = &[
     // Portuguese
@@ -41,13 +42,23 @@ const STOPWORDS: &[&str] = &[
     "isto", "esse", "essa", "este", "esta", "aquele", "aquela", "ele", "ela", "eles", "elas", "eu",
     "voce", "seu", "sua", "seus", "suas", "meu", "minha", "ser", "ter", "foi", "ha", "tem", "sao",
     "estao", "vai", "vou", "deve", "pode", "so", "tambem", "ainda", "entao", "la", "aqui", "cada",
-    "todo", "toda", "todos", "todas", "qual", "quais", "me", "te", "lhe",
+    "toda", "todos", "todas", "qual", "quais", "me", "te", "lhe",
     // English
     "the", "an", "and", "or", "of", "to", "in", "on", "at", "for", "with", "by", "from", "is",
     "are", "was", "were", "be", "been", "it", "its", "this", "that", "these", "those", "not",
     "but", "if", "then", "do", "does", "did", "can", "will", "should", "would", "has", "have",
     "had", "i", "we", "you", "they", "he", "she",
 ];
+
+/// Stopwords of prose only (#366): [`terms`] and [`name_terms`] drop them
+/// from a message, an item's text or a topic's description; a search
+/// ([`fts_query`]) and a name ([`name_words`]) keep them. "todo", searched
+/// for or a topic's name, is the product's list (`nomd todo`) or the marker
+/// in code. In prose its stem is also that of toda, todos and todas (the
+/// Portuguese "every", "whole"), which half the items have: as a term of
+/// the message, even written TODO, it only brought items about none of it,
+/// past the two matched terms the text score asks for.
+const PROSE_STOPWORDS: &[&str] = &["todo"];
 
 /// Lowercase, without accents.
 pub(crate) fn fold(word: &str) -> String {
@@ -62,6 +73,12 @@ fn words(text: &str) -> impl Iterator<Item = String> + '_ {
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .map(fold)
+}
+
+/// Whether prose leaves out a folded word: [`STOPWORDS`] and
+/// [`PROSE_STOPWORDS`].
+fn prose_stopword(w: &str) -> bool {
+    STOPWORDS.contains(&w) || PROSE_STOPWORDS.contains(&w)
 }
 
 fn is_consonant(c: char) -> bool {
@@ -198,12 +215,22 @@ pub fn fts_query(input: &str) -> Option<String> {
 }
 
 /// Distinct search terms of free text (a prompt): stems without stopwords,
-/// in order of appearance, at most `max`. No query syntax: quotes and `*`
-/// are plain characters here.
+/// those of prose included (`todo`, #366), in order of appearance, at most
+/// `max`. No query syntax: quotes and `*` are plain characters here.
 pub fn terms(text: &str, max: usize) -> Vec<String> {
+    collect_terms(text, max, prose_stopword)
+}
+
+/// Terms of a name, a topic's or an alias's: as [`terms`], with the
+/// [`PROSE_STOPWORDS`] kept (#366): a topic `todo` is about the list.
+pub(crate) fn name_words(name: &str, max: usize) -> Vec<String> {
+    collect_terms(name, max, |w| STOPWORDS.contains(&w))
+}
+
+fn collect_terms(text: &str, max: usize, stopword: impl Fn(&str) -> bool) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for w in words(text) {
-        if STOPWORDS.contains(&w.as_str()) {
+        if stopword(&w) {
             continue;
         }
         let s = stem(&w);
@@ -231,7 +258,7 @@ pub fn name_terms(text: &str) -> Vec<String> {
             continue;
         }
         let folded = fold(w);
-        if STOPWORDS.contains(&folded.as_str()) {
+        if prose_stopword(&folded) {
             continue;
         }
         let s = stem(&folded);
@@ -329,6 +356,28 @@ mod tests {
         let n =
             name_terms("SQLite + FTS5 embutido, não PostgreSQL nem Dolt; Banco WAL OR x86 2025");
         assert_eq!(n, terms("sqlite fts5 postgresql wal x86", 10));
+    }
+
+    /// #366: "todo" is a word of a search and of a name; prose leaves it
+    /// out, written TODO too (its stem is that of todos).
+    #[test]
+    fn todo_is_a_stopword_of_prose_only() {
+        let todo = stem("todo");
+        assert_eq!(fts_query("todo"), Some(format!("\"{todo}\"")));
+        assert_eq!(fts_query("TODO"), Some(format!("\"{todo}\"")));
+        assert_eq!(
+            fts_query("TODO foco"),
+            Some(format!("\"{todo}\" OR \"{}\"", stem("foco")))
+        );
+        assert_eq!(name_words("todo", 16), [todo]);
+        assert_eq!(
+            terms("a lista TODO, o código todo, Todo dia", 10),
+            terms("lista código dia", 10)
+        );
+        assert!(name_terms("Lista TODO do foco").is_empty());
+        // The other forms stay stopwords everywhere.
+        assert_eq!(fts_query("todos todas toda"), None);
+        assert!(name_words("todos", 16).is_empty());
     }
 
     #[test]

@@ -65,6 +65,21 @@ fn stopwords_do_not_match_everything() {
     assert_eq!(ids(&s, "testes de integração"), vec![id[1]]);
 }
 
+/// #366: `todo` is searched for, in any case, alone or beside other
+/// words; it shares its stem with todos, so that item comes too, below.
+#[test]
+fn todo_is_searched_for() {
+    let (s, id) = store_with(&[
+        ("Lista TODO esconde os bloqueados", None),
+        ("Foco da worktree", None),
+        ("Revisar o parser", Some("Rodar todos os testes antes")),
+    ]);
+    assert_eq!(ids(&s, "todo"), vec![id[0], id[2]]);
+    assert_eq!(ids(&s, "TODO"), vec![id[0], id[2]]);
+    let got = ids(&s, "TODO foco");
+    assert!(got.contains(&id[0]) && got.contains(&id[1]), "{got:?}");
+}
+
 #[test]
 fn prefix_search() {
     let (s, id) = store_with(&[

@@ -30,7 +30,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 
-use crate::search::terms;
+use crate::search::{name_words, terms};
 use crate::store::Writer;
 use crate::{Error, Result, Status, Store};
 
@@ -264,13 +264,14 @@ fn check_slug(s: &str, what: &str, raw: &str) -> Result<()> {
     Ok(())
 }
 
-/// Normalized words of a name (search stems, stopwords dropped). Numbers
-/// stay, without leading zeros: the search drops one-character terms, and
-/// fase-6 and fase-7 are not the same name.
+/// Normalized words of a name (search stems, stopwords dropped; not the
+/// prose-only ones, so `todo` is a name, #366). Numbers stay, without
+/// leading zeros: the search drops one-character terms, and fase-6 and
+/// fase-7 are not the same name.
 fn key(slug: &str) -> Vec<String> {
     let is_number = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
     let words: Vec<&str> = slug.split('-').filter(|p| !is_number(p)).collect();
-    let mut k = terms(&words.join(" "), 16);
+    let mut k = name_words(&words.join(" "), 16);
     for part in slug.split('-').filter(|p| is_number(p)) {
         let n = part.trim_start_matches('0');
         let n = if n.is_empty() { "0" } else { n };
