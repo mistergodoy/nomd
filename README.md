@@ -277,7 +277,9 @@ nomd context --prompt "fix the upload retry" # shows what the judge kept and dro
   the project topic the item is mainly about: an item with no topic, or
   whose main topic (from 0.8) is not among its tags, gets a note with the
   tag to add, since work on a subject finds items by topic.
-  `NOMD_KIND_JUDGE=claude` uses Haiku, `NOMD_KIND_JUDGE=off` turns it off;
+  `NOMD_KIND_JUDGE=claude` uses Haiku, whose notes name it and show no
+  probability (it answers yes or no, so each reading other than the
+  agent's is a note); `NOMD_KIND_JUDGE=off` turns it off;
   if Jev fails or takes over 10 seconds, the item is created all the same.
 - **Nothing recorded twice**: before an item is created, the live items of
   its kind closest in words (up to 5) go to Jev with it. When Jev reads it

@@ -1863,6 +1863,83 @@ fn a_claude_that_fails_before_reading_a_long_prompt_says_why() {
     assert!(!stdout.contains("writing the prompt"), "{stdout}");
 }
 
+/// #387: with NOMD_KIND_JUDGE=claude the notes of `nomd add` name the
+/// model that read the item (Haiku, or the one NOMD_KIND_JUDGE_MODEL
+/// gives) and show no probability, instead of `Jev reads #1 as a bug
+/// (1.00)`: Jev did not read it, and Claude gives no probability.
+#[test]
+fn the_kind_judge_notes_name_the_claude_model_that_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    let cwd = d.to_str().unwrap();
+    ok(d, &db, &["init"]);
+    let answer = json!({
+        "kind": "bug", "also_task": false, "also_debt": false,
+        "also_decision": true, "topic": "rede",
+    });
+    let fake = fake_claude_answering(d, &answer.to_string());
+    let fake = fake.to_str().unwrap();
+    let run = |args: &[&str], env: &[(&str, &str)]| -> String {
+        let base = [
+            ("NOMD_JUDGE_CMD", fake),
+            // The user's own ~/.claude settings stay out.
+            ("USERPROFILE", cwd),
+            ("HOME", cwd),
+        ];
+        let out = nomd_env(d, &db, args, "", None, &[&base[..], env].concat());
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "nomd {args:?}: {err}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    run(
+        &[
+            "topic",
+            "add",
+            "rede",
+            "Networking: uploads, retries, HTTP errors and timeouts.",
+            "--seen",
+            "1",
+        ],
+        &[("NOMD_JUDGE", "off")],
+    );
+
+    let claude = [("NOMD_KIND_JUDGE", "claude")];
+    let out = run(&["add", "Upload fails on 503", "--kind", "note"], &claude);
+    assert!(
+        out.starts_with(
+            "created #1\nnote: Haiku reads #1 as a bug, not a note: a defect: something that \
+             exists and behaves wrongly or breaks, to be fixed. If you agree, change it: nomd \
+             update 1 --kind bug.\n"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("note: Haiku reads #1 as also holding a decision: a choice"),
+        "{out}"
+    );
+    assert!(
+        out.contains("finds items by topic; Haiku reads it as about rede. Tag it: nomd tag 1"),
+        "{out}"
+    );
+    assert!(!out.contains("Jev") && !out.contains("1.00"), "{out}");
+
+    // Another model, named as given.
+    let out = run(
+        &["add", "Retry the upload on 503", "--kind", "task"],
+        &[
+            ("NOMD_KIND_JUDGE", "haiku"),
+            ("NOMD_KIND_JUDGE_MODEL", "claude-sonnet-4-5"),
+        ],
+    );
+    assert!(
+        out.starts_with("created #2\nnote: claude-sonnet-4-5 reads #2 as a bug, not a task"),
+        "{out}"
+    );
+    let args = std::fs::read_to_string(d.join("args.txt")).unwrap();
+    assert!(args.contains("--model claude-sonnet-4-5"), "{args}");
+}
+
 /// #386: on Windows a broken `claude.cmd` says why in the OEM code page
 /// (`ã` is 0xC6 in CP850). The topic judge's note carries that reason, read
 /// with losses, instead of `claude exited with exit code: 1: ` and

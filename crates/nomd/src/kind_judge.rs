@@ -33,7 +33,11 @@
 //!   `choice` over the topics with their descriptions.
 //!   Without the key, no judge and no note;
 //! - `claude` or `haiku`: the Claude Code CLI, isolated as the topic judge
-//!   (`judge.rs`), model `haiku`;
+//!   (`judge.rs`), model `haiku`. It answers yes or no, with no
+//!   probability: its notes name the model that read (Haiku) and show no
+//!   number, and every reading other than the agent's is a note, since the
+//!   thresholds, measured on Jev's probabilities, have nothing to filter
+//!   there (#387);
 //! - `off`: no second opinion.
 //!
 //! `NOMD_KIND_JUDGE_MODEL` changes the model, `NOMD_KIND_JUDGE_URL` the Jev
@@ -126,6 +130,13 @@ pub struct Ask<'a> {
 /// What the judge read.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Opinion {
+    /// Who read the item, as the notes name it (#387): `Jev`, or the
+    /// Claude model ([`claude_name`]).
+    pub by: String,
+    /// Whether the numbers below are the judge's own probabilities (Jev's).
+    /// A judge that answers yes or no (Claude) has 1 for yes and 0 for no,
+    /// and its notes show no number: a certainty no one measured.
+    pub scored: bool,
     pub kind: Kind,
     /// How sure it is of `kind`, 0 to 1.
     pub p: f64,
@@ -135,6 +146,18 @@ pub struct Opinion {
     /// The topic it reads the item as mainly about, and how sure it is;
     /// none when there were no topics to pick from.
     pub topic: Option<(String, f64)>,
+}
+
+impl Opinion {
+    /// How sure the judge is of a reading, as a note shows it: ` (0.82)`,
+    /// or nothing from a judge that gives no probability (#387).
+    fn sure(&self, p: f64) -> String {
+        if self.scored {
+            format!(" ({p:.2})")
+        } else {
+            String::new()
+        }
+    }
 }
 
 pub trait KindJudge {
@@ -252,10 +275,11 @@ pub fn notes(id: i64, kind: Kind, o: &Opinion, tags: &[String], via: Via) -> Str
             }
         } else {
             out.push_str(&format!(
-                "note: Jev reads #{id} as a {} ({:.2}), not a {kind}: {}. If you agree, change \
-                 it: {}.\n",
+                "note: {} reads #{id} as a {}{}, not a {kind}: {}. If you agree, change it: \
+                 {}.\n",
+                o.by,
                 o.kind,
-                o.p,
+                o.sure(o.p),
                 definition(o.kind),
                 via.set_kind(id, o.kind)
             ));
@@ -298,9 +322,11 @@ pub fn notes(id: i64, kind: Kind, o: &Opinion, tags: &[String], via: Via) -> Str
             ),
         };
         out.push_str(&format!(
-            "note: Jev reads #{id} as also holding {name} ({p:.2}): {why}. Write it as its own \
-             item if it is one: search first, and if a {k} already covers the subject, \
-             complement it ({}); if not, {}{what}. Then {}.\n",
+            "note: {} reads #{id} as also holding {name}{}: {why}. Write it as its own item if \
+             it is one: search first, and if a {k} already covers the subject, complement it \
+             ({}); if not, {}{what}. Then {}.\n",
+            o.by,
+            o.sure(*p),
             via.update(),
             via.create(k),
             via.link(id, "related", format!("<that {k}>"))
@@ -321,8 +347,10 @@ fn topic_note(id: i64, o: &Opinion, tags: &[String], via: Via) -> String {
             Via::Cli => "nomd topic ls",
         };
         return format!(
-            "note: #{id} has no topic, and work on its subject finds items by topic; Jev reads \
-             it as about {topic} ({p:.2}). Tag it: {}, or with the topic that fits ({topics}).\n",
+            "note: #{id} has no topic, and work on its subject finds items by topic; {} reads \
+             it as about {topic}{}. Tag it: {}, or with the topic that fits ({topics}).\n",
+            o.by,
+            o.sure(*p),
             via.add_tag(id, topic)
         );
     }
@@ -339,8 +367,10 @@ fn topic_note(id: i64, o: &Opinion, tags: &[String], via: Via) -> String {
         String::new()
     };
     format!(
-        "note: Jev reads #{id} as mainly about {topic} ({p:.2}), not among its topics ({}). If \
-         it is, tag it: {}{room}.\n",
+        "note: {} reads #{id} as mainly about {topic}{}, not among its topics ({}). If it is, \
+         tag it: {}{room}.\n",
+        o.by,
+        o.sure(*p),
         tags.join(", "),
         via.add_tag(id, topic)
     )
@@ -482,6 +512,8 @@ fn jev_parse(answer: &Value) -> Result<Opinion, String> {
         (name.to_owned(), p)
     });
     Ok(Opinion {
+        by: "Jev".to_owned(),
+        scored: true,
         kind,
         p,
         inside,
@@ -502,7 +534,21 @@ impl KindJudge for Claude {
             &claude_prompt(ask),
             CLAUDE_TIMEOUT,
         )?;
-        claude_parse(&out)
+        claude_parse(&out, &self.model)
+    }
+}
+
+/// How the notes name the Claude model that read the item (#387): an
+/// alias capitalized (`haiku` is Haiku), a full model id as given.
+fn claude_name(model: &str) -> String {
+    let model = model.trim();
+    let mut chars = model.chars();
+    match chars.next() {
+        None => "Claude".to_owned(),
+        Some(first) if model.bytes().all(|b| b.is_ascii_lowercase()) => {
+            format!("{}{}", first.to_ascii_uppercase(), chars.as_str())
+        }
+        Some(_) => model.to_owned(),
     }
 }
 
@@ -541,14 +587,16 @@ fn claude_prompt(ask: &Ask<'_>) -> String {
     )
 }
 
-fn claude_parse(stdout: &str) -> Result<Opinion, String> {
+/// The answer of Claude `model` (it names the notes).
+fn claude_parse(stdout: &str, model: &str) -> Result<Opinion, String> {
     let answer = answer_json(stdout)?;
     let choice = answer["kind"].as_str().ok_or("the answer has no kind")?;
     let kind: Kind = choice
         .trim()
         .parse()
         .map_err(|_| format!("the judge chose an unknown kind {choice:?}"))?;
-    // Claude gives no probability: its answer counts whole.
+    // Claude gives no probability: its answer counts whole, and the notes
+    // show no number.
     let inside = INSIDE
         .into_iter()
         .filter_map(|k| {
@@ -558,6 +606,8 @@ fn claude_parse(stdout: &str) -> Result<Opinion, String> {
         .collect();
     let topic = answer["topic"].as_str().map(|t| (t.trim().to_owned(), 1.0));
     Ok(Opinion {
+        by: claude_name(model),
+        scored: false,
         kind,
         p: 1.0,
         inside,
@@ -592,6 +642,8 @@ mod tests {
 
     fn opinion(kind: Kind, p: f64, inside: &[(Kind, f64)]) -> Fake {
         Fake(Ok(Opinion {
+            by: "Jev".into(),
+            scored: true,
             kind,
             p,
             inside: inside.to_vec(),
@@ -609,6 +661,8 @@ mod tests {
     fn on_topic(topic: &str, p: f64, tags: &[&str]) -> String {
         let topics = topics();
         let judge = Fake(Ok(Opinion {
+            by: "Jev".into(),
+            scored: true,
             kind: Kind::Task,
             p: 0.9,
             inside: Vec::new(),
@@ -742,6 +796,8 @@ mod tests {
     #[test]
     fn the_cli_is_told_its_own_commands() {
         let o = Opinion {
+            by: "Jev".into(),
+            scored: true,
             kind: Kind::Bug,
             p: 0.9,
             inside: vec![(Kind::Decision, 0.9)],
@@ -867,6 +923,8 @@ mod tests {
         assert_eq!(
             jev_parse(&a).unwrap(),
             Opinion {
+                by: "Jev".into(),
+                scored: true,
                 kind: Kind::Bug,
                 p: 0.82,
                 inside: vec![(Kind::Task, 0.1), (Kind::Decision, 0.3)],
@@ -879,8 +937,10 @@ mod tests {
         let out =
             r#"{"is_error":false,"result":"{\"kind\": \"decision\", \"also_decision\": true}"}"#;
         assert_eq!(
-            claude_parse(out).unwrap(),
+            claude_parse(out, "haiku").unwrap(),
             Opinion {
+                by: "Haiku".into(),
+                scored: false,
                 kind: Kind::Decision,
                 p: 1.0,
                 inside: vec![(Kind::Decision, 1.0)],
@@ -909,6 +969,71 @@ mod tests {
             "{prompt}"
         );
         assert!(prompt.contains("- docs: all about docs"), "{prompt}");
+    }
+
+    /// #387: the notes of a Claude answer name the model that read, and
+    /// show no probability, which it does not give (its 1.0 was a
+    /// certainty no one measured, credited to Jev).
+    #[test]
+    fn notes_name_the_judge_that_read_and_only_its_own_numbers() {
+        let out = json!({"is_error": false, "result": serde_json::to_string(&json!({
+            "kind": "bug", "also_task": false, "also_debt": false,
+            "also_decision": true, "topic": "storage",
+        })).unwrap()})
+        .to_string();
+        let o = claude_parse(&out, "haiku").unwrap();
+        let n = notes(7, Kind::Note, &o, &[], Via::Mcp);
+        let lines: Vec<&str> = n.lines().collect();
+        assert_eq!(lines.len(), 3, "{n}");
+        assert!(
+            lines[0].starts_with("note: Haiku reads #7 as a bug, not a note: a defect"),
+            "{n}"
+        );
+        assert!(
+            lines[1].starts_with("note: Haiku reads #7 as also holding a decision: a choice"),
+            "{n}"
+        );
+        assert!(
+            lines[2].contains("finds items by topic; Haiku reads it as about storage. Tag it:"),
+            "{n}"
+        );
+        assert!(!n.contains("Jev") && !n.contains("1.00"), "{n}");
+        let n = notes(7, Kind::Bug, &o, &["net".to_owned()], Via::Cli);
+        assert!(
+            n.contains("note: Haiku reads #7 as mainly about storage, not among its topics (net)."),
+            "{n}"
+        );
+        // Another model is named as NOMD_KIND_JUDGE_MODEL gives it.
+        let o = claude_parse(&out, "claude-sonnet-4-5").unwrap();
+        assert!(
+            notes(7, Kind::Note, &o, &[], Via::Mcp)
+                .starts_with("note: claude-sonnet-4-5 reads #7 as a bug, not a note"),
+        );
+        assert_eq!(claude_name("sonnet"), "Sonnet");
+        assert_eq!(claude_name(" opus "), "Opus");
+        assert_eq!(claude_name("sonnet[1m]"), "sonnet[1m]");
+        assert_eq!(claude_name(""), "Claude");
+        // Jev's notes keep its name and its probabilities.
+        let n = notes(
+            7,
+            Kind::Note,
+            &Opinion {
+                by: "Jev".into(),
+                scored: true,
+                ..o
+            },
+            &[],
+            Via::Mcp,
+        );
+        assert!(
+            n.starts_with("note: Jev reads #7 as a bug (1.00), not a note"),
+            "{n}"
+        );
+        assert!(n.contains("also holding a decision (1.00): "), "{n}");
+        assert!(
+            n.contains("Jev reads it as about storage (1.00). Tag it"),
+            "{n}"
+        );
     }
 
     /// A Jev that answers every request: the kind with `kind`, and "yes" to
