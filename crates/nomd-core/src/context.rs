@@ -616,6 +616,9 @@ struct Builder<'a> {
     /// The last event when this context started reading
     /// ([`Store::event_mark`]): a later one is not in its text.
     seen_event: i64,
+    /// The store's ([`Store::set_interrupt`]): once it says the caller
+    /// gave up, nothing is recorded.
+    interrupt: Option<crate::Interrupt>,
     budget: usize,
     used: usize,
     /// The text's length cap, in [`utf16_len`] (the start's, #244; no cap
@@ -686,6 +689,7 @@ impl<'a> Builder<'a> {
             reset_at,
             reset_event,
             seen_event,
+            interrupt: store.interrupt().cloned(),
             budget,
             used: if preamble.is_empty() {
                 0
@@ -996,6 +1000,8 @@ impl<'a> Builder<'a> {
         );
         let tokens = self.counter.tokens(&text);
         if let Some((session, epoch)) = self.session {
+            // Nothing is given once the caller gave up (#314).
+            crate::store::check_interrupt(self.interrupt.as_ref())?;
             let tx = self.conn.unchecked_transaction()?;
             for r in &self.records {
                 insert(
@@ -1102,6 +1108,7 @@ impl Store {
         let Some(id) = self.actor().session_id else {
             return Ok(());
         };
+        self.check_interrupt()?;
         let record = Record {
             target: None,
             piece: Some(piece),

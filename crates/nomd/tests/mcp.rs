@@ -15,6 +15,8 @@ struct Client {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     next_id: i64,
+    /// What came while [`Client::request`] waited for another answer.
+    skipped: Vec<Value>,
 }
 
 impl Client {
@@ -58,6 +60,7 @@ impl Client {
             stdin,
             stdout,
             next_id: 1,
+            skipped: Vec::new(),
         }
     }
 
@@ -82,6 +85,7 @@ impl Client {
             if msg["id"] == json!(id) {
                 return msg;
             }
+            self.skipped.push(msg);
         }
     }
 
@@ -1220,7 +1224,6 @@ fn secrets_are_refused_without_echoing_them() {
 /// A Jev that answers every request with `body`, keeping the body of each
 /// request it got before the answer goes.
 fn serve_recorded(body: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
-    use std::io::Read;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/v1/systemone", listener.local_addr().unwrap());
     let got = Arc::new(Mutex::new(Vec::new()));
@@ -1228,32 +1231,84 @@ fn serve_recorded(body: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let stream = stream.unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut length = 0;
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    length = v.trim().parse().unwrap();
-                }
-                if line == "\r\n" {
-                    break;
-                }
-            }
-            let mut req = vec![0; length];
-            reader.read_exact(&mut req).unwrap();
-            kept.lock()
-                .unwrap()
-                .push(String::from_utf8_lossy(&req).into_owned());
-            let mut stream = stream;
-            let _ = write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
+            kept.lock().unwrap().push(read_request(&stream));
+            answer_request(stream, body);
         }
     });
     (url, got)
+}
+
+/// The body of the HTTP request that came on `stream`.
+fn read_request(stream: &std::net::TcpStream) -> String {
+    use std::io::Read;
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut length = 0;
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            length = v.trim().parse().unwrap();
+        }
+        if line == "\r\n" {
+            break;
+        }
+    }
+    let mut req = vec![0; length];
+    reader.read_exact(&mut req).unwrap();
+    String::from_utf8_lossy(&req).into_owned()
+}
+
+/// Answers the request on `stream` with the JSON `body`.
+fn answer_request(mut stream: std::net::TcpStream, body: &str) {
+    let _ = write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+}
+
+/// A Jev that answers every request with `body` and tells, with its body,
+/// when one arrives. The first is answered only when the test lets it go
+/// (the sender), or after 10 s: a server that read nothing while it waits
+/// fails the test instead of hanging it.
+fn serve_held(
+    body: &'static str,
+) -> (
+    String,
+    std::sync::mpsc::Receiver<String>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1/systemone", listener.local_addr().unwrap());
+    let (arrived, arrivals) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        for (n, stream) in listener.incoming().enumerate() {
+            let stream = stream.unwrap();
+            let _ = arrived.send(read_request(&stream));
+            if n == 0 {
+                let _ = released.recv_timeout(std::time::Duration::from_secs(10));
+            }
+            answer_request(stream, body);
+        }
+    });
+    (url, arrivals, release)
+}
+
+/// The calls of session `sid` in its log once one named `tool` is there
+/// (10 s at most): a call is logged when its work is over.
+fn calls_once_logged(db: &Path, sid: i64, tool: &str) -> Vec<nomd_core::session_log::Call> {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let calls = Store::open(db, Actor::default())
+            .unwrap()
+            .session_calls(sid)
+            .unwrap();
+        if calls.iter().any(|c| c.name == tool) || std::time::Instant::now() > until {
+            return calls;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 /// #245: what create_item refuses never reaches the judge of what is
@@ -1814,4 +1869,174 @@ fn every_call_goes_into_the_sessions_log() {
         .position(|e| matches!(e, Entry::Context(j) if j.target_type == "item"))
         .unwrap();
     assert!(show_call < given, "{log:#?}");
+}
+
+/// Opens `db` with session `cc` started and a client for it, initialized,
+/// with `env` on top (the judges).
+fn client_in_session(db: &Path, cc: &str, env: &[(&str, &str)]) -> (Client, i64) {
+    let sid = Store::open(db, Actor::default())
+        .unwrap()
+        .start_session(Some(cc))
+        .unwrap();
+    let mut c = Client::spawn_with(db, Some(cc), env);
+    c.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "nomd-test", "version": "0"}
+        }),
+    );
+    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    (c, sid)
+}
+
+/// #314: while `create_item` waits on the judge of what is already
+/// recorded, the server answers another call; cancelled meanwhile, it
+/// creates nothing, asks no second opinion and sends no answer, and the
+/// session's log has it as cancelled.
+#[test]
+fn a_create_item_cancelled_while_judged_creates_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    {
+        let mut s = Store::open(&db, Actor::default()).unwrap();
+        let mut n = nomd_core::NewItem::new(
+            nomd_core::Kind::Task,
+            "Deploy the release with the GitHub token",
+        );
+        n.body = Some("Push the release tag to GitHub with the deploy token.".into());
+        s.create_item(n).unwrap();
+    }
+    let (url, arrivals, release) = serve_held(
+        r#"{"answers": {"same": {"type": "choice", "choice": "none",
+            "probabilities": {"none": 0.99}}}}"#,
+    );
+    let (mut c, sid) = client_in_session(
+        &db,
+        "cc-314",
+        &[
+            ("NOMD_KIND_JUDGE", "jev"),
+            ("NOMD_KIND_JUDGE_URL", &url),
+            ("TYPESAFE_API_KEY", "test-key"),
+        ],
+    );
+    let title = "Deploy the release with the GitHub token from CI";
+    c.send(json!({
+        "jsonrpc": "2.0", "id": 900, "method": "tools/call",
+        "params": {"name": "create_item", "arguments": {
+            "title": title,
+            "body": "Push the release tag to GitHub with the deploy token, from CI."
+        }}
+    }));
+    let asked = arrivals
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the judge was not asked");
+    assert!(asked.contains("from CI"), "{asked}");
+    c.send(json!({
+        "jsonrpc": "2.0", "method": "notifications/cancelled",
+        "params": {"requestId": 900, "reason": "the owner pressed Esc"}
+    }));
+    // Answered while the judge still holds the other call.
+    let waited = std::time::Instant::now();
+    let listed = c.ok("list_items", json!({}));
+    assert!(
+        waited.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        waited.elapsed()
+    );
+    assert!(!listed.contains("from CI"), "{listed}");
+    release.send(()).unwrap();
+
+    let calls = calls_once_logged(&db, sid, "create_item");
+    let created = calls.iter().find(|c| c.name == "create_item").unwrap();
+    assert!(
+        created
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("cancelled")),
+        "{calls:?}"
+    );
+    let listed = c.ok("list_items", json!({}));
+    assert!(!listed.contains("from CI"), "{listed}");
+    assert!(
+        !c.skipped.iter().any(|m| m["id"] == json!(900)),
+        "{:?}",
+        c.skipped
+    );
+    c.close();
+    // No second opinion on an item that was not created.
+    assert!(arrivals.try_recv().is_err());
+    let s = Store::open(&db, Actor::default()).unwrap();
+    assert!(s.search("from CI", 10).unwrap().is_empty());
+}
+
+/// #314: a `show` cancelled while its related decisions are judged leaves
+/// the item not given: the next show brings it whole, and them.
+#[test]
+fn a_show_cancelled_while_judged_leaves_the_item_not_given() {
+    use nomd_core::{Kind, NewItem, RefKind};
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    {
+        let mut s = Store::open(&db, Actor::default()).unwrap();
+        let mut bug = NewItem::new(Kind::Bug, "The parser drops the last token");
+        bug.refs = vec![(RefKind::File, "src/parser.rs".into())];
+        s.create_item(bug).unwrap();
+        let mut d = NewItem::new(Kind::Decision, "Errors carry the line and column");
+        d.refs = vec![(RefKind::File, "src/parser.rs".into())];
+        s.create_item(d).unwrap();
+    }
+    let (url, arrivals, release) = serve_held(r#"{"answers": {}}"#);
+    let (mut c, sid) = client_in_session(
+        &db,
+        "cc-314-show",
+        &[
+            ("NOMD_RELEVANCE", "jev"),
+            ("NOMD_RELEVANCE_URL", &url),
+            ("TYPESAFE_API_KEY", "test-key"),
+        ],
+    );
+    c.send(json!({
+        "jsonrpc": "2.0", "id": 900, "method": "tools/call",
+        "params": {"name": "show", "arguments": {"id": 1}}
+    }));
+    arrivals
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the judge was not asked");
+    c.send(json!({
+        "jsonrpc": "2.0", "method": "notifications/cancelled",
+        "params": {"requestId": 900}
+    }));
+    // Read after the cancellation, while the judge holds the show.
+    let waited = std::time::Instant::now();
+    let pong = c.request("ping", json!({}));
+    assert!(pong.get("result").is_some(), "{pong}");
+    assert!(
+        waited.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        waited.elapsed()
+    );
+    release.send(()).unwrap();
+    let calls = calls_once_logged(&db, sid, "show");
+    assert!(
+        calls.iter().any(
+            |c| c.name == "show" && c.error.as_deref().is_some_and(|e| e.contains("cancelled"))
+        ),
+        "{calls:?}"
+    );
+
+    let shown = c.ok("show", json!({"id": 1}));
+    assert!(!shown.contains("unchanged since"), "{shown}");
+    assert!(shown.contains("kind: bug"), "{shown}");
+    assert!(
+        shown.contains("related to #1") && shown.contains("#2"),
+        "{shown}"
+    );
+    assert!(
+        !c.skipped.iter().any(|m| m["id"] == json!(900)),
+        "{:?}",
+        c.skipped
+    );
+    c.close();
 }

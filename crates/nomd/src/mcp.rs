@@ -50,6 +50,22 @@
 //! (#255); the server goes on. The lock the panic left poisoned is taken
 //! back: the unwinding rolled back the transaction the tool had open, and
 //! every call sets the session, subagent and branch again.
+//!
+//! Each call runs on a thread of its own (#314): the tools are blocking
+//! functions, and some wait seconds on a judge (the one of what is already
+//! recorded, the second opinion, the related decisions, the topics). On
+//! the runtime's only thread, the server read nothing meanwhile: neither
+//! another conversation's call nor the client's cancellation of this one.
+//! The store is still one, behind a lock, so the calls take turns on it;
+//! `create_item` asks its judges outside it. A call the client cancelled
+//! (`notifications/cancelled`; rmcp then drops its answer) stops before
+//! its next write: the store is given the call's cancellation
+//! (`Store::set_interrupt`), and refuses from then on to start a write or
+//! to record anything as given to the conversation. So a `show` cancelled
+//! while the related decisions are judged leaves the item not given, and
+//! a `create_item` cancelled while the judge of what is already recorded
+//! answers creates nothing. What it wrote before the cancellation stands,
+//! and the session's log records the call as cancelled.
 
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
@@ -60,7 +76,7 @@ use futures::FutureExt;
 use nomd_core::session_log::{CallVia, NewCall};
 use nomd_core::topics::{NewTopic, TopicPatch};
 use nomd_core::{
-    ItemFilter, ItemPatch, Kept, Kind, LinkKind, NewItem, RefKind, Status, Store, render,
+    Interrupt, ItemFilter, ItemPatch, Kept, Kind, LinkKind, NewItem, RefKind, Status, Store, render,
 };
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::{ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router};
@@ -71,12 +87,14 @@ tokio::task_local! {
     static CALL: CallScope;
 }
 
-/// The tool call being served: its `tool_use_id` (from its `_meta`), and
+/// The tool call being served: its `tool_use_id` (from its `_meta`),
 /// where [`Nomd::with`] leaves the conversation it works in and when it
-/// started, to record it in the session's log once answered (#499).
+/// started, to record it in the session's log once answered (#499), and
+/// whether the client cancelled it (#314).
 struct CallScope {
     id: Option<String>,
     started: Arc<Mutex<Option<Started>>>,
+    cancelled: Interrupt,
 }
 
 /// A call's conversation and start, for `calls`.
@@ -162,7 +180,9 @@ impl Nomd {
 
     /// Runs `f` on the store, in the conversation that makes the call and
     /// on the branch of the worktree it makes it from (#454). Writes read
-    /// the branch again: it may have changed since the last call.
+    /// the branch again: it may have changed since the last call. Nothing
+    /// once the client cancelled the call, and no write from the moment it
+    /// does (#314).
     fn with<T>(
         &self,
         write: bool,
@@ -176,6 +196,12 @@ impl Nomd {
         });
         let state = &mut *guard;
         let err = |e: nomd_core::Error| e.to_string();
+        // The store hears of a cancellation from now on (#314): one that
+        // came while the call waited (for a judge, for this lock) stops it
+        // here, before it reads or writes anything.
+        let cancelled = CALL.try_with(|c| Arc::clone(&c.cancelled)).ok();
+        state.store.set_interrupt(cancelled);
+        state.store.check_interrupt().map_err(err)?;
         // A newer nomd may have migrated the database under this server
         // (#165): nothing is read or written in a schema it does not know.
         state.store.check_version().map_err(|e| {
@@ -260,7 +286,9 @@ impl Nomd {
             }
             *told = conv;
         }
-        f(store).map_err(err)
+        let out = f(store);
+        store.set_interrupt(None);
+        out.map_err(err)
     }
 
     /// The decisions and notes the work on item `id` needs (#97), as
@@ -1022,8 +1050,10 @@ impl Nomd {
             // comes as what changed since (the start's own claim included),
             // not whole a second time (#493).
             let text = s.show_text(id, render::History::from_flags(false, false), false)?;
-            s.record_pull_seen(id, "MCP start", &text, mark)?;
+            // Judged (seconds) before the item is recorded as given: a
+            // start cancelled meanwhile leaves it not given (#314).
             let related = Self::related(s, id, "MCP start");
+            s.record_pull_seen(id, "MCP start", &text, mark)?;
             let hint = Self::hint(s, "hint-done", "MCP start", nomd_core::context::HINT_DONE);
             Ok(Self::with_hint(
                 format!("#{id} -> in_progress, claimed by {holder}\n\n{text}\n{related}")
@@ -1244,14 +1274,18 @@ impl Nomd {
                 render::History::from_flags(p.history, p.full_history),
                 p.full,
             )?;
-            s.record_pull_seen(p.id, "MCP show", &text, mark)?;
             // Work may start from a show, without a claim (#175): the
             // first show of an open work item brings what a claim would.
-            if brings {
-                let related = Self::related(s, p.id, "MCP show");
-                if !related.is_empty() {
-                    text = format!("{}\n\n{related}", text.trim_end()) + "\n";
-                }
+            // Judged (seconds) before the item is recorded as given: a show
+            // cancelled meanwhile leaves it not given (#314).
+            let related = if brings {
+                Self::related(s, p.id, "MCP show")
+            } else {
+                String::new()
+            };
+            s.record_pull_seen(p.id, "MCP show", &text, mark)?;
+            if !related.is_empty() {
+                text = format!("{}\n\n{related}", text.trim_end()) + "\n";
             }
             // How to start on it (#221): an open work item this
             // conversation does not hold, once per conversation.
@@ -1476,6 +1510,52 @@ fn answer_text(answer: &Result<rmcp::model::CallToolResponse, rmcp::ErrorData>) 
 }
 
 impl Nomd {
+    /// Serves one tool call, off the runtime's thread ([`Nomd::call_tool`]):
+    /// the router's call, with the call's `tool_use_id` and cancellation at
+    /// hand ([`CALL`]) so [`Nomd::with`] knows which conversation it is in
+    /// and when to stop, then its record in the session's log.
+    fn serve_call(
+        &self,
+        runtime: &tokio::runtime::Handle,
+        request: rmcp::model::CallToolRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+        let call = context
+            .meta
+            .get(TOOL_USE_ID)
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        let call_id = call.clone();
+        let tool = request.name.clone();
+        let args = request.arguments.as_ref().map(call_args);
+        let started = Arc::new(Mutex::new(None));
+        // rmcp cancels it when the client cancels the call, or when the
+        // server stops with the call under way.
+        let token = context.ct.clone();
+        let cancelled: Interrupt = Arc::new(move || token.is_cancelled());
+        let scope = CallScope {
+            id: call,
+            started: Arc::clone(&started),
+            cancelled: Arc::clone(&cancelled),
+        };
+        let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        // The tools are blocking functions: their futures end at the first
+        // poll, which happens here, on this thread.
+        let answer = runtime.block_on(unpanicked(
+            &tool,
+            CALL.scope(scope, Self::tool_router().call(tcc)),
+        ));
+        let started = started
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .or_else(|| self.refused_call(call_id.as_deref()));
+        if let Some(started) = started {
+            self.log_call(started, &tool, args.as_deref(), &answer, cancelled());
+        }
+        answer
+    }
+
     /// The conversation of a call refused before [`Nomd::with`] (its
     /// arguments did not parse), as the PreToolUse hook recorded it, so the
     /// session's log has it too; `None` without that record.
@@ -1495,15 +1575,22 @@ impl Nomd {
     }
 
     /// Records the call that started as `started` in the session's log
-    /// (#499). A failure goes to stderr: the call was answered.
+    /// (#499). A failure goes to stderr: the call was answered. One the
+    /// client `cancelled` goes as failed (#314): rmcp does not send its
+    /// answer, which the error keeps when the call went to its end.
     fn log_call(
         &self,
         started: Started,
         tool: &str,
         args: Option<&str>,
         answer: &Result<rmcp::model::CallToolResponse, rmcp::ErrorData>,
+        cancelled: bool,
     ) {
-        let (text, failed) = answer_text(answer);
+        let (mut text, failed) = answer_text(answer);
+        if cancelled && !failed {
+            text =
+                format!("cancelled by the client; it went to its end, its answer not sent: {text}");
+        }
         let mut guard = self.state.lock().unwrap_or_else(|poisoned| {
             self.state.clear_poison();
             poisoned.into_inner()
@@ -1511,9 +1598,12 @@ impl Nomd {
         let store = &mut guard.store;
         store.set_session(Some(started.session));
         store.set_agent(started.agent);
+        // A call that stopped early (an error before its work, a panic)
+        // may have left its own.
+        store.set_interrupt(None);
         let mut call = NewCall::new(CallVia::Mcp, tool);
         call.args = args;
-        if failed {
+        if failed || cancelled {
             call.error = Some(&text);
         } else {
             call.answer = Some(&text);
@@ -1535,37 +1625,27 @@ pub(crate) fn tools() -> Vec<rmcp::model::Tool> {
 // literal only, so get_info is written here.
 #[tool_handler]
 impl ServerHandler for Nomd {
-    /// The router's call, run with the call's `tool_use_id` at hand
-    /// ([`CALL`]), so [`Nomd::with`] knows which conversation it is in.
+    /// The call, on a thread of its own (#314): a tool blocks, on a judge
+    /// for seconds, and on the runtime's thread the server would read
+    /// nothing meanwhile, not even the cancellation of this call.
     async fn call_tool(
         &self,
         request: rmcp::model::CallToolRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
-        let call = context
-            .meta
-            .get(TOOL_USE_ID)
-            .and_then(|v| v.as_str())
-            .map(str::to_owned);
-        let call_id = call.clone();
+        use rmcp::handler::server::tool::IntoCallToolResult;
+        let nomd = self.clone();
         let tool = request.name.clone();
-        let args = request.arguments.as_ref().map(call_args);
-        let started = Arc::new(Mutex::new(None));
-        let scope = CallScope {
-            id: call,
-            started: Arc::clone(&started),
-        };
-        let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-        let answer = unpanicked(&tool, CALL.scope(scope, Self::tool_router().call(tcc))).await;
-        let started = started
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-            .or_else(|| self.refused_call(call_id.as_deref()));
-        if let Some(started) = started {
-            self.log_call(started, &tool, args.as_deref(), &answer);
+        let runtime = tokio::runtime::Handle::current();
+        let work = tokio::task::spawn_blocking(move || nomd.serve_call(&runtime, request, context));
+        match work.await {
+            Ok(answer) => answer,
+            Err(e) => Err::<String, String>(format!(
+                "internal error: nomd's work on {tool} ended without an answer ({e}). This is a \
+                 bug in nomd; the server goes on. Check what it wrote before repeating the call"
+            ))
+            .into_call_tool_result(),
         }
-        answer
     }
 
     fn get_info(&self) -> rmcp::model::ServerConfig {

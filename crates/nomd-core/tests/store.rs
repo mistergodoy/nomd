@@ -1613,3 +1613,44 @@ fn unlinked_citations_are_the_new_ones_with_no_tie() {
         .collect();
     assert!(back.is_empty());
 }
+
+/// #314: once the caller gave up, the store starts no write and records
+/// nothing as given to the conversation; what it wrote before stands.
+#[test]
+fn a_store_whose_caller_gave_up_writes_nothing_more() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut s = store();
+    s.start_session(Some("cc-314")).unwrap();
+    let id = s
+        .create_item(NewItem::new(Kind::Task, "Written before"))
+        .unwrap();
+    let gave_up = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&gave_up);
+    s.set_interrupt(Some(Arc::new(move || flag.load(Ordering::SeqCst))));
+    // While it goes on, the store writes.
+    s.check_interrupt().unwrap();
+    let on = task(&mut s, "Written while it goes on");
+    gave_up.store(true, Ordering::SeqCst);
+
+    assert!(matches!(s.check_interrupt(), Err(Error::Cancelled)));
+    let after = s.create_item(NewItem::new(Kind::Task, "Written after"));
+    assert!(matches!(after, Err(Error::Cancelled)), "{after:?}");
+    let pulled = s.record_pull(id, "MCP show", "#1 Written before");
+    assert!(matches!(pulled, Err(Error::Cancelled)), "{pulled:?}");
+    let counter = nomd_core::context::DEFAULT_COUNTER;
+    let text = s.record_text("pulled", "claim", Some("MCP claim"), "nothing", &counter);
+    assert!(matches!(text, Err(Error::Cancelled)), "{text:?}");
+    let given: i64 = s
+        .connection()
+        .query_row("SELECT count(*) FROM injections", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(given, 0);
+    let items = s.list_items(&ItemFilter::default()).unwrap();
+    assert_eq!(items.iter().map(|i| i.id).collect::<Vec<_>>(), [id, on]);
+
+    s.set_interrupt(None);
+    s.create_item(NewItem::new(Kind::Task, "Written again"))
+        .unwrap();
+    s.record_pull(id, "MCP show", "#1 Written before").unwrap();
+}

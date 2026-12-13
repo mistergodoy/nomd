@@ -22,6 +22,11 @@ pub enum Error {
 
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+
+    /// The caller gave up on the operation ([`crate::Store::set_interrupt`],
+    /// #314): it stopped before its next write.
+    #[error("cancelled: the call was cancelled, and it stopped before its next write")]
+    Cancelled,
 }
 
 impl From<rusqlite::Error> for Error {

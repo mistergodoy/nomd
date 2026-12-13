@@ -122,6 +122,20 @@ pub struct Store {
     base_branch: Option<String>,
     /// What brings the context built next (`injections.via`).
     context_via: Option<String>,
+    /// Says when the caller gave up ([`Store::set_interrupt`]).
+    interrupt: Option<Interrupt>,
+}
+
+/// Says whether the caller gave up on what the store is doing for it: the
+/// MCP server's, when the client cancelled the call (#314).
+pub type Interrupt = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// [`Error::Cancelled`] once `interrupt` says the caller gave up.
+pub(crate) fn check_interrupt(interrupt: Option<&Interrupt>) -> Result<()> {
+    match interrupt {
+        Some(gave_up) if gave_up() => Err(Error::Cancelled),
+        _ => Ok(()),
+    }
 }
 
 /// Write access inside one transaction.
@@ -186,7 +200,29 @@ impl Store {
             actor,
             base_branch,
             context_via: None,
+            interrupt: None,
         })
+    }
+
+    /// What says the caller gave up on the operation under way (#314):
+    /// the MCP server's, when the client cancels the call while a judge
+    /// is being waited for. Once it does, no write transaction starts and
+    /// nothing more is recorded as given to the conversation (the
+    /// injections): [`Error::Cancelled`]. What was written before stands.
+    /// `None` takes it off.
+    pub fn set_interrupt(&mut self, interrupt: Option<Interrupt>) {
+        self.interrupt = interrupt;
+    }
+
+    /// [`Error::Cancelled`] once the interrupt ([`Store::set_interrupt`])
+    /// says the caller gave up.
+    pub fn check_interrupt(&self) -> Result<()> {
+        check_interrupt(self.interrupt.as_ref())
+    }
+
+    /// The interrupt set with [`Store::set_interrupt`].
+    pub(crate) fn interrupt(&self) -> Option<&Interrupt> {
+        self.interrupt.as_ref()
     }
 
     /// Refuses to go on if a newer binary migrated the database since this
@@ -397,12 +433,14 @@ impl Store {
     }
 
     /// One transaction. With `register_branch`, a non-base branch the actor
-    /// writes on is recorded in `branches` (its writes are pending).
+    /// writes on is recorded in `branches` (its writes are pending). None
+    /// once the caller gave up ([`Store::set_interrupt`]).
     pub(crate) fn write_with<T>(
         &mut self,
         register_branch: bool,
         f: impl FnOnce(&Writer<'_>) -> Result<T>,
     ) -> Result<T> {
+        self.check_interrupt()?;
         let Store {
             conn,
             actor,
@@ -3191,6 +3229,7 @@ impl Store {
         mark: i64,
     ) -> Result<()> {
         if let Some(sid) = self.actor.session_id {
+            self.check_interrupt()?;
             let text = secrets::mask(text.trim_end());
             self.conn.execute(
                 "INSERT INTO injections(session_id, origin, target_type, target_id, epoch, via, text,
@@ -3232,6 +3271,7 @@ impl Store {
     /// items only. No-op without a session.
     pub fn record_handoffs_read(&mut self, read: &[Session], via: &str, mark: i64) -> Result<()> {
         if let Some(sid) = self.actor.session_id {
+            self.check_interrupt()?;
             for s in read.iter().filter(|s| s.id != sid) {
                 // What `todo` and `nomd handoff` printed, without the age.
                 let text = crate::render::handoff(s);

@@ -32,5 +32,6 @@ pub use model::{
     Rule, RuleTrigger, SearchHit, Session, Status, Waiting,
 };
 pub use store::{
-    Actor, BRIEF_MAX_CHARS, CallOrigin, Kept, Store, TodoView, conversation_holder, session_holder,
+    Actor, BRIEF_MAX_CHARS, CallOrigin, Interrupt, Kept, Store, TodoView, conversation_holder,
+    session_holder,
 };
