@@ -957,14 +957,26 @@ impl Store {
         })
     }
 
-    /// `src <kind> dst`. Refuses a `blocks` link that would close a cycle.
+    /// `src <kind> dst`. Refuses a `blocks` link that would close a cycle,
+    /// or one from a decision or note (#323).
     pub fn link(&mut self, src: i64, kind: LinkKind, dst: i64) -> Result<()> {
         if src == dst {
             return Err(Error::invalid("an item cannot be linked to itself"));
         }
         self.write(|w| {
-            get_item(w.conn, src)?;
+            let from = get_item(w.conn, src)?;
             get_item(w.conn, dst)?;
+            // Only work blocks work (#323): a decision or note holds while
+            // it is open and never finishes, so the work after it would
+            // never start. The to-do list does not count one either.
+            if kind == LinkKind::Blocks && !from.kind.is_work() {
+                return Err(Error::invalid(format!(
+                    "#{src} is a {}: it holds while open and never finishes, so it blocks \
+                     nothing. Link it as related; work that waits on a choice is blocked by \
+                     the task that makes it",
+                    from.kind
+                )));
+            }
             // What is replaced is closed first (audit of 10/12/2026).
             let replaced = match kind {
                 LinkKind::Supersedes => Some(dst),
@@ -2329,8 +2341,9 @@ impl Writer<'_> {
 }
 
 /// A due date as stored: a real calendar day written `YYYY-MM-DD`.
-/// What item `id` waits on: its open blockers and its open task, bug or
-/// debt children (#230: decisions and notes under it hold, not pend).
+/// What item `id` waits on: the open tasks, bugs and debts that block it
+/// and the ones under it (#230, #323: a decision or note holds, it does
+/// not pend, so it neither blocks nor keeps open what it is under).
 fn waits_on(conn: &Connection, id: i64) -> Result<(Vec<i64>, Vec<i64>)> {
     let ids = |sql: &str| -> Result<Vec<i64>> {
         let mut stmt = conn.prepare_cached(sql)?;
@@ -2341,6 +2354,7 @@ fn waits_on(conn: &Connection, id: i64) -> Result<(Vec<i64>, Vec<i64>)> {
     Ok((
         ids("SELECT b.id FROM links l JOIN items b ON b.id = l.src_id
               WHERE l.dst_id = ?1 AND l.kind = 'blocks'
+                AND b.kind IN ('task','bug','debt')
                 AND b.status NOT IN ('done','discarded')
               ORDER BY b.id")?,
         ids("SELECT id FROM items

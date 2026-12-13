@@ -1311,6 +1311,42 @@ fn work_that_waits_does_not_start() {
     s.start_item(Some(then), "session-1").unwrap();
 }
 
+/// #323: only work blocks work. A decision or note never finishes, so
+/// `link` refuses a `blocks` from one, and one there already (a task that
+/// became a note) keeps nothing out of the to-do list or from starting,
+/// in the code and in the database.
+#[test]
+fn knowledge_blocks_nothing() {
+    let mut s = store();
+    let work = task(&mut s, "Implement it");
+    for kind in [Kind::Decision, Kind::Note] {
+        let k = s.create_item(NewItem::new(kind, "Holds")).unwrap();
+        let e = invalid(s.link(k, LinkKind::Blocks, work));
+        assert!(e.contains("blocks nothing") && e.contains("related"), "{e}");
+        s.link(k, LinkKind::Related, work).unwrap();
+    }
+
+    let first = task(&mut s, "Find out first");
+    s.link(first, LinkKind::Blocks, work).unwrap();
+    assert!(!todo_ids(&s).contains(&work));
+    let to_note = ItemPatch {
+        kind: Some(Kind::Note),
+        ..Default::default()
+    };
+    s.update_item(first, to_note).unwrap();
+    assert!(todo_ids(&s).contains(&work));
+    assert!(s.waiting_on_items().unwrap().is_empty());
+    s.connection()
+        .execute(
+            "UPDATE items SET status = 'in_progress', claimed_by = 'x',
+                    claimed_at = '2026-12-13T00:00:00Z' WHERE id = ?1",
+            [work],
+        )
+        .unwrap();
+    s.set_status(work, Status::Open, None).unwrap();
+    s.start_item(Some(work), "session-1").unwrap();
+}
+
 /// What is replaced is closed first: the superseded item, the duplicate.
 #[test]
 fn what_is_replaced_is_closed_first() {

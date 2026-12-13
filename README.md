@@ -72,7 +72,8 @@ the selection is mechanical only.
   the same core operations; each is one `BEGIN IMMEDIATE` transaction that
   validates, writes and appends an event (who, which session, which branch).
 - **Items** are tasks, bugs, tech debt, decisions and notes, with status,
-  priority, parent, `blocks` / `relates` links (cycles rejected), files they
+  priority, parent, `blocks` / `relates` links (cycles rejected; only a task,
+  bug or debt blocks, since a decision or note never finishes), files they
   are about, tags, claims (which session is working on it), and an optional
   due date, recurring if given a period (`nomd due 2 2026-12-13 --every 7`;
   once reviewed, `nomd due 2 --reviewed` moves it on and keeps the schedule).
