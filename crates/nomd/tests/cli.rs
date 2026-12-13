@@ -864,6 +864,12 @@ fn add_refuses_what_is_already_recorded() {
         "{err}"
     );
     assert!(err.contains("--not-same-as 1"), "{err}");
+    // How to complement it, with a command the CLI has (#378).
+    assert!(
+        err.contains("complement it with what is new (nomd update 1 --append --body"),
+        "{err}"
+    );
+    assert!(!err.contains("update_item"), "{err}");
     assert!(!ok(d, &db, &["ls"]).contains("Retry uploads"));
     // Looked at and not the same: created.
     let mut args = again.to_vec();
@@ -1023,14 +1029,17 @@ fn add_names_what_to_link_and_the_topic_missing() {
         ),
         "{out}"
     );
-    assert!(
-        out.contains(r#"link {"src": 2, "kind": "related", "dst": 1}"#),
-        "{out}"
-    );
+    // The commands of the CLI, not the MCP calls (#378).
+    assert!(out.contains(": nomd link 2 related 1 (blocks"), "{out}");
     assert!(
         out.contains("note: #2 has no topic, and work on its subject finds items by topic; Jev reads it as about net (0.88)"),
         "{out}"
     );
+    assert!(
+        out.contains("Tag it: nomd tag 2 --add net, or with the topic that fits (nomd topic ls)."),
+        "{out}"
+    );
+    assert!(!out.contains('{'), "{out}");
 }
 
 /// A text that cites `#N` with no link gets the link suggested (#239).
@@ -1239,4 +1248,221 @@ fn a_reader_that_closes_the_pipe_ends_the_output_quietly() {
             out.status
         );
     }
+}
+
+/// #378: `nomd update` changes what the MCP tool update_item changes, in
+/// one write; --append complements the body, from an argument or from a
+/// file (Windows PowerShell 5.1 splits an argument with quotes).
+#[test]
+fn update_changes_an_item_as_update_item_does() {
+    use nomd_core::{Kind, Store};
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let d = dir.path();
+    ok(d, &db, &["init"]);
+    ok(
+        d,
+        &db,
+        &[
+            "topic",
+            "add",
+            "net",
+            "Networking: uploads, retries, HTTP errors and timeouts.",
+            "--seen",
+            "1",
+        ],
+    );
+    ok(
+        d,
+        &db,
+        &["add", "Retry the upload", "--body", "Fails on 503."],
+    ); // #1
+    ok(d, &db, &["add", "Uploads"]); // #2
+    let item = |id| Store::open_read_only(&db).unwrap().get_item(id).unwrap();
+
+    // Complemented from a file as Windows PowerShell 5.1 writes one (a
+    // byte order mark, CRLF), with quotes; what it cites gets the link
+    // suggested, as a command of the CLI.
+    let file = d.join("found.md");
+    std::fs::write(
+        &file,
+        "\u{feff}Also on 502: \"Bad Gateway\".\r\nSee #2.\r\n",
+    )
+    .unwrap();
+    let path = file.to_str().unwrap();
+    let out = ok(d, &db, &["update", "1", "--append", "--body-file", path]);
+    assert_eq!(
+        out,
+        "updated #1\nnote: #1 cites #2 (task: Uploads) with no link between them. A \
+         suggestion: you decide. Link the ones it bears on: nomd link 1 related 2.\n"
+    );
+    assert_eq!(
+        item(1).body.as_deref(),
+        Some("Fails on 503.\n\nAlso on 502: \"Bad Gateway\".\nSee #2.")
+    );
+    ok(d, &db, &["update", "1", "--append", "-b", "Seen again."]);
+    assert!(item(1).body.unwrap().ends_with("See #2.\n\nSeen again."));
+    // Replaced, removed, and with no body --append gives it one.
+    ok(d, &db, &["update", "1", "-b", "Only this."]);
+    assert_eq!(item(1).body.as_deref(), Some("Only this."));
+    ok(d, &db, &["update", "1", "--clear-body"]);
+    assert_eq!(item(1).body, None);
+    ok(d, &db, &["update", "1", "--append", "-b", "First."]);
+    assert_eq!(item(1).body.as_deref(), Some("First."));
+
+    // The other fields, in one write.
+    let out = ok(
+        d,
+        &db,
+        &[
+            "update",
+            "1",
+            "-t",
+            "Retry the upload on 502",
+            "-k",
+            "bug",
+            "-p",
+            "1",
+            "--parent",
+            "2",
+            "--permanent",
+            "--add-tag",
+            "net",
+            "--add-file",
+            "src/upload.rs",
+        ],
+    );
+    assert_eq!(out, "updated #1\n");
+    let i = item(1);
+    assert_eq!(
+        (
+            i.title.as_str(),
+            i.kind,
+            i.priority,
+            i.parent_id,
+            i.permanent
+        ),
+        ("Retry the upload on 502", Kind::Bug, 1, Some(2), true)
+    );
+    let shown = ok(d, &db, &["show", "1", "--full"]);
+    assert!(
+        shown.contains("tags: net") && shown.contains("src/upload.rs"),
+        "{shown}"
+    );
+    ok(
+        d,
+        &db,
+        &[
+            "update",
+            "1",
+            "--clear-parent",
+            "--permanent",
+            "false",
+            "--remove-tag",
+            "net",
+            "--remove-file",
+            "src/upload.rs",
+        ],
+    );
+    let i = item(1);
+    assert_eq!((i.parent_id, i.permanent), (None, false));
+    let shown = ok(d, &db, &["show", "1", "--full"]);
+    assert!(
+        !shown.contains("tags: net") && !shown.contains("src/upload.rs"),
+        "{shown}"
+    );
+    assert_eq!(
+        ok(d, &db, &["update", "1", "-p", "1"]),
+        "#1: nothing changed\n"
+    );
+    // A tag refused leaves the fields as they were (#253).
+    let out = nomd(d, &db, &["update", "1", "-p", "3", "--add-tag", "parser"]);
+    assert!(!out.status.success());
+    assert_eq!(item(1).priority, 1);
+    // A recurring item reviewed with what the review found (#316).
+    ok(
+        d,
+        &db,
+        &["update", "2", "--due", "2026-01-05", "--every", "7"],
+    );
+    let out = ok(
+        d,
+        &db,
+        &[
+            "update",
+            "2",
+            "--reviewed",
+            "--append",
+            "-b",
+            "Reviewed: fine.",
+        ],
+    );
+    assert!(out.starts_with("updated #2: reviewed, next due "), "{out}");
+    let i = item(2);
+    assert!(i.due.as_deref() > Some("2026-01-05"), "{:?}", i.due);
+    assert_eq!(i.body.as_deref(), Some("Reviewed: fine."));
+    ok(d, &db, &["update", "2", "--clear-due"]);
+    assert_eq!((item(2).due, item(2).every), (None, None));
+
+    // Refused: nothing to change, an empty body (it would clear the body
+    // by mistake), a file with no text or not UTF-8, --append with no text.
+    let empty = d.join("empty.md");
+    std::fs::write(&empty, "\r\n").unwrap();
+    let latin = d.join("latin.md");
+    std::fs::write(&latin, b"a\xe7\xe3o\n").unwrap();
+    for (args, says) in [
+        (vec!["update", "1"], "give what changes"),
+        (vec!["update", "1", "-b", " "], "use --clear-body"),
+        (
+            vec!["update", "1", "--body-file", empty.to_str().unwrap()],
+            "has no text",
+        ),
+        (
+            vec!["update", "1", "--body-file", latin.to_str().unwrap()],
+            "not UTF-8",
+        ),
+        (vec!["update", "1", "--append"], "--body"),
+        (
+            vec!["update", "1", "--clear-body", "-b", "x"],
+            "cannot be used with",
+        ),
+    ] {
+        let out = nomd(d, &db, &args);
+        assert!(!out.status.success(), "{args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(says), "{args:?}: {err}");
+    }
+    assert_eq!(item(1).body.as_deref(), Some("First."));
+}
+
+/// #378: `nomd add` takes the body from a file too.
+#[test]
+fn add_reads_the_body_from_a_file() {
+    use nomd_core::Store;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let d = dir.path();
+    ok(d, &db, &["init"]);
+    // UTF-16 with its byte order mark: the `>` of Windows PowerShell 5.1.
+    let file = d.join("found.md");
+    let utf16: Vec<u8> = [0xFF, 0xFE]
+        .into_iter()
+        .chain(
+            "Ação \"rápida\"\r\n"
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes),
+        )
+        .collect();
+    std::fs::write(&file, utf16).unwrap();
+    let path = file.to_str().unwrap();
+    assert!(
+        ok(d, &db, &["add", "Found", "-k", "note", "--body-file", path]).starts_with("created #1")
+    );
+    let s = Store::open_read_only(&db).unwrap();
+    assert_eq!(
+        s.get_item(1).unwrap().body.as_deref(),
+        Some("Ação \"rápida\"")
+    );
+    let out = nomd(d, &db, &["add", "Both", "-b", "x", "--body-file", path]);
+    assert!(!out.status.success());
 }

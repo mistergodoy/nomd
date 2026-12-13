@@ -190,6 +190,59 @@ pub fn from_env() -> Option<Box<dyn SimilarJudge>> {
     })
 }
 
+/// Who reads the notes of a creation (#378): an agent calling the MCP
+/// tools, or one running the CLI, which may have no MCP tools at all. Each
+/// note names the call the way its reader makes it: `update_item {"id": 7,
+/// "kind": "bug"}` or `nomd update 7 --kind bug`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Via {
+    Mcp,
+    Cli,
+}
+
+impl Via {
+    /// The call that links `src` to `dst` (an id, or a placeholder such as
+    /// `<that bug>`).
+    pub fn link(self, src: i64, kind: &str, dst: impl std::fmt::Display) -> String {
+        match self {
+            Via::Mcp => format!("link {{\"src\": {src}, \"kind\": \"{kind}\", \"dst\": {dst}}}"),
+            Via::Cli => format!("nomd link {src} {kind} {dst}"),
+        }
+    }
+
+    /// What changes an item: its body complemented, a field corrected.
+    pub fn update(self) -> &'static str {
+        match self {
+            Via::Mcp => "update_item",
+            Via::Cli => "nomd update",
+        }
+    }
+
+    /// The call that makes item `id` a `kind`.
+    pub fn set_kind(self, id: i64, kind: Kind) -> String {
+        match self {
+            Via::Mcp => format!("update_item {{\"id\": {id}, \"kind\": \"{kind}\"}}"),
+            Via::Cli => format!("nomd update {id} --kind {kind}"),
+        }
+    }
+
+    /// The call that tags item `id` with `topic`.
+    pub fn add_tag(self, id: i64, topic: &str) -> String {
+        match self {
+            Via::Mcp => format!("update_item {{\"id\": {id}, \"add_tags\": [\"{topic}\"]}}"),
+            Via::Cli => format!("nomd tag {id} --add {topic}"),
+        }
+    }
+
+    /// What creates an item of `kind`.
+    pub fn create(self, kind: Kind) -> String {
+        match self {
+            Via::Mcp => format!("create_item with kind {kind}"),
+            Via::Cli => format!("nomd add --kind {kind}"),
+        }
+    }
+}
+
 /// What the check found: the candidates, each with the judge's
 /// probability, most likely first.
 #[derive(Default)]
@@ -216,31 +269,41 @@ impl Found {
     }
 
     /// Why the item is not created, when one already recorded is the
-    /// same thing; `cli` for how to override it from `nomd add`.
-    pub fn refusal(&self, not_same_as: &[i64], cli: bool) -> Option<String> {
+    /// same thing, with how to complement that one and how to create it
+    /// anyway, as `via` makes the calls.
+    pub fn refusal(&self, not_same_as: &[i64], via: Via) -> Option<String> {
         let same: Vec<&(Item, f64)> = self.same(not_same_as).collect();
-        if same.is_empty() {
-            return None;
-        }
+        let (first, _) = same.first()?;
         let lines: String = same
             .iter()
             .map(|(i, p)| format!("#{} ({p:.2}) {}: {}\n", i.id, i.kind, one_line(&i.title)))
             .collect();
         let ids: Vec<String> = same.iter().map(|(i, _)| i.id.to_string()).collect();
-        let again = if cli {
-            ids.iter()
-                .map(|i| format!("--not-same-as {i}"))
-                .collect::<Vec<_>>()
-                .join(" ")
-        } else {
-            format!("not_same_as: [{}]", ids.join(", "))
+        let (complement, notes, again) = match via {
+            Via::Mcp => (
+                "show it and complement it (update_item with what is new in its body)".to_owned(),
+                "notes",
+                format!("not_same_as: [{}]", ids.join(", ")),
+            ),
+            // The CLI has no update_item: `nomd update` (#378).
+            Via::Cli => (
+                format!(
+                    "show it (nomd show {id}) and complement it with what is new (nomd update \
+                     {id} --append --body \"...\", or --body-file with the text in a file)",
+                    id = first.id
+                ),
+                "--note",
+                ids.iter()
+                    .map(|i| format!("--not-same-as {i}"))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            ),
         };
         Some(format!(
             "not created: Jev reads it as the same thing as what is already recorded in\n{lines}\
-             What it says belongs there: show it and complement it (update_item with what is \
-             new in its body), so the subject stays in one item; a note taken from work that \
-             closes then goes in notes by that id. If it is something else, create it again \
-             with {again}."
+             What it says belongs there: {complement}, so the subject stays in one item; a note \
+             taken from work that closes then goes in {notes} by that id. If it is something \
+             else, create it again with {again}."
         ))
     }
 
@@ -269,7 +332,7 @@ impl Found {
     /// The suggestions of items `id`, just created, may bear on, from
     /// [`RELATED_MIN`], for the agent to check. One [`Found::conflicts`]
     /// names is left out: its note says what to link.
-    pub fn links(&self, id: i64) -> String {
+    pub fn links(&self, id: i64, via: Via) -> String {
         let conflicting: Vec<i64> = self.conflicting().collect();
         self.related
             .iter()
@@ -277,13 +340,12 @@ impl Found {
             .map(|(i, p)| {
                 format!(
                     "note: Jev suggests #{id} may bear on #{} ({p:.2}) {}: {}. A suggestion: \
-                     you decide. Link them only if work on one needs the other: link \
-                     {{\"src\": {id}, \"kind\": \"related\", \"dst\": {}}} (blocks, if one \
-                     waits on the other).\n",
+                     you decide. Link them only if work on one needs the other: {} (blocks, \
+                     if one waits on the other).\n",
                     i.id,
                     i.kind,
                     one_line(&i.title),
-                    i.id
+                    via.link(id, "related", i.id)
                 )
             })
             .collect()
@@ -292,7 +354,15 @@ impl Found {
     /// What decision `id`, just created, diverges from or contradicts, from
     /// [`CONFLICT_MIN`], most likely first, for the agent to check (#494):
     /// one note per decision, note or rule. Empty when there is none.
-    pub fn conflicts(&self, id: i64) -> String {
+    pub fn conflicts(&self, id: i64, via: Via) -> String {
+        let discard = |n: i64| match via {
+            Via::Mcp => "set_status".to_owned(),
+            Via::Cli => format!("nomd status {n} discarded"),
+        };
+        let deactivate = |n: i64| match via {
+            Via::Mcp => "set_rule_active".to_owned(),
+            Via::Cli => format!("nomd rule off {n}"),
+        };
         let mut lines: Vec<(f64, String)> = self
             .conflict
             .iter()
@@ -303,12 +373,14 @@ impl Found {
                     format!(
                         "note: Jev reads decision #{id} as diverging from or contradicting #{n} \
                          ({p:.2}) {kind}: {title}. Look at both and decide: if #{id} replaces \
-                         it, discard #{n} (set_status) and then link {{\"src\": {id}, \"kind\": \
-                         \"supersedes\", \"dst\": {n}}}; if one of them is wrong, correct it \
-                         (update_item); if both hold, leave them.\n",
+                         it, discard #{n} ({discard}) and then {link}; if one of them is wrong, \
+                         correct it ({update}); if both hold, leave them.\n",
                         n = i.id,
                         kind = i.kind,
                         title = one_line(&i.title),
+                        discard = discard(i.id),
+                        link = via.link(id, "supersedes", i.id),
+                        update = via.update(),
                     ),
                 )
             })
@@ -323,10 +395,12 @@ impl Found {
                                 "note: Jev reads decision #{id} as diverging from or \
                                  contradicting rule R{n} ({p:.2}): {text}. Look at both and \
                                  decide: if the decision replaces the rule, change it or \
-                                 deactivate it (set_rule_active); if the decision is wrong, \
-                                 correct it (update_item); if both hold, leave them.\n",
+                                 deactivate it ({deactivate}); if the decision is wrong, \
+                                 correct it ({update}); if both hold, leave them.\n",
                                 n = r.id,
                                 text = rule_start(&r.text),
+                                deactivate = deactivate(r.id),
+                                update = via.update(),
                             ),
                         )
                     }),
@@ -364,7 +438,7 @@ pub fn not_run(kind: Kind, why: &str) -> String {
 /// ([`Store::unlinked_citations`], #239), those in `skip` (already
 /// suggested) left out; empty when there is none. No judge: a citation
 /// names what the text is about.
-pub fn citation_note(id: i64, cited: &[Item], skip: &[i64]) -> String {
+pub fn citation_note(id: i64, cited: &[Item], skip: &[i64], via: Via) -> String {
     let cited: Vec<&Item> = cited.iter().filter(|i| !skip.contains(&i.id)).collect();
     let Some(first) = cited.first() else {
         return String::new();
@@ -375,9 +449,9 @@ pub fn citation_note(id: i64, cited: &[Item], skip: &[i64]) -> String {
         .collect();
     format!(
         "note: #{id} cites {} with no link between them. A suggestion: you decide. Link the \
-         ones it bears on: link {{\"src\": {id}, \"kind\": \"related\", \"dst\": {}}}.\n",
+         ones it bears on: {}.\n",
         names.join(", "),
-        first.id
+        via.link(id, "related", first.id)
     )
 }
 
@@ -835,8 +909,8 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(found.refusal(&[], false).is_none());
-        let links = found.links(9);
+        assert!(found.refusal(&[], Via::Mcp).is_none());
+        let links = found.links(9, Via::Mcp);
         let lines: Vec<&str> = links.lines().collect();
         assert_eq!(lines.len(), 2, "{links}");
         // Most likely first; under RELATED_MIN, nothing.
@@ -859,7 +933,7 @@ mod tests {
             }
         }
         let none = self::judge(&Never, &NEW, Candidates::default()).unwrap();
-        assert_eq!(none.links(9), "");
+        assert_eq!(none.links(9, Via::Mcp), "");
     }
 
     fn rule(id: i64, text: &str) -> Rule {
@@ -969,7 +1043,7 @@ mod tests {
             },
         )
         .unwrap();
-        let notes = found.conflicts(9);
+        let notes = found.conflicts(9, Via::Mcp);
         let lines: Vec<&str> = notes.lines().collect();
         assert_eq!(lines.len(), 2, "{notes}");
         // Most likely first; under CONFLICT_MIN, nothing.
@@ -995,11 +1069,11 @@ mod tests {
         assert!(!notes.contains("#5") && !notes.contains("R7"), "{notes}");
         // What it contradicts is not suggested again as related, nor as a
         // citation.
-        let links = found.links(9);
+        let links = found.links(9, Via::Mcp);
         assert!(links.contains("#6") && !links.contains("#4"), "{links}");
         assert_eq!(found.suggested(), [4, 6]);
         // A task is asked nothing of the kind.
-        assert!(Found::default().conflicts(9).is_empty());
+        assert!(Found::default().conflicts(9, Via::Mcp).is_empty());
     }
 
     #[test]
@@ -1055,7 +1129,7 @@ mod tests {
             item(4, Kind::Decision, "Uploads go through the queue"),
             item(6, Kind::Bug, "Upload hangs"),
         ];
-        let n = citation_note(9, &cited, &[]);
+        let n = citation_note(9, &cited, &[], Via::Mcp);
         assert_eq!(n.lines().count(), 1, "{n}");
         assert!(
             n.starts_with(
@@ -1069,9 +1143,100 @@ mod tests {
             "{n}"
         );
         // What Jev already suggested is not said twice.
-        let n = citation_note(9, &cited, &[4]);
+        let n = citation_note(9, &cited, &[4], Via::Mcp);
         assert!(n.contains("cites #6 (bug") && !n.contains("#4"), "{n}");
-        assert_eq!(citation_note(9, &cited, &[4, 6]), "");
-        assert_eq!(citation_note(9, &[], &[]), "");
+        assert_eq!(citation_note(9, &cited, &[4, 6], Via::Mcp), "");
+        assert_eq!(citation_note(9, &[], &[], Via::Mcp), "");
+    }
+
+    /// #378: an agent with only the CLI is told commands it can run, the
+    /// MCP one tool calls; the rest of each note is the same.
+    #[test]
+    fn each_reader_is_told_the_calls_it_makes() {
+        let judge = Fake(Reading {
+            same: vec![(1, 0.93)],
+            related: vec![(4, 0.97)],
+            conflict: vec![(5, 0.9)],
+            rule_conflict: vec![(3, 0.92)],
+        });
+        let found = self::judge(
+            &judge,
+            &DECISION,
+            Candidates {
+                same: vec![item(1, Kind::Decision, "Uploads are not retried")],
+                related: vec![item(4, Kind::Bug, "Upload hangs")],
+                conflict: vec![item(5, Kind::Decision, "Uploads retry three times")],
+                rules: vec![rule(3, "Retry every upload three times")],
+            },
+        )
+        .unwrap();
+
+        let mcp = found.refusal(&[], Via::Mcp).unwrap();
+        assert!(
+            mcp.starts_with(
+                "not created: Jev reads it as the same thing as what is already recorded in\n\
+                 #1 (0.93) decision: Uploads are not retried\n"
+            ),
+            "{mcp}"
+        );
+        assert!(
+            mcp.contains("complement it (update_item with what is new in its body)"),
+            "{mcp}"
+        );
+        assert!(
+            mcp.contains("goes in notes by that id") && mcp.ends_with("with not_same_as: [1]."),
+            "{mcp}"
+        );
+        let cli = found.refusal(&[], Via::Cli).unwrap();
+        assert!(!cli.contains("update_item"), "{cli}");
+        assert!(
+            cli.contains(
+                "show it (nomd show 1) and complement it with what is new (nomd update 1 \
+                 --append --body \"...\", or --body-file with the text in a file)"
+            ),
+            "{cli}"
+        );
+        assert!(
+            cli.contains("goes in --note by that id") && cli.ends_with("with --not-same-as 1."),
+            "{cli}"
+        );
+        assert!(found.refusal(&[1], Via::Cli).is_none());
+
+        let links = found.links(9, Via::Cli);
+        assert!(links.contains(": nomd link 9 related 4 (blocks"), "{links}");
+        let notes = found.conflicts(9, Via::Cli);
+        let lines: Vec<&str> = notes.lines().collect();
+        assert_eq!(lines.len(), 2, "{notes}");
+        // The rule first (0.92 against 0.9).
+        assert!(
+            lines[0].contains(
+                "deactivate it (nomd rule off 3); if the decision is wrong, correct it (nomd \
+                 update)"
+            ),
+            "{notes}"
+        );
+        assert!(
+            lines[1].contains(
+                "discard #5 (nomd status 5 discarded) and then nomd link 9 supersedes 5; if one \
+                 of them is wrong, correct it (nomd update)"
+            ),
+            "{notes}"
+        );
+        assert!(
+            !notes.contains('{') && !notes.contains("update_item"),
+            "{notes}"
+        );
+        let mcp = found.conflicts(9, Via::Mcp);
+        assert!(
+            mcp.contains(
+                r#"discard #5 (set_status) and then link {"src": 9, "kind": "supersedes", "dst": 5}; if one of them is wrong, correct it (update_item)"#
+            ),
+            "{mcp}"
+        );
+        let cited = [item(4, Kind::Bug, "Upload hangs")];
+        assert!(
+            citation_note(9, &cited, &[], Via::Cli)
+                .ends_with("Link the ones it bears on: nomd link 9 related 4.\n")
+        );
     }
 }

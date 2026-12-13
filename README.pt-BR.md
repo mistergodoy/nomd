@@ -407,6 +407,7 @@ Pela CLI:
 ```sh
 nomd add "Repetir o upload no 503" -k bug -p 1 --file src/upload.rs
 nomd link 3 blocks 5
+nomd update 12 --append --body-file achado.md   # complementa um item: o texto vai no fim do corpo
 nomd todo                            # a fazer: sem bloqueio aberto, sem filho aberto
 nomd rule add "Rodar cargo test antes de todo commit" --always
 nomd handoff                         # handoffs pendentes: onde as sessões pararam

@@ -95,6 +95,8 @@ use rmcp::handler::server::wrapper::Parameters;
 use rmcp::{ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router};
 use serde::Deserialize;
 
+use crate::similar::Via;
+
 tokio::task_local! {
     /// The tool call being served.
     static CALL: CallScope;
@@ -445,6 +447,34 @@ pub fn before_text(i: &nomd_core::Item) -> String {
         i.body.as_deref().unwrap_or(""),
         i.resolution.as_deref().unwrap_or("")
     )
+}
+
+/// Applies `patch` to item `id` in one write (#253: a tag refused leaves
+/// the fields as they were), and says what it did, as `via` names the
+/// calls: `update_item` and `nomd update` (#378) answer alike. `updated
+/// #N`, with the next due date when reviewed, or `#N: nothing changed`;
+/// then the note on what a new title or body cites with no link (#239).
+pub fn update(s: &mut Store, id: i64, patch: ItemPatch, via: Via) -> nomd_core::Result<String> {
+    let text_changed = patch.title.is_some() || patch.body.is_some();
+    let reviewed = patch.reviewed;
+    let old = s.get_item(id)?;
+    let before = format!("{}\n{}", old.title, old.body.unwrap_or_default());
+    if !s.update_item(id, patch)? {
+        return Ok(format!("#{id}: nothing changed"));
+    }
+    let new = s.get_item(id)?;
+    let head = match new.due.as_deref().filter(|_| reviewed) {
+        Some(next) => format!("updated #{id}: reviewed, next due {next}"),
+        None => format!("updated #{id}"),
+    };
+    // A text that now cites #N with no link (#239).
+    let note = if text_changed {
+        let after = format!("{}\n{}", new.title, new.body.as_deref().unwrap_or_default());
+        crate::similar::citation_note(id, &s.unlinked_citations(id, &after, &before)?, &[], via)
+    } else {
+        String::new()
+    };
+    Ok(format!("{head}\n{note}").trim_end().to_owned())
 }
 
 /// An optional text left empty is not given (#315): models fill optional
@@ -903,7 +933,7 @@ impl Nomd {
         if let (Some(judge), Some(candidates)) = (judge, candidates) {
             match crate::similar::judge(judge.as_ref(), &ask, candidates) {
                 Ok(f) => {
-                    if let Some(no) = f.refusal(&p.not_same_as, false) {
+                    if let Some(no) = f.refusal(&p.not_same_as, Via::Mcp) {
                         return Err(no);
                     }
                     found = f;
@@ -924,9 +954,9 @@ impl Nomd {
         // What a decision contradicts first (#494), then what it bears on.
         let links = format!(
             "{}{}{}",
-            found.conflicts(id),
-            found.links(id),
-            crate::similar::citation_note(id, &cited, &found.suggested())
+            found.conflicts(id, Via::Mcp),
+            found.links(id, Via::Mcp),
+            crate::similar::citation_note(id, &cited, &found.suggested(), Via::Mcp)
         );
         // A second opinion on the kind and the topic (#231, #238), after the
         // item exists and outside the store: a slow judge holds nothing.
@@ -937,7 +967,7 @@ impl Nomd {
             body: body.as_deref(),
             topics: &topics,
         };
-        let note = crate::kind_judge::second_opinion(judge.as_deref(), id, &ask, &tags);
+        let note = crate::kind_judge::second_opinion(judge.as_deref(), id, &ask, &tags, Via::Mcp);
         Ok(format!("created #{id}\n{warn}{links}{note}")
             .trim_end()
             .to_owned())
@@ -953,7 +983,6 @@ impl Nomd {
             (true, None) => Some(None),
             (false, p) => p.map(Some),
         };
-        let text_changed = p.title.is_some() || p.body.is_some();
         let patch = ItemPatch {
             kind,
             title: p.title,
@@ -979,29 +1008,7 @@ impl Nomd {
             remove_tags: p.remove_tags,
             add_tags: p.add_tags,
         };
-        let (id, reviewed) = (p.id, p.reviewed);
-        self.with(true, |s| {
-            let old = s.get_item(id)?;
-            let before = format!("{}\n{}", old.title, old.body.unwrap_or_default());
-            // One write (#253): a tag refused leaves the fields as they were.
-            let changed = s.update_item(id, patch)?;
-            if !changed {
-                return Ok(format!("#{id}: nothing changed"));
-            }
-            let new = s.get_item(id)?;
-            let head = match new.due.as_deref().filter(|_| reviewed) {
-                Some(next) => format!("updated #{id}: reviewed, next due {next}"),
-                None => format!("updated #{id}"),
-            };
-            // A text that now cites #N with no link (#239).
-            let note = if text_changed {
-                let after = format!("{}\n{}", new.title, new.body.as_deref().unwrap_or_default());
-                crate::similar::citation_note(id, &s.unlinked_citations(id, &after, &before)?, &[])
-            } else {
-                String::new()
-            };
-            Ok(format!("{head}\n{note}").trim_end().to_owned())
-        })
+        self.with(true, |s| update(s, p.id, patch, Via::Mcp))
     }
 
     #[tool(
@@ -1034,6 +1041,7 @@ impl Nomd {
                         &before_text(&before),
                     )?,
                     &[],
+                    Via::Mcp,
                 );
             } else if summary.is_some() || !p.notes.is_empty() || no_notes.is_some() {
                 return Err(nomd_core::Error::Invalid(

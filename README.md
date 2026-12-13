@@ -278,7 +278,8 @@ nomd context --prompt "fix the upload retry" # shows what the judge kept and dro
 - **Nothing recorded twice**: before an item is created, the live items of
   its kind closest in words (up to 5) go to Jev with it. When Jev reads it
   as the same thing as one of them, it is not created: the answer names
-  that item, to be complemented instead, so a subject stays in one item.
+  that item, to be complemented instead (`update_item`, or `nomd update N
+  --append` in the CLI), so a subject stays in one item.
   The item is checked first: one nomd would refuse (a secret above all, an
   empty title, a tag that is not a topic) is refused before anything goes
   to Jev. `not_same_as` (`--not-same-as` in the CLI) creates it anyway once the
@@ -460,6 +461,7 @@ From the CLI:
 ```sh
 nomd add "Retry the upload on 503" -k bug -p 1 --file src/upload.rs
 nomd link 3 blocks 5
+nomd update 12 --append --body-file found.md   # complement an item: the text goes at the end of its body
 nomd todo                            # to do: no open blocker, no open child
 nomd todo 3                          # only the next 3, and how many more
 nomd todo --tag upload               # only the items of a topic

@@ -59,6 +59,7 @@ use nomd_core::Kind;
 use serde_json::{Map, Value, json};
 
 use crate::judge::{answer_json, find_claude, jev, run_claude_within};
+use crate::similar::Via;
 
 const JEV_URL: &str = "https://api.typesafe.ai/v1/systemone";
 const JEV_MODEL: &str = "jev-latest";
@@ -206,12 +207,14 @@ fn definition(kind: Kind) -> &'static str {
 }
 
 /// The lines the answer to a creation adds: empty when there is no judge
-/// or it reads the item as the agent did. `tags`: the item's topics.
+/// or it reads the item as the agent did. `tags`: the item's topics; `via`:
+/// who reads them, for the calls they name (#378).
 pub fn second_opinion(
     judge: Option<&dyn KindJudge>,
     id: i64,
     ask: &Ask<'_>,
     tags: &[String],
+    via: Via,
 ) -> String {
     let Some(judge) = judge else {
         return String::new();
@@ -225,14 +228,14 @@ pub fn second_opinion(
             {
                 o.topic = None;
             }
-            notes(id, ask.kind, &o, tags)
+            notes(id, ask.kind, &o, tags, via)
         }
         Err(e) => format!("note: the second opinion on the kind did not run: {e}\n"),
     }
 }
 
 /// The notes for one opinion (see the module's documentation).
-pub fn notes(id: i64, kind: Kind, o: &Opinion, tags: &[String]) -> String {
+pub fn notes(id: i64, kind: Kind, o: &Opinion, tags: &[String], via: Via) -> String {
     let mut out = String::new();
     let mut inside: Vec<(Kind, f64)> = o
         .inside
@@ -250,11 +253,11 @@ pub fn notes(id: i64, kind: Kind, o: &Opinion, tags: &[String]) -> String {
         } else {
             out.push_str(&format!(
                 "note: Jev reads #{id} as a {} ({:.2}), not a {kind}: {}. If you agree, change \
-                 it: update_item {{\"id\": {id}, \"kind\": \"{}\"}}.\n",
+                 it: {}.\n",
                 o.kind,
                 o.p,
                 definition(o.kind),
-                o.kind
+                via.set_kind(id, o.kind)
             ));
         }
     }
@@ -297,38 +300,49 @@ pub fn notes(id: i64, kind: Kind, o: &Opinion, tags: &[String]) -> String {
         out.push_str(&format!(
             "note: Jev reads #{id} as also holding {name} ({p:.2}): {why}. Write it as its own \
              item if it is one: search first, and if a {k} already covers the subject, \
-             complement it (update_item); if not, create_item with kind {k}{what}. Then link \
-             {{\"src\": {id}, \"kind\": \"related\", \"dst\": <that {k}>}}.\n"
+             complement it ({}); if not, {}{what}. Then {}.\n",
+            via.update(),
+            via.create(k),
+            via.link(id, "related", format!("<that {k}>"))
         ));
     }
-    out.push_str(&topic_note(id, o, tags));
+    out.push_str(&topic_note(id, o, tags, via));
     out
 }
 
 /// The note on the item's topics, if any (see [`TOPIC_MIN`]).
-fn topic_note(id: i64, o: &Opinion, tags: &[String]) -> String {
+fn topic_note(id: i64, o: &Opinion, tags: &[String], via: Via) -> String {
     let Some((topic, p)) = &o.topic else {
         return String::new();
     };
     if tags.is_empty() {
+        let topics = match via {
+            Via::Mcp => "list_topics",
+            Via::Cli => "nomd topic ls",
+        };
         return format!(
             "note: #{id} has no topic, and work on its subject finds items by topic; Jev reads \
-             it as about {topic} ({p:.2}). Tag it: update_item {{\"id\": {id}, \"add_tags\": \
-             [\"{topic}\"]}}, or with the topic that fits (list_topics).\n"
+             it as about {topic} ({p:.2}). Tag it: {}, or with the topic that fits ({topics}).\n",
+            via.add_tag(id, topic)
         );
     }
     if *p < TOPIC_MIN || tags.iter().any(|t| t == topic) {
         return String::new();
     }
     let room = if tags.len() >= MAX_TAGS {
-        format!(" (it has {MAX_TAGS} already: swap the one that fits least with remove_tags)")
+        let remove = match via {
+            Via::Mcp => "remove_tags",
+            Via::Cli => "--remove",
+        };
+        format!(" (it has {MAX_TAGS} already: swap the one that fits least with {remove})")
     } else {
         String::new()
     };
     format!(
         "note: Jev reads #{id} as mainly about {topic} ({p:.2}), not among its topics ({}). If \
-         it is, tag it: update_item {{\"id\": {id}, \"add_tags\": [\"{topic}\"]}}{room}.\n",
-        tags.join(", ")
+         it is, tag it: {}{room}.\n",
+        tags.join(", "),
+        via.add_tag(id, topic)
     )
 }
 
@@ -573,7 +587,7 @@ mod tests {
     }
 
     fn said(judge: &Fake, kind: Kind) -> String {
-        second_opinion(Some(judge), 7, &ask(kind), &["net".to_owned()])
+        second_opinion(Some(judge), 7, &ask(kind), &["net".to_owned()], Via::Mcp)
     }
 
     fn opinion(kind: Kind, p: f64, inside: &[(Kind, f64)]) -> Fake {
@@ -609,6 +623,7 @@ mod tests {
                 ..ask(Kind::Task)
             },
             &tags,
+            Via::Mcp,
         )
     }
 
@@ -722,9 +737,58 @@ mod tests {
         );
     }
 
+    /// #378: `nomd add` names commands of the CLI, which has no
+    /// update_item or create_item.
+    #[test]
+    fn the_cli_is_told_its_own_commands() {
+        let o = Opinion {
+            kind: Kind::Bug,
+            p: 0.9,
+            inside: vec![(Kind::Decision, 0.9)],
+            topic: Some(("storage".to_owned(), 0.9)),
+        };
+        let n = notes(7, Kind::Note, &o, &[], Via::Cli);
+        assert!(
+            n.contains("If you agree, change it: nomd update 7 --kind bug."),
+            "{n}"
+        );
+        assert!(
+            n.contains("complement it (nomd update); if not, nomd add --kind decision (the choice"),
+            "{n}"
+        );
+        assert!(
+            n.contains("Then nomd link 7 related <that decision>."),
+            "{n}"
+        );
+        assert!(
+            n.contains(
+                "Tag it: nomd tag 7 --add storage, or with the topic that fits (nomd topic ls)."
+            ),
+            "{n}"
+        );
+        assert!(
+            !n.contains('{') && !n.contains("update_item") && !n.contains("create_item"),
+            "{n}"
+        );
+        let full = ["net", "docs", "build"].map(str::to_owned);
+        let o = Opinion {
+            kind: Kind::Task,
+            inside: Vec::new(),
+            ..o
+        };
+        let n = notes(7, Kind::Task, &o, &full, Via::Cli);
+        assert!(
+            n.ends_with(
+                "tag it: nomd tag 7 --add storage (it has 3 already: swap the one that fits \
+                 least with --remove).\n"
+            ),
+            "{n}"
+        );
+    }
+
     #[test]
     fn no_judge_says_nothing_and_a_failure_does_not_stop_anything() {
-        assert_eq!(second_opinion(None, 7, &ask(Kind::Task), &[]), "");
+        assert_eq!(second_opinion(None, 7, &ask(Kind::Task), &[], Via::Mcp), "");
         let n = said(&Fake(Err("no answer in 10 s".into())), Kind::Task);
         assert_eq!(
             n,

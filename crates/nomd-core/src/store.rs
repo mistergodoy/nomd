@@ -179,8 +179,9 @@ const KEPT_NEEDED: &str = "done on a task, bug or debt also says what it leaves 
 before closing, look at what this work found that is worth keeping once it is closed (a \
 measurement, how something was seen to behave, the cause of a defect, a reference, a \
 limit met). Record each as a note (create_item with kind note; a note already on the \
-subject is complemented instead, with update_item) and pass their ids in notes (--note in \
-the CLI); or, if there is nothing, say why in no_notes (--no-notes)";
+subject is complemented instead, with update_item, or nomd update --append in the CLI) and \
+pass their ids in notes (--note in the CLI); or, if there is nothing, say why in no_notes \
+(--no-notes)";
 
 impl Store {
     /// Opens (creating if needed) the database at `path` and migrates it.

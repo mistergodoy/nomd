@@ -27,6 +27,7 @@ use nomd_core::{
 };
 
 use output::{out, outln};
+use similar::Via;
 
 #[derive(Parser)]
 #[command(
@@ -68,6 +69,11 @@ enum Command {
         priority: u8,
         #[arg(short, long)]
         body: Option<String>,
+        /// Read the body from this file, UTF-8 or UTF-16 with its byte
+        /// order mark: a text with quotes, which Windows PowerShell 5.1
+        /// splits when it is an argument.
+        #[arg(long, value_name = "PATH", conflicts_with = "body")]
+        body_file: Option<PathBuf>,
         #[arg(long)]
         parent: Option<i64>,
         /// File the item is about (repeatable).
@@ -200,6 +206,17 @@ enum Command {
         #[arg(long)]
         full: bool,
     },
+    /// Change an item, what the MCP tool update_item does: title, body,
+    /// kind, priority, parent, due date, tags and file references, in one
+    /// write.
+    ///
+    /// `--append` adds the text of --body or --body-file at the end of the
+    /// body, after a blank line: how an item already recorded is
+    /// complemented, as the refusal of `nomd add` asks. A text with quotes
+    /// goes by file in Windows PowerShell 5.1, which splits it as an
+    /// argument. A title or body that now cites #N with no link gets the
+    /// link suggested.
+    Update(UpdateArgs),
     /// Add or remove an item's tags: `nomd tag 3 --add busca --remove decisao`.
     Tag {
         id: i64,
@@ -257,9 +274,10 @@ enum Command {
         summary: Option<String>,
         /// With `done` on a task, bug or debt, this or --no-notes is
         /// required: a note recorded from this work (`nomd add --kind
-        /// note`), something worth keeping once it closes (a measurement,
-        /// how something behaved, the cause of a defect). Repeatable;
-        /// linked to it as related.
+        /// note`, or one already on the subject complemented with `nomd
+        /// update ID --append`), something worth keeping once it closes (a
+        /// measurement, how something behaved, the cause of a defect).
+        /// Repeatable; linked to it as related.
         #[arg(long = "note")]
         notes: Vec<i64>,
         /// With `done`, instead of --note: why nothing in this work is
@@ -477,6 +495,71 @@ enum Command {
     /// from its transcript (started by the hooks in the background).
     #[command(hide = true)]
     SummarizeSession { id: i64 },
+}
+
+/// `nomd update` (#378): the fields of the MCP tool update_item.
+#[derive(clap::Args)]
+struct UpdateArgs {
+    id: i64,
+    /// New title, one line.
+    #[arg(short, long)]
+    title: Option<String>,
+    /// New body; with --append, the text to add.
+    #[arg(short, long, group = "text")]
+    body: Option<String>,
+    /// The body (with --append, the text to add) from this file: UTF-8,
+    /// or UTF-16 with its byte order mark.
+    #[arg(long, value_name = "PATH", group = "text")]
+    body_file: Option<PathBuf>,
+    /// Add the text at the end of the body, after a blank line, instead
+    /// of replacing it.
+    #[arg(long, requires = "text")]
+    append: bool,
+    /// Remove the body.
+    #[arg(long, conflicts_with = "text")]
+    clear_body: bool,
+    /// task, debt, decision, note or bug.
+    #[arg(short, long)]
+    kind: Option<Kind>,
+    /// 0 (highest) to 4.
+    #[arg(short, long, value_parser = clap::value_parser!(u8).range(0..=4))]
+    priority: Option<u8>,
+    /// New parent item.
+    #[arg(long, conflicts_with = "clear_parent")]
+    parent: Option<i64>,
+    /// No parent any more.
+    #[arg(long)]
+    clear_parent: bool,
+    /// Keep the item even if its branch is discarded; `--permanent
+    /// false` undoes it.
+    #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true")]
+    permanent: Option<bool>,
+    /// Topic to add (repeatable).
+    #[arg(long = "add-tag", value_name = "TOPIC")]
+    add_tags: Vec<String>,
+    /// Tag to remove (repeatable), applied before --add-tag.
+    #[arg(long = "remove-tag", value_name = "TAG")]
+    remove_tags: Vec<String>,
+    /// Repository-relative path to add as a reference (repeatable).
+    #[arg(long = "add-file", value_name = "PATH")]
+    add_files: Vec<String>,
+    /// File reference to remove (repeatable), as `show` lists it;
+    /// applied before --add-file.
+    #[arg(long = "remove-file", value_name = "PATH")]
+    remove_files: Vec<String>,
+    /// Due date, YYYY-MM-DD.
+    #[arg(long, conflicts_with_all = ["clear_due", "reviewed"])]
+    due: Option<String>,
+    /// Remove the due date (and the period).
+    #[arg(long, conflicts_with = "reviewed")]
+    clear_due: bool,
+    /// Period in days (recurring); 0 makes it a one-off.
+    #[arg(long, conflicts_with = "reviewed")]
+    every: Option<i64>,
+    /// A recurring item was reviewed: its due date moves on, in the
+    /// same write as the rest (the body with what the review found).
+    #[arg(long)]
+    reviewed: bool,
 }
 
 #[derive(Subcommand)]
@@ -751,6 +834,110 @@ fn start(store: &mut Store, id: Option<i64>) -> Result<()> {
     Ok(())
 }
 
+/// `nomd update` (#378): the patch the MCP tool update_item would make of
+/// the same fields, applied and answered as that tool does
+/// ([`mcp::update`]). Out of `run`, whose frame is already large.
+fn update(store: &mut Store, a: UpdateArgs) -> Result<()> {
+    let text = match (a.body, a.body_file) {
+        // An empty --body would clear the body by mistake (an empty
+        // variable); and Windows PowerShell 5.1 drops an empty argument.
+        (Some(t), _) if t.trim().is_empty() => {
+            bail!("--body is empty: to remove the body, use --clear-body")
+        }
+        (Some(t), _) => Some(t),
+        (None, Some(path)) => Some(text_file(&path)?),
+        (None, None) => None,
+    };
+    let body = match text {
+        // The body read, then written whole, as an agent of the MCP tool
+        // does: a body changed in between is replaced (its history keeps
+        // it).
+        Some(t) if a.append => {
+            let cur = store.get_item(a.id)?.body.unwrap_or_default();
+            let cur = cur.trim_end();
+            let t = t.trim();
+            Some(Some(if cur.is_empty() {
+                t.to_owned()
+            } else {
+                format!("{cur}\n\n{t}")
+            }))
+        }
+        Some(t) => Some(Some(t)),
+        None if a.clear_body => Some(None),
+        None => None,
+    };
+    let patch = ItemPatch {
+        kind: a.kind,
+        title: a.title,
+        body,
+        priority: a.priority,
+        parent_id: if a.clear_parent {
+            Some(None)
+        } else {
+            a.parent.map(Some)
+        },
+        permanent: a.permanent,
+        due: if a.clear_due {
+            Some(None)
+        } else {
+            a.due.map(Some)
+        },
+        every: a.every.map(|n| Some(n).filter(|n| *n != 0)),
+        reviewed: a.reviewed,
+        remove_refs: a
+            .remove_files
+            .into_iter()
+            .map(|f| (RefKind::File, f))
+            .collect(),
+        add_refs: a
+            .add_files
+            .into_iter()
+            .map(|f| (RefKind::File, f))
+            .collect(),
+        remove_tags: a.remove_tags,
+        add_tags: a.add_tags,
+    };
+    if nothing_given(&patch) {
+        bail!("give what changes: `nomd update --help` lists the options");
+    }
+    outln!("{}", mcp::update(store, a.id, patch, Via::Cli)?);
+    Ok(())
+}
+
+/// No field, tag, reference or review in `patch`.
+fn nothing_given(p: &ItemPatch) -> bool {
+    p.kind.is_none()
+        && p.title.is_none()
+        && p.body.is_none()
+        && p.priority.is_none()
+        && p.parent_id.is_none()
+        && p.permanent.is_none()
+        && p.due.is_none()
+        && p.every.is_none()
+        && !p.reviewed
+        && p.remove_refs.is_empty()
+        && p.add_refs.is_empty()
+        && p.remove_tags.is_empty()
+        && p.add_tags.is_empty()
+}
+
+/// The text of a file given for a body (`--body-file`): UTF-8, or UTF-16
+/// with its byte order mark, which the `>` of Windows PowerShell 5.1
+/// writes; the mark taken off and CRLF read as LF, as a body typed in
+/// would come. What does not read whole is refused, never recorded with
+/// letters lost (as `import-md` does, #351), and so is a file with no text.
+fn text_file(path: &Path) -> Result<String> {
+    let raw = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let mdarchive::Text { text, lost } = mdarchive::decode(&raw);
+    if let Some(why) = lost {
+        bail!("{}: {why}; save it as UTF-8", path.display());
+    }
+    if text.trim().is_empty() {
+        bail!("{} has no text", path.display());
+    }
+    Ok(text.replace("\r\n", "\n"))
+}
+
 /// Claude Code puts its session id in the environment of the commands its
 /// agent runs: the same id the hooks receive as `session_id`.
 pub(crate) const CLAUDE_SESSION_ENV: &str = "CLAUDE_CODE_SESSION_ID";
@@ -1021,6 +1208,7 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
             kind,
             priority,
             body,
+            body_file,
             parent,
             files,
             tags,
@@ -1033,7 +1221,10 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
             new.due = due;
             new.every = every;
             new.priority = priority;
-            new.body = body;
+            new.body = match body_file {
+                Some(path) => Some(text_file(&path)?),
+                None => body,
+            };
             new.parent_id = parent;
             new.permanent = permanent;
             new.refs = files.into_iter().map(|f| (RefKind::File, f)).collect();
@@ -1052,7 +1243,7 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
                 };
                 match similar::check(store, judge.as_ref(), &ask, None) {
                     Ok(f) => {
-                        if let Some(no) = f.refusal(&not_same_as, true) {
+                        if let Some(no) = f.refusal(&not_same_as, Via::Cli) {
                             anyhow::bail!("{no}");
                         }
                         found = f;
@@ -1069,9 +1260,9 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
             // on.
             out!(
                 "{warn}{}{}{}",
-                found.conflicts(id),
-                found.links(id),
-                similar::citation_note(id, &cited, &found.suggested())
+                found.conflicts(id, Via::Cli),
+                found.links(id, Via::Cli),
+                similar::citation_note(id, &cited, &found.suggested(), Via::Cli)
             );
             // A second opinion on the kind and the topic (#231, #238), after
             // the item exists.
@@ -1086,7 +1277,7 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
             let tags = store.show(id)?.tags;
             out!(
                 "{}",
-                kind_judge::second_opinion(judge.as_deref(), id, &ask, &tags)
+                kind_judge::second_opinion(judge.as_deref(), id, &ask, &tags, Via::Cli)
             );
         }
         Command::Citations { id, limit } => {
@@ -1329,6 +1520,7 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
             // Counts as a pull for the metrics, inside a session.
             store.record_pull_seen(id, "nomd show", &text, mark)?;
         }
+        Command::Update(args) => update(store, args)?,
         Command::Tag { id, add, remove } => {
             // One write (#253): a tag refused keeps the ones --remove named.
             let patch = ItemPatch {
@@ -1379,7 +1571,7 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
                 store.finish_item(id, summary.as_deref(), kept.as_ref())?;
                 let cited =
                     store.unlinked_citations(id, summary.as_deref().unwrap_or(""), &before)?;
-                note = similar::citation_note(id, &cited, &[]);
+                note = similar::citation_note(id, &cited, &[], Via::Cli);
             } else if summary.is_some() || !notes.is_empty() || no_notes.is_some() {
                 anyhow::bail!("--summary, --note and --no-notes are only accepted with done");
             } else {

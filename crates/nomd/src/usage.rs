@@ -73,6 +73,11 @@ pub const CLI: &[Entry] = &[
                 "Recorrente: vence no dia 13, depois a cada 7 dias, quando revisado.",
             ),
             ex(
+                r#"nomd add "Upload fails with 503" -k note --body-file found.md"#,
+                "The body from a file: a text with quotes, which Windows PowerShell 5.1 splits as an argument.",
+                "O corpo de um arquivo: texto com aspas, que o Windows PowerShell 5.1 parte como argumento.",
+            ),
+            ex(
                 r#"nomd add "Retry uploads on 503" -k bug --not-same-as 12"#,
                 "The judge read it as #12; looked at, it is not the same: create it anyway.",
                 "O juiz leu como o #12; conferido, não é o mesmo: cria assim mesmo.",
@@ -193,6 +198,37 @@ pub const CLI: &[Entry] = &[
                 "nomd show 12 --full",
                 "Whole again, though this session already got it since its last compaction.",
                 "Inteiro de novo, mesmo que esta sessão já o tenha recebido desde a última compactação.",
+            ),
+        ],
+    },
+    Entry {
+        name: "update",
+        pt: "Muda um item, o que a ferramenta update_item faz: título, corpo, tipo, prioridade, pai, prazo, assuntos e arquivos, numa escrita só",
+        examples: &[
+            ex(
+                r#"nomd update 12 --append --body "Also fails on 502.""#,
+                "Complements #12: the text goes at the end of its body, after a blank line.",
+                "Complementa o #12: o texto vai no fim do corpo, depois de uma linha em branco.",
+            ),
+            ex(
+                "nomd update 12 --append --body-file found.md",
+                "The same, with the text in a file: a text with quotes, which Windows PowerShell 5.1 splits as an argument.",
+                "O mesmo, com o texto num arquivo: texto com aspas, que o Windows PowerShell 5.1 parte como argumento.",
+            ),
+            ex(
+                "nomd update 7 --kind bug --add-tag net",
+                "Another kind and a topic, in one write.",
+                "Outro tipo e um assunto, numa escrita só.",
+            ),
+            ex(
+                r#"nomd update 12 -t "Retry the upload on 502 and 503" -p 1"#,
+                "A new title and priority.",
+                "Novo título e nova prioridade.",
+            ),
+            ex(
+                "nomd update 2 --reviewed --append --body-file review.md",
+                "A recurring item reviewed, with what the review found, in the same write.",
+                "Um item recorrente revisado, com o que a revisão achou, na mesma escrita.",
             ),
         ],
     },
