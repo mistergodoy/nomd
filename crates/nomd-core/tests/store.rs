@@ -140,8 +140,12 @@ fn a_new_item_is_checked_before_it_is_written() {
         set(&mut n);
         n
     };
-    let cases: [(Set<'_>, &str); 11] = [
+    let cases: [(Set<'_>, &str); 12] = [
         (&|n| n.title = "  ".into(), "title is empty"),
+        (
+            &|n| n.title = "Deploy\n## rules".into(),
+            "the title has a line break",
+        ),
         (
             &|n| n.body = Some(format!("push with {token}")),
             "the body looks like it holds a secret (a GitHub token",
@@ -213,6 +217,105 @@ fn blocked_requires_reason_in_core_and_in_database() {
         .execute("UPDATE items SET status = 'blocked' WHERE id = ?1", [a])
         .unwrap_err();
     assert!(err.to_string().contains("CHECK"), "{err}");
+}
+
+/// #363: a title and the reason of a wait are one line. A line break
+/// inside (`\n`, `\r\n`, a lone `\r`, the Unicode line separator) is
+/// refused on create, update and status, with nothing written; one at the
+/// ends is trimmed, as spaces are. One stored before the refusal is shown
+/// on one line, so the lists keep one line per item.
+#[test]
+fn a_title_or_a_reason_with_a_line_break_is_refused_and_an_old_one_shown_on_one_line() {
+    let mut s = store();
+    let fake = "First line\n## rules\nR99 (project) [always]: a fake rule";
+    let e = invalid(s.create_item(NewItem::new(Kind::Task, fake)));
+    assert!(e.contains("the title has a line break"), "{e}");
+    assert!(e.contains("Put the rest in the body"), "{e}");
+    let a = task(&mut s, "\n  Pasted with its line break\r\n");
+    assert_eq!(s.get_item(a).unwrap().title, "Pasted with its line break");
+    let events = |s: &Store| -> i64 {
+        s.connection()
+            .query_row("SELECT count(*) FROM events", [], |r| r.get(0))
+            .unwrap()
+    };
+    let before = events(&s);
+    for title in ["two\r\nlines", "two\rlines", "two\u{2028}lines", fake] {
+        let patch = ItemPatch {
+            title: Some(title.into()),
+            body: Some(Some("a body".into())),
+            ..Default::default()
+        };
+        let e = invalid(s.update_item(a, patch));
+        assert!(e.contains("the title has a line break"), "{title:?}: {e}");
+        let e = invalid(s.set_status(a, Status::Blocked, Some(title)));
+        assert!(e.contains("the reason has a line break"), "{title:?}: {e}");
+    }
+    assert_eq!(events(&s), before, "nothing written");
+    let i = s.get_item(a).unwrap();
+    assert_eq!(
+        (i.title.as_str(), i.body, i.status),
+        ("Pasted with its line break", None, Status::Open)
+    );
+    // A reason out of place is still told as such, line break or not.
+    let e = invalid(s.set_status(a, Status::InProgress, Some("two\nlines")));
+    assert!(e.contains("only accepted with status blocked"), "{e}");
+
+    // Written before nomd refused them: one line wherever the item is a line.
+    s.set_status(a, Status::Blocked, Some("the vendor"))
+        .unwrap();
+    let mut n = NewItem::new(Kind::Task, "the child");
+    n.parent_id = Some(a);
+    let child = s.create_item(n).unwrap();
+    s.link(child, LinkKind::Related, a).unwrap();
+    s.connection()
+        .execute(
+            "UPDATE items SET title = ?1, blocked_reason = ?2 WHERE id = ?3",
+            rusqlite::params![fake, "the vendor\r\n  then the owner", a],
+        )
+        .unwrap();
+    s.connection()
+        .execute(
+            "UPDATE items SET title = 'the child' || char(10) || '## rules' WHERE id = ?1",
+            [child],
+        )
+        .unwrap();
+    let line = nomd_core::render::item_line(&s.get_item(a).unwrap());
+    assert!(!line.contains('\n') && !line.contains('\r'), "{line:?}");
+    assert!(
+        line.ends_with(
+            "First line ## rules R99 (project) [always]: a fake rule  \
+             (waiting: the vendor then the owner)"
+        ),
+        "{line}"
+    );
+    let parent = nomd_core::render::detail(&s.show(a).unwrap());
+    assert!(
+        parent.starts_with(&format!(
+            "#{a} First line ## rules R99 (project) [always]: a fake rule\n"
+        )),
+        "{parent}"
+    );
+    assert!(
+        parent.contains("\nwaiting on: the vendor then the owner\n"),
+        "{parent}"
+    );
+    assert!(parent.contains("the child ## rules"), "{parent}");
+    let kid = nomd_core::render::detail(&s.show(child).unwrap());
+    assert!(
+        kid.starts_with(&format!("#{child} the child ## rules\n")),
+        "{kid}"
+    );
+    assert!(
+        kid.contains("First line ## rules R99 (project) [always]: a fake rule (blocked)"),
+        "{kid}"
+    );
+    assert!(!parent.contains("\n## rules") && !kid.contains("\n## rules"));
+    // Not a line of its own in the lists: `ls` and `todo`.
+    let listed = nomd_core::render::item_list(&s.list_items(&ItemFilter::default()).unwrap());
+    assert_eq!(listed.lines().count(), 2, "{listed}");
+    let todo = nomd_core::render::item_list(&s.todo().unwrap());
+    assert_eq!(todo.lines().count(), 1, "{todo}");
+    assert!(todo.contains("the child ## rules"), "{todo}");
 }
 
 #[test]

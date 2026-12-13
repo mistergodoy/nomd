@@ -530,8 +530,9 @@ impl Store {
     // ---------------------------------------------------------------- writes
 
     /// What [`Store::create_item`] refuses, checked without writing: the
-    /// title, the priority, a secret in the title or the body, the due date
-    /// and its period, the parent, the tags and the file references. Run it
+    /// title (empty, or with a line break: #363), the priority, a secret in
+    /// the title or the body, the due date and its period, the parent, the
+    /// tags and the file references. Run it
     /// before the item goes anywhere else (#245): the judge of what is
     /// already recorded sends the title and the body out of the machine,
     /// and a secret has to be refused before that, not after.
@@ -781,8 +782,9 @@ impl Store {
         })
     }
 
-    /// Changes the status. `blocked` requires a reason; any other status
-    /// refuses one. Closing releases a claim; reopening unarchives.
+    /// Changes the status. `blocked` requires a reason, of one line (#363);
+    /// any other status refuses one. Closing releases a claim; reopening
+    /// unarchives.
     /// A task, bug or debt moved to in_progress is claimed for the actor
     /// if no one holds it, and one closed as done goes through
     /// [`Store::finish_item`], with what was done (#225).
@@ -817,6 +819,7 @@ impl Store {
                     "a reason is only accepted with status blocked",
                 ));
             }
+            (_, Some(r)) => check_reason(r)?,
             _ => {}
         }
         self.write(|w| {
@@ -2605,13 +2608,35 @@ pub(crate) fn link_id(src: i64, kind: LinkKind, dst: i64) -> String {
     format!("{src}:{dst}:{kind}")
 }
 
+/// The title, without the spaces around it: refused empty or with a line
+/// break inside (#363). It is shown on its item's line in every list of
+/// one line per item (`ls`, `todo`, the children in `show`, the start's
+/// lists and index), where what follows a break would read as another
+/// entry or a section of nomd's own.
 fn clean_title(title: &str) -> Result<&str> {
     let t = title.trim();
     if t.is_empty() {
         Err(Error::invalid("title is empty"))
+    } else if t.contains(crate::render::is_line_break) {
+        Err(Error::invalid(
+            "the title has a line break: a title is one line, shown on its item's line in \
+             the lists. Put the rest in the body",
+        ))
     } else {
         Ok(t)
     }
+}
+
+/// The reason of a wait is refused with a line break inside (#363), as a
+/// title is: it is shown after the title, on the item's line.
+fn check_reason(reason: &str) -> Result<()> {
+    if reason.contains(crate::render::is_line_break) {
+        return Err(Error::invalid(
+            "the reason has a line break: the reason of a wait is one line, shown after the \
+             title on its item's line in the lists",
+        ));
+    }
+    Ok(())
 }
 
 fn clean_opt(text: Option<&str>) -> Option<&str> {

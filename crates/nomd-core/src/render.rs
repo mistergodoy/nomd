@@ -2,6 +2,7 @@
 //! agents read exactly the same thing. Compact on purpose: every line an
 //! agent reads costs context.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::sync::OnceLock;
 
@@ -21,14 +22,48 @@ pub fn time(t: &str) -> String {
     TIME_FORMAT.get().map_or_else(|| t.to_owned(), |f| f(t))
 }
 
+/// A character that ends a line: the `\n` and `\r` of `\r\n`, a `\r` alone,
+/// and the other line terminators of Unicode (vertical tab, form feed,
+/// NEL, the line and paragraph separators), which a terminal or a reader
+/// may also show as a new line. A title and the reason of a wait refuse
+/// them (#363).
+pub fn is_line_break(c: char) -> bool {
+    matches!(
+        c,
+        '\n' | '\r' | '\u{0B}' | '\u{0C}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+    )
+}
+
+/// `text` on one line: each line break, with the spaces around it, becomes
+/// one space (#363). For a title or a reason of a wait stored before nomd
+/// refused line breaks in them: the line of its item stays one line, and
+/// what came after the break does not read as an entry or a section of its
+/// own. Text with no line break comes back as it is.
+pub fn one_line(text: &str) -> Cow<'_, str> {
+    if !text.contains(is_line_break) {
+        return Cow::Borrowed(text);
+    }
+    let parts: Vec<&str> = text
+        .split(is_line_break)
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    Cow::Owned(parts.join(" "))
+}
+
 /// One line per item: `#12   P1 task     in_progress Title  [claimed by x]`.
+/// The title and the reason of a wait go on one line ([`one_line`]).
 pub fn item_line(i: &Item) -> String {
     let mut line = format!(
         "#{:<4} P{} {:<8} {:<11} {}",
-        i.id, i.priority, i.kind, i.status, i.title
+        i.id,
+        i.priority,
+        i.kind,
+        i.status,
+        one_line(&i.title)
     );
     if let Some(r) = &i.blocked_reason {
-        let _ = write!(line, "  (waiting: {r})");
+        let _ = write!(line, "  (waiting: {})", one_line(r));
     }
     if let Some(c) = &i.claimed_by {
         let _ = write!(line, "  [claimed by {c}]");
@@ -210,14 +245,14 @@ pub fn resolution_label(status: crate::model::Status) -> &'static str {
 pub fn detail_with(d: &ItemDetail, history: History) -> String {
     let i = &d.item;
     let mut out = String::new();
-    let _ = writeln!(out, "#{} {}", i.id, i.title);
+    let _ = writeln!(out, "#{} {}", i.id, one_line(&i.title));
     let _ = writeln!(
         out,
         "kind: {}   status: {}   priority: P{}",
         i.kind, i.status, i.priority
     );
     if let Some(r) = &i.blocked_reason {
-        let _ = writeln!(out, "waiting on: {r}");
+        let _ = writeln!(out, "waiting on: {}", one_line(r));
     }
     if let Some(due) = &i.due {
         let _ = writeln!(out, "due: {due}{}", every(i.every));
@@ -281,7 +316,9 @@ pub fn detail_with(d: &ItemDetail, history: History) -> String {
             let _ = writeln!(
                 out,
                 "  {a} {} {b}: {} ({})",
-                l.kind, l.other_title, l.other_status
+                l.kind,
+                one_line(&l.other_title),
+                l.other_status
             );
         }
     }
@@ -449,7 +486,7 @@ pub fn changes(i: &Item, since: &str, events: &[Event], body_max: Option<usize>)
     Some(format!(
         "#{} {}\n  changed since you got it ({}); only the changes, the rest is as you have it:\n{}",
         i.id,
-        i.title,
+        one_line(&i.title),
         time(since),
         lines.join("\n")
     ))
@@ -462,7 +499,7 @@ pub fn unchanged(i: &Item, since: &str) -> String {
         "#{} {}: unchanged since you got it ({}); this conversation still has it \
          (ask show for the full item to get it again)",
         i.id,
-        i.title,
+        one_line(&i.title),
         time(since)
     )
 }

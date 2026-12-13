@@ -57,6 +57,7 @@
 
 use std::time::Duration;
 
+use nomd_core::render::one_line;
 use nomd_core::{Item, Kind, Rule, Store};
 use serde_json::{Map, Value, json};
 
@@ -223,7 +224,7 @@ impl Found {
         }
         let lines: String = same
             .iter()
-            .map(|(i, p)| format!("#{} ({p:.2}) {}: {}\n", i.id, i.kind, i.title))
+            .map(|(i, p)| format!("#{} ({p:.2}) {}: {}\n", i.id, i.kind, one_line(&i.title)))
             .collect();
         let ids: Vec<String> = same.iter().map(|(i, _)| i.id.to_string()).collect();
         let again = if cli {
@@ -279,7 +280,10 @@ impl Found {
                      you decide. Link them only if work on one needs the other: link \
                      {{\"src\": {id}, \"kind\": \"related\", \"dst\": {}}} (blocks, if one \
                      waits on the other).\n",
-                    i.id, i.kind, i.title, i.id
+                    i.id,
+                    i.kind,
+                    one_line(&i.title),
+                    i.id
                 )
             })
             .collect()
@@ -304,7 +308,7 @@ impl Found {
                          (update_item); if both hold, leave them.\n",
                         n = i.id,
                         kind = i.kind,
-                        title = i.title,
+                        title = one_line(&i.title),
                     ),
                 )
             })
@@ -367,7 +371,7 @@ pub fn citation_note(id: i64, cited: &[Item], skip: &[i64]) -> String {
     };
     let names: Vec<String> = cited
         .iter()
-        .map(|i| format!("#{} ({}: {})", i.id, i.kind, i.title))
+        .map(|i| format!("#{} ({}: {})", i.id, i.kind, one_line(&i.title)))
         .collect();
     format!(
         "note: #{id} cites {} with no link between them. A suggestion: you decide. Link the \

@@ -52,6 +52,7 @@ enum Command {
     },
     /// Create an item.
     Add {
+        /// One line: the details go in --body.
         title: String,
         /// task, debt, decision, note or bug.
         #[arg(short, long, default_value = "task")]
@@ -240,7 +241,7 @@ enum Command {
     Status {
         id: i64,
         status: Status,
-        /// Required for `blocked`: what the item is waiting on.
+        /// Required for `blocked`: what the item is waiting on, in one line.
         #[arg(long)]
         reason: Option<String>,
         /// With `done`: what was done, fixed or implemented (commits,
@@ -1067,9 +1068,21 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
             let total: usize = found.iter().map(|(_, c)| c.len()).sum();
             let shown = limit.unwrap_or(found.len()).min(found.len());
             for (item, cited) in &found[..shown] {
-                println!("#{} {}/{}: {}", item.id, item.kind, item.status, item.title);
+                println!(
+                    "#{} {}/{}: {}",
+                    item.id,
+                    item.kind,
+                    item.status,
+                    render::one_line(&item.title)
+                );
                 for c in cited {
-                    println!("  cites #{} {}/{}: {}", c.id, c.kind, c.status, c.title);
+                    println!(
+                        "  cites #{} {}/{}: {}",
+                        c.id,
+                        c.kind,
+                        c.status,
+                        render::one_line(&c.title)
+                    );
                 }
             }
             if shown < found.len() {
@@ -1121,7 +1134,7 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
                         } else {
                             ""
                         };
-                        println!("#{} {p:.2} {}{mark}", i.id, i.title);
+                        println!("#{} {p:.2} {}{mark}", i.id, render::one_line(&i.title));
                     }
                     if !found.related.is_empty() {
                         println!("bearing on it, any kind:");
@@ -1132,7 +1145,12 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
                         } else {
                             ""
                         };
-                        println!("#{} {p:.2} {}: {}{mark}", i.id, i.kind, i.title);
+                        println!(
+                            "#{} {p:.2} {}: {}{mark}",
+                            i.id,
+                            i.kind,
+                            render::one_line(&i.title)
+                        );
                     }
                     if !found.conflict.is_empty() || !found.rule_conflict.is_empty() {
                         println!("diverging from it (a decision), decisions, notes and rules:");
@@ -1145,7 +1163,13 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
                         }
                     };
                     for (i, p) in &found.conflict {
-                        println!("#{} {p:.2} {}: {}{}", i.id, i.kind, i.title, mark(*p));
+                        println!(
+                            "#{} {p:.2} {}: {}{}",
+                            i.id,
+                            i.kind,
+                            render::one_line(&i.title),
+                            mark(*p)
+                        );
                     }
                     for (r, p) in &found.rule_conflict {
                         println!(
@@ -1166,19 +1190,19 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
                         println!("(nothing alike)");
                     }
                     for i in &c.same {
-                        println!("#{} {}", i.id, i.title);
+                        println!("#{} {}", i.id, render::one_line(&i.title));
                     }
                     if !c.related.is_empty() {
                         println!("bearing on it, any kind:");
                     }
                     for i in &c.related {
-                        println!("#{} {}: {}", i.id, i.kind, i.title);
+                        println!("#{} {}: {}", i.id, i.kind, render::one_line(&i.title));
                     }
                     if !c.conflict.is_empty() || !c.rules.is_empty() {
                         println!("diverging from it (a decision), decisions, notes and rules:");
                     }
                     for i in &c.conflict {
-                        println!("#{} {}: {}", i.id, i.kind, i.title);
+                        println!("#{} {}: {}", i.id, i.kind, render::one_line(&i.title));
                     }
                     for r in &c.rules {
                         println!("R{} rule: {}", r.id, similar::rule_start(&r.text));

@@ -473,6 +473,7 @@ pub struct CreateItem {
     /// One of: task, debt, decision, note, bug. Default: task.
     #[serde(default)]
     kind: Option<String>,
+    /// One line: the details go in the body.
     title: String,
     /// Details: context, acceptance criteria, what was tried, why.
     #[serde(default)]
@@ -508,6 +509,7 @@ pub struct CreateItem {
 pub struct UpdateItem {
     #[serde(alias = "item", alias = "item_id", deserialize_with = "flex::id")]
     id: i64,
+    /// New title, one line.
     #[serde(default)]
     title: Option<String>,
     /// New body; an empty string clears it.
@@ -560,7 +562,7 @@ pub struct SetStatus {
     /// One of: open, in_progress, blocked, done, discarded.
     status: String,
     /// Required for blocked (and only for it): what the item waits on outside the
-    /// tracker. Blocking by another item is a `blocks` link instead.
+    /// tracker, in one line. Blocking by another item is a `blocks` link instead.
     #[serde(default)]
     reason: Option<String>,
     /// Required for done on a task, bug or debt (and only with done): what

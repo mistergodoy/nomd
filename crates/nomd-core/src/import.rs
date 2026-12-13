@@ -256,8 +256,12 @@ fn is_next_heading(h: &str) -> bool {
 }
 
 /// Long first lines become a short title, with the full text as the body.
+/// The title is one line, as the store asks (#363): a line break in the
+/// text (a file name that has one) becomes a space, not a refusal that
+/// would stop the whole import.
 fn title_and_body(text: &str) -> (String, Option<String>) {
-    let text = text.trim();
+    let text = crate::render::one_line(text.trim());
+    let text = text.as_ref();
     if text.chars().count() <= TITLE_MAX {
         return (text.to_owned(), None);
     }
@@ -1613,6 +1617,25 @@ mod tests {
         let (t, b) = title_and_body(&long);
         assert!(t.chars().count() <= TITLE_MAX && t.ends_with('…'));
         assert_eq!(b.as_deref(), Some(long.trim()));
+    }
+
+    /// #363: a title is one line, as the store asks. A line break in the
+    /// text (a file name with one, on Linux) becomes a space: the store
+    /// would refuse it and stop the import.
+    #[test]
+    fn an_imported_title_is_one_line() {
+        let (t, b) = title_and_body("notes\nfrom\r\n  the team");
+        assert_eq!((t.as_str(), b), ("notes from the team", None));
+        let mut s = Store::open_in_memory(crate::Actor::default()).unwrap();
+        let e = parse(
+            FileClass::Sections(Kind::Note),
+            "notes\nfrom the team",
+            "Some text.\n",
+        );
+        let r = s.import_entries("notes\nfrom the team.md", &e).unwrap();
+        assert_eq!(r.items, 1);
+        let i = s.list_items(&Default::default()).unwrap();
+        assert_eq!(i[0].title, "notes from the team");
     }
 
     /// #352: one file, however the command names it and from wherever it
