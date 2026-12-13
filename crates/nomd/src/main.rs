@@ -477,8 +477,9 @@ enum MdCommand {
     /// Inventory of the worktree's markdown files (dry run by default).
     ///
     /// Every one moves to the archive with --apply, README included, but
-    /// Claude Code's own configuration (.claude/skills, commands, agents...),
-    /// what --exclude names, and files put back before. The next session
+    /// Claude Code's own configuration (.claude/skills, commands, agents...,
+    /// in a .claude folder at any depth), what --exclude names, and files
+    /// put back before. The next session
     /// reads each by its content, not its name, and converts it into the
     /// database. Files stay archived: `nomd md restore` puts one back.
     Scan {

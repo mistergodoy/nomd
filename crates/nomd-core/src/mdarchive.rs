@@ -12,8 +12,9 @@
 //!    (tracked, or untracked and not ignored), with its size, lines and
 //!    SHA-256. Every one is archived but Claude Code's own configuration
 //!    (`.claude/skills`, `commands`, `agents`, `output-styles`,
-//!    `plugins`), what `--exclude` names, and a file put back before
-//!    with the same content, at the path it was put back to. A README
+//!    `plugins`, in a `.claude` folder at any depth, a package's in a
+//!    monorepo included), what `--exclude` names, and a file put back
+//!    before with the same content, at the path it was put back to. A README
 //!    goes too, and stays archived. Any other file whose content is
 //!    already in the inventory is a duplicate, a copy of a file put back
 //!    included.
@@ -192,6 +193,12 @@ fn is_markdown(path: &str) -> bool {
 /// Code's own configuration, which it reads as such (a skill, a command,
 /// an agent), not as memory. Everything else is judged by its content,
 /// by the agent, never by its name (#133).
+///
+/// In a `.claude` folder at any depth, not only the worktree's (#350):
+/// Claude Code finds the skills of a nested one (`packages/web/.claude`,
+/// in a monorepo), and a package opened on its own has its `.claude` as
+/// the project's. The folder has to be named `.claude` itself
+/// (`my.claude/skills` is not one).
 fn kept_by_rule(path: &str) -> Option<&'static str> {
     let lower = path.to_lowercase();
     const CLAUDE_CONFIG: [&str; 5] = [
@@ -203,7 +210,7 @@ fn kept_by_rule(path: &str) -> Option<&'static str> {
     ];
     CLAUDE_CONFIG
         .iter()
-        .any(|c| lower.starts_with(c))
+        .any(|c| lower.starts_with(c) || lower.contains(&format!("/{c}")))
         .then_some("Claude Code configuration")
 }
 

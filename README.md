@@ -364,7 +364,9 @@ It lists every `.md` git knows in the worktree (tracked, or untracked and not
 ignored, subfolders included) with its lines, how many parts the agent will
 read it in, the start of its SHA-256 and what happens to it. Only Claude
 Code's own configuration stays (`.claude/skills`, `commands`, `agents`,
-`output-styles`, `plugins`). To keep more where it is:
+`output-styles`, `plugins`), in a `.claude` folder at any depth, so a
+package's own (`packages/web/.claude/skills`) stays too. To keep more where
+it is:
 
 ```sh
 nomd md scan --exclude "docs/site/**"

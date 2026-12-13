@@ -314,7 +314,9 @@ Ele lista cada `.md` que o git conhece na worktree (versionado, ou não
 versionado e não ignorado, subpastas incluídas) com as linhas, em quantas
 partes o agente vai lê-lo, o começo do SHA-256 e o que vai acontecer com ele.
 Só a configuração do próprio Claude Code fica (`.claude/skills`, `commands`,
-`agents`, `output-styles`, `plugins`). Para manter mais coisa onde está:
+`agents`, `output-styles`, `plugins`), numa pasta `.claude` de qualquer nível,
+então a de um pacote (`packages/web/.claude/skills`) fica também. Para manter
+mais coisa onde está:
 
 ```sh
 nomd md scan --exclude "docs/site/**"

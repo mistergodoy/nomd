@@ -229,6 +229,58 @@ fn write(root: &Path, path: &str, text: &str) {
     std::fs::write(p, text).unwrap();
 }
 
+/// #350: Claude Code's configuration stays in a `.claude` folder at any
+/// depth (a package of a monorepo), not only the worktree's; the memory
+/// beside it (`CLAUDE.md`, `rules/`) goes, and a folder only ending in
+/// `.claude` is not one.
+#[test]
+fn claude_code_configuration_stays_at_any_depth() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    let kept = [
+        ".claude/skills/x/SKILL.md",
+        "packages/web/.claude/skills/deploy/SKILL.md",
+        "packages/web/.claude/commands/ship.md",
+        "packages/api/.Claude/agents/review.md",
+        "a/b/c/.claude/output-styles/terse.md",
+        "tools/.claude/plugins/p/README.md",
+    ];
+    let archived = [
+        "packages/web/.claude/CLAUDE.md",
+        "packages/web/.claude/rules/style.md",
+        "packages/web/my.claude/skills/x/SKILL.md",
+        "packages/web/skills/deploy/SKILL.md",
+    ];
+    for p in kept.iter().chain(&archived) {
+        write(root, p, &format!("# {p}\n"));
+    }
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let archive = root.join(".git").join("nomd").join("archive");
+    let found = mdarchive::scan(&s, root, &[]).unwrap();
+    let action = |p: &str| {
+        found
+            .iter()
+            .find(|f| f.path == p)
+            .map(|f| f.action.clone())
+            .unwrap_or_else(|| panic!("{p} not found"))
+    };
+    for p in kept {
+        assert_eq!(
+            action(p),
+            Action::Keep("Claude Code configuration".into()),
+            "{p}"
+        );
+    }
+    for p in archived {
+        assert_eq!(action(p), Action::Archive, "{p}");
+    }
+    let rows = mdarchive::archive(&mut s, root, &archive, &found).unwrap();
+    assert_eq!(rows.len(), archived.len());
+    assert!(kept.iter().all(|p| root.join(p).is_file()));
+    assert!(archived.iter().all(|p| !root.join(p).exists()));
+}
+
 #[test]
 fn inventory_archive_read_convert_and_put_back() {
     let dir = tempfile::tempdir().unwrap();
