@@ -196,7 +196,9 @@ pub fn check_version(conn: &Connection) -> Result<()> {
 /// up-to-date database, the common case, opens without the write lock.
 ///
 /// The first step a connection applies backs the database up first
-/// (`pre_migration_backup`), under the same lock. In each step, what the
+/// (`pre_migration_backup`), under the same lock; not one that was new
+/// (version 0) when the connection first read it, which has nothing to
+/// keep even if another connection migrated it part of the way since. In each step, what the
 /// released SQL of that migration does not handle comes before it, in the
 /// same transaction (`before_migration`).
 ///
@@ -215,7 +217,10 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
 fn migrate_steps(conn: &mut Connection) -> Result<()> {
     let supported = schema_version();
     let mut found = user_version(conn)?;
-    let mut backed_up = false;
+    // A database still at 0 when this connection looked holds nothing to
+    // back up, also when another connection has migrated it part of the
+    // way by the time this one gets the lock (#476).
+    let mut backed_up = found == 0;
     while found < supported {
         let rebuild = REBUILDS.contains(&found);
         conn.pragma_update(None, "foreign_keys", !rebuild)?;
