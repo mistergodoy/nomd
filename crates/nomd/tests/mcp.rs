@@ -691,6 +691,63 @@ fn set_status_reads_an_empty_option_as_not_given() {
     c.close();
 }
 
+/// #316: reviewed with other fields writes them too, in the same write,
+/// instead of answering as if it had while dropping them.
+#[test]
+fn update_item_reviewed_writes_the_other_fields_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    drop(Store::open(&db, Actor::default()).unwrap());
+    let mut c = Client::spawn(&db);
+    c.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "nomd-test", "version": "0"}
+        }),
+    );
+    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    c.ok(
+        "create_item",
+        json!({"title": "Review the dependencies", "due": "2026-01-01", "every": 7}),
+    );
+    c.ok("create_item", json!({"title": "Renew the certificate"}));
+
+    let out = c.ok(
+        "update_item",
+        json!({"id": 1, "reviewed": true, "body": "Reviewed: all current, see #2.", "priority": 1}),
+    );
+    assert!(
+        out.starts_with("updated #1: reviewed, next due 20"),
+        "{out}"
+    );
+    // The citation check still sees the body written with it.
+    assert!(out.contains("note: #1 cites #2"), "{out}");
+    let show = c.ok("show", json!({"id": 1, "full": true}));
+    assert!(
+        show.contains("Reviewed: all current") && show.contains("priority: P1"),
+        "{show}"
+    );
+    assert!(!show.contains("due: 2026-01-01"), "{show}");
+
+    // The date it moves itself: not with due or every, and nothing is
+    // written.
+    let err = c.refused(
+        "update_item",
+        json!({"id": 1, "reviewed": true, "due": "2027-01-01", "title": "Other"}),
+    );
+    assert!(err.contains("not with due or every"), "{err}");
+    let err = c.refused(
+        "update_item",
+        json!({"id": 2, "reviewed": true, "body": "Renewed"}),
+    );
+    assert!(err.contains("not recurring"), "{err}");
+    let show = c.ok("show", json!({"id": 2, "full": true}));
+    assert!(!show.contains("Renewed"), "{show}");
+    c.close();
+}
+
 /// #296: with no hooks, the session the server opens never gets
 /// `activity_at`. Opened more than a day ago and still calling, it is not
 /// ended by `verify --fix` (which every other conversation's SessionStart

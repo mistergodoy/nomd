@@ -752,6 +752,11 @@ pub const MCP: &[Entry] = &[
                 "The review is done: the due date moves on by its period.",
                 "A revisão foi feita: o prazo avança pelo período.",
             ),
+            ex(
+                r#"{"id": 2, "reviewed": true, "body": "Reviewed on 12/13: all current."}"#,
+                "Reviewed, with what the review found: both in one write.",
+                "Revisado, com o que a revisão achou: os dois numa escrita só.",
+            ),
         ],
     },
     Entry {

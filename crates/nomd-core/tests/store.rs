@@ -869,6 +869,77 @@ fn due_dates_recur_and_the_start_warns_of_them() {
     assert_eq!(fields, ["due", "every", "due"]);
 }
 
+/// #316: reviewed with other fields writes them together; refused, it
+/// writes none of them.
+#[test]
+fn reviewed_goes_with_the_other_fields_in_one_write() {
+    let mut s = store();
+    let mut n = NewItem::new(Kind::Task, "Review the dependencies");
+    n.due = Some(day(&s, -1));
+    n.every = Some(7);
+    let review = s.create_item(n).unwrap();
+    let mut n = NewItem::new(Kind::Task, "Renew the certificate");
+    n.due = Some(day(&s, 3));
+    let renew = s.create_item(n).unwrap();
+
+    // What the review found is written with the date it moves to.
+    assert!(
+        s.update_item(
+            review,
+            ItemPatch {
+                body: Some(Some("Reviewed: all current".into())),
+                priority: Some(1),
+                reviewed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    );
+    let i = s.get_item(review).unwrap();
+    assert_eq!(i.due, Some(day(&s, 6)));
+    assert_eq!(i.body.as_deref(), Some("Reviewed: all current"));
+    assert_eq!(i.priority, 1);
+
+    // The date it sets itself: not with due or every.
+    for patch in [
+        ItemPatch {
+            due: Some(Some(day(&s, 9))),
+            ..Default::default()
+        },
+        ItemPatch {
+            every: Some(Some(3)),
+            ..Default::default()
+        },
+        ItemPatch {
+            due: Some(None),
+            ..Default::default()
+        },
+    ] {
+        let patch = ItemPatch {
+            reviewed: true,
+            ..patch
+        };
+        assert!(invalid(s.update_item(review, patch)).contains("not with due or every"));
+    }
+    // Not recurring: the body given with it is not written either.
+    let patch = ItemPatch {
+        body: Some(Some("Renewed".into())),
+        reviewed: true,
+        ..Default::default()
+    };
+    assert!(invalid(s.update_item(renew, patch)).contains("not recurring"));
+    let i = s.get_item(renew).unwrap();
+    assert_eq!((i.body, i.due), (None, Some(day(&s, 3))));
+    // Nor the date when a tag is refused after it.
+    let patch = ItemPatch {
+        add_tags: vec!["no-such-topic".into()],
+        reviewed: true,
+        ..Default::default()
+    };
+    assert!(s.update_item(review, patch).is_err());
+    assert_eq!(s.get_item(review).unwrap().due, Some(day(&s, 6)));
+}
+
 /// Claims by conversation (#150): two subagents of a session keep off each
 /// other's items; a subagent works under its main conversation's claim;
 /// the main one takes back a claim of its own subagent; the end of a

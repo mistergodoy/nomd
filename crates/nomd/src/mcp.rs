@@ -526,7 +526,8 @@ pub struct UpdateItem {
     #[serde(default)]
     every: Option<i64>,
     /// A recurring item was reviewed: its due date moves on by its period
-    /// (past today). Alone, not with due or every.
+    /// (past today). Not with due or every; the other fields given (the
+    /// body with what the review found) go in the same write.
     #[serde(default)]
     reviewed: bool,
 }
@@ -916,17 +917,9 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Change fields of an item (due date and period included), add or remove file references, add or remove tags; or mark a recurring item reviewed, which moves its due date on. A title or body that now cites #N with no link gets the link suggested."
+        description = "Change fields of an item (due date and period included), add or remove file references, add or remove tags; or mark a recurring item reviewed, which moves its due date on (the other fields given, such as the body with what the review found, go in the same write). A title or body that now cites #N with no link gets the link suggested."
     )]
     fn update_item(&self, Parameters(p): Parameters<UpdateItem>) -> ToolResult {
-        if p.reviewed {
-            if p.due.is_some() || p.every.is_some() {
-                return Err("reviewed moves the due date itself: not with due or every".into());
-            }
-            let id = p.id;
-            let next = self.with(true, |s| s.reviewed(id))?;
-            return Ok(format!("#{id}: reviewed, next due {next}"));
-        }
         let kind = p.kind.as_deref().map(parse::<Kind>).transpose()?;
         let parent_id = match (p.clear_parent, p.parent_id) {
             (true, Some(_)) => return Err("use either parent_id or clear_parent".into()),
@@ -943,6 +936,9 @@ impl Nomd {
             permanent: p.permanent,
             due: p.due.map(|d| Some(d).filter(|d| !d.trim().is_empty())),
             every: p.every.map(|n| Some(n).filter(|n| *n != 0)),
+            // With the other fields, in the same write (#316): what the
+            // review found is not dropped.
+            reviewed: p.reviewed,
             remove_refs: p
                 .remove_files
                 .into_iter()
@@ -956,7 +952,7 @@ impl Nomd {
             remove_tags: p.remove_tags,
             add_tags: p.add_tags,
         };
-        let id = p.id;
+        let (id, reviewed) = (p.id, p.reviewed);
         self.with(true, |s| {
             let old = s.get_item(id)?;
             let before = format!("{}\n{}", old.title, old.body.unwrap_or_default());
@@ -965,15 +961,19 @@ impl Nomd {
             if !changed {
                 return Ok(format!("#{id}: nothing changed"));
             }
+            let new = s.get_item(id)?;
+            let head = match new.due.as_deref().filter(|_| reviewed) {
+                Some(next) => format!("updated #{id}: reviewed, next due {next}"),
+                None => format!("updated #{id}"),
+            };
             // A text that now cites #N with no link (#239).
             let note = if text_changed {
-                let new = s.get_item(id)?;
-                let after = format!("{}\n{}", new.title, new.body.unwrap_or_default());
+                let after = format!("{}\n{}", new.title, new.body.as_deref().unwrap_or_default());
                 crate::similar::citation_note(id, &s.unlinked_citations(id, &after, &before)?, &[])
             } else {
                 String::new()
             };
-            Ok(format!("updated #{id}\n{note}").trim_end().to_owned())
+            Ok(format!("{head}\n{note}").trim_end().to_owned())
         })
     }
 

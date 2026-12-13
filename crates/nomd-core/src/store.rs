@@ -616,6 +616,11 @@ impl Store {
         if let Some(p) = patch.priority {
             check_priority(p)?;
         }
+        if patch.reviewed && (patch.due.is_some() || patch.every.is_some()) {
+            return Err(Error::invalid(
+                "reviewed moves the due date itself: not with due or every",
+            ));
+        }
         let new_due = match &patch.due {
             Some(Some(d)) => Some(Some(check_due(&self.conn, d)?)),
             other => other.clone(),
@@ -654,6 +659,12 @@ impl Store {
                 put_every(w)?;
             }
             changed |= every != cur.every;
+            // Reviewed with the other fields (#316): the date moves in this
+            // write, and a refusal anywhere leaves it where it was.
+            if patch.reviewed {
+                w.review(id, &cur)?;
+                changed = true;
+            }
 
             if let Some(kind) = patch.kind
                 && kind != cur.kind
@@ -748,24 +759,12 @@ impl Store {
 
     /// A recurring item was reviewed: its due date moves by its period
     /// until it is after today (local date), so a late review keeps the
-    /// schedule (#122). Returns the new due date.
+    /// schedule (#122). Returns the new due date. With other fields in
+    /// the same write: [`ItemPatch::reviewed`].
     pub fn reviewed(&mut self, id: i64) -> Result<String> {
         self.write(|w| {
             let cur = get_item(w.conn, id)?;
-            let (Some(due), Some(every)) = (cur.due.as_deref(), cur.every) else {
-                return Err(Error::invalid(format!(
-                    "#{id} is not recurring (no due date with a period): \
-                     set it done, or give it a new due date"
-                )));
-            };
-            let next: String = w.conn.query_row(
-                "SELECT date(?1, '+' || (?2 * MAX(1, CAST((julianday(date('now', 'localtime'))
-                                                          - julianday(?1)) / ?2 AS INTEGER) + 1))
-                                 || ' days')",
-                params![due, every],
-                |r| r.get(0),
-            )?;
-            w.set_field(id, "due", &next, Some(due), Some(&next))?;
+            let next = w.review(id, &cur)?;
             w.touch(id)?;
             Ok(next)
         })
@@ -2185,6 +2184,28 @@ impl Writer<'_> {
             params![value, id],
         )?;
         self.event("item", &id.to_string(), "update", Some(field), old, new)
+    }
+
+    /// Moves the due date of `cur`, a recurring item just reviewed, by its
+    /// period until it is after today (local date): a late review keeps
+    /// the schedule (#122). Returns the new date; `updated_at` is the
+    /// caller's.
+    fn review(&self, id: i64, cur: &Item) -> Result<String> {
+        let (Some(due), Some(every)) = (cur.due.as_deref(), cur.every) else {
+            return Err(Error::invalid(format!(
+                "#{id} is not recurring (no due date with a period): \
+                 set it done, or give it a new due date"
+            )));
+        };
+        let next: String = self.conn.query_row(
+            "SELECT date(?1, '+' || (?2 * MAX(1, CAST((julianday(date('now', 'localtime'))
+                                                      - julianday(?1)) / ?2 AS INTEGER) + 1))
+                             || ' days')",
+            params![due, every],
+            |r| r.get(0),
+        )?;
+        self.set_field(id, "due", &next, Some(due), Some(&next))?;
+        Ok(next)
     }
 
     fn touch(&self, id: i64) -> Result<()> {
