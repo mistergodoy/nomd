@@ -3,7 +3,7 @@ use nomd_core::context::{
     Signal,
 };
 use nomd_core::metrics::{ItemOutcome, Outcome};
-use nomd_core::{Actor, ItemPatch, Kind, NewItem, Status, Store};
+use nomd_core::{Actor, ItemPatch, Kind, LinkKind, NewItem, Status, Store};
 
 #[test]
 fn hits_reads_noise_and_misses() {
@@ -226,6 +226,46 @@ fn a_subagent_is_counted_apart() {
         st.start_tokens, 0,
         "the subagent's guide is not the session's start"
     );
+}
+
+/// #306: a subagent's pulls are the items it got whole, each once. The
+/// related decisions a `start` brings as title lines are no pull, nor is a
+/// second `show` of the same item; another subagent that pulls the item
+/// needed it too and counts apart.
+#[test]
+fn a_subagents_pulls_are_the_items_it_got_whole() {
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let work = s.create_item(NewItem::new(Kind::Bug, "the work")).unwrap();
+    for t in ["first decision", "second decision", "third decision"] {
+        let d = s.create_item(NewItem::new(Kind::Decision, t)).unwrap();
+        s.link(work, LinkKind::Related, d).unwrap();
+    }
+    let sid = s.start_session(Some("claude-1")).unwrap();
+
+    s.set_agent(Some("agent-1".into()));
+    s.record_pull(work, "MCP start", "#1 bug: the work")
+        .unwrap();
+    s.context_related(work, "MCP start", &DEFAULT_COUNTER, None)
+        .unwrap();
+    s.record_pull(work, "MCP show", "#1: nothing changed")
+        .unwrap();
+    s.set_agent(Some("agent-2".into()));
+    s.record_pull(work, "MCP show", "#1 bug: the work").unwrap();
+    s.set_agent(None);
+
+    let titles: i64 = s
+        .connection()
+        .query_row(
+            "SELECT count(*) FROM injections
+              WHERE origin = 'pulled' AND target_type = 'item' AND title_only = 1
+                AND agent = 'agent-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(titles, 3, "the start brought the decisions as titles");
+    let st = s.session_stat(sid).unwrap().unwrap();
+    assert_eq!((st.subagents, st.subagent_pulls), (2, 2), "{st:?}");
 }
 
 /// #212: every line of the context history has tokens (pulls of `show`

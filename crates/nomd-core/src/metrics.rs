@@ -49,7 +49,11 @@
 //! made counts for a hit (the main one may hand the work to a subagent);
 //! what a subagent pulled or changed is neither a read nor a miss, since a
 //! subagent gets no context to miss. Their share is counted apart
-//! (`subagents`, `subagent_tokens`, `subagent_pulls`).
+//! (`subagents`, `subagent_tokens`, `subagent_pulls`). A subagent's pulls
+//! are the items it got whole, each once: the title lines a `start`,
+//! `claim` or `show` brings with the item (its related decisions and
+//! notes) are no pull, nor is a second `show` of the same item (#306).
+//! Two subagents that pull one item count two: each needed it.
 //!
 //! Tokens (#212): the total is every entry of the main conversation, what
 //! the agent pulled (`show`, `todo`, `claim`) and the Stop and compaction
@@ -106,7 +110,8 @@ pub struct SessionStats {
     /// The missed items, by id.
     pub missed: Vec<i64>,
     /// Subagents of the session that used nomd, the tokens that reached
-    /// them (the guide, what they pulled) and how many items they pulled.
+    /// them (the guide, what they pulled) and how many items they pulled
+    /// whole: distinct per subagent, title lines left out (#306).
     pub subagents: i64,
     pub subagent_tokens: i64,
     pub subagent_pulls: i64,
@@ -327,19 +332,23 @@ fn stats_of(
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut agents: BTreeSet<String> = BTreeSet::new();
+    // The items each subagent pulled whole (#306): a title line is no
+    // pull, and a second `show` of one item is still one item.
+    let mut subagent_pulled: BTreeSet<(String, i64)> = BTreeSet::new();
     let mut rows = Vec::new();
     for (row, agent) in all {
         match agent {
             Some(a) => {
                 s.subagent_tokens += row.tokens;
-                if row.origin == "pulled" && row.kind == "item" {
-                    s.subagent_pulls += 1;
+                if row.origin == "pulled" && row.kind == "item" && !row.title_only {
+                    subagent_pulled.insert((a.clone(), row.target));
                 }
                 agents.insert(a);
             }
             None => rows.push(row),
         }
     }
+    s.subagent_pulls = subagent_pulled.len() as i64;
     // The message hook's calls in the session's log (#305), in order, with
     // the last injection each saw when it started. One message's hook ends
     // before the next one's starts, so what they saw only grows.
