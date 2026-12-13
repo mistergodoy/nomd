@@ -104,6 +104,115 @@ fn accented_paths_come_as_they_are() {
     assert_eq!(git::renamed_to(d, "docs/decisão.md"), None);
 }
 
+fn out(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+/// Commits the index with a signature no one can check: with
+/// `log.showSignature` on, git writes "No signature" (without
+/// `gpg.ssh.allowedSignersFile`) before it in each log, without running
+/// any signing program.
+fn signed_commit(d: &Path, message: &str) -> String {
+    use std::io::Write as _;
+    let tree = out(d, &["write-tree"]);
+    let parent = out(d, &["rev-parse", "HEAD"]);
+    let object = format!(
+        "tree {tree}\nparent {parent}\n\
+         author t <t@example.invalid> 1700000000 +0000\n\
+         committer t <t@example.invalid> 1700000000 +0000\n\
+         gpgsig -----BEGIN SSH SIGNATURE-----\n Zm9v\n -----END SSH SIGNATURE-----\n\
+         \n{message}\n"
+    );
+    let mut child = Command::new("git")
+        .args(["hash-object", "-t", "commit", "-w", "--stdin"])
+        .current_dir(d)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(object.as_bytes())
+        .unwrap();
+    let written = child.wait_with_output().unwrap();
+    assert!(written.status.success());
+    let commit = String::from_utf8(written.stdout).unwrap().trim().to_owned();
+    let reason = format!("commit: {message}");
+    sh(d, &["update-ref", "-m", &reason, "HEAD", &commit]);
+    commit
+}
+
+/// #342: what git prints for a log follows the user's configuration; the
+/// calls whose output nomd reads set theirs. Otherwise, with
+/// `log.abbrevCommit` or `format.pretty`, `git patch-id` would not find the
+/// squash's commit (all zeros); with `log.showSignature`, a line about each
+/// signed commit would come among the reflog's entries, the paths and the
+/// commits; with `log.follow`, the log that finds a committed rename fails.
+#[test]
+fn the_users_log_configuration_does_not_change_what_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    sh(d, &["init", "-q", "-b", "main"]);
+    sh(d, &["config", "user.name", "t"]);
+    sh(d, &["config", "user.email", "t@example.invalid"]);
+    for (key, value) in [
+        ("log.abbrevCommit", "true"),
+        ("format.pretty", "format:%h %s"),
+        ("log.showSignature", "true"),
+        ("log.follow", "true"),
+        ("log.decorate", "full"),
+    ] {
+        sh(d, &["config", key, value]);
+    }
+    std::fs::write(d.join("a.txt"), "a\n").unwrap();
+    std::fs::write(d.join("old.rs"), "fn main() {\n    println!(\"old\");\n}\n").unwrap();
+    sh(d, &["add", "-A"]);
+    sh(d, &["commit", "-qm", "init"]);
+    let start = out(d, &["rev-parse", "HEAD"]);
+    // The commits past `base` are the ones not pushed.
+    sh(d, &["branch", "-q", "base"]);
+    sh(d, &["branch", "-q", "--set-upstream-to=base"]);
+
+    // Two signed commits on feat, then squashed into main, signed too.
+    sh(d, &["switch", "-q", "-c", "feat"]);
+    sh(d, &["mv", "old.rs", "new.rs"]);
+    std::fs::write(d.join("b.txt"), "b\n").unwrap();
+    sh(d, &["add", "-A"]);
+    signed_commit(d, "one");
+    std::fs::write(d.join("c.txt"), "c\n").unwrap();
+    sh(d, &["add", "-A"]);
+    let tip = signed_commit(d, "two");
+    sh(d, &["switch", "-q", "main"]);
+    sh(d, &["merge", "-q", "--squash", "feat"]);
+    let squash = signed_commit(d, "feat squashed");
+
+    assert_eq!(
+        git::landed_in(d, Some("feat"), &start, &tip, "main"),
+        Some(squash.clone())
+    );
+    let left: Vec<String> = git::left_commits(d, "feat")
+        .into_iter()
+        .map(|(c, _)| c)
+        .collect();
+    assert_eq!(left, [tip]);
+    assert_eq!(git::unpushed_files(d), ["b.txt", "c.txt", "new.rs"]);
+    assert_eq!(git::renamed_to(d, "old.rs").as_deref(), Some("new.rs"));
+    let moves = git::head_moves(d, &start, &squash, 5);
+    assert_eq!(moves.len(), 1, "{moves:?}");
+    assert!(
+        moves[0].starts_with(&squash[..7]) && moves[0].ends_with(" feat squashed"),
+        "{moves:?}"
+    );
+}
+
 #[test]
 fn outside_git_nothing_changed() {
     let dir = tempfile::tempdir().unwrap();

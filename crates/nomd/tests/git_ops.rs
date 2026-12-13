@@ -654,10 +654,14 @@ fn merging_in_every_way() {
 /// #186: a squash merge (local or GitHub's) and a rebase merge leave no
 /// commit of the branch in the base's history. Its work is found there by
 /// content, without the network; what does not match exactly still asks.
+/// The commit named is the squash, whatever the user's log configuration
+/// (#342).
 #[test]
 fn squash_and_rebase_merges() {
     let tmp = repo();
     let d = tmp.path();
+    git(d, &["config", "log.abbrevCommit", "true"]);
+    git(d, &["config", "format.pretty", "format:%h %s"]);
 
     // Squash, the branch kept: merged by content.
     git(d, &["switch", "-q", "-c", "squashed"]);
@@ -668,9 +672,13 @@ fn squash_and_rebase_merges() {
     commit(d, "unrelated.txt");
     git(d, &["merge", "-q", "--squash", "squashed"]);
     git(d, &["commit", "-qm", "squashed (#1)"]);
+    let squash = git_out(d, &["rev-parse", "HEAD"]);
     let report = ok(d, &["verify", "--fix"]);
     assert!(
-        report.contains("squashed's work is in the base by content"),
+        report.contains(&format!(
+            "squashed's work is in the base by content (squash or rebase merge, at {})",
+            &squash[..10]
+        )),
         "{report}"
     );
     assert_eq!(pending(d, "1"), None);

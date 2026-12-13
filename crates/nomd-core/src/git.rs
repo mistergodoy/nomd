@@ -1,4 +1,12 @@
 //! Minimal git queries through the `git` binary.
+//!
+//! `git log` and `git reflog show` obey the user's configuration, so each
+//! call whose output is read sets what it prints (#342): `--format`
+//! (`log.abbrevCommit` and `format.pretty` change the default one),
+//! `--no-show-signature` (`log.showSignature` writes a line about each
+//! signed commit before it, whatever the format) and, in a log of one
+//! path, `--no-follow` (`log.follow` follows it, and fails with
+//! `--full-diff`).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -126,6 +134,9 @@ pub fn renamed_to(dir: &Path, path: &str) -> Option<String> {
                 dir,
                 &[
                     "log",
+                    // log.follow fails with --full-diff.
+                    "--no-follow",
+                    "--no-show-signature",
                     "-M",
                     "--diff-filter=R",
                     "--name-status",
@@ -211,7 +222,14 @@ pub fn unpushed_files(dir: &Path) -> Vec<String> {
     // -z: paths as they are, never quoted nor escaped (#267).
     let Some(out) = run_raw(
         dir,
-        &["log", "--name-only", "--format=", "-z", "@{upstream}..HEAD"],
+        &[
+            "log",
+            "--no-show-signature",
+            "--name-only",
+            "--format=",
+            "-z",
+            "@{upstream}..HEAD",
+        ],
     ) else {
         return Vec::new();
     };
@@ -285,6 +303,7 @@ fn reflog(dir: &Path, reference: &str) -> Option<Vec<(String, i64, String)>> {
         &[
             "reflog",
             "show",
+            "--no-show-signature",
             "--date=unix",
             "--format=%H%x09%gd%x09%gs",
             reference,
@@ -449,6 +468,7 @@ pub fn amended_from(dir: &Path) -> Vec<String> {
         &[
             "reflog",
             "show",
+            "--no-show-signature",
             "--format=%H%x09%gs",
             "-n",
             "50",
@@ -487,6 +507,7 @@ pub fn has_own_commits(dir: &Path, branch: &str, start: &str, tip: &str) -> Opti
         &[
             "reflog",
             "show",
+            "--no-show-signature",
             "--format=%H%x09%gs",
             &format!("refs/heads/{branch}"),
             "--",
@@ -560,6 +581,10 @@ pub fn landed_in(
         &[
             "log",
             "-p",
+            // patch-id reads the commit from a `commit <full hash>` line:
+            // log.abbrevCommit or format.pretty would leave it out (#342).
+            "--format=commit %H",
+            "--no-show-signature",
             "--no-color",
             "--no-ext-diff",
             "--no-merges",
@@ -581,6 +606,7 @@ fn picked_into(dir: &Path, branch: &str) -> Vec<String> {
         &[
             "reflog",
             "show",
+            "--no-show-signature",
             "--format=%H%x09%gs",
             &format!("refs/heads/{branch}"),
             "--",
@@ -648,6 +674,7 @@ pub fn head_moves(dir: &Path, old: &str, new: &str, max: usize) -> Vec<String> {
                 dir,
                 &[
                     "log",
+                    "--no-show-signature",
                     "--format=%h %s",
                     "-n",
                     &(max + 1).to_string(),
