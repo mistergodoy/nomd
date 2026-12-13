@@ -63,7 +63,9 @@ the selection is mechanical only.
 
 - **One database per repository**, at `<git-common-dir>/nomd/state.db`: inside
   `.git`, shared by every worktree, never committed. Outside git:
-  `.nomd/state.db`. `--db` / `NOMD_DB` override it (an empty `NOMD_DB`
+  `.nomd/state.db`, in the folder or the nearest one above it that has one
+  (`nomd init` in a subfolder of such a project refuses to make a second
+  one). `--db` / `NOMD_DB` override it (an empty `NOMD_DB`
   counts as unset). A session that moves into another worktree, or into a
   repository nested in the project (a submodule, a clone in `vendor/`),
   keeps its database: the hooks follow it, and what it writes through the

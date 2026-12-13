@@ -25,6 +25,9 @@ pub const GIT_SUBDIR: &str = "nomd";
 pub const LOCAL_DIR: &str = ".nomd";
 
 /// Path `nomd init` creates the database at, for a command run in `cwd`.
+/// Outside git, that is `cwd`, even below a folder whose `.nomd` [`find`]
+/// gives: `nomd init` refuses to make that second database (#374), as it
+/// does in a repository with a `.nomd` made before `git init` (#194).
 pub fn default_path(cwd: &Path) -> PathBuf {
     match git::info(cwd) {
         Some(g) => g.common_dir.join(GIT_SUBDIR).join(FILE_NAME),

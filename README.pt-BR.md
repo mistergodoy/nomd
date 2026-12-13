@@ -65,7 +65,9 @@ chave, a seleção é só mecânica.
 
 - **Um banco por repositório**, em `<git-common-dir>/nomd/state.db`: dentro do
   `.git`, compartilhado por todas as worktrees, nunca commitado. Fora do git:
-  `.nomd/state.db`. `--db` / `NOMD_DB` trocam o caminho (`NOMD_DB` vazio
+  `.nomd/state.db`, na pasta ou na mais próxima acima que tenha um (`nomd
+  init` numa subpasta desse projeto recusa criar um segundo). `--db` /
+  `NOMD_DB` trocam o caminho (`NOMD_DB` vazio
   conta como não definido). A sessão que passa para outra worktree, ou para
   um repositório aninhado no projeto (um submódulo, um clone em `vendor/`),
   segue no banco dela: os hooks a acompanham, e o que ela grava pelo

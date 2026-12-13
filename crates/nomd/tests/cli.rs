@@ -479,6 +479,61 @@ fn init_after_git_init_keeps_the_one_database() {
     assert!(String::from_utf8_lossy(&ls.stdout).contains("Before git"));
 }
 
+/// #374: outside git, `nomd init` (with `--hooks` or not) in a subfolder
+/// of a project with a database does not make a second one, which would
+/// hide the project's from that folder down; `--db` still makes one for a
+/// project of its own nested there.
+#[test]
+fn init_in_a_subfolder_outside_git_keeps_the_one_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let sub = d.join("src");
+    std::fs::create_dir(&sub).unwrap();
+    let run = |cwd: &Path, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_nomd"))
+            .env_remove("NOMD_DB")
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env("NOMD_KIND_JUDGE", "off")
+            .env("NOMD_RELEVANCE", "off")
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .unwrap()
+    };
+    let stdout = |out: Output| String::from_utf8(out.stdout).unwrap();
+    assert!(run(d, &["init"]).status.success());
+    assert!(run(d, &["add", "At the root"]).status.success());
+
+    for args in [&["init"][..], &["init", "--hooks"]] {
+        let out = run(&sub, args);
+        assert!(
+            !out.status.success(),
+            "{args:?} made a second database: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("nomd init --hooks") && err.contains("nomd --db .nomd/state.db init"),
+            "{err}"
+        );
+    }
+    assert!(!sub.join(".nomd").exists());
+    assert!(!sub.join(".claude").exists());
+    // Every command there still finds the project's.
+    assert!(stdout(run(&sub, &["ls"])).contains("At the root"));
+
+    // A project of its own in the subfolder, as the refusal says.
+    assert!(
+        run(&sub, &["--db", ".nomd/state.db", "init"])
+            .status
+            .success()
+    );
+    assert!(sub.join(".nomd").join("state.db").is_file());
+    assert!(!stdout(run(&sub, &["ls"])).contains("At the root"));
+    assert!(stdout(run(&sub, &["init"])).contains("already initialized"));
+    assert!(stdout(run(d, &["ls"])).contains("At the root"));
+}
+
 #[test]
 fn file_adds_and_removes_references() {
     let dir = tempfile::tempdir().unwrap();

@@ -820,31 +820,8 @@ fn run(cli: Cli, name: &str) -> Result<()> {
     {
         let explicit = cli.db.is_some();
         let path = cli.db.unwrap_or_else(|| location::default_path(&cwd));
-        // A database made before this folder became a git repository
-        // (`.nomd/state.db`) is still the one every command finds: a second
-        // one in the git directory would split the memory in two (#194).
-        // In a repository, `find` gives only one of its own, never the
-        // `.nomd` of a folder above it (#290).
-        if !explicit
-            && !path.is_file()
-            && git::info(&cwd).is_some()
-            && let Some(found) = location::find(&cwd)
-        {
-            bail!(
-                "this project already has a database at {}, made before it was a git \
-                 repository, and every nomd command still uses it. To move it where git \
-                 projects keep it, stop the MCP server, move the folder {} to {}, and run \
-                 `nomd init` again; or keep it with --db {}",
-                found.display(),
-                found
-                    .parent()
-                    .map_or_else(|| found.clone(), Path::to_path_buf)
-                    .display(),
-                path.parent()
-                    .map_or_else(|| path.clone(), Path::to_path_buf)
-                    .display(),
-                found.display()
-            );
+        if !explicit {
+            refuse_second_database(&cwd, &path)?;
         }
         guard_migration(&path, explicit)?;
         init(&path, &cwd, actor)?;
@@ -1661,6 +1638,56 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
         }
     }
     Ok(())
+}
+
+/// `nomd init` never makes a second database beside the one every command
+/// run in `cwd` finds ([`location::find`]): it would split the memory in
+/// two. `path` is where it would make one. Given with `--db`, the database
+/// is the caller's choice, and this is not asked.
+fn refuse_second_database(cwd: &Path, path: &Path) -> Result<()> {
+    if path.is_file() {
+        return Ok(());
+    }
+    let Some(found) = location::find(cwd) else {
+        return Ok(());
+    };
+    let folder = |p: &Path| {
+        p.parent()
+            .map_or_else(|| p.to_path_buf(), Path::to_path_buf)
+    };
+    if git::info(cwd).is_some() {
+        // A database made before this folder became a git repository
+        // (`.nomd/state.db`) is still the one every command finds, instead
+        // of one in the git directory (#194). In a repository, `find` gives
+        // only one of its own, never the `.nomd` of a folder above it
+        // (#290).
+        bail!(
+            "this project already has a database at {}, made before it was a git \
+             repository, and every nomd command still uses it. To move it where git \
+             projects keep it, stop the MCP server, move the folder {} to {}, and run \
+             `nomd init` again; or keep it with --db {}",
+            found.display(),
+            folder(&found).display(),
+            folder(path).display(),
+            found.display()
+        );
+    }
+    // Outside git, `find` gives the `.nomd` of the nearest folder above
+    // that has one (#12): the project this folder is in. One made here
+    // would hide it from this folder down, and `--hooks` would write the
+    // hooks here instead of in the project's folder (#374). Which of the two
+    // was meant, init in the wrong folder or a project of its own nested in
+    // that one (a folder of projects, the home), only the caller knows.
+    let root = folder(&folder(&found));
+    bail!(
+        "this folder is in the project at {}, whose database {} every nomd command here \
+         uses; a second one here would hide it. To install the hooks for that project, \
+         run `nomd init --hooks` in {}. To make this folder a project of its own, with \
+         its own database, run `nomd --db .nomd/state.db init` here",
+        root.display(),
+        found.display(),
+        root.display()
+    );
 }
 
 fn init(path: &Path, cwd: &Path, actor: Actor) -> Result<()> {
