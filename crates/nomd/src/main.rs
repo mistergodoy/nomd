@@ -29,7 +29,7 @@ use nomd_core::{
 )]
 struct Cli {
     /// Database file. Default: `<git-common-dir>/nomd/state.db`, or `.nomd/state.db` outside git.
-    #[arg(long, env = "NOMD_DB", global = true)]
+    #[arg(long, env = DB_ENV, global = true)]
     db: Option<PathBuf>,
 
     #[command(subcommand)]
@@ -628,9 +628,10 @@ fn main() -> ExitCode {
 }
 
 fn main_on_big_stack() -> ExitCode {
-    // The derive's parser, with each command's examples in its --help.
-    let cli = Cli::from_arg_matches(&usage::with_examples(Cli::command()).get_matches())
-        .unwrap_or_else(|e| e.exit());
+    let cli = match parse() {
+        Ok(cli) => cli,
+        Err(e) => return refused(&e),
+    };
     // Humans read local time; the hooks and the MCP server keep UTC.
     if !matches!(cli.command, Command::Hook { .. } | Command::Mcp) {
         render::set_time_format(admin::local_time);
@@ -644,6 +645,33 @@ fn main_on_big_stack() -> ExitCode {
             eprintln!("nomd: {e:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// The environment variable that gives the database, as `--db` does.
+const DB_ENV: &str = "NOMD_DB";
+
+/// The command line: the derive's parser, with each command's examples in
+/// its --help. `NOMD_DB` set but empty counts as not set (#289): what
+/// `export NOMD_DB=` or `"NOMD_DB": ""` in Claude Code's settings mean is
+/// the default database, not the empty `--db` clap would refuse.
+fn parse() -> Result<Cli, clap::Error> {
+    let mut cmd = usage::with_examples(Cli::command());
+    if std::env::var_os(DB_ENV).is_some_and(|v| v.is_empty()) {
+        cmd = cmd.mut_arg("db", |a| a.env(None));
+    }
+    Cli::from_arg_matches(&cmd.try_get_matches()?)
+}
+
+/// A command line clap refused: its message, and its exit code (2), or 0
+/// for --help and --version. A hook's exit code is Claude Code's verdict,
+/// and 2 would stop the Stop hook from letting the agent stop and refuse
+/// every nomd tool in PreToolUse: `nomd hook` exits as its other failures
+/// do instead ([`hook::refused`], #289).
+fn refused(e: &clap::Error) -> ExitCode {
+    match hook::invoked(std::env::args_os()) {
+        Some(event) if e.use_stderr() => hook::refused(e, event.as_deref()),
+        _ => e.exit(),
     }
 }
 

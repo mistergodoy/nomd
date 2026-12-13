@@ -72,7 +72,10 @@
 //! Context goes out as `hookSpecificOutput.additionalContext`, which
 //! Claude Code passes on whole up to 10,000 characters: the start, the
 //! longest, stays under `START_CHARS` with its `nomd verify` notes (#244).
-//! Other failures exit 1: Claude Code shows them and carries on.
+//! Other failures exit 1: Claude Code shows them and carries on. A command
+//! line clap refuses, such as an event this nomd does not know (hooks a
+//! newer one installed), fails as its event does, not with clap's 2, which
+//! would block in Stop and PreToolUse too ([`refused`], #289).
 //!
 //! Everything a hook sends the agent is recorded in `injections` first,
 //! so the session page shows exactly what reached it (#103): the context
@@ -80,6 +83,7 @@
 //! verify` notes, the Stop request) goes through `Store::record_text`.
 //! A test checks that what each hook sent equals what it recorded.
 
+use std::ffi::OsString;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -222,11 +226,52 @@ pub fn run(event: Event, db: Option<PathBuf>) -> ExitCode {
         Err(e) if e.downcast_ref::<NoDatabase>().is_some() => warn(event, &e, NO_DATABASE),
         Err(e) => {
             eprintln!("nomd: {e:#}");
-            // Only UserPromptSubmit blocks on failure: better than letting
-            // the agent work without its memory, and the user sees why.
-            ExitCode::from(if event == Event::Prompt { 2 } else { 1 })
+            failure(Some(event))
         }
     }
+}
+
+/// The exit code of a hook that failed. Only UserPromptSubmit blocks (2):
+/// better than letting the agent work without its memory, and the user
+/// sees why. The others exit 1, which Claude Code shows and carries on.
+fn failure(event: Option<Event>) -> ExitCode {
+    ExitCode::from(if event == Some(Event::Prompt) { 2 } else { 1 })
+}
+
+/// Whether a command line is `nomd hook ...`, and its event as written
+/// (`Some(None)`: none). Only for a command line clap refused (#289), which
+/// therefore cannot be read with clap: the words that are not options,
+/// `--db` (the one global option with a value) taking the next word.
+pub fn invoked(args: impl IntoIterator<Item = OsString>) -> Option<Option<String>> {
+    let mut words = Vec::new();
+    let mut args = args.into_iter().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--db" {
+            args.next();
+        } else if !arg.to_string_lossy().starts_with('-') {
+            words.push(arg);
+        }
+    }
+    let mut words = words.into_iter();
+    (words.next()? == "hook").then(|| words.next().map(|w| w.to_string_lossy().into_owned()))
+}
+
+/// `nomd hook` with a command line clap refused: an event this nomd does
+/// not know (hooks installed by a newer one, #165), an empty `--db`, an
+/// option it does not take. Clap's message on stderr and the exit code of
+/// the event's other failures ([`failure`]), not clap's 2: an unknown
+/// event is never the message's, which every nomd knows.
+pub fn refused(e: &clap::Error, event: Option<&str>) -> ExitCode {
+    let _ = e.print();
+    let known = event.and_then(|w| Event::from_str(w, false).ok());
+    if let (Some(word), None) = (event, known) {
+        eprintln!(
+            "nomd: nomd {} has no hook event `{word}`; if a newer nomd installed these hooks, \
+             install that version",
+            env!("CARGO_PKG_VERSION")
+        );
+    }
+    failure(known)
 }
 
 /// The message goes through: the error on stderr, and for the message and
@@ -936,5 +981,19 @@ mod tests {
             "{many}"
         );
         assert!(many.ends_with(" more: run nomd verify\n"), "{many}");
+    }
+
+    #[test]
+    fn a_refused_hook_is_told_by_the_words_of_its_command_line() {
+        let words = |line: &str| invoked(line.split(' ').map(OsString::from));
+        let event = |e: &str| Some(Some(e.to_owned()));
+        assert_eq!(words("nomd hook stop"), event("stop"));
+        assert_eq!(words("nomd --db x.db hook new --flag"), event("new"));
+        assert_eq!(words("nomd hook --db= stop"), event("stop"));
+        assert_eq!(words("nomd hook --db hook"), Some(None));
+        assert_eq!(words("nomd hook"), Some(None));
+        assert_eq!(words("nomd --db hook stop"), None);
+        assert_eq!(words("nomd add hook"), None);
+        assert_eq!(words("nomd"), None);
     }
 }

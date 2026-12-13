@@ -18,8 +18,8 @@ fn nomd_as(dir: &Path, db: &Path, args: &[&str], stdin: &str, session: Option<&s
     nomd_env(dir, db, args, stdin, session, &[])
 }
 
-/// Like `nomd_as`, with more environment. The automatic handoff's model is
-/// off unless `env` turns it on.
+/// Like `nomd_as`, with more environment, which wins over `db`. The
+/// automatic handoff's model is off unless `env` turns it on.
 fn nomd_env(
     dir: &Path,
     db: &Path,
@@ -33,6 +33,7 @@ fn nomd_env(
     cmd.env("NOMD_SUMMARY", "off");
     cmd.env("NOMD_RELEVANCE", "off");
     cmd.env("NOMD_KIND_JUDGE", "off");
+    cmd.env("NOMD_DB", db);
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -42,7 +43,6 @@ fn nomd_env(
     let mut child = cmd
         .args(args)
         .current_dir(dir)
-        .env("NOMD_DB", db)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1241,6 +1241,89 @@ fn hooks_without_a_database_do_not_block() {
     let out = run("stop");
     assert!(out.status.success());
     assert!(out.stdout.is_empty());
+}
+
+/// #289: a command line clap refuses fails as its hook does (2 for the
+/// message, 1 for the others), not with clap's 2, which in Stop and
+/// PreToolUse blocks.
+#[test]
+fn a_refused_command_line_fails_as_its_hook_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    ok(d, &db, &["init"]);
+    let input = json!({"session_id": "cc-1", "cwd": d, "prompt": "hi"}).to_string();
+    let code = |args: &[&str]| nomd(d, &db, args, &input).status.code();
+
+    // An event from the hooks of a newer nomd.
+    let out = nomd(d, &db, &["hook", "new-event"], &input);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("'new-event'") && err.contains("newer nomd"),
+        "{err}"
+    );
+    let path = db.to_str().unwrap();
+    assert_eq!(code(&["--db", path, "hook", "new-event"]), Some(1));
+    assert_eq!(code(&["hook"]), Some(1));
+    // An option the hook does not take.
+    for (event, want) in [
+        ("prompt", 2),
+        ("stop", 1),
+        ("subagent-stop", 1),
+        ("pre-tool-use", 1),
+        ("session-start", 1),
+    ] {
+        assert_eq!(code(&["hook", event, "--bogus"]), Some(want), "{event}");
+    }
+    // Help is no failure, and other commands keep clap's code.
+    assert_eq!(code(&["hook", "--help"]), Some(0));
+    assert_eq!(code(&["no-such-command"]), Some(2));
+    assert_eq!(code(&["--db", "", "ls"]), Some(2));
+}
+
+/// #289: `NOMD_DB` set but empty is not set: the database found from the
+/// folder, for the hooks and every command, not an empty `--db` refused.
+#[test]
+fn an_empty_nomd_db_is_the_default_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let empty = [("NOMD_DB", "")];
+    let run = |args: &[&str], stdin: &str| nomd_env(d, Path::new(""), args, stdin, None, &empty);
+    let ok = |args: &[&str]| {
+        let out = run(args, "");
+        assert!(
+            out.status.success(),
+            "nomd {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    // Outside git: `.nomd/state.db`.
+    ok(&["init"]);
+    assert!(d.join(".nomd").join("state.db").is_file());
+    ok(&["add", "Found from the folder"]);
+    assert!(ok(&["ls"]).contains("Found from the folder"));
+
+    let input = json!({"session_id": "cc-1", "cwd": d, "prompt": "hi"}).to_string();
+    for event in [
+        "session-start",
+        "prompt",
+        "pre-tool-use",
+        "stop",
+        "session-end",
+    ] {
+        let out = run(&["hook", event], &input);
+        assert!(
+            out.status.success(),
+            "{event}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if event == "session-start" {
+            let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert!(context(&v).contains("Found from the folder"), "{v}");
+        }
+    }
 }
 
 /// #202: a rule with a command trigger comes before the agent runs the
