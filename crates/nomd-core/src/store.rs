@@ -2147,11 +2147,18 @@ impl Writer<'_> {
     /// session (itself at SessionEnd, or the session whose start closes it
     /// when it died), they counted as that one's writes: an item it changed
     /// in its draft, and a handoff the Stop hook asked for again.
+    ///
+    /// Each event's old value is the holder the item had, a subagent's
+    /// included (#324): the history says who held it, and discarding a
+    /// branch puts that one back.
     pub(crate) fn release_claims(&self, holder: &str) -> Result<()> {
-        let claimed: Vec<i64> = self
+        let claimed: Vec<(i64, String)> = self
             .conn
-            .prepare("SELECT id FROM items WHERE claimed_by = ?1 OR claimed_by LIKE ?1 || '/%'")?
-            .query_map([holder], |r| r.get(0))?
+            .prepare(
+                "SELECT id, claimed_by FROM items
+                  WHERE claimed_by = ?1 OR claimed_by LIKE ?1 || '/%'",
+            )?
+            .query_map([holder], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
         let upkeep = Actor {
             session_id: None,
@@ -2162,7 +2169,7 @@ impl Writer<'_> {
             conn: self.conn,
             actor: &upkeep,
         };
-        for item in claimed {
+        for (item, held_by) in claimed {
             self.conn.execute(
                 &format!(
                     "UPDATE items SET claimed_by = NULL, claimed_at = NULL, updated_at = {NOW}
@@ -2175,7 +2182,7 @@ impl Writer<'_> {
                 &item.to_string(),
                 "update",
                 Some("claimed_by"),
-                Some(holder),
+                Some(&held_by),
                 None,
             )?;
         }

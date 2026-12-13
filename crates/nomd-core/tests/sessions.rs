@@ -1115,6 +1115,33 @@ fn a_subagents_claims_released_when_it_stops_ask_for_no_handoff() {
     assert!(!s.needs_handoff().unwrap());
 }
 
+/// #324: the end of a session releases its subagents' claims too, and the
+/// history keeps who held each one: the subagent, not the session.
+#[test]
+fn the_released_claim_keeps_its_real_holder_in_the_history() {
+    let mut s = store();
+    let sid = s.start_session(Some("claude-h")).unwrap();
+    let own = s.create_item(NewItem::new(Kind::Task, "own")).unwrap();
+    let sub = s.create_item(NewItem::new(Kind::Task, "sub")).unwrap();
+    let main = nomd_core::session_holder(sid);
+    let agent = nomd_core::conversation_holder(sid, Some("agent-1"));
+    s.claim(own, &main).unwrap();
+    s.claim(sub, &agent).unwrap();
+    // The subagent never stopped: the end of the session releases both.
+    s.end_session(None).unwrap();
+    let released = |id| {
+        let e = s
+            .item_events(id)
+            .unwrap()
+            .into_iter()
+            .rfind(|e| e.field.as_deref() == Some("claimed_by"))
+            .unwrap();
+        (e.old_value, e.new_value)
+    };
+    assert_eq!(released(own), (Some(main), None));
+    assert_eq!(released(sub), (Some(agent), None));
+}
+
 /// A session on a side branch takes over only that branch's handoffs: the
 /// base's work goes on there, and its next session must get the handoff
 /// (#149). A session on the base takes over whatever it received. A

@@ -787,6 +787,25 @@ fn discard_puts_back_work_in_progress_without_a_holder() {
     );
 }
 
+/// #324: a claim released on the branch at the end of a session goes back
+/// to the subagent that held it, not to its session.
+#[test]
+fn discard_puts_back_the_claim_of_a_subagent() {
+    let mut s = store();
+    let a = task(&mut s, Kind::Task, "Delegated");
+    let sid = s.start_session(Some("claude-b")).unwrap();
+    let agent = nomd_core::conversation_holder(sid, Some("agent-1"));
+    s.claim(a, &agent).unwrap();
+
+    on(&mut s, "feat");
+    s.end_session(None).unwrap();
+    on(&mut s, "main");
+    let done = s.discard_branch("feat").unwrap();
+    assert!(done.conflicts.is_empty(), "{:?}", done.conflicts);
+    let i = s.get_item(a).unwrap();
+    assert_eq!((i.status, i.claimed_by), (Status::InProgress, Some(agent)));
+}
+
 /// #288: the resolution a discard puts back is the one searched.
 #[test]
 fn a_resolution_put_back_is_the_one_searched() {
