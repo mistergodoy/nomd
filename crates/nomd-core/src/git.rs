@@ -646,6 +646,11 @@ const SQUASH_SEARCH: usize = 500;
 /// whose patch is the branch's whole diff (a squash merge, local or on
 /// GitHub), or, when every commit of the branch has an equivalent in the
 /// base (`git cherry`: a rebase merge or cherry-picks), the base itself.
+/// The whole diff is the one since `start` or, when the base came into
+/// the branch after it (`git merge` of the base, GitHub's "Update
+/// branch"), the one since the last base it took in, their merge base
+/// (#347): a squash then holds only the branch's own changes, and the diff
+/// since `start` also has the base's.
 /// `None` when the branch has no commit past `start` or nothing matches
 /// exactly; a squash with conflicts resolved differently is not found.
 /// Also `None` when every commit past `start` came into local branch
@@ -673,8 +678,20 @@ pub fn landed_in(
     if own.iter().all(|l| l.starts_with("- ")) {
         return commit_of(dir, base);
     }
-    let diff = run_raw(dir, &["diff", "--no-color", "--no-ext-diff", start, tip])?;
-    let wanted = patch_ids(dir, &diff)?.into_iter().next()?.0;
+    // From the start and from the last base merged into the branch (#347):
+    // either squash is a commit of the base past `start`, so one log of
+    // the base finds it.
+    let mut from = vec![start.to_owned()];
+    from.extend(merge_base(dir, tip, base).filter(|mb| mb != start));
+    let wanted: Vec<String> = from
+        .iter()
+        .filter_map(|f| run_raw(dir, &["diff", "--no-color", "--no-ext-diff", f, tip]))
+        .filter_map(|diff| patch_ids(dir, &diff)?.into_iter().next())
+        .map(|(id, _)| id)
+        .collect();
+    if wanted.is_empty() {
+        return None;
+    }
     let log = run_raw(
         dir,
         &[
@@ -693,7 +710,7 @@ pub fn landed_in(
     )?;
     patch_ids(dir, &log)?
         .into_iter()
-        .find(|(id, _)| *id == wanted)
+        .find(|(id, _)| wanted.contains(id))
         .map(|(_, commit)| commit)
 }
 

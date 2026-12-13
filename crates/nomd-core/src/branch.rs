@@ -210,13 +210,15 @@
 //!   the branch's tip (or last known commit): every commit of it with an
 //!   equivalent in the base (`git cherry`), or one commit of the base
 //!   (among its last 500 since the branch's start) whose patch id is that
-//!   of the branch's whole diff since `start_commit`. An exact match is
-//!   merged; anything less (a squash whose conflicts changed the diff)
-//!   stays a question. Cherry-picking or `git am` of every commit of the
-//!   branch, or `git apply` of its whole diff in one commit, is the same
-//!   (#188); part of it leaves the branch pending. Commits that came into
-//!   the branch by cherry-pick (its reflog) are not its work: a branch
-//!   holding only a fix taken from the base is not merged by it.
+//!   of the branch's whole diff since `start_commit` or, when the base was
+//!   merged into the branch (GitHub's "Update branch", #347), since the
+//!   last base it took in. An exact match is merged; anything less (a
+//!   squash whose conflicts changed the diff) stays a question.
+//!   Cherry-picking or `git am` of every commit of the branch, or
+//!   `git apply` of its whole diff in one commit, is the same (#188); part
+//!   of it leaves the branch pending. Commits that came into the branch by
+//!   cherry-pick (its reflog) are not its work: a branch holding only a
+//!   fix taken from the base is not merged by it.
 //! - A branch reset to the base (`git reset --hard <base>`, #189) is inside
 //!   it past its start, but its reflog shows no commit of its own in that
 //!   range: still pending.

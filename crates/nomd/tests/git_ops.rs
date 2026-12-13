@@ -655,7 +655,7 @@ fn merging_in_every_way() {
 /// commit of the branch in the base's history. Its work is found there by
 /// content, without the network; what does not match exactly still asks.
 /// The commit named is the squash, whatever the user's log configuration
-/// (#342).
+/// (#342), also when the base was merged into the branch first (#347).
 #[test]
 fn squash_and_rebase_merges() {
     let tmp = repo();
@@ -724,6 +724,52 @@ fn squash_and_rebase_merges() {
     let report = ok(d, &["verify", "--fix"]);
     assert!(report.contains("differs is gone"), "{report}");
     assert_eq!(pending(d, "4").as_deref(), Some("differs"));
+
+    // The base merged into the branch before the squash (GitHub's "Update
+    // branch", #347), and the base on ahead of it: the squash holds only
+    // the branch's changes, the diff since its start also the base's.
+    git(d, &["switch", "-q", "-c", "updated"]);
+    ok(d, &["add", "On updated"]); // #5
+    commit(d, "i.txt");
+    commit(d, "j.txt");
+    git(d, &["switch", "-q", "main"]);
+    commit(d, "k.txt");
+    git(d, &["switch", "-q", "updated"]);
+    git(d, &["merge", "-q", "--no-edit", "main"]);
+    git(d, &["switch", "-q", "main"]);
+    commit(d, "l.txt");
+    git(d, &["merge", "-q", "--squash", "updated"]);
+    git(d, &["commit", "-qm", "updated (#5)"]);
+    let squash = git_out(d, &["rev-parse", "HEAD"]);
+    let report = ok(d, &["verify", "--fix"]);
+    assert!(
+        report.contains(&format!(
+            "updated's work is in the base by content (squash or rebase merge, at {})",
+            &squash[..10]
+        )),
+        "{report}"
+    );
+    assert_eq!(pending(d, "5"), None);
+
+    // The same, the branch deleted after the squash: no question.
+    git(d, &["switch", "-q", "-c", "refreshed"]);
+    ok(d, &["add", "On refreshed"]); // #6
+    commit(d, "m.txt");
+    commit(d, "n.txt");
+    git(d, &["switch", "-q", "main"]);
+    commit(d, "o.txt");
+    git(d, &["switch", "-q", "refreshed"]);
+    git(d, &["merge", "-q", "--no-edit", "main"]);
+    git(d, &["switch", "-q", "main"]);
+    git(d, &["merge", "-q", "--squash", "refreshed"]);
+    git(d, &["commit", "-qm", "refreshed (#6)"]);
+    git(d, &["branch", "-q", "-D", "refreshed"]);
+    let report = ok(d, &["verify", "--fix"]);
+    assert!(
+        report.contains("refreshed's work is in the base"),
+        "{report}"
+    );
+    assert_eq!(pending(d, "6"), None);
 }
 
 /// Runs git with `GIT_SEQUENCE_EDITOR` set to a sed script over the todo
