@@ -63,7 +63,14 @@ pub fn item_line(i: &Item) -> String {
         one_line(&i.title)
     );
     if let Some(r) = &i.blocked_reason {
-        let _ = write!(line, "  (waiting: {})", one_line(r));
+        if i.status == crate::model::Status::AwaitingOwner {
+            let _ = write!(line, "  (asks the owner: {})", one_line(r));
+        } else {
+            let _ = write!(line, "  (waiting: {})", one_line(r));
+        }
+    }
+    if let Some(n) = &i.review_note {
+        let _ = write!(line, "  (returned from review: {})", one_line(n));
     }
     if let Some(c) = &i.claimed_by {
         let _ = write!(line, "  [claimed by {c}]");
@@ -157,6 +164,31 @@ pub fn waiting_line(waiting: &[Waiting]) -> String {
     format!("waiting on another item: {}\n", list.join(", "))
 }
 
+/// The heading of a section of work in one status, as `todo` and the
+/// start show it (#591).
+pub fn section_heading(status: crate::model::Status) -> &'static str {
+    use crate::model::Status;
+    match status {
+        Status::InProgress => "in progress",
+        Status::Review => "awaiting review",
+        Status::AwaitingOwner => "waiting on the owner",
+        Status::Blocked => "waiting on something outside",
+        Status::Open => "todo",
+        Status::Done => "done",
+        Status::Discarded => "discarded",
+    }
+}
+
+/// The sections `todo` opens with (#591), from
+/// [`crate::Store::work_sections`]: a heading and the items' lines each.
+/// Empty for none.
+pub fn work_sections(sections: &[(crate::model::Status, Vec<Item>)]) -> String {
+    sections
+        .iter()
+        .map(|(status, items)| format!("{}:\n{}\n", section_heading(*status), item_list(items)))
+        .collect()
+}
+
 pub fn item_list(items: &[Item]) -> String {
     if items.is_empty() {
         return "(nothing)\n".to_owned();
@@ -230,12 +262,13 @@ pub fn detail(d: &ItemDetail) -> String {
 }
 
 /// How the resolution is introduced (#225): `Done:` on a done item;
-/// `Done before:` on one reopened since.
+/// `Submitted for review:` on one in review (#553), the resolution it
+/// proposes; `Done before:` on one reopened since.
 pub fn resolution_label(status: crate::model::Status) -> &'static str {
-    if status == crate::model::Status::Done {
-        "Done: "
-    } else {
-        "Done before: "
+    match status {
+        crate::model::Status::Done => "Done: ",
+        crate::model::Status::Review => "Submitted for review: ",
+        _ => "Done before: ",
     }
 }
 
@@ -252,7 +285,17 @@ pub fn detail_with(d: &ItemDetail, history: History) -> String {
         i.kind, i.status, i.priority
     );
     if let Some(r) = &i.blocked_reason {
-        let _ = writeln!(out, "waiting on: {}", one_line(r));
+        if i.status == crate::model::Status::AwaitingOwner {
+            let _ = writeln!(out, "asks the owner: {}", one_line(r));
+            for (n, c) in i.choices.iter().enumerate() {
+                let _ = writeln!(out, "  {}", crate::store::choice_line(n, c));
+            }
+        } else {
+            let _ = writeln!(out, "waiting on: {}", one_line(r));
+        }
+    }
+    if let Some(n) = &i.review_note {
+        let _ = writeln!(out, "returned from review: {}", one_line(n));
     }
     if let Some(due) = &i.due {
         let _ = writeln!(out, "due: {due}{}", every(i.every));

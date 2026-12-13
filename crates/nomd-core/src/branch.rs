@@ -234,7 +234,7 @@ use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::model::{Item, Kind, LinkKind, Status};
+use crate::model::{Choice, Item, Kind, LinkKind, Status};
 use crate::search::{search_body, search_text};
 use crate::store::{NOW, Writer, blocks_cycle, check_reparent, get_item};
 use crate::{Actor, Error, Result, Store, git, secrets};
@@ -353,7 +353,7 @@ struct Ev {
 fn is_workflow(field: &str) -> bool {
     matches!(
         field,
-        "status" | "blocked_reason" | "claimed_by" | "archived"
+        "status" | "blocked_reason" | "claimed_by" | "archived" | "review_note" | "choices"
     )
 }
 
@@ -381,6 +381,8 @@ fn field_value(i: &Item, field: &str) -> Option<String> {
         "due" => i.due.clone(),
         "every" => i.every.map(|n| n.to_string()),
         "resolution" => i.resolution.clone(),
+        "review_note" => i.review_note.clone(),
+        "choices" => Choice::stored(&i.choices),
         _ => None,
     }
 }
@@ -644,7 +646,7 @@ fn plan(conn: &Connection, branch: &str) -> Result<DiscardPlan> {
 /// the state put back must be one the write path leaves (#271, #464):
 /// `set_status` and `update_item` keep a decision or note open or
 /// discarded, `claim` and `set_status` hold a claim only on a task, bug or
-/// debt in progress or blocked. A branch that made a task in progress a
+/// debt in progress or waiting, or in review (#553). A branch that made a task in progress a
 /// note (released, then `kind`) would otherwise get back its status and
 /// claim: the kind is content, kept on what is knowledge now. Checked, as
 /// the triggers do, when the changes touch the fields of the rule, so a
@@ -673,6 +675,8 @@ fn put_back<C: std::borrow::Borrow<FieldChange>>(cur: &Item, changes: &[C]) -> R
             "due" => next.due = to.map(str::to_owned),
             "every" => next.every = to.map(str::parse).transpose().map_err(|_| bad())?,
             "resolution" => next.resolution = to.map(str::to_owned),
+            "review_note" => next.review_note = to.map(str::to_owned),
+            "choices" => next.choices = Choice::parse(to),
             _ => return Err(bad()),
         }
     }
@@ -693,11 +697,11 @@ fn put_back<C: std::borrow::Borrow<FieldChange>>(cur: &Item, changes: &[C]) -> R
     }
     if let Some(holder) = &next.claimed_by
         && touches(&["claimed_by", "status", "kind"])
-        && !(kind.is_work() && matches!(status, Status::InProgress | Status::Blocked))
+        && !(kind.is_work() && status.holds_claim())
     {
         return Err(Error::invalid(format!(
             "it would be a {kind} {status} claimed by {holder}: a claim is held only on a \
-             task, bug or debt in progress or blocked"
+             task, bug or debt in progress or blocked, in review or waiting on the owner"
         )));
     }
     Ok(next)
@@ -740,8 +744,8 @@ fn restore_item(w: &Writer<'_>, id: i64, changes: &[&FieldChange]) -> Result<()>
             "UPDATE items SET kind = ?1, title = ?2, body = ?3, priority = ?4, parent_id = ?5,
                     permanent = ?6, status = ?7, blocked_reason = ?8, claimed_by = ?9,
                     archived = ?10, search_title = ?11, search_body = ?12,
-                    due = ?14, every = ?15, resolution = ?16,
-                    closed_at = {closed_at}, claimed_at = {claimed_at}, updated_at = {NOW}
+                    due = ?14, every = ?15, resolution = ?16, review_note = ?17,
+                    choices = ?18, closed_at = {closed_at}, claimed_at = {claimed_at}, updated_at = {NOW}
               WHERE id = ?13"
         ),
         params![
@@ -760,7 +764,9 @@ fn restore_item(w: &Writer<'_>, id: i64, changes: &[&FieldChange]) -> Result<()>
             id,
             next.due,
             next.every,
-            next.resolution
+            next.resolution,
+            next.review_note,
+            Choice::stored(&next.choices)
         ],
     )?;
     w.conn
@@ -787,7 +793,8 @@ fn discard_item(w: &Writer<'_>, item: &Item) -> Result<()> {
     w.conn.execute(
         &format!(
             "UPDATE items SET status = 'discarded', blocked_reason = NULL, claimed_by = NULL,
-                    claimed_at = NULL, closed_at = {closed_at}, updated_at = {NOW}
+                    claimed_at = NULL, choices = NULL, review_note = NULL,
+                    closed_at = {closed_at}, updated_at = {NOW}
               WHERE id = ?1"
         ),
         [item.id],
@@ -811,8 +818,14 @@ fn discard_item(w: &Writer<'_>, item: &Item) -> Result<()> {
             None,
         )?;
     }
+    if let Some(c) = Choice::stored(&item.choices) {
+        w.event("item", &sid, "update", Some("choices"), Some(&c), None)?;
+    }
     if let Some(c) = &item.claimed_by {
         w.event("item", &sid, "update", Some("claimed_by"), Some(c), None)?;
+    }
+    if let Some(n) = &item.review_note {
+        w.event("item", &sid, "update", Some("review_note"), Some(n), None)?;
     }
     Ok(())
 }

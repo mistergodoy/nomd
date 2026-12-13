@@ -1150,6 +1150,14 @@ cause (for a bug or debt) and what changed (commits, files), and what it leaves 
 each finding worth keeping once it closes recorded as a note, their ids in notes, or why there \
 is none in no_notes.";
 
+/// Hint when review starts (`start` with review, #553), once per
+/// conversation.
+pub const HINT_REVIEW: &str = "To review it: read its summary (Submitted for review) against \
+the item and the changes it names (commits, files, tests). Then set_status done with a summary \
+of what you checked (it approves), or set_status in_progress with what is missing in reason \
+(it goes back to whoever submitted it). A question only the owner answers: awaiting_owner, with \
+choices.";
+
 /// The MCP server's instructions when nomd's SessionStart hook is
 /// installed: that hook already opens the session with [`GUIDE`], and
 /// Claude Code would put both in the conversation (#82). A conversation
@@ -1894,6 +1902,22 @@ impl Store {
                 lines: by_status(Status::InProgress)?,
                 what: "item(s) in progress",
                 list: "list_items with status in_progress lists them",
+            },
+            TitleSection {
+                heading: "awaiting review (another conversation approves or returns each: \
+                          start with review takes one)"
+                    .into(),
+                lines: by_status(Status::Review)?,
+                what: "item(s) awaiting review",
+                list: "list_items with status review lists them",
+            },
+            TitleSection {
+                heading: "waiting on the owner (show the question and its alternatives to the \
+                          owner, and record the answer)"
+                    .into(),
+                lines: by_status(Status::AwaitingOwner)?,
+                what: "item(s) waiting on the owner",
+                list: "list_items with status awaiting_owner lists them",
             },
             TitleSection {
                 heading: "waiting on something outside".into(),

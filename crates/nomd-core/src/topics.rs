@@ -66,6 +66,8 @@ const RESERVED: &[&str] = &[
     "bug",
     "open",
     "in-progress",
+    "review",
+    "awaiting-owner",
     "blocked",
     "done",
     "discarded",

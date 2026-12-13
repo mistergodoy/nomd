@@ -113,6 +113,10 @@ pub struct Draft {
     pub closed: Vec<i64>,
     /// Items it still holds.
     pub claimed: Vec<i64>,
+    /// Items it submitted for review that are still in review (#553).
+    pub in_review: Vec<i64>,
+    /// Items it put to the owner that still wait on them (#554).
+    pub asked: Vec<i64>,
     /// Writes that are not about items (rules, topics, the brief).
     pub other_writes: usize,
     /// Files changed in the worktree that were not changed when it opened.
@@ -187,6 +191,12 @@ impl Draft {
         if !self.closed.is_empty() {
             items.push(format!("closed {}", ids(&self.closed)));
         }
+        if !self.in_review.is_empty() {
+            items.push(format!("left in review {}", ids(&self.in_review)));
+        }
+        if !self.asked.is_empty() {
+            items.push(format!("left waiting on the owner {}", ids(&self.asked)));
+        }
         if !items.is_empty() {
             parts.push(format!("items: {}", items.join("; ")));
         }
@@ -226,18 +236,30 @@ impl Draft {
         let held: Vec<i64> = self
             .claimed
             .iter()
-            .filter(|i| !self.closed.contains(i))
+            .filter(|i| !self.closed.contains(i) && !self.asked.contains(i))
             .copied()
             .collect();
-        if held.is_empty() {
-            "check whether the last request was finished".to_owned()
-        } else {
-            format!(
-                "continue {} (still claimed when the session ended); check whether the last \
-                 request was finished",
+        let mut steps = Vec::new();
+        if !held.is_empty() {
+            steps.push(format!(
+                "continue {} (still claimed when the session ended)",
                 ids(&held)
-            )
+            ));
         }
+        if !self.asked.is_empty() {
+            steps.push(format!(
+                "the owner answers {} (nomd web, or in chat)",
+                ids(&self.asked)
+            ));
+        }
+        if !self.in_review.is_empty() {
+            steps.push(format!(
+                "another conversation reviews {} (start with review)",
+                ids(&self.in_review)
+            ));
+        }
+        steps.push("check whether the last request was finished".to_owned());
+        steps.join("; ")
     }
 
     /// One line for an open session: the items it touched, its last
@@ -357,6 +379,20 @@ pub(crate) fn load(conn: &Connection, id: i64) -> Result<Draft> {
         )?
         .query_map([session_holder(id)], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
+    // What it left waiting on someone else: in review, on the owner.
+    let left = |status: &str| -> Result<Vec<i64>> {
+        Ok(conn
+            .prepare(
+                "SELECT DISTINCT i.id FROM events e JOIN items i ON i.id = e.target_id
+                  WHERE e.session_id = ?1 AND e.target_type = 'item' AND e.field = 'status'
+                    AND e.new_value = ?2 AND e.reverted_at IS NULL AND i.status = ?2
+                  ORDER BY i.id",
+            )?
+            .query_map(rusqlite::params![id, status], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    };
+    let in_review = left("review")?;
+    let asked = left("awaiting_owner")?;
     Ok(Draft {
         session: id,
         last_prompt,
@@ -364,6 +400,8 @@ pub(crate) fn load(conn: &Connection, id: i64) -> Result<Draft> {
         changed,
         closed,
         claimed,
+        in_review,
+        asked,
         other_writes,
         files,
         start_commit,

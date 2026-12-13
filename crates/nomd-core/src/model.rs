@@ -72,6 +72,14 @@ str_enum!(
     Status {
         Open => "open",
         InProgress => "in_progress",
+        /// Work done and submitted, waiting for another conversation (or the
+        /// owner) to approve it as done or return it (#553). It carries the
+        /// proposed resolution; the submitter's claim is let go.
+        Review => "review",
+        /// Waiting on a choice or a go-ahead only the owner gives (#554):
+        /// the question in its reason, the alternatives in
+        /// [`Item::choices`].
+        AwaitingOwner => "awaiting_owner",
         /// Waiting on something outside the tracker; always carries a reason.
         /// Blocking between items is derived from `blocks` links instead.
         Blocked => "blocked",
@@ -105,6 +113,97 @@ impl Status {
     pub fn is_closed(self) -> bool {
         matches!(self, Status::Done | Status::Discarded)
     }
+
+    /// Waits with a reason: on something outside (`blocked`) or on the
+    /// owner (`awaiting_owner`), whose reason is the question.
+    pub fn has_reason(self) -> bool {
+        matches!(self, Status::Blocked | Status::AwaitingOwner)
+    }
+
+    /// A claim may be held on a task, bug or debt in this status: started
+    /// work, waiting or not, and the review of it.
+    pub fn holds_claim(self) -> bool {
+        matches!(
+            self,
+            Status::InProgress | Status::Blocked | Status::Review | Status::AwaitingOwner
+        )
+    }
+}
+
+/// One alternative put to the owner (#554): a short label, the name the
+/// owner picks it by, and what it means. Shown as `a)`, `b)`... in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Choice {
+    pub label: String,
+    pub text: Option<String>,
+}
+
+impl Choice {
+    /// The most alternatives one question takes: `a` to `h`.
+    pub const MAX: usize = 8;
+    /// The longest label, in characters: it names a button.
+    pub const LABEL_MAX: usize = 100;
+
+    pub fn new(label: impl Into<String>, text: Option<String>) -> Self {
+        Choice {
+            label: label.into(),
+            text,
+        }
+    }
+
+    /// The letter of the alternative at `index`: `a` for the first.
+    pub fn letter(index: usize) -> char {
+        (b'a' + (index as u8)) as char
+    }
+
+    /// The index of the alternative a letter names (`b` is 1), any case.
+    pub fn index(letter: &str) -> Option<usize> {
+        let l = letter.trim().trim_end_matches(')');
+        let mut chars = l.chars();
+        match (chars.next(), chars.next()) {
+            (Some(c), None) if c.is_ascii_alphabetic() => {
+                Some((c.to_ascii_lowercase() as u8 - b'a') as usize)
+            }
+            _ => None,
+        }
+    }
+
+    /// The column `items.choices`: one per line, the label, a tab, the
+    /// text. `None` for none.
+    pub fn stored(choices: &[Choice]) -> Option<String> {
+        (!choices.is_empty()).then(|| {
+            choices
+                .iter()
+                .map(|c| format!("{}\t{}", c.label, c.text.as_deref().unwrap_or("")))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+    }
+
+    /// Read back from [`Choice::stored`].
+    pub fn parse(stored: Option<&str>) -> Vec<Choice> {
+        stored
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| {
+                let (label, text) = l.split_once('\t').unwrap_or((l, ""));
+                let text = text.trim();
+                Choice::new(label.trim(), (!text.is_empty()).then(|| text.to_owned()))
+            })
+            .collect()
+    }
+}
+
+/// What the owner answered to an item waiting on them (#554).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnerAnswer {
+    /// One of the item's alternatives, by index (`a` is 0), with what the
+    /// owner added to it, if anything.
+    Choice(usize, Option<String>),
+    /// None of them: what the owner wants instead. The item goes back for
+    /// the proposal to be made again.
+    Other(String),
 }
 
 str_enum!(
@@ -154,6 +253,12 @@ pub struct Item {
     /// given when a task, bug or debt is closed as done. `None` before
     /// v18, when the summary went into the body under a `Done:` line.
     pub resolution: Option<String>,
+    /// What a review found missing when it returned the work (#553): shown
+    /// until it is submitted again.
+    pub review_note: Option<String>,
+    /// The alternatives put to the owner while it is `awaiting_owner`
+    /// (#554), in order.
+    pub choices: Vec<Choice>,
     /// Active branches (not the base, not yet merged or discarded) that
     /// wrote to the item: what it shows from them may still be reverted
     /// (#148).

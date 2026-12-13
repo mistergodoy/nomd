@@ -747,7 +747,8 @@ impl Store {
         let how = format!("checked as done in {source} when it was imported");
         self.set_status(id, Status::InProgress, None)?;
         let kept = Kept::Nothing(format!("imported from {source}: only the check mark"));
-        self.finish_item(id, Some(&how), Some(&kept))?;
+        // Done before it was imported: no review to wait for (#553).
+        self.finish(id, Some(&how), Some(&kept), true)?;
         Ok(None)
     }
 

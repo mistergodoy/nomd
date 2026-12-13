@@ -1,0 +1,403 @@
+//! Review before done (#553) and work waiting on the owner (#554), as
+//! decision #591 chose them.
+
+use nomd_core::{
+    Actor, Choice, Error, Kept, Kind, LinkKind, NewItem, OwnerAnswer, Status, Store, session_holder,
+};
+
+fn store() -> Store {
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    s.set_base_branch("main").unwrap();
+    s
+}
+
+fn task(s: &mut Store, title: &str) -> i64 {
+    s.create_item(NewItem::new(Kind::Task, title)).unwrap()
+}
+
+fn invalid(r: Result<impl std::fmt::Debug, Error>) -> String {
+    match r {
+        Err(Error::Invalid(m)) => m,
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+fn nothing() -> Kept {
+    Kept::Nothing("nothing to keep in a test".into())
+}
+
+fn choices(labels: &[(&str, &str)]) -> Vec<Choice> {
+    labels
+        .iter()
+        .map(|(l, t)| Choice::new(*l, (!t.is_empty()).then(|| (*t).to_owned())))
+        .collect()
+}
+
+/// Work submitted for review carries its proposed resolution and is let
+/// go; the conversation that submitted it neither takes it to review nor
+/// approves it; another one (a subagent of the same session counts) takes
+/// it, and its approval closes it with both summaries.
+#[test]
+fn work_in_review_is_approved_by_another_conversation() {
+    let mut s = store();
+    let a = task(&mut s, "Parser");
+    let one = s.start_session(Some("one")).unwrap();
+    let me = session_holder(one);
+    s.start_item(Some(a), &me).unwrap();
+    s.submit_review(a, Some("parser written, commit abc"), Some(&nothing()))
+        .unwrap();
+    let i = s.get_item(a).unwrap();
+    assert_eq!(i.status, Status::Review);
+    assert_eq!(i.claimed_by, None, "the submitter lets go");
+    assert!(
+        i.resolution
+            .as_deref()
+            .unwrap()
+            .starts_with("parser written")
+    );
+    assert_eq!(s.review_submitter(a).unwrap().as_deref(), Some(me.as_str()));
+    // Out of the to-do list: finished, not to do.
+    assert!(s.todo().unwrap().iter().all(|i| i.id != a));
+    // Not by the same conversation.
+    let e = invalid(s.start_review(None, &me));
+    assert!(e.contains("nothing to review"), "{e}");
+    let e = invalid(s.start_review(Some(a), &me));
+    assert!(
+        e.contains("submitted for review by this conversation"),
+        "{e}"
+    );
+    let e = invalid(s.finish_item(a, Some("looks fine"), None));
+    assert!(
+        e.contains("submitted for review by this conversation"),
+        "{e}"
+    );
+    // Not started as work, nor claimed as such.
+    let e = invalid(s.start_item(Some(a), &me));
+    assert!(e.contains("is in review"), "{e}");
+    let e = invalid(s.claim(a, "session-9"));
+    assert!(e.contains("start it with review"), "{e}");
+
+    // A reviewer subagent of the same session.
+    s.set_agent(Some("reviewer".into()));
+    let reviewer = s.actor().holder();
+    assert_eq!(s.start_review(None, &reviewer).unwrap(), a);
+    assert_eq!(
+        s.get_item(a).unwrap().claimed_by.as_deref(),
+        Some(reviewer.as_str())
+    );
+    // Taken: another reviewer does not get it.
+    let e = invalid(s.start_review(None, "session-7"));
+    assert!(e.contains("nothing to review"), "{e}");
+    s.finish_item(a, Some("ran the tests, read the diff"), None)
+        .unwrap();
+    let i = s.get_item(a).unwrap();
+    assert_eq!((i.status, i.claimed_by), (Status::Done, None));
+    let r = i.resolution.unwrap();
+    assert!(r.starts_with("parser written, commit abc"), "{r}");
+    assert!(
+        r.ends_with(&format!(
+            "Reviewed by {reviewer}: ran the tests, read the diff"
+        )),
+        "{r}"
+    );
+}
+
+/// Returned work goes back to the conversation that submitted it while
+/// that one is open, with what the review found missing; to the to-do
+/// list once it is over. A return without a reason is refused.
+#[test]
+fn returned_work_goes_back_with_what_is_missing() {
+    let mut s = store();
+    let a = task(&mut s, "Lexer");
+    let one = s.start_session(Some("one")).unwrap();
+    s.start_item(Some(a), &session_holder(one)).unwrap();
+    s.submit_review(a, Some("lexer done"), Some(&nothing()))
+        .unwrap();
+
+    let two = s.start_session(Some("two")).unwrap();
+    s.start_review(Some(a), &session_holder(two)).unwrap();
+    let e = invalid(s.set_status(a, Status::InProgress, None));
+    assert!(e.contains("what the review found missing"), "{e}");
+    let e = invalid(s.set_status(a, Status::Blocked, Some("x")));
+    assert!(e.contains("is in review"), "{e}");
+    s.set_status(a, Status::InProgress, Some("no test for empty input"))
+        .unwrap();
+    let i = s.get_item(a).unwrap();
+    assert_eq!(i.status, Status::InProgress);
+    assert_eq!(
+        i.claimed_by,
+        Some(session_holder(one)),
+        "back to its author"
+    );
+    assert_eq!(i.review_note.as_deref(), Some("no test for empty input"));
+    assert!(nomd_core::render::item_line(&i).contains("(returned from review: no test for empty"));
+
+    // Submitted again, the note goes; returned after its author is over,
+    // the work goes to the to-do list.
+    s.set_session(Some(one));
+    s.submit_review(a, Some("lexer done, empty input tested"), Some(&nothing()))
+        .unwrap();
+    assert_eq!(s.get_item(a).unwrap().review_note, None);
+    s.end_session(None).unwrap();
+    s.set_session(Some(two));
+    s.set_status(a, Status::InProgress, Some("still no docs"))
+        .unwrap();
+    let i = s.get_item(a).unwrap();
+    assert_eq!((i.status, i.claimed_by), (Status::Open, None));
+    assert!(s.todo().unwrap().iter().any(|t| t.id == a));
+}
+
+/// With review required for a kind (meta, by project), done from in
+/// progress is refused, pointing at review; the database refuses it too.
+/// The owner approves from the CLI (no session), even work they submitted
+/// there. An import closing what a file checks as done does not wait.
+#[test]
+fn required_review_refuses_a_direct_done() {
+    let mut s = store();
+    assert!(s.review_kinds().unwrap().is_empty(), "off by default");
+    let invalid_kind = invalid(s.set_review_kinds(&[Kind::Note]));
+    assert!(invalid_kind.contains("never done"), "{invalid_kind}");
+    assert_eq!(
+        s.set_review_kinds(&[Kind::Debt, Kind::Task]).unwrap(),
+        [Kind::Task, Kind::Debt]
+    );
+    let a = task(&mut s, "Feature");
+    s.set_status(a, Status::InProgress, None).unwrap();
+    let e = invalid(s.finish_item(a, Some("did it"), Some(&nothing())));
+    assert!(e.contains("set_status review"), "{e}");
+    let e = s
+        .connection()
+        .execute(
+            "UPDATE items SET status = 'done', resolution = 'x',
+                              closed_at = '2026-12-13T00:00:00Z', claimed_by = NULL,
+                              claimed_at = NULL
+              WHERE id = ?1",
+            [a],
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("review is required"), "{e}");
+    // A bug is not in the list: done as before.
+    let b = s.create_item(NewItem::new(Kind::Bug, "Crash")).unwrap();
+    s.set_status(b, Status::InProgress, None).unwrap();
+    s.finish_item(b, Some("fixed"), Some(&nothing())).unwrap();
+
+    // The owner, at a terminal: submits and approves.
+    s.submit_review(a, Some("did it"), Some(&nothing()))
+        .unwrap();
+    s.finish_item(a, Some("checked by hand"), None).unwrap();
+    let r = s.get_item(a).unwrap().resolution.unwrap();
+    assert!(r.ends_with("Reviewed by the owner: checked by hand"), "{r}");
+
+    // Off again.
+    assert!(s.set_review_kinds(&[]).unwrap().is_empty());
+    let c = task(&mut s, "Small");
+    s.set_status(c, Status::InProgress, None).unwrap();
+    s.finish_item(c, Some("done"), Some(&nothing())).unwrap();
+}
+
+/// Work goes to review only from in progress, with a summary and what it
+/// leaves to remember, and not with open work under it.
+#[test]
+fn review_takes_what_done_takes() {
+    let mut s = store();
+    let a = task(&mut s, "Parent");
+    let e = invalid(s.submit_review(a, Some("x"), Some(&nothing())));
+    assert!(e.contains("from in_progress"), "{e}");
+    s.set_status(a, Status::InProgress, None).unwrap();
+    let e = invalid(s.submit_review(a, None, Some(&nothing())));
+    assert!(e.contains("needs a summary"), "{e}");
+    let e = invalid(s.submit_review(a, Some("x"), None));
+    assert!(e.contains("what it leaves to remember"), "{e}");
+    let e = invalid(s.set_status(a, Status::Review, None));
+    assert!(e.contains("needs a summary"), "{e}");
+    let mut child = NewItem::new(Kind::Task, "Child");
+    child.parent_id = Some(a);
+    s.create_item(child).unwrap();
+    let e = invalid(s.submit_review(a, Some("x"), Some(&nothing())));
+    assert!(e.contains("open children"), "{e}");
+    let note = s.create_item(NewItem::new(Kind::Note, "Found")).unwrap();
+    let d = s
+        .create_item(NewItem::new(Kind::Decision, "Chosen"))
+        .unwrap();
+    let e = invalid(s.submit_review(d, Some("x"), Some(&nothing())));
+    assert!(e.contains("only a task, bug or debt is reviewed"), "{e}");
+    let b = task(&mut s, "Other");
+    s.set_status(b, Status::InProgress, None).unwrap();
+    s.submit_review(b, Some("did b"), Some(&Kept::Notes(vec![note])))
+        .unwrap();
+    let r = s.get_item(b).unwrap().resolution.unwrap();
+    assert_eq!(r, format!("did b\n\nNotes: #{note}"));
+    let shown = nomd_core::render::detail(&s.show(b).unwrap());
+    assert!(shown.contains("Submitted for review: did b"), "{shown}");
+}
+
+/// A question for the owner carries its alternatives; the item waits,
+/// out of the to-do list, keeping its claim. The owner's choice is
+/// recorded in the body and the item goes back to work; what it blocks is
+/// named, to start once it is done.
+#[test]
+fn the_owner_picks_one_of_the_alternatives() {
+    let mut s = store();
+    let a = task(&mut s, "Pick a storage");
+    let after = task(&mut s, "Build on it");
+    s.link(a, LinkKind::Blocks, after).unwrap();
+    let one = s.start_session(Some("one")).unwrap();
+    s.start_item(Some(a), &session_holder(one)).unwrap();
+    let e = invalid(s.set_status(a, Status::AwaitingOwner, Some("Which one?")));
+    assert!(e.contains("at least two"), "{e}");
+    let e = invalid(s.ask_owner(
+        a,
+        "Which one?",
+        &choices(&[("SQLite", "one file"), ("sqlite", "")]),
+    ));
+    assert!(e.contains("two alternatives are labeled"), "{e}");
+    let e = invalid(s.ask_owner(
+        a,
+        "Which one?",
+        &choices(&[("SQLite", "one\nfile"), ("Postgres", "")]),
+    ));
+    assert!(e.contains("line break"), "{e}");
+    let e = invalid(s.ask_owner(a, "two\nlines", &choices(&[("A", ""), ("B", "")])));
+    assert!(e.contains("line break"), "{e}");
+    s.ask_owner(
+        a,
+        "Which storage?",
+        &choices(&[
+            ("SQLite", "one file per repository"),
+            ("Postgres", "a server"),
+        ]),
+    )
+    .unwrap();
+    let i = s.get_item(a).unwrap();
+    assert_eq!(i.status, Status::AwaitingOwner);
+    assert_eq!(i.blocked_reason.as_deref(), Some("Which storage?"));
+    assert_eq!(i.claimed_by, Some(session_holder(one)), "kept");
+    assert!(nomd_core::render::item_line(&i).contains("(asks the owner: Which storage?)"));
+    let shown = nomd_core::render::detail(&s.show(a).unwrap());
+    assert!(
+        shown.contains("asks the owner: Which storage?\n  a) SQLite: one file per repository\n  b) Postgres: a server\n"),
+        "{shown}"
+    );
+    assert!(s.todo().unwrap().iter().all(|t| t.id != a));
+    assert_eq!(
+        s.awaiting_owner()
+            .unwrap()
+            .iter()
+            .map(|i| i.id)
+            .collect::<Vec<_>>(),
+        [a]
+    );
+    let e = invalid(s.start_item(Some(a), &session_holder(one)));
+    assert!(e.contains("waits on the owner"), "{e}");
+    let e = invalid(s.answer_owner(a, &OwnerAnswer::Choice(2, None), "web", false));
+    assert!(e.contains("no alternative c"), "{e}");
+
+    // On the web: a person, no session; the claim of the session does not
+    // stop the owner.
+    s.set_session(None);
+    let done = s
+        .answer_owner(
+            a,
+            &OwnerAnswer::Choice(0, Some("keep it simple".into())),
+            "web",
+            false,
+        )
+        .unwrap();
+    assert_eq!(done.status, Status::Open);
+    assert_eq!(done.waiting, [after]);
+    let i = s.get_item(a).unwrap();
+    assert_eq!(
+        (
+            i.status,
+            i.claimed_by.as_deref(),
+            i.blocked_reason.as_deref()
+        ),
+        (Status::Open, None, None)
+    );
+    assert!(i.choices.is_empty());
+    let body = i.body.unwrap();
+    assert!(body.starts_with("Owner's answer ("), "{body}");
+    assert!(
+        body.ends_with(
+            ", web) to: Which storage?\na) SQLite: one file per repository\nkeep it simple"
+        ),
+        "{body}"
+    );
+    assert!(s.todo().unwrap().iter().any(|t| t.id == a));
+    let e = invalid(s.answer_owner(a, &OwnerAnswer::Choice(0, None), "web", false));
+    assert!(e.contains("not waiting on the owner"), "{e}");
+}
+
+/// Something else than the alternatives sends the proposal back to be
+/// made again, with what the owner said and what was offered; answered
+/// in chat, the conversation that records it may take the work back.
+#[test]
+fn another_answer_sends_the_proposal_back() {
+    let mut s = store();
+    let a = task(&mut s, "Name the command");
+    s.create_item(NewItem::new(Kind::Note, "unrelated"))
+        .unwrap();
+    s.ask_owner(a, "Which name?", &choices(&[("start", ""), ("begin", "")]))
+        .unwrap();
+    let e = invalid(s.answer_owner(a, &OwnerAnswer::Other("  ".into()), "chat", true));
+    assert!(e.contains("empty"), "{e}");
+    let two = s.start_session(Some("two")).unwrap();
+    let r = s
+        .answer_owner(
+            a,
+            &OwnerAnswer::Other("neither: call it go".into()),
+            "chat",
+            true,
+        )
+        .unwrap();
+    assert_eq!(r.status, Status::InProgress);
+    let i = s.get_item(a).unwrap();
+    assert_eq!(i.claimed_by, Some(session_holder(two)));
+    let body = i.body.unwrap();
+    assert!(
+        body.ends_with(
+            "chat) to: Which name?\nNone of the alternatives offered (a) start; b) begin). \
+             Instead: neither: call it go"
+        ),
+        "{body}"
+    );
+    // The draft of the session that asked names what it left waiting.
+    let b = task(&mut s, "Another question");
+    s.ask_owner(b, "Go?", &choices(&[("yes", ""), ("no", "")]))
+        .unwrap();
+    let draft = s.draft(two).unwrap();
+    assert_eq!(draft.asked, [b]);
+    assert!(
+        draft
+            .summary()
+            .contains(&format!("left waiting on the owner #{b}"))
+    );
+    assert!(
+        draft
+            .next_step()
+            .contains(&format!("the owner answers #{b}"))
+    );
+}
+
+/// A decision or note never waits on the owner nor goes to review; the
+/// owner's answer is refused with a secret in it.
+#[test]
+fn knowledge_and_secrets_are_refused() {
+    let mut s = store();
+    let d = s
+        .create_item(NewItem::new(Kind::Decision, "Chosen"))
+        .unwrap();
+    let e = invalid(s.ask_owner(d, "Still?", &choices(&[("yes", ""), ("no", "")])));
+    assert!(e.contains("decision or note"), "{e}");
+    let a = task(&mut s, "Token");
+    s.ask_owner(a, "Which key?", &choices(&[("old", ""), ("new", "")]))
+        .unwrap();
+    let e = invalid(s.answer_owner(
+        a,
+        &OwnerAnswer::Other("use ghp_0123456789abcdefghijABCDEFGHIJ012345".into()),
+        "web",
+        false,
+    ));
+    assert!(e.contains("secret") || e.contains("token"), "{e}");
+}

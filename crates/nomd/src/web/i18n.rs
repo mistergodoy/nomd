@@ -131,6 +131,8 @@ pub fn pt(en: &str) -> Option<&'static str> {
         "Note" => "Nota",
         "open" => "aberto",
         "in progress" => "em andamento",
+        "in review" => "em revisão",
+        "waiting on the owner" => "esperando o dono",
         "blocked" => "bloqueado",
         "done" => "pronto",
         "discarded" => "descartado",

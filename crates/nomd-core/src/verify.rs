@@ -110,6 +110,9 @@ pub struct VerifyOptions {
 }
 
 const STALE_IN_PROGRESS_DAYS: i64 = 14;
+/// Work waits in review this long before verify names it (#553): finished
+/// work that no one approves is not done.
+const STALE_REVIEW_DAYS: i64 = 3;
 const STALE_CLAIM_DAYS: i64 = 3;
 const OPEN_SESSION_DAYS: i64 = 1;
 
@@ -585,6 +588,28 @@ impl Store {
             );
         }
 
+        let unreviewed: Vec<i64> = self
+            .connection()
+            .prepare(&format!(
+                "SELECT id FROM items WHERE status = 'review' AND updated_at < {}
+                 ORDER BY id",
+                ago(STALE_REVIEW_DAYS)
+            ))?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        if !unreviewed.is_empty() {
+            push(
+                Severity::Warning,
+                "stale review",
+                format!(
+                    "in review with no change for {STALE_REVIEW_DAYS}+ days: {}; another \
+                     conversation reviews it (start with review), or the owner",
+                    ids(&unreviewed)
+                ),
+                None,
+            );
+        }
+
         // ---- sessions left open
         let open: Vec<i64> = self
             .connection()
@@ -936,6 +961,9 @@ impl Store {
             "SELECT 'item #' || id, 'body', body FROM items WHERE body IS NOT NULL",
             "SELECT 'item #' || id, 'blocked reason', blocked_reason FROM items
               WHERE blocked_reason IS NOT NULL",
+            "SELECT 'item #' || id, 'review note', review_note FROM items
+              WHERE review_note IS NOT NULL",
+            "SELECT 'item #' || id, 'choices', choices FROM items WHERE choices IS NOT NULL",
             "SELECT 'rule R' || id, 'text', text FROM rules",
             "SELECT 'the brief', '', value FROM meta WHERE key = 'brief'",
             "SELECT 'session ' || id, 'handoff', coalesce(summary, '') || char(10) ||

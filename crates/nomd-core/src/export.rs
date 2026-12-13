@@ -135,7 +135,20 @@ pub fn export(store: &Store) -> Result<String> {
         );
         let mut meta = Vec::new();
         if let Some(r) = &i.blocked_reason {
-            meta.push(format!("waiting on: {r}"));
+            if i.status == crate::model::Status::AwaitingOwner {
+                let choices: Vec<String> = i
+                    .choices
+                    .iter()
+                    .enumerate()
+                    .map(|(n, c)| crate::store::choice_line(n, c))
+                    .collect();
+                meta.push(format!("asks the owner: {r} ({})", choices.join("; ")));
+            } else {
+                meta.push(format!("waiting on: {r}"));
+            }
+        }
+        if let Some(n) = &i.review_note {
+            meta.push(format!("returned from review: {n}"));
         }
         // As `show` writes it (#247). A period without a date is refused
         // since v18; one left from before still shows.

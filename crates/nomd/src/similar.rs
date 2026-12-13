@@ -797,6 +797,8 @@ mod tests {
             due: None,
             every: None,
             resolution: None,
+            review_note: None,
+            choices: Vec::new(),
             pending_on: Vec::new(),
         }
     }

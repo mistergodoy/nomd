@@ -52,7 +52,17 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0024_calls.sql"),
     include_str!("../migrations/0025_work_blocks.sql"),
     include_str!("../migrations/0026_handoff_files.sql"),
+    include_str!("../migrations/0027_review_owner.sql"),
 ];
+
+/// The versions whose migration rebuilds a table other tables refer to by
+/// foreign key (#555): 26, whose step rebuilds items to put two statuses in
+/// its CHECK (#591). SQLite drops such a table only with foreign keys off
+/// (the drop deletes its rows first, and every row that refers to one
+/// breaks), and the pragma does nothing inside a transaction: the step
+/// runs with them off and checks them before its commit, as SQLite's
+/// procedure for changing a table asks.
+const REBUILDS: &[i64] = &[26];
 
 /// Schema version this binary writes.
 pub fn schema_version() -> i64 {
@@ -189,16 +199,37 @@ pub fn check_version(conn: &Connection) -> Result<()> {
 /// (`pre_migration_backup`), under the same lock. In each step, what the
 /// released SQL of that migration does not handle comes before it, in the
 /// same transaction (`before_migration`).
+///
+/// A step that rebuilds a table (`REBUILDS`) runs with foreign keys off,
+/// set before its transaction, and `foreign_key_check` must find nothing
+/// before it commits. The version read before the lock decides it; if the
+/// one under the lock needs the other setting (another process migrated
+/// meanwhile), the step lets go of the lock and starts over. Foreign keys
+/// are on again when `migrate` returns, whatever happened.
 pub fn migrate(conn: &mut Connection) -> Result<()> {
+    let out = migrate_steps(conn);
+    let on = conn.pragma_update(None, "foreign_keys", true);
+    out.and(on.map_err(Error::from))
+}
+
+fn migrate_steps(conn: &mut Connection) -> Result<()> {
     let supported = schema_version();
     let mut found = user_version(conn)?;
     let mut backed_up = false;
     while found < supported {
+        let rebuild = REBUILDS.contains(&found);
+        conn.pragma_update(None, "foreign_keys", !rebuild)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         found = user_version(&tx)?;
         if found >= supported {
             // Another connection finished it meanwhile.
             break;
+        }
+        if REBUILDS.contains(&found) != rebuild {
+            // Another connection moved it to a step that needs the other
+            // setting of the foreign keys: start the step over.
+            drop(tx);
+            continue;
         }
         let Some(sql) = usize::try_from(found).ok().map(|i| MIGRATIONS[i]) else {
             return Err(Error::invalid(format!(
@@ -209,10 +240,22 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
             pre_migration_backup(&tx, found)?;
             backed_up = true;
         }
+        let broken = if rebuild {
+            broken_foreign_keys(&tx)?
+        } else {
+            Vec::new()
+        };
         // The message says it is the migration, and which one: a failure
         // here leaves the database at `found`, and every open repeats it.
         before_migration(&tx, found)
             .and_then(|()| Ok(tx.execute_batch(sql)?))
+            .and_then(|()| {
+                if rebuild {
+                    foreign_keys_hold(&tx, &broken)
+                } else {
+                    Ok(())
+                }
+            })
             .map_err(|e| {
                 Error::invalid(format!(
                     "migrating the database from schema version {found} to {}: {e}",
@@ -227,6 +270,42 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
         return Err(Error::SchemaTooNew { found, supported });
     }
     Ok(())
+}
+
+/// The rows that break a foreign key: `table row N -> parent`.
+fn broken_foreign_keys(conn: &Connection) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare("PRAGMA foreign_key_check")?;
+    let broken = stmt
+        .query_map([], |r| {
+            Ok(format!(
+                "{} row {} -> {}",
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<i64>>(1)?
+                    .map_or_else(|| "?".to_owned(), |n| n.to_string()),
+                r.get::<_, String>(2)?
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(broken)
+}
+
+/// Refuses a rebuild that left rows breaking a foreign key (the first
+/// few, by table and row). What broke one before it (`before`) is not its
+/// doing, and not a reason to stop every open: verify names it.
+fn foreign_keys_hold(conn: &Connection, before: &[String]) -> Result<()> {
+    let new: Vec<String> = broken_foreign_keys(conn)?
+        .into_iter()
+        .filter(|b| !before.contains(b))
+        .take(5)
+        .collect();
+    if new.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::invalid(format!(
+            "foreign keys broken after rebuilding a table: {}",
+            new.join(", ")
+        )))
+    }
 }
 
 /// What the SQL of the migration from version `found` does not handle,

@@ -2746,6 +2746,8 @@ fn status_badge(s: Status) -> String {
 fn status_label(s: Status) -> &'static str {
     t(match s {
         Status::InProgress => "in progress",
+        Status::Review => "in review",
+        Status::AwaitingOwner => "waiting on the owner",
         s => s.as_str(),
     })
 }
@@ -3150,7 +3152,7 @@ tr.closed td{opacity:.65}tr.reverted td{text-decoration:line-through;opacity:.6}
 .badge{display:inline-block;padding:0 .45rem;border-radius:999px;font-size:.78rem;background:var(--soft);border:1px solid var(--line);white-space:nowrap}
 .tag{display:inline-block;padding:0 .45rem;border-radius:4px;font-size:.78rem;background:var(--soft)}
 .st-open{background:#e7f0ff;color:#1d4fae;border-color:#c7dafc}.st-in_progress{background:#fff4d6;color:#7a5300;border-color:#f3dc9b}
-.st-blocked{background:#ffe3e3;color:#a11d1d;border-color:#f5bcbc}.st-auto{background:#f1e8ff;color:#5b2a9e;border-color:#dcc8f7}.st-done{background:#e2f5e6;color:#1e6b31;border-color:#b9e3c3}.st-discarded{background:#eee;color:#666}
+.st-blocked{background:#ffe3e3;color:#a11d1d;border-color:#f5bcbc}.st-review{background:#e6f7f5;color:#0f5f56;border-color:#b5e3dc}.st-awaiting_owner{background:#fde8f4;color:#8a1f5c;border-color:#f3c2de}.st-auto{background:#f1e8ff;color:#5b2a9e;border-color:#dcc8f7}.st-done{background:#e2f5e6;color:#1e6b31;border-color:#b9e3c3}.st-discarded{background:#eee;color:#666}
 .k-bug{color:#a11d1d}.k-debt{color:#8a4b00}.k-decision{color:#5b3cc4}.k-note{color:#2d6a6a}
 .card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:.75rem 1rem;margin:.5rem 0}
 .card header{position:static;border:0;background:none}.card.pending{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}.badge a{color:inherit}

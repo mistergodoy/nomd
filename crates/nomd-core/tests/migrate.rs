@@ -264,3 +264,153 @@ fn a_handoff_before_0026_names_the_files_of_the_sessions_last_hook() {
     assert_eq!(h.summary.as_deref(), Some("last request: \"x\""));
     assert_eq!(h.next_step.as_deref(), Some("check"));
 }
+
+/// Every row of items, as the rebuild must keep it.
+fn item_rows(conn: &Connection) -> Vec<Vec<Option<String>>> {
+    let cols = "id, kind, title, body, status, blocked_reason, priority, parent_id, archived, \
+                permanent, origin_branch, claimed_by, claimed_at, search_title, search_body, \
+                created_at, updated_at, closed_at, due, every, resolution";
+    let mut stmt = conn
+        .prepare(&format!("SELECT {cols} FROM items ORDER BY id"))
+        .unwrap();
+    stmt.query_map([], |r| {
+        (0..21)
+            .map(|i| {
+                r.get::<_, rusqlite::types::Value>(i).map(|v| match v {
+                    rusqlite::types::Value::Null => None,
+                    rusqlite::types::Value::Integer(n) => Some(n.to_string()),
+                    rusqlite::types::Value::Text(t) => Some(t),
+                    other => Some(format!("{other:?}")),
+                })
+            })
+            .collect()
+    })
+    .unwrap()
+    .map(Result::unwrap)
+    .collect()
+}
+
+/// #591, #555: 0027 rebuilds items for the statuses review and
+/// awaiting_owner. Rows, links and their foreign keys, the full-text index,
+/// the to-do view and the rules on items come through it whole; the
+/// connection has foreign keys on again after it; and the new statuses
+/// are taken, with their rules.
+#[test]
+fn items_rebuilt_by_0027_keep_their_rows_links_search_and_rules() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("state.db");
+    let conn = old_database(&path, 26);
+    conn.execute_batch(
+        "INSERT INTO items(id, kind, title, body, status, blocked_reason, parent_id,
+                           search_title, search_body, claimed_by, claimed_at)
+         VALUES (2, 'task', 'parent', 'quokka body', 'open', NULL, NULL, 'parent',
+                 'quokka body', NULL, NULL),
+                (3, 'task', 'child', NULL, 'blocked', 'the vendor', 2, 'child', NULL,
+                 'session-1', '2026-12-01T00:00:00Z'),
+                (4, 'note', 'a note', 'kept as written', 'open', NULL, NULL, 'a note',
+                 'kept as written', NULL, NULL),
+                (6, 'task', 'free', NULL, 'open', NULL, NULL, 'free', NULL, NULL, NULL);
+         INSERT INTO items(id, kind, title, status, closed_at, resolution, search_title,
+                           search_body)
+         VALUES (5, 'bug', 'fixed', 'done', '2026-12-02T00:00:00Z', 'wombat fix', 'fixed',
+                 'wombat fix');
+         INSERT INTO links(src_id, dst_id, kind) VALUES (5, 2, 'related'), (3, 1, 'blocks');",
+    )
+    .unwrap();
+    let before = item_rows(&conn);
+    drop(conn);
+
+    // The migration alone: opening the database refreshes the search
+    // columns.
+    let mut migrated = Connection::open(&path).unwrap();
+    db::migrate(&mut migrated).unwrap();
+    assert_eq!(version(&path), db::schema_version());
+    assert_eq!(item_rows(&migrated), before);
+    drop(migrated);
+    let mut s = Store::open(&path, Actor::default()).unwrap();
+    let c = s.connection();
+    let on: bool = c
+        .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+        .unwrap();
+    assert!(on, "foreign keys on again");
+    let broken: i64 = c
+        .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(broken, 0);
+    c.execute(
+        "INSERT INTO items_fts(items_fts) VALUES ('integrity-check')",
+        [],
+    )
+    .unwrap();
+    let hits = |s: &Store, q: &str| -> Vec<i64> {
+        s.search(q, 10).unwrap().iter().map(|h| h.item.id).collect()
+    };
+    assert_eq!(hits(&s, "quokka"), [2]);
+    assert_eq!(hits(&s, "wombat"), [5]);
+    let todo: Vec<i64> = s.todo().unwrap().iter().map(|i| i.id).collect();
+    assert_eq!(todo, [6], "#1 waits on #3, #2 on its child");
+    // Rules kept: links still refer to items, the deleted are refused.
+    assert!(
+        c.execute(
+            "INSERT INTO links(src_id, dst_id, kind) VALUES (1, 99, 'related')",
+            []
+        )
+        .is_err()
+    );
+    assert!(c.execute("DELETE FROM items WHERE id = 4", []).is_err());
+    // The new statuses, with their rules.
+    let e = c
+        .execute("UPDATE items SET status = 'review' WHERE id = 2", [])
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("goes to review"), "{e}");
+    let e = c
+        .execute(
+            "UPDATE items SET status = 'awaiting_owner' WHERE id = 2",
+            [],
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("CHECK constraint failed"), "{e}");
+    c.execute(
+        "UPDATE items SET status = 'awaiting_owner', blocked_reason = 'which?',
+                          choices = 'a' || char(9) || 'one' || char(10) || 'b' || char(9)
+          WHERE id = 2",
+        [],
+    )
+    .unwrap();
+    let i = s.get_item(2).unwrap();
+    assert_eq!(i.status, Status::AwaitingOwner);
+    assert_eq!(i.choices.len(), 2);
+    assert_eq!(i.choices[0].text.as_deref(), Some("one"));
+    assert_eq!(i.choices[1].text, None);
+    // The connection writes as before.
+    s.set_status(1, Status::Discarded, None).unwrap();
+}
+
+/// A row that broke a foreign key before 0027 is not the rebuild's doing:
+/// the database still migrates (verify names it), where a rebuild that
+/// broke one would be refused and leave it at v26.
+#[test]
+fn a_foreign_key_broken_before_0027_does_not_stop_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("state.db");
+    let conn = old_database(&path, 26);
+    conn.execute_batch(
+        "PRAGMA foreign_keys = OFF;
+         INSERT INTO links(src_id, dst_id, kind) VALUES (1, 42, 'related');",
+    )
+    .unwrap();
+    drop(conn);
+    let s = Store::open(&path, Actor::default()).unwrap();
+    assert_eq!(version(&path), db::schema_version());
+    let broken: i64 = s
+        .connection()
+        .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(broken, 1);
+}
