@@ -922,6 +922,7 @@ fn relevance_judge_decides_only_on_weak_entries() {
     let mut want = vec![format!("#{dropped}"), format!("#{in_diff}")];
     want.sort();
     assert_eq!(gone, want);
+    assert_eq!(ctx.kept, [format!("#{kept}")]);
     assert_eq!(ctx.judge_error, None);
     drop(asked);
     let signals = |id: i64| -> String {
@@ -1010,6 +1011,62 @@ fn a_failing_judge_leaves_the_mechanical_selection() {
 }
 
 #[test]
+fn what_the_judge_left_out_comes_back_by_the_graph_alone() {
+    // #303: the words bring a task, its parent and its blocker; the judge
+    // keeps only the task. The parent and the blocker come by the graph,
+    // recorded with that signal alone (not the match the judge refused),
+    // and are not listed as left out.
+    let ask = "upload retry backoff";
+    let mut s = store();
+    filler(&mut s);
+    let parent = item(&mut s, Kind::Task, "Epic: upload retry backoff", None, &[]);
+    let mut n = NewItem::new(Kind::Task, "Upload retry backoff for chunks");
+    n.parent_id = Some(parent);
+    let child = s.create_item(n).unwrap();
+    let blocker = item(
+        &mut s,
+        Kind::Task,
+        "Pick the upload retry backoff limits",
+        None,
+        &[],
+    );
+    s.link(blocker, LinkKind::Blocks, child).unwrap();
+    let other = item(
+        &mut s,
+        Kind::Note,
+        "Upload retry backoff in the CLI",
+        None,
+        &[],
+    );
+
+    // Created before the session: not by it.
+    s.ensure_session().unwrap();
+    let judge = FakeJudge::new(&[format!("#{child}")], false);
+    let ctx = s
+        .context_prompt_with(ask, &[], PROMPT_BUDGET, &DEFAULT_COUNTER, Some(&judge))
+        .unwrap();
+    let mut asked = judge.asked.borrow()[0].2.clone();
+    asked.sort();
+    let mut want: Vec<String> = [parent, child, blocker, other]
+        .iter()
+        .map(|id| format!("#{id}"))
+        .collect();
+    want.sort();
+    assert_eq!(asked, want, "all four came by the words");
+
+    let t = &ctx.text;
+    for title in ["Epic: upload", "for chunks", "backoff limits"] {
+        assert!(t.contains(title), "{title}: {t}");
+    }
+    assert!(!t.contains("in the CLI"), "{t}");
+    assert_eq!(ctx.kept, [format!("#{child}")]);
+    assert_eq!(ctx.dropped, [format!("#{other}")]);
+    assert_eq!(score_and_signals(&s, parent), (4.0, "parent".to_owned()));
+    assert_eq!(score_and_signals(&s, blocker), (6.0, "blocker".to_owned()));
+    assert_eq!(score_and_signals(&s, child).1, "text,judged");
+}
+
+#[test]
 fn claim_lists_related_decisions_and_notes() {
     // #97: linked, same file, text; only decisions and notes.
     let mut s = store();
@@ -1090,6 +1147,7 @@ fn claim_lists_related_decisions_and_notes() {
     assert!(c.text.contains(&format!("#{linked} ")) && c.text.contains(&format!("#{by_text} ")));
     assert!(!c.text.contains(&format!("#{same_file} ")), "{}", c.text);
     assert_eq!(c.dropped, vec![format!("#{same_file}")]);
+    assert_eq!(c.kept, [format!("#{by_text}")]);
     // A failing judge leaves the mechanical ranking.
     let failing = FakeJudge::new(&[], true);
     let c = s

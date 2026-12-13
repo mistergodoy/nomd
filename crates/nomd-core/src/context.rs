@@ -110,7 +110,10 @@
 //! yet, go to a judge with the message and the newest handoff (up to
 //! `JUDGE_MAX` items and as many rules, strongest first). When it answers,
 //! every weak entry it did not keep stays out, those past the cap included;
-//! blockers and parents then come only for what is left. What it keeps
+//! blockers and parents then come only for what is left. An item it left
+//! out that is the blocker or parent of one that stays comes back by that
+//! signal alone, recorded without the match the judge refused, and is not
+//! listed as left out (`Context::dropped`, #303). What it keeps
 //! goes in with the `judged` signal too, so the metrics split the judge's
 //! hits and noise from entries that went in without one. A `#N` or a path
 //! the user wrote is never judged. If the judge fails, the mechanical
@@ -408,7 +411,11 @@ pub struct Context {
     pub indexed: usize,
     /// Entries sent to the relevance judge (`#12`, `R3`).
     pub judged: Vec<String>,
-    /// Those the judge left out.
+    /// Those the judge kept: its answer.
+    pub kept: Vec<String>,
+    /// The weak entries the judge left out that stay out, those past the
+    /// cap included. One it left out that came back as the blocker or
+    /// parent of an entry that stays is in neither list (#303).
     pub dropped: Vec<String>,
     /// The judge failed: the mechanical selection stood, and the entries
     /// it was to decide on carry [`Signal::JudgeFailed`].
@@ -2329,7 +2336,9 @@ impl Store {
         // ---- relevance judge: entries only weak signals brought, that
         // would enter and the session has not been given yet.
         let mut judged = Vec::new();
-        let mut dropped = Vec::new();
+        let mut kept = Vec::new();
+        let mut dropped_items = Vec::new();
+        let mut dropped_rules = Vec::new();
         let mut judge_error = None;
         if let Some(judge) = judge {
             // Weak entries the session was not given yet, strongest first.
@@ -2396,18 +2405,25 @@ impl Store {
                             let key = format!("#{id}");
                             if keep.contains(&key) {
                                 why.entry(id).or_default().insert(Signal::Judged);
+                                kept.push(key);
                             } else {
+                                // Its signals go with it: brought back as
+                                // the blocker or parent of an entry that
+                                // stays, it comes by that signal alone, not
+                                // by the match the judge refused (#303).
                                 scores.remove(&id);
-                                dropped.push(key);
+                                why.remove(&id);
+                                dropped_items.push(id);
                             }
                         }
                         for (id, _) in weak_rules {
                             let key = format!("R{id}");
                             if keep.contains(&key) {
                                 rule_why.entry(id).or_default().insert(Signal::Judged);
+                                kept.push(key);
                             } else {
                                 rule_scores.remove(&id);
-                                dropped.push(key);
+                                dropped_rules.push(id);
                             }
                         }
                     }
@@ -2460,6 +2476,13 @@ impl Store {
                 add(&mut scores, &mut why, other, s, signal);
             }
         }
+        // What the graph brought back is not left out (#303).
+        let dropped: Vec<String> = dropped_items
+            .into_iter()
+            .filter(|id| !scores.contains_key(id))
+            .map(|id| format!("#{id}"))
+            .chain(dropped_rules.into_iter().map(|id| format!("R{id}")))
+            .collect();
 
         // The same score as the judge's list and the graph: the signals'
         // points reach the threshold, the bonuses only order (#250).
@@ -2526,6 +2549,7 @@ impl Store {
 
         let mut ctx = b.finish(false)?;
         ctx.judged = judged;
+        ctx.kept = kept;
         ctx.dropped = dropped;
         ctx.judge_error = judge_error;
         Ok(ctx)
@@ -2658,6 +2682,7 @@ impl Store {
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.id.cmp(&b.0.id)));
 
         let mut judged = Vec::new();
+        let mut kept = Vec::new();
         let mut dropped = Vec::new();
         let mut judge_error = None;
         if let Some(judge) = judge {
@@ -2689,14 +2714,21 @@ impl Store {
                 match judge.relevant(&ask) {
                     // Every weak entry it did not keep stays out, those
                     // past the cap included.
-                    Ok(keep) => ranked.retain(|(i, _)| {
-                        let key = format!("#{}", i.id);
-                        let stays = linked.contains(&i.id) || keep.contains(&key);
-                        if !stays {
-                            dropped.push(key);
-                        }
-                        stays
-                    }),
+                    Ok(keep) => {
+                        kept = candidates
+                            .iter()
+                            .filter(|c| keep.contains(&c.key))
+                            .map(|c| c.key.clone())
+                            .collect();
+                        ranked.retain(|(i, _)| {
+                            let key = format!("#{}", i.id);
+                            let stays = linked.contains(&i.id) || keep.contains(&key);
+                            if !stays {
+                                dropped.push(key);
+                            }
+                            stays
+                        });
+                    }
                     Err(e) => judge_error = Some(e),
                 }
                 judged = candidates.into_iter().map(|c| c.key).collect();
@@ -2713,6 +2745,7 @@ impl Store {
         }
         let mut ctx = b.finish(false)?;
         ctx.judged = judged;
+        ctx.kept = kept;
         ctx.dropped = dropped;
         ctx.judge_error = judge_error;
         Ok(ctx)

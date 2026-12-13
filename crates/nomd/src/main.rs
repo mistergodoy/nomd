@@ -1772,18 +1772,12 @@ fn compare_judges(store: &Store, prompt: &str, cwd: &Path, budget: usize) -> Res
         match &ctx.judge_error {
             Some(e) => println!("{name:<6} {secs:>5.1} s  failed: {e}"),
             None => {
-                let kept: Vec<&str> = ctx
-                    .judged
-                    .iter()
-                    .filter(|k| !ctx.dropped.contains(k))
-                    .map(String::as_str)
-                    .collect();
                 println!(
                     "{name:<6} {secs:>5.1} s  keeps: {}  (~{} tokens injected)",
-                    if kept.is_empty() {
+                    if ctx.kept.is_empty() {
                         "-".to_owned()
                     } else {
-                        kept.join(" ")
+                        ctx.kept.join(" ")
                     },
                     ctx.tokens
                 );
