@@ -2827,7 +2827,7 @@ fn markdown(src: &str) -> String {
     let lines: Vec<&str> = src.lines().collect();
     let fenced: Vec<Fenced> = {
         let mut fences = Fences::default();
-        lines.iter().map(|l| fences.read(l)).collect()
+        lines.iter().map(|l| fences.read(l).fenced).collect()
     };
     let mut out = String::new();
     let mut para: Vec<&str> = Vec::new();

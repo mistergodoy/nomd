@@ -1,9 +1,10 @@
-//! Which lines of a markdown text are code in a fence, read as CommonMark
-//! reads them, so that a checkbox, a `#` line or a bullet shown as an
-//! example in a code block is never taken for a task, a heading or an
-//! item (#353). `import-md` ([`crate::import`]), the parts and the outline
-//! of the `.md` files ([`crate::mdarchive`]) and the bodies `nomd web`
-//! shows all read fences through [`Fences`].
+//! Which lines of a markdown text are code in a fence and which are
+//! headings, read as CommonMark reads them, so that a checkbox, a `#` line
+//! or a bullet shown as an example in a code block is never taken for a
+//! task, a heading or an item (#353, #358). `import-md`
+//! ([`crate::import`]), the parts and the outline of the `.md` files
+//! ([`crate::mdarchive`]) and the bodies `nomd web` shows all read lines
+//! through [`Fences`].
 //!
 //! A fence is a run of three or more backticks or of three or more
 //! tildes, indented at most three columns past the text of the list item
@@ -14,17 +15,30 @@
 //! the text: a shorter run, the other character or a run with text after
 //! it is code.
 //!
+//! A heading is one to six `#` followed by a space, a tab or the end of
+//! the line, outside a fence and indented, like a fence, at most three
+//! columns past the text of its list item. A line indented more
+//! (`    # install` at the margin: a shell comment in an indented code
+//! block) is indented code, or text continuing a paragraph; neither is a
+//! fence or a heading, so which of the two it is never matters here, and
+//! paragraphs are not tracked.
+//!
 //! The list item a line is in is the innermost one whose text starts at
 //! or before the line's indentation. A marker (`-`, `+`, `*`, `1.`, `1)`)
 //! followed by a space opens one, whose text starts after the spaces that
 //! follow it (one space past the marker when five or more, or none,
-//! follow). Simpler than CommonMark: a block quote is no container, a
+//! follow). Simpler than CommonMark: a block quote is no container; a
 //! line less indented than its item, even one lazily continuing a
-//! paragraph, leaves the item, and a fence ends only at its closing fence
-//! or at the end of the text, not when its list item ends, so a closing
-//! fence written less indented than its opening still closes it.
+//! paragraph, leaves the item; a marker opens an item even where
+//! CommonMark reads it as text going on with a paragraph (a number other
+//! than 1, or nothing after it, right under a line of the paragraph); a
+//! `#` right after a marker (`- # x`) is the item's text, not a heading,
+//! and a line underlined with `===` or `---` (a setext heading) is text;
+//! and a fence ends only at its closing fence or at the end of the text,
+//! not when its list item ends, so a closing fence written less indented
+//! than its opening still closes it.
 
-/// What a line is, as [`Fences::read`] tells it.
+/// Where a line is, as to fenced code: [`Line::fenced`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fenced {
     /// Not in a fenced code block.
@@ -45,6 +59,26 @@ impl Fenced {
     }
 }
 
+/// What a line is, as [`Fences::read`] tells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Line<'a> {
+    /// Whether it is in a fenced code block.
+    pub fenced: Fenced,
+    /// The heading it is, outside code: its level (1 to 6) and its text,
+    /// trimmed, without the `#`s.
+    pub heading: Option<(usize, &'a str)>,
+}
+
+impl Line<'_> {
+    /// A line that is no heading.
+    fn no_heading(fenced: Fenced) -> Self {
+        Line {
+            fenced,
+            heading: None,
+        }
+    }
+}
+
 /// The fence a block opened with.
 #[derive(Debug, Clone, Copy)]
 struct Fence {
@@ -55,8 +89,9 @@ struct Fence {
 }
 
 /// Reads a text line by line, in order, and says which lines are in a
-/// fenced code block. Every line goes through [`Fences::read`], blank
-/// lines and headings included: they say which list item a fence is in.
+/// fenced code block and which are headings. Every line goes through
+/// [`Fences::read`], blank lines and headings included: they say which
+/// list item a fence or a heading is in.
 #[derive(Debug, Clone, Default)]
 pub struct Fences {
     /// The columns where the text of the open list items starts,
@@ -68,7 +103,7 @@ pub struct Fences {
 impl Fences {
     /// What `line`, the next line of the text without its line ending,
     /// is.
-    pub fn read(&mut self, line: &str) -> Fenced {
+    pub fn read<'a>(&mut self, line: &'a str) -> Line<'a> {
         let (indent, rest) = skip_blanks(line, 0);
         if let Some(f) = self.open {
             let run = run_of(rest, f.mark);
@@ -77,12 +112,12 @@ impl Fences {
                 && rest[run..].trim_matches([' ', '\t']).is_empty();
             if closes {
                 self.open = None;
-                return Fenced::Close;
+                return Line::no_heading(Fenced::Close);
             }
-            return Fenced::Inside;
+            return Line::no_heading(Fenced::Inside);
         }
         if rest.is_empty() {
-            return Fenced::Outside;
+            return Line::no_heading(Fenced::Outside);
         }
         while self.items.last().is_some_and(|&text| text > indent) {
             self.items.pop();
@@ -93,15 +128,20 @@ impl Fences {
         loop {
             let base = self.items.last().copied().unwrap_or(0);
             if col - base > 3 {
-                // Indented code, or text continuing a paragraph.
-                return Fenced::Outside;
+                // Indented code, or text continuing a paragraph (#358).
+                return Line::no_heading(Fenced::Outside);
             }
             if let Some(f) = opening(rest, base) {
                 self.open = Some(f);
-                return Fenced::Open;
+                return Line::no_heading(Fenced::Open);
             }
             let Some(n) = marker(rest) else {
-                return Fenced::Outside;
+                // Only the line's own `#`, not one after a marker.
+                let heading = heading(rest).filter(|_| col == indent);
+                return Line {
+                    fenced: Fenced::Outside,
+                    heading,
+                };
             };
             let end = col + n;
             let (after, text) = skip_blanks(&rest[n..], end);
@@ -112,7 +152,7 @@ impl Fences {
             };
             self.items.push(starts);
             if text.is_empty() {
-                return Fenced::Outside;
+                return Line::no_heading(Fenced::Outside);
             }
             (col, rest) = (after, text);
         }
@@ -147,6 +187,16 @@ fn opening(s: &str, base: usize) -> Option<Fence> {
     (len >= 3 && !backtick_after).then_some(Fence { mark, len, base })
 }
 
+/// The heading `s` (a line past its indentation) is: one to six `#` and
+/// a space, a tab or the end of the line (`#12` is a reference). Its
+/// level and its text.
+fn heading(s: &str) -> Option<(usize, &str)> {
+    let level = run_of(s, '#');
+    let text = &s[level..];
+    let ends = text.is_empty() || text.starts_with([' ', '\t']);
+    ((1..=6).contains(&level) && ends).then(|| (level, text.trim()))
+}
+
 /// The length of the list marker `s` (a line past its indentation)
 /// starts with: `-`, `+` or `*`, or up to nine digits and `.` or `)`,
 /// followed by a space, a tab or the end of the line.
@@ -172,7 +222,15 @@ mod tests {
 
     fn read(text: &str) -> Vec<Fenced> {
         let mut f = Fences::default();
-        text.lines().map(|l| f.read(l)).collect()
+        text.lines().map(|l| f.read(l).fenced).collect()
+    }
+
+    /// The level of each line that is a heading.
+    fn headings(text: &str) -> Vec<Option<usize>> {
+        let mut f = Fences::default();
+        text.lines()
+            .map(|l| f.read(l).heading.map(|h| h.0))
+            .collect()
     }
 
     #[test]
@@ -246,5 +304,45 @@ mod tests {
         assert_eq!(read("-```\n---\nx"), [Outside, Outside, Outside]);
         // A tab after the marker goes to the next multiple of four.
         assert_eq!(read("-\t```\n    x\n    ```"), [Open, Inside, Close]);
+    }
+
+    /// #358: a `#` line indented four columns past the text of its list
+    /// item (past the margin, outside one) is indented code, or text
+    /// going on with a paragraph, never a heading; nor is one in a fence.
+    #[test]
+    fn a_heading_is_indented_at_most_three_columns_past_its_list_item() {
+        let mut f = Fences::default();
+        assert_eq!(
+            f.read("  ## Setup  ").heading,
+            Some((2, "Setup")),
+            "trimmed, without the #s"
+        );
+        // One to six `#`, then a space, a tab or the end of the line.
+        assert_eq!(
+            headings("# a\n######\tb\n#\n####### c\n#12\n#x"),
+            [Some(1), Some(6), Some(1), None, None, None]
+        );
+        // At the margin: indented code after a blank line, text going on
+        // with the paragraph right under one; a tab is four columns.
+        assert_eq!(
+            headings("Texto.\n\n   # a\n    # b\n\t# c\nMais.\n    # d"),
+            [None, None, Some(1), None, None, None, None]
+        );
+        // In a list item, from where its text starts, however deep.
+        assert_eq!(
+            headings("- a\n    # b\n  - c\n\n      # d\n        # e"),
+            [None, Some(1), None, None, Some(1), None]
+        );
+        assert_eq!(
+            headings("1. a\n\n      # b\n       # c"),
+            [None, None, Some(1), None]
+        );
+        // A line less indented than the item's text leaves the item.
+        assert_eq!(headings("- a\nb\n    # c"), [None, None, None]);
+        // After a marker, `#` is the item's text; in a fence, code.
+        assert_eq!(
+            headings("- # a\n```\n# b\n```\n~~~~\n    # c\n~~~~"),
+            [None; 7]
+        );
     }
 }

@@ -717,19 +717,10 @@ impl Block {
     }
 }
 
-/// `## Title` → `Some(2)`.
-fn heading_level(line: &str) -> Option<usize> {
-    let t = line.trim_start();
-    let level = t.chars().take_while(|c| *c == '#').count();
-    let rest = &t[level..];
-    (1..=6)
-        .contains(&level)
-        .then_some(level)
-        .filter(|_| rest.is_empty() || rest.starts_with(' '))
-}
-
 /// The file as blocks: paragraphs and lists up to a blank line, code
 /// blocks whole, headings alone. Blank lines stay with the block before.
+/// Fences and headings are read by [`Fences`]: a `#` line in an indented
+/// code block is no heading (#358).
 fn blocks(text: &str) -> Vec<Block> {
     let mut out: Vec<Block> = Vec::new();
     let mut under: Vec<(usize, String)> = Vec::new();
@@ -739,7 +730,8 @@ fn blocks(text: &str) -> Vec<Block> {
     for (n, line) in text.split_inclusive('\n').enumerate() {
         let line_no = n + 1;
         let bare = line.trim_end_matches(['\n', '\r']);
-        let fenced = fences.read(bare);
+        let read = fences.read(bare);
+        let fenced = read.fenced;
         if matches!(fenced, Fenced::Inside | Fenced::Close) {
             let b = cur.as_mut().expect("a fence is inside a block");
             b.text.push_str(line);
@@ -777,7 +769,7 @@ fn blocks(text: &str) -> Vec<Block> {
             }
             continue;
         }
-        if let Some(level) = heading_level(bare) {
+        if let Some((level, _)) = read.heading {
             if let Some(b) = cur.take() {
                 out.push(b);
             }
@@ -1589,19 +1581,14 @@ fn lost_warning(id: i64, lost: Option<&str>) -> String {
 const SKIM_HEADINGS: usize = 40;
 const SKIM_CHARS: usize = 1500;
 
-/// The headings of a markdown text, outside code blocks, with their line
-/// numbers (1-based).
+/// The headings of a markdown text, as [`Fences`] reads them (none in a
+/// code block), with their line numbers (1-based).
 fn outline(text: &str) -> Vec<(usize, String)> {
     let mut fences = Fences::default();
     let mut heads = Vec::new();
     for (n, line) in text.lines().enumerate() {
-        if fences.read(line).is_code() {
-            continue;
-        }
-        let t = line.trim_start();
-        let level = t.chars().take_while(|c| *c == '#').count();
-        if (1..=6).contains(&level) && t[level..].starts_with(' ') {
-            heads.push((n + 1, t.trim_end().to_owned()));
+        if fences.read(line).heading.is_some() {
+            heads.push((n + 1, line.trim().to_owned()));
         }
     }
     heads

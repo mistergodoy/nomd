@@ -225,6 +225,45 @@ fn parts_and_skim_read_code_fences_as_commonmark_does() {
     assert!(outline.contains("## Inline code"), "{skim}");
 }
 
+/// #358: a `#` line indented four columns past the margin (a shell
+/// comment in an indented code block, or under a paragraph line) is no
+/// heading to the parts or to the skim: the parts after it do not fall
+/// under it, and the outline does not list it. Under a list item the
+/// indentation counts from the item's text.
+#[test]
+fn parts_and_skim_take_no_heading_from_indented_code() {
+    let text = "# Guide\n\nTexto.\n\n    # instale as dependências\n    npm i\n\n\
+                Depois.\n    # sob o parágrafo\n\nMais um.\n\n- item\n    ## Item heading\n\n\
+                Fim.\n";
+    let parts = split_parts(text, 20);
+    let joined: String = parts.iter().map(|p| p.text.as_str()).collect();
+    assert_eq!(joined, text);
+    let under = |start: &str| {
+        let part = parts.iter().find(|p| p.text.starts_with(start));
+        part.unwrap_or_else(|| panic!("{start}: {parts:?}"))
+            .under
+            .clone()
+    };
+    assert_eq!(under("Depois."), ["# Guide"]);
+    assert_eq!(under("Mais um."), ["# Guide"]);
+    assert_eq!(under("Fim."), ["# Guide", "## Item heading"]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    write(root, "README.md", text);
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let archive = root.join(".git").join("nomd").join("archive");
+    let found = mdarchive::scan(&s, root, &[]).unwrap();
+    let f = mdarchive::archive(&mut s, root, &archive, &found).unwrap()[0].clone();
+    let skim = s.md_skim(&archive, f.id).unwrap();
+    let outline = skim.split("opening:").next().unwrap();
+    assert!(
+        outline.ends_with("\noutline:\n      1  # Guide\n     14  ## Item heading\n\n"),
+        "{skim}"
+    );
+}
+
 /// #349: a file archived when the split gave more parts is read with the
 /// parts as split now, and closes once they are read.
 #[test]

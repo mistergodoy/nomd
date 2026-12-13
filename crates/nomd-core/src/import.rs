@@ -17,10 +17,12 @@
 //! has indented under it after a blank line (paragraphs, a code block) is
 //! its body. A code block fenced with backticks or tildes, read as
 //! CommonMark reads it ([`crate::markdown`]), is code: a checkbox or a
-//! heading shown in it is neither a task nor a section (#353). Every
-//! imported item is tagged `imported` and references its
-//! file by its path from the root of the worktree, however the command
-//! named it ([`source_path`]). A section heading the file repeats
+//! heading shown in it is neither a task nor a section (#353). A `#` line
+//! indented four columns or more past the margin, or past the text of its
+//! list item, is indented code, or text going on with a paragraph, and no
+//! heading either (#358). Every imported item is tagged `imported` and
+//! references its file by its path from the root of the worktree, however
+//! the command named it ([`source_path`]). A section heading the file repeats
 //! (`## Context` in each ADR) is titled with the level-1 heading it falls
 //! under (`ADR-002: Use FTS5 > Context`).
 //!
@@ -50,7 +52,7 @@ use std::path::Path;
 
 use rusqlite::OptionalExtension;
 
-use crate::markdown::{Fenced, Fences};
+use crate::markdown::{Fenced, Fences, Line};
 use crate::model::{Kind, NewItem, RefKind, Status};
 use crate::{Kept, Result, Store};
 
@@ -203,17 +205,6 @@ pub fn source_path(root: &Path, cwd: &Path, file: &Path) -> String {
     }
 }
 
-fn heading(line: &str) -> Option<(usize, &str)> {
-    let t = line.trim_start();
-    let level = t.chars().take_while(|&c| c == '#').count();
-    (level > 0 && level <= 6 && t[level..].starts_with(' ')).then(|| (level, t[level..].trim()))
-}
-
-/// The heading a line is, unless it is code in a fence (#353).
-fn heading_outside((line, fenced): (&str, Fenced)) -> Option<(usize, &str)> {
-    heading(line).filter(|_| !fenced.is_code())
-}
-
 /// The bytes of whitespace `line` starts with.
 fn indentation(line: &str) -> usize {
     line.len() - line.trim_start().len()
@@ -346,8 +337,9 @@ pub fn parse(class: FileClass, stem: &str, text: &str) -> Vec<Entry> {
     // Checkboxes are tasks everywhere; nesting by indentation.
     let mut items: Vec<Draft> = Vec::new();
     let mut stack: Vec<(usize, usize)> = Vec::new(); // (indent, item index)
-    // Lines that are not items, each with whether it is fenced code.
-    let mut rest: Vec<(&str, Fenced)> = Vec::new();
+    // Lines that are not items, each with what it is: fenced code, a
+    // heading (#353, #358).
+    let mut rest: Vec<(&str, Line)> = Vec::new();
     let mut section_done = false;
     let list_kind = match class {
         FileClass::List(k) => Some(k),
@@ -360,8 +352,8 @@ pub fn parse(class: FileClass, stem: &str, text: &str) -> Vec<Entry> {
     // them: not after a line that went to `rest`.
     let mut nested = false;
     let mut after_blank = false;
-    // Which lines are code in a fence (#353), and the item the block
-    // being read is indented under, if any.
+    // Which lines are code in a fence (#353) or headings (#358), and the
+    // item the block being read is indented under, if any.
     let mut fences = Fences::default();
     let mut fence_owner: Option<usize> = None;
 
@@ -374,7 +366,8 @@ pub fn parse(class: FileClass, stem: &str, text: &str) -> Vec<Entry> {
                 .filter(|_| nested)
                 .map(|&(_, idx)| idx)
         };
-        let fenced = fences.read(line);
+        let read = fences.read(line);
+        let fenced = read.fenced;
         if fenced.is_code() {
             if fenced == Fenced::Open {
                 wrapping = None;
@@ -384,17 +377,17 @@ pub fn parse(class: FileClass, stem: &str, text: &str) -> Vec<Entry> {
             match fence_owner {
                 Some(idx) if fenced == Fenced::Open => items[idx].take(line, after_blank),
                 Some(idx) => items[idx].under.push(line),
-                None => rest.push((line, fenced)),
+                None => rest.push((line, read)),
             }
             after_blank = false;
             continue;
         }
-        if let Some((_, h)) = heading(line) {
+        if let Some((_, h)) = read.heading {
             section_done = is_done_heading(h);
             stack.clear();
             wrapping = None;
             after_blank = false;
-            rest.push((line, fenced));
+            rest.push((line, read));
             continue;
         }
         if line.trim().is_empty() {
@@ -403,7 +396,7 @@ pub fn parse(class: FileClass, stem: &str, text: &str) -> Vec<Entry> {
             // One is enough between what is left once the items took
             // their lines.
             if !rest.last().is_some_and(|l| l.0.trim().is_empty()) {
-                rest.push((line, fenced));
+                rest.push((line, read));
             }
             continue;
         }
@@ -436,7 +429,7 @@ pub fn parse(class: FileClass, stem: &str, text: &str) -> Vec<Entry> {
             } else {
                 wrapping = None;
                 nested = false;
-                rest.push((line, fenced));
+                rest.push((line, read));
             }
             continue;
         };
@@ -493,15 +486,15 @@ pub fn parse(class: FileClass, stem: &str, text: &str) -> Vec<Entry> {
             // Where the marker of the bullet in `para` starts: the lines
             // indented past it, up to a blank line, are its text (#277).
             let mut bullet_at: Option<usize> = None;
-            for (line, fenced) in rest {
-                if fenced == Fenced::Open && bullet_at.take().is_some() {
+            for (line, read) in rest {
+                if read.fenced == Fenced::Open && bullet_at.take().is_some() {
                     flush(&mut para, &mut out);
                 }
-                if fenced.is_code() {
+                if read.fenced.is_code() {
                     para.push(line.trim());
                     continue;
                 }
-                if line.trim().is_empty() || heading(line).is_some() {
+                if line.trim().is_empty() || read.heading.is_some() {
                     flush(&mut para, &mut out);
                     bullet_at = None;
                 } else if let Some((at, t)) = bullet(line) {
@@ -523,7 +516,7 @@ pub fn parse(class: FileClass, stem: &str, text: &str) -> Vec<Entry> {
             // One entry per heading of the most used level among 1 and 2.
             let levels: Vec<usize> = rest
                 .iter()
-                .filter_map(|&l| heading_outside(l).map(|h| h.0))
+                .filter_map(|(_, read)| read.heading.map(|h| h.0))
                 .collect();
             let level = if levels.iter().filter(|&&l| l == 2).count() > 0 {
                 2
@@ -536,8 +529,8 @@ pub fn parse(class: FileClass, stem: &str, text: &str) -> Vec<Entry> {
             let mut under: Option<&str> = None;
             let mut current: (Option<&str>, &str) = (None, stem);
             let mut lines: Vec<&str> = Vec::new();
-            for (line, fenced) in rest {
-                match heading_outside((line, fenced)) {
+            for (line, read) in rest {
+                match read.heading {
                     Some((l, h)) if l <= level => {
                         if let Some(body) = clean_body(&lines) {
                             sections.push((current.0, current.1, body));
@@ -582,8 +575,8 @@ pub fn parse(class: FileClass, stem: &str, text: &str) -> Vec<Entry> {
             let mut next: Vec<&str> = Vec::new();
             let mut summary: Vec<&str> = Vec::new();
             let mut in_next = false;
-            for (line, fenced) in rest {
-                if let Some((_, h)) = heading_outside((line, fenced)) {
+            for (line, read) in rest {
+                if let Some((_, h)) = read.heading {
                     in_next = is_next_heading(h);
                 }
                 if in_next {
@@ -1410,6 +1403,71 @@ mod tests {
             [
                 ("real task", None, false, None),
                 ("notes", Some("Exemplo:\n\n    ```rust"), false, None),
+            ]
+        );
+    }
+
+    /// #358: a `#` line indented four columns past the margin (a shell
+    /// comment in an indented code block, or under a paragraph line) cuts
+    /// no section and starts no next step; one indented under a list
+    /// item, up to three columns past its text, is still a heading.
+    #[test]
+    fn a_hash_line_in_indented_code_is_no_heading() {
+        let md = "## Setup\n\nTexto.\n\n    # instale as dependências\n    npm i\n\n\
+                  Depois.\n    # não é título\n\n## Run\n\ncargo run\n";
+        let e = parse(FileClass::Sections(Kind::Note), "notes", md);
+        let got: Vec<_> = e.iter().map(item).collect();
+        assert_eq!(
+            got,
+            [
+                (
+                    "Setup",
+                    Some(
+                        "Texto.\n\n    # instale as dependências\n    npm i\n\n\
+                         Depois.\n    # não é título"
+                    ),
+                    false,
+                    None
+                ),
+                ("Run", Some("cargo run"), false, None),
+            ]
+        );
+
+        let md = "# Handoff\n\nFiz o parser:\n\n\t# Próximos passos\n\tcargo test\n\n\
+                  ## Próximos passos\n\nEscrever testes.\n";
+        assert_eq!(
+            parse(FileClass::Handoff, "HANDOFF", md),
+            [Entry::Handoff {
+                summary: "# Handoff\n\nFiz o parser:\n\n\t# Próximos passos\n\tcargo test".into(),
+                next_step: "## Próximos passos\n\nEscrever testes.".into(),
+            }]
+        );
+
+        let md = "# Regras\n\n- Rode antes:\n\n      # formata\n      cargo fmt\n- Sem unwrap\n";
+        let rule = |t: &str| Entry::Rule { text: t.into() };
+        assert_eq!(
+            parse(FileClass::Rules, "CLAUDE", md),
+            [
+                rule("Rode antes:"),
+                rule("# formata cargo fmt"),
+                rule("Sem unwrap")
+            ]
+        );
+
+        // Under a list item, counted from its text: two columns past it, a
+        // heading; four, indented code, the task's body.
+        let md = "- [ ] a\n    ## Feito\n- [ ] b\n";
+        let e = parse(FileClass::List(Kind::Task), "TODO", md);
+        let got: Vec<_> = e.iter().map(item).collect();
+        assert_eq!(got, [("a", None, false, None), ("b", None, true, None)]);
+        let md = "- [ ] a\n\n      ## Feito\n- [ ] b\n";
+        let e = parse(FileClass::List(Kind::Task), "TODO", md);
+        let got: Vec<_> = e.iter().map(item).collect();
+        assert_eq!(
+            got,
+            [
+                ("a", Some("## Feito"), false, None),
+                ("b", None, false, None)
             ]
         );
     }
