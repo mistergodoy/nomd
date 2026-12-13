@@ -427,7 +427,8 @@ O agente recebe 22 ferramentas MCP:
 O `show` traz um item inteiro, sem o histórico; um item que a conversa já
 recebeu desde a última compactação ou `/clear` vem só com o que mudou desde
 então, ou com uma linha dizendo que nada mudou (`full: true` para vir
-inteiro). Com `history: true`, acrescenta cada mudança com a hora (UTC), a
+inteiro). O `start` mostra do mesmo jeito o item que começa. Com
+`history: true`, o `show` acrescenta cada mudança com a hora (UTC), a
 branch e a sessão, e o valor de antes e o de depois (valores longos cortados,
 `full_history` para todos inteiros), para o agente responder "quando isso
 mudou?" ou "o que era antes?" pelo banco, pagando pelo histórico só quando

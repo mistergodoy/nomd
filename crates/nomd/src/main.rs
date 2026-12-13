@@ -676,13 +676,15 @@ fn refused(e: &clap::Error) -> ExitCode {
 }
 
 /// `nomd start` (#215): claims the item and moves it to in_progress, then
-/// shows it. Out of `run`, whose frame is already large.
+/// shows it as `nomd show` does: in an agent's session, an item its
+/// conversation already got comes as what changed since (#493). Out of
+/// `run`, whose frame is already large.
 fn start(store: &mut Store, id: Option<i64>) -> Result<()> {
     let holder = store.actor().holder();
     let id = store.start_item(id, &holder)?;
     println!("#{id} -> in_progress, claimed by {holder}\n");
     let mark = store.event_mark()?;
-    let text = store.show_text(id, render::History::from_flags(false, false), true)?;
+    let text = store.show_text(id, render::History::from_flags(false, false), false)?;
     print!("{text}");
     store.record_pull_seen(id, "nomd start", &text, mark)?;
     Ok(())

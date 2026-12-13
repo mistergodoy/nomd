@@ -1317,6 +1317,74 @@ fn show_and_starting_work_bring_the_related_decisions() {
     c.close();
 }
 
+/// #493: `start` shows the item as `show` does (#131). One this
+/// conversation already got (a show, or the message's context) comes as
+/// what changed since, its own claim included, not whole a second time;
+/// the decisions a first show listed are not listed again. One it has not
+/// got comes whole.
+#[test]
+fn start_after_a_show_brings_only_what_changed() {
+    use nomd_core::{Kind, LinkKind, NewItem};
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let mut s = Store::open(&db, Actor::default()).unwrap();
+    let bug = s
+        .create_item(NewItem {
+            body: Some("the body only a whole item has".into()),
+            ..NewItem::new(Kind::Bug, "Fix the parser")
+        })
+        .unwrap();
+    let decision = s
+        .create_item(NewItem::new(Kind::Decision, "Errors carry the line"))
+        .unwrap();
+    s.link(decision, LinkKind::Related, bug).unwrap();
+    let docs = s
+        .create_item(NewItem {
+            body: Some("the docs body".into()),
+            ..NewItem::new(Kind::Task, "Write the docs")
+        })
+        .unwrap();
+    drop(s);
+    let mut c = Client::spawn_as(&db, Some("conv-493"));
+    c.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "nomd-test", "version": "0"}
+        }),
+    );
+    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    let shown = c.ok("show", json!({"id": bug}));
+    assert!(
+        shown.contains("the body only") && shown.contains(&format!("related to #{bug}")),
+        "{shown}"
+    );
+    let started = c.ok("start", json!({"id": bug}));
+    assert!(
+        started.starts_with(&format!("#{bug} -> in_progress, claimed by ")),
+        "{started}"
+    );
+    assert!(
+        started.contains("changed since you got it")
+            && started.contains("status: open -> in_progress"),
+        "{started}"
+    );
+    assert!(!started.contains("the body only"), "whole again: {started}");
+    assert!(!started.contains("related to"), "listed again: {started}");
+
+    // Not got yet: whole, with what a claim brings.
+    let fresh = c.ok("start", json!({"id": docs}));
+    assert!(fresh.contains("the docs body"), "{fresh}");
+    // full still brings the whole item.
+    assert!(
+        c.ok("show", json!({"id": bug, "full": true}))
+            .contains("the body only")
+    );
+    c.close();
+}
+
 /// #221: one-line hints where the agent picks its next step, once per
 /// conversation: how to start, after showing an open work item; how to
 /// close, when work starts.

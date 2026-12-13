@@ -975,14 +975,17 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Start work: the item given, or the first of the to-do list (the next one). Claims it for this session and moves it to in_progress in one step, then shows it whole with the decisions and notes related to it. Fails if another session holds it."
+        description = "Start work: the item given, or the first of the to-do list (the next one). Claims it for this session and moves it to in_progress in one step, then shows it as show does (whole, or only what changed if this conversation already got it), with the decisions and notes related to it. Fails if another session holds it."
     )]
     fn start(&self, Parameters(p): Parameters<Start>) -> ToolResult {
         self.with(true, |s| {
             let holder = Self::holder(s);
             let id = s.start_item(p.id, &holder)?;
             let mark = s.event_mark()?;
-            let text = s.show_text(id, render::History::from_flags(false, false), true)?;
+            // As show answers (#131): an item this conversation already got
+            // comes as what changed since (the start's own claim included),
+            // not whole a second time (#493).
+            let text = s.show_text(id, render::History::from_flags(false, false), false)?;
             s.record_pull_seen(id, "MCP start", &text, mark)?;
             let related = Self::related(s, id, "MCP start");
             let hint = Self::hint(s, "hint-done", "MCP start", nomd_core::context::HINT_DONE);

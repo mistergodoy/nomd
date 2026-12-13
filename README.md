@@ -465,7 +465,8 @@ The agent gets 22 MCP tools:
 
 `show` brings an item whole, without its history; an item the conversation
 already got since its last compaction or `/clear` comes as only what changed
-since, or a line saying nothing did (`full: true` for all of it). With `history: true` it
+since, or a line saying nothing did (`full: true` for all of it). `start`
+shows the item it starts the same way. With `history: true`, `show`
 adds every change with its time (UTC), branch and session, and the value
 before and after (long values cut, `full_history` for all of them), so the
 agent can answer "when did this change?" or "what was it before?" from the

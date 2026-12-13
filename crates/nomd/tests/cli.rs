@@ -987,3 +987,64 @@ fn citations_lists_what_is_cited_with_no_link() {
         "{out}"
     );
 }
+
+/// #493: run by the agent of a Claude Code session, `nomd start` shows the
+/// item as `nomd show` does: one its conversation already got comes as what
+/// changed since (its own claim included), not whole a second time.
+#[test]
+fn start_in_a_session_brings_only_what_changed_since_a_show() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    ok(d, &db, &["init"]);
+    ok(
+        d,
+        &db,
+        &[
+            "add",
+            "Fix the parser",
+            "-k",
+            "bug",
+            "--body",
+            "the body only a whole item has",
+        ],
+    );
+    let mut s = nomd_core::Store::open(&db, nomd_core::Actor::default()).unwrap();
+    s.start_session(Some("cc-493")).unwrap();
+    drop(s);
+    let in_session = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_nomd"))
+            .env("CLAUDE_CODE_SESSION_ID", "cc-493")
+            .env("NOMD_KIND_JUDGE", "off")
+            .env("NOMD_RELEVANCE", "off")
+            .env("NOMD_DB", &db)
+            .args(args)
+            .current_dir(d)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "nomd {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    assert!(in_session(&["show", "1"]).contains("the body only"));
+    let started = in_session(&["start", "1"]);
+    assert!(
+        started.starts_with("#1 -> in_progress, claimed by ")
+            && started.contains("changed since you got it")
+            && started.contains("status: open -> in_progress"),
+        "{started}"
+    );
+    assert!(!started.contains("the body only"), "whole again: {started}");
+    // Outside a session there is no conversation: whole.
+    ok(
+        d,
+        &db,
+        &["add", "Write the docs", "--body", "the docs body"],
+    );
+    assert!(ok(d, &db, &["show", "2"]).contains("the docs body"));
+    assert!(ok(d, &db, &["start", "2"]).contains("the docs body"));
+}

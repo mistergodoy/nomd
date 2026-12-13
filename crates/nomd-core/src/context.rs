@@ -265,7 +265,8 @@
 //! events after the last time it was given (`Store::item_given_at`). `show`
 //! does the same (`Store::show_text`): an item the conversation has comes
 //! as its changes, or one line saying nothing changed, unless the full
-//! item or its history is asked for. After a compaction or a `/clear` the
+//! item or its history is asked for. So does `start` (#493), whose changes
+//! then include its own claim. After a compaction or a `/clear` the
 //! epoch is new, nothing counts as given, and the item comes whole.
 //!
 //! Every injection records the signals that brought it (`injections.signals`),
