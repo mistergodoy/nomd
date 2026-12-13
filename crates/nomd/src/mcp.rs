@@ -483,6 +483,25 @@ const NOTHING_TO_CHANGE: &str = "nothing to change: give title, body, kind, prio
     parent_id or clear_parent, permanent, add_tags, remove_tags, add_files, remove_files, \
     due, every or reviewed (the status changes by set_status)";
 
+/// How many items a search brings unless asked, here and in `nomd search`.
+pub const SEARCH_LIMIT: usize = 20;
+
+/// The most a search brings, here and in `nomd search` (#380).
+pub const SEARCH_MAX: usize = 100;
+
+/// The search limit asked for, refused out of 1 to [`SEARCH_MAX`] (#380),
+/// as `nomd search --limit` is: 0 answered `(no matches)`, read as nothing
+/// recorded on the subject, and was 1 here; past the most, the answer was
+/// cut to it with nothing said.
+fn search_limit(limit: Option<usize>) -> Result<usize, String> {
+    match limit.unwrap_or(SEARCH_LIMIT) {
+        n @ 1..=SEARCH_MAX => Ok(n),
+        n => Err(format!(
+            "limit is 1 to {SEARCH_MAX} (default {SEARCH_LIMIT}), not {n}"
+        )),
+    }
+}
+
 /// An optional text left empty is not given (#315): models fill optional
 /// fields with "", and the store reads an empty text as none. Checked
 /// before deciding what a status change carries, so that an empty
@@ -737,7 +756,7 @@ pub struct Search {
     /// Free text (accents and plurals don't matter). `word*` = prefix,
     /// "quoted phrase" = required, in order.
     query: String,
-    /// Default: 20.
+    /// 1 to 100. Default: 20.
     #[serde(default)]
     limit: Option<usize>,
     /// Only items with any of these topics (or their aliases).
@@ -1257,7 +1276,7 @@ impl Nomd {
         description = "Full-text search over items (closed ones included), most relevant first."
     )]
     fn search(&self, Parameters(p): Parameters<Search>) -> ToolResult {
-        let limit = p.limit.unwrap_or(20).clamp(1, 100);
+        let limit = search_limit(p.limit)?;
         self.with(false, |s| {
             let hits = s.search_tagged(&p.query, &p.tags, p.all_tags, limit)?;
             if hits.is_empty() {

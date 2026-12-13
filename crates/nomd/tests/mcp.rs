@@ -805,6 +805,38 @@ fn update_item_with_nothing_to_change_is_refused() {
     c.close();
 }
 
+/// #380: a search limit out of 1 to 100 is refused, as `nomd search
+/// --limit` refuses it, instead of being made 1 (0) or 100 with nothing
+/// said.
+#[test]
+fn search_refuses_a_limit_out_of_range() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    drop(Store::open(&db, Actor::default()).unwrap());
+    let mut c = Client::spawn(&db);
+    c.initialize();
+    c.ok("create_item", json!({"title": "Upload retries"}));
+    c.ok("create_item", json!({"title": "Upload queue"}));
+
+    for limit in [0, 101] {
+        let err = c.refused("search", json!({"query": "upload", "limit": limit}));
+        assert_eq!(
+            err,
+            format!("limit is 1 to 100 (default 20), not {limit}"),
+            "{limit}"
+        );
+    }
+    let all = c.ok("search", json!({"query": "upload"}));
+    assert_eq!(all.lines().count(), 2, "{all}");
+    assert_eq!(
+        c.ok("search", json!({"query": "upload", "limit": 100})),
+        all
+    );
+    let one = c.ok("search", json!({"query": "upload", "limit": 1}));
+    assert_eq!(one.lines().count(), 1, "{one}");
+    c.close();
+}
+
 /// #296: with no hooks, the session the server opens never gets
 /// `activity_at`. Opened more than a day ago and still calling, it is not
 /// ended by `verify --fix` (which every other conversation's SessionStart

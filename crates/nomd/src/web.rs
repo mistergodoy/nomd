@@ -632,9 +632,12 @@ fn rules(store: &Store, q: &Query) -> Res {
 }
 
 fn handoff(store: &Store, q: &Query) -> Res {
+    // 0 is read as not given, as text that is not a number (#380): it
+    // showed no session, as if there were none.
     let limit = q
         .get("limit")
         .and_then(|l| l.parse().ok())
+        .filter(|&n| n > 0)
         .unwrap_or(HANDOFF_LIMIT);
     let branch = q.get("branch");
     // Branches seen in the sessions shown, plus the one asked for.
@@ -1309,6 +1312,7 @@ fn sessions(store: &Store, q: &Query) -> Res {
     let limit = q
         .get("limit")
         .and_then(|l| l.parse().ok())
+        .filter(|&n| n > 0)
         .unwrap_or(SESSIONS_LIMIT);
     let stats = store.session_stats(limit)?;
     let mut c = format!(
@@ -3507,6 +3511,10 @@ mod tests {
         );
         let p = get(&s, "/handoff?branch=other");
         assert!(!p.body.contains("Did the second part"));
+        // A limit of 0 is not given (#380): not a page with no session.
+        let p = get(&s, "/handoff?limit=0");
+        assert!(p.body.contains("Did the first part"), "{}", p.body);
+        assert!(p.body.contains(&format!("value=\"{HANDOFF_LIMIT}\"")));
     }
 
     #[test]
@@ -3560,6 +3568,12 @@ mod tests {
             list.body
         );
         assert!(list.body.contains("by the agent"));
+        // A limit of 0 is not given (#380): not "no sessions".
+        let none = get(&s, "/sessions?limit=0").body;
+        assert!(
+            none.contains(&format!("<a href=\"/session/{sid}\">{sid}</a>")),
+            "{none}"
+        );
 
         let p = get(&s, &format!("/session/{sid}"));
         assert_eq!(p.status, 200);

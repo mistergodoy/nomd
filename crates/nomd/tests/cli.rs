@@ -249,6 +249,46 @@ fn an_argument_with_spaces_is_searched_as_a_phrase() {
     assert_eq!(ok(d, &db, &["search", "zebra", "quokka"]), "(no matches)\n");
 }
 
+/// #380: a limit of 0 answered `(no matches)` and `(no sessions with
+/// context yet)`, read as nothing recorded; the search takes 1 to 100, as
+/// the MCP tool. A list whose default is all (`todo`, `citations`) reads 0
+/// as all.
+#[test]
+fn a_limit_that_would_hide_the_answer_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    ok(d, &db, &["init"]);
+    ok(d, &db, &["add", "Upload retries"]);
+    ok(d, &db, &["add", "Upload queue", "--body", "Unlike #1."]);
+
+    for (args, says) in [
+        (vec!["search", "-l", "0", "upload"], "0 is not in 1..=100"),
+        (
+            vec!["search", "--limit", "101", "upload"],
+            "101 is not in 1..=100",
+        ),
+        (vec!["stats", "-l", "0"], "give 1 or more"),
+    ] {
+        let out = nomd(d, &db, &args);
+        assert!(!out.status.success(), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(says), "{args:?}: {err}");
+    }
+    let all = ok(d, &db, &["search", "upload"]);
+    assert_eq!(all.lines().count(), 2, "{all}");
+    assert_eq!(ok(d, &db, &["search", "-l", "100", "upload"]), all);
+    assert_eq!(
+        ok(d, &db, &["search", "-l", "1", "upload"]).lines().count(),
+        1
+    );
+    assert_eq!(
+        ok(d, &db, &["citations", "-l", "0"]),
+        ok(d, &db, &["citations"])
+    );
+}
+
 #[test]
 fn markdown_files_are_inventoried_archived_and_converted() {
     // #133, end to end from the CLI.

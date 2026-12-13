@@ -105,7 +105,7 @@ enum Command {
     Citations {
         /// Only this item.
         id: Option<i64>,
-        /// Show at most this many items.
+        /// Show at most this many items (default, or 0: all, as `todo`).
         #[arg(short, long)]
         limit: Option<usize>,
     },
@@ -313,7 +313,16 @@ enum Command {
     Search {
         #[arg(required = true)]
         query: Vec<String>,
-        #[arg(short, long, default_value_t = 20)]
+        /// At most this many items, 1 to 100, as the MCP tool.
+        // 0 is refused, not read as no limit (#380): it answered
+        // `(no matches)`, as if nothing were recorded on the subject.
+        #[arg(
+            short,
+            long,
+            default_value_t = mcp::SEARCH_LIMIT,
+            value_parser = clap::builder::RangedU64ValueParser::<usize>::new()
+                .range(1..=mcp::SEARCH_MAX as u64)
+        )]
         limit: usize,
         /// Only items with this topic (repeatable): any of them.
         #[arg(long = "tag")]
@@ -478,8 +487,14 @@ enum Command {
     },
     /// Context metrics per session: tokens injected, hits, noise, misses.
     Stats {
-        /// How many recent sessions.
-        #[arg(short, long, default_value_t = 20)]
+        /// How many recent sessions (1 or more).
+        // 0 answered `(no sessions with context yet)` (#380).
+        #[arg(
+            short,
+            long,
+            default_value_t = 20,
+            value_parser = at_least_one
+        )]
         limit: usize,
         /// Markdown files the project loaded every session before nomd
         /// (CLAUDE.md, TODO.md...), to compare token costs.
@@ -734,6 +749,16 @@ enum TopicCommand {
     },
     /// Merge `from` into `into`: its items move, its name becomes an alias.
     Merge { from: String, into: String },
+}
+
+/// A count of 1 or more (#380), with a message clap's open range would
+/// write as `1..18446744073709551615`.
+fn at_least_one(s: &str) -> Result<usize, String> {
+    match s.parse() {
+        Ok(0) => Err("give 1 or more".to_owned()),
+        Ok(n) => Ok(n),
+        Err(e) => Err(format!("{e}")),
+    }
 }
 
 fn parse_distinct(s: &str) -> Result<(String, String), String> {
@@ -1273,7 +1298,11 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
                 outln!("(every citation has a link)");
             }
             let total: usize = found.iter().map(|(_, c)| c.len()).sum();
-            let shown = limit.unwrap_or(found.len()).min(found.len());
+            // 0 is the whole list, as in `todo` (#380), not none of it.
+            let shown = limit
+                .filter(|&n| n > 0)
+                .unwrap_or(found.len())
+                .min(found.len());
             for (item, cited) in &found[..shown] {
                 outln!(
                     "#{} {}/{}: {}",
