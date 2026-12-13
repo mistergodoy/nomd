@@ -733,6 +733,68 @@ fn the_judge_checks_new_aliases_and_descriptions() {
     assert!(m.contains("semantic") && m.contains("'busca'"), "{m}");
 }
 
+/// A judge that records the names it is asked about and finds nothing.
+#[derive(Default)]
+struct Asked(std::cell::RefCell<Vec<String>>);
+
+impl TopicJudge for Asked {
+    fn judge(&self, _: &[(String, String)], name: &str, _: &str) -> Result<Verdict, String> {
+        self.0.borrow_mut().push(name.to_owned());
+        Ok(Verdict::default())
+    }
+}
+
+/// #373: an alias given twice, as written or in another spelling of its
+/// slug, is added and judged once; the second insert hit the table's key
+/// and the request failed with SQLite's message. Removed twice, it is
+/// removed once. A new topic's own name among its aliases is neither an
+/// alias nor judged as one.
+#[test]
+fn an_alias_given_twice_is_one_alias() {
+    let mut s = seeded();
+    let aliases = |s: &Store, name: &str| {
+        let (_, topics) = s.list_topics().unwrap();
+        topics.into_iter().find(|t| t.name == name).unwrap().aliases
+    };
+    let judge = Asked::default();
+    let r = s
+        .update_topic(
+            "hooks",
+            TopicPatch {
+                add_aliases: vec!["ganchos".into(), "Ganchos".into(), "ganchos".into()],
+                ..Default::default()
+            },
+            &judge,
+        )
+        .unwrap();
+    assert_eq!((r.value, r.note), (true, None));
+    assert_eq!(aliases(&s, "hooks"), ["ganchos"]);
+    assert_eq!(*judge.0.borrow(), ["ganchos"]);
+
+    let r = s
+        .update_topic(
+            "hooks",
+            TopicPatch {
+                remove_aliases: vec!["ganchos".into(), "GANCHOS".into()],
+                ..Default::default()
+            },
+            &NoJudge,
+        )
+        .unwrap();
+    assert!(r.value);
+    assert!(aliases(&s, "hooks").is_empty());
+
+    let judge = Asked::default();
+    let t = NewTopic {
+        aliases: vec!["copias".into(), "Cópias".into(), "backup".into()],
+        ..topic("backup", "Cópias do banco antes de migrar e diárias")
+    };
+    let r = judged(&mut s, &judge, t).unwrap();
+    assert_eq!((r.value.as_str(), r.note), ("backup", None));
+    assert_eq!(aliases(&s, "backup"), ["copias"]);
+    assert_eq!(*judge.0.borrow(), ["backup", "copias"]);
+}
+
 #[test]
 fn filters_take_several_topics_any_or_all() {
     let mut s = seeded();

@@ -114,6 +114,8 @@ pub struct NewTopic {
 #[derive(Debug, Clone, Default)]
 pub struct TopicPatch {
     pub description: Option<String>,
+    /// Two spellings of one slug (`Manual`, `manual`) are one alias, here
+    /// and in `remove_aliases` (#373).
     pub add_aliases: Vec<String>,
     pub remove_aliases: Vec<String>,
     /// As in [`NewTopic`], when the new description is close to another topic.
@@ -618,6 +620,23 @@ fn check_alias(raw: &str, own: &str, all: &[Known]) -> Result<String> {
     Ok(a)
 }
 
+/// The aliases a request adds to `own`, each checked by [`check_alias`],
+/// as slugs: each once, in the order given, and without `own` itself
+/// (named among the aliases of a new topic). Two spellings of one slug
+/// (`Manual`, `manual`) are one alias: inserted twice, the second hit the
+/// table's key and the whole request failed with SQLite's message (#373);
+/// judged twice, they cost a second call.
+fn new_aliases(raw: &[String], own: &str, all: &[Known]) -> Result<Vec<String>> {
+    let mut aliases = Vec::new();
+    for r in raw {
+        let a = check_alias(r, own, all)?;
+        if a != own && !aliases.contains(&a) {
+            aliases.push(a);
+        }
+    }
+    Ok(aliases)
+}
+
 /// The topic a tag stands for: its name or one of its aliases. Unknown →
 /// refusal naming the nearest topics. Another spelling of the same name
 /// (plural, accents) is the topic.
@@ -773,9 +792,7 @@ impl Store {
         }
         let pool: Vec<&Known> = all.iter().collect();
         refuse_same_name(&name, &pool)?;
-        for a in &new.aliases {
-            check_alias(a, &name, &all)?;
-        }
+        let aliases = new_aliases(&new.aliases, &name, &all)?;
 
         // Meaning: outside the write transaction.
         let (semantic, mut note) = match ask(judge, &pool, &name, &description) {
@@ -783,8 +800,8 @@ impl Store {
             Err(n) => (Semantic::default(), Some(n)),
         };
         if note.is_none() {
-            for a in &new.aliases {
-                note = check_alias_meaning(judge, &slug(a), &name, &description, &pool)?;
+            for a in &aliases {
+                note = check_alias_meaning(judge, a, &name, &description, &pool)?;
                 if note.is_some() {
                     break;
                 }
@@ -797,13 +814,7 @@ impl Store {
             let desc = description_terms(&name, &description);
             let others: Vec<&Known> = all.iter().collect();
             let distinctions = check_close(&name, &desc, &others, &new.distinct_from, &semantic)?;
-            let mut aliases = Vec::new();
-            for a in &new.aliases {
-                let a = check_alias(a, &name, &all)?;
-                if a != name && !aliases.contains(&a) {
-                    aliases.push(a);
-                }
-            }
+            let aliases = new_aliases(&new.aliases, &name, &all)?;
             w.conn.execute(
                 "INSERT INTO topics(name, description, distinctions) VALUES (?1, ?2, ?3)",
                 params![name, description, distinctions],
@@ -861,10 +872,9 @@ impl Store {
                 }
             }
             let own = description.as_deref().unwrap_or(&cur.description);
-            for a in &patch.add_aliases {
-                check_alias(a, &name, &all)?;
+            for a in new_aliases(&patch.add_aliases, &name, &all)? {
                 if note.is_none() {
-                    note = check_alias_meaning(judge, &slug(a), &name, own, &others)?;
+                    note = check_alias_meaning(judge, &a, &name, own, &others)?;
                 }
             }
         }
@@ -898,8 +908,14 @@ impl Store {
                 )?;
                 changed = true;
             }
+            // Each slug once, as the aliases added: removed twice, the
+            // second found none and refused the request.
+            let mut removed = BTreeSet::new();
             for a in &patch.remove_aliases {
                 let a = slug(a);
+                if !removed.insert(a.clone()) {
+                    continue;
+                }
                 let n = w.conn.execute(
                     "DELETE FROM topic_aliases WHERE alias = ?1 AND topic = ?2",
                     params![a, name],
@@ -910,8 +926,7 @@ impl Store {
                 w.event("topic", &name, "update", Some("alias"), Some(&a), None)?;
                 changed = true;
             }
-            for a in &patch.add_aliases {
-                let a = check_alias(a, &name, &all)?;
+            for a in new_aliases(&patch.add_aliases, &name, &all)? {
                 w.insert_alias(&a, &name)?;
                 changed = true;
             }
