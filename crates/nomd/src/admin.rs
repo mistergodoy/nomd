@@ -27,21 +27,34 @@ pub fn verify(store: &mut Store, cwd: &Path, fix: bool, quick: bool) -> Result<(
         outln!("ok: no problems found");
         return Ok(());
     }
+    // What --fix does about each finding (#383): made the repair, failed
+    // at it, or would make it. A finding with no repair has no mark.
     for f in &findings {
-        let fixed = if f.fixed { "  (fixed)" } else { "" };
-        outln!("{:<7} [{}] {}{fixed}", f.severity, f.check, f.message);
+        let mark = match (f.fixable, f.fixed) {
+            (_, true) => "  (fixed)",
+            (true, false) if fix => "  (repair failed)",
+            (true, false) => "  (fixable)",
+            (false, false) => "",
+        };
+        outln!("{:<7} [{}] {}{mark}", f.severity, f.check, f.message);
+    }
+    if !fix && findings.iter().any(|f| f.fixable) {
+        outln!("\n--fix makes the safe repairs: the findings marked (fixable)");
     }
     let errors = findings
         .iter()
         .filter(|f| f.severity == Severity::Error && !f.fixed)
         .count();
-    if !fix && findings.iter().any(|f| f.severity != Severity::Error) {
-        outln!("\n--fix makes the safe repairs");
+    let failed = findings
+        .iter()
+        .filter(|f| fix && f.fixable && !f.fixed)
+        .count();
+    match (errors, failed) {
+        (0, 0) => Ok(()),
+        (e, 0) => bail!("{e} error(s) found"),
+        (0, n) => bail!("{n} repair(s) failed"),
+        (e, n) => bail!("{e} error(s) found; {n} repair(s) failed"),
     }
-    if errors > 0 {
-        bail!("{errors} error(s) found");
-    }
-    Ok(())
 }
 
 /// `nomd branch base`: the base, or with `name` set it (#269). In a

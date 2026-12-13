@@ -48,7 +48,10 @@
 //! ending those sessions (and releasing their claims), releasing claims of
 //! ended sessions, taking the base out of the branches, making the branch
 //! the base was renamed to the base, and marking branches the repository
-//! shows as merged. The rest is reported.
+//! shows as merged. The rest is reported. Each finding says whether `fix`
+//! has a repair for it ([`Finding::fixable`], #383), so `nomd verify`
+//! points to `--fix` only when it would change something, and a repair
+//! that failed is told apart from a finding with none.
 //! The repairs are nomd's upkeep, signed by no session (#285): the session
 //! that runs them, at its start or by hand, did not work by them, and they
 //! are not in its draft nor make the Stop hook ask it for a handoff.
@@ -84,12 +87,17 @@ impl fmt::Display for Severity {
     }
 }
 
+/// One thing a check found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finding {
     pub severity: Severity,
     pub check: &'static str,
     pub message: String,
-    /// Repaired by this run (`fix`).
+    /// `fix` has a repair for it (#383): a run without `fix` can point to
+    /// it, and a run with `fix` that left it unrepaired failed. The others
+    /// are for a person (the message says what to run) or only reported.
+    pub fixable: bool,
+    /// Repaired by this run (`fix`). Only a fixable finding is.
     pub fixed: bool,
 }
 
@@ -168,7 +176,7 @@ impl Store {
         &mut self,
         repo: &Path,
         fix: bool,
-        push: &mut impl FnMut(Severity, &'static str, String, bool),
+        push: &mut impl FnMut(Severity, &'static str, String, Option<bool>),
     ) -> Result<()> {
         let Some(root) = git::info(repo).map(|g| g.toplevel) else {
             return Ok(());
@@ -211,7 +219,7 @@ impl Store {
                         "; nomd verify --fix moves them"
                     }
                 ),
-                fix,
+                Some(fix),
             );
         }
         if !gone.is_empty() {
@@ -222,7 +230,7 @@ impl Store {
                     "open item(s) name file(s) no longer in the worktree: {}",
                     gone.join(", ")
                 ),
-                false,
+                None,
             );
         }
         Ok(())
@@ -242,7 +250,7 @@ impl Store {
         &mut self,
         repo: &Path,
         fix: bool,
-        push: &mut impl FnMut(Severity, &'static str, String, bool),
+        push: &mut impl FnMut(Severity, &'static str, String, Option<bool>),
     ) -> Result<()> {
         let Some(base) = self.base_branch().map(str::to_owned) else {
             return Ok(());
@@ -272,7 +280,7 @@ impl Store {
                         format!("; nomd verify --fix (or nomd branch base {new}) makes it the base")
                     }
                 ),
-                fixed,
+                Some(fixed),
             );
             return Ok(());
         }
@@ -296,7 +304,7 @@ impl Store {
                  stays pending and no merge is detected. Set the base: nomd branch base \
                  NAME{hint}"
             ),
-            false,
+            None,
         );
         Ok(())
     }
@@ -306,7 +314,7 @@ impl Store {
         repo: &Path,
         fix: bool,
         current: Option<i64>,
-        push: &mut impl FnMut(Severity, &'static str, String, bool),
+        push: &mut impl FnMut(Severity, &'static str, String, Option<bool>),
     ) -> Result<()> {
         let live = git::worktrees(repo);
         if live.is_empty() {
@@ -342,7 +350,7 @@ impl Store {
                 ),
                 None => format!("the worktree {root} is gone; its focus ({topics}) is dropped"),
             };
-            push(Severity::Info, "worktrees", message, fixed);
+            push(Severity::Info, "worktrees", message, Some(fixed));
         }
 
         let open: Vec<(i64, String)> = self
@@ -374,7 +382,7 @@ impl Store {
                         .collect::<Vec<_>>()
                         .join(", ")
                 ),
-                fixed,
+                Some(fixed),
             );
         }
         Ok(())
@@ -396,12 +404,15 @@ impl Store {
         current: Option<i64>,
     ) -> Result<Vec<Finding>> {
         let mut out = Vec::new();
-        let mut push = |severity, check, message: String, fixed| {
+        // `repair`: `None` when `fix` has no repair for the finding;
+        // `Some(fixed)` when it has, `fixed` saying whether this run made it.
+        let mut push = |severity, check, message: String, repair: Option<bool>| {
             out.push(Finding {
                 severity,
                 check,
                 message,
-                fixed,
+                fixable: repair.is_some(),
+                fixed: repair == Some(true),
             });
         };
 
@@ -424,7 +435,7 @@ impl Store {
                     "{pragma}: {}; restore a backup (nomd backup --list)",
                     problems.join("; ")
                 ),
-                false,
+                None,
             );
         }
         let fk: i64 = self.connection().query_row(
@@ -437,7 +448,7 @@ impl Store {
                 Severity::Error,
                 "foreign keys",
                 format!("{fk} row(s) point to rows that do not exist"),
-                false,
+                None,
             );
         }
 
@@ -466,7 +477,7 @@ impl Store {
                 Severity::Warning,
                 "search index",
                 format!("{}; nomd reindex rebuilds it", what.join(", ")),
-                fixed,
+                Some(fixed),
             );
         }
 
@@ -488,7 +499,7 @@ impl Store {
                 Severity::Error,
                 "cycles",
                 format!("items in a blocks cycle: {}", ids(&blocks)),
-                false,
+                None,
             );
         }
         let parents: Vec<i64> = self
@@ -508,7 +519,7 @@ impl Store {
                 Severity::Error,
                 "cycles",
                 format!("items that are their own ancestor: {}", ids(&parents)),
-                false,
+                None,
             );
         }
 
@@ -532,7 +543,7 @@ impl Store {
                      them into one (nomd topic merge after registering)",
                     list.join(", ")
                 ),
-                false,
+                None,
             );
         }
 
@@ -548,7 +559,7 @@ impl Store {
                      Attach the image again (nomd attach) or copy the file back",
                     list.join(", ")
                 ),
-                false,
+                None,
             );
         }
 
@@ -570,7 +581,7 @@ impl Store {
                     "in progress with no change for {STALE_IN_PROGRESS_DAYS}+ days: {}",
                     ids(&quiet)
                 ),
-                false,
+                None,
             );
         }
 
@@ -598,7 +609,7 @@ impl Store {
                         .collect::<Vec<_>>()
                         .join(", ")
                 ),
-                fixed,
+                Some(fixed),
             );
         }
         // Open, quiet for a moment, and its transcript is gone: the session
@@ -635,7 +646,7 @@ impl Store {
                         .collect::<Vec<_>>()
                         .join(", ")
                 ),
-                fixed,
+                Some(fixed),
             );
         }
 
@@ -662,7 +673,7 @@ impl Store {
                 Severity::Warning,
                 "claims",
                 format!("claimed by sessions that ended: {}", ids(&list)),
-                fixed,
+                Some(fixed),
             );
         }
         let old: Vec<(i64, String)> = self
@@ -686,7 +697,7 @@ impl Store {
                     "claimed for {STALE_CLAIM_DAYS}+ days: {}; release with nomd release",
                     list.join(", ")
                 ),
-                false,
+                None,
             );
         }
 
@@ -721,7 +732,7 @@ impl Store {
                         "; nomd verify --fix takes it out"
                     }
                 ),
-                fixed,
+                Some(fixed),
             );
         }
         if let Some(repo) = repo {
@@ -740,7 +751,7 @@ impl Store {
                                 b.name,
                                 &commit[..commit.len().min(10)]
                             ),
-                            fixed,
+                            Some(fixed),
                         );
                     }
                     Verdict::Landed { commit } => {
@@ -754,7 +765,7 @@ impl Store {
                                 b.name,
                                 &commit[..commit.len().min(10)]
                             ),
-                            fixed,
+                            Some(fixed),
                         );
                     }
                     Verdict::Pending => {}
@@ -767,7 +778,7 @@ impl Store {
                              discard {0}, then {to})",
                             b.name
                         ),
-                        false,
+                        None,
                     ),
                     Verdict::Gone { .. } if b.name.starts_with(git::DETACHED) => push(
                         Severity::Warning,
@@ -778,7 +789,7 @@ impl Store {
                              them (nomd branch discard {2})",
                             b.events, b.name, b.name
                         ),
-                        false,
+                        None,
                     ),
                     Verdict::Gone { .. } => push(
                         Severity::Warning,
@@ -789,7 +800,7 @@ impl Store {
                              branch merged {0} or nomd branch discard {0}",
                             b.name
                         ),
-                        false,
+                        None,
                     ),
                 }
             }
@@ -809,7 +820,7 @@ impl Store {
                 Severity::Warning,
                 "branches",
                 format!("{name} got writes after it was resolved"),
-                false,
+                None,
             );
         }
 
@@ -828,7 +839,7 @@ impl Store {
                         archive.display(),
                         check.missing.join(", ")
                     ),
-                    false,
+                    None,
                 );
             }
             if !check.changed.is_empty() {
@@ -840,7 +851,7 @@ impl Store {
                          refuses them: {}",
                         check.changed.join(", ")
                     ),
-                    false,
+                    None,
                 );
             }
             if !check.unrecorded.is_empty() {
@@ -854,7 +865,7 @@ impl Store {
                         archive.display(),
                         check.unrecorded.join(", ")
                     ),
-                    false,
+                    None,
                 );
             }
         }
@@ -869,7 +880,7 @@ impl Store {
                     "possible key, token or password in {}: rewrite it without the value",
                     written.join(", ")
                 ),
-                false,
+                None,
             );
         }
         // The captured text, larger: in the full run only (not at
@@ -889,7 +900,7 @@ impl Store {
                             "; nomd verify --fix masks them"
                         }
                     ),
-                    opts.fix,
+                    Some(opts.fix),
                 );
             }
             let history = self.secrets_in_history(opts.fix)?;
@@ -905,7 +916,7 @@ impl Store {
                             "; nomd verify --fix masks them"
                         }
                     ),
-                    opts.fix,
+                    Some(opts.fix),
                 );
             }
         }

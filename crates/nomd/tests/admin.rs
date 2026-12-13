@@ -124,6 +124,81 @@ fn verify_backup_export() {
     );
 }
 
+/// #383: `nomd verify` points to `--fix` only when a finding has a
+/// repair, and marks the ones that have. With `--fix`, a repair that
+/// failed is marked and fails the command, instead of the same list with
+/// code 0.
+#[test]
+fn verify_points_to_fix_only_for_what_it_repairs() {
+    let tmp = repo();
+    let d = tmp.path();
+    let db = d.join(".git").join("nomd").join("state.db");
+    let sql = |q: &str| {
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(q)
+            .unwrap();
+    };
+    let line = |out: &str, what: &str| {
+        out.lines()
+            .find(|l| l.contains(what))
+            .unwrap_or_default()
+            .to_owned()
+    };
+    ok(d, &["add", "Quiet work"]);
+    ok(d, &["status", "1", "in_progress"]);
+    sql("UPDATE items SET updated_at = '2020-01-01T00:00:00Z' WHERE id = 1");
+
+    // Only a finding with no repair: no mark, no hint, and --fix leaves
+    // it as it was, with no failure.
+    let v = ok(d, &["verify"]);
+    assert!(v.contains("[stale work]"), "{v}");
+    assert!(!v.contains("(fixable)") && !v.contains("--fix"), "{v}");
+    let v = ok(d, &["verify", "--fix"]);
+    assert!(v.contains("[stale work]"), "{v}");
+    assert!(!v.contains("(fixed)") && !v.contains("failed"), "{v}");
+
+    // A branch merged into main has a repair; the stale work still has none.
+    git(d, &["checkout", "-q", "-b", "feat"]);
+    ok(d, &["add", "Feature work"]);
+    std::fs::write(d.join("b.txt"), "b").unwrap();
+    git(d, &["add", "-A"]);
+    git(d, &["commit", "-qm", "b"]);
+    git(d, &["checkout", "-q", "main"]);
+    git(d, &["merge", "-q", "--no-ff", "-m", "m", "feat"]);
+    let v = ok(d, &["verify"]);
+    assert!(line(&v, "feat is merged").ends_with("(fixable)"), "{v}");
+    assert!(!line(&v, "[stale work]").contains("(fixable)"), "{v}");
+    assert!(
+        v.contains("--fix makes the safe repairs: the findings marked (fixable)"),
+        "{v}"
+    );
+
+    // The repair fails: the line says so and the command fails.
+    sql(
+        "CREATE TRIGGER refuse_merge BEFORE UPDATE OF state ON branches
+          WHEN NEW.state = 'merged' BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+    );
+    let out = run(d, &["verify", "--fix"]);
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(!out.status.success(), "{stdout}");
+    assert!(
+        line(&stdout, "feat is merged").ends_with("(repair failed)"),
+        "{stdout}"
+    );
+    assert!(stderr.contains("1 repair(s) failed"), "{stderr}");
+    assert!(ok(d, &["branch", "ls"]).contains("active"));
+
+    sql("DROP TRIGGER refuse_merge");
+    let v = ok(d, &["verify", "--fix"]);
+    assert!(line(&v, "feat is merged").ends_with("(fixed)"), "{v}");
+    assert!(!v.contains("--fix makes"), "{v}");
+    assert!(ok(d, &["branch", "ls"]).contains("merged"));
+}
+
 #[test]
 fn import_markdown_files() {
     let tmp = repo();

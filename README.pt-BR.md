@@ -178,7 +178,11 @@ branch base main` a troca à mão.
 - `nomd verify [--fix] [--quick]`: integridade do SQLite, chaves
   estrangeiras, consistência do FTS, colunas de busca desatualizadas, ciclos
   de dependência, claims e sessões abandonados, branches a resolver, o
-  arquivo morto dos .md contra o inventário.
+  arquivo morto dos .md contra o inventário. Os achados que o `--fix`
+  repara vêm marcados `(fixable)`, e ele só é sugerido quando há algum; com
+  `--fix` eles voltam `(fixed)`, ou `(repair failed)` com código de saída
+  diferente de zero. O resto é só relatado, com o que rodar quando há o
+  que fazer.
 - `nomd backup`: cópias consistentes com `VACUUM INTO`, em rodízio (7
   diárias, 10 manuais, 3 antes de cada migração de esquema).
 - `nomd export`: o banco inteiro como texto determinístico, para ler e

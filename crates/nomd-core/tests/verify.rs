@@ -181,6 +181,57 @@ fn stale_work_sessions_and_claims() {
     assert!(s.get_session(current).unwrap().unwrap().ended_at.is_none());
 }
 
+/// #383: each finding says whether `fix` has a repair for it, and a run
+/// with `fix` tells a repair that failed (fixable, not fixed) from a
+/// finding that has none.
+#[test]
+fn each_finding_says_whether_fix_repairs_it() {
+    let mut s = store();
+    let quiet = s.create_item(NewItem::new(Kind::Task, "quiet")).unwrap();
+    s.set_status(quiet, Status::InProgress, None).unwrap();
+    let held = s
+        .create_item(NewItem::new(Kind::Task, "old claim"))
+        .unwrap();
+    s.claim(held, "someone").unwrap();
+    let never = s.start_session(Some("never")).unwrap();
+    s.set_session(None);
+    sql(
+        &s,
+        &format!(
+            "UPDATE items SET updated_at = '2020-01-01T00:00:00Z' WHERE id = {quiet};
+             UPDATE items SET claimed_at = '2020-01-01T00:00:00Z' WHERE id = {held};
+             UPDATE items SET search_title = 'velho' WHERE id = {held};
+             UPDATE sessions SET started_at = '2020-01-01T00:00:00Z' WHERE id = {never};"
+        ),
+    );
+
+    let f = s.verify(None, CHECK).unwrap();
+    let fixable = |f: &[Finding], check| find(f, check).map(|x| x.fixable);
+    assert_eq!(fixable(&f, "stale work"), Some(false), "{f:?}");
+    assert_eq!(fixable(&f, "claims"), Some(false), "{f:?}");
+    assert_eq!(fixable(&f, "sessions"), Some(true), "{f:?}");
+    assert_eq!(fixable(&f, "search index"), Some(true), "{f:?}");
+    assert!(f.iter().all(|x| !x.fixed), "{f:?}");
+
+    // Ending the session is refused: its repair fails, the others are made.
+    sql(
+        &s,
+        "CREATE TRIGGER refuse_end BEFORE UPDATE OF ended_at ON sessions
+         BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+    );
+    let f = s.verify(None, FIX).unwrap();
+    let sessions = find(&f, "sessions").unwrap();
+    assert!(sessions.fixable && !sessions.fixed, "{sessions:?}");
+    assert!(find(&f, "search index").unwrap().fixed, "{f:?}");
+    let stale = find(&f, "stale work").unwrap();
+    assert!(!stale.fixable && !stale.fixed, "{stale:?}");
+
+    sql(&s, "DROP TRIGGER refuse_end");
+    let f = s.verify(None, FIX).unwrap();
+    assert!(find(&f, "sessions").unwrap().fixed, "{f:?}");
+    assert!(s.get_session(never).unwrap().unwrap().ended_at.is_some());
+}
+
 /// Logs a call of session `id` that started `ago` (SQL modifier, such as
 /// `-2 minutes`), as the MCP server does for each tool call.
 fn call(s: &mut Store, id: i64, ago: &str) {

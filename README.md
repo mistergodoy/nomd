@@ -171,6 +171,10 @@ main` after an init on `master`), `nomd verify --fix` follows the rename;
 - `nomd verify [--fix] [--quick]`: SQLite integrity, foreign keys, FTS
   consistency, stale search columns, dependency cycles, stale claims and
   sessions, branches to resolve, the markdown archive against its inventory.
+  The findings `--fix` repairs are marked `(fixable)`, and it is suggested
+  only when one is; with `--fix` they come back `(fixed)`, or `(repair
+  failed)` with a non-zero exit. The rest is only reported, with what to
+  run when there is something to do.
 - `nomd backup`: consistent copies with `VACUUM INTO`, rotated (7 daily, 10
   manual, 3 before each schema migration).
 - `nomd export`: the whole database as deterministic text, for reading and
