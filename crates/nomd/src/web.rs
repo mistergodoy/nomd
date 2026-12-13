@@ -1,13 +1,15 @@
-//! `nomd web`: a local, read-only page over the database, laid out like the
-//! files nomd replaces (rules, handoff, TODO, decisions...), with filters.
+//! `nomd web`: a local page over the database, laid out like the files
+//! nomd replaces (rules, handoff, TODO, decisions...), with filters. It
+//! only reads, but for one page: the owner's answers to what waits on them.
 //!
 //! | Page | Stands for | Content |
 //! |---|---|---|
-//! | `/` (Start) | what was read at start | the usage guide built into the binary, brief, `always` rules, pending handoffs, open sessions, items in progress with body, items blocked from outside, the to-do list and how many wait on another item |
+//! | `/` (Start) | what was read at start | the usage guide built into the binary, brief, `always` rules, pending handoffs, open sessions, items in progress, in review and waiting on the owner, items blocked from outside, the to-do list and how many wait on another item |
+//! | `/owner` (Waiting on you) | — | the items waiting on the owner (#554), each with its question and alternatives in a form: the answer is written to the database (see below) |
 //! | `/rules` | AGENTS.md / CLAUDE.md | rules grouped: always, `project`/`global`, by path; each with what brings it (the words of a message and the commands of its triggers, #408); inactive ones marked |
 //! | `/handoff` | HANDOFF.md | pending handoffs (automatic ones marked), open sessions with their draft, taken-over ones; filter by branch |
 //! | `/items` | the rest | every item, filtered |
-//! | `/todo` | TODO.md | the `todo` view (open items only), then the items in progress (#233), then what waits on another item (an open blocker or child) with what holds it (#120), and what waits on something outside (status blocked) with its reason (#199) |
+//! | `/todo` | TODO.md | the `todo` view (open items only), then the items in progress (#233), in review (#553) and waiting on the owner (#554), then what waits on another item (an open blocker or child) with what holds it (#120), and what waits on something outside (status blocked) with its reason (#199) |
 //! | `/items?kind=…` | decisions, debts, notes… | the list filtered by kind |
 //! | `/item/N` | — | the whole item and its event history (newest first; reverted ones struck through) |
 //! | `/topics` | — | topics with description, aliases and counts by status |
@@ -26,7 +28,8 @@
 //! with a link in the menu to the same page in the other language: see
 //! [`i18n`].
 //!
-//! The menu has Start, Rules, Handoff, Sessions, Items, Topics and Docs; TODO and the
+//! The menu has Start, Waiting on you (with how many), Rules, Handoff,
+//! Sessions, Items, Topics and Docs; TODO and the
 //! kinds show as tabs under it on the item pages. Filters of `/items`:
 //! text (the search, by relevance), kind, status, priority, topic (read
 //! as `ls` reads it: an alias or another spelling finds it), origin branch,
@@ -38,21 +41,34 @@
 //! refuses and says which command to run), joins no session and records
 //! nothing in `injections`.
 //!
-//! The HTTP side is the standard library only: GET and HEAD, one thread
-//! per connection (browsers open idle connections ahead, and one must not
-//! hold up the others), bound to 127.0.0.1, requests up to 16 KiB and
-//! 10 s. Pages are HTML built here, with no JavaScript; filters are GET
-//! forms, so every view is a URL. Only `Host` `127.0.0.1:<port>` or
-//! `localhost:<port>` is served (DNS rebinding); all database text is
-//! escaped; responses carry a script-less `Content-Security-Policy`
-//! (images from this server only),
-//! `frame-ancestors 'none'`, `nosniff`, `no-referrer` and `no-store`.
+//! **But for the owner's answers** (decision #591, the exception to #63):
+//! the form of each item on `/owner` is a POST to `/owner`, and only there
+//! a second connection opens the database for writing, for that answer,
+//! through the store's one write path (`Store::answer_owner`, an event per
+//! field, as the CLI writes, with no session). It is refused unless the
+//! `Host` is this machine's, an `Origin` (if sent) is this page's, a
+//! `Sec-Fetch-Site` (if sent) is same-origin, the body is a urlencoded
+//! form, and the form's token is the one this process put in the page
+//! (random per process: another site cannot read it). A good answer
+//! redirects to the page again (303); a refused one shows it with why.
+//!
+//! The HTTP side is the standard library only: GET and HEAD, and POST on
+//! `/owner` alone; one thread per connection (browsers open idle
+//! connections ahead, and one must not hold up the others), bound to
+//! 127.0.0.1, requests up to 16 KiB and 10 s. Pages are HTML built here,
+//! with no JavaScript; filters are GET forms, so every view is a URL. Only
+//! `Host` `127.0.0.1:<port>` or `localhost:<port>` is served (DNS
+//! rebinding); all database text is escaped; responses carry a script-less
+//! `Content-Security-Policy` (images from this server only, forms to it
+//! only), `frame-ancestors 'none'`, `nosniff`, `no-referrer` and
+//! `no-store`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -62,8 +78,8 @@ use nomd_core::metrics::{Injection, SessionStats};
 use nomd_core::session_log::{Call, CallVia, Change, Entry};
 use nomd_core::topics::Topic;
 use nomd_core::{
-    Error, Event, Item, ItemFilter, Kind, LinkKind, RefKind, Rule, RuleTrigger, Session, Status,
-    Store, images, render,
+    Actor, Choice, Error, Event, Item, ItemFilter, Kind, LinkKind, OwnerAnswer, RefKind, Rule,
+    RuleTrigger, Session, Status, Store, images, render,
 };
 
 use crate::output::outln;
@@ -83,22 +99,41 @@ const HANDOFF_LIMIT: usize = 30;
 /// Longer event values fold into a `<details>`.
 const EVENT_VALUE_MAX: usize = 160;
 
+/// Where the owner's answers are written (#591): the database, opened for
+/// writing only for an answer, as `actor` (the person at the terminal that
+/// started the page: no session).
+pub struct Answers {
+    pub db: PathBuf,
+    pub actor: Actor,
+}
+
+impl Answers {
+    fn open(&self) -> nomd_core::Result<Store> {
+        Store::open(&self.db, self.actor.clone())
+    }
+}
+
 /// Serves until the process is stopped.
-pub fn serve(store: Store, port: u16) -> Result<()> {
+pub fn serve(store: Store, port: u16, answers: Answers) -> Result<()> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).with_context(|| {
         format!("listening on 127.0.0.1:{port} (another port: nomd web --port N)")
     })?;
     let port = listener.local_addr()?.port();
-    outln!("nomd web: http://127.0.0.1:{port}/  (read-only; Ctrl+C stops it)");
+    outln!(
+        "nomd web: http://127.0.0.1:{port}/  (read-only, but for the owner's answers; Ctrl+C \
+         stops it)"
+    );
     std::io::stdout().flush()?;
     // A connection waits for its request without holding the database:
     // browsers open idle connections ahead of time.
     let store = Arc::new(Mutex::new(store));
+    let answers = Arc::new(answers);
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let store = Arc::clone(&store);
+        let answers = Arc::clone(&answers);
         std::thread::spawn(move || {
-            if let Err(e) = handle(&store, &stream, port) {
+            if let Err(e) = handle(&store, &answers, &stream, port) {
                 eprintln!("nomd web: {e}");
             }
         });
@@ -106,7 +141,22 @@ pub fn serve(store: Store, port: u16) -> Result<()> {
     Ok(())
 }
 
-fn handle(store: &Mutex<Store>, stream: &TcpStream, port: u16) -> std::io::Result<()> {
+/// The headers a request is answered by.
+#[derive(Debug, Default)]
+struct Headers {
+    host: Option<String>,
+    origin: Option<String>,
+    fetch_site: Option<String>,
+    content_type: Option<String>,
+    content_length: Option<u64>,
+}
+
+fn handle(
+    store: &Mutex<Store>,
+    answers: &Answers,
+    stream: &TcpStream,
+    port: u16,
+) -> std::io::Result<()> {
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
     let mut reader = BufReader::new(Read::take(stream, MAX_REQUEST));
@@ -114,7 +164,7 @@ fn handle(store: &Mutex<Store>, stream: &TcpStream, port: u16) -> std::io::Resul
     if reader.read_line(&mut request_line)? == 0 {
         return Ok(()); // opened and closed without a request
     }
-    let mut host = None;
+    let mut h = Headers::default();
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line)? == 0 {
@@ -124,15 +174,30 @@ fn handle(store: &Mutex<Store>, stream: &TcpStream, port: u16) -> std::io::Resul
         if line.is_empty() {
             break;
         }
-        if let Some((name, value)) = line.split_once(':')
-            && name.trim().eq_ignore_ascii_case("host")
-        {
-            host = Some(value.trim().to_owned());
+        if let Some((name, value)) = line.split_once(':') {
+            let value = Some(value.trim().to_owned());
+            match name.trim().to_ascii_lowercase().as_str() {
+                "host" => h.host = value,
+                "origin" => h.origin = value,
+                "sec-fetch-site" => h.fetch_site = value,
+                "content-type" => h.content_type = value,
+                "content-length" => h.content_length = value.and_then(|v| v.parse().ok()),
+                _ => {}
+            }
         }
     }
-    let (page, head) = answer(&request_line, host.as_deref(), port, || {
-        store.lock().unwrap_or_else(|p| p.into_inner())
-    });
+    let lock = || store.lock().unwrap_or_else(|p| p.into_inner());
+    let (page, head) = if request_line.starts_with("POST ") {
+        // The form's body, within what is left of the request's bytes.
+        let mut body = Vec::new();
+        let n = h.content_length.unwrap_or(0).min(MAX_REQUEST);
+        Read::take(&mut reader, n).read_to_end(&mut body)?;
+        let body = String::from_utf8_lossy(&body);
+        let page = post(&request_line, &h, &body, port, lock, || answers.open());
+        (page, false)
+    } else {
+        answer(&request_line, h.host.as_deref(), port, lock)
+    };
     write_page(stream, &page, head)
 }
 
@@ -149,7 +214,13 @@ fn answer<S: std::ops::Deref<Target = Store>>(
     };
     let head = method == "HEAD";
     if method != "GET" && !head {
-        return (Page::plain(405, "nomd web is read-only: GET only"), false);
+        return (
+            Page::plain(
+                405,
+                "nomd web only reads (GET), but for the answers on /owner (POST)",
+            ),
+            false,
+        );
     }
     // Another site's page can point a name of its own at 127.0.0.1 (DNS
     // rebinding); only the names of this machine are served.
@@ -159,6 +230,140 @@ fn answer<S: std::ops::Deref<Target = Store>>(
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let store = store();
     (route(&store, &decode(path), &Query::parse(query)), head)
+}
+
+/// The page's own paths that take a POST: the owner's answers (#591).
+fn takes_post(path: &str) -> bool {
+    matches!(path.trim_end_matches('/'), "/owner" | "/pt/owner")
+}
+
+/// A POST (#591): an answer of the owner from the form of `/owner`,
+/// written through a store `writes` opens for it. Anything else is
+/// refused: another path (405), another host, origin or site (403), a
+/// body that is not the form, or a token that is not this process's
+/// (the page is reloaded and the answer given again).
+fn post<S: std::ops::Deref<Target = Store>>(
+    request_line: &str,
+    h: &Headers,
+    body: &str,
+    port: u16,
+    store: impl FnOnce() -> S,
+    writes: impl FnOnce() -> nomd_core::Result<Store>,
+) -> Page {
+    let target = request_line.split_whitespace().nth(1).unwrap_or("");
+    let (path, _) = target.split_once('?').unwrap_or((target, ""));
+    let path = decode(path);
+    if !takes_post(&path) {
+        return Page::plain(
+            405,
+            "nomd web only reads (GET), but for the answers on /owner (POST)",
+        );
+    }
+    if !host_ok(h.host.as_deref(), port) {
+        return Page::plain(403, "unexpected Host header");
+    }
+    let host = h.host.as_deref().unwrap_or_default().to_ascii_lowercase();
+    // What the browser says of where the form was: this page's site, or
+    // typed in (`none`); unsaid by an older browser.
+    let same_site = h
+        .fetch_site
+        .as_deref()
+        .map(|s| matches!(s.to_ascii_lowercase().as_str(), "same-origin" | "none"));
+    // Pages go out with `no-referrer`, so a browser sends `Origin: null`
+    // for the page's own form: taken only when the browser says it is
+    // from this site.
+    let origin_ok = match h.origin.as_deref() {
+        None => true,
+        Some("null") => same_site == Some(true),
+        Some(o) => o.eq_ignore_ascii_case(&format!("http://{host}")),
+    };
+    if same_site == Some(false) || !origin_ok {
+        return Page::plain(403, "the form comes from another site");
+    }
+    if !h.content_type.as_deref().is_some_and(|c| {
+        c.to_ascii_lowercase()
+            .starts_with("application/x-www-form-urlencoded")
+    }) {
+        return Page::plain(400, "expected the page's form");
+    }
+    let form = Query::parse(body);
+    if form.get("token") != Some(form_token()) {
+        return Page::plain(
+            403,
+            "the form is from an earlier nomd web: reload the page and answer again",
+        );
+    }
+    let back = if path.starts_with("/pt") {
+        "/pt/owner"
+    } else {
+        "/owner"
+    };
+    let written = owner_answer(&form).and_then(|(id, given)| {
+        let mut w = writes()?;
+        w.answer_owner(id, &given, "web", false)?;
+        Ok(id)
+    });
+    match written {
+        Ok(id) => Page::redirect(&format!("{back}?answered={id}#i{id}")),
+        Err(e) => {
+            let store = store();
+            let mut page = route_with(&store, &path, &Query::default(), Some(&e.to_string()));
+            if page.status == 200 {
+                page.status = 400;
+            }
+            page
+        }
+    }
+}
+
+/// The item and the answer of the form of `/owner`: `choice` is a letter,
+/// or `other` with `text` (what the owner wants instead); with a letter,
+/// `text` is what they add.
+fn owner_answer(form: &Query) -> nomd_core::Result<(i64, OwnerAnswer)> {
+    let id = form
+        .get("id")
+        .and_then(|v| v.parse::<i64>().ok())
+        .ok_or_else(|| Error::Invalid("the form names no item".into()))?;
+    let text = form.get("text").map(str::to_owned);
+    let given = match form.get("choice") {
+        Some("other") | None => match text {
+            Some(t) => OwnerAnswer::Other(t),
+            None => {
+                return Err(Error::Invalid(
+                    "pick an alternative, or write what you want instead".into(),
+                ));
+            }
+        },
+        Some(letter) => match Choice::index(letter) {
+            Some(i) => OwnerAnswer::Choice(i, text),
+            None => return Err(Error::Invalid(format!("no alternative {letter:?}"))),
+        },
+    };
+    Ok((id, given))
+}
+
+/// The token the forms of this process carry (#591): random, so a page of
+/// another site cannot send an answer it could not read.
+fn form_token() -> &'static str {
+    static TOKEN: OnceLock<String> = OnceLock::new();
+    TOKEN.get_or_init(|| {
+        use std::hash::{BuildHasher, Hasher};
+        let mut out = String::new();
+        for n in 0..2u8 {
+            // A fresh random key each time (std's hash seed).
+            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+            h.write_u8(n);
+            h.write_u32(std::process::id());
+            h.write_u128(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or_default(),
+            );
+            let _ = write!(out, "{:016x}", h.finish());
+        }
+        out
+    })
 }
 
 fn host_ok(host: Option<&str>, port: u16) -> bool {
@@ -172,6 +377,7 @@ fn host_ok(host: Option<&str>, port: u16) -> bool {
 fn write_page(mut out: &TcpStream, page: &Page, head: bool) -> std::io::Result<()> {
     let reason = match page.status {
         200 => "OK",
+        303 => "See Other",
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
@@ -179,9 +385,11 @@ fn write_page(mut out: &TcpStream, page: &Page, head: bool) -> std::io::Result<(
         _ => "Internal Server Error",
     };
     let allow = if page.status == 405 {
-        "Allow: GET, HEAD\r\n"
+        "Allow: GET, HEAD\r\n".to_owned()
+    } else if let Some(to) = &page.location {
+        format!("Location: {to}\r\n")
     } else {
-        ""
+        String::new()
     };
     let (bytes, charset) = match &page.image {
         Some(b) => (b.as_slice(), ""),
@@ -221,6 +429,8 @@ pub struct Page {
     pub body: String,
     /// An attached image: sent in place of `body`.
     pub image: Option<Vec<u8>>,
+    /// Where a redirect (303) goes.
+    pub location: Option<String>,
 }
 
 impl Page {
@@ -230,6 +440,7 @@ impl Page {
             content_type: "text/html",
             body,
             image: None,
+            location: None,
         }
     }
 
@@ -239,6 +450,15 @@ impl Page {
             content_type: "text/plain",
             body: format!("{text}\n"),
             image: None,
+            location: None,
+        }
+    }
+
+    /// After an answer (#591): the browser asks for `to` again.
+    fn redirect(to: &str) -> Self {
+        Page {
+            location: Some(to.to_owned()),
+            ..Page::plain(303, "answered")
         }
     }
 }
@@ -258,6 +478,7 @@ fn image(store: &Store, name: &str) -> Page {
             content_type: mime,
             body: String::new(),
             image: Some(bytes),
+            location: None,
         },
         None => Page::plain(404, "no such image"),
     }
@@ -350,6 +571,12 @@ fn encode(s: &str) -> String {
 }
 
 pub fn route(store: &Store, path: &str, q: &Query) -> Page {
+    route_with(store, path, q, None)
+}
+
+/// [`route`], with what refused the owner's answer (#591) for `/owner` to
+/// show.
+fn route_with(store: &Store, path: &str, q: &Query, refused: Option<&str>) -> Page {
     // `/pt/…`: the same page in Portuguese (#94).
     let (lang, path) = match path.strip_prefix("/pt") {
         Some(rest) if rest.is_empty() || rest.starts_with('/') => (Lang::Pt, rest),
@@ -367,6 +594,7 @@ pub fn route(store: &Store, path: &str, q: &Query) -> Page {
     }
     let result = match path {
         "" => start(store),
+        "/owner" => owner(store, q, refused),
         "/rules" => rules(store, q),
         "/handoff" => handoff(store, q),
         "/todo" => todo(store),
@@ -519,13 +747,26 @@ fn start(store: &Store) -> Res {
     }
     c.push_str("</section>");
 
-    let blocked: Vec<&Item> = open
-        .iter()
-        .filter(|i| i.status == Status::Blocked)
-        .collect();
-    if !blocked.is_empty() {
-        let _ = write!(c, "<section><h2>{}</h2>", t("Waiting on something outside"));
-        c.push_str(&item_table(&blocked, &tags, false));
+    // Then what waits on someone, in the order the session starts with
+    // (#591): another conversation's review, the owner, something outside.
+    for (status, title) in [
+        (Status::Review, t("Awaiting review")),
+        (Status::AwaitingOwner, t("Waiting on you")),
+        (Status::Blocked, t("Waiting on something outside")),
+    ] {
+        let these: Vec<&Item> = open.iter().filter(|i| i.status == status).collect();
+        if these.is_empty() {
+            continue;
+        }
+        let _ = write!(c, "<section><h2>{title}</h2>");
+        c.push_str(&item_table(&these, &tags, false));
+        if status == Status::AwaitingOwner {
+            let _ = write!(
+                c,
+                "<p class=\"more\"><a href=\"/owner\">{}</a></p>",
+                t("Answer them →")
+            );
+        }
         c.push_str("</section>");
     }
 
@@ -721,6 +962,96 @@ fn handoff(store: &Store, q: &Query) -> Res {
     ))
 }
 
+/// `/owner` (#554): what waits on the owner, each item with its question
+/// and a form with its alternatives, "something else" and a text; sent, it
+/// is written through the store (`post`). `answered`: the item just
+/// answered; `refused`: why the last answer was not taken.
+fn owner(store: &Store, q: &Query, refused: Option<&str>) -> Res {
+    let waiting = store.awaiting_owner()?;
+    let mut c = String::new();
+    if let Some(why) = refused {
+        let _ = write!(
+            c,
+            "<p class=\"error\">{} {}</p>",
+            t("The answer was not recorded:"),
+            esc(why)
+        );
+    }
+    if let Some(id) = q.get("answered").and_then(|v| v.parse::<i64>().ok()) {
+        let _ = write!(
+            c,
+            "<p class=\"done\">{}</p>",
+            tf(
+                "Answer recorded: {} goes back to the to-do list, with your answer in its body.",
+                &[&format!("<a href=\"/item/{id}\">#{id}</a>")]
+            )
+        );
+    }
+    if waiting.is_empty() {
+        let _ = write!(c, "<p class=\"empty\">{}</p>", t("Nothing waits on you."));
+    }
+    for i in &waiting {
+        let _ = write!(
+            c,
+            "<article class=\"card owner\" id=\"i{0}\"><h3><a href=\"/item/{0}\">#{0}</a> {1}</h3>\
+             <p class=\"question\">{2}</p>",
+            i.id,
+            esc(&i.title),
+            esc(i.blocked_reason.as_deref().unwrap_or(""))
+        );
+        if let Some(by) = &i.claimed_by {
+            let _ = write!(
+                c,
+                "<p class=\"note\">{}</p>",
+                tf("asked by {}", &[&esc(by)])
+            );
+        }
+        let _ = write!(
+            c,
+            "<form method=\"post\" action=\"/owner\" class=\"answer\">\
+             <input type=\"hidden\" name=\"token\" value=\"{}\">\
+             <input type=\"hidden\" name=\"id\" value=\"{}\"><fieldset>",
+            form_token(),
+            i.id
+        );
+        for (n, ch) in i.choices.iter().enumerate() {
+            let letter = Choice::letter(n);
+            let _ = write!(
+                c,
+                "<label class=\"choice\"><input type=\"radio\" name=\"choice\" value=\"{letter}\" \
+                 required> <b>{letter}) {}</b>",
+                esc(&ch.label)
+            );
+            if let Some(text) = &ch.text {
+                let _ = write!(c, " {}", esc(text));
+            }
+            c.push_str("</label>");
+        }
+        let _ = write!(
+            c,
+            "<label class=\"choice\"><input type=\"radio\" name=\"choice\" value=\"other\"> \
+             <b>{}</b></label></fieldset>\
+             <textarea name=\"text\" rows=\"2\" placeholder=\"{}\" aria-label=\"{}\"></textarea>\
+             <button type=\"submit\">{}</button></form></article>",
+            t("Something else"),
+            t("What you add to it, or what you want instead"),
+            t("Your answer"),
+            t("Answer")
+        );
+    }
+    Ok(layout(
+        store,
+        t("Waiting on you"),
+        "owner",
+        t(
+            "Questions the agents left for you, each with its alternatives. Your answer is \
+           written to the item, which goes back to the to-do list; something else sends \
+           the proposal back to be made again.",
+        ),
+        &c,
+    ))
+}
+
 fn todo(store: &Store) -> Res {
     let tags = store.tags_by_item()?;
     let todo = store.todo()?;
@@ -750,6 +1081,39 @@ fn todo(store: &Store) -> Res {
             &tags,
             false,
         ));
+    }
+
+    // Done and waiting for another conversation's review (#553), and
+    // waiting on the owner's answer (#554).
+    for (status, anchor, title, note) in [
+        (
+            Status::Review,
+            "review",
+            t("Awaiting review"),
+            t(
+                "Done and submitted: another conversation approves or returns each \
+               (start with review).",
+            ),
+        ),
+        (
+            Status::AwaitingOwner,
+            "owner",
+            t("Waiting on you"),
+            t("Each waits on a question only the owner answers: answer it on Waiting on you."),
+        ),
+    ] {
+        let these = store.list_items(&ItemFilter {
+            statuses: vec![status],
+            ..ItemFilter::default()
+        })?;
+        if these.is_empty() {
+            continue;
+        }
+        let _ = write!(
+            c,
+            "<h2 id=\"{anchor}\">{title}</h2><p class=\"note\">{note}</p>"
+        );
+        c.push_str(&item_table(&these.iter().collect::<Vec<_>>(), &tags, false));
     }
 
     // What would be here but waits on another item (#120): listed with
@@ -1135,7 +1499,29 @@ fn item(store: &Store, id: i64) -> Res {
     }
     c.push_str("</div><dl class=\"facts\">");
     if let Some(r) = &i.blocked_reason {
-        let _ = write!(c, "<dt>{}</dt><dd>{}</dd>", t("Waiting on"), esc(r));
+        if i.status == Status::AwaitingOwner {
+            let mut asked = esc(r);
+            for (n, ch) in i.choices.iter().enumerate() {
+                let _ = write!(asked, "<br>{}", esc(&nomd_core::choice_line(n, ch)));
+            }
+            let _ = write!(
+                asked,
+                "<br><a href=\"/owner#i{}\">{}</a>",
+                i.id,
+                t("Answer it →")
+            );
+            let _ = write!(c, "<dt>{}</dt><dd>{asked}</dd>", t("Asks the owner"));
+        } else {
+            let _ = write!(c, "<dt>{}</dt><dd>{}</dd>", t("Waiting on"), esc(r));
+        }
+    }
+    if let Some(n) = &i.review_note {
+        let _ = write!(
+            c,
+            "<dt>{}</dt><dd>{}</dd>",
+            t("Returned from review"),
+            esc(n)
+        );
     }
     if let Some(due) = due_text(i) {
         let _ = write!(c, "<dt>{}</dt><dd>{due}</dd>", t("Due"));
@@ -1198,10 +1584,10 @@ fn item(store: &Store, id: i64) -> Res {
     }
     // What was done (#225), from the resolution given when it closed.
     if let Some(r) = &i.resolution {
-        let title = if i.status == Status::Done {
-            t("How it ended")
-        } else {
-            t("How it ended (before it was reopened)")
+        let title = match i.status {
+            Status::Done => t("How it ended"),
+            Status::Review => t("Submitted for review"),
+            _ => t("How it ended (before it was reopened)"),
         };
         let _ = write!(
             c,
@@ -2230,6 +2616,7 @@ fn how(j: &Injection) -> String {
 fn layout(store: &Store, title: &str, nav: &str, intro: &str, content: &str) -> String {
     const NAV: &[(&str, &str, &str)] = &[
         ("start", "/", "Start"),
+        ("owner", "/owner", "Waiting on you"),
         ("rules", "/rules", "Rules"),
         ("handoff", "/handoff", "Handoff"),
         ("sessions", "/sessions", "Sessions"),
@@ -2261,10 +2648,22 @@ fn layout(store: &Store, title: &str, nav: &str, intro: &str, content: &str) -> 
         },
         esc(title)
     );
+    // How many wait on the owner (#554), by the menu entry.
+    let asked = store.awaiting_owner().map_or(0, |v| v.len());
     for (key, href, label) in NAV {
         let active = *key == nav || (*key == "items" && in_items);
         let class = if active { " class=\"active\"" } else { "" };
-        let _ = write!(out, "<a href=\"{}\"{class}>{}</a>", esc(href), t(label));
+        let count = if *key == "owner" && asked > 0 {
+            format!(" <span class=\"count\">{asked}</span>")
+        } else {
+            String::new()
+        };
+        let _ = write!(
+            out,
+            "<a href=\"{}\"{class}>{}{count}</a>",
+            esc(href),
+            t(label)
+        );
     }
     let _ = write!(
         out,
@@ -2296,7 +2695,7 @@ fn layout(store: &Store, title: &str, nav: &str, intro: &str, content: &str) -> 
         out,
         "</main><footer>nomd web · {} · {} · {}</footer></body></html>",
         t("context manager for AI coding agents"),
-        t("read-only"),
+        t("read-only, but for your answers"),
         esc(db)
     );
     // Every link of the page stays in its language: the pages build them
@@ -2365,10 +2764,18 @@ fn item_table_noted(
             esc(&i.title)
         );
         if let Some(r) = &i.blocked_reason {
+            let line = if i.status == Status::AwaitingOwner {
+                tf("asks the owner: {}", &[&esc(r)])
+            } else {
+                tf("waiting on: {}", &[&esc(r)])
+            };
+            let _ = write!(out, "<div class=\"note\">{line}</div>");
+        }
+        if let Some(n) = &i.review_note {
             let _ = write!(
                 out,
                 "<div class=\"note\">{}</div>",
-                tf("waiting on: {}", &[&esc(r)])
+                tf("returned from review: {}", &[&esc(n)])
             );
         }
         if let Some(n) = notes.get(&i.id) {
@@ -3153,6 +3560,9 @@ tr.closed td{opacity:.65}tr.reverted td{text-decoration:line-through;opacity:.6}
 .tag{display:inline-block;padding:0 .45rem;border-radius:4px;font-size:.78rem;background:var(--soft)}
 .st-open{background:#e7f0ff;color:#1d4fae;border-color:#c7dafc}.st-in_progress{background:#fff4d6;color:#7a5300;border-color:#f3dc9b}
 .st-blocked{background:#ffe3e3;color:#a11d1d;border-color:#f5bcbc}.st-review{background:#e6f7f5;color:#0f5f56;border-color:#b5e3dc}.st-awaiting_owner{background:#fde8f4;color:#8a1f5c;border-color:#f3c2de}.st-auto{background:#f1e8ff;color:#5b2a9e;border-color:#dcc8f7}.st-done{background:#e2f5e6;color:#1e6b31;border-color:#b9e3c3}.st-discarded{background:#eee;color:#666}
+.owner .question{font-weight:600}.answer fieldset{border:0;padding:0;margin:.5em 0}
+.answer .choice{display:block;margin:.25em 0}.answer textarea{width:100%;box-sizing:border-box}
+.answer button{margin-top:.5em}p.done{background:#e2f5e6;color:#1e6b31;padding:.5em}
 .k-bug{color:#a11d1d}.k-debt{color:#8a4b00}.k-decision{color:#5b3cc4}.k-note{color:#2d6a6a}
 .card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:.75rem 1rem;margin:.5rem 0}
 .card header{position:static;border:0;background:none}.card.pending{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}.badge a{color:inherit}
@@ -3196,7 +3606,7 @@ footer{max-width:1200px;margin:0 auto;padding:1rem;color:var(--muted);font-size:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nomd_core::{Actor, NewItem, topics::NewTopic, topics::NoJudge};
+    use nomd_core::{Actor, Kept, NewItem, topics::NewTopic, topics::NoJudge};
 
     fn store() -> Store {
         let mut s = Store::open_in_memory(Actor {
@@ -3288,8 +3698,38 @@ mod tests {
         s.context_start(2500, &nomd_core::context::DEFAULT_COUNTER)
             .unwrap();
         let sid = s.actor().session_id.unwrap();
+        // In review, returned from it, and waiting on the owner (#591).
+        let holder = s.actor().holder();
+        let mut submitted = Vec::new();
+        for title in ["Reviewed one", "Returned one"] {
+            let id = s.create_item(NewItem::new(Kind::Task, title)).unwrap();
+            s.start_item(Some(id), &holder).unwrap();
+            s.submit_review(id, Some("Written"), Some(&Kept::Nothing("x".into())))
+                .unwrap();
+            submitted.push(id);
+        }
+        s.set_status(submitted[1], Status::Open, Some("no test"))
+            .unwrap();
+        let asked = s.create_item(NewItem::new(Kind::Task, "Pick one")).unwrap();
+        s.start_item(Some(asked), &holder).unwrap();
+        s.ask_owner(
+            asked,
+            "Which?",
+            &[
+                Choice::new("This", Some("why".into())),
+                Choice::new("That", None),
+            ],
+        )
+        .unwrap();
+        let owner_pages = [
+            format!("/pt/item/{}", submitted[0]),
+            format!("/pt/item/{}", submitted[1]),
+            format!("/pt/item/{asked}"),
+            format!("/pt/owner?answered={asked}"),
+        ];
         for target in [
             "/pt",
+            "/pt/owner",
             "/pt/rules?all=1",
             "/pt/handoff",
             "/pt/todo",
@@ -3309,7 +3749,10 @@ mod tests {
             "/pt/docs?open=1",
             "/pt/nowhere",
             "/pt/item/999",
-        ] {
+        ]
+        .into_iter()
+        .chain(owner_pages.iter().map(String::as_str))
+        {
             let p = get(&s, target);
             assert!(p.body.contains("<html lang=\"pt-BR\">"), "{target}");
             // Only the language link leaves /pt/.
@@ -4082,5 +4525,176 @@ mod tests {
         );
         assert_eq!(get_page("GET / HTTP/1.1", None).0.status, 403);
         assert_eq!(get_page("garbage", None).0.status, 400);
+    }
+
+    /// The one write of the page (#591, the exception to #63): the owner's
+    /// answer from the form of `/owner`, written through the store; a form
+    /// from another site, host or process, or to another path, is refused.
+    #[test]
+    fn the_owners_answer_is_the_only_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let mut w = Store::open(&path, Actor::default()).unwrap();
+        for title in ["Pick a storage", "Pick a name", "Build on it"] {
+            w.create_item(NewItem::new(Kind::Task, title)).unwrap();
+        }
+        w.link(1, LinkKind::Blocks, 3).unwrap();
+        let choices = [
+            Choice::new("SQLite", Some("one file".into())),
+            Choice::new("Postgres <server>", None),
+        ];
+        for (id, q) in [(1, "Which storage?"), (2, "Which name?")] {
+            w.start_item(Some(id), "cli").unwrap();
+            w.ask_owner(id, q, &choices).unwrap();
+        }
+        drop(w);
+        let read = Store::open_read_only(&path).unwrap();
+
+        let page = route(&read, "/owner", &Query::default());
+        assert_eq!(page.status, 200);
+        let b = &page.body;
+        assert!(
+            b.contains("Which storage?") && b.contains("Which name?"),
+            "{b}"
+        );
+        assert!(b.contains("<b>b) Postgres &lt;server&gt;</b>"), "{b}");
+        assert!(
+            b.contains(&format!("name=\"token\" value=\"{}\"", form_token())),
+            "{b}"
+        );
+        assert!(
+            b.contains("Waiting on you <span class=\"count\">2</span>"),
+            "{b}"
+        );
+        let todo = route(&read, "/todo", &Query::default()).body;
+        assert!(
+            todo.contains("<h2 id=\"owner\">Waiting on you</h2>"),
+            "{todo}"
+        );
+        assert!(todo.contains("asks the owner: Which storage?"), "{todo}");
+
+        let headers = |origin: Option<&str>| Headers {
+            host: Some("127.0.0.1:7700".into()),
+            origin: origin.map(str::to_owned),
+            fetch_site: Some("same-origin".into()),
+            content_type: Some("application/x-www-form-urlencoded".into()),
+            content_length: None,
+        };
+        let ok = headers(Some("http://127.0.0.1:7700"));
+        let form = |rest: &str| format!("token={}&{rest}", form_token());
+        let send = |line: &str, h: &Headers, body: &str| {
+            post(
+                line,
+                h,
+                body,
+                7700,
+                || &read,
+                || Store::open(&path, Actor::default()),
+            )
+        };
+        // Refused, and nothing written.
+        let p = send(
+            "POST /owner HTTP/1.1",
+            &headers(Some("http://evil.example")),
+            &form("id=1&choice=a"),
+        );
+        assert_eq!(p.status, 403, "{}", p.body);
+        // `Origin: null` (pages go out with no-referrer): only with the
+        // browser saying the form is this site's.
+        let mut null = headers(Some("null"));
+        null.fetch_site = None;
+        assert_eq!(
+            send("POST /owner HTTP/1.1", &null, &form("id=1&choice=a")).status,
+            403
+        );
+        let mut cross = headers(Some("null"));
+        cross.fetch_site = Some("cross-site".into());
+        assert_eq!(
+            send("POST /owner HTTP/1.1", &cross, &form("id=1&choice=a")).status,
+            403
+        );
+        let mut cross = headers(None);
+        cross.fetch_site = Some("cross-site".into());
+        assert_eq!(
+            send("POST /owner HTTP/1.1", &cross, &form("id=1&choice=a")).status,
+            403
+        );
+        let mut other_host = headers(None);
+        other_host.host = Some("evil.example:7700".into());
+        assert_eq!(
+            send("POST /owner HTTP/1.1", &other_host, &form("id=1&choice=a")).status,
+            403
+        );
+        let p = send("POST /owner HTTP/1.1", &ok, "token=old&id=1&choice=a");
+        assert_eq!(p.status, 403);
+        assert!(p.body.contains("reload the page"), "{}", p.body);
+        let mut json = headers(None);
+        json.content_type = Some("application/json".into());
+        assert_eq!(
+            send("POST /owner HTTP/1.1", &json, &form("id=1&choice=a")).status,
+            400
+        );
+        assert_eq!(
+            send("POST /items HTTP/1.1", &ok, &form("id=1&choice=a")).status,
+            405
+        );
+        let p = send("POST /owner HTTP/1.1", &ok, &form("id=1"));
+        assert_eq!(p.status, 400);
+        assert!(p.body.contains("pick an alternative"), "{}", p.body);
+        let p = send("POST /owner HTTP/1.1", &ok, &form("id=1&choice=z"));
+        assert_eq!(p.status, 400);
+        assert_eq!(read.get_item(1).unwrap().status, Status::AwaitingOwner);
+
+        // An alternative, with what the owner adds; from the page as a
+        // browser sends it (`Origin: null`, same-origin).
+        let p = send(
+            "POST /owner HTTP/1.1",
+            &headers(Some("null")),
+            &form("id=1&choice=b&text=a+small+one"),
+        );
+        assert_eq!(p.status, 303, "{}", p.body);
+        assert_eq!(p.location.as_deref(), Some("/owner?answered=1#i1"));
+        let i = read.get_item(1).unwrap();
+        assert_eq!(i.status, Status::Open);
+        let body = i.body.unwrap();
+        assert!(
+            body.contains("web) to: Which storage?\nb) Postgres <server>\na small one"),
+            "{body}"
+        );
+        let after = route(&read, "/owner", &Query::parse("answered=1")).body;
+        assert!(
+            after.contains("Answer recorded: <a href=\"/item/1\">#1</a>"),
+            "{after}"
+        );
+        assert!(!after.contains("Which storage?"), "{after}");
+        // Again: no longer waits, refused on the page, with why.
+        let p = send("POST /owner HTTP/1.1", &ok, &form("id=1&choice=a"));
+        assert_eq!(p.status, 400);
+        assert!(
+            p.body.contains("The answer was not recorded:"),
+            "{}",
+            p.body
+        );
+
+        // Something else, from the page in Portuguese, without Origin.
+        let p = send(
+            "POST /pt/owner HTTP/1.1",
+            &headers(None),
+            &form("id=2&choice=other&text=neither"),
+        );
+        assert_eq!(p.status, 303, "{}", p.body);
+        assert_eq!(p.location.as_deref(), Some("/pt/owner?answered=2#i2"));
+        let body = read.get_item(2).unwrap().body.unwrap();
+        assert!(body.contains("Instead: neither"), "{body}");
+        let events: i64 = read
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM events WHERE target_id = '2' AND session_id IS NULL
+                   AND field = 'status' AND new_value = 'open'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(events, 1);
     }
 }

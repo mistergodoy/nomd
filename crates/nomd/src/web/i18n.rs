@@ -113,7 +113,38 @@ pub fn pt(en: &str) -> Option<&'static str> {
         "Notes" => "Notas",
         "Search items" => "Buscar itens",
         "Item views" => "Visões dos itens",
-        "read-only" => "só leitura",
+        "read-only, but for your answers" => "só leitura, menos as suas respostas",
+        // The owner's answers (#554).
+        "Waiting on you" => "Esperando você",
+        "Awaiting review" => "Esperando revisão",
+        "Answer them →" => "Responder →",
+        "Answer it →" => "Responder →",
+        "Done and submitted: another conversation approves or returns each (start with review)." => {
+            "Feitos e enviados: outra conversa aprova ou devolve cada um (start com review)."
+        }
+        "Each waits on a question only the owner answers: answer it on Waiting on you." => {
+            "Cada um espera uma pergunta que só o dono responde: responda em Esperando você."
+        }
+        "Asks the owner" => "Pergunta ao dono",
+        "Returned from review" => "Devolvido pela revisão",
+        "Submitted for review" => "Enviado para revisão",
+        "asks the owner: {}" => "pergunta ao dono: {}",
+        "returned from review: {}" => "devolvido pela revisão: {}",
+        "The answer was not recorded:" => "A resposta não foi gravada:",
+        "Answer recorded: {} goes back to the to-do list, with your answer in its body." => {
+            "Resposta gravada: {} volta para a lista, com a sua resposta no corpo."
+        }
+        "Nothing waits on you." => "Nada espera você.",
+        "asked by {}" => "perguntado por {}",
+        "Something else" => "Outra coisa",
+        "What you add to it, or what you want instead" => {
+            "O que você acrescenta, ou o que quer no lugar"
+        }
+        "Your answer" => "Sua resposta",
+        "Answer" => "Responder",
+        "Questions the agents left for you, each with its alternatives. Your answer is written to the item, which goes back to the to-do list; something else sends the proposal back to be made again." => {
+            "Perguntas que os agentes deixaram para você, cada uma com as alternativas. A sua resposta é gravada no item, que volta para a lista; outra coisa manda a proposta de volta para ser refeita."
+        }
         "Waiting on another item" => "Esperando outro item",
         "{} waiting on another item →" => "{} esperando outro item →",
         "context manager for AI coding agents" => "gerenciador de contexto para agentes de IA",

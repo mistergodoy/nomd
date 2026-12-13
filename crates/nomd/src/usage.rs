@@ -822,7 +822,7 @@ pub const CLI: &[Entry] = &[
     },
     Entry {
         name: "web",
-        pt: "Página web local, só de leitura, sobre o banco (regras, handoff, A Fazer, itens com filtros, assuntos), em 127.0.0.1",
+        pt: "Página web local sobre o banco (regras, handoff, A Fazer, itens com filtros, assuntos), em 127.0.0.1: só leitura, menos as respostas do dono em Esperando você",
         examples: &[ex(
             "nomd web --port 7701",
             "Open http://127.0.0.1:7701/ (in Portuguese under /pt/).",

@@ -544,8 +544,9 @@ enum Command {
         #[arg(long = "baseline", num_args = 1..)]
         baseline: Vec<PathBuf>,
     },
-    /// Local read-only web page over the database (rules, handoff, to-do,
-    /// items with filters, topics), on 127.0.0.1.
+    /// Local web page over the database (rules, handoff, to-do, items with
+    /// filters, topics), on 127.0.0.1: read-only, but for the owner's
+    /// answers on Waiting on you.
     Web {
         #[arg(long, default_value_t = web::DEFAULT_PORT)]
         port: u16,
@@ -1242,7 +1243,9 @@ fn run(cli: Cli, name: &str) -> Result<()> {
     if let Command::Web { port } = cli.command {
         let store = Store::open_read_only(&path)
             .with_context(|| format!("opening {} read-only", path.display()))?;
-        return web::serve(store, port);
+        // The owner's answers are its one write (#591): through the
+        // store, as this terminal, with no session.
+        return web::serve(store, port, web::Answers { db: path, actor });
     }
     guard_migration(&path, explicit)?;
     let mut store =
