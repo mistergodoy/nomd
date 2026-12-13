@@ -1207,7 +1207,8 @@ impl Store {
                     let note = get_item(&self.conn, *n)?;
                     if note.kind != Kind::Note || *n == id {
                         return Err(Error::invalid(format!(
-                            "#{n} is a {}, not a note: notes lists the notes recorded from                              this work (create_item with kind note)",
+                            "#{n} is a {}, not a note: notes lists the notes recorded from \
+                             this work (create_item with kind note)",
                             note.kind
                         )));
                     }

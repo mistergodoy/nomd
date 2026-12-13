@@ -1483,10 +1483,17 @@ fn closing_work_names_its_notes_or_why_there_are_none() {
         let e = invalid(s.finish_item(t, Some("Measured"), kept.as_ref()));
         assert!(e.contains("no_notes"), "{e}");
     }
-    // Only notes count, and not the item itself.
-    for wrong in [d, t] {
+    // Only notes count, and not the item itself. The message is one line
+    // of text, without the code's indentation inside it (#326).
+    for (wrong, kind) in [(d, "decision"), (t, "task")] {
         let e = invalid(s.finish_item(t, Some("Measured"), Some(&Kept::Notes(vec![wrong]))));
-        assert!(e.contains("not a note"), "{e}");
+        assert_eq!(
+            e,
+            format!(
+                "#{wrong} is a {kind}, not a note: notes lists the notes recorded from this \
+                 work (create_item with kind note)"
+            )
+        );
     }
     assert_eq!(s.get_item(t).unwrap().status, Status::InProgress);
     // The note given is linked to the work, once, and named in how it ended.
