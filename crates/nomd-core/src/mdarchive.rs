@@ -62,7 +62,8 @@
 //! split after a sentence ends, and a single sentence longer than a part
 //! stays whole. A code block is split only when it alone is longer than a
 //! part, and then between lines. A heading is never the last block of a
-//! part, and a part starts at a heading when it is already well filled.
+//! part, nor a part's only text: the block after it goes in with it even
+//! past the size. A part starts at a heading when it is already well filled.
 //! Each part says the headings it falls under. Joined, the parts are the
 //! file, less the byte order mark an editor may put at its start: the
 //! copy in the archive keeps it, the text read from it does not.
@@ -802,10 +803,12 @@ pub fn split_parts(text: &str, max: usize) -> Vec<Part> {
         let n = b.chars();
         let full = size + n > max;
         let section = b.heading.is_some_and(|l| l <= 2) && size * 10 >= max * 6;
-        if !cur.is_empty() && (full || section) {
+        // A part of headings alone is not closed: the block that follows
+        // goes in with them even past `max`, which is only about (#349).
+        if cur.iter().any(|x| x.heading.is_none()) && (full || section) {
             // A heading never ends a part: it goes with what follows.
             let mut carry = Vec::new();
-            while cur.last().is_some_and(|x| x.heading.is_some()) && cur.len() > 1 {
+            while cur.last().is_some_and(|x| x.heading.is_some()) {
                 carry.insert(0, cur.pop().expect("checked"));
             }
             parts.push(std::mem::take(&mut cur));
@@ -941,18 +944,28 @@ impl Store {
                 "md #{id} has {total} part(s); ask for 1 to {total}"
             )));
         };
-        let mut read = f.parts_read.clone();
+        // The parts as split now: a file archived by an older version may
+        // have been split otherwise (#349), and `md_done` counts the parts
+        // recorded, so the count follows the split.
+        let mut read: Vec<i64> = f
+            .parts_read
+            .iter()
+            .copied()
+            .filter(|k| *k <= total)
+            .collect();
         if !read.contains(&part) {
             read.push(part);
             read.sort_unstable();
+        }
+        if read != f.parts_read || total != f.parts {
             let list = read
                 .iter()
                 .map(i64::to_string)
                 .collect::<Vec<_>>()
                 .join(",");
             self.connection().execute(
-                "UPDATE md_files SET parts_read = ?1 WHERE id = ?2",
-                params![list, id],
+                "UPDATE md_files SET parts = ?1, parts_read = ?2 WHERE id = ?3",
+                params![total, list, id],
             )?;
         }
         let under = if p.under.is_empty() {

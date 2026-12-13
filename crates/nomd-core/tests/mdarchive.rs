@@ -127,6 +127,91 @@ fn a_hard_cut_keeps_a_multibyte_space_and_character_whole() {
     assert!(last.text.chars().count() <= 1500 * 4);
 }
 
+/// #349: a heading goes with the block after it even when the two pass
+/// the size together; no part is headings alone.
+#[test]
+fn a_heading_is_never_alone_in_a_part() {
+    // A code block that fits a part alone but not with the heading.
+    let code = format!("```\n{}\n```\n", "x".repeat(5986));
+    assert_eq!(code.chars().count(), 5995);
+    let log = format!("## Log\n\n{code}");
+    let parts = split_parts(&log, PART_CHARS);
+    assert_eq!(parts.len(), 1, "{:?}", parts[0].text);
+
+    // The opening of the skim: a title, then a long paragraph cut in
+    // pieces that fill up to the size.
+    let sentence = |n: usize| {
+        format!(
+            "Sentence {n:03} of the notes, padded to a hundred characters{}. ",
+            "-".repeat(41)
+        )
+    };
+    assert_eq!(sentence(1).chars().count(), 100);
+    let para: String = (1..=40).map(sentence).collect();
+    let notes = format!("# Notas do projeto\n\n{}\n", para.trim_end());
+    let opening = &split_parts(&notes, 1500)[0];
+    assert!(
+        opening
+            .text
+            .starts_with("# Notas do projeto\n\nSentence 001"),
+        "{:?}",
+        opening.text
+    );
+
+    // Headings in a row, after a full part and before oversized pieces.
+    let full = "Short words here. ".repeat(80);
+    let text = format!(
+        "{}\n\n# One\n\n## Two\n\n### Three\n\n{}\n\n## Four\n\n{code}\n## Five\n",
+        full.trim_end(),
+        para.trim_end()
+    );
+    for max in [300, 1500, PART_CHARS] {
+        for doc in [&log, &notes, &text] {
+            let parts = split_parts(doc, max);
+            let joined: String = parts.iter().map(|p| p.text.as_str()).collect();
+            assert_eq!(&joined, doc, "{max}");
+            for p in &parts[..parts.len() - 1] {
+                assert!(
+                    p.text
+                        .lines()
+                        .any(|l| !l.trim().is_empty() && !l.starts_with('#')),
+                    "{max}: headings alone: {:?}",
+                    p.text
+                );
+            }
+        }
+    }
+}
+
+/// #349: a file archived when the split gave more parts is read with the
+/// parts as split now, and closes once they are read.
+#[test]
+fn the_part_count_follows_the_split_when_a_part_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    let text = format!("## Log\n\n```\n{}\n```\n", "x".repeat(5986));
+    write(root, "log.md", &text);
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let archive = root.join(".git").join("nomd").join("archive");
+    let found = mdarchive::scan(&s, root, &[]).unwrap();
+    let f = mdarchive::archive(&mut s, root, &archive, &found).unwrap()[0].clone();
+    assert_eq!(f.parts, 1);
+    // As an older version recorded it: the heading alone in part 1.
+    s.connection()
+        .execute(
+            "UPDATE md_files SET parts = 2, parts_read = '2' WHERE id = ?1",
+            [f.id],
+        )
+        .unwrap();
+    let first = s.md_part(&archive, f.id, 1).unwrap();
+    assert!(first.contains("part 1 of 1"), "{first}");
+    assert!(first.contains("every part read"), "{first}");
+    let now = s.md_file(f.id).unwrap();
+    assert_eq!((now.parts, now.parts_read), (1, vec![1]));
+    s.md_done(f.id, "the log, into a note", false).unwrap();
+}
+
 fn git(dir: &Path, args: &[&str]) {
     let ok = Command::new("git")
         .args(args)
