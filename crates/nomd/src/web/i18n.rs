@@ -179,13 +179,19 @@ pub fn pt(en: &str) -> Option<&'static str> {
         }
         "Include inactive rules" => "Incluir regras inativas",
         "Every session (always)" => "Toda sessão (sempre)",
-        "Project and global (found by text)" => "Projeto e globais (achadas pelo texto)",
+        "Project and global (found by text or by their triggers)" => {
+            "Projeto e globais (achadas pelo texto ou pelos gatilhos)"
+        }
         "By path (glob)" => "Por caminho (glob)",
         "No rules." => "Nenhuma regra.",
         "always" => "sempre",
         "inactive" => "inativa",
         "on {}" => "no branch {}",
         "updated {}" => "atualizada em {}",
+        "Comes with these words in a message: {}" => "Vem com estas palavras numa mensagem: {}",
+        "Comes before these shell commands run: {}" => {
+            "Vem antes de rodarem estes comandos de shell: {}"
+        }
 
         // Handoff and sessions.
         "What each session did and the next step, newest first: what HANDOFF.md used to hold." => {
@@ -534,7 +540,7 @@ mod tests {
             "duplicates",
             "duplicated by",
             "Every session (always)",
-            "Project and global (found by text)",
+            "Project and global (found by text or by their triggers)",
             "By path (glob)",
             "Started",
             "Ended",

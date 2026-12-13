@@ -4,7 +4,7 @@
 //! | Page | Stands for | Content |
 //! |---|---|---|
 //! | `/` (Start) | what was read at start | the usage guide built into the binary, brief, `always` rules, pending handoffs, open sessions, items in progress with body, items blocked from outside, the to-do list and how many wait on another item |
-//! | `/rules` | AGENTS.md / CLAUDE.md | rules grouped: always, `project`/`global`, by path; inactive ones marked |
+//! | `/rules` | AGENTS.md / CLAUDE.md | rules grouped: always, `project`/`global`, by path; each with what brings it (the words of a message and the commands of its triggers, #408); inactive ones marked |
 //! | `/handoff` | HANDOFF.md | pending handoffs (automatic ones marked), open sessions with their draft, taken-over ones; filter by branch |
 //! | `/items` | the rest | every item, filtered |
 //! | `/todo` | TODO.md | the `todo` view (open items only), then the items in progress (#233), then what waits on another item (an open blocker or child) with what holds it (#120), and what waits on something outside (status blocked) with its reason (#199) |
@@ -60,8 +60,8 @@ use nomd_core::context::GUIDE;
 use nomd_core::metrics::Injection;
 use nomd_core::topics::Topic;
 use nomd_core::{
-    Error, Event, Item, ItemFilter, Kind, LinkKind, RefKind, Rule, Session, Status, Store, images,
-    render,
+    Error, Event, Item, ItemFilter, Kind, LinkKind, RefKind, Rule, RuleTrigger, Session, Status,
+    Store, images, render,
 };
 
 mod docs;
@@ -587,7 +587,8 @@ fn rules(store: &Store, q: &Query) -> Res {
         t("Include inactive rules"),
         t("Apply")
     );
-    // 0: always; 1: project and global, found by text; 2: by path.
+    // 0: always; 1: project and global, found by text or by their
+    // triggers (#202, each card lists them); 2: by path.
     let group = |r: &Rule| match (r.always, r.scope.as_str()) {
         (true, _) => 0,
         (false, "project" | "global") => 1,
@@ -595,7 +596,7 @@ fn rules(store: &Store, q: &Query) -> Res {
     };
     let titles = [
         "Every session (always)",
-        "Project and global (found by text)",
+        "Project and global (found by text or by their triggers)",
         "By path (glob)",
     ];
     for (g, title) in titles.into_iter().enumerate() {
@@ -1955,12 +1956,50 @@ fn rule_card(r: &Rule) -> String {
     let inactive = if r.active { "" } else { " inactive" };
     format!(
         "<article class=\"card rule{inactive}\"><header><strong>R{}</strong> {} \
-         <span class=\"muted\">{}</span></header><div class=\"body\">{}</div></article>",
+         <span class=\"muted\">{}</span></header><div class=\"body\">{}</div>{}</article>",
         r.id,
         flags.join(" "),
         tf("updated {}", &[&esc(&render::time(&r.updated_at))]),
-        text(&r.text)
+        text(&r.text),
+        rule_triggers(&r.triggers)
     )
+}
+
+/// What brings a rule besides its scope (#202, #408), as `nomd rule ls`
+/// lists it under "comes with": the words of the owner's message, quoted,
+/// and the patterns of the commands, as code. One line each; nothing for
+/// a rule without triggers.
+fn rule_triggers(triggers: &[RuleTrigger]) -> String {
+    let mut words = Vec::new();
+    let mut commands = Vec::new();
+    for tr in triggers {
+        match tr {
+            RuleTrigger::Words(w) => words.push(format!("\"{}\"", esc(w))),
+            RuleTrigger::Command(p) => commands.push(format!("<code>{}</code>", esc(p))),
+        }
+    }
+    let mut out = String::new();
+    if !words.is_empty() {
+        let _ = write!(
+            out,
+            "<div class=\"note\">{}</div>",
+            tf(
+                "Comes with these words in a message: {}",
+                &[&words.join(", ")]
+            )
+        );
+    }
+    if !commands.is_empty() {
+        let _ = write!(
+            out,
+            "<div class=\"note\">{}</div>",
+            tf(
+                "Comes before these shell commands run: {}",
+                &[&commands.join(", ")]
+            )
+        );
+    }
+    out
 }
 
 fn session_card(s: &Session) -> String {
@@ -2724,6 +2763,16 @@ mod tests {
         s.link(blocked, LinkKind::Blocks, 1).unwrap();
         s.create_rule("project", "Inactive one", false).unwrap();
         s.set_rule_active(3, false).unwrap();
+        s.create_rule_with(
+            "project",
+            "Tag only from main",
+            false,
+            &[
+                RuleTrigger::Words("release".into()),
+                RuleTrigger::Command("git tag*".into()),
+            ],
+        )
+        .unwrap();
         s.start_session(Some("ext-2")).unwrap();
         s.set_context_via(Some("SessionStart startup".into()));
         s.context_start(2500, &nomd_core::context::DEFAULT_COUNTER)
@@ -2844,6 +2893,71 @@ mod tests {
         assert!(p.body.contains("Every session (always)"));
         assert!(p.body.contains("By path (glob)"));
         assert!(p.body.contains("src/**"));
+        assert!(!p.body.contains("Comes with"), "no rule has triggers");
+    }
+
+    /// A rule's card says what brings it, as `nomd rule ls` does (#408):
+    /// the words of a message and the commands, escaped.
+    #[test]
+    fn rules_show_their_triggers() {
+        let mut s = store();
+        let id = s
+            .create_rule_with(
+                "project",
+                "Tag releases only from main",
+                false,
+                &[
+                    RuleTrigger::Words("release".into()),
+                    RuleTrigger::Words("nova <versão>".into()),
+                    RuleTrigger::Command("git tag*".into()),
+                    RuleTrigger::Command("gh release* && <x>".into()),
+                ],
+            )
+            .unwrap();
+        let p = get(&s, "/rules");
+        let card = p
+            .body
+            .split(&format!("<strong>R{id}</strong>"))
+            .nth(1)
+            .unwrap()
+            .split("</article>")
+            .next()
+            .unwrap();
+        assert!(
+            card.contains(
+                "Comes with these words in a message: \"release\", \"nova &lt;versão&gt;\""
+            ),
+            "{card}"
+        );
+        assert!(
+            card.contains(
+                "Comes before these shell commands run: <code>git tag*</code>, \
+                 <code>gh release* &amp;&amp; &lt;x&gt;</code>"
+            ),
+            "{card}"
+        );
+        assert!(
+            p.body
+                .contains("Project and global (found by text or by their triggers)")
+        );
+        // The other cards say nothing of triggers, and the Start page's
+        // always-on rules use the same card.
+        assert_eq!(p.body.matches("Comes with").count(), 1);
+        s.set_rule_triggers(1, &[RuleTrigger::Command("cargo publish*".into())])
+            .unwrap();
+        let p = get(&s, "/");
+        assert!(
+            p.body
+                .contains("Comes before these shell commands run: <code>cargo publish*</code>")
+        );
+        let p = get(&s, "/pt/rules");
+        assert!(p.body.contains(
+            "Vem com estas palavras numa mensagem: \"release\", \"nova &lt;versão&gt;\""
+        ));
+        assert!(
+            p.body
+                .contains("Projeto e globais (achadas pelo texto ou pelos gatilhos)")
+        );
     }
 
     #[test]
