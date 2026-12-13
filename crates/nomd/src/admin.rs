@@ -449,6 +449,15 @@ pub fn stats(store: &Store, limit: usize, baseline: &[PathBuf]) -> Result<()> {
             noise,
             pct(noise),
         );
+        // The judge's failures count apart from what it filtered (#291).
+        let failed = sum(|s| s.prompts_judge_failed);
+        if failed > 0 {
+            println!(
+                "relevance judge: failed on {failed} of {} message(s) with context; what it was \
+                 to decide on went in unfiltered (signal judge_failed)",
+                sum(|s| s.prompts_with_context),
+            );
+        }
         // Subagents get no context: their share stays apart (#150).
         let subagents = sum(|s| s.subagents);
         if subagents > 0 {

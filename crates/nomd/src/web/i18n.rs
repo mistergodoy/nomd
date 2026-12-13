@@ -250,6 +250,9 @@ pub fn pt(en: &str) -> Option<&'static str> {
              Stop e das compactações"
         }
         "; {} to subagents" => "; {} para subagentes",
+        "; the relevance judge failed on {} of the messages" => {
+            "; o juiz de relevância falhou em {} das mensagens"
+        }
         "Items given" => "Itens entregues",
         "{}: {} hit, {} read, {} noise" => "{}: {} acerto(s), {} lido(s), {} ruído",
         "Missed" => "Faltas",
@@ -283,6 +286,7 @@ pub fn pt(en: &str) -> Option<&'static str> {
         "MCP server instructions" => "instruções do servidor MCP",
         "claim with nothing related" => "claim sem nada relacionado",
         "notice of a start that did not come" => "aviso de início que não chegou",
+        "notice that the relevance judge failed" => "aviso de falha do juiz de relevância",
         "text" => "texto",
         "Nothing was injected." => "Nada foi injetado.",
         "When" => "Quando",

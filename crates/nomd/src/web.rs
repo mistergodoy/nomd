@@ -1462,6 +1462,13 @@ fn session(store: &Store, id: i64) -> Res {
             if st.subagent_tokens > 0 {
                 line.push_str(&tf("; {} to subagents", &[&st.subagent_tokens]));
             }
+            // What the judge was to filter went in unfiltered (#291).
+            if st.prompts_judge_failed > 0 {
+                line.push_str(&tf(
+                    "; the relevance judge failed on {} of the messages",
+                    &[&st.prompts_judge_failed],
+                ));
+            }
             line
         },
         t("Items given"),
@@ -1704,6 +1711,7 @@ fn piece_label(piece: &str) -> &'static str {
         "instructions" => t("MCP server instructions"),
         "claim" => t("claim with nothing related"),
         "missed start" => t("notice of a start that did not come"),
+        nomd_core::context::JUDGE_FAILED_PIECE => t("notice that the relevance judge failed"),
         _ => t("text"),
     }
 }

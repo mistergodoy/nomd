@@ -941,7 +941,10 @@ fn a_failing_judge_leaves_the_mechanical_selection() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(signals, "text", "not judged: no `judged` signal");
+    assert_eq!(
+        signals, "text,judge_failed",
+        "not judged, and the failure says so (#291)"
+    );
 
     // Nothing weak: the judge is not called.
     let quiet = FakeJudge::new(&[], false);

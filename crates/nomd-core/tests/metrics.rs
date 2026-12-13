@@ -1,4 +1,7 @@
-use nomd_core::context::{DEFAULT_COUNTER, PROMPT_BUDGET, START_BUDGET, Signal};
+use nomd_core::context::{
+    DEFAULT_COUNTER, JUDGE_FAILED_PIECE, PROMPT_BUDGET, RelevanceAsk, RelevanceJudge, START_BUDGET,
+    Signal,
+};
 use nomd_core::metrics::Outcome;
 use nomd_core::{Actor, ItemPatch, Kind, NewItem, Status, Store};
 
@@ -214,4 +217,82 @@ fn the_total_is_the_sum_of_the_history_lines() {
     let listed = s.session_stats(10).unwrap();
     let row = listed.iter().find(|r| r.session_id == sid).unwrap();
     assert_eq!(row.tokens(), sum);
+}
+
+/// A relevance judge that fails, as a revoked key or a dead network make
+/// it fail.
+struct Failing;
+
+impl RelevanceJudge for Failing {
+    fn relevant(&self, _: &RelevanceAsk<'_>) -> Result<Vec<String>, String> {
+        Err("no answer".into())
+    }
+}
+
+/// #291: the messages the relevance judge failed on count apart, and the
+/// entries it let through unfiltered count under `judge_failed`, apart
+/// from the ones no judge was asked about.
+#[test]
+fn the_messages_the_judge_failed_on_count_apart() {
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let new = |s: &mut Store, t: &str| s.create_item(NewItem::new(Kind::Note, t)).unwrap();
+    new(&mut s, "Sessões compartilhadas entre worktrees");
+    new(&mut s, "Parser de configuração");
+    let cited = new(&mut s, "Backups antes de cada migração");
+    let sid = s.start_session(Some("claude-1")).unwrap();
+    // Each message in its own second, as the metrics tell them apart.
+    let at = |s: &Store, hour: u32| {
+        s.connection()
+            .execute(
+                "UPDATE injections SET at = ?1 WHERE at NOT LIKE '2000-%'",
+                [format!("2000-01-01T{hour:02}:00:00Z")],
+            )
+            .unwrap();
+    };
+
+    // The first failure: its entries marked, and the hook's notice.
+    let ctx = s
+        .context_prompt_with(
+            "sessões em worktrees",
+            &[],
+            PROMPT_BUDGET,
+            &DEFAULT_COUNTER,
+            Some(&Failing),
+        )
+        .unwrap();
+    assert!(ctx.judge_error.is_some());
+    s.record_text(
+        "prompt",
+        JUDGE_FAILED_PIECE,
+        None,
+        "nomd: the relevance judge failed",
+        &DEFAULT_COUNTER,
+    )
+    .unwrap();
+    at(&s, 10);
+    // A message with nothing weak: no judge asked.
+    s.context_prompt(&format!("#{cited}"), &[], PROMPT_BUDGET, &DEFAULT_COUNTER)
+        .unwrap();
+    at(&s, 11);
+    // A later failure: no notice, its entries marked.
+    let ctx = s
+        .context_prompt_with(
+            "parser de configuração",
+            &[],
+            PROMPT_BUDGET,
+            &DEFAULT_COUNTER,
+            Some(&Failing),
+        )
+        .unwrap();
+    assert!(ctx.judge_error.is_some());
+    at(&s, 12);
+
+    let st = s.session_stat(sid).unwrap().unwrap();
+    assert_eq!(st.prompts_with_context, 3, "{st:?}");
+    assert_eq!(st.prompts_judge_failed, 2, "{st:?}");
+    let given = |signal: Signal| st.by_signal.get(&Some(signal)).map_or(0, |o| o.given);
+    assert_eq!(given(Signal::JudgeFailed), 2, "{st:?}");
+    assert_eq!(given(Signal::Text), 2, "{st:?}");
+    assert_eq!(given(Signal::Cited), 1, "{st:?}");
+    assert_eq!(given(Signal::Judged), 0, "{st:?}");
 }

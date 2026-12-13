@@ -114,8 +114,11 @@
 //! goes in with the `judged` signal too, so the metrics split the judge's
 //! hits and noise from entries that went in without one. A `#N` or a path
 //! the user wrote is never judged. If the judge fails, the mechanical
-//! selection stands (`Context::judge_error`). The binary picks the judge
-//! (`relevance.rs` in the `nomd` crate).
+//! selection stands (`Context::judge_error`), and the weak entries it was
+//! to decide on go in with the `judge_failed` signal: the metrics tell
+//! them from entries no judge was asked about (#291). The binary picks the
+//! judge (`relevance.rs` in the `nomd` crate), and the message hook tells
+//! the conversation once that it failed ([`JUDGE_FAILED_PIECE`]).
 //!
 //! Rules per prompt: `always` rules not yet given, path-scoped rules whose
 //! glob matches a path in the prompt (8) or in the diff (4), and
@@ -403,9 +406,16 @@ pub struct Context {
     pub judged: Vec<String>,
     /// Those the judge left out.
     pub dropped: Vec<String>,
-    /// The judge failed: the mechanical selection stood.
+    /// The judge failed: the mechanical selection stood, and the entries
+    /// it was to decide on carry [`Signal::JudgeFailed`].
     pub judge_error: Option<String>,
 }
+
+/// The piece the message hook records when it tells the conversation that
+/// the relevance judge failed (#291): once per context epoch, with the
+/// reason. The metrics count the messages it failed on by it and by
+/// [`Signal::JudgeFailed`].
+pub const JUDGE_FAILED_PIECE: &str = "judge failed";
 
 /// An entry the relevance judge decides on: `key` is `#12` for an item,
 /// `R3` for a rule.
@@ -492,13 +502,15 @@ pub enum Signal {
     /// pattern in the command the agent is about to run.
     Trigger,
     /// The relevance judge kept it (with the weak signals that brought it).
-    /// Entries with only weak signals and no `judged` went in without a
-    /// judge, or because it failed.
     Judged,
+    /// The relevance judge was to decide on it and failed: it went in on
+    /// its weak signals alone, unfiltered (#291). Entries with only weak
+    /// signals and neither this nor `judged` went in with no judge asked.
+    JudgeFailed,
 }
 
 impl Signal {
-    pub const ALL: [Signal; 11] = [
+    pub const ALL: [Signal; 12] = [
         Signal::Cited,
         Signal::PathInPrompt,
         Signal::PathChanged,
@@ -510,6 +522,7 @@ impl Signal {
         Signal::InProgress,
         Signal::Trigger,
         Signal::Judged,
+        Signal::JudgeFailed,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -525,6 +538,7 @@ impl Signal {
             Signal::InProgress => "in_progress",
             Signal::Trigger => "trigger",
             Signal::Judged => "judged",
+            Signal::JudgeFailed => "judge_failed",
         }
     }
 
@@ -2184,7 +2198,19 @@ impl Store {
                             }
                         }
                     }
-                    Err(e) => judge_error = Some(e),
+                    // The mechanical selection stands; what the judge was
+                    // to decide on says so (#291), those past the cap
+                    // included: a judge that answered would have left them
+                    // out.
+                    Err(e) => {
+                        for (id, _) in weak_items {
+                            why.entry(id).or_default().insert(Signal::JudgeFailed);
+                        }
+                        for (id, _) in weak_rules {
+                            rule_why.entry(id).or_default().insert(Signal::JudgeFailed);
+                        }
+                        judge_error = Some(e);
+                    }
                 }
                 judged = candidates.into_iter().map(|c| c.key).collect();
             }

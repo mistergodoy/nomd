@@ -122,9 +122,11 @@ By default the judge is TypeSafe AI's Jev (`TYPESAFE_API_KEY`, see
 question per entry, kept from a probability of 0.6, about half a second a
 message (see [Numbers so far](#numbers-so-far)); `NOMD_RELEVANCE=claude`
 uses Haiku through the Claude Code CLI (3 to 6 seconds), and `off` keeps the
-mechanical selection. If the judge fails or times out, nothing is left out.
-The message, the handoff and the start of each candidate go to that
-provider.
+mechanical selection. If the judge fails or times out, nothing is left out,
+and the agent is told so once per conversation, with the reason, to pass it
+on to you; the entries that went in unfiltered are marked `judge_failed`,
+and `nomd stats` counts the messages it failed on. The message, the handoff
+and the start of each candidate go to that provider.
 
 `nomd context --prompt "<message>"` prints what a message would inject,
 without recording anything; `--judge compare` shows what Jev and Haiku each

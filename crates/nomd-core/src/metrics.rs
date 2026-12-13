@@ -20,6 +20,15 @@
 //! that first brought it (`None`: recorded before signals were), so one
 //! item with two signals counts under both.
 //!
+//! The relevance judge (#291): the entries it kept carry `judged`, those
+//! it was to decide on when it failed carry `judge_failed`, so the two
+//! count apart from the weak entries no judge was asked about. The
+//! messages it failed on are counted too (`prompts_judge_failed`): those
+//! with an entry marked so, or with the hook's notice of the failure
+//! ([`JUDGE_FAILED_PIECE`]). A message whose judge answered and left
+//! everything out records nothing, so the messages it ran on cannot be
+//! counted.
+//!
 //! Subagents (#150): the context goes to the session's main conversation,
 //! so the measures are its own. A change any conversation of the session
 //! made counts for a hit (the main one may hand the work to a subagent);
@@ -35,7 +44,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::context::Signal;
+use crate::context::{JUDGE_FAILED_PIECE, Signal};
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::{Result, Store};
@@ -62,6 +71,9 @@ pub struct SessionStats {
     /// Tokens of the Stop hook's requests and of compactions.
     pub other_tokens: i64,
     pub prompts_with_context: i64,
+    /// Of those, the messages the relevance judge failed on: their weak
+    /// entries went in unfiltered (#291).
+    pub prompts_judge_failed: i64,
     pub rules: i64,
     /// Distinct items injected.
     pub injected: i64,
@@ -244,7 +256,8 @@ fn stats_of(
     };
     // Tokens and counts by origin.
     let mut stmt = conn.prepare(
-        "SELECT origin, target_type, target_id, tokens, at, signals, title_only, agent, text
+        "SELECT origin, target_type, target_id, tokens, at, signals, title_only, agent, text,
+                piece
            FROM injections WHERE session_id = ?1 ORDER BY id",
     )?;
     let all = stmt
@@ -258,6 +271,7 @@ fn stats_of(
                     r.get::<_, String>(4)?,
                     r.get::<_, Option<String>>(5)?,
                     r.get::<_, bool>(6)?,
+                    r.get::<_, Option<String>>(9)?,
                 ),
                 r.get::<_, Option<String>>(7)?,
             ))
@@ -285,12 +299,20 @@ fn stats_of(
     // First time each item came as a title line only.
     let mut listed: BTreeMap<i64, String> = BTreeMap::new();
     let mut prompt_times: BTreeSet<String> = BTreeSet::new();
-    for (origin, kind, id, tokens, at, signals, title_only) in rows {
+    let mut failed_times: BTreeSet<String> = BTreeSet::new();
+    for (origin, kind, id, tokens, at, signals, title_only, piece) in rows {
         match origin.as_str() {
             "start" => s.start_tokens += tokens,
             "prompt" => {
                 s.prompt_tokens += tokens;
                 prompt_times.insert(at.clone());
+                let failed = piece.as_deref() == Some(JUDGE_FAILED_PIECE)
+                    || signals
+                        .as_deref()
+                        .is_some_and(|l| l.split(',').any(|x| x == Signal::JudgeFailed.as_str()));
+                if failed {
+                    failed_times.insert(at.clone());
+                }
             }
             "pulled" => s.pulled_tokens += tokens,
             _ => s.other_tokens += tokens,
@@ -325,6 +347,7 @@ fn stats_of(
         }
     }
     s.prompts_with_context = prompt_times.len() as i64;
+    s.prompts_judge_failed = failed_times.len() as i64;
 
     // Items the session changed, and created. The last change by any
     // conversation decides a hit (any change since the delivery, #248); the

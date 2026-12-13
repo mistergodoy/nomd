@@ -1132,6 +1132,162 @@ fn a_message_says_when_the_start_never_came() {
     assert!(!prompt("fine", "hello").contains(missed));
 }
 
+/// A Jev on a local port that answers every request with 503, as a
+/// TypeSafe that is down does.
+fn jev_down() -> String {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1/systemone", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = v.trim().parse().unwrap();
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut req = vec![0; length];
+            let _ = reader.read_exact(&mut req);
+            let body = "down for maintenance";
+            let _ = write!(
+                stream,
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    url
+}
+
+/// #291: the relevance judge fails (here Jev answers 503). The mechanical
+/// selection goes in, and the message says so once per context epoch,
+/// after its context, with the reason; every failure goes to stderr and
+/// marks the entries it let through, and `nomd stats` counts it.
+#[test]
+fn a_failing_relevance_judge_is_said_once_and_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    ok(d, &db, &["init"]);
+    ok(
+        d,
+        &db,
+        &[
+            "add",
+            "Sessões compartilhadas entre worktrees",
+            "--kind",
+            "note",
+        ],
+    );
+    ok(d, &db, &["add", "Parser de configuração", "--kind", "note"]);
+    let cwd = d.to_str().unwrap();
+    let url = jev_down();
+    let run = |event: &str, input: Value| -> (String, String) {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_nomd"));
+        // The fake Jev is local: no proxy in the way (#393), and the
+        // user's own ~/.claude settings stay out.
+        for proxy in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            cmd.env_remove(proxy);
+        }
+        let mut child = cmd
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env("NOMD_SUMMARY", "off")
+            .env("NOMD_KIND_JUDGE", "off")
+            .env("NOMD_RELEVANCE", "jev")
+            .env("NOMD_RELEVANCE_URL", &url)
+            .env("TYPESAFE_API_KEY", "test-key")
+            .env("NOMD_DB", &db)
+            .env("USERPROFILE", cwd)
+            .env("HOME", cwd)
+            .args(["hook", event])
+            .current_dir(d)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "hook {event}: {err}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        (context(&v).to_owned(), err)
+    };
+    let prompt = |text: &str| {
+        run(
+            "prompt",
+            json!({"session_id": "cc-1", "cwd": cwd, "prompt": text}),
+        )
+    };
+    let signals = |title: &str| -> String {
+        let s = Store::open(&db, Actor::default()).unwrap();
+        s.connection()
+            .query_row(
+                "SELECT j.signals FROM injections j JOIN items i ON i.id = j.target_id
+                  WHERE j.target_type = 'item' AND i.title = ?1",
+                [title],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    let notice = "the relevance judge failed on this message";
+    run(
+        "session-start",
+        json!({"session_id": "cc-1", "cwd": cwd, "source": "startup"}),
+    );
+
+    let (_, last) = recorded_since(&db, 0);
+    let (first, err) = prompt("sessões em worktrees");
+    assert!(first.contains("Sessões compartilhadas"), "{first}");
+    let tail = first.lines().last().unwrap();
+    assert!(tail.starts_with(&format!("nomd: {notice}")), "{first}");
+    assert!(
+        tail.contains("Jev answered 503: down for maintenance"),
+        "{first}"
+    );
+    assert!(tail.contains("NOMD_RELEVANCE=off"), "{first}");
+    assert!(err.contains("relevance judge failed"), "{err}");
+    let (recorded, _) = recorded_since(&db, last);
+    assert_eq!(recorded, first, "recorded as sent (#103)");
+    assert_eq!(
+        signals("Sessões compartilhadas entre worktrees"),
+        "text,judge_failed"
+    );
+
+    // It fails again: said once, still marked and on stderr.
+    let (second, err) = prompt("parser de configuração");
+    assert!(second.contains("Parser de configuração"), "{second}");
+    assert!(!second.contains(notice), "once: {second}");
+    assert!(err.contains("relevance judge failed"), "{err}");
+    assert_eq!(signals("Parser de configuração"), "text,judge_failed");
+
+    let stats = ok(d, &db, &["stats"]);
+    assert!(stats.contains("relevance judge: failed on "), "{stats}");
+    assert!(stats.contains("judge_failed"), "{stats}");
+}
+
 /// #165: a database migrated by a newer nomd. The message hook warns and
 /// lets the message through instead of blocking the conversation; the
 /// start says the same; the others stay quiet.

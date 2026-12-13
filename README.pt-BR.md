@@ -128,8 +128,10 @@ ou não por entrada, aceitas a partir da probabilidade 0,6, cerca de meio
 segundo por mensagem (veja [Números até agora](#números-até-agora));
 `NOMD_RELEVANCE=claude` usa o Haiku pela CLI do Claude Code (3 a 6 segundos),
 e `off` mantém a seleção mecânica. Se o juiz falha ou estoura o tempo, nada
-fica de fora. A mensagem, o handoff e o começo de cada candidata vão para
-esse provedor.
+fica de fora, e o agente é avisado uma vez por conversa, com o motivo, para
+repassar a você; as entradas que entraram sem filtro ficam marcadas
+`judge_failed`, e o `nomd stats` conta as mensagens em que ele falhou. A
+mensagem, o handoff e o começo de cada candidata vão para esse provedor.
 
 `nomd context --prompt "<mensagem>"` mostra o que uma mensagem injetaria, sem
 gravar nada; `--judge compare` mostra o que o Jev e o Haiku aceitam cada um, e

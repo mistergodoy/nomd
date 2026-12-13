@@ -12,7 +12,11 @@
 //!   [`automatic`]) gets nothing and does not become the session's last
 //!   request (#147). When the start never reached the conversation (the
 //!   SessionStart hook failed or timed out), it says so once and sends
-//!   the agent to `todo` ([`missed_start`], #257).
+//!   the agent to `todo` ([`missed_start`], #257). When the relevance
+//!   judge fails, the mechanical selection goes, and the conversation is
+//!   told once, after the context, with the reason ([`judge_failed`],
+//!   #291); every failure also goes to stderr and marks the entries it
+//!   let through (`judge_failed` in `injections.signals`).
 //! - `stop`: if the session wrote to the database or committed (HEAD
 //!   moved) after its last handoff, asks the agent for `record_session`
 //!   before stopping. Claude Code has no hook before `/clear` in which the
@@ -92,7 +96,8 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail};
 use clap::ValueEnum;
 use nomd_core::context::{
-    COMMAND_BUDGET, DEFAULT_COUNTER, PROMPT_BUDGET, START_BUDGET, START_CHARS, utf16_len,
+    COMMAND_BUDGET, DEFAULT_COUNTER, JUDGE_FAILED_PIECE, PROMPT_BUDGET, START_BUDGET, START_CHARS,
+    utf16_len,
 };
 use nomd_core::draft::Activity;
 use nomd_core::verify::{Severity, VerifyOptions};
@@ -459,7 +464,23 @@ fn handle(event: Event, db: Option<PathBuf>) -> Result<Option<String>> {
                 &DEFAULT_COUNTER,
                 judge.as_deref(),
             )?;
-            let text = format!("{}{}", missed.unwrap_or_default(), ctx.text);
+            let mut text = format!("{}{}", missed.unwrap_or_default(), ctx.text);
+            // The judge failed: the conversation is told once, and the
+            // failure is recorded (#291).
+            if let Some(e) = &ctx.judge_error {
+                eprintln!("nomd: the relevance judge failed, nothing was left out: {e}");
+                if !store.text_given(JUDGE_FAILED_PIECE)? {
+                    let line = judge_failed(e);
+                    store.record_text(
+                        "prompt",
+                        JUDGE_FAILED_PIECE,
+                        None,
+                        &line,
+                        &DEFAULT_COUNTER,
+                    )?;
+                    text.push_str(&line);
+                }
+            }
             Ok(context_output(event, &text))
         }
         Event::Stop => {
@@ -589,6 +610,27 @@ fn missed_start(store: &Store, cwd: &Path) -> Result<Option<&'static str>> {
         .as_deref()
         .map_or_else(|| cwd.to_owned(), PathBuf::from);
     Ok(start_hook_installed(&root).then_some(MISSED_START))
+}
+
+/// The most characters of the judge's error that go into
+/// [`judge_failed`]'s line: a server's answer can be a whole page.
+const JUDGE_ERROR_CHARS: usize = 300;
+
+/// What the message hook says, after the message's context, the first
+/// time in the conversation's epoch that the relevance judge fails (#291):
+/// that nothing was filtered, why, and that every message waits for it
+/// until it is fixed or turned off. Without it the failure went unseen:
+/// the mechanical selection looked like the judge's. Later failures go to
+/// stderr and mark the entries (`judge_failed`), which `nomd stats`
+/// counts. The reason is masked (#169) and kept to one line.
+fn judge_failed(error: &str) -> String {
+    let reason = nomd_core::draft::cut(&nomd_core::secrets::mask(error), JUDGE_ERROR_CHARS);
+    format!(
+        "nomd: the relevance judge failed on this message ({reason}), so nothing was left out: \
+         what only a text match or a changed file brought went in unfiltered. Tell the user: \
+         until the judge is fixed or turned off (NOMD_RELEVANCE=off), every message waits for \
+         it and gets the unfiltered selection; `nomd stats` counts the messages it failed on.\n"
+    )
 }
 
 /// What a subagent's conversation starts with (#150): where the memory
