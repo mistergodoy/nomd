@@ -268,6 +268,68 @@ fn code_that_gives_a_secret_name_something_is_kept() {
     assert_eq!(last, code);
 }
 
+/// #360: a password with spaces in quotes, or with a parenthesis, is whole:
+/// refused in a body, masked whole in the user's message; and what an
+/// older nomd masked only in part is masked whole by `verify --fix`.
+#[test]
+fn a_password_with_spaces_or_brackets_is_whole() {
+    let a = "[secret: a password or token assigned to a name]";
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let mut new = NewItem::new(Kind::Note, "Login");
+    new.body = Some("log in with password=abc(Xyz)9! today".to_owned());
+    refused(s.create_item(new), "the body");
+
+    s.start_session(Some("cc-1")).unwrap();
+    s.note_activity(&Activity {
+        prompt: Some(r#"connect with password="mesa azul cadeira" please"#),
+        files: &[],
+        head: None,
+        branch: None,
+        transcript: None,
+    })
+    .unwrap();
+    let last: String = s
+        .connection()
+        .query_row("SELECT last_prompt FROM sessions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(last, format!(r#"connect with password="{a}" please"#));
+
+    // Masked by an older nomd up to the first space: the rest stayed.
+    let id = s.create_item(NewItem::new(Kind::Task, "Deploy")).unwrap();
+    let part = format!(r#"connect with password="{a} azul cadeira" please"#);
+    s.connection()
+        .execute("UPDATE sessions SET last_prompt = ?1", [&part])
+        .unwrap();
+    s.connection()
+        .execute(
+            "INSERT INTO events (target_type, target_id, action, field, old_value, new_value)
+             VALUES ('item', ?1, 'update', 'body', NULL, ?2)",
+            rusqlite::params![id.to_string(), part],
+        )
+        .unwrap();
+    s.verify(
+        None,
+        VerifyOptions {
+            full: true,
+            fix: true,
+        },
+    )
+    .unwrap();
+    for sql in [
+        "SELECT count(*) FROM sessions WHERE last_prompt LIKE '%cadeira%'",
+        "SELECT count(*) FROM events WHERE new_value LIKE '%cadeira%'",
+    ] {
+        assert_eq!(count(&s, sql), 0, "{sql}");
+    }
+    assert_eq!(
+        count(
+            &s,
+            &format!("SELECT count(*) FROM sessions WHERE last_prompt = '{last}'")
+        ),
+        1
+    );
+}
+
 #[test]
 fn verify_finds_what_an_older_nomd_stored() {
     let mut s = Store::open_in_memory(Actor::default()).unwrap();
