@@ -24,12 +24,18 @@
 //! references its file by its path from the root of the worktree, however
 //! the command named it ([`source_path`]). A section heading the file repeats
 //! (`## Context` in each ADR) is titled with the level-1 heading it falls
-//! under (`ADR-002: Use FTS5 > Context`).
+//! under (`ADR-002: Use FTS5 > Context`), and so is every section under
+//! the level-1 heading of a file that has only one (an ADR in a file of
+//! its own, as adr-tools writes them: `1. Use SQLite > Status`).
 //!
-//! Importing twice adds nothing new: titles (and rule texts) already in
-//! the database are skipped. Each item there stands for one entry, so a
-//! title the file repeats (a `Testes` subtask under two tasks) is two
-//! items, never one entry skipped as already there because of the other.
+//! Importing twice adds nothing new: an item of the same kind and title
+//! that an import of the same file wrote (one with the file as a
+//! reference) is already there, and so is a rule of the same text; they
+//! are skipped. An item with the title made by hand, or from another
+//! file, is not: the entry comes in with its text (#478). Each item there
+//! stands for one entry, so a title the file repeats (a `Testes` subtask
+//! under two tasks) is two items, never one entry skipped as already
+//! there because of the other.
 //!
 //! A checked item closes after the import writes everything, children
 //! first. Work that waits on another item (a checked task over an
@@ -527,6 +533,12 @@ pub fn parse(class: FileClass, stem: &str, text: &str) -> Vec<Entry> {
             } else {
                 1
             };
+            // A file with one level-1 heading over its sections (an ADR
+            // of adr-tools, one per file: `# 1. Use SQLite`, then Status,
+            // Context and Decision) names every section with it: the
+            // next file repeats the headings, and only its title tells
+            // its sections apart from these (#478).
+            let one_title = levels.iter().filter(|&&l| l == 1).count() == 1;
             // (the level-1 heading it falls under, title, text) of each
             // section with text.
             let mut sections: Vec<(Option<&str>, &str, String)> = Vec::new();
@@ -563,7 +575,9 @@ pub fn parse(class: FileClass, stem: &str, text: &str) -> Vec<Entry> {
             }
             for (under, title, body) in sections {
                 let title = match under {
-                    Some(u) if count[&title.to_lowercase()] > 1 => format!("{u} > {title}"),
+                    Some(u) if one_title || count[&title.to_lowercase()] > 1 => {
+                        format!("{u} > {title}")
+                    }
                     _ => title.to_owned(),
                 };
                 out.push(Entry::Item {
@@ -685,25 +699,32 @@ pub struct LeftOpen {
 }
 
 impl Store {
-    /// The item an entry of `kind` and `title` under `parent` already
-    /// is: one of that kind and title (case aside) that no other entry
-    /// of this import stands for, the one under the same parent first.
-    /// What this import created is in `taken`, so a title the file
-    /// repeats (a `Testes` subtask under two tasks) is not "already
-    /// there" because of the first one (#276).
+    /// The item an entry of `kind` and `title` under `parent`, from
+    /// `source`, already is: one of that kind and title (case aside) that
+    /// an import of `source` wrote, with it as a file reference, and that
+    /// no other entry of this import stands for, the one under the same
+    /// parent first. One made by hand, or from another file, with the
+    /// title is another item (#478): the `## Context` of the second ADR
+    /// is not that of the first. What this import created is in `taken`,
+    /// so a title the file repeats (a `Testes` subtask under two tasks)
+    /// is not "already there" because of the first one (#276).
     fn imported_before(
         &self,
         kind: Kind,
         title: &str,
+        source: &str,
         parent: Option<i64>,
         taken: &HashSet<i64>,
     ) -> Result<Option<i64>> {
         let mut stmt = self.connection().prepare(
-            "SELECT id, parent_id FROM items WHERE kind = ?1 AND lower(title) = lower(?2) \
-             ORDER BY id",
+            "SELECT i.id, i.parent_id FROM items i
+              WHERE i.kind = ?1 AND lower(i.title) = lower(?2)
+                AND EXISTS (SELECT 1 FROM refs r
+                             WHERE r.item_id = i.id AND r.kind = 'file' AND r.value = ?3)
+              ORDER BY i.id",
         )?;
         let found: Vec<(i64, Option<i64>)> = stmt
-            .query_map(rusqlite::params![kind, title], |r| {
+            .query_map(rusqlite::params![kind, title, source.trim()], |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -804,7 +825,9 @@ impl Store {
                     parent,
                 } => {
                     let parent_id = parent.and_then(|p| ids[p]);
-                    if let Some(id) = self.imported_before(*kind, title, parent_id, &taken)? {
+                    if let Some(id) =
+                        self.imported_before(*kind, title, source, parent_id, &taken)?
+                    {
                         taken.insert(id);
                         ids[n] = Some(id);
                         report.skipped += 1;
@@ -1180,12 +1203,92 @@ mod tests {
         assert_eq!((r.items, r.skipped, r.closed), (0, 5, 0), "{r:?}");
         assert_eq!(statuses(&s), [Open, Done, InProgress, Done, Done]);
 
-        // The same title checked in another file is not that file's item.
+        // The same title checked in another file is not that file's item:
+        // it is one of its own, closed (#478).
         let r = s
             .import_entries("BACKLOG.md", &tasks("- [x] Alpha done\n"))
             .unwrap();
-        assert_eq!((r.items, r.skipped, r.closed), (0, 1, 0), "{r:?}");
-        assert_eq!(status(&s, 1), Open);
+        assert_eq!((r.items, r.skipped, r.closed), (1, 0, 1), "{r:?}");
+        assert_eq!((status(&s, 1), status(&s, 6)), (Open, Done));
+    }
+
+    /// An ADR per file, as adr-tools writes them.
+    const ADR_1: &str = "# 1. Use SQLite\n\nDate: 2026-12-01\n\n## Status\n\nAccepted\n\n\
+        ## Context\n\nOne file, no server.\n\n## Decision\n\nSQLite with WAL.\n";
+    const ADR_2: &str = "# 2. Use FTS5\n\nDate: 2026-12-02\n\n## Status\n\nAccepted\n\n\
+        ## Context\n\nOffline relevance matters.\n\n## Decision\n\nFTS5 with triggers.\n";
+
+    /// #478: the one level-1 heading of a file names every section under
+    /// it; a section before it, or in a file with more than one, keeps its
+    /// own heading unless the file repeats it (#276).
+    #[test]
+    fn the_one_title_of_a_file_names_the_sections_under_it() {
+        let titles = |stem: &str, md: &str| -> Vec<String> {
+            parse(FileClass::Sections(Kind::Decision), stem, md)
+                .iter()
+                .map(|e| item(e).0.to_owned())
+                .collect()
+        };
+        assert_eq!(
+            titles("0001-use-sqlite", ADR_1),
+            [
+                "1. Use SQLite",
+                "1. Use SQLite > Status",
+                "1. Use SQLite > Context",
+                "1. Use SQLite > Decision",
+            ]
+        );
+        let md = "Intro.\n\n## Antes\n\nTexto.\n\n# Memory\n\n## Banco\n\nUsa WAL.\n";
+        assert_eq!(titles("MEMORY", md), ["MEMORY", "Antes", "Memory > Banco"]);
+        // Two level-1 headings: only what the file repeats (#276).
+        let e = parse(FileClass::Sections(Kind::Decision), "decisions", ADRS);
+        assert_eq!(item(&e[6]).0, "Alternatives");
+        // One heading, of level 1 only: it is the section.
+        assert_eq!(titles("MEMORY", "# Banco\n\nUsa WAL.\n"), ["Banco"]);
+    }
+
+    /// #478: a section is already there only when an import of the same
+    /// file wrote it. The Status, Context and Decision of the second ADR
+    /// come in with their text, and so does an entry with the title of an
+    /// item made by hand; importing each file again adds nothing.
+    #[test]
+    fn only_an_item_of_the_same_file_is_already_there() {
+        let mut s = Store::open_in_memory(crate::Actor::default()).unwrap();
+        let mut by_hand = NewItem::new(Kind::Decision, "Glossary");
+        by_hand.body = Some("Written by hand.".into());
+        s.create_item(by_hand).unwrap();
+        let glossary = "## Glossary\n\nADR: architecture decision record.\n";
+        let files = [
+            ("doc/adr/0001-use-sqlite.md", "0001-use-sqlite", ADR_1),
+            ("doc/adr/0002-use-fts5.md", "0002-use-fts5", ADR_2),
+            ("doc/adr/glossary.md", "glossary", glossary),
+        ];
+        let import = |s: &mut Store, (source, stem, md): (&str, &str, &str)| {
+            let e = parse(FileClass::Sections(Kind::Decision), stem, md);
+            s.import_entries(source, &e).unwrap()
+        };
+        for (file, want) in files.into_iter().zip([4, 4, 1]) {
+            let r = import(&mut s, file);
+            assert_eq!((r.items, r.skipped), (want, 0), "{}: {r:?}", file.0);
+        }
+        let bodies: Vec<String> = items(&s).into_iter().filter_map(|i| i.2).collect();
+        for text in [
+            "Offline relevance",
+            "FTS5 with triggers",
+            "ADR: architecture",
+            "Written by hand",
+        ] {
+            assert!(
+                bodies.iter().any(|b| b.contains(text)),
+                "{text}: {bodies:?}"
+            );
+        }
+        let before = items(&s).len();
+        for (file, want) in files.into_iter().zip([4, 4, 1]) {
+            let r = import(&mut s, file);
+            assert_eq!((r.items, r.skipped), (0, want), "{}: {r:?}", file.0);
+        }
+        assert_eq!(items(&s).len(), before);
     }
 
     #[test]

@@ -515,9 +515,9 @@ enum Command {
     /// Checkboxes become tasks in any file. Everything gets the `imported`
     /// topic and a reference to its file, by its path from the root of the
     /// repository wherever the command runs; importing again does not
-    /// duplicate (same kind and title, same rule text, a handoff from the
-    /// same file), and closes what the file checks and an earlier import
-    /// left open. In a directory only its own *.md files are read, without
+    /// duplicate (same kind and title from the same file, same rule text, a
+    /// handoff from the same file), and closes what the file checks and an
+    /// earlier import left open. In a directory only its own *.md files are read, without
     /// README, CHANGELOG, LICENSE and CONTRIBUTING. The markdown files are
     /// never changed.
     ImportMd {
