@@ -996,6 +996,9 @@ fn parse_distinct(s: &str) -> Result<(String, String), String> {
 const STACK: usize = 8 * 1024 * 1024;
 
 fn main() -> ExitCode {
+    // Before any process is started: on Windows the summary a hook leaves
+    // running held the hook's stdout and stderr open (#335).
+    nomd_win::std_handles_not_inherited();
     output::exit_code(
         std::thread::Builder::new()
             .stack_size(STACK)

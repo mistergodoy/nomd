@@ -1131,14 +1131,21 @@ fn a_handoff_from_a_terminal_is_not_the_open_sessions() {
 }
 
 /// A stand-in for the `claude` CLI: saves the prompt it reads next to
-/// itself and answers like `claude -p --output-format json`.
-fn fake_claude(dir: &Path) -> std::path::PathBuf {
+/// itself and, `wait` seconds later, answers like `claude -p
+/// --output-format json`. On Windows a `.cmd`, as npm installs it: the
+/// answer comes from a process under `cmd.exe`.
+fn fake_claude(dir: &Path, wait: u32) -> std::path::PathBuf {
     let answer = r#"{"is_error":false,"result":"{\"done\": \"Fixed the parser (from the transcript)\", \"next\": \"Ship it\"}"}"#;
     if cfg!(windows) {
         let p = dir.join("fake-claude.cmd");
+        let pause = if wait > 0 {
+            format!("ping -n {} 127.0.0.1 > nul\r\n", wait + 1)
+        } else {
+            String::new()
+        };
         std::fs::write(
             &p,
-            format!("@echo off\r\nfindstr \"^\" > \"%~dp0prompt.txt\"\r\necho {answer}\r\n"),
+            format!("@echo off\r\nfindstr \"^\" > \"%~dp0prompt.txt\"\r\n{pause}echo {answer}\r\n"),
         )
         .unwrap();
         p
@@ -1146,7 +1153,9 @@ fn fake_claude(dir: &Path) -> std::path::PathBuf {
         let p = dir.join("fake-claude");
         std::fs::write(
             &p,
-            format!("#!/bin/sh\ncat > \"$(dirname \"$0\")/prompt.txt\"\necho '{answer}'\n"),
+            format!(
+                "#!/bin/sh\ncat > \"$(dirname \"$0\")/prompt.txt\"\nsleep {wait}\necho '{answer}'\n"
+            ),
         )
         .unwrap();
         #[cfg(unix)]
@@ -1174,7 +1183,7 @@ fn a_session_that_ends_without_a_handoff_gets_one_from_its_transcript() {
         .join("\n"),
     )
     .unwrap();
-    let fake = fake_claude(d);
+    let fake = fake_claude(d, 0);
     let env = [
         ("NOMD_SUMMARY", "claude"),
         ("NOMD_SUMMARY_CMD", fake.to_str().unwrap()),
@@ -1273,6 +1282,75 @@ fn a_session_that_ends_without_a_handoff_gets_one_from_its_transcript() {
     let ctx = context(&next);
     assert!(ctx.contains("summarized from the transcript"), "{ctx}");
     assert!(ctx.contains("next: Ship it"), "{ctx}");
+}
+
+/// #335: the summary the hook leaves running does not hold the hook's
+/// stdout and stderr. Claude Code reads them to the end: they close when
+/// the hook exits, not when the model answers.
+#[test]
+fn the_summary_left_running_does_not_hold_the_hooks_output() {
+    const MODEL_SECS: u32 = 6;
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    ok(d, &db, &["init"]);
+    let transcript = d.join("transcript.jsonl");
+    std::fs::write(
+        &transcript,
+        r#"{"type":"user","message":{"role":"user","content":"fix the parser"}}"#,
+    )
+    .unwrap();
+    let fake = fake_claude(d, MODEL_SECS);
+    let env = [
+        ("NOMD_SUMMARY", "claude"),
+        ("NOMD_SUMMARY_CMD", fake.to_str().unwrap()),
+    ];
+    let run = |event: &str, prompt: Option<&str>| {
+        let input = json!({
+            "session_id": "cc-slow",
+            "cwd": d.to_str().unwrap(),
+            "transcript_path": transcript.to_str().unwrap(),
+            "prompt": prompt,
+        });
+        let out = nomd_env(d, &db, &["hook", event], &input.to_string(), None, &env);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run("session-start", None);
+    run("prompt", Some("fix the parser"));
+    ok_as(d, &db, &["add", "Parser drops BOM", "-k", "bug"], "cc-slow");
+
+    // `nomd_env` reads stdout and stderr to the end, as Claude Code does.
+    let start = std::time::Instant::now();
+    run("session-end", None);
+    let took = start.elapsed();
+
+    // The summary still ends, and before the directory goes.
+    let store = Store::open(&db, Actor::default()).unwrap();
+    let summarized = || {
+        store
+            .connection()
+            .query_row(
+                "SELECT handoff_source = 'model' FROM sessions WHERE external_id = 'cc-slow'",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap()
+    };
+    for _ in 0..300 {
+        if summarized() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(summarized(), "the model's handoff never came");
+    assert!(
+        took < std::time::Duration::from_secs(u64::from(MODEL_SECS) / 2),
+        "the hook's output closed after {took:?}: it waited for the model"
+    );
 }
 
 /// The text recorded in `injections` after row `after`, in order, and the
@@ -2421,7 +2499,7 @@ fn keys_written_in_the_draft_reach_the_summary_as_written() {
         .join("\n"),
     )
     .unwrap();
-    let fake = fake_claude(d);
+    let fake = fake_claude(d, 0);
     let env = [
         ("NOMD_SUMMARY", "claude"),
         ("NOMD_SUMMARY_CMD", fake.to_str().unwrap()),

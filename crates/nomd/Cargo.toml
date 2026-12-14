@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 nomd-core.workspace = true
+nomd-win.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 rmcp = { version = "3.12.1", default-features = false, features = ["server", "macros", "transport-io"] }

@@ -44,7 +44,10 @@ fn program() -> Option<PathBuf> {
 
 /// Starts the summary of these sessions in the background, if there is a
 /// model to ask. Never fails the caller: a session left unsummarized keeps
-/// its draft handoff.
+/// its draft handoff. On Windows the child would also get the hook's
+/// stdout and stderr, which Claude Code reads to the end, and hold them
+/// until the model answers: `main` makes them not inheritable first
+/// (`nomd_win::std_handles_not_inherited`, #335).
 pub fn spawn(db: &Path, sessions: &[i64]) {
     if sessions.is_empty() || program().is_none() {
         return;

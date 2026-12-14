@@ -679,7 +679,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 Rust 1.89 ou mais novo. `crates/nomd-core` é a biblioteca (esquema,
 migrações, operações, busca, contexto, branches); `crates/nomd` é o binário
-(CLI, servidor MCP, hooks, página web). A documentação de cada módulo explica
+(CLI, servidor MCP, hooks, página web); `crates/nomd-win` guarda as chamadas
+ao Windows que precisam de `unsafe`, que os outros dois proíbem (hoje uma: o
+stdin, o stdout e o stderr do binário não são herdados pelos processos que
+ele inicia). A documentação de cada módulo explica
 como a sua parte funciona: a seleção de contexto em `context.rs`, a reversão
 de branches em `branch.rs`, as checagens em `verify.rs`, os assuntos em
 `topics.rs`, a página em `web.rs` (`cargo doc --open`).

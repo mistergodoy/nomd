@@ -1,0 +1,24 @@
+[package]
+name = "nomd-win"
+description = "The Windows calls of nomd that need `unsafe`, kept apart so nomd and nomd-core forbid it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation"] }
+
+# Not the workspace's lints, which forbid `unsafe` (#335): the same ones,
+# with `unsafe` denied, so only a function that allows it by name can use
+# it, and each block says why it is sound.
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "warn"

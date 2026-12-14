@@ -708,6 +708,7 @@ dependencies = [
  "clap",
  "futures",
  "nomd-core",
+ "nomd-win",
  "rmcp",
  "rusqlite",
  "schemars",
@@ -729,6 +730,13 @@ dependencies = [
  "tempfile",
  "thiserror",
  "unicode-normalization",
+]
+
+[[package]]
+name = "nomd-win"
+version = "0.3.0"
+dependencies = [
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
