@@ -167,8 +167,11 @@ Tarefas e dívidas criadas na branch são descartadas; status, claims e
 ligações que ela mudou são restaurados; notas, decisões, bugs, regras e itens
 marcados `--permanent` são mantidos (o conhecimento sobrevive à branch); um
 campo que alguém mudou em outro lugar depois disso é relatado como conflito e
-não é tocado. Branches mergeadas, inclusive as mergeadas e apagadas, são
-detectadas pelo git.
+não é tocado. Handoffs de outras branches que uma sessão dela fechou voltam a
+ficar pendentes; quando isso levaria o início de sessão além dos 3.500
+tokens, o descarte é recusado, e diz quais handoffs pendentes fechar antes
+(`nomd handoff --close N`), os da própria branch entre eles. Branches
+mergeadas, inclusive as mergeadas e apagadas, são detectadas pelo git.
 
 A branch base, cujas escritas são definitivas, é gravada pelo `nomd init`
 (`origin/HEAD`, senão a branch atual). Renomeada depois (`git branch -M main`

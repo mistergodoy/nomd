@@ -82,6 +82,40 @@ fn discard_a_branch_from_the_cli() {
     );
 }
 
+/// #345: a discard that would take the start of a session past its budget
+/// with the handoffs it puts back is refused; the plan says so first.
+#[test]
+fn a_discard_past_the_start_budget_is_refused_from_the_cli() {
+    let tmp = repo();
+    let d = tmp.path();
+    let long = "Did a long piece of A on main. ".repeat(170);
+    ok(
+        d,
+        &["handoff", "--summary", &long, "--next", "Go on with A"],
+    );
+    git(d, &["checkout", "-q", "-b", "feat"]);
+    ok(d, &["handoff", "--close", "1"]);
+    let feat = "Tried B on feat, at length. ".repeat(100);
+    ok(d, &["handoff", "--summary", &feat, "--next", "Drop feat"]);
+
+    git(d, &["checkout", "-q", "main"]);
+    let plan = ok(d, &["branch", "discard", "feat"]);
+    assert!(
+        plan.contains("refused: discarding feat") && plan.contains("session 2 on feat"),
+        "{plan}"
+    );
+    assert!(plan.contains("--yes is refused"), "{plan}");
+    let out = run(d, &["branch", "discard", "feat", "--yes"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(err.contains("nomd handoff --close SESSION"), "{err}");
+    assert!(ok(d, &["branch", "ls"]).contains("active"));
+
+    ok(d, &["handoff", "--close", "2"]);
+    ok(d, &["branch", "discard", "feat", "--yes"]);
+    assert!(ok(d, &["handoff"]).contains("Go on with A"));
+}
+
 #[test]
 fn verify_backup_export() {
     let tmp = repo();

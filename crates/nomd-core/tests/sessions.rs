@@ -1381,6 +1381,103 @@ fn a_side_branch_takes_over_only_its_own_handoffs() {
     assert!(s.discard_plan("spike").is_err(), "already discarded");
 }
 
+/// #345: the handoffs a discard puts back as pending are held to the start
+/// budget as `record_session` is (#172): past it, the discard is refused,
+/// with nothing written, naming the pending handoffs to close first, the
+/// branch's own among them.
+#[test]
+fn a_discard_that_takes_the_start_past_its_budget_is_refused() {
+    let mut s = store();
+    s.set_base_branch("main").unwrap();
+    start(&mut s, "a");
+    let a = s
+        .record_session(
+            &"Did a long piece of A on main. ".repeat(170),
+            "Go on with A",
+        )
+        .unwrap();
+
+    // On feat, A's handoff is closed by hand (as the budget's refusal
+    // says to), and feat records its own: it fits.
+    s.set_location(Some("feat".into()), Some("/wt/feat".into()));
+    start(&mut s, "b");
+    s.close_handoff(a).unwrap();
+    let b = s
+        .record_session(&"Tried B on feat, at length. ".repeat(100), "Drop feat")
+        .unwrap();
+    assert_eq!(pending(&s), vec![b]);
+
+    // Putting A back would take the start past the budget: the plan says
+    // so, and the discard is refused.
+    s.set_location(Some("main".into()), Some("/repo".into()));
+    let plan = s.discard_plan("feat").unwrap();
+    assert_eq!(plan.handoffs, [a]);
+    let over = plan.over_budget.clone().expect("past the budget");
+    assert!(over.now <= 3500 && over.after > 3500, "{over:?}");
+    assert_eq!(over.pending.len(), 1);
+    assert_eq!(over.pending[0].session, b);
+    assert_eq!(over.pending[0].branch.as_deref(), Some("feat"));
+    let why = plan.refusal().unwrap();
+    let err = s.discard_branch("feat").unwrap_err().to_string();
+    assert_eq!(err, why);
+    for part in [
+        format!("the handoff of session {a}"),
+        "past the 3500".to_owned(),
+        "close_handoff".to_owned(),
+        format!("session {b} on feat"),
+        "whose work this discard reverts".to_owned(),
+        "discard again".to_owned(),
+    ] {
+        assert!(err.contains(&part), "{part:?} in {err}");
+    }
+    assert_eq!(pending(&s), vec![b], "nothing changed");
+    assert!(s.get_session(a).unwrap().unwrap().taken_over_at.is_some());
+    assert!(s.discard_plan("feat").is_ok(), "still active");
+
+    // Closing feat's own handoff is enough: A is pending again, and a
+    // short handoff fits.
+    s.close_handoff(b).unwrap();
+    assert_eq!(s.discard_plan("feat").unwrap().over_budget, None);
+    s.discard_branch("feat").unwrap();
+    assert_eq!(pending(&s), vec![a]);
+    start(&mut s, "c");
+    s.start_session(Some("d")).unwrap();
+    s.record_session("short", "nothing").unwrap();
+}
+
+/// #345: only a discard that takes the start past its budget is refused.
+/// A start already past it (written before #172) does not stop one.
+#[test]
+fn a_start_already_past_its_budget_does_not_stop_a_discard() {
+    let mut s = store();
+    s.set_base_branch("main").unwrap();
+    start(&mut s, "a");
+    let a = s.record_session("Did A on main", "Do B").unwrap();
+    s.start_session(Some("z")).unwrap();
+    let z = s.record_session("Did Z on main", "Do Y").unwrap();
+
+    s.set_location(Some("feat".into()), Some("/wt/feat".into()));
+    start(&mut s, "b");
+    s.close_handoff(a).unwrap();
+    s.record_session("Tried on feat", "Drop feat").unwrap();
+
+    // Z's handoff grows past the budget behind the write path's back.
+    let long = "An old handoff from before the budget. ".repeat(250);
+    s.connection()
+        .execute(
+            "UPDATE sessions SET summary = ?1 WHERE id = ?2",
+            rusqlite::params![long, z],
+        )
+        .unwrap();
+    s.set_location(Some("main".into()), Some("/repo".into()));
+    let plan = s.discard_plan("feat").unwrap();
+    assert_eq!(plan.handoffs, [a]);
+    assert_eq!(plan.over_budget, None);
+    assert_eq!(plan.refusal(), None);
+    s.discard_branch("feat").unwrap();
+    assert!(pending(&s).contains(&a));
+}
+
 #[test]
 fn a_handoff_past_the_start_budget_is_refused_when_written() {
     // #172: the start reads the brief and the pending handoffs whole, so

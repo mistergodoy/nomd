@@ -2651,27 +2651,45 @@ impl Store {
     }
 }
 
+/// Tokens the start of a session reads whole from what was recorded: the
+/// brief and the pending handoffs, as it shows them (#172), leaving out
+/// session `skip`'s handoff.
+pub(crate) fn start_budget_used(conn: &Connection, skip: Option<i64>) -> Result<usize> {
+    use crate::context::{DEFAULT_COUNTER, TokenCounter};
+    let brief: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key = 'brief'", [], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    let mut used = brief.map_or(0, |b| DEFAULT_COUNTER.tokens(&format!("{b}\n")));
+    for s in pending_sessions(conn, skip)? {
+        used += handoff_tokens(&s);
+    }
+    Ok(used)
+}
+
+/// The sessions whose handoff is pending, oldest first, but `skip`'s.
+pub(crate) fn pending_sessions(conn: &Connection, skip: Option<i64>) -> Result<Vec<Session>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {SESSION_COLUMNS} FROM sessions
+          WHERE summary IS NOT NULL AND taken_over_at IS NULL AND id IS NOT ?1
+          ORDER BY id"
+    ))?;
+    let rows = stmt.query_map([skip], session_from_row)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Tokens the handoff of `s` takes at the start of a session, as it shows
+/// it.
+pub(crate) fn handoff_tokens(s: &Session) -> usize {
+    use crate::context::{DEFAULT_COUNTER, TokenCounter};
+    DEFAULT_COUNTER.tokens(&crate::render::handoff(s))
+}
+
 impl Writer<'_> {
-    /// Tokens the start of a session reads whole from what was recorded:
-    /// the brief and the pending handoffs, as it shows them (#172), leaving
-    /// out session `skip`'s handoff.
+    /// [`start_budget_used`] in the write's transaction.
     pub(crate) fn start_budget_used(&self, skip: Option<i64>) -> Result<usize> {
-        use crate::context::{DEFAULT_COUNTER, TokenCounter};
-        let brief: Option<String> = self
-            .conn
-            .query_row("SELECT value FROM meta WHERE key = 'brief'", [], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        let mut used = brief.map_or(0, |b| DEFAULT_COUNTER.tokens(&format!("{b}\n")));
-        let mut stmt = self.conn.prepare(&format!(
-            "SELECT {SESSION_COLUMNS} FROM sessions
-              WHERE summary IS NOT NULL AND taken_over_at IS NULL AND id IS NOT ?1"
-        ))?;
-        for s in stmt.query_map([skip], session_from_row)? {
-            used += DEFAULT_COUNTER.tokens(&crate::render::handoff(&s?));
-        }
-        Ok(used)
+        start_budget_used(self.conn, skip)
     }
 
     /// Refuses the write (its transaction rolls back) if the brief and the
@@ -2685,16 +2703,10 @@ impl Writer<'_> {
             return Ok(());
         }
         let over = used - START_BUDGET;
-        let others: Vec<String> = self
-            .conn
-            .prepare(
-                "SELECT id FROM sessions
-                  WHERE summary IS NOT NULL AND taken_over_at IS NULL AND id IS NOT ?1
-                  ORDER BY id",
-            )?
-            .query_map([own], |r| r.get::<_, i64>(0))?
-            .map(|id| id.map(|id| format!("session {id}")))
-            .collect::<rusqlite::Result<_>>()?;
+        let others: Vec<String> = pending_sessions(self.conn, own)?
+            .iter()
+            .map(|s| format!("session {}", s.id))
+            .collect();
         let close = if others.is_empty() {
             String::new()
         } else {

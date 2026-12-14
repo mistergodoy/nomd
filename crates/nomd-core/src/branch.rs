@@ -18,7 +18,12 @@
 //!   touched it is a conflict: reported, never overwritten. References and
 //!   tags are kept. A handoff from elsewhere that a session of the branch
 //!   closed by hand (or took over, before #149) is pending again; the
-//!   branch's own chain of handoffs is kept.
+//!   branch's own chain of handoffs is kept. Unless that would take the
+//!   brief and the pending handoffs past
+//!   [`START_BUDGET`](crate::context::START_BUDGET) (#345): then the
+//!   discard is refused, as `set_brief` and `record_session` are (#172),
+//!   naming the pending handoffs to close first, the branch's own among
+//!   them.
 //!
 //! A session on a branch other than the base takes over only that
 //! branch's handoffs (`Store::record_session`, #149).
@@ -99,6 +104,19 @@
 //!   its parent goes back), a `blocks` link the branch turned around. So
 //!   the steps that failed run again while a pass gets any through; only
 //!   what still fails is a conflict.
+//! - Handoffs (#345): the start of a session reads the brief and the
+//!   pending handoffs whole, and every write is held to its budget
+//!   (#172), so the handoffs the discard puts back as pending must fit.
+//!   When they would take it past, the discard is refused before writing
+//!   anything, and the plan says so already: how many tokens, and the
+//!   pending handoffs `close_handoff` can close, the branch's own first
+//!   (its work is what the discard reverts; in the usual case, closing it
+//!   is enough). Nothing is lost: closed, a handoff stays in the history
+//!   and the web page, and the one put back stays whole. Only when it is
+//!   the discard that goes past: a start already past it (written before
+//!   #172) does not stop one. Not cut nor put back closed, as the
+//!   automatic handoff is (#286): that one must not fail, and a discard
+//!   can wait for someone to choose what to close.
 //! - `nomd branch discard <name>` only shows the plan; `--yes` applies it.
 //!
 //! # Detection (run by `nomd verify` at the start of every session)
@@ -236,7 +254,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::model::{Choice, Item, Kind, LinkKind, Status};
 use crate::search::{search_body, search_text};
-use crate::store::{NOW, Writer, blocks_cycle, check_reparent, get_item};
+use crate::store::{
+    NOW, SESSION_COLUMNS, Writer, blocks_cycle, check_reparent, get_item, handoff_tokens,
+    pending_sessions, session_from_row, start_budget_used,
+};
 use crate::{Actor, Error, Result, Store, git, secrets};
 
 /// Prefix of the name a discard's own writes are recorded on:
@@ -295,6 +316,9 @@ pub struct DiscardPlan {
     /// Handoffs of sessions on other branches that a session of this one
     /// took over or closed: pending again (#149).
     pub handoffs: Vec<i64>,
+    /// Putting `handoffs` back takes the start of a session past its
+    /// budget: the discard is refused (#345, [`DiscardPlan::refusal`]).
+    pub over_budget: Option<OverBudget>,
     handoff_events: Vec<i64>,
     /// Events each action reverts, to mark when it is applied.
     item_events: BTreeMap<i64, Vec<i64>>,
@@ -313,6 +337,86 @@ impl DiscardPlan {
             && self.conflicts.is_empty()
             && self.handoffs.is_empty()
     }
+
+    /// Why applying the plan is refused, naming what to close first: the
+    /// handoffs it puts back as pending would take the start of a session
+    /// past its budget (#345). `None` when it is not.
+    pub fn refusal(&self) -> Option<String> {
+        use crate::context::START_BUDGET;
+        let o = self.over_budget.as_ref()?;
+        let branch = &self.branch;
+        let over = o.after.saturating_sub(START_BUDGET);
+        let ids: Vec<String> = self.handoffs.iter().map(|id| id.to_string()).collect();
+        let back = match ids.as_slice() {
+            [one] => format!("the handoff of session {one}"),
+            many => format!("the handoffs of sessions {}", many.join(", ")),
+        };
+        let list: Vec<String> = o
+            .pending
+            .iter()
+            .map(|h| {
+                let on = h
+                    .branch
+                    .as_deref()
+                    .map(|b| format!(" on {b}"))
+                    .unwrap_or_default();
+                let own = if h.branch.as_deref() == Some(branch) {
+                    ", whose work this discard reverts"
+                } else {
+                    ""
+                };
+                format!("session {}{on}, {} tokens{own}", h.session, h.tokens)
+            })
+            .collect();
+        let closable: usize = o.pending.iter().map(|h| h.tokens).sum();
+        let close = "close with close_handoff (`nomd handoff --close SESSION`)";
+        let way = if list.is_empty() {
+            format!("shorten the brief by about {over} tokens")
+        } else if closable < over {
+            format!(
+                "{close} the pending handoffs ({}) and shorten the brief by about {} tokens",
+                list.join("; "),
+                over - closable
+            )
+        } else {
+            format!(
+                "{close} pending handoffs whose next step is done or dropped, {over} tokens or \
+                 more of them ({})",
+                list.join("; ")
+            )
+        };
+        Some(format!(
+            "discarding {branch} would put back as pending {back} (taken over or closed on \
+             {branch}), and the brief and the pending handoffs would go from {} to {} tokens, \
+             past the {START_BUDGET} the start of every session reads whole: {way}, then \
+             discard again",
+            o.now, o.after
+        ))
+    }
+}
+
+/// The start of a session past its budget if a discard went on (#345):
+/// see [`DiscardPlan::refusal`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverBudget {
+    /// Tokens the brief and the pending handoffs take now.
+    pub now: usize,
+    /// And with the handoffs the discard puts back.
+    pub after: usize,
+    /// The handoffs pending now, which `close_handoff` can close: the
+    /// discarded branch's own first, whose work the discard reverts, then
+    /// the others, oldest first.
+    pub pending: Vec<PendingHandoff>,
+}
+
+/// A pending handoff, as [`OverBudget`] lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingHandoff {
+    pub session: i64,
+    /// The branch its session was on.
+    pub branch: Option<String>,
+    /// Tokens it takes at the start of a session.
+    pub tokens: usize,
 }
 
 /// What the repository says about an active branch.
@@ -634,7 +738,51 @@ fn plan(conn: &Connection, branch: &str) -> Result<DiscardPlan> {
             p.handoff_events.push(e.id);
         }
     }
+    p.over_budget = over_budget(conn, branch, &p.handoffs)?;
     Ok(p)
+}
+
+/// [`OverBudget`] when putting the handoffs of sessions `back` as pending
+/// takes the start of a session past
+/// [`START_BUDGET`](crate::context::START_BUDGET) (#345): held to it as
+/// `set_brief` and `record_session` are (#172). Only when it is the
+/// discard that goes past: a start already past it (written before #172,
+/// or counted otherwise since) does not stop one.
+fn over_budget(conn: &Connection, branch: &str, back: &[i64]) -> Result<Option<OverBudget>> {
+    use crate::context::START_BUDGET;
+    if back.is_empty() {
+        return Ok(None);
+    }
+    let now = start_budget_used(conn, None)?;
+    let mut after = now;
+    for id in back {
+        let s = conn.query_row(
+            &format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE id = ?1"),
+            [id],
+            session_from_row,
+        )?;
+        if s.summary.is_some() {
+            after += handoff_tokens(&s);
+        }
+    }
+    if now > START_BUDGET || after <= START_BUDGET {
+        return Ok(None);
+    }
+    let mut pending: Vec<PendingHandoff> = pending_sessions(conn, None)?
+        .iter()
+        .map(|s| PendingHandoff {
+            session: s.id,
+            branch: s.branch.clone(),
+            tokens: handoff_tokens(s),
+        })
+        .collect();
+    // Stable: oldest first within each group.
+    pending.sort_by_key(|h| h.branch.as_deref() != Some(branch));
+    Ok(Some(OverBudget {
+        now,
+        after,
+        pending,
+    }))
 }
 
 /// `cur` with `changes` put back: the item [`restore_item`] writes.
@@ -1079,7 +1227,10 @@ impl Store {
     }
 
     /// Discards the branch: reverts its work (see the module docs). Returns
-    /// what was done; steps that failed are added to `conflicts`.
+    /// what was done; steps that failed are added to `conflicts`. Refused,
+    /// with nothing written, when the handoffs it puts back as pending
+    /// would take the start of a session past its budget
+    /// ([`DiscardPlan::refusal`], #345).
     pub fn discard_branch(&mut self, name: &str) -> Result<DiscardPlan> {
         self.active_branch(name)?;
         self.write_with(false, |w| {
@@ -1094,6 +1245,10 @@ impl Store {
                 actor: &undo,
             };
             let mut p = plan(w.conn, name)?;
+            // Before anything is written (#345).
+            if let Some(why) = p.refusal() {
+                return Err(Error::invalid(why));
+            }
             let failed = {
                 // An item is either discarded or restored, never both:
                 // `plan` restores nothing of an item it discards.

@@ -188,6 +188,9 @@ fn print_plan(p: &DiscardPlan) {
             outln!("  session {id}");
         }
     }
+    if let Some(why) = p.refusal() {
+        outln!("refused: {why}");
+    }
     if !p.conflicts.is_empty() {
         outln!("conflicts (left as they are):");
         for c in &p.conflicts {
@@ -200,7 +203,13 @@ pub fn discard(store: &mut Store, name: &str, yes: bool) -> Result<()> {
     if !yes {
         let plan = store.discard_plan(name)?;
         print_plan(&plan);
-        outln!("\nnothing changed yet: nomd branch discard {name} --yes applies it");
+        if plan.over_budget.is_some() {
+            outln!(
+                "\nnothing changed: nomd branch discard {name} --yes is refused until the handoffs fit"
+            );
+        } else {
+            outln!("\nnothing changed yet: nomd branch discard {name} --yes applies it");
+        }
         return Ok(());
     }
     let done = store.discard_branch(name)?;
