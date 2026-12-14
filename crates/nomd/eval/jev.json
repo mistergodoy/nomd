@@ -1,0 +1,226 @@
+{
+  "judge": "jev",
+  "answers": {
+    "Work on #13 (bug): Lembrete de WhatsApp sai duas vezes quando a sessão é remarcada. Paciente remarcou para o dia seguinte e recebeu o lembrete do horário antigo e o do novo. O agendador cria o job do lembrete na marcação e não cancela o job anterior na remarcação. Mesma transação do bug de remarcação que deixa o horário antigo ocupado.": {
+      "#14": true,
+      "#16": false,
+      "#39": false,
+      "#66": false,
+      "#7": false,
+      "#72": true,
+      "#9": false
+    },
+    "Work on #17 (task): Paciente confirma presença respondendo SIM ao lembrete. O webhook do WhatsApp recebe a resposta: SIM marca a sessão como confirmada e NÃO manda o link de remarcação. Qualquer outra resposta vai para a recepção.": {
+      "#1": false,
+      "#16": false,
+      "#26": false,
+      "#39": false,
+      "#66": false,
+      "#90": false
+    },
+    "Work on #18 (bug): Lembrete chega com horário uma hora adiantado para pacientes de Manaus. A mensagem usa o fuso do paciente quando há um no cadastro, e alguns cadastros vieram com America/Manaus. O lembrete deveria usar sempre o fuso da clínica, que é onde a sessão acontece.": {
+      "#16": false,
+      "#7": false,
+      "#90": false
+    },
+    "Work on #2 (task): Listar horários livres por profissional considerando o intervalo entre sessões. Hoje a lista de horários livres ignora o intervalo de 10 minutos que cada profissional configura entre uma sessão e outra, e a recepção marca sessões coladas. Calcular os horários livres a partir da grade do profissional, das sessões marcadas e do intervalo. Pronto quando a página de marcação não oferece horário que invada o intervalo.": {
+      "#1": false,
+      "#30": false,
+      "#66": false,
+      "#9": false
+    },
+    "Work on #24 (bug): Webhook do Pix chamado duas vezes grava o pagamento em dobro no caixa. O banco reenvia o webhook quando não recebe 200 em 5 s, e nosso handler grava o pagamento antes de responder e às vezes passa disso. O caixa de 05/12 ficou com duas entradas para o mesmo txid. Precisa de idempotência pelo endToEndId.": {
+      "#22": false,
+      "#26": false,
+      "#58": false,
+      "#87": false,
+      "#9": false
+    },
+    "Work on #25 (task): Estorno do Pix quando a sessão é cancelada com antecedência. Seguir as regras de cancelamento combinadas com a clínica. O estorno usa a API de devolução do banco com o endToEndId do pagamento e grava o motivo.": {
+      "#1": false,
+      "#26": true
+    },
+    "Work on #31 (task): Recuperação de senha por link com validade de 1 hora. Link de uso único, com token aleatório guardado só como hash, enviado por e-mail. Depois da troca, todas as sessões abertas do usuário são encerradas.": {
+      "#16": false,
+      "#30": true,
+      "#66": false,
+      "#90": false
+    },
+    "Work on #36 (task): Relatório mensal de sessões por profissional. Sessões feitas, faltas, cancelamentos e valor recebido por profissional no mês, para o repasse. A gestão fecha o mês no dia 5.": {
+      "#22": true,
+      "#39": false,
+      "#7": true,
+      "#75": true
+    },
+    "Work on #38 (bug): Relatório mensal conta a sessão remarcada duas vezes. A consulta soma todas as linhas de appointments do mês, inclusive as que ficaram com status rescheduled. Filtrar pelo status final.": {
+      "#75": false
+    },
+    "Work on #42 (task): Backup diário do banco para armazenamento externo. VACUUM INTO num arquivo com a data, compactado e enviado ao armazenamento externo; guardar 30 diários e 12 mensais. Testar a restauração uma vez por mês.": {
+      "#14": false,
+      "#16": false,
+      "#26": false,
+      "#44": false,
+      "#46": false,
+      "#49": true,
+      "#58": false,
+      "#61": false,
+      "#75": false,
+      "#87": false,
+      "#9": false
+    },
+    "Work on #43 (bug): Migração 0006 falha em banco criado antes da 0003. A 0006 adiciona a coluna tz em patients com DEFAULT, mas os bancos antigos têm uma view que lista as colunas de patients e o ALTER falha. Corrigir com uma migração 0008 que recria a view: a 0006 já foi publicada.": {
+      "#72": false,
+      "#9": false
+    },
+    "Work on #48 (bug): Contêiner reinicia em laço depois de atualizar para a imagem 1.8. O app sai com código 1 em menos de 1 s: o caminho do banco mudou de /data/agenda.db para /var/lib/agenda/agenda.db na 1.8, e o volume continua montado no caminho antigo.": {
+      "#14": false,
+      "#49": false,
+      "#87": false
+    },
+    "Work on #53 (bug): Botão Confirmar some atrás do teclado no Safari do iPhone. Com o teclado aberto, a barra fixa de baixo fica atrás dele. Usar position: sticky e a unidade dvh.": {
+      "#22": false,
+      "#26": false,
+      "#41": false
+    },
+    "Work on #60 (task): Excluir os dados do paciente a pedido (LGPD). Apagar os dados pessoais e manter as sessões anonimizadas para os relatórios. O registro da exclusão não guarda o dado apagado.": {
+      "#61": true
+    },
+    "a gestão pediu um relatório de quem fez sessão e não pagou": {
+      "#27": false,
+      "#33": false,
+      "#36": false,
+      "#38": false,
+      "#60": false,
+      "#7": false,
+      "#87": false,
+      "#89": true
+    },
+    "a lista de horários livres tá demorando 3 segundos com muitos profissionais": {
+      "#2": false,
+      "#4": false,
+      "#5": false,
+      "#6": false,
+      "#63": true,
+      "#76": false,
+      "#9": false
+    },
+    "a recepção está sendo deslogada toda hora no computador do balcão": {
+      "#32": true,
+      "#62": false
+    },
+    "a taxa de faltas caiu depois dos lembretes?": {
+      "#39": true,
+      "#90": true
+    },
+    "adiciona nas sessões recorrentes a opção de pular feriados": {
+      "#3": true,
+      "#80": true
+    },
+    "bom dia! o que tem pra hoje?": {
+      "#12": true
+    },
+    "continua": {
+      "#3": false,
+      "#4": false,
+      "#48": false,
+      "#72": false,
+      "#8": false
+    },
+    "continuar": {
+      "#48": false
+    },
+    "cria a migração do índice que falta pros relatórios": {
+      "#36": false,
+      "#40": true,
+      "#43": false,
+      "R9": false
+    },
+    "deixa a página de marcação boa de usar no celular": {
+      "#52": true
+    },
+    "gera o recibo em pdf da sessão paga": {
+      "#27": true
+    },
+    "grava no log o telefone do paciente quando o envio do lembrete falhar": {
+      "#61": true,
+      "#62": false,
+      "#67": false,
+      "#91": false
+    },
+    "implementa a recuperação de senha": {
+      "#31": true
+    },
+    "mexe no src/payments/pix.rs pra tratar a expiração da cobrança": {
+      "#28": false,
+      "#8": false
+    },
+    "na agenda do dia, o telefone do paciente aparece pra todo mundo?": {
+      "#12": true,
+      "#61": false,
+      "#67": false,
+      "#73": false,
+      "R10": false
+    },
+    "no iPhone o botão de confirmar fica escondido atrás do teclado": {
+      "#53": true
+    },
+    "o contêiner tá reiniciando em loop depois da atualização": {
+      "#48": true
+    },
+    "o lembrete do whatsapp tá saindo duas vezes pra quem remarca, dá uma olhada": {
+      "#13": true,
+      "#15": false,
+      "#24": false,
+      "#38": false,
+      "R8": false
+    },
+    "o lembrete está chegando uma hora antes pro pessoal de Manaus": {
+      "#18": true,
+      "#90": false
+    },
+    "o que ficou combinado sobre cancelamento com menos de 24 horas?": {
+      "#16": false,
+      "#25": false,
+      "#7": true,
+      "#76": false,
+      "R8": false
+    },
+    "o relatório mensal tá contando remarcação em dobro": {
+      "#36": false,
+      "#38": true
+    },
+    "o webhook do pix gravou o pagamento duplicado no caixa ontem": {
+      "#24": true
+    },
+    "por que a gente usa SQLite e não Postgres?": {
+      "#41": true
+    },
+    "quanto tempo leva a suíte de testes hoje?": {
+      "#58": true
+    },
+    "quero que o paciente confirme a sessão respondendo o whatsapp": {
+      "#15": false,
+      "#17": true,
+      "R8": false
+    },
+    "remarcar sessão está deixando o horário antigo ocupado de novo, corrige": {
+      "#13": false,
+      "#4": true,
+      "#72": true
+    },
+    "sim, pode seguir": {
+      "#25": false,
+      "#50": false,
+      "#55": false
+    },
+    "termina a correção da migração 0006": {
+      "#43": true,
+      "R3": true
+    },
+    "vamos fazer o estorno quando o paciente cancela a sessão": {
+      "#25": true,
+      "#7": true,
+      "#76": false
+    }
+  }
+}

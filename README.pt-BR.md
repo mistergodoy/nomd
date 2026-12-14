@@ -218,6 +218,17 @@ branch base main` a troca à mão.
   entregue: **hit** (alterado), **read** (puxado), **noise** (nunca tocado) e
   **misses** (itens que o agente teve de buscar sem tê-los recebido).
   `--baseline CLAUDE.md TODO.md` estima quanto os arquivos markdown custam.
+- `nomd eval`: se a seleção de contexto continua trazendo o que importa. Um
+  projeto sintético (o sistema de agendamento de uma clínica fictícia: 93
+  itens, 12 regras) e um gabarito de 50 casos, os dois em
+  `crates/nomd/eval/` e embutidos no binário, passam pelo início da sessão,
+  por mensagens, pelo `claim`, pelo primeiro `show` e pela `search`. Ele
+  imprime acerto, precisão e tokens por ferramenta, o que cada sinal
+  trouxe e um veredito, `healthy` ou `regressed` (saída com falha), contra
+  limiares guardados com os casos. Não precisa do banco do projeto nem de
+  rede: as respostas do Jev ficam gravadas (`--judge jev --record
+  crates/nomd/eval/jev.json` grava de novo), e o CI o roda com os testes.
+  `--out eval.db` grava o banco do projeto, para os outros comandos lerem.
 
 ## Instalação
 
@@ -625,6 +636,28 @@ módulo. As principais:
   a pergunta, mandar menos ou mais de cada entrada, uma pergunta de múltipla
   escolha e a média de várias perguntas não foram melhores que a própria
   variação do Jev entre execuções (cerca de 0,05).
+- **Gabarito sintético** (`nomd eval`, 14/12/2026): 50 casos sobre um
+  projeto fictício de 93 itens e 12 regras (35 mensagens, 8 claims, 6
+  primeiros shows, 6 buscas, o início). Acerto é o que o agente precisava e
+  veio; precisão, do que veio, quanto era preciso (o que o gabarito aceita
+  sem precisar não conta nem a favor nem contra).
+
+  | | sem juiz | Jev (gravado) |
+  |---|---|---|
+  | mensagens: acerto | 35 de 36 | 35 de 36 |
+  | mensagens: precisão | 35 de 72 | 35 de 36 |
+  | mensagens: tokens por mensagem | 327 | 160 |
+  | claim: acerto / precisão | 8 de 8 / 8 de 29 | 6 de 8 / 6 de 6 |
+  | primeiro show: acerto / precisão | 3 de 4 / 3 de 13 | 3 de 4 / 3 de 3 |
+  | busca: acerto / precisão | 10 de 11 / 10 de 40 | igual |
+
+  O juiz leva o ruído das mensagens e dos claims a quase nada e corta os
+  tokens pela metade; nos claims, também deixou de fora 2 das 8 decisões e
+  notas de que o trabalho precisava. Um "continuar" ou um "sim, pode
+  seguir" sozinho traz 1 e 4 itens sem juiz, por verbos que os itens têm, e
+  nenhum com ele. Buscar "remarcação" não acha os itens que dizem
+  "remarcada" ou "remarcar". O projeto e o gabarito são nossos: leia-os
+  como um teste que pega regressão, não como taxas de uso real.
 - **Pendente**: as taxas de hit / ruído / miss de um mês de uso real. Serão
   publicadas aqui.
 

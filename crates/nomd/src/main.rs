@@ -4,6 +4,7 @@
 #![warn(clippy::print_stdout)]
 
 mod admin;
+mod eval;
 mod hook;
 mod judge;
 mod kind_judge;
@@ -466,6 +467,34 @@ enum Command {
             requires = "judged"
         )]
         judge: Option<String>,
+    },
+    /// Measure whether the context selection brings what matters (#220):
+    /// a synthetic project with an answer key, built into the binary, run
+    /// through the start of a session, messages, claim, the first show
+    /// and search. Prints, per tool, recall, precision and tokens per
+    /// case; per signal, what each brought; and the verdict, healthy or
+    /// regressed (then the command fails). Uses no project database.
+    ///
+    /// Without --judge, the mechanical selection and Jev's recorded
+    /// answers (no network) are both measured.
+    Eval {
+        /// `off`: the mechanical selection only; `recorded`: Jev's recorded
+        /// answers; `jev` or `claude`: that judge, over the network.
+        #[arg(long, value_parser = ["off", "recorded", "jev", "claude"])]
+        judge: Option<String>,
+        /// With --judge jev or claude: write its answers to this file, to
+        /// replay them (crates/nomd/eval/jev.json for Jev).
+        #[arg(long, value_name = "FILE")]
+        record: Option<PathBuf>,
+        /// Print every case, not only those with a miss, noise or a judge
+        /// failure.
+        #[arg(long)]
+        all: bool,
+        /// Only write the synthetic project's database to this new file,
+        /// for the other commands to read (`NOMD_DB=FILE`); nothing is
+        /// measured.
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["judge", "record", "all"])]
+        out: Option<PathBuf>,
     },
     /// Release an item's claim (whoever holds it).
     Release { id: i64 },
@@ -1260,6 +1289,17 @@ fn run(cli: Cli, name: &str) -> Result<()> {
         return Ok(());
     }
 
+    // Its own database, built in memory: none of the project's.
+    if let Command::Eval {
+        judge,
+        record,
+        all,
+        out,
+    } = cli.command
+    {
+        return run_eval(judge.as_deref(), record.as_deref(), all, out.as_deref());
+    }
+
     let explicit = cli.db.is_some();
     let path = match cli.db {
         Some(p) if p.is_file() => p,
@@ -1312,6 +1352,49 @@ fn run(cli: Cli, name: &str) -> Result<()> {
     result
 }
 
+/// `nomd eval` (#220, `eval.rs`): the reports, then the verdict as the
+/// exit status.
+fn run_eval(
+    judge: Option<&str>,
+    record: Option<&Path>,
+    all: bool,
+    out: Option<&Path>,
+) -> Result<()> {
+    if let Some(path) = out {
+        eval::write_database(path)?;
+        outln!(
+            "wrote the synthetic project to {}: nomd --db {} ...",
+            path.display(),
+            path.display()
+        );
+        return Ok(());
+    }
+    let judges = match judge {
+        None => vec![eval::Judge::Off, eval::Judge::Recorded],
+        Some("off") => vec![eval::Judge::Off],
+        Some("recorded") => vec![eval::Judge::Recorded],
+        Some("jev") => vec![eval::Judge::Live(relevance::Which::Jev)],
+        Some("claude") => vec![eval::Judge::Live(relevance::Which::Claude)],
+        Some(other) => bail!("--judge {other}: off, recorded, jev or claude"),
+    };
+    if record.is_some() && !matches!(judges[..], [eval::Judge::Live(_)]) {
+        bail!("--record writes a live judge's answers: give --judge jev or claude");
+    }
+    outln!("{}", eval::heading()?);
+    let reports = eval::evaluate(&judges, record, all)?;
+    for r in &reports {
+        outln!();
+        out!("{}", r.text);
+    }
+    if let Some(path) = record {
+        outln!("\nrecorded the judge's answers in {}", path.display());
+    }
+    if reports.iter().any(|r| !r.failures.is_empty()) {
+        bail!("the context selection regressed (see the verdicts above)");
+    }
+    Ok(())
+}
+
 /// The command line after `nomd`, as the session's log keeps it.
 fn command_line() -> String {
     std::env::args()
@@ -1327,10 +1410,14 @@ fn command_line() -> String {
         .join(" ")
 }
 
-/// Runs a command other than init, hook, web and mcp.
+/// Runs a command other than init, hook, web, mcp and eval.
 fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Result<()> {
     match command {
-        Command::Init { .. } | Command::Hook { .. } | Command::Web { .. } | Command::Mcp => {
+        Command::Init { .. }
+        | Command::Hook { .. }
+        | Command::Web { .. }
+        | Command::Mcp
+        | Command::Eval { .. } => {
             unreachable!()
         }
         Command::SummarizeSession { id } => outln!("{}", summary::run(store, path, id)?),

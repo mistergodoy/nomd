@@ -688,6 +688,27 @@ pub const CLI: &[Entry] = &[
         ],
     },
     Entry {
+        name: "eval",
+        pt: "Mede se a seleção de contexto traz o que importa, num projeto sintético com gabarito",
+        examples: &[
+            ex(
+                "nomd eval",
+                "Recall, precision and tokens per tool, with no judge and with Jev's recorded answers, and the verdict.",
+                "Acerto, precisão e tokens por ferramenta, sem juiz e com as respostas gravadas do Jev, e o veredito.",
+            ),
+            ex(
+                "nomd eval --judge jev --record crates/nomd/eval/jev.json",
+                "Asks Jev over the network and records its answers, to replay them without it.",
+                "Pergunta ao Jev pela rede e grava as respostas, para repeti-las sem ele.",
+            ),
+            ex(
+                "nomd eval --out eval.db",
+                "Writes the synthetic project's database to eval.db, for the other commands to read (NOMD_DB=eval.db).",
+                "Grava o banco do projeto sintético em eval.db, para os outros comandos lerem (NOMD_DB=eval.db).",
+            ),
+        ],
+    },
+    Entry {
         name: "release",
         pt: "Solta o claim de um item (de quem quer que seja)",
         examples: &[ex(

@@ -220,6 +220,17 @@ main` after an init on `master`), `nomd verify --fix` follows the rename;
   given: **hit** (changed), **read** (pulled), **noise** (never touched), and
   **misses** (items the agent had to look up without being given them).
   `--baseline CLAUDE.md TODO.md` estimates what the markdown files cost.
+- `nomd eval`: whether the context selection still brings what matters. A
+  synthetic project (a fictional clinic's booking system: 93 items, 12
+  rules) and an answer key of 50 cases, both in `crates/nomd/eval/` and
+  built into the binary, go through the start of a session, messages,
+  `claim`, the first `show` and `search`. It prints recall, precision and
+  tokens per tool, what each signal brought, and a verdict, `healthy` or
+  `regressed` (a failing exit), against thresholds kept with the cases. It
+  needs no project database and no network: Jev's answers are recorded
+  (`--judge jev --record crates/nomd/eval/jev.json` records them again), and
+  CI runs it with the tests. `--out eval.db` writes the project's database,
+  for the other commands to read.
 
 ## Install
 
@@ -691,6 +702,28 @@ The main ones:
   in. Rewording the question, sending less or more of each entry, a
   multiple-choice question and averaging questions did no better than Jev's
   own spread between runs (about 0.05).
+- **Synthetic answer key** (`nomd eval`, 14/12/2026): 50 cases over a
+  fictional project of 93 items and 12 rules (35 messages, 8 claims, 6
+  first shows, 6 searches, the start). Recall is what the agent needed that
+  came; precision, of what came, how much was needed (entries the key
+  allows without needing them don't count either way).
+
+  | | no judge | Jev (recorded) |
+  |---|---|---|
+  | messages: recall | 35 of 36 | 35 of 36 |
+  | messages: precision | 35 of 72 | 35 of 36 |
+  | messages: tokens per message | 327 | 160 |
+  | claim: recall / precision | 8 of 8 / 8 of 29 | 6 of 8 / 6 of 6 |
+  | first show: recall / precision | 3 of 4 / 3 of 13 | 3 of 4 / 3 of 3 |
+  | search: recall / precision | 10 of 11 / 10 of 40 | same |
+
+  The judge cuts the noise of messages and claims to almost nothing and
+  halves the tokens; on claims it also left out 2 of the 8 decisions and
+  notes the work needed. Bare "continuar" and "sim, pode seguir" bring 1
+  and 4 items without a judge, by verbs that items share, and none with
+  it. Searching "remarcação" misses the items that say "remarcada" or
+  "remarcar". The project and the key are ours, so read them as a test
+  that catches regressions, not as rates of real use.
 - **Pending**: hit / noise / miss rates from a month of real use. They will
   be published here.
 
