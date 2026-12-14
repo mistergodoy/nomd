@@ -2283,6 +2283,122 @@ fn keys_written_in_a_topic_reach_the_topic_judge_as_written() {
     assert_eq!(prompt.matches("lexer").count(), 1, "{prompt}");
 }
 
+/// #596: with `NOMD_JUDGE` unset the topic judge is Jev when
+/// `TYPESAFE_API_KEY` is set (here one on a local port, down), and the
+/// Claude Code CLI without the key, as before; a value given is that judge
+/// whatever the key.
+#[test]
+fn the_topic_judge_is_jev_by_default_and_claude_without_the_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    let cwd = d.to_str().unwrap();
+    ok(d, &db, &["init"]);
+    let fake = fake_claude_answering(d, r#"{"same_as": null, "close": []}"#);
+    let (url, got) = jev_down_recording();
+    let read = d.join("prompt.txt");
+    // Only the fakes: no judge, model or key from the user's environment,
+    // no proxy in the way (#393), and the user's own ~/.claude settings
+    // stay out.
+    let topic = |name: &str, desc: &str, seen: &str, env: &[(&str, &str)]| -> String {
+        let _ = std::fs::remove_file(&read);
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_nomd"));
+        for var in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "CLAUDE_CODE_SESSION_ID",
+            "CLAUDE_PROJECT_DIR",
+            "NOMD_JUDGE",
+            "NOMD_JUDGE_MODEL",
+            "TYPESAFE_API_KEY",
+        ] {
+            cmd.env_remove(var);
+        }
+        let out = cmd
+            .env("NOMD_SUMMARY", "off")
+            .env("NOMD_KIND_JUDGE", "off")
+            .env("NOMD_RELEVANCE", "off")
+            .env("NOMD_JUDGE_CMD", &fake)
+            .env("NOMD_JUDGE_URL", &url)
+            .env("NOMD_DB", &db)
+            .env("USERPROFILE", cwd)
+            .env("HOME", cwd)
+            .envs(env.iter().copied())
+            .args(["topic", "add", name, desc, "--seen", seen])
+            .current_dir(d)
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "{text}");
+        text
+    };
+    let claude_ran = || read.exists();
+    let jev_got = || std::mem::take(&mut *got.lock().unwrap()).len();
+    let key = ("TYPESAFE_API_KEY", "test-key");
+
+    // The first topic has none to be compared with: no judge is asked.
+    topic(
+        "rede",
+        "Networking: uploads, retries, HTTP errors and timeouts.",
+        "1",
+        &[key],
+    );
+    assert!(!claude_ran());
+    assert_eq!(jev_got(), 0);
+
+    // Unset, with the key: Jev (down, so the topic comes with the note).
+    let out = topic(
+        "lexer",
+        "Tokenizer of the configuration language: BOM, escapes.",
+        "2",
+        &[key],
+    );
+    assert_eq!(jev_got(), 1, "{out}");
+    assert!(!claude_ran(), "{out}");
+    assert!(
+        out.contains("the semantic check did not run (Jev answered 503"),
+        "{out}"
+    );
+
+    // Unset, without the key: the CLI, the default until #596.
+    let out = topic("banco", "SQLite schema, migrations and queries.", "3", &[]);
+    assert!(claude_ran(), "{out}");
+    assert_eq!(jev_got(), 0, "{out}");
+    assert!(!out.contains("did not run"), "{out}");
+
+    // A value given is that judge, whatever the key.
+    let out = topic(
+        "cli",
+        "Terminal commands, flags and their help text.",
+        "4",
+        &[key, ("NOMD_JUDGE", "claude")],
+    );
+    assert!(claude_ran(), "{out}");
+    assert_eq!(jev_got(), 0, "{out}");
+    let out = topic(
+        "pagina",
+        "The local HTML page: tabs, forms and styles.",
+        "5",
+        &[("NOMD_JUDGE", "jev")],
+    );
+    assert!(!claude_ran(), "{out}");
+    assert_eq!(jev_got(), 0, "{out}");
+    assert!(
+        out.contains(
+            "the semantic check did not run (NOMD_JUDGE=jev, but TYPESAFE_API_KEY is not set)"
+        ),
+        "{out}"
+    );
+}
+
 /// #391: the summary's prompt is filled in one pass. A `{conversation}` in
 /// the draft (the user's last message) stays as written, instead of
 /// becoming a second copy of the transcript.

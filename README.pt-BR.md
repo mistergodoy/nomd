@@ -278,9 +278,12 @@ nomd context --prompt "fix the upload retry" # mostra o que o juiz aceitou e rec
   grátis. Uma mensagem com 12 candidatas dá cerca de 6.500 tokens, ou seja,
   uns US$ 0,0003, respondida em 0,3 a 0,5 segundo. Se o Jev falha ou passa de
   15 segundos, a mensagem fica com a seleção mecânica.
-- **Assuntos também**: `NOMD_JUDGE=jev` faz do Jev o juiz que compara um
-  assunto novo com os existentes (por padrão é o Haiku pela CLI do Claude
-  Code). Só os nomes e as descrições dos assuntos saem.
+- **Assuntos também**: com a chave, o Jev também é o juiz que compara um
+  assunto novo com os existentes. Sem ela, quem compara é o Haiku pela CLI
+  do Claude Code, como antes; `NOMD_JUDGE=claude` mantém o Haiku com a
+  chave (e um modelo do Claude no `NOMD_JUDGE_MODEL` precisa dele),
+  `NOMD_JUDGE=jev` quer só o Jev, `NOMD_JUDGE=off` desliga a checagem. Só os
+  nomes e as descrições dos assuntos saem.
 
 ## Início rápido (Claude Code)
 
@@ -565,9 +568,9 @@ módulo. As principais:
   itens ou eventos).
 - **Assuntos em vez de tags livres**: o agente pode criar assuntos, mas um
   novo precisa ser lido contra a lista, não pode repetir um nome e é
-  comparado pelo sentido com os existentes por um modelo pequeno (Haiku
-  rodando isolado, ou o Jev com `NOMD_JUDGE=jev`), para sinônimos não
-  dividirem a busca.
+  comparado pelo sentido com os existentes por um modelo pequeno (o Jev com
+  `TYPESAFE_API_KEY`, ou o Haiku rodando isolado sem ela), para sinônimos
+  não dividirem a busca.
 - **Falhar alto onde importa**: um banco quebrado bloqueia o prompt em vez de
   deixar o agente trabalhar sem memória; os outros hooks relatam e seguem.
 - **Handoffs que não se perdem**: um fica pendente até que uma sessão que o

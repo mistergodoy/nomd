@@ -279,9 +279,12 @@ nomd context --prompt "fix the upload retry" # shows what the judge kept and dro
   A message with 12 candidates is about 6,500 tokens, so about US$ 0.0003,
   answered in 0.3 to 0.5 seconds. If Jev fails or takes over 15 seconds,
   the message keeps the mechanical selection.
-- **Topics too**: `NOMD_JUDGE=jev` makes Jev the judge that compares a new
-  topic with the existing ones (by default it is Haiku through the Claude
-  Code CLI). Only topic names and descriptions go out.
+- **Topics too**: with the key, Jev is also the judge that compares a new
+  topic with the existing ones. Without it, Haiku through the Claude Code
+  CLI does it, as before; `NOMD_JUDGE=claude` keeps Haiku with the key
+  (and a Claude model in `NOMD_JUDGE_MODEL` needs it), `NOMD_JUDGE=jev`
+  wants Jev only, `NOMD_JUDGE=off` turns the check off. Only topic names
+  and descriptions go out.
 - **A second opinion on new items**: when an item is created
   (`create_item`, `nomd add`), Jev reads its title and whole body. The
   item is always created as asked; the answer adds a note when Jev reads it
@@ -635,8 +638,9 @@ The main ones:
   events).
 - **Topics instead of free tags**: the agent may add topics, but a new one
   must be read against the list, may not repeat a name, and is compared by
-  meaning with the existing ones by a small model (Haiku run isolated, or
-  Jev with `NOMD_JUDGE=jev`), so synonyms do not split the search.
+  meaning with the existing ones by a small model (Jev with
+  `TYPESAFE_API_KEY`, or Haiku run isolated without it), so synonyms do
+  not split the search.
 - **Fail loudly where it matters**: a broken database blocks the prompt
   instead of letting the agent work without its memory; the other hooks
   report and carry on.

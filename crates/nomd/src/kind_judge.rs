@@ -31,7 +31,10 @@
 //!   judges): one request with the whole text, a `choice` question over the
 //!   five kinds, a `noul` question for each other kind it may hold, and a
 //!   `choice` over the topics with their descriptions.
-//!   Without the key, no judge and no note;
+//!   Without the key, no judge and no note: unlike the topic judge's
+//!   default (#596), it does not fall back to the Claude Code CLI, which
+//!   would add seconds to every creation and a note for every reading other
+//!   than the agent's;
 //! - `claude` or `haiku`: the Claude Code CLI, isolated as the topic judge
 //!   (`judge.rs`), model `haiku`. It answers yes or no, with no
 //!   probability: its notes name the model that read (Haiku) and show no

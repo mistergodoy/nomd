@@ -2,9 +2,12 @@
 //! whether a proposed topic repeats an existing one.
 //!
 //! `NOMD_JUDGE` picks it:
-//! - unset or `claude`: the Claude Code CLI already installed and signed in
-//!   (below);
-//! - `jev`: TypeSafe AI's Jev over its HTTP API (`jev.rs`);
+//! - unset: TypeSafe AI's Jev when `TYPESAFE_API_KEY` is set, as the other
+//!   judges (#596); without the key, the Claude Code CLI, the default until
+//!   then, so the check that ran before still runs. Neither there: no
+//!   semantic check, and the note says why;
+//! - `jev`: Jev over its HTTP API (`jev.rs`); without the key, none;
+//! - `claude`: the Claude Code CLI already installed and signed in (below);
 //! - `off`: no semantic check (tests, offline work).
 //!
 //! The Claude model runs isolated: no tools, no MCP servers, no settings
@@ -13,7 +16,9 @@
 //! descriptions.
 //!
 //! - `NOMD_JUDGE_CMD`: the program to run instead of `claude` from the PATH.
-//! - `NOMD_JUDGE_MODEL`: the model (default `haiku`, or `jev-latest`).
+//! - `NOMD_JUDGE_MODEL`: the model of the judge that runs (default
+//!   `jev-latest` for Jev, `haiku` for Claude): with `NOMD_JUDGE` unset and
+//!   the key set, Jev gets it, so a Claude model needs `NOMD_JUDGE=claude`.
 
 pub(crate) mod jev;
 
@@ -31,17 +36,43 @@ const DEFAULT_MODEL: &str = "haiku";
 /// The judge the CLI and the MCP server use.
 pub fn from_env() -> Box<dyn TopicJudge> {
     let choice = std::env::var("NOMD_JUDGE").unwrap_or_default();
-    match choice.trim().to_ascii_lowercase().as_str() {
-        "off" => Box::new(Unavailable("turned off by NOMD_JUDGE=off".to_owned())),
-        "jev" => jev::from_env(),
-        "" | "claude" => claude_from_env(),
-        other => Box::new(Unavailable(format!(
-            "unknown NOMD_JUDGE={other:?} (use claude, jev or off)"
-        ))),
+    match picked(&choice, jev::key().is_some()) {
+        Ok(Which::Jev) => jev::from_env(),
+        Ok(Which::Claude) => claude_from_env(if choice.trim().is_empty() {
+            "TYPESAFE_API_KEY is not set, and the claude command was not found in the PATH"
+        } else {
+            "the claude command was not found in the PATH"
+        }),
+        Err(why) => Box::new(Unavailable(why)),
     }
 }
 
-fn claude_from_env() -> Box<dyn TopicJudge> {
+/// One of the two topic judges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Which {
+    Jev,
+    Claude,
+}
+
+/// The judge a value of `NOMD_JUDGE` picks, given whether
+/// `TYPESAFE_API_KEY` is set: unset, Jev with the key and the Claude Code
+/// CLI without it (#596); `jev` and `claude`, that one whatever the key;
+/// `Err`, none, and why (`off`, an unknown value).
+fn picked(choice: &str, key: bool) -> Result<Which, String> {
+    match choice.trim().to_ascii_lowercase().as_str() {
+        "" if key => Ok(Which::Jev),
+        "" | "claude" => Ok(Which::Claude),
+        "jev" => Ok(Which::Jev),
+        "off" => Err("turned off by NOMD_JUDGE=off".to_owned()),
+        other => Err(format!(
+            "unknown NOMD_JUDGE={other:?} (use claude, jev or off)"
+        )),
+    }
+}
+
+/// The Claude Code CLI as the judge; `missing` is the note when it is not
+/// there.
+fn claude_from_env(missing: &str) -> Box<dyn TopicJudge> {
     let program = std::env::var_os("NOMD_JUDGE_CMD")
         .map(PathBuf::from)
         .or_else(find_claude);
@@ -50,9 +81,7 @@ fn claude_from_env() -> Box<dyn TopicJudge> {
             program,
             model: std::env::var("NOMD_JUDGE_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_owned()),
         }),
-        None => Box::new(Unavailable(
-            "the claude command was not found in the PATH".to_owned(),
-        )),
+        None => Box::new(Unavailable(missing.to_owned())),
     }
 }
 
@@ -331,6 +360,29 @@ fn json_object(text: &str) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #596: unset, `NOMD_JUDGE` is Jev with the key and the Claude Code
+    /// CLI without it; a value given is that judge whatever the key.
+    #[test]
+    fn the_topic_judge_is_jev_by_default_and_claude_without_the_key() {
+        for (choice, key, want) in [
+            ("", true, Ok(Which::Jev)),
+            ("  ", true, Ok(Which::Jev)),
+            ("", false, Ok(Which::Claude)),
+            ("jev", true, Ok(Which::Jev)),
+            ("JEV", false, Ok(Which::Jev)),
+            ("claude", true, Ok(Which::Claude)),
+            (" Claude ", false, Ok(Which::Claude)),
+            ("off", true, Err("turned off by NOMD_JUDGE=off".to_owned())),
+            (
+                "on",
+                true,
+                Err("unknown NOMD_JUDGE=\"on\" (use claude, jev or off)".to_owned()),
+            ),
+        ] {
+            assert_eq!(picked(choice, key), want, "{choice:?}, key {key}");
+        }
+    }
 
     #[test]
     fn reads_the_answer_inside_the_cli_output() {
