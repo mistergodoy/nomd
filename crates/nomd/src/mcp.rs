@@ -444,6 +444,8 @@ mod flex {
             label: String,
             #[serde(default, alias = "description", alias = "means")]
             text: Option<String>,
+            #[serde(default, alias = "defer", alias = "defers", alias = "waits")]
+            wait: Option<Flag>,
         },
         Line(String),
     }
@@ -456,12 +458,27 @@ mod flex {
         Text(String),
     }
 
+    /// A flag as models send it: true or false, or the word.
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Flag {
+        Bool(bool),
+        Text(String),
+    }
+
     fn choice(raw: RawChoice) -> nomd_core::Choice {
         match raw {
-            RawChoice::Full { label, text } => nomd_core::Choice::new(
-                label.trim(),
-                text.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()),
-            ),
+            RawChoice::Full { label, text, wait } => {
+                let c = nomd_core::Choice::new(
+                    label.trim(),
+                    text.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()),
+                );
+                match wait {
+                    Some(Flag::Bool(true)) => c.waiting(),
+                    Some(Flag::Text(t)) if t.trim().eq_ignore_ascii_case("true") => c.waiting(),
+                    _ => c,
+                }
+            }
             RawChoice::Line(line) => crate::choice_from_line(&line),
         }
     }
@@ -489,6 +506,11 @@ pub struct ChoiceParam {
     /// What it means or implies, one line.
     #[serde(default)]
     text: Option<String>,
+    /// It only defers the item (wait, not now; #595): picked, the item is
+    /// blocked with it as the reason, out of the to-do list until the owner
+    /// asks for it, instead of going back to work.
+    #[serde(default)]
+    wait: bool,
 }
 
 /// What an item already said before a write: title, body and resolution,
@@ -567,7 +589,8 @@ pub fn given(text: Option<String>) -> Option<String> {
 pub const OWNER_NEXT: &str = "Show the owner the question and the alternatives (in Claude Code, \
 AskUserQuestion, with one option per alternative), then record the answer: set_status in_progress \
 (or open) with choice, the letter they picked, and answer for what they added; answer alone for \
-something else. They may also answer on nomd web, or with nomd answer.";
+something else. One marked wait leaves the item blocked. They may also answer on nomd web, or \
+with nomd answer.";
 
 /// The owner's answer from `choice` (a letter) and `answer` (their
 /// words), as set_status and `nomd answer` take them.
@@ -592,6 +615,11 @@ pub fn owner_answer(
 /// What recording the owner's answer did, in one or two lines.
 pub fn answered_line(id: i64, given: &nomd_core::OwnerAnswer, r: &nomd_core::Answered) -> String {
     let mut line = match given {
+        nomd_core::OwnerAnswer::Choice(i, _) if r.status == Status::Blocked => format!(
+            "#{id} -> blocked: the owner chose {}, to wait; it stays out of the to-do list until \
+             they ask for it",
+            nomd_core::Choice::letter(*i)
+        ),
         nomd_core::OwnerAnswer::Choice(i, _) => format!(
             "#{id} -> {}: the owner chose {}",
             r.status,
@@ -770,13 +798,16 @@ pub struct SetStatus {
     no_notes: Option<String>,
     /// Required for awaiting_owner: the alternatives the owner picks from, two
     /// to eight, in order (shown as a, b, ...): each a short label and what it
-    /// means.
+    /// means. One that only defers the item (wait, not now) is marked wait:
+    /// picked, the item is blocked with it as the reason, out of the to-do
+    /// list.
     #[serde(default, deserialize_with = "flex::choices")]
     #[schemars(with = "Vec<ChoiceParam>")]
     choices: Vec<nomd_core::Choice>,
     /// Recording the owner's answer to an item awaiting_owner, with status
     /// in_progress (this conversation takes the work) or open (back to the
     /// to-do list): the letter of the alternative they picked (a, b, ...).
+    /// One marked wait leaves the item blocked instead.
     #[serde(default)]
     choice: Option<String>,
     /// Recording the owner's answer, in their words: with choice, what they

@@ -2444,5 +2444,38 @@ fn review_and_the_owners_answer_over_mcp() {
         shown.contains("b) Postgres: a server\na small one"),
         "{shown}"
     );
+    // An alternative marked wait (#595): picked, the item is blocked, out
+    // of the to-do list, though the answer asked for in_progress.
+    b.ok(
+        "set_status",
+        json!({
+            "id": 3,
+            "status": "awaiting_owner",
+            "reason": "Build it now?",
+            "choices": [
+                {"label": "build", "text": "now"},
+                {"label": "wait", "text": "not for now", "wait": true}
+            ]
+        }),
+    );
+    let shown = b.ok("show", json!({"id": 3}));
+    assert!(
+        shown.contains("  b) wait: not for now [keeps it waiting]"),
+        "{shown}"
+    );
+    let r = b.ok(
+        "set_status",
+        json!({"id": 3, "status": "in_progress", "choice": "b"}),
+    );
+    assert!(
+        r.contains("#3 -> blocked: the owner chose b, to wait"),
+        "{r}"
+    );
+    let shown = b.ok("show", json!({"id": 3, "full": true}));
+    assert!(shown.contains("status: blocked"), "{shown}");
+    assert!(
+        shown.contains("waiting on: the owner chose to wait ("),
+        "{shown}"
+    );
     b.close();
 }

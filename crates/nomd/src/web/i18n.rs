@@ -134,6 +134,10 @@ pub fn pt(en: &str) -> Option<&'static str> {
         "Answer recorded: {} goes back to the to-do list, with your answer in its body." => {
             "Resposta gravada: {} volta para a lista, com a sua resposta no corpo."
         }
+        "Answer recorded: {} waits, out of the to-do list until you ask for it, with your answer in its body." => {
+            "Resposta gravada: {} espera, fora da lista até você pedir, com a sua resposta no corpo."
+        }
+        "keeps it waiting, out of the to-do list" => "deixa esperando, fora da lista",
         "Nothing waits on you." => "Nada espera você.",
         "asked by {}" => "perguntado por {}",
         "Something else" => "Outra coisa",
@@ -142,8 +146,8 @@ pub fn pt(en: &str) -> Option<&'static str> {
         }
         "Your answer" => "Sua resposta",
         "Answer" => "Responder",
-        "Questions the agents left for you, each with its alternatives. Your answer is written to the item, which goes back to the to-do list; something else sends the proposal back to be made again." => {
-            "Perguntas que os agentes deixaram para você, cada uma com as alternativas. A sua resposta é gravada no item, que volta para a lista; outra coisa manda a proposta de volta para ser refeita."
+        "Questions the agents left for you, each with its alternatives. Your answer is written to the item, which goes back to the to-do list, or waits out of it with an alternative that keeps it waiting; something else sends the proposal back to be made again." => {
+            "Perguntas que os agentes deixaram para você, cada uma com as alternativas. A sua resposta é gravada no item, que volta para a lista, ou espera fora dela com uma alternativa que o deixa esperando; outra coisa manda a proposta de volta para ser refeita."
         }
         "Waiting on another item" => "Esperando outro item",
         "{} waiting on another item →" => "{} esperando outro item →",

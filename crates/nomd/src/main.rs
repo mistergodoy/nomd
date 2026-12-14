@@ -300,6 +300,11 @@ enum Command {
         /// means`, or only the label.
         #[arg(long = "choice")]
         choices: Vec<String>,
+        /// With `awaiting_owner`, the letter of an alternative that only
+        /// defers the item (wait, not now), repeated for each: picked, the
+        /// item is blocked with it as the reason, out of the to-do list.
+        #[arg(long = "wait", value_name = "LETTER")]
+        waits: Vec<String>,
     },
     /// Start work: the item given, or the first of the to-do list. Claims
     /// it and moves it to in_progress, then shows it.
@@ -831,6 +836,28 @@ pub(crate) fn choice_from_line(line: &str) -> nomd_core::Choice {
         }
         _ => nomd_core::Choice::new(line.trim_end_matches(':').trim(), None),
     }
+}
+
+/// The alternatives of `nomd status awaiting_owner`, those whose letters
+/// `--wait` gives marked as deferring the item (#595).
+fn with_waits(
+    choices: impl Iterator<Item = nomd_core::Choice>,
+    waits: &[String],
+) -> Result<Vec<nomd_core::Choice>> {
+    let mut choices: Vec<nomd_core::Choice> = choices.collect();
+    let last = nomd_core::Choice::letter(choices.len().clamp(1, 26) - 1);
+    for w in waits {
+        let c = nomd_core::Choice::index(w)
+            .and_then(|i| choices.get_mut(i))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "--wait takes the letter of one of the alternatives given with --choice \
+                     (a to {last}), not {w:?}"
+                )
+            })?;
+        c.wait = true;
+    }
+    Ok(choices)
 }
 
 /// `nomd answer`: the owner's answer to an item waiting on them (#554),
@@ -1755,6 +1782,7 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
             notes,
             no_notes,
             choices,
+            waits,
         } => {
             // An option left empty is not given, and one given with a
             // status it does not go with is refused by name (#315).
@@ -1773,6 +1801,9 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
             }
             if !choices.is_empty() && status != Status::AwaitingOwner {
                 anyhow::bail!("--choice is only accepted with awaiting_owner, not {status}");
+            }
+            if !waits.is_empty() && status != Status::AwaitingOwner {
+                anyhow::bail!("--wait is only accepted with awaiting_owner, not {status}");
             }
             // Whoever closes a piece of work says what was done (#215);
             // the database refuses it without that since v18 (#225). And
@@ -1805,8 +1836,7 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
                     "--summary, --note and --no-notes are only accepted with done or review"
                 );
             } else if status == Status::AwaitingOwner {
-                let choices: Vec<nomd_core::Choice> =
-                    choices.iter().map(|c| choice_from_line(c)).collect();
+                let choices = with_waits(choices.iter().map(|c| choice_from_line(c)), &waits)?;
                 store.ask_owner(id, reason.as_deref().unwrap_or(""), &choices)?;
             } else {
                 store.set_status(id, status, reason.as_deref())?;

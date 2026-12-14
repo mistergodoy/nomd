@@ -978,14 +978,24 @@ fn owner(store: &Store, q: &Query, refused: Option<&str>) -> Res {
         );
     }
     if let Some(id) = q.get("answered").and_then(|v| v.parse::<i64>().ok()) {
-        let _ = write!(
-            c,
-            "<p class=\"done\">{}</p>",
+        let link = format!("<a href=\"/item/{id}\">#{id}</a>");
+        // An alternative that keeps it waiting left it blocked (#595).
+        let waits = store
+            .get_item(id)
+            .is_ok_and(|i| i.status == Status::Blocked);
+        let said = if waits {
+            tf(
+                "Answer recorded: {} waits, out of the to-do list until you ask for it, with \
+                 your answer in its body.",
+                &[&link],
+            )
+        } else {
             tf(
                 "Answer recorded: {} goes back to the to-do list, with your answer in its body.",
-                &[&format!("<a href=\"/item/{id}\">#{id}</a>")]
+                &[&link],
             )
-        );
+        };
+        let _ = write!(c, "<p class=\"done\">{said}</p>");
     }
     if waiting.is_empty() {
         let _ = write!(c, "<p class=\"empty\">{}</p>", t("Nothing waits on you."));
@@ -1025,6 +1035,13 @@ fn owner(store: &Store, q: &Query, refused: Option<&str>) -> Res {
             if let Some(text) = &ch.text {
                 let _ = write!(c, " {}", esc(text));
             }
+            if ch.wait {
+                let _ = write!(
+                    c,
+                    " <span class=\"badge\">{}</span>",
+                    t("keeps it waiting, out of the to-do list")
+                );
+            }
             c.push_str("</label>");
         }
         let _ = write!(
@@ -1045,8 +1062,9 @@ fn owner(store: &Store, q: &Query, refused: Option<&str>) -> Res {
         "owner",
         t(
             "Questions the agents left for you, each with its alternatives. Your answer is \
-           written to the item, which goes back to the to-do list; something else sends \
-           the proposal back to be made again.",
+           written to the item, which goes back to the to-do list, or waits out of it with an \
+           alternative that keeps it waiting; something else sends the proposal back to be \
+           made again.",
         ),
         &c,
     ))
@@ -4696,5 +4714,62 @@ mod tests {
             )
             .unwrap();
         assert_eq!(events, 1);
+    }
+
+    /// An alternative that only defers the item (#595) is marked on the
+    /// form; picked, the item waits blocked, out of the to-do list, and the
+    /// page says so.
+    #[test]
+    fn an_alternative_that_waits_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let mut w = Store::open(&path, Actor::default()).unwrap();
+        w.create_item(NewItem::new(Kind::Task, "Publish")).unwrap();
+        w.start_item(Some(1), "cli").unwrap();
+        w.ask_owner(
+            1,
+            "Publish now?",
+            &[
+                Choice::new("publish", Some("today".into())),
+                Choice::new("wait", Some("not for now".into())).waiting(),
+            ],
+        )
+        .unwrap();
+        drop(w);
+        let read = Store::open_read_only(&path).unwrap();
+        let b = route(&read, "/owner", &Query::default()).body;
+        assert!(
+            b.contains(
+                "<b>b) wait</b> not for now <span class=\"badge\">keeps it waiting, out of the \
+                 to-do list</span>"
+            ),
+            "{b}"
+        );
+        let b = route(&read, "/pt/owner", &Query::default()).body;
+        assert!(b.contains("deixa esperando, fora da lista"), "{b}");
+        let h = Headers {
+            host: Some("127.0.0.1:7700".into()),
+            origin: Some("http://127.0.0.1:7700".into()),
+            fetch_site: Some("same-origin".into()),
+            content_type: Some("application/x-www-form-urlencoded".into()),
+            content_length: None,
+        };
+        let p = post(
+            "POST /owner HTTP/1.1",
+            &h,
+            &format!("token={}&id=1&choice=b", form_token()),
+            7700,
+            || &read,
+            || Store::open(&path, Actor::default()),
+        );
+        assert_eq!(p.status, 303, "{}", p.body);
+        assert_eq!(read.get_item(1).unwrap().status, Status::Blocked);
+        let after = route(&read, "/owner", &Query::parse("answered=1")).body;
+        assert!(
+            after.contains(
+                "Answer recorded: <a href=\"/item/1\">#1</a> waits, out of the to-do list"
+            ),
+            "{after}"
+        );
     }
 }

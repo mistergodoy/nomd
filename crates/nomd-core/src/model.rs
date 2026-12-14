@@ -136,6 +136,11 @@ impl Status {
 pub struct Choice {
     pub label: String,
     pub text: Option<String>,
+    /// Picking it defers the item (#595): to wait, not do it now. The
+    /// answer leaves the item blocked, with the alternative as its reason,
+    /// out of the to-do list until the owner asks for it, instead of
+    /// sending it back to work.
+    pub wait: bool,
 }
 
 impl Choice {
@@ -148,7 +153,13 @@ impl Choice {
         Choice {
             label: label.into(),
             text,
+            wait: false,
         }
+    }
+
+    /// The same alternative, deferring the item when picked (#595).
+    pub fn waiting(self) -> Self {
+        Choice { wait: true, ..self }
     }
 
     /// The letter of the alternative at `index`: `a` for the first.
@@ -169,27 +180,44 @@ impl Choice {
     }
 
     /// The column `items.choices`: one per line, the label, a tab, the
-    /// text. `None` for none.
+    /// text, and for one that defers the item another tab and `wait`
+    /// (#595). `None` for none.
     pub fn stored(choices: &[Choice]) -> Option<String> {
         (!choices.is_empty()).then(|| {
             choices
                 .iter()
-                .map(|c| format!("{}\t{}", c.label, c.text.as_deref().unwrap_or("")))
+                .map(|c| {
+                    let text = c.text.as_deref().unwrap_or("");
+                    if c.wait {
+                        format!("{}\t{text}\t{}", c.label, Self::WAIT)
+                    } else {
+                        format!("{}\t{text}", c.label)
+                    }
+                })
                 .collect::<Vec<_>>()
                 .join("\n")
         })
     }
 
-    /// Read back from [`Choice::stored`].
+    /// The third column of a stored alternative that defers the item.
+    const WAIT: &'static str = "wait";
+
+    /// Read back from [`Choice::stored`]; a line of two columns, from
+    /// before #595, does not defer.
     pub fn parse(stored: Option<&str>) -> Vec<Choice> {
         stored
             .unwrap_or_default()
             .lines()
             .filter(|l| !l.trim().is_empty())
             .map(|l| {
-                let (label, text) = l.split_once('\t').unwrap_or((l, ""));
-                let text = text.trim();
-                Choice::new(label.trim(), (!text.is_empty()).then(|| text.to_owned()))
+                let mut cols = l.splitn(3, '\t');
+                let label = cols.next().unwrap_or_default().trim();
+                let text = cols.next().unwrap_or_default().trim();
+                let wait = cols.next().is_some_and(|w| w.trim() == Self::WAIT);
+                Choice {
+                    wait,
+                    ..Choice::new(label, (!text.is_empty()).then(|| text.to_owned()))
+                }
             })
             .collect()
     }

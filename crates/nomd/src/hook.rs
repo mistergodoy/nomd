@@ -900,7 +900,14 @@ fn owner_notice(asked: &[nomd_core::Item]) -> Option<String> {
             .choices
             .iter()
             .enumerate()
-            .map(|(n, c)| format!("{}) {}", nomd_core::Choice::letter(n), c.label))
+            .map(|(n, c)| {
+                let mark = if c.wait {
+                    format!(" {}", nomd_core::WAIT_MARK)
+                } else {
+                    String::new()
+                };
+                format!("{}) {}{mark}", nomd_core::Choice::letter(n), c.label)
+            })
             .collect();
         out.push_str(&format!(
             "\n#{} {}: {} ({})",

@@ -1687,6 +1687,11 @@ impl Store {
     /// to do; another answer ([`OwnerAnswer::Other`]) asks for the
     /// proposal to be made again with it. The owner's answer is theirs to
     /// give in any conversation: a claim on the item does not stop it.
+    ///
+    /// An alternative that defers the item ([`Choice::wait`], #595) does
+    /// not send it back to work, `start` or not: it is left blocked, the
+    /// alternative picked as its reason, and no one holds it, so it stays
+    /// out of the to-do list until the owner asks for it.
     pub fn answer_owner(
         &mut self,
         id: i64,
@@ -1709,6 +1714,12 @@ impl Store {
                 .collect::<Vec<_>>()
                 .join("; ")
         };
+        let today: String = self
+            .conn
+            .query_row("SELECT strftime('%Y-%m-%d','now')", [], |r| r.get(0))?;
+        // The wait an alternative that defers the item leaves (#595): what
+        // was picked, and what the owner added when it fits on the line.
+        let mut wait = None;
         let said = match answer {
             OwnerAnswer::Choice(i, comment) => {
                 let Some(c) = cur.choices.get(*i) else {
@@ -1720,6 +1731,22 @@ impl Store {
                 };
                 let comment = clean_opt(comment.as_deref());
                 secrets::refuse_opt("the answer", comment)?;
+                if c.wait {
+                    let picked = Choice {
+                        wait: false,
+                        ..c.clone()
+                    };
+                    let mut why = format!(
+                        "the owner chose to wait ({today}): {}",
+                        choice_said(&picked)
+                    );
+                    if let Some(more) =
+                        comment.filter(|m| !m.contains(crate::render::is_line_break))
+                    {
+                        why.push_str(&format!("; {more}"));
+                    }
+                    wait = Some(why);
+                }
                 match comment {
                     Some(more) => format!("{}\n{more}", choice_line(*i, c)),
                     None => choice_line(*i, c),
@@ -1739,28 +1766,21 @@ impl Store {
                 )
             }
         };
-        let today: String = self
-            .conn
-            .query_row("SELECT strftime('%Y-%m-%d','now')", [], |r| r.get(0))?;
         let section = format!("Owner's answer ({today}, {via}) to: {question}\n{said}");
         let body = match cur.body.as_deref().map(str::trim_end) {
             Some(b) if !b.is_empty() => format!("{b}\n\n{section}"),
             _ => section,
         };
-        let to = if start {
-            Status::InProgress
-        } else {
-            Status::Open
-        };
-        let claim = if start {
-            ClaimTo::To(self.actor.holder())
-        } else {
-            ClaimTo::Release
+        let (to, claim) = match (&wait, start) {
+            (Some(_), _) => (Status::Blocked, ClaimTo::Release),
+            (None, true) => (Status::InProgress, ClaimTo::To(self.actor.holder())),
+            (None, false) => (Status::Open, ClaimTo::Release),
         };
         let status = self.apply_status(
             id,
             to,
             StatusChange {
+                reason: wait.as_deref(),
                 body: Some(body),
                 claim,
                 over_claim: true,
@@ -3293,18 +3313,34 @@ pub(crate) enum ClaimTo {
 /// What [`Store::answer_owner`] left.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Answered {
-    /// Open, or in progress for whoever recorded the answer.
+    /// Open, or in progress for whoever recorded the answer; blocked when
+    /// the owner picked an alternative that defers it (#595).
     pub status: Status,
     /// Open work the item blocks: it starts when the item is done.
     pub waiting: Vec<i64>,
 }
 
-/// `a) label: text`, as an alternative is shown and recorded.
+/// `a) label: text`, as an alternative is shown and recorded; one that
+/// defers the item says so ([`WAIT_MARK`], #595).
 pub fn choice_line(index: usize, c: &Choice) -> String {
-    match &c.text {
-        Some(t) => format!("{}) {}: {t}", Choice::letter(index), c.label),
-        None => format!("{}) {}", Choice::letter(index), c.label),
+    format!("{}) {}", Choice::letter(index), choice_said(c))
+}
+
+/// How an alternative that defers the item is marked where it is shown
+/// (#595): picked, the item waits, out of the to-do list.
+pub const WAIT_MARK: &str = "[keeps it waiting]";
+
+/// `label: text`, and the mark of one that defers the item.
+fn choice_said(c: &Choice) -> String {
+    let mut said = match &c.text {
+        Some(t) => format!("{}: {t}", c.label),
+        None => c.label.clone(),
+    };
+    if c.wait {
+        said.push(' ');
+        said.push_str(WAIT_MARK);
     }
+    said
 }
 
 /// Refuses alternatives for the owner that cannot be shown or picked
@@ -3355,6 +3391,13 @@ fn check_choices(choices: &[Choice]) -> Result<()> {
             )));
         }
         seen.push(key);
+    }
+    // Every answer deferring it is no question (#595).
+    if choices.iter().all(|c| c.wait) {
+        return Err(Error::invalid(
+            "every alternative is marked wait: at least one is to go ahead with the work (to \
+             only defer the item, set it blocked with the reason)",
+        ));
     }
     Ok(())
 }

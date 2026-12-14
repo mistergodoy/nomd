@@ -556,6 +556,8 @@ Two statuses keep work from ending, or stalling, out of sight:
   ```sh
   nomd status 7 awaiting_owner --reason "Which storage?" \
     --choice "SQLite: one file, no server" --choice "Postgres: needs a server"
+  nomd status 8 awaiting_owner --reason "Publish now?" \
+    --choice "publish: today" --choice "wait: not for now" --wait b   # b only defers it
   nomd answer                 # what waits on you, with the alternatives
   nomd answer 7 a --text "keep it small"   # pick one (and add to it)
   nomd answer 7 --text "neither: a flat file"   # something else: the agent makes a new proposal
@@ -566,7 +568,10 @@ Two statuses keep work from ending, or stalling, out of sight:
   the turn left waiting on you; and `nomd web` has a **Waiting on you** tab
   where each question is a form. An answer goes into the item's body with
   the question, and the item goes back to the to-do list (or to the
-  conversation that records it). The items it blocks start once it is done.
+  conversation that records it); an alternative that only defers it
+  (`--wait`, or `wait` in `set_status`'s choices) leaves it blocked instead,
+  out of the to-do list until you ask for it. The items it blocks start once
+  it is done.
 
 Sessions start, and `todo` lists, in this order: in progress, awaiting
 review, waiting on you, waiting on something outside, then the to-do list.

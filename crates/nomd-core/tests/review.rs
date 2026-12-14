@@ -380,6 +380,119 @@ fn another_answer_sends_the_proposal_back() {
     );
 }
 
+/// An alternative that only defers the item (#595) is marked as such, and
+/// picked it leaves the item blocked with it as the reason, held by no
+/// one, out of the to-do list, even when the conversation recording it
+/// asked to take the work; not all the alternatives may defer it.
+#[test]
+fn an_alternative_that_waits_keeps_the_item_out_of_the_to_do_list() {
+    let mut s = store();
+    let a = task(&mut s, "Publish");
+    let after = task(&mut s, "Announce it");
+    s.link(a, LinkKind::Blocks, after).unwrap();
+    let one = s.start_session(Some("one")).unwrap();
+    s.start_item(Some(a), &session_holder(one)).unwrap();
+    let e = invalid(s.ask_owner(
+        a,
+        "Publish now?",
+        &[
+            Choice::new("later", None).waiting(),
+            Choice::new("much later", None).waiting(),
+        ],
+    ));
+    assert!(e.contains("every alternative is marked wait"), "{e}");
+    s.ask_owner(
+        a,
+        "Publish now?",
+        &[
+            Choice::new("publish", Some("today".into())),
+            Choice::new("wait", Some("not for now".into())).waiting(),
+        ],
+    )
+    .unwrap();
+    let i = s.get_item(a).unwrap();
+    assert_eq!(
+        i.choices.iter().map(|c| c.wait).collect::<Vec<_>>(),
+        [false, true]
+    );
+    let shown = nomd_core::render::detail(&s.show(a).unwrap());
+    assert!(
+        shown.contains("  a) publish: today\n  b) wait: not for now [keeps it waiting]\n"),
+        "{shown}"
+    );
+    let r = s
+        .answer_owner(
+            a,
+            &OwnerAnswer::Choice(1, Some("until the licenses are in".into())),
+            "chat",
+            true,
+        )
+        .unwrap();
+    assert_eq!(r.status, Status::Blocked);
+    assert_eq!(r.waiting, [after]);
+    let i = s.get_item(a).unwrap();
+    assert_eq!((i.status, i.claimed_by.as_deref()), (Status::Blocked, None));
+    assert!(i.choices.is_empty());
+    let why = i.blocked_reason.unwrap();
+    assert!(why.starts_with("the owner chose to wait ("), "{why}");
+    assert!(
+        why.ends_with("): wait: not for now; until the licenses are in"),
+        "{why}"
+    );
+    let body = i.body.unwrap();
+    assert!(
+        body.ends_with(
+            "chat) to: Publish now?\nb) wait: not for now [keeps it waiting]\nuntil the \
+             licenses are in"
+        ),
+        "{body}"
+    );
+    assert!(s.todo().unwrap().iter().all(|t| t.id != a));
+
+    // What the owner adds over more than one line stays in the body only:
+    // the reason of a wait is one line.
+    let b = task(&mut s, "Rename");
+    s.ask_owner(
+        b,
+        "Rename now?",
+        &[Choice::new("yes", None), Choice::new("no", None).waiting()],
+    )
+    .unwrap();
+    s.set_session(None);
+    let r = s
+        .answer_owner(
+            b,
+            &OwnerAnswer::Choice(1, Some("first line\nsecond line".into())),
+            "web",
+            false,
+        )
+        .unwrap();
+    assert_eq!(r.status, Status::Blocked);
+    let why = s.get_item(b).unwrap().blocked_reason.unwrap();
+    assert!(why.ends_with("): no"), "{why}");
+}
+
+/// The alternatives are stored one per line, a tab between the label and
+/// the text, and another tab and `wait` for one that defers the item
+/// (#595); a line of two columns, as before, does not.
+#[test]
+fn alternatives_that_wait_are_stored_and_read_back() {
+    let cs = [
+        Choice::new("publish", Some("today".into())),
+        Choice::new("wait", None).waiting(),
+    ];
+    let stored = Choice::stored(&cs).unwrap();
+    assert_eq!(stored, "publish\ttoday\nwait\t\twait");
+    assert_eq!(Choice::parse(Some(&stored)), cs);
+    assert_eq!(
+        Choice::parse(Some("SQLite\tone file\nPostgres\t")),
+        [
+            Choice::new("SQLite", Some("one file".into())),
+            Choice::new("Postgres", None)
+        ]
+    );
+}
+
 /// A decision or note never waits on the owner nor goes to review; the
 /// owner's answer is refused with a secret in it.
 #[test]

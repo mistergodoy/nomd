@@ -485,6 +485,8 @@ Dois status evitam que trabalho termine, ou pare, fora de vista:
   ```sh
   nomd status 7 awaiting_owner --reason "Qual armazenamento?" \
     --choice "SQLite: um arquivo, sem servidor" --choice "Postgres: precisa de servidor"
+  nomd status 8 awaiting_owner --reason "Publicar agora?" \
+    --choice "publicar: hoje" --choice "esperar: por enquanto não" --wait b   # b só adia
   nomd answer                 # o que espera você, com as alternativas
   nomd answer 7 a --text "pequeno"   # escolhe uma (e acrescenta)
   nomd answer 7 --text "nenhuma: um arquivo simples"   # outra coisa: o agente refaz a proposta
@@ -494,8 +496,10 @@ Dois status evitam que trabalho termine, ou pare, fora de vista:
   escolha; o hook de Stop mostra, sem segurar o turno, o que o turno deixou
   esperando você; e o `nomd web` tem uma aba **Esperando você** em que cada
   pergunta é um formulário. A resposta vai para o corpo do item com a
-  pergunta, e o item volta para a lista (ou para a conversa que a grava).
-  Os itens que ele bloqueia começam quando ele termina.
+  pergunta, e o item volta para a lista (ou para a conversa que a grava);
+  uma alternativa que só adia (`--wait`, ou `wait` nas choices do
+  `set_status`) o deixa bloqueado, fora da lista até você pedir. Os itens
+  que ele bloqueia começam quando ele termina.
 
 O início da sessão e o `todo` seguem esta ordem: em andamento, esperando
 revisão, esperando você, esperando algo de fora, e a lista a fazer.

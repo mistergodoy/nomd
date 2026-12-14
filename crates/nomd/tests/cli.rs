@@ -1637,6 +1637,53 @@ fn review_and_the_owners_answer_from_the_cli() {
         "{shown}"
     );
 
+    // An alternative that only defers it (#595): `--wait` marks it, and
+    // picked it leaves the item blocked, out of the to-do list.
+    ok(d, &db, &["start", "3"]);
+    let ask = |wait: &str| {
+        nomd(
+            d,
+            &db,
+            &[
+                "status",
+                "3",
+                "awaiting_owner",
+                "--reason",
+                "Now?",
+                "--choice",
+                "go: today",
+                "--choice",
+                "wait: not for now",
+                "--wait",
+                wait,
+            ],
+        )
+    };
+    let out = ask("c");
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("--wait takes the letter"), "{err}");
+    assert!(ask("b").status.success());
+    let asked = ok(d, &db, &["answer", "3"]);
+    assert!(
+        asked.contains("    b) wait: not for now [keeps it waiting]\n"),
+        "{asked}"
+    );
+    let r = ok(d, &db, &["answer", "3", "b", "--start"]);
+    assert!(
+        r.contains("#3 -> blocked: the owner chose b, to wait"),
+        "{r}"
+    );
+    let shown = ok(d, &db, &["show", "3"]);
+    assert!(shown.contains("status: blocked"), "{shown}");
+    assert!(
+        shown.contains("waiting on: the owner chose to wait ("),
+        "{shown}"
+    );
+    let todo = ok(d, &db, &["todo"]);
+    assert!(todo.contains("#3 "), "{todo}");
+    assert!(!todo.contains("todo:\n#3 "), "{todo}");
+
     // The owner approves at a terminal (no session).
     let r = ok(d, &db, &["status", "1", "done", "--summary", "read it"]);
     assert!(r.contains("#1 -> done: approved"), "{r}");

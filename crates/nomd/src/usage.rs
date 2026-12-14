@@ -316,6 +316,11 @@ pub const CLI: &[Entry] = &[
                 "Waits on the owner's choice: the question and the alternatives (nomd answer, the web page or the chat records it).",
                 "Espera a escolha do dono: a pergunta e as alternativas (nomd answer, a página web ou o chat registram).",
             ),
+            ex(
+                r#"nomd status 12 awaiting_owner --reason "Publish now?" --choice "publish: today" --choice "wait: not for now" --wait b"#,
+                "An alternative that only defers it (--wait): picked, the item is blocked, out of the to-do list.",
+                "Uma alternativa que só adia (--wait): escolhida, o item fica bloqueado, fora da lista A Fazer.",
+            ),
         ],
     },
     Entry {
@@ -959,6 +964,11 @@ pub const MCP: &[Entry] = &[
                 r#"{"id": 12, "status": "awaiting_owner", "reason": "Which storage?", "choices": [{"label": "SQLite", "text": "one file"}, {"label": "Postgres", "text": "a server"}]}"#,
                 "Waits on the owner's choice: show them the alternatives, then record the answer.",
                 "Espera a escolha do dono: mostre as alternativas, depois registre a resposta.",
+            ),
+            ex(
+                r#"{"id": 12, "status": "awaiting_owner", "reason": "Publish now?", "choices": [{"label": "publish", "text": "today"}, {"label": "wait", "text": "not for now", "wait": true}]}"#,
+                "An alternative marked wait only defers it: picked, the item is blocked, out of the to-do list.",
+                "Uma alternativa marcada wait só adia: escolhida, o item fica bloqueado, fora da lista A Fazer.",
             ),
             ex(
                 r#"{"id": 12, "status": "in_progress", "choice": "a", "answer": "keep it simple"}"#,
