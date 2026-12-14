@@ -3,7 +3,8 @@
 //! closest in words ([`Store::similar_items`]) go to Jev with it, and Jev
 //! says whether the new one is about the same thing as one of them. Two
 //! items on one subject split what is known about it: the next session
-//! finds one and misses the other.
+//! finds one and misses the other. The second opinion on its kind is asked
+//! at the same time, on another thread (`kind_judge::alongside`, #314).
 //!
 //! The same request asks which items of any kind, close in words
 //! ([`Store::related_items`]), bear on the new one (#238): once it is

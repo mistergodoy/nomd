@@ -76,9 +76,17 @@
 //! (`Store::set_interrupt`), and refuses from then on to start a write or
 //! to record anything as given to the conversation. So a `show` cancelled
 //! while the related decisions are judged leaves the item not given, and
-//! a `create_item` cancelled while the judge of what is already recorded
-//! answers creates nothing. What it wrote before the cancellation stands,
-//! and the session's log records the call as cancelled.
+//! a `create_item` cancelled while its judges read creates nothing: both,
+//! the one of what is already recorded and the second opinion, read
+//! before the item is written (`kind_judge::alongside`). What a call wrote
+//! before the cancellation stands, and the session's log records the call
+//! as cancelled. `claim`, `start` and `set_status in_progress` write the
+//! claim before the related decisions are judged: one cancelled then
+//! leaves the item in progress under its conversation's claim, as a panic
+//! leaves what was written (#448), and the conversation sees it so in
+//! `todo` or when it calls again (the owner's answer on #314: left so).
+//! `create_item` writes after its judges: what is left is the few
+//! milliseconds of the write and the reads after it.
 
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
@@ -1117,45 +1125,57 @@ impl Nomd {
         new.due = p.due.filter(|d| !d.trim().is_empty());
         new.every = p.every;
         let (title, body) = (new.title.clone(), new.body.clone());
-        // Already recorded? (#237) The candidates under the lock, the
-        // judge outside it. The item is checked first (#245): the judge
-        // gets the title and the body, and a secret in them is refused
-        // before it leaves the machine, as invalid input is before a call.
+        // Already recorded? (#237) And a second opinion on the kind and the
+        // topic (#231, #238). What they need under the lock, the judges
+        // outside it. The item is checked first (#245): the judges get the
+        // title and the body, and a secret in them is refused before it
+        // leaves the machine, as invalid input is before a call.
         let ask = crate::similar::New {
             kind,
             title: &title,
             body: body.as_deref(),
         };
         let judge = crate::similar::from_env();
-        let candidates = self.with(false, |s| {
+        let (candidates, topics) = self.with(false, |s| {
             s.check_new_item(&new)?;
-            judge
+            let candidates = judge
                 .as_ref()
                 .map(|_| crate::similar::candidates(s, &ask, None))
-                .transpose()
+                .transpose()?;
+            Ok((candidates, crate::kind_judge::topics(s)?))
         })?;
+        // Both judges at once, before the item exists (#314, the owner's
+        // answer of 14/12/2026): a call cancelled while they read creates
+        // nothing, and the creation waits for the slower, not for both.
+        let second = crate::kind_judge::from_env();
+        let reading_ask = crate::kind_judge::Ask {
+            kind,
+            title: &title,
+            body: body.as_deref(),
+            topics: &topics,
+        };
+        let (checked, reading) =
+            crate::kind_judge::alongside(second.as_deref(), &reading_ask, || {
+                judge
+                    .zip(candidates)
+                    .map(|(judge, c)| crate::similar::judge(judge.as_ref(), &ask, c))
+            });
         let mut warn = String::new();
         let mut found = crate::similar::Found::default();
-        if let (Some(judge), Some(candidates)) = (judge, candidates) {
-            match crate::similar::judge(judge.as_ref(), &ask, candidates) {
-                Ok(f) => {
-                    if let Some(no) = f.refusal(&p.not_same_as, Via::Mcp) {
-                        return Err(no);
-                    }
-                    found = f;
+        match checked {
+            Some(Ok(f)) => {
+                if let Some(no) = f.refusal(&p.not_same_as, Via::Mcp) {
+                    return Err(no);
                 }
-                Err(e) => warn = crate::similar::not_run(kind, &e),
+                found = f;
             }
+            Some(Err(e)) => warn = crate::similar::not_run(kind, &e),
+            None => {}
         }
         let text = format!("{title}\n{}", body.as_deref().unwrap_or(""));
-        let (id, tags, topics, cited) = self.with(true, |s| {
+        let (id, tags, cited) = self.with(true, |s| {
             let id = s.create_item(new)?;
-            Ok((
-                id,
-                s.show(id)?.tags,
-                crate::kind_judge::topics(s)?,
-                s.unlinked_citations(id, &text, "")?,
-            ))
+            Ok((id, s.show(id)?.tags, s.unlinked_citations(id, &text, "")?))
         })?;
         // What a decision contradicts first (#494), then what it bears on.
         let links = format!(
@@ -1164,16 +1184,7 @@ impl Nomd {
             found.links(id, Via::Mcp),
             crate::similar::citation_note(id, &cited, &found.suggested(), Via::Mcp)
         );
-        // A second opinion on the kind and the topic (#231, #238), after the
-        // item exists and outside the store: a slow judge holds nothing.
-        let judge = crate::kind_judge::from_env();
-        let ask = crate::kind_judge::Ask {
-            kind,
-            title: &title,
-            body: body.as_deref(),
-            topics: &topics,
-        };
-        let note = crate::kind_judge::second_opinion(judge.as_deref(), id, &ask, &tags, Via::Mcp);
+        let note = crate::kind_judge::second_opinion(&reading, id, kind, &tags, Via::Mcp);
         Ok(format!("created #{id}\n{warn}{links}{note}")
             .trim_end()
             .to_owned())

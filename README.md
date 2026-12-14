@@ -286,9 +286,11 @@ nomd context --prompt "fix the upload retry" # shows what the judge kept and dro
   wants Jev only, `NOMD_JUDGE=off` turns the check off. Only topic names
   and descriptions go out.
 - **A second opinion on new items**: when an item is created
-  (`create_item`, `nomd add`), Jev reads its title and whole body. The
-  item is always created as asked; the answer adds a note when Jev reads it
-  as another kind (a note that describes a defect is a bug) or as holding
+  (`create_item`, `nomd add`), Jev reads its title and whole body, before
+  the item is written and at the same time as the check below: a creation
+  waits for the slower of the two, and one cancelled meanwhile (Esc)
+  creates nothing. The item is always created as asked; the answer adds a
+  note when Jev reads it as another kind (a note that describes a defect is a bug) or as holding
   another item of its own: a decision in a task, a bug in a test report, a
   debt in a task. Recorded only inside, it does not reach later work as
   what it is (a task closes and its decision with it), so the note asks the

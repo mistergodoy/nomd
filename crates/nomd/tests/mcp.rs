@@ -2203,10 +2203,11 @@ fn client_in_session(db: &Path, cc: &str, env: &[(&str, &str)]) -> (Client, i64)
     (c, sid)
 }
 
-/// #314: while `create_item` waits on the judge of what is already
-/// recorded, the server answers another call; cancelled meanwhile, it
-/// creates nothing, asks no second opinion and sends no answer, and the
-/// session's log has it as cancelled.
+/// #314: while `create_item` waits on its judges, the server answers
+/// another call; cancelled meanwhile, it creates nothing and sends no
+/// answer, and the session's log has it as cancelled. Both judges were
+/// asked at once, before the item: the one of what is already recorded
+/// and the second opinion on the kind.
 #[test]
 fn a_create_item_cancelled_while_judged_creates_nothing() {
     let dir = tempfile::tempdir().unwrap();
@@ -2277,10 +2278,94 @@ fn a_create_item_cancelled_while_judged_creates_nothing() {
         c.skipped
     );
     c.close();
-    // No second opinion on an item that was not created.
-    assert!(arrivals.try_recv().is_err());
+    // The fake Jev reads one request at a time: the other judge's came
+    // once the held one was let go, before the call stopped.
+    let asked: Vec<Value> = std::iter::once(asked)
+        .chain(arrivals.try_iter())
+        .map(|r| serde_json::from_str(&r).unwrap())
+        .collect();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    for question in ["same", "kind"] {
+        assert!(
+            asked.iter().any(|r| r["questions"].get(question).is_some()),
+            "{question}: {asked:?}"
+        );
+    }
     let s = Store::open(&db, Actor::default()).unwrap();
     assert!(s.search("from CI", 10).unwrap().is_empty());
+}
+
+/// #314, the owner's answer: the second opinion on the kind is asked
+/// before the item is written, so a `create_item` cancelled while it is
+/// read creates nothing (it was read once the item existed, and the item
+/// stayed with no `created #N` for the agent).
+#[test]
+fn a_create_item_cancelled_during_the_second_opinion_creates_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    // Nothing recorded: no candidate, so the judge of what is already
+    // recorded is not asked; the request held is the second opinion.
+    drop(Store::open(&db, Actor::default()).unwrap());
+    let (url, arrivals, release) = serve_held(
+        r#"{"answers": {"kind": {"type": "choice", "choice": "bug",
+            "probabilities": {"bug": 0.9}}}}"#,
+    );
+    let (mut c, sid) = client_in_session(
+        &db,
+        "cc-314-kind",
+        &[
+            ("NOMD_KIND_JUDGE", "jev"),
+            ("NOMD_KIND_JUDGE_URL", &url),
+            ("TYPESAFE_API_KEY", "test-key"),
+        ],
+    );
+    c.send(json!({
+        "jsonrpc": "2.0", "id": 900, "method": "tools/call",
+        "params": {"name": "create_item", "arguments": {
+            "kind": "note",
+            "title": "The upload fails on 503 from the storage"
+        }}
+    }));
+    let asked = arrivals
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the second opinion was not asked");
+    let asked: Value = serde_json::from_str(&asked).unwrap();
+    assert!(asked["questions"].get("kind").is_some(), "{asked}");
+    c.send(json!({
+        "jsonrpc": "2.0", "method": "notifications/cancelled",
+        "params": {"requestId": 900, "reason": "the owner pressed Esc"}
+    }));
+    // Read after the cancellation, while the judge holds the creation.
+    let pong = c.request("ping", json!({}));
+    assert!(pong.get("result").is_some(), "{pong}");
+    release.send(()).unwrap();
+    let calls = calls_once_logged(&db, sid, "create_item");
+    let created = calls.iter().find(|c| c.name == "create_item").unwrap();
+    assert!(
+        created
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("cancelled")),
+        "{calls:?}"
+    );
+    let listed = c.ok("list_items", json!({}));
+    assert_eq!(listed.trim(), "(nothing)", "{listed}");
+    assert!(
+        !c.skipped.iter().any(|m| m["id"] == json!(900)),
+        "{:?}",
+        c.skipped
+    );
+    // Not cancelled, the same creation reads the item and says so.
+    let out = c.ok(
+        "create_item",
+        json!({"kind": "note", "title": "The upload fails on 503 from the storage"}),
+    );
+    assert!(
+        out.starts_with("created #1\nnote: Jev reads #1 as a bug (0.90), not a note"),
+        "{out}"
+    );
+    c.close();
+    assert_eq!(arrivals.try_iter().count(), 1);
 }
 
 /// #314: a `show` cancelled while its related decisions are judged leaves

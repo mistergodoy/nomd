@@ -48,6 +48,18 @@
 //! the creation: the item is there, and the answer says the check did not
 //! run.
 //!
+//! The judge reads the item before it is created, on a thread of its own,
+//! while the check of what is already recorded (`similar.rs`) asks its
+//! judge ([`alongside`]; #314, the owner's answer of 14/12/2026). It read
+//! it once the item existed, and a call cancelled meanwhile (the owner's
+//! Esc) left the item created without the agent being told: on resuming,
+//! it created it again or took the refusal for an item it did not know
+//! of. Now a call cancelled while the judges read creates nothing, and a
+//! creation waits for the slower of the two, not for one after the other
+//! (with Jev, up to 10 s instead of 20 s). The notes name the item, so
+//! they are written once it exists ([`second_opinion`]). An item the check
+//! refuses throws the reading away: one request spent.
+//!
 //! What goes out: the item's title and its whole body, and the project's
 //! topics with their descriptions. The judge reads all
 //! of it because the point is to take what belongs apart out of the text,
@@ -163,9 +175,14 @@ impl Opinion {
     }
 }
 
-pub trait KindJudge {
+/// `Send` and `Sync`: it reads on a thread of its own ([`alongside`]).
+pub trait KindJudge: Send + Sync {
     fn judge(&self, ask: &Ask<'_>) -> Result<Opinion, String>;
 }
+
+/// What the judge read of an item about to be created: nothing without a
+/// judge; why it did not read it when it failed.
+pub type Reading = Option<Result<Opinion, String>>;
 
 /// The project's topics the judge picks from: name and description,
 /// `imported` left out (it says where an item came from, not its subject).
@@ -232,31 +249,53 @@ fn definition(kind: Kind) -> &'static str {
     }
 }
 
-/// The lines the answer to a creation adds: empty when there is no judge
-/// or it reads the item as the agent did. `tags`: the item's topics; `via`:
-/// who reads them, for the calls they name (#378).
-pub fn second_opinion(
+/// Has `judge` read the item in `ask` on a thread of its own while `other`
+/// (the check of what is already recorded) runs on this one, and gives
+/// back both: before the item is created, and in the time of the slower
+/// (see the module's documentation). Without a judge, only `other` runs.
+pub fn alongside<T>(
     judge: Option<&dyn KindJudge>,
-    id: i64,
     ask: &Ask<'_>,
-    tags: &[String],
-    via: Via,
-) -> String {
+    other: impl FnOnce() -> T,
+) -> (T, Reading) {
     let Some(judge) = judge else {
-        return String::new();
+        return (other(), None);
     };
-    match judge.judge(ask) {
-        Ok(mut o) => {
-            // Only a topic of the project (a model may answer another).
-            if o.topic
-                .as_ref()
-                .is_some_and(|(t, _)| !ask.topics.iter().any(|(n, _)| n == t))
-            {
-                o.topic = None;
-            }
-            notes(id, ask.kind, &o, tags, via)
-        }
-        Err(e) => format!("note: the second opinion on the kind did not run: {e}\n"),
+    std::thread::scope(|scope| {
+        let reading = scope.spawn(|| read(judge, ask));
+        let out = other();
+        // A panic in the judge is the creation's, as when it read on this
+        // thread: an MCP call answers it as a tool error (#255).
+        let reading = reading
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        (out, Some(reading))
+    })
+}
+
+/// What `judge` reads of the item in `ask`, with only a topic of the
+/// project (a model may answer another).
+fn read(judge: &dyn KindJudge, ask: &Ask<'_>) -> Result<Opinion, String> {
+    let mut o = judge.judge(ask)?;
+    if o.topic
+        .as_ref()
+        .is_some_and(|(t, _)| !ask.topics.iter().any(|(n, _)| n == t))
+    {
+        o.topic = None;
+    }
+    Ok(o)
+}
+
+/// The lines the answer to the creation of item `id`, a `kind`, adds for
+/// what the judge read before it existed ([`alongside`]): empty when there
+/// is no judge or it reads the item as the agent did. `tags`: the item's
+/// topics, as created; `via`: who reads them, for the calls they name
+/// (#378).
+pub fn second_opinion(reading: &Reading, id: i64, kind: Kind, tags: &[String], via: Via) -> String {
+    match reading {
+        None => String::new(),
+        Some(Ok(o)) => notes(id, kind, o, tags, via),
+        Some(Err(e)) => format!("note: the second opinion on the kind did not run: {e}\n"),
     }
 }
 
@@ -639,8 +678,15 @@ mod tests {
         }
     }
 
+    /// What the creation of item 7, a `kind` tagged `tags`, is told of
+    /// what `judge` read before it.
+    fn told(judge: Option<&dyn KindJudge>, ask: &Ask<'_>, tags: &[String]) -> String {
+        let ((), reading) = alongside(judge, ask, || ());
+        second_opinion(&reading, 7, ask.kind, tags, Via::Mcp)
+    }
+
     fn said(judge: &Fake, kind: Kind) -> String {
-        second_opinion(Some(judge), 7, &ask(kind), &["net".to_owned()], Via::Mcp)
+        told(Some(judge), &ask(kind), &["net".to_owned()])
     }
 
     fn opinion(kind: Kind, p: f64, inside: &[(Kind, f64)]) -> Fake {
@@ -672,15 +718,13 @@ mod tests {
             topic: Some((topic.to_owned(), p)),
         }));
         let tags: Vec<String> = tags.iter().map(|t| (*t).to_owned()).collect();
-        second_opinion(
+        told(
             Some(&judge),
-            7,
             &Ask {
                 topics: &topics,
                 ..ask(Kind::Task)
             },
             &tags,
-            Via::Mcp,
         )
     }
 
@@ -847,11 +891,59 @@ mod tests {
 
     #[test]
     fn no_judge_says_nothing_and_a_failure_does_not_stop_anything() {
-        assert_eq!(second_opinion(None, 7, &ask(Kind::Task), &[], Via::Mcp), "");
+        assert_eq!(told(None, &ask(Kind::Task), &[]), "");
         let n = said(&Fake(Err("no answer in 10 s".into())), Kind::Task);
         assert_eq!(
             n,
             "note: the second opinion on the kind did not run: no answer in 10 s\n"
+        );
+    }
+
+    /// #314: the judge reads while the check of what is already recorded
+    /// runs, not after it. Each waits here for the other: read one after
+    /// the other, the check would wait 5 s for a judge not started.
+    #[test]
+    fn the_judge_reads_alongside_the_other_check() {
+        use std::sync::Mutex;
+        use std::sync::mpsc::{Receiver, Sender, channel};
+        struct Waits {
+            started: Mutex<Sender<()>>,
+            go: Mutex<Receiver<()>>,
+        }
+        impl KindJudge for Waits {
+            fn judge(&self, _: &Ask<'_>) -> Result<Opinion, String> {
+                let _ = self.started.lock().unwrap().send(());
+                self.go
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .map_err(|_| "never let go".to_owned())?;
+                Ok(Opinion {
+                    by: "Jev".into(),
+                    scored: true,
+                    kind: Kind::Bug,
+                    p: 0.9,
+                    inside: Vec::new(),
+                    topic: None,
+                })
+            }
+        }
+        let (started, judging) = channel();
+        let (go, wait) = channel();
+        let judge = Waits {
+            started: Mutex::new(started),
+            go: Mutex::new(wait),
+        };
+        let (checked, reading) = alongside(Some(&judge), &ask(Kind::Note), || {
+            let under_way = judging.recv_timeout(Duration::from_secs(5)).is_ok();
+            go.send(()).unwrap();
+            under_way
+        });
+        assert!(checked, "the judge read only after the check");
+        let n = second_opinion(&reading, 7, Kind::Note, &[], Via::Mcp);
+        assert!(
+            n.starts_with("note: Jev reads #7 as a bug (0.90), not a note"),
+            "{n}"
         );
     }
 

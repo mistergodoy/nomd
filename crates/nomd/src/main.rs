@@ -1534,55 +1534,55 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
             new.permanent = permanent;
             new.refs = files.into_iter().map(|f| (RefKind::File, f)).collect();
             new.tags = tags;
-            // Checked before the judge gets the title and the body (#245):
+            // Checked before the judges get the title and the body (#245):
             // a secret is refused before it leaves the machine.
             store.check_new_item(&new)?;
-            // Already recorded? (#237)
+            let (title, body) = (new.title.clone(), new.body.clone());
+            // Already recorded? (#237) And a second opinion on the kind and
+            // the topic (#231, #238): both judges at once, before the item
+            // exists, as `create_item` asks them (#314).
+            let ask = similar::New {
+                kind,
+                title: &title,
+                body: body.as_deref(),
+            };
+            let topics = kind_judge::topics(store)?;
+            let reading_ask = kind_judge::Ask {
+                kind,
+                title: &title,
+                body: body.as_deref(),
+                topics: &topics,
+            };
+            let second = kind_judge::from_env();
+            let same = similar::from_env();
+            let (checked, reading) = kind_judge::alongside(second.as_deref(), &reading_ask, || {
+                same.map(|judge| similar::check(&*store, judge.as_ref(), &ask, None))
+            });
             let mut warn = String::new();
             let mut found = similar::Found::default();
-            if let Some(judge) = similar::from_env() {
-                let ask = similar::New {
-                    kind,
-                    title: &new.title,
-                    body: new.body.as_deref(),
-                };
-                match similar::check(store, judge.as_ref(), &ask, None) {
-                    Ok(f) => {
-                        if let Some(no) = f.refusal(&not_same_as, Via::Cli) {
-                            anyhow::bail!("{no}");
-                        }
-                        found = f;
+            match checked {
+                Some(Ok(f)) => {
+                    if let Some(no) = f.refusal(&not_same_as, Via::Cli) {
+                        anyhow::bail!("{no}");
                     }
-                    Err(e) => warn = similar::not_run(kind, &e),
+                    found = f;
                 }
+                Some(Err(e)) => warn = similar::not_run(kind, &e),
+                None => {}
             }
-            let ask = (new.kind, new.title.clone(), new.body.clone());
-            let text = format!("{}\n{}", ask.1, ask.2.as_deref().unwrap_or(""));
+            let text = format!("{title}\n{}", body.as_deref().unwrap_or(""));
             let id = store.create_item(new)?;
             outln!("created #{id}");
             let cited = store.unlinked_citations(id, &text, "")?;
+            let tags = store.show(id)?.tags;
             // What a decision contradicts first (#494), then what it bears
-            // on.
+            // on, then what the second opinion read.
             out!(
-                "{warn}{}{}{}",
+                "{warn}{}{}{}{}",
                 found.conflicts(id, Via::Cli),
                 found.links(id, Via::Cli),
-                similar::citation_note(id, &cited, &found.suggested(), Via::Cli)
-            );
-            // A second opinion on the kind and the topic (#231, #238), after
-            // the item exists.
-            let judge = kind_judge::from_env();
-            let topics = kind_judge::topics(store)?;
-            let ask = kind_judge::Ask {
-                kind: ask.0,
-                title: &ask.1,
-                body: ask.2.as_deref(),
-                topics: &topics,
-            };
-            let tags = store.show(id)?.tags;
-            out!(
-                "{}",
-                kind_judge::second_opinion(judge.as_deref(), id, &ask, &tags, Via::Cli)
+                similar::citation_note(id, &cited, &found.suggested(), Via::Cli),
+                kind_judge::second_opinion(&reading, id, kind, &tags, Via::Cli)
             );
         }
         Command::Citations { id, limit } => {
