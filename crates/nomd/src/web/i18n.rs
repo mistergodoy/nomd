@@ -28,7 +28,8 @@ pub enum Lang {
 thread_local! {
     static LANG: Cell<Lang> = const { Cell::new(Lang::En) };
     /// The page being answered, without the language prefix, with its
-    /// query: where the language link goes.
+    /// query: where the language link goes. Already a path of this server
+    /// (`web::link_path`, #400), never a link out of it.
     static HERE: RefCell<String> = const { RefCell::new(String::new()) };
     #[cfg(test)]
     static MISSING: RefCell<std::collections::BTreeSet<String>> =

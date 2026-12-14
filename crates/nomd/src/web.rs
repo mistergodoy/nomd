@@ -559,15 +559,30 @@ fn decode(s: &str) -> String {
 
 /// Percent-encoding for a query value.
 fn encode(s: &str) -> String {
+    percent(s, b"-_.~")
+}
+
+/// `s` percent-encoded, but for ASCII letters, digits and the bytes in
+/// `keep`.
+fn percent(s: &str, keep: &[u8]) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+        if b.is_ascii_alphanumeric() || keep.contains(&b) {
             out.push(b as char);
         } else {
             let _ = write!(out, "%{b:02X}");
         }
     }
     out
+}
+
+/// A path of this server as the `href` of a link (#400): one slash in
+/// front, and percent-encoded but for its slashes and `-_.~`. The path
+/// comes decoded, and as it was it could take the link out of the site:
+/// to the browser `//host/…` is another host, a `\` is a `/`, and a tab
+/// or a line break is dropped anywhere (`/<tab>/host`).
+fn link_path(path: &str) -> String {
+    format!("/{}", percent(path.trim_start_matches('/'), b"-_.~/"))
 }
 
 pub fn route(store: &Store, path: &str, q: &Query) -> Page {
@@ -583,9 +598,11 @@ fn route_with(store: &Store, path: &str, q: &Query, refused: Option<&str>) -> Pa
         _ => (Lang::En, path),
     };
     let path = path.trim_end_matches('/');
-    let base = if path.is_empty() { "/" } else { path };
+    // The language link goes to this page (#400: as a link, never to
+    // another site).
+    let base = link_path(path);
     let here = match q.encoded() {
-        query if query.is_empty() => base.to_owned(),
+        query if query.is_empty() => base,
         query => format!("{base}?{query}"),
     };
     i18n::set(lang, here);
@@ -3798,6 +3815,48 @@ mod tests {
         );
         assert!(get(&s, "/pt/").body.contains("<html lang=\"pt-BR\">"));
         assert_eq!(get(&s, "/ptx").status, 404);
+    }
+
+    /// The language link stays on this server whatever the path (#400):
+    /// one the browser would read as another host (`//host`, `\host`, or
+    /// with a tab or a line break, which it drops) goes to a path of this
+    /// one, the query kept; `%2F` comes to the route already decoded.
+    #[test]
+    fn the_language_link_stays_on_this_server() {
+        let s = store();
+        let lang_href = |p: &Page| {
+            p.body
+                .split("<a class=\"lang\" href=\"")
+                .nth(1)
+                .and_then(|rest| rest.split('"').next())
+                .unwrap()
+                .to_owned()
+        };
+        for (path, href) in [
+            ("/pt//evil.example/x", "/evil.example/x"),
+            ("/pt///evil.example/x", "/evil.example/x"),
+            ("/pt/\\evil.example/x", "/%5Cevil.example/x"),
+            ("/pt/\t/evil.example/x", "/%09/evil.example/x"),
+            ("/pt/\n/evil.example/x", "/%0A/evil.example/x"),
+            ("//evil.example/x", "/pt/evil.example/x"),
+        ] {
+            let p = route(&s, path, &Query::parse("a=1"));
+            assert_eq!(p.status, 404, "{path:?}");
+            assert_eq!(lang_href(&p), format!("{href}?a=1"), "{path:?}");
+        }
+        let (p, _) = answer(
+            "GET /pt/%2F%2Fevil.example/x HTTP/1.1",
+            Some("127.0.0.1:7700"),
+            7700,
+            || &s,
+        );
+        assert_eq!(p.status, 404);
+        assert_eq!(lang_href(&p), "/evil.example/x");
+        // The page's own paths keep their link.
+        assert_eq!(lang_href(&get(&s, "/pt/item/1")), "/item/1");
+        assert_eq!(lang_href(&get(&s, "/pt")), "/");
+        assert_eq!(lang_href(&get(&s, "/item/1")), "/pt/item/1");
+        assert_eq!(lang_href(&get(&s, "/pt/sessões")), "/sess%C3%B5es");
     }
 
     /// Table rows of an item list, by item id.
