@@ -2,7 +2,8 @@
 //! decision #591 chose them.
 
 use nomd_core::{
-    Actor, Choice, Error, Kept, Kind, LinkKind, NewItem, OwnerAnswer, Status, Store, session_holder,
+    Actor, Choice, Error, ItemPatch, Kept, Kind, LinkKind, NewItem, OwnerAnswer, Status, Store,
+    session_holder,
 };
 
 fn store() -> Store {
@@ -370,6 +371,115 @@ fn returned_work_that_waits_stays_out_of_the_to_do_list() {
         "tokens discarded, the work under it is left"
     );
     assert!(s.todo().unwrap().iter().all(|t| t.id != b), "still waits");
+}
+
+/// Returned work waits while the to-do list sees it waiting (#625, from
+/// review): while any task, bug or debt, neither done nor discarded,
+/// blocks it or is under it. An item that both blocks it and is under it
+/// holds it until neither is so, whichever relation ends first; one made
+/// a decision or note no longer holds it, under it or blocking it, though
+/// open; and start without an id takes the work then.
+#[test]
+fn returned_work_waits_while_the_list_sees_it_waiting() {
+    let mut s = store();
+    let a = task(&mut s, "Lexer");
+    let one = s.start_session(Some("one")).unwrap();
+    s.set_agent(Some("worker".into()));
+    let worker = s.actor().holder();
+    s.start_item(Some(a), &worker).unwrap();
+    s.submit_review(a, Some("lexer done"), Some(&nothing()))
+        .unwrap();
+    s.set_agent(None);
+
+    // While in review: two items both under a and blocking it, one more
+    // under it, one more blocking it.
+    let under_a = |s: &mut Store, title: &str| {
+        let mut child = NewItem::new(Kind::Task, title);
+        child.parent_id = Some(a);
+        s.create_item(child).unwrap()
+    };
+    let grammar = under_a(&mut s, "Grammar");
+    let tokens = under_a(&mut s, "Tokens");
+    let messages = under_a(&mut s, "Error messages");
+    let spec = task(&mut s, "Spec");
+    for b in [grammar, tokens, spec] {
+        s.link(b, LinkKind::Blocks, a).unwrap();
+    }
+    let two = s.start_session(Some("two")).unwrap();
+    s.start_review(Some(a), &session_holder(two)).unwrap();
+    s.set_status(a, Status::InProgress, Some("no test for empty input"))
+        .unwrap();
+    let in_list = |s: &Store| s.todo().unwrap().iter().any(|t| t.id == a);
+    let why = |s: &Store| s.waiting_reason(a).unwrap();
+    assert_eq!(
+        why(&s),
+        Some(format!(
+            "it waits on #{grammar}, #{tokens}, #{spec}; open work under it: #{grammar}, \
+             #{tokens}, #{messages}"
+        ))
+    );
+    assert_eq!(s.get_item(a).unwrap().status, Status::Open);
+    assert!(!in_list(&s));
+
+    // grammar unlinked, still under a: it still holds it; moved from
+    // under it too, no longer.
+    s.unlink(grammar, LinkKind::Blocks, a).unwrap();
+    assert_eq!(
+        why(&s),
+        Some(format!(
+            "it waits on #{tokens}, #{spec}; open work under it: #{grammar}, #{tokens}, \
+             #{messages}"
+        ))
+    );
+    let off = ItemPatch {
+        parent_id: Some(None),
+        ..Default::default()
+    };
+    s.update_item(grammar, off.clone()).unwrap();
+    // tokens the other way round: moved from under a, still blocking it;
+    // unlinked too, no longer.
+    s.update_item(tokens, off).unwrap();
+    assert_eq!(
+        why(&s),
+        Some(format!(
+            "it waits on #{tokens}, #{spec}; open work under it: #{messages}"
+        ))
+    );
+    s.unlink(tokens, LinkKind::Blocks, a).unwrap();
+    assert_eq!(
+        why(&s),
+        Some(format!(
+            "it waits on #{spec}; open work under it: #{messages}"
+        ))
+    );
+    assert!(!in_list(&s));
+    for id in [grammar, tokens] {
+        assert_eq!(s.get_item(id).unwrap().status, Status::Open, "#{id}");
+    }
+
+    // messages made a note, open and still under a: it holds, it does
+    // not pend. spec made a decision, still linked: it no longer blocks.
+    let kind = |k: Kind| ItemPatch {
+        kind: Some(k),
+        ..Default::default()
+    };
+    s.update_item(messages, kind(Kind::Note)).unwrap();
+    assert_eq!(why(&s), Some(format!("it waits on #{spec}")));
+    assert!(!in_list(&s));
+    s.update_item(spec, kind(Kind::Decision)).unwrap();
+    assert_eq!(why(&s), None);
+    assert!(in_list(&s));
+    let i = s.get_item(messages).unwrap();
+    assert_eq!((i.status, i.parent_id), (Status::Open, Some(a)));
+
+    s.set_session(Some(one));
+    s.set_agent(Some("worker-2".into()));
+    let next = s.actor().holder();
+    assert_eq!(s.start_item(None, &next).unwrap(), a);
+    assert_eq!(
+        s.get_item(a).unwrap().review_note.as_deref(),
+        Some("no test for empty input")
+    );
 }
 
 /// A subagent's work discarded in review is closed, not returned (#625,

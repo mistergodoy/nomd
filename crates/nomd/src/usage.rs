@@ -308,8 +308,8 @@ pub const CLI: &[Entry] = &[
             ),
             ex(
                 r#"nomd status 12 in_progress --reason "no test for empty input""#,
-                "Returns work from review, with what is missing: in progress to the main conversation that submitted it, while that one is open and the work waits on no other item; otherwise (a subagent's work, a conversation that is over, an open blocker or open work under it) it is left open: in the to-do list, or out of it until nothing it waits on is left (each done or discarded, its blocks link removed or moved from under it).",
-                "Devolve da revisão, com o que falta: em andamento para a conversa principal que enviou, enquanto ela está aberta e o trabalho não depende de outro item; senão (trabalho de subagente, conversa que acabou, bloqueador ou trabalho aberto sob ele) fica aberto: na lista A Fazer, ou fora dela até não restar nada de que dependa (cada um pronto ou descartado, sem o vínculo blocks ou tirado de sob ele).",
+                "Returns work from review, with what is missing: in progress to the main conversation that submitted it, while that one is open and the work waits on no other item; otherwise (a subagent's work, a conversation that is over, an open blocker or open work under it) it is left open: in the to-do list, or out of it while any task, bug or debt, neither done nor discarded, blocks it or is under it.",
+                "Devolve da revisão, com o que falta: em andamento para a conversa principal que enviou, enquanto ela está aberta e o trabalho não depende de outro item; senão (trabalho de subagente, conversa que acabou, bloqueador ou trabalho aberto sob ele) fica aberto: na lista A Fazer, ou fora dela enquanto uma task, bug ou debt, nem pronta nem descartada, o bloqueia ou está sob ele.",
             ),
             ex(
                 r#"nomd status 12 awaiting_owner --reason "Which storage?" --choice "SQLite: one file" --choice "Postgres: a server""#,

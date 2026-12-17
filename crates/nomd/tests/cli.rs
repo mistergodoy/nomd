@@ -1692,10 +1692,12 @@ fn review_and_the_owners_answer_from_the_cli() {
 }
 
 /// #625 from the command line, from review: work returned that waits on
-/// another item says so, and until when, not that start takes it; the
-/// blocker unlinked, though open, it is in the to-do list; returned with
-/// nothing to wait on, it is in the list too; discarded in review, only
-/// that.
+/// another item says so, and what keeps it out of the list, not that
+/// start takes it. The list reads it now: the blocker unlinked, still
+/// under it, holds it; moved from under it too, no longer; the other
+/// piece of work under it made a note, though open, holds it no more,
+/// and it is in the list. Returned with nothing to wait on, it is in the
+/// list too; discarded in review, only that.
 #[test]
 fn work_leaving_review_from_the_cli_says_where_it_went() {
     let dir = tempfile::tempdir().unwrap();
@@ -1720,6 +1722,8 @@ fn work_leaving_review_from_the_cli_says_where_it_went() {
         ok(d, &db, &submit);
     }
     ok(d, &db, &["link", "4", "blocks", "1"]);
+    ok(d, &db, &["update", "4", "--parent", "1"]);
+    ok(d, &db, &["add", "Error messages", "--parent", "1"]); // #5
     let back = |id: &str| {
         ok(
             d,
@@ -1735,8 +1739,9 @@ fn work_leaving_review_from_the_cli_says_where_it_went() {
     };
     assert_eq!(
         back("1").trim_end(),
-        "#1 returned from review -> open: it waits on #4, so it stays out of the to-do list \
-         while any of them, neither done nor discarded, still blocks it or is under it"
+        "#1 returned from review -> open: it waits on #4; open work under it: #4, #5, so it \
+         stays out of the to-do list while any task, bug or debt, neither done nor discarded, \
+         blocks it or is under it"
     );
     let todo = ok(d, &db, &["todo"]);
     assert!(
@@ -1744,12 +1749,26 @@ fn work_leaving_review_from_the_cli_says_where_it_went() {
         "{todo}"
     );
     assert!(
-        todo.contains("waiting on another item: #1 (waits on #4)"),
+        todo.contains("waiting on another item: #1 (waits on #4; open children #4, #5)"),
         "{todo}"
     );
-    // The list reads the links now: #4 unlinked, still open, holds #1 no
-    // more.
+    // The list reads the links, parents and kinds now: #4 unlinked, still
+    // under #1, holds it.
     ok(d, &db, &["unlink", "4", "blocks", "1"]);
+    let todo = ok(d, &db, &["todo"]);
+    assert!(
+        todo.contains("waiting on another item: #1 (open children #4, #5)"),
+        "{todo}"
+    );
+    // Moved from under it too, #4 holds it no more; #5 does.
+    ok(d, &db, &["update", "4", "--clear-parent"]);
+    let todo = ok(d, &db, &["todo"]);
+    assert!(
+        todo.contains("waiting on another item: #1 (open child #5)"),
+        "{todo}"
+    );
+    // #5 made a note, open and still under #1: it holds, it does not pend.
+    ok(d, &db, &["update", "5", "--kind", "note"]);
     let todo = ok(d, &db, &["todo"]);
     assert!(
         todo.contains("\n#1 ") && !todo.contains("waiting on another item"),

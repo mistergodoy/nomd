@@ -2613,9 +2613,8 @@ fn a_subagents_work_returned_from_review_goes_to_the_to_do_list() {
         r.contains(
             "it goes back in progress to the main conversation that submitted it while that one \
              is open and the work waits on no other item; otherwise, a subagent's work included, \
-             it is left open: in the to-do list, or, while it waits on an open blocker or open \
-             work under it, out of the list until none is left: each done or discarded, its \
-             blocks link removed or moved from under it"
+             it is left open: in the to-do list, or out of it while any task, bug or debt, \
+             neither done nor discarded, blocks it or is under it)"
         ),
         "{r}"
     );
@@ -2658,8 +2657,8 @@ fn a_subagents_work_returned_from_review_goes_to_the_to_do_list() {
 
 /// #625 over MCP, from review: work returned that waits on other items
 /// (open blockers, open work under it, both on one item, several of each)
-/// says so, and that it stays out of the to-do list while any of them,
-/// neither done nor discarded, still blocks it or is under it, never that
+/// says so, and that it stays out of the to-do list while any task, bug or
+/// debt, neither done nor discarded, blocks it or is under it, never that
 /// start takes it, a subagent's work as the main conversation's; start
 /// without an id passes it by, and still does once only one of its
 /// blockers is done. The list reads the links and parents now: a blocker
@@ -2738,16 +2737,16 @@ fn returned_work_that_waits_and_discarded_work_say_where_they_went() {
         returned(&mut b, 1),
         format!(
             "#1 returned from review -> open: it waits on #{blocker}, #{tokens}, so it stays out \
-             of the to-do list while any of them, neither done nor discarded, still blocks it or \
-             is under it"
+             of the to-do list while any task, bug or debt, neither done nor discarded, blocks it \
+             or is under it"
         )
     );
     assert_eq!(
         returned(&mut b, 2),
         format!(
             "#2 returned from review -> open: it waits on #{tokens}; open work under it: \
-             #{child}, #{messages}, so it stays out of the to-do list while any of them, neither \
-             done nor discarded, still blocks it or is under it"
+             #{child}, #{messages}, so it stays out of the to-do list while any task, bug or \
+             debt, neither done nor discarded, blocks it or is under it"
         ),
         "not back to session-{main}, though it is open"
     );
@@ -2821,6 +2820,100 @@ fn returned_work_that_waits_and_discarded_work_say_where_they_went() {
     s.set_status(tokens, nomd_core::Status::Discarded, None)
         .unwrap();
     assert!(in_list(&s, 2));
+}
+
+/// #625 over MCP, from review: returned work waits while the to-do list
+/// sees it waiting, as the line says (any task, bug or debt, neither done
+/// nor discarded, that blocks it or is under it), not until one of the
+/// ways out named. An item that both blocks it and is under it still
+/// holds it once unlinked, and no longer once moved from under it too;
+/// open work under it made a note no longer holds it, though open, and
+/// the loop's next subagent takes it again.
+#[test]
+fn returned_work_waits_while_the_list_sees_it_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let mut s = Store::open(&db, Actor::default()).unwrap();
+    s.create_item(nomd_core::NewItem::new(
+        nomd_core::Kind::Task,
+        "Write the lexer",
+    ))
+    .unwrap();
+    s.set_review_kinds(&[nomd_core::Kind::Task]).unwrap();
+    let main = s.start_session(Some("cc-main")).unwrap();
+    s.start_session(Some("cc-r")).unwrap();
+    drop(s);
+    let pre = |call: &str, agent: &str| pre_tool_use(&db, "cc-main", call, Some(agent));
+
+    // A subagent submits #1.
+    let mut a = Client::spawn_as(&db, Some("cc-main"));
+    a.initialize();
+    pre("tu-1", "agent-a");
+    a.ok_call("start", json!({}), "tu-1");
+    pre("tu-2", "agent-a");
+    a.ok_call(
+        "set_status",
+        json!({"id": 1, "status": "review", "summary": "Written (abc1234)", "no_notes": "x"}),
+        "tu-2",
+    );
+    a.close();
+
+    // While in review: #2 under #1 and blocking it, #3 under it.
+    let mut b = Client::spawn_as(&db, Some("cc-r"));
+    b.initialize();
+    for title in ["Pick a grammar", "Error messages"] {
+        b.ok(
+            "create_item",
+            json!({"title": title, "kind": "task", "parent_id": 1}),
+        );
+    }
+    b.ok("link", json!({"src": 2, "kind": "blocks", "dst": 1}));
+    b.ok("start", json!({"id": 1, "review": true}));
+    let r = b.ok(
+        "set_status",
+        json!({"id": 1, "status": "in_progress", "reason": "no test for empty input"}),
+    );
+    assert_eq!(
+        r,
+        "#1 returned from review -> open: it waits on #2; open work under it: #2, #3, so it \
+         stays out of the to-do list while any task, bug or debt, neither done nor discarded, \
+         blocks it or is under it"
+    );
+    let waits = |why: Option<&str>| {
+        let s = Store::open(&db, Actor::default()).unwrap();
+        assert_eq!(s.waiting_reason(1).unwrap().as_deref(), why);
+        let i = s.get_item(1).unwrap();
+        assert_eq!((i.status, i.claimed_by), (nomd_core::Status::Open, None));
+        s.todo().unwrap().iter().any(|t| t.id == 1)
+    };
+
+    // #2 unlinked is still under it: it still holds #1.
+    b.ok(
+        "link",
+        json!({"src": 2, "kind": "blocks", "dst": 1, "remove": true}),
+    );
+    assert!(!waits(Some("open work under it: #2, #3")));
+    // Moved from under it too, #2 no longer holds it, though open.
+    b.ok("update_item", json!({"id": 2, "clear_parent": true}));
+    assert!(!waits(Some("open work under it: #3")));
+    // #3 made a note, open and still under it: not work that pends.
+    b.ok("update_item", json!({"id": 3, "kind": "note"}));
+    assert!(waits(None));
+    b.close();
+
+    // The loop's next subagent takes #1 again, with what was missing.
+    let mut a = Client::spawn_as(&db, Some("cc-main"));
+    a.initialize();
+    pre("tu-3", "agent-b");
+    let r = a.ok_call("start", json!({}), "tu-3");
+    assert!(
+        r.starts_with(&format!(
+            "#1 -> in_progress, claimed by session-{main}/agent-b"
+        )),
+        "{r}"
+    );
+    assert!(r.contains("no test for empty input"), "{r}");
+    a.close();
 }
 
 /// #625 over MCP, from review: the main conversation's work returned with

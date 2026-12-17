@@ -812,10 +812,11 @@ impl Store {
     /// Returned with open, it is open whoever submitted it: the main
     /// conversation's work too, with its session open and nothing to wait
     /// on. Open, it is in the to-do list, or out of it while it waits:
-    /// while any item it waits on, neither done nor discarded, still
-    /// blocks it or is under it. The list reads the current links and
-    /// parents, so the wait also ends when the `blocks` link is removed
-    /// ([`Store::unlink`]) or that item is moved from under it.
+    /// while any task, bug or debt, neither done nor discarded, blocks it
+    /// or is under it ([`Store::waiting_reason`]). The list reads the
+    /// links, parents, kinds and statuses as they are now: an item that
+    /// both blocks it and is under it holds it until neither is so, and
+    /// one made a decision or note no longer holds it.
     pub fn set_status(&mut self, id: i64, status: Status, reason: Option<&str>) -> Result<()> {
         let cur = get_item(&self.conn, id)?;
         if status == Status::Done && cur.kind.is_work() {
