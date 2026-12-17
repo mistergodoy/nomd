@@ -3662,7 +3662,7 @@ fn inline(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     let mut prev: Option<char> = None;
-    let mut parens = NextParen::default();
+    let mut scan = LineScan::default();
     while let Some(c) = rest.chars().next() {
         let at = s.len() - rest.len();
         if c == '`'
@@ -3675,35 +3675,35 @@ fn inline(s: &str) -> String {
             continue;
         }
         if c == '!'
-            && let Some((alt, target, len)) = link_parts(s, at + 1, &mut parens)
+            && let Some(image) = link_parts(s, at + 1, &mut scan)
         {
             // Not an attached image (an outside address, a path): text.
-            if images::is_stored_name(target) {
+            if images::is_stored_name(image.target) {
                 let _ = write!(
                     out,
                     "<img src=\"/files/{}\" alt=\"{}\">",
-                    esc(target),
-                    esc(alt)
+                    esc(image.target),
+                    esc(image.label)
                 );
             } else {
-                out.push_str(&esc(&rest[..1 + len]));
+                out.push_str(&esc(&rest[..1 + image.len]));
             }
-            rest = &rest[1 + len..];
+            rest = &rest[1 + image.len..];
             prev = Some(')');
             continue;
         }
         if c == '['
-            && let Some((label, target, len)) = link_parts(s, at, &mut parens)
-            && (target.starts_with("https://") || target.starts_with("http://"))
-            && !target.contains(char::is_whitespace)
+            && let Some(link) = link_parts(s, at, &mut scan)
+            && (link.target.starts_with("https://") || link.target.starts_with("http://"))
+            && !link.spaced
         {
             let _ = write!(
                 out,
                 "<a href=\"{}\" rel=\"noreferrer noopener\">{}</a>",
-                esc(target),
-                inline(label)
+                esc(link.target),
+                inline(link.label)
             );
-            rest = &rest[len..];
+            rest = &rest[link.len..];
             prev = Some(')');
             continue;
         }
@@ -3732,16 +3732,25 @@ fn inline(s: &str) -> String {
     out
 }
 
-/// `[label](target)` at byte `at` of the line `s`: label, target and the
-/// length taken. A label holds no bracket, so it ends at the first one
-/// after the `[`, which must open `](`: a line of `[` without `](` (minified
-/// JSON) is read once, not to its end at each `[` (#412). The target ends
-/// at the next `)`, which `parens` remembers between the links of the line.
-fn link_parts<'a>(
-    s: &'a str,
-    at: usize,
-    parens: &mut NextParen,
-) -> Option<(&'a str, &'a str, usize)> {
+/// A `[label](target)` of a line, as [`link_parts`] reads it.
+struct LinkParts<'a> {
+    /// Between the brackets: a link's text, an image's alt.
+    label: &'a str,
+    /// Between the parentheses: an address, an attached image's name.
+    target: &'a str,
+    /// Whether the target holds whitespace: a link to it stays text.
+    spaced: bool,
+    /// The bytes taken, from the `[` to the `)`.
+    len: usize,
+}
+
+/// `[label](target)` at byte `at` of the line `s`. A label holds no
+/// bracket, so it ends at the first one after the `[`, which must open
+/// `](`: a line of `[` without `](` (minified JSON) is read once, not to its
+/// end at each `[` (#412). The target ends at the next `)`, and whether it
+/// holds whitespace comes from the next whitespace, both remembered in
+/// `scan` between the links of the line.
+fn link_parts<'a>(s: &'a str, at: usize, scan: &mut LineScan) -> Option<LinkParts<'a>> {
     let s2 = s[at..].strip_prefix('[')?;
     let close = s2.find(['[', ']'])?;
     if !s2[close..].starts_with("](") {
@@ -3749,22 +3758,59 @@ fn link_parts<'a>(
     }
     let label = &s2[..close];
     let from = at + 1 + close + 2;
-    let end = parens.find(s, from)?;
+    let end = scan.paren.find(s, from)?;
     let target = &s[from..end];
-    (!label.is_empty() && !target.is_empty()).then_some((label, target, end + 1 - at))
+    if label.is_empty() || target.is_empty() {
+        return None;
+    }
+    // The target holds whitespace when the first one after `](` comes
+    // before its `)`: read from the cache, not the whole target at each
+    // `[` (a line of `[a](http://x` ending in ` )`, #412).
+    let spaced = scan.space.find(s, from).is_some_and(|w| w < end);
+    Some(LinkParts {
+        label,
+        target,
+        spaced,
+        len: end + 1 - at,
+    })
 }
 
-/// The next `)` of a line from a byte on, for [`link_parts`]. It keeps the
-/// last search, which still answers for any later byte up to the `)` it
-/// found: the targets of a line are looked for in order, so a line of
-/// `[a](x` without `)` is read once, not to its end at each `](` (#412).
-#[derive(Default)]
-struct NextParen {
-    /// Where the last search started and the `)` it found, if any.
+/// The searches [`link_parts`] makes along one line. The targets of a
+/// line are looked for in order, so each search answers until the match it
+/// found is passed and the line is read a bounded number of times, not to
+/// its end at each `](` (#412).
+struct LineScan {
+    /// The next `)`: where a target ends.
+    paren: NextMatch,
+    /// The next whitespace: a target holding one is no link.
+    space: NextMatch,
+}
+
+impl Default for LineScan {
+    fn default() -> Self {
+        Self {
+            paren: NextMatch::new(|t| t.find(')')),
+            space: NextMatch::new(|t| t.find(char::is_whitespace)),
+        }
+    }
+}
+
+/// The next match of one search in a line from a byte on. It keeps the
+/// last search, which still answers for any later byte up to the match it
+/// found (or for any byte, when it found none).
+struct NextMatch {
+    /// The search: the byte of the first match in the text given.
+    search: fn(&str) -> Option<usize>,
+    /// Where the last search started and the match it found, if any.
     last: Option<(usize, Option<usize>)>,
 }
 
-impl NextParen {
+impl NextMatch {
+    fn new(search: fn(&str) -> Option<usize>) -> Self {
+        Self { search, last: None }
+    }
+
+    /// The byte of the first match in `s` at or after `from`.
     fn find(&mut self, s: &str, from: usize) -> Option<usize> {
         if let Some((start, found)) = self.last
             && start <= from
@@ -3772,7 +3818,7 @@ impl NextParen {
         {
             return found;
         }
-        let found = s[from..].find(')').map(|i| from + i);
+        let found = (self.search)(&s[from..]).map(|i| from + i);
         self.last = Some((from, found));
         found
     }
@@ -4591,6 +4637,28 @@ mod tests {
             inline("[a](x [b](https://y)"),
             "[a](x <a href=\"https://y\" rel=\"noreferrer noopener\">b</a>"
         );
+        assert_eq!(
+            inline("[a](https://x [b](https://y)"),
+            "[a](https://x <a href=\"https://y\" rel=\"noreferrer noopener\">b</a>"
+        );
+        // Whitespace in a target, of any kind and anywhere before its `)`,
+        // leaves the link as text; after the `)` it does not count. The
+        // second link reuses the space the first one found after its `)`.
+        assert_eq!(inline("[a](https://x y)"), "[a](https://x y)");
+        assert_eq!(inline("[a](https://x )"), "[a](https://x )");
+        assert_eq!(inline("[a](https://x\ty)"), "[a](https://x\ty)");
+        assert_eq!(inline("[a](https://x\u{a0}y)"), "[a](https://x\u{a0}y)");
+        assert_eq!(
+            inline("[a](https://x)[b](https://y) [c](https://z w) [d](https://v)"),
+            "<a href=\"https://x\" rel=\"noreferrer noopener\">a</a>\
+             <a href=\"https://y\" rel=\"noreferrer noopener\">b</a> \
+             [c](https://z w) <a href=\"https://v\" rel=\"noreferrer noopener\">d</a>"
+        );
+        // An image's target is not refused for whitespace: it is text whole.
+        assert_eq!(
+            inline("![x](a b) #1"),
+            "![x](a b) <a href=\"/item/1\">#1</a>"
+        );
         assert_eq!(inline("<script>"), "&lt;script&gt;");
         assert_eq!(inline("a#1 and #2"), "a#1 and <a href=\"/item/2\">#2</a>");
         assert_eq!(inline("**"), "**");
@@ -4600,13 +4668,21 @@ mod tests {
     }
 
     /// #412: a line of 1 MiB with a `[` at every few bytes and no `](`
-    /// (minified JSON), or a `](` at every few and no `)`, was read to its
-    /// end at each one: minutes for the item page, with the store locked
-    /// for every other tab. Now each line is read a bounded number of times.
+    /// (minified JSON), a `](` at every few and no `)`, or `[a](http://x`
+    /// repeated up to one ` )` (every target sharing that `)` and that
+    /// space), was read to its end at each one: minutes for the item page,
+    /// with the store locked for every other tab. Now each line is read a
+    /// bounded number of times.
     #[test]
     fn long_lines_of_brackets_render_in_linear_time() {
-        for unit in ["[1,2],", "[](", "![a](x "] {
-            let line = unit.repeat((1 << 20) / unit.len());
+        for (unit, end) in [
+            ("[1,2],", ""),
+            ("[](", ""),
+            ("![a](x ", ""),
+            ("[a](http://x", " )"),
+            ("![a](x", " )"),
+        ] {
+            let line = unit.repeat((1 << 20) / unit.len()) + end;
             let start = Instant::now();
             let html = markdown(&line);
             let took = start.elapsed();
