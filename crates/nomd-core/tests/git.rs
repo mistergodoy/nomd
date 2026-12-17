@@ -213,27 +213,60 @@ fn the_users_log_configuration_does_not_change_what_is_read() {
     );
 }
 
+/// 2001: a time no file of a repository made by a test has.
+fn in_2001() -> std::time::SystemTime {
+    std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000)
+}
+
 /// Takes the modification time of `path` back to 2001: its stat no longer
 /// matches the index, so the next refresh of the index rewrites it.
 fn stat_changed(path: &Path) {
-    let then = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
     std::fs::File::options()
         .write(true)
         .open(path)
         .unwrap()
-        .set_modified(then)
+        .set_modified(in_2001())
         .unwrap();
 }
 
-/// #420: reading git never writes the index, so a `git add` or a `git
-/// commit` running beside a hook never finds `.git/index.lock` taken.
-/// With a file whose stat no longer matches the index, `git status`
-/// refreshes the index and writes it back under the lock unless optional
-/// locks are off (`changed_files`), and `git diff HEAD` writes it even
-/// then (`renamed_to`, which reads with `git diff-index`). The last `git
-/// status`, with the locks, shows the file makes git write it.
+/// Takes the modification time of the directory `dir` back to 2001, and
+/// gives it as the filesystem keeps it. A file created or removed in it
+/// moves it again: `.git/index.lock` taken and let go moves the one of
+/// `.git` even when git writes nothing (#420).
+fn dir_back_to_2001(dir: &Path) -> std::time::SystemTime {
+    #[cfg(windows)]
+    let handle = {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // FILE_WRITE_ATTRIBUTES, to set its times; FILE_FLAG_BACKUP_SEMANTICS,
+        // without which Windows opens no directory.
+        std::fs::File::options()
+            .access_mode(0x100)
+            .custom_flags(0x0200_0000)
+            .open(dir)
+    };
+    #[cfg(not(windows))]
+    let handle = std::fs::File::open(dir);
+    handle.unwrap().set_modified(in_2001()).unwrap();
+    modified(dir)
+}
+
+fn modified(path: &Path) -> std::time::SystemTime {
+    std::fs::metadata(path).unwrap().modified().unwrap()
+}
+
+/// #420: reading git never takes `.git/index.lock`, so a `git add` or a
+/// `git commit` running beside a hook never finds it taken. With a file
+/// whose stat no longer matches the index, `git status` refreshes the
+/// index and writes it back under the lock unless optional locks are off
+/// (`changed_files`), and `git diff HEAD` writes it even then
+/// (`renamed_to`, which reads with `git diff-index`). A lock taken and let
+/// go with nothing written leaves the index as it was, but moves the
+/// modification time of `.git`, where git creates and removes it. The two
+/// `git status` at the end, with the locks, show the test sees both: the
+/// first writes the index; the second, with nothing left to refresh, only
+/// takes the lock.
 #[test]
-fn reading_git_never_writes_the_index() {
+fn reading_git_never_takes_the_index_lock() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     sh(d, &["init", "-q", "-b", "main"]);
@@ -252,29 +285,99 @@ fn reading_git_never_writes_the_index() {
     stat_changed(&d.join("a.txt"));
     let index = || std::fs::read(d.join(".git/index")).unwrap();
     let before = index();
+    let git_dir = d.join(".git");
+    let at = dir_back_to_2001(&git_dir);
+    let untouched = |what: &str| {
+        assert!(index() == before, "{what} wrote the index");
+        assert!(
+            modified(&git_dir) == at,
+            "{what} created or removed a file in .git: took .git/index.lock"
+        );
+    };
 
     assert_eq!(git::renamed_to(d, "old.txt").as_deref(), Some("new.txt"));
-    assert!(index() == before, "renamed_to wrote the index");
+    untouched("renamed_to");
     // a.txt has its content: not changed.
     assert_eq!(git::changed_files(d), ["new.txt"]);
-    assert!(index() == before, "changed_files wrote the index");
+    untouched("changed_files");
     assert!(git::info(d).is_some());
     assert!(git::head_and_branch(d).is_some());
     assert_eq!(git::ls_files(d).unwrap(), ["a.txt", "new.txt"]);
     assert!(git::unpushed_files(d).is_empty());
     assert_eq!(git::worktrees(d).len(), 1);
-    assert!(index() == before, "a read wrote the index");
+    let head = git::head_commit(d).unwrap();
+    assert!(git::is_ancestor(d, &head, &head));
+    assert_eq!(git::head_moves(d, &head, &head, 5).len(), 1);
+    assert_eq!(git::merge_base(d, "HEAD", "main"), Some(head));
+    assert_eq!(git::local_branches(d), ["main"]);
+    assert!(git::renames(d).is_empty());
+    assert!(git::amended_from(d).is_empty());
+    assert_eq!(git::default_branch(d).as_deref(), Some("main"));
+    untouched("a read");
 
-    let status = Command::new("git")
-        .args(["status", "--porcelain"])
-        .env_remove("GIT_OPTIONAL_LOCKS")
+    let locked_status = || {
+        let status = Command::new("git")
+            .args(["status", "--porcelain"])
+            .env_remove("GIT_OPTIONAL_LOCKS")
+            .current_dir(d)
+            .output()
+            .unwrap();
+        assert!(status.status.success());
+    };
+    locked_status();
+    let written = index();
+    assert!(
+        written != before,
+        "git status with its locks did not write the index: nothing above was tested"
+    );
+    let at = dir_back_to_2001(&git_dir);
+    locked_status();
+    assert!(index() == written, "the second git status wrote the index");
+    assert!(
+        modified(&git_dir) != at,
+        "a lock taken and let go did not move .git: nothing above was tested"
+    );
+}
+
+/// #420, from its review: `renamed_to` compares HEAD with the worktree
+/// (`git diff-index` without `--cached`, as `git diff HEAD` did before),
+/// not with the index alone. Two renames only the worktree holds: a file
+/// moved without git, its new name staged and the removal of the old one
+/// not (`git add new`); and one whose new name is only intended (`git add
+/// -N`). In the index, the old names are still there and the intended one
+/// is empty: neither is a rename, as the diff of the index at the end
+/// shows.
+#[test]
+fn renamed_to_finds_a_rename_only_the_worktree_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    sh(d, &["init", "-q", "-b", "main"]);
+    sh(d, &["config", "user.name", "t"]);
+    sh(d, &["config", "user.email", "t@example.invalid"]);
+    sh(d, &["config", "core.autocrlf", "false"]);
+    let lines = |word: &str| -> String { (1..=50).map(|n| format!("{word} {n}\n")).collect() };
+    std::fs::write(d.join("old.txt"), lines("line")).unwrap();
+    std::fs::write(d.join("two.txt"), lines("row")).unwrap();
+    sh(d, &["add", "-A"]);
+    sh(d, &["commit", "-qm", "init"]);
+    std::fs::rename(d.join("old.txt"), d.join("new.txt")).unwrap();
+    sh(d, &["add", "new.txt"]);
+    std::fs::rename(d.join("two.txt"), d.join("three.txt")).unwrap();
+    sh(d, &["add", "-N", "three.txt"]);
+
+    assert_eq!(git::renamed_to(d, "old.txt").as_deref(), Some("new.txt"));
+    assert_eq!(git::renamed_to(d, "two.txt").as_deref(), Some("three.txt"));
+
+    let cached = Command::new("git")
+        .args(["diff-index", "--cached", "-M", "--name-status", "HEAD"])
         .current_dir(d)
         .output()
         .unwrap();
-    assert!(status.status.success());
+    assert!(cached.status.success());
+    let cached = String::from_utf8(cached.stdout).unwrap();
     assert!(
-        index() != before,
-        "git status with its locks did not write the index: nothing above was tested"
+        !cached.lines().any(|l| l.starts_with('R')),
+        "the index holds a rename: nothing above was tested\n{cached}"
     );
 }
 

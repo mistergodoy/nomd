@@ -817,14 +817,48 @@ fn git(dir: &Path, args: &[&str]) {
     assert!(ok, "git {args:?}");
 }
 
-/// #420: no hook writes the index, so a `git add` or a `git commit` beside
-/// one never finds `.git/index.lock` taken; and a message's hook runs `git
-/// status` once, its context taking the files the session's draft got.
-/// A file whose stat no longer matches the index makes `git status` write
-/// it back unless optional locks are off; `GIT_TRACE` lists the git
-/// commands each hook runs.
+/// 2001: a time no file of a repository made by a test has.
+fn in_2001() -> std::time::SystemTime {
+    std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000)
+}
+
+/// Takes the modification time of the directory `dir` back to 2001, and
+/// gives it as the filesystem keeps it. A file created or removed in it
+/// moves it again: `.git/index.lock` taken and let go moves the one of
+/// `.git` even when git writes nothing (#420).
+fn dir_back_to_2001(dir: &Path) -> std::time::SystemTime {
+    #[cfg(windows)]
+    let handle = {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // FILE_WRITE_ATTRIBUTES, to set its times; FILE_FLAG_BACKUP_SEMANTICS,
+        // without which Windows opens no directory.
+        std::fs::File::options()
+            .access_mode(0x100)
+            .custom_flags(0x0200_0000)
+            .open(dir)
+    };
+    #[cfg(not(windows))]
+    let handle = std::fs::File::open(dir);
+    handle.unwrap().set_modified(in_2001()).unwrap();
+    modified(dir)
+}
+
+fn modified(path: &Path) -> std::time::SystemTime {
+    std::fs::metadata(path).unwrap().modified().unwrap()
+}
+
+/// #420: no hook takes `.git/index.lock`, so a `git add` or a `git commit`
+/// beside one never finds it taken; and a message's hook runs `git status`
+/// once, its context taking the files the session's draft got. A file
+/// whose stat no longer matches the index makes `git status` write it
+/// back unless optional locks are off; a lock taken and let go with
+/// nothing written moves the modification time of `.git`, where git
+/// creates and removes it. `GIT_TRACE` lists the git commands each hook
+/// runs. The two `git status` at the end, with the locks, show the test
+/// sees both: the first writes the index; the second, with nothing left
+/// to refresh, only takes the lock.
 #[test]
-fn hooks_read_git_without_writing_the_index() {
+fn hooks_read_git_without_taking_the_index_lock() {
     let dir = tempfile::tempdir().unwrap();
     let d = &dir.path().join("repo");
     std::fs::create_dir_all(d.join("src/parser")).unwrap();
@@ -845,15 +879,16 @@ fn hooks_read_git_without_writing_the_index() {
     );
     std::fs::write(d.join("src/parser/lex.rs"), "fn lex() { todo!() }\n").unwrap();
     // Its content as committed, its stat not.
-    let then = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
     std::fs::File::options()
         .write(true)
         .open(d.join("a.txt"))
         .unwrap()
-        .set_modified(then)
+        .set_modified(in_2001())
         .unwrap();
     let index = || std::fs::read(d.join(".git/index")).unwrap();
     let before = index();
+    let git_dir = d.join(".git");
+    let at = dir_back_to_2001(&git_dir);
 
     let input = json!({"session_id": "cc-locks", "cwd": d.to_str().unwrap()});
     // The git commands a hook ran, by GIT_TRACE's lines.
@@ -878,6 +913,10 @@ fn hooks_read_git_without_writing_the_index() {
             assert!(context(&v).contains("Parsers never panic"), "{v}");
         }
         assert!(index() == before, "hook {event} wrote the index");
+        assert!(
+            modified(&git_dir) == at,
+            "hook {event} created or removed a file in .git: took .git/index.lock"
+        );
         std::fs::read_to_string(&trace)
             .unwrap()
             .lines()
@@ -895,16 +934,27 @@ fn hooks_read_git_without_writing_the_index() {
     assert_eq!(status.len(), 1, "{ran:#?}");
     traced("stop", input);
 
-    let status = Command::new("git")
-        .args(["status", "--porcelain"])
-        .env_remove("GIT_OPTIONAL_LOCKS")
-        .current_dir(d)
-        .output()
-        .unwrap();
-    assert!(status.status.success());
+    let locked_status = || {
+        let status = Command::new("git")
+            .args(["status", "--porcelain"])
+            .env_remove("GIT_OPTIONAL_LOCKS")
+            .current_dir(d)
+            .output()
+            .unwrap();
+        assert!(status.status.success());
+    };
+    locked_status();
+    let written = index();
     assert!(
-        index() != before,
+        written != before,
         "git status with its locks did not write the index: nothing above was tested"
+    );
+    let at = dir_back_to_2001(&git_dir);
+    locked_status();
+    assert!(index() == written, "the second git status wrote the index");
+    assert!(
+        modified(&git_dir) != at,
+        "a lock taken and let go did not move .git: nothing above was tested"
     );
 }
 
