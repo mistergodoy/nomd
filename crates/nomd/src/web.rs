@@ -3661,7 +3661,9 @@ fn inline(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     let mut prev: Option<char> = None;
+    let mut parens = NextParen::default();
     while let Some(c) = rest.chars().next() {
+        let at = s.len() - rest.len();
         if c == '`'
             && let Some(end) = rest[1..].find('`')
             && end > 0
@@ -3672,7 +3674,7 @@ fn inline(s: &str) -> String {
             continue;
         }
         if c == '!'
-            && let Some((alt, target, len)) = link_parts(&rest[1..])
+            && let Some((alt, target, len)) = link_parts(s, at + 1, &mut parens)
         {
             // Not an attached image (an outside address, a path): text.
             if images::is_stored_name(target) {
@@ -3690,7 +3692,7 @@ fn inline(s: &str) -> String {
             continue;
         }
         if c == '['
-            && let Some((label, target, len)) = link_parts(rest)
+            && let Some((label, target, len)) = link_parts(s, at, &mut parens)
             && (target.starts_with("https://") || target.starts_with("http://"))
             && !target.contains(char::is_whitespace)
         {
@@ -3729,19 +3731,50 @@ fn inline(s: &str) -> String {
     out
 }
 
-/// `[label](target)` at the start of `s`: label, target and the length
-/// taken.
-fn link_parts(s: &str) -> Option<(&str, &str, usize)> {
-    let s2 = s.strip_prefix('[')?;
-    let close = s2.find("](")?;
-    let label = &s2[..close];
-    if label.contains(['[', ']']) {
+/// `[label](target)` at byte `at` of the line `s`: label, target and the
+/// length taken. A label holds no bracket, so it ends at the first one
+/// after the `[`, which must open `](`: a line of `[` without `](` (minified
+/// JSON) is read once, not to its end at each `[` (#412). The target ends
+/// at the next `)`, which `parens` remembers between the links of the line.
+fn link_parts<'a>(
+    s: &'a str,
+    at: usize,
+    parens: &mut NextParen,
+) -> Option<(&'a str, &'a str, usize)> {
+    let s2 = s[at..].strip_prefix('[')?;
+    let close = s2.find(['[', ']'])?;
+    if !s2[close..].starts_with("](") {
         return None;
     }
-    let after = &s2[close + 2..];
-    let end = after.find(')')?;
-    let target = &after[..end];
-    (!label.is_empty() && !target.is_empty()).then_some((label, target, 1 + close + 2 + end + 1))
+    let label = &s2[..close];
+    let from = at + 1 + close + 2;
+    let end = parens.find(s, from)?;
+    let target = &s[from..end];
+    (!label.is_empty() && !target.is_empty()).then_some((label, target, end + 1 - at))
+}
+
+/// The next `)` of a line from a byte on, for [`link_parts`]. It keeps the
+/// last search, which still answers for any later byte up to the `)` it
+/// found: the targets of a line are looked for in order, so a line of
+/// `[a](x` without `)` is read once, not to its end at each `](` (#412).
+#[derive(Default)]
+struct NextParen {
+    /// Where the last search started and the `)` it found, if any.
+    last: Option<(usize, Option<usize>)>,
+}
+
+impl NextParen {
+    fn find(&mut self, s: &str, from: usize) -> Option<usize> {
+        if let Some((start, found)) = self.last
+            && start <= from
+            && found.is_none_or(|f| f >= from)
+        {
+            return found;
+        }
+        let found = s[from..].find(')').map(|i| from + i);
+        self.last = Some((from, found));
+        found
+    }
 }
 
 const CSS: &str = r#"
@@ -4545,12 +4578,39 @@ mod tests {
             inline("![x](https://evil.example/a.png)"),
             "![x](https://evil.example/a.png)"
         );
+        // A label holds no bracket; a target may (#412 kept both).
+        assert_eq!(
+            inline("[[a](https://x) [b]](https://y) [c](https://z/[d])"),
+            "[<a href=\"https://x\" rel=\"noreferrer noopener\">a</a> [b]](https://y) \
+             <a href=\"https://z/[d]\" rel=\"noreferrer noopener\">c</a>"
+        );
+        // A target runs to the next `)`: here the first one has a space.
+        assert_eq!(
+            inline("[a](x [b](https://y)"),
+            "[a](x <a href=\"https://y\" rel=\"noreferrer noopener\">b</a>"
+        );
         assert_eq!(inline("<script>"), "&lt;script&gt;");
         assert_eq!(inline("a#1 and #2"), "a#1 and <a href=\"/item/2\">#2</a>");
         assert_eq!(inline("**"), "**");
         assert_eq!(inline("# not a heading"), "# not a heading");
         assert_eq!(heading("#12 is a reference"), None);
         assert_eq!(heading("### Title"), Some("Title"));
+    }
+
+    /// #412: a line of 1 MiB with a `[` at every few bytes and no `](`
+    /// (minified JSON), or a `](` at every few and no `)`, was read to its
+    /// end at each one: minutes for the item page, with the store locked
+    /// for every other tab. Now each line is read a bounded number of times.
+    #[test]
+    fn long_lines_of_brackets_render_in_linear_time() {
+        for unit in ["[1,2],", "[](", "![a](x "] {
+            let line = unit.repeat((1 << 20) / unit.len());
+            let start = Instant::now();
+            let html = markdown(&line);
+            let took = start.elapsed();
+            assert_eq!(html, format!("<p>{line}</p>"), "{unit}");
+            assert!(took < Duration::from_secs(5), "{unit}: {took:?}");
+        }
     }
 
     #[test]
