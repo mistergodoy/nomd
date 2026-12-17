@@ -40,7 +40,7 @@
 //! count apart from the weak entries no judge was asked about. The
 //! messages it failed on are counted too (`prompts_judge_failed`), told
 //! apart as above: those with an entry marked so, or with the hook's
-//! notice of the failure ([`JUDGE_FAILED_PIECE`]). A message whose judge
+//! notice of the failure ([`Piece::JudgeFailed`]). A message whose judge
 //! answered and left everything out records nothing, so the messages it
 //! ran on cannot be counted.
 //!
@@ -63,7 +63,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::context::{JUDGE_FAILED_PIECE, Signal};
+use crate::context::{Piece, Signal};
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::{Result, Store};
@@ -384,7 +384,7 @@ fn stats_of(
         // A shell command's rules are no message (#305).
         if row.origin == "prompt" && row.via.as_deref() != Some("PreToolUse") {
             let m = message(&row);
-            let failed = row.piece.as_deref() == Some(JUDGE_FAILED_PIECE)
+            let failed = row.piece.as_deref() == Some(Piece::JudgeFailed.as_str())
                 || row
                     .signals
                     .as_deref()

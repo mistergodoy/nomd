@@ -94,6 +94,7 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use futures::FutureExt;
+use nomd_core::context::Piece;
 use nomd_core::session_log::{CallVia, NewCall};
 use nomd_core::topics::{NewTopic, TopicPatch};
 use nomd_core::{
@@ -304,11 +305,11 @@ impl Nomd {
             .session_id
             .map(|id| (id, store.actor().agent.clone()));
         if conv.is_some() && conv != *told {
-            if !store.has_text("instructions").map_err(err)? {
+            if !store.has_text(Piece::Instructions).map_err(err)? {
                 store
                     .record_text(
                         "start",
-                        "instructions",
+                        Piece::Instructions,
                         Some("MCP instructions"),
                         self.instructions,
                         &nomd_core::context::DEFAULT_COUNTER,
@@ -350,7 +351,7 @@ impl Nomd {
 
     /// The one-line hint `piece` (#221), the first time in this
     /// conversation; empty after that.
-    fn hint(store: &Store, piece: &'static str, via: &str, text: &str) -> String {
+    fn hint(store: &Store, piece: Piece, via: &str, text: &str) -> String {
         store
             .hint_once(piece, via, text, &nomd_core::context::DEFAULT_COUNTER)
             .ok()
@@ -1350,7 +1351,7 @@ impl Nomd {
             let related = Self::related(s, p.id, "MCP set_status");
             let hint = Self::hint(
                 s,
-                "hint-done",
+                Piece::HintDone,
                 "MCP set_status",
                 nomd_core::context::HINT_DONE,
             );
@@ -1399,7 +1400,12 @@ impl Nomd {
             // start cancelled meanwhile leaves it not given (#314).
             let related = Self::related(s, id, "MCP start");
             s.record_pull_seen(id, "MCP start", &text, mark)?;
-            let hint = Self::hint(s, "hint-done", "MCP start", nomd_core::context::HINT_DONE);
+            let hint = Self::hint(
+                s,
+                Piece::HintDone,
+                "MCP start",
+                nomd_core::context::HINT_DONE,
+            );
             Ok(Self::with_hint(
                 format!("#{id} -> in_progress, claimed by {holder}\n\n{text}\n{related}")
                     .trim_end()
@@ -1424,7 +1430,7 @@ impl Nomd {
                 .unwrap_or_else(|| "the owner".to_owned());
             let hint = Self::hint(
                 s,
-                "hint-review",
+                Piece::HintReview,
                 "MCP start",
                 nomd_core::context::HINT_REVIEW,
             );
@@ -1460,13 +1466,18 @@ impl Nomd {
                             .to_owned();
                     let _ = s.record_text(
                         "pulled",
-                        "claim",
+                        Piece::Claim,
                         Some("MCP claim"),
                         &format!("#{}: {related}", p.id),
                         &nomd_core::context::DEFAULT_COUNTER,
                     );
                 }
-                let hint = Self::hint(s, "hint-done", "MCP claim", nomd_core::context::HINT_DONE);
+                let hint = Self::hint(
+                    s,
+                    Piece::HintDone,
+                    "MCP claim",
+                    nomd_core::context::HINT_DONE,
+                );
                 Ok(Self::with_hint(
                     format!("#{} claimed by {holder}\n{related}", p.id)
                         .trim_end()
@@ -1496,7 +1507,7 @@ impl Nomd {
                 } else {
                     nomd_core::context::GUIDE
                 };
-                s.record_text("pulled", "guide", Some("MCP todo"), guide, counter)?;
+                s.record_text("pulled", Piece::Guide, Some("MCP todo"), guide, counter)?;
                 out.push_str(guide);
                 out.push_str("\n\n");
             }
@@ -1508,7 +1519,7 @@ impl Nomd {
                 if s.brief_given()? {
                     out.push_str("project: the brief, already in this conversation\n\n");
                 } else {
-                    s.record_text("pulled", "project", Some("MCP todo"), &brief, counter)?;
+                    s.record_text("pulled", Piece::Project, Some("MCP todo"), &brief, counter)?;
                     out.push_str("project:\n");
                     out.push_str(&brief);
                     out.push_str("\n\n");
@@ -1676,7 +1687,7 @@ impl Nomd {
                 && item.claimed_by.as_deref() != Some(Self::holder(s).as_str())
             {
                 let line = nomd_core::context::HINT_START.replace("{id}", &p.id.to_string());
-                let hint = Self::hint(s, "hint-start", "MCP show", &line);
+                let hint = Self::hint(s, Piece::HintStart, "MCP show", &line);
                 if !hint.is_empty() {
                     text = format!("{}\n\n{hint}\n", text.trim_end());
                 }

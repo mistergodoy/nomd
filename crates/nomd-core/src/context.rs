@@ -134,7 +134,7 @@
 //! to decide on go in with the `judge_failed` signal: the metrics tell
 //! them from entries no judge was asked about (#291). The binary picks the
 //! judge (`relevance.rs` in the `nomd` crate), and the message hook tells
-//! the conversation once that it failed ([`JUDGE_FAILED_PIECE`]).
+//! the conversation once that it failed ([`Piece::JudgeFailed`]).
 //!
 //! Rules per prompt: `always` rules not yet given, path-scoped rules whose
 //! glob matches a path in the prompt (8) or in the diff (4), and
@@ -240,9 +240,9 @@
 //! (#103; `Builder::emit` is the one way into it). An entry about an item,
 //! rule or handoff names it; any other piece (the guide, a heading, the
 //! brief, an open session, a note) is `target_type = 'text'`, named by
-//! `injections.piece`. Text said outside a context (the start's `nomd
-//! verify` notes, the Stop hook's request, the MCP server's instructions)
-//! goes in through `Store::record_text`. Such pieces count as tokens in
+//! `injections.piece` (every name in [`Piece`]). Text said outside a
+//! context (the start's `nomd verify` notes, the Stop hook's request, the
+//! MCP server's instructions) goes in through `Store::record_text`. Such pieces count as tokens in
 //! `nomd stats`, never as hit or noise, and never as given. A title line (the start's item lists, an index line) is recorded
 //! with `title_only`: it does not count as given, so it neither blocks a
 //! later full injection nor counts as hit or noise (`metrics.rs`).
@@ -440,11 +440,67 @@ pub struct Context {
     pub judge_error: Option<String>,
 }
 
-/// The piece the message hook records when it tells the conversation that
-/// the relevance judge failed (#291): once per context epoch, with the
-/// reason. The metrics count the messages it failed on by it and by
-/// [`Signal::JudgeFailed`].
-pub const JUDGE_FAILED_PIECE: &str = "judge failed";
+crate::model::str_enum!(
+    /// A piece of text about no entry (`injections.target_type = 'text'`),
+    /// by the name `injections.piece` keeps: every one that the contexts
+    /// built here, the hooks and the MCP server record, in one list for who
+    /// writes them and who reads them (the session's history names each,
+    /// #406). Entries recorded by an older or newer nomd may name one that
+    /// is not here.
+    Piece {
+        /// nomd's usage guide: the start context opens with it, the
+        /// SubagentStart hook gives a subagent its own, and `todo` brings
+        /// it to a conversation whose start never came (#257).
+        Guide => "guide",
+        /// The opening line of a context that does not open with the
+        /// guide: a resumed start's, a message's, a command's.
+        Preamble => "preamble",
+        /// A section's heading, or the index's.
+        Heading => "heading",
+        /// A line of the index about no entry, or its "... and N more".
+        Index => "index",
+        /// The current time, at the start.
+        Now => "now",
+        /// What is overdue or due soon, at the start (#122).
+        Due => "due",
+        /// The markdown files archived for conversion still waiting, at
+        /// the start (#133).
+        Md => "md",
+        /// The project brief: the start's, or `todo`'s.
+        Project => "project",
+        /// A session running in parallel, at the start.
+        OpenSession => "open session",
+        /// A summary line of the start's title lists: how many wait on
+        /// another item.
+        Waiting => "waiting",
+        /// The start's closing lines: what was left out and where it is.
+        Note => "note",
+        /// The start's `nomd verify` notes.
+        Verify => "verify",
+        /// The message hook's notice that the session's start did not come.
+        MissedStart => "missed start",
+        /// The message hook's notice that the relevance judge failed
+        /// (#291): once per context epoch, with the reason. The metrics
+        /// count the messages it failed on by it and by
+        /// [`Signal::JudgeFailed`].
+        JudgeFailed => "judge failed",
+        /// The Stop hook's request.
+        Stop => "stop",
+        /// The PreCompact hook's instructions.
+        Compact => "compact",
+        /// The MCP server's instructions.
+        Instructions => "instructions",
+        /// A claim's line saying it brought nothing related (#175).
+        Claim => "claim",
+        /// The hint after `show` of an open task, bug or debt (#221,
+        /// [`HINT_START`]).
+        HintStart => "hint-start",
+        /// The hint when work starts (#221, [`HINT_DONE`]).
+        HintDone => "hint-done",
+        /// The hint when a review starts ([`HINT_REVIEW`]).
+        HintReview => "hint-review",
+    }
+);
 
 /// An entry the relevance judge decides on: `key` is `#12` for an item,
 /// `R3` for a rule.
@@ -648,7 +704,7 @@ struct Record {
     /// What the entry is about; `None` for a piece of text of its own
     /// (`injections.target_type = 'text'`), named by `piece`.
     target: Option<Target>,
-    piece: Option<&'static str>,
+    piece: Option<Piece>,
     score: Option<f64>,
     tokens: usize,
     signals: String,
@@ -823,7 +879,7 @@ impl<'a> Builder<'a> {
 
     /// Adds a piece of text about no entry (the brief, an open session, a
     /// note) if it fits, recorded as `piece`.
-    fn push_text(&mut self, text: &str, piece: &'static str) -> bool {
+    fn push_text(&mut self, text: &str, piece: Piece) -> bool {
         self.add(text, None, Some(piece), None, &BTreeSet::new(), false)
     }
 
@@ -837,7 +893,7 @@ impl<'a> Builder<'a> {
         &mut self,
         text: &str,
         target: Option<Target>,
-        piece: Option<&'static str>,
+        piece: Option<Piece>,
         score: Option<f64>,
         signals: &BTreeSet<Signal>,
         title_only: bool,
@@ -861,7 +917,14 @@ impl<'a> Builder<'a> {
             return false;
         }
         if self.section.take().is_some() {
-            self.emit(header, None, Some("heading"), None, String::new(), false);
+            self.emit(
+                header,
+                None,
+                Some(Piece::Heading),
+                None,
+                String::new(),
+                false,
+            );
         }
         self.emit(
             text,
@@ -881,7 +944,7 @@ impl<'a> Builder<'a> {
         &mut self,
         text: String,
         target: Option<Target>,
-        piece: Option<&'static str>,
+        piece: Option<Piece>,
         score: Option<f64>,
         signals: String,
         title_only: bool,
@@ -951,13 +1014,13 @@ impl<'a> Builder<'a> {
             self.emit(
                 heading.into(),
                 None,
-                Some("heading"),
+                Some(Piece::Heading),
                 None,
                 String::new(),
                 false,
             );
             for (line, target) in std::mem::take(&mut self.index) {
-                let piece = target.is_none().then_some("index");
+                let piece = target.is_none().then_some(Piece::Index);
                 self.emit(
                     format!("{line}\n"),
                     target,
@@ -969,7 +1032,7 @@ impl<'a> Builder<'a> {
             }
             if self.overflow > 0 {
                 let more = format!("... and {} more\n", self.overflow);
-                self.emit(more, None, Some("index"), None, String::new(), false);
+                self.emit(more, None, Some(Piece::Index), None, String::new(), false);
             }
         }
         if self.out.is_empty() && !always {
@@ -977,9 +1040,9 @@ impl<'a> Builder<'a> {
         }
         if !preamble.is_empty() {
             let piece = if preamble == GUIDE {
-                "guide"
+                Piece::Guide
             } else {
-                "preamble"
+                Piece::Preamble
             };
             let text = format!("{preamble}\n");
             self.records.insert(
@@ -1085,7 +1148,7 @@ fn insert(
 impl Store {
     /// Whether this session has a recorded piece of text named `piece`
     /// (`false` without a session).
-    pub fn has_text(&self, piece: &str) -> Result<bool> {
+    pub fn has_text(&self, piece: Piece) -> Result<bool> {
         let Some(id) = self.actor().session_id else {
             return Ok(false);
         };
@@ -1107,7 +1170,7 @@ impl Store {
     pub fn record_text(
         &self,
         origin: &str,
-        piece: &'static str,
+        piece: Piece,
         via: Option<&str>,
         text: &str,
         counter: &dyn TokenCounter,
@@ -1745,7 +1808,7 @@ impl Store {
     /// limit, or that never ran, did not give it, and `todo` brings it. A
     /// subagent's conversation starts without it.
     pub fn brief_given(&self) -> Result<bool> {
-        self.text_given("project")
+        self.text_given(Piece::Project)
     }
 
     /// Whether this conversation got nomd's usage guide in its current
@@ -1754,12 +1817,12 @@ impl Store {
     /// a conversation whose start never came (#257). Decided by what was
     /// delivered, as [`Store::brief_given`].
     pub fn guide_given(&self) -> Result<bool> {
-        self.text_given("guide")
+        self.text_given(Piece::Guide)
     }
 
     /// Whether this conversation got the piece of text `piece` in its
     /// current epoch (`false` without a session).
-    pub fn text_given(&self, piece: &str) -> Result<bool> {
+    pub fn text_given(&self, piece: Piece) -> Result<bool> {
         let Some(id) = self.actor().session_id else {
             return Ok(false);
         };
@@ -1779,7 +1842,7 @@ impl Store {
     /// session (nothing to tell repeats apart).
     pub fn hint_once(
         &self,
-        piece: &'static str,
+        piece: Piece,
         via: &str,
         text: &str,
         counter: &dyn TokenCounter,
@@ -2197,17 +2260,17 @@ impl Store {
 
         // The time, first: the handoffs and items below are dated in UTC.
         if full {
-            if !b.push_text(&self.now_line()?, "now") {
+            if !b.push_text(&self.now_line()?, Piece::Now) {
                 left.lines.push("the current time");
             }
             // Then what is overdue or due soon (#122), one line.
             let due = render::due_line(&self.due_soon(DUE_WINDOW_DAYS)?);
-            if !due.is_empty() && !b.push_text(&due, "due") {
+            if !due.is_empty() && !b.push_text(&due, Piece::Due) {
                 left.lines.push("what is due soon");
             }
             // Markdown files archived for conversion still waiting (#133).
             if let Some(md) = self.md_pending_line()?
-                && !b.push_text(&md, "md")
+                && !b.push_text(&md, Piece::Md)
             {
                 left.lines.push("the markdown files to convert");
             }
@@ -2216,7 +2279,7 @@ impl Store {
         // Not recorded: it is the same every session (like the guide).
         if full && let Some(brief) = self.brief()? {
             b.section("project");
-            left.brief = !b.push_text(&brief, "project");
+            left.brief = !b.push_text(&brief, Piece::Project);
         }
 
         b.section("rules");
@@ -2260,7 +2323,7 @@ impl Store {
             b.section("other open sessions");
             for s in self.open_sessions()? {
                 let d = self.draft(s.id)?;
-                if !b.push_text(&render::open_session(&s, &d), "open session") {
+                if !b.push_text(&render::open_session(&s, &d), Piece::OpenSession) {
                     left.sessions += 1;
                 }
             }
@@ -2281,7 +2344,7 @@ impl Store {
                 b.section(section.heading.clone());
                 cut.extend(section.place(|line| match line {
                     TitleLine::Entry(t, text) => b.push_title(text, *t),
-                    TitleLine::Summary(text, _) => b.push_text(text, "waiting"),
+                    TitleLine::Summary(text, _) => b.push_text(text, Piece::Waiting),
                 }));
             }
         }
@@ -2292,7 +2355,7 @@ impl Store {
             b.section("left out");
             b.budget = usize::MAX;
             b.chars_max = chars;
-            b.push_text(&note, "note");
+            b.push_text(&note, Piece::Note);
         }
 
         b.finish(full)
@@ -3145,13 +3208,13 @@ mod tests {
         .unwrap();
         let counter = CharRatio(2.2);
         let mut b = Builder::new(&s, &counter, "prompt", 10, 0, "").unwrap();
-        assert!(b.push_text("abcdefghijk", "note"));
-        assert!(!b.push_text("lmnopqrstuv", "note"));
+        assert!(b.push_text("abcdefghijk", Piece::Note));
+        assert!(!b.push_text("lmnopqrstuv", Piece::Note));
         assert_eq!(b.used, b.records.iter().map(|r| r.tokens).sum::<usize>());
         // Under a section too: 6 + 3 for "## x\n" + 2 for "ab\n" (1 as
         // written) is past 10.
         b.section("x");
-        assert!(!b.push_text("ab", "note"));
+        assert!(!b.push_text("ab", Piece::Note));
         let c = b.finish(false).unwrap();
         assert_eq!(c.text, "abcdefghijk\n");
         assert!(c.tokens <= 10, "{c:?}");

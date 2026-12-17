@@ -14,7 +14,7 @@
 //! | `/item/N` | — | the whole item and its event history (newest first; reverted ones struck through) |
 //! | `/topics` | — | topics with description, aliases and counts by status |
 //! | `/sessions` | `nomd stats` | every session that got context or wrote, newest first: tokens at start, by messages, pulled by the agent and from the Stop hook and compactions (their sum is the history's, #212), items given and what became of them (hit, read, noise, miss), handoff by the agent or automatic |
-//! | `/session/N` | — | the session's handoff (or draft, if open), its numbers by signal, and its log (#499, `nomd_core::session_log`), in order: every call (an MCP tool with its arguments, a CLI command, a hook with the message and the commits it saw; read-only ones included; what it failed with, what its answer weighed), everything nomd put into the conversation (the guide, headings, notes, the Stop request and the MCP instructions included, #103) with what brought it, signals, score, tokens and outcome, every change the session wrote (and the claims nomd let go at its end), and where a compaction started a new context window. Filtered by kind (`show`: calls, context, changes), item (`item`) and conversation (`who`: main or a subagent), 300 entries a page (`page`) |
+//! | `/session/N` | — | the session's handoff (or draft, if open), its numbers by signal, and its log (#499, `nomd_core::session_log`), in order: every call (an MCP tool with its arguments, a CLI command, a hook with the message and the commits it saw; read-only ones included; what it failed with, what its answer weighed), everything nomd put into the conversation (the guide, headings, notes, the Stop request, the MCP instructions and the MCP tools' one-line hints included, #103, #406) with what brought it, signals, score, tokens and outcome, every change the session wrote (and the claims nomd let go at its end), and where a compaction started a new context window. Filtered by kind (`show`: calls, context, changes), item (`item`) and conversation (`who`: main or a subagent), 300 entries a page (`page`) |
 //! | `/docs` | `nomd --help` | every command (CLI and MCP tools), each with a summary and, opened, its details: read from the binary's own definitions, see [`docs`] |
 //! | `/files/<name>` | — | an image attached to an item (`nomd attach`, see `nomd_core::images`); 404 for any name no item has |
 //!
@@ -2306,7 +2306,9 @@ fn log_section(store: &Store, id: i64, st: &SessionStats, q: &Query) -> Res {
            source, the message, <code>Stop</code> at the end of a turn, a compaction, a \
            subagent's start and end), with what it failed with, what its answer weighed and \
            the commits a hook saw; calls that only read are here too. Context: everything \
-           nomd put into the conversation, under what brought it; What shows exactly the \
+           nomd put into the conversation (entries, and pieces of text such as the guide, a \
+           heading, the Stop request or the one-line hints the MCP tools give on starting \
+           and closing work), under what brought it; What shows exactly the \
            text that went in (a title line only, or the whole entry: open it to read), and a \
            title line does not count as given, neither hit nor noise. An item is not given \
            twice in one context window; after a compaction the window starts over. \
@@ -2763,28 +2765,36 @@ fn due_text(i: &Item) -> Option<String> {
     })
 }
 
-/// What a piece of text about no entry is (`Injection::piece`).
+/// What a piece of text about no entry is (`Injection::piece`): each
+/// piece nomd records has its own name (#406); one this nomd does not
+/// know (recorded by another version) is just text.
 fn piece_label(piece: &str) -> &'static str {
+    use nomd_core::context::Piece;
+    let Ok(piece) = piece.parse::<Piece>() else {
+        return t("text");
+    };
     match piece {
-        "guide" => t("usage guide"),
-        "preamble" => t("opening line"),
-        "heading" => t("heading"),
-        "project" => t("project brief"),
-        "open session" => t("open session"),
-        "index" => t("index line"),
-        "now" => t("current time"),
-        "due" => t("due dates"),
-        "md" => t("markdown files to convert"),
-        "waiting" => t("waiting line"),
-        "note" => t("note"),
-        "verify" => t("nomd verify"),
-        "stop" => t("Stop hook request"),
-        "compact" => t("compaction instructions"),
-        "instructions" => t("MCP server instructions"),
-        "claim" => t("claim with nothing related"),
-        "missed start" => t("notice of a start that did not come"),
-        nomd_core::context::JUDGE_FAILED_PIECE => t("notice that the relevance judge failed"),
-        _ => t("text"),
+        Piece::Guide => t("usage guide"),
+        Piece::Preamble => t("opening line"),
+        Piece::Heading => t("heading"),
+        Piece::Index => t("index line"),
+        Piece::Now => t("current time"),
+        Piece::Due => t("due dates"),
+        Piece::Md => t("markdown files to convert"),
+        Piece::Project => t("project brief"),
+        Piece::OpenSession => t("open session"),
+        Piece::Waiting => t("waiting line"),
+        Piece::Note => t("note"),
+        Piece::Verify => t("nomd verify"),
+        Piece::MissedStart => t("notice of a start that did not come"),
+        Piece::JudgeFailed => t("notice that the relevance judge failed"),
+        Piece::Stop => t("Stop hook request"),
+        Piece::Compact => t("compaction instructions"),
+        Piece::Instructions => t("MCP server instructions"),
+        Piece::Claim => t("claim with nothing related"),
+        Piece::HintStart => t("hint to start the work"),
+        Piece::HintDone => t("hint to close the work"),
+        Piece::HintReview => t("hint to review the work"),
     }
 }
 
@@ -4413,6 +4423,48 @@ mod tests {
         assert!(second.contains("page 2 of 2") && !second.contains("look at #1"));
         let pt = get(&s, &format!("/pt/session/{sid}?page=2")).body;
         assert!(pt.contains("página 2 de 2"), "{pt}");
+    }
+
+    /// Every piece of text nomd records has a name of its own in the
+    /// session's history, in both languages (#406): the MCP tools' hints
+    /// included. One recorded by another version is just text.
+    #[test]
+    fn every_recorded_piece_has_its_own_label() {
+        use nomd_core::context::{DEFAULT_COUNTER, HINT_DONE, Piece};
+        for lang in [i18n::Lang::En, i18n::Lang::Pt] {
+            i18n::set(lang, "/".into());
+            let generic = t("text");
+            let mut seen = BTreeSet::new();
+            for &p in Piece::ALL {
+                let label = piece_label(p.as_str());
+                assert_ne!(label, generic, "{p}");
+                assert!(seen.insert(label), "{p}: {label} names another piece too");
+            }
+            assert_eq!(piece_label("a piece of another version"), generic);
+        }
+        // The hints a show and a start bring, as the page shows them.
+        let s = store();
+        let sid = s.actor().session_id.unwrap();
+        let start = "To work on it: start 1.";
+        s.hint_once(Piece::HintStart, "MCP show", start, &DEFAULT_COUNTER)
+            .unwrap();
+        s.hint_once(Piece::HintDone, "MCP start", HINT_DONE, &DEFAULT_COUNTER)
+            .unwrap();
+        let b = get(&s, &format!("/session/{sid}")).body;
+        for label in ["hint to start the work", "hint to close the work"] {
+            assert!(
+                b.contains(&format!("<span class=\"piece\">{label}</span>")),
+                "{b}"
+            );
+        }
+        assert!(!b.contains("<span class=\"piece\">text</span>"), "{b}");
+        let pt = get(&s, &format!("/pt/session/{sid}")).body;
+        for label in ["dica de começar o trabalho", "dica de fechar o trabalho"] {
+            assert!(
+                pt.contains(&format!("<span class=\"piece\">{label}</span>")),
+                "{pt}"
+            );
+        }
     }
 
     #[test]

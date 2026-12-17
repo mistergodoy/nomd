@@ -1,13 +1,9 @@
 //! Domain types.
 
-use std::fmt;
-use std::str::FromStr;
-
-use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
-
-use crate::Error;
-
-/// A closed set of strings stored as TEXT and guarded by a CHECK in the schema.
+/// A closed set of strings stored as TEXT and guarded by a CHECK in the
+/// schema (or, as `context::Piece`, named in one place for who writes and
+/// who reads them). Its paths are whole, so any module of the crate can
+/// use it (`crate::model::str_enum!`).
 macro_rules! str_enum {
     ($(#[$meta:meta])* $name:ident { $($(#[$vmeta:meta])* $variant:ident => $s:literal),+ $(,)? }) => {
         $(#[$meta])*
@@ -22,19 +18,19 @@ macro_rules! str_enum {
             }
         }
 
-        impl fmt::Display for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        impl ::std::fmt::Display for $name {
+            fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
                 // `pad` honors width/alignment (`{:<8}`).
                 f.pad(self.as_str())
             }
         }
 
-        impl FromStr for $name {
-            type Err = Error;
-            fn from_str(s: &str) -> Result<Self, Error> {
+        impl ::std::str::FromStr for $name {
+            type Err = $crate::Error;
+            fn from_str(s: &str) -> ::std::result::Result<Self, $crate::Error> {
                 match s {
                     $($s => Ok($name::$variant),)+
-                    _ => Err(Error::Invalid(format!(
+                    _ => Err($crate::Error::Invalid(format!(
                         "invalid {}: {s:?} (expected one of: {})",
                         stringify!($name).to_lowercase(),
                         [$($s),+].join(", ")
@@ -43,19 +39,24 @@ macro_rules! str_enum {
             }
         }
 
-        impl ToSql for $name {
-            fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        impl ::rusqlite::types::ToSql for $name {
+            fn to_sql(&self) -> ::rusqlite::Result<::rusqlite::types::ToSqlOutput<'_>> {
                 Ok(self.as_str().into())
             }
         }
 
-        impl FromSql for $name {
-            fn column_result(v: ValueRef<'_>) -> FromSqlResult<Self> {
-                v.as_str()?.parse().map_err(|e: Error| FromSqlError::Other(Box::new(e)))
+        impl ::rusqlite::types::FromSql for $name {
+            fn column_result(
+                v: ::rusqlite::types::ValueRef<'_>,
+            ) -> ::rusqlite::types::FromSqlResult<Self> {
+                v.as_str()?.parse().map_err(|e: $crate::Error| {
+                    ::rusqlite::types::FromSqlError::Other(Box::new(e))
+                })
             }
         }
     };
 }
+pub(crate) use str_enum;
 
 str_enum!(
     /// What an item is.

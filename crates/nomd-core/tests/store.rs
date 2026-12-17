@@ -1856,7 +1856,13 @@ fn a_store_whose_caller_gave_up_writes_nothing_more() {
     let pulled = s.record_pull(id, "MCP show", "#1 Written before");
     assert!(matches!(pulled, Err(Error::Cancelled)), "{pulled:?}");
     let counter = nomd_core::context::DEFAULT_COUNTER;
-    let text = s.record_text("pulled", "claim", Some("MCP claim"), "nothing", &counter);
+    let text = s.record_text(
+        "pulled",
+        nomd_core::context::Piece::Claim,
+        Some("MCP claim"),
+        "nothing",
+        &counter,
+    );
     assert!(matches!(text, Err(Error::Cancelled)), "{text:?}");
     let given: i64 = s
         .connection()

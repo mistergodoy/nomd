@@ -308,14 +308,16 @@ pub fn pt(en: &str) -> Option<&'static str> {
         "Signal" => "Sinal",
         "(not recorded)" => "(não gravado)",
         "Log" => "Log",
-        "Everything that happened in this session, in order. Calls: each nomd tool the agent called over MCP (<code>MCP show</code>) with its arguments, each command it ran (<code>nomd show</code>) and each hook (<code>SessionStart</code> with its source, the message, <code>Stop</code> at the end of a turn, a compaction, a subagent's start and end), with what it failed with, what its answer weighed and the commits a hook saw; calls that only read are here too. Context: everything nomd put into the conversation, under what brought it; What shows exactly the text that went in (a title line only, or the whole entry: open it to read), and a title line does not count as given, neither hit nor noise. An item is not given twice in one context window; after a compaction the window starts over. Changes: everything the session wrote, and the claims nomd let go when it or a subagent ended. Calls are recorded from schema v24 on; entries of the same second from two conversations may interleave." => {
+        "Everything that happened in this session, in order. Calls: each nomd tool the agent called over MCP (<code>MCP show</code>) with its arguments, each command it ran (<code>nomd show</code>) and each hook (<code>SessionStart</code> with its source, the message, <code>Stop</code> at the end of a turn, a compaction, a subagent's start and end), with what it failed with, what its answer weighed and the commits a hook saw; calls that only read are here too. Context: everything nomd put into the conversation (entries, and pieces of text such as the guide, a heading, the Stop request or the one-line hints the MCP tools give on starting and closing work), under what brought it; What shows exactly the text that went in (a title line only, or the whole entry: open it to read), and a title line does not count as given, neither hit nor noise. An item is not given twice in one context window; after a compaction the window starts over. Changes: everything the session wrote, and the claims nomd let go when it or a subagent ended. Calls are recorded from schema v24 on; entries of the same second from two conversations may interleave." => {
             "Tudo o que aconteceu nesta sessão, em ordem. Chamadas: cada ferramenta do nomd que \
              o agente chamou pelo MCP (<code>MCP show</code>) com os seus argumentos, cada \
              comando que rodou (<code>nomd show</code>) e cada hook (<code>SessionStart</code> \
              com a sua origem, a mensagem, <code>Stop</code> no fim de um turno, uma \
              compactação, o início e o fim de um subagente), com o erro que deu, quanto pesou a \
              resposta e os commits que um hook viu; as chamadas que só leem também estão aqui. \
-             Contexto: tudo o que o nomd pôs na conversa, abaixo do que o trouxe; O quê mostra \
+             Contexto: tudo o que o nomd pôs na conversa (entradas e pedaços de texto como o \
+             guia, um cabeçalho, o pedido do Stop ou as dicas de uma linha que as ferramentas \
+             MCP dão ao começar e ao fechar trabalho), abaixo do que o trouxe; O quê mostra \
              exatamente o texto que entrou (só uma linha de título ou a entrada inteira: abra \
              para ler), e uma linha de título não conta como entregue, nem acerto nem ruído. Um \
              item não é entregue duas vezes na mesma janela de contexto; depois de uma \
@@ -361,6 +363,9 @@ pub fn pt(en: &str) -> Option<&'static str> {
         "claim with nothing related" => "claim sem nada relacionado",
         "notice of a start that did not come" => "aviso de início que não chegou",
         "notice that the relevance judge failed" => "aviso de falha do juiz de relevância",
+        "hint to start the work" => "dica de começar o trabalho",
+        "hint to close the work" => "dica de fechar o trabalho",
+        "hint to review the work" => "dica de revisar o trabalho",
         "text" => "texto",
         "Nothing was injected." => "Nada foi injetado.",
         "When" => "Quando",

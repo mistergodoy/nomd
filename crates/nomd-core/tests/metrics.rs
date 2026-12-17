@@ -1,6 +1,5 @@
 use nomd_core::context::{
-    DEFAULT_COUNTER, JUDGE_FAILED_PIECE, PROMPT_BUDGET, RelevanceAsk, RelevanceJudge, START_BUDGET,
-    Signal,
+    DEFAULT_COUNTER, PROMPT_BUDGET, Piece, RelevanceAsk, RelevanceJudge, START_BUDGET, Signal,
 };
 use nomd_core::metrics::{ItemOutcome, Outcome};
 use nomd_core::{Actor, ItemPatch, Kind, LinkKind, NewItem, Status, Store};
@@ -208,7 +207,7 @@ fn a_subagent_is_counted_apart() {
     s.set_agent(Some("agent-1".into()));
     s.record_text(
         "start",
-        "guide",
+        Piece::Guide,
         Some("SubagentStart"),
         "a guide",
         &DEFAULT_COUNTER,
@@ -283,7 +282,7 @@ fn the_total_is_the_sum_of_the_history_lines() {
         .unwrap();
     s.record_text(
         "stop",
-        "stop",
+        Piece::Stop,
         Some("Stop"),
         "record a handoff",
         &DEFAULT_COUNTER,
@@ -393,7 +392,7 @@ fn a_message_is_told_by_its_hook_call() {
         if missed {
             s.record_text(
                 "prompt",
-                "missed start",
+                Piece::MissedStart,
                 None,
                 "nomd: the start did not arrive",
                 &DEFAULT_COUNTER,
@@ -468,7 +467,7 @@ fn the_messages_the_judge_failed_on_count_apart() {
     assert!(ctx.judge_error.is_some());
     s.record_text(
         "prompt",
-        JUDGE_FAILED_PIECE,
+        Piece::JudgeFailed,
         None,
         "nomd: the relevance judge failed",
         &DEFAULT_COUNTER,

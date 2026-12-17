@@ -122,8 +122,8 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, anyhow, bail};
 use clap::ValueEnum;
 use nomd_core::context::{
-    COMMAND_BUDGET, DEFAULT_COUNTER, JUDGE_FAILED_PIECE, PROMPT_BUDGET, START_BUDGET, START_CHARS,
-    Shell, utf16_len,
+    COMMAND_BUDGET, DEFAULT_COUNTER, PROMPT_BUDGET, Piece, START_BUDGET, START_CHARS, Shell,
+    utf16_len,
 };
 use nomd_core::draft::Activity;
 use nomd_core::session_log::{COMMITS_MAX, CallVia, NewCall};
@@ -637,7 +637,7 @@ fn handle(event: Event, db: Option<PathBuf>, input: Input) -> Result<Option<Stri
                         more.push_str("nomd:\n");
                     }
                     more.push_str(&attention);
-                    store.record_text("start", "verify", None, &more, &DEFAULT_COUNTER)?;
+                    store.record_text("start", Piece::Verify, None, &more, &DEFAULT_COUNTER)?;
                     text.push_str(&more);
                 }
                 // Sessions that ended without a handoff and were never
@@ -670,7 +670,7 @@ fn handle(event: Event, db: Option<PathBuf>, input: Input) -> Result<Option<Stri
                 if let Some(line) = missed {
                     store.record_text(
                         "prompt",
-                        MISSED_START_PIECE,
+                        Piece::MissedStart,
                         None,
                         line,
                         &DEFAULT_COUNTER,
@@ -690,11 +690,11 @@ fn handle(event: Event, db: Option<PathBuf>, input: Input) -> Result<Option<Stri
                 // failure is recorded (#291).
                 if let Some(e) = &ctx.judge_error {
                     eprintln!("nomd: the relevance judge failed, nothing was left out: {e}");
-                    if !store.text_given(JUDGE_FAILED_PIECE)? {
+                    if !store.text_given(Piece::JudgeFailed)? {
                         let line = judge_failed(e);
                         store.record_text(
                             "prompt",
-                            JUDGE_FAILED_PIECE,
+                            Piece::JudgeFailed,
                             None,
                             &line,
                             &DEFAULT_COUNTER,
@@ -718,7 +718,13 @@ fn handle(event: Event, db: Option<PathBuf>, input: Input) -> Result<Option<Stri
                     store.set_turn_open(false)?;
                     break 'hook Ok(asked.map(|m| json!({ "systemMessage": m }).to_string()));
                 }
-                store.record_text("stop", "stop", Some("Stop"), STOP_REASON, &DEFAULT_COUNTER)?;
+                store.record_text(
+                    "stop",
+                    Piece::Stop,
+                    Some("Stop"),
+                    STOP_REASON,
+                    &DEFAULT_COUNTER,
+                )?;
                 let mut out = json!({
                     "decision": "block",
                     "reason": STOP_REASON,
@@ -741,7 +747,7 @@ fn handle(event: Event, db: Option<PathBuf>, input: Input) -> Result<Option<Stri
                 // instructions.
                 store.record_text(
                     "compact",
-                    "compact",
+                    Piece::Compact,
                     Some("PreCompact"),
                     &text,
                     &DEFAULT_COUNTER,
@@ -757,7 +763,7 @@ fn handle(event: Event, db: Option<PathBuf>, input: Input) -> Result<Option<Stri
                 args.clone_from(&input.agent_type);
                 store.record_text(
                     "start",
-                    "guide",
+                    Piece::Guide,
                     Some("SubagentStart"),
                     SUBAGENT_GUIDE,
                     &DEFAULT_COUNTER,
@@ -819,14 +825,12 @@ pub(crate) fn automatic(prompt: &str) -> bool {
 
 /// What the message hook says when the start never reached the
 /// conversation (#257), before the message's context. The `always` rules
-/// come with that context; the rest of the start, from `todo`.
+/// come with that context; the rest of the start, from `todo`. Recorded as
+/// [`Piece::MissedStart`].
 const MISSED_START: &str = "nomd: the start of this session's nomd context did not reach this \
 conversation (nomd's SessionStart hook failed or timed out), so it lacks nomd's usage guide, the \
 project brief and the pending handoffs. Call the nomd tool todo: it brings what this conversation \
 was not given (without the tool, `nomd context` prints the start).\n";
-
-/// The piece [`MISSED_START`] is recorded as.
-const MISSED_START_PIECE: &str = "missed start";
 
 /// [`MISSED_START`] when nomd's SessionStart hook is installed for the
 /// worktree and its start did not reach this conversation in its current
@@ -837,7 +841,7 @@ const MISSED_START_PIECE: &str = "missed start";
 /// otherwise; without the start hook nothing was meant to start the
 /// conversation, and the MCP server's instructions are the guide itself.
 fn missed_start(store: &Store, cwd: &Path) -> Result<Option<&'static str>> {
-    if store.guide_given()? || store.text_given(MISSED_START_PIECE)? {
+    if store.guide_given()? || store.text_given(Piece::MissedStart)? {
         return Ok(None);
     }
     let root = store
