@@ -795,10 +795,11 @@ impl Store {
     /// [`Store::finish_item`], with what was done (#225); one submitted for
     /// review, through [`Store::submit_review`].
     ///
-    /// Work returned from review goes back in progress to the conversation
-    /// that submitted it while that one is open, and to the to-do list
-    /// (open) otherwise, or when it waits on another item: the item says
-    /// which.
+    /// Work returned from review goes back in progress to the main
+    /// conversation that submitted it while that one is open, and to the
+    /// to-do list (open) otherwise: when a subagent submitted it (#625),
+    /// when that conversation is over, or when it waits on another item.
+    /// The item says which.
     pub fn set_status(&mut self, id: i64, status: Status, reason: Option<&str>) -> Result<()> {
         let cur = get_item(&self.conn, id)?;
         if status == Status::Done && cur.kind.is_work() {
@@ -831,8 +832,8 @@ impl Store {
 
     /// Changes the status with what goes with it, in one write: see
     /// [`StatusChange`]. Returns the status the item is left in, which is
-    /// not the one asked for work returned from review to a conversation
-    /// that is over (see [`Store::set_status`]).
+    /// not the one asked for work returned from review to a subagent or a
+    /// conversation that is over (see [`Store::set_status`]).
     pub(crate) fn apply_status(
         &mut self,
         id: i64,
@@ -919,14 +920,15 @@ impl Store {
                      the owner (awaiting_owner) or discard it"
                 )));
             }
-            // Returned work goes back to whoever submitted it while that
-            // conversation is open; otherwise, and when it waits on another
-            // item, to the to-do list.
+            // Returned work goes back to the main conversation that
+            // submitted it while that one is open; otherwise (a subagent's
+            // work, #625), and when it waits on another item, to the to-do
+            // list.
             let mut status = status;
             let mut claim = ch.claim.clone();
             if returning {
                 let back = submitter(w.conn, id)?
-                    .and_then(|s| live_main(w.conn, &s).transpose())
+                    .and_then(|s| returned_to(w.conn, &s).transpose())
                     .transpose()?;
                 match back {
                     Some(holder)
@@ -3478,14 +3480,18 @@ fn submitter(conn: &Connection, id: i64) -> Result<Option<String>> {
     Ok(found.and_then(|(sid, agent)| sid.map(|s| conversation_holder(s, agent.as_deref()))))
 }
 
-/// The main conversation of `holder`'s session (`session-N`) while that
-/// session is open: where work returned from review goes back to. A
-/// subagent's work goes back to its session, as its subagent is over.
-fn live_main(conn: &Connection, holder: &str) -> Result<Option<String>> {
-    let Some(sid) = holder
-        .split('/')
-        .next()
-        .and_then(|h| h.strip_prefix("session-"))
+/// Where work returned from review goes back to (#553): the main
+/// conversation that submitted it (`session-N`, the `submitter`) while its
+/// session is open. Work a subagent submitted (`session-N/<agent>`) goes to
+/// the to-do list instead (#625, the owner's choice): its subagent is over,
+/// and the main conversation that ran it takes work from the list (start
+/// without an id), never what it holds in progress.
+fn returned_to(conn: &Connection, submitter: &str) -> Result<Option<String>> {
+    if submitter.contains('/') {
+        return Ok(None);
+    }
+    let Some(sid) = submitter
+        .strip_prefix("session-")
         .and_then(|n| n.parse::<i64>().ok())
     else {
         return Ok(None);

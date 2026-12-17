@@ -308,8 +308,8 @@ pub const CLI: &[Entry] = &[
             ),
             ex(
                 r#"nomd status 12 in_progress --reason "no test for empty input""#,
-                "Returns work from review to whoever submitted it, with what is missing.",
-                "Devolve da revisão para quem enviou, com o que falta.",
+                "Returns work from review to the conversation that submitted it (a subagent's, to the to-do list), with what is missing.",
+                "Devolve da revisão para a conversa que enviou (a de um subagente, para a lista A Fazer), com o que falta.",
             ),
             ex(
                 r#"nomd status 12 awaiting_owner --reason "Which storage?" --choice "SQLite: one file" --choice "Postgres: a server""#,

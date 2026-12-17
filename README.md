@@ -572,7 +572,9 @@ Two statuses keep work from ending, or stalling, out of sight:
   (`nomd start --review`), checks it against what the summary names, and
   approves it (`done`, with what it checked) or returns it (`in_progress`
   with what is missing in `reason`, which goes back to the conversation
-  that submitted it, if still open). You approve or return from the CLI.
+  that submitted it, if still open; what a subagent submitted goes back
+  to the to-do list, for the next `start` to take). You approve or return
+  from the CLI.
 - **`awaiting_owner`**: what only you decide waits with its question and
   two or more alternatives, each a label and what it means:
 

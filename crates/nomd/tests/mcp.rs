@@ -2564,3 +2564,85 @@ fn review_and_the_owners_answer_over_mcp() {
     );
     b.close();
 }
+
+/// #625 over MCP: work a subagent submitted, returned from review with
+/// in_progress while its session is open, goes to the to-do list, and the
+/// answer says why; the next start without an id, by the session's next
+/// subagent, takes it again. The main conversation's own work still goes
+/// back to it.
+#[test]
+fn a_subagents_work_returned_from_review_goes_to_the_to_do_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let mut s = Store::open(&db, Actor::default()).unwrap();
+    for title in ["Write the parser", "Write the lexer"] {
+        s.create_item(nomd_core::NewItem::new(nomd_core::Kind::Task, title))
+            .unwrap();
+    }
+    s.set_review_kinds(&[nomd_core::Kind::Task]).unwrap();
+    let main = s.start_session(Some("cc-main")).unwrap();
+    s.start_session(Some("cc-r")).unwrap();
+    drop(s);
+    let pre = |call: &str, agent: Option<&str>| pre_tool_use(&db, "cc-main", call, agent);
+    let submit = |id: i64| json!({"id": id, "status": "review", "summary": "Written (abc1234)", "no_notes": "x"});
+
+    // A subagent takes #1 with start and submits it; the main
+    // conversation, #2.
+    let mut a = Client::spawn_as(&db, Some("cc-main"));
+    a.initialize();
+    pre("tu-1", Some("agent-a"));
+    let r = a.ok_call("start", json!({}), "tu-1");
+    assert!(
+        r.starts_with(&format!(
+            "#1 -> in_progress, claimed by session-{main}/agent-a"
+        )),
+        "{r}"
+    );
+    pre("tu-2", Some("agent-a"));
+    a.ok_call("set_status", submit(1), "tu-2");
+    pre("tu-3", None);
+    a.ok_call("start", json!({"id": 2}), "tu-3");
+    pre("tu-4", None);
+    a.ok_call("set_status", submit(2), "tu-4");
+    a.close();
+
+    let mut b = Client::spawn_as(&db, Some("cc-r"));
+    b.initialize();
+    let r = b.ok("start", json!({"id": 1, "review": true}));
+    assert!(r.contains("a subagent's work, to the to-do list"), "{r}");
+    let r = b.ok(
+        "set_status",
+        json!({"id": 1, "status": "in_progress", "reason": "no test for empty input"}),
+    );
+    assert_eq!(
+        r,
+        format!(
+            "#1 returned from review -> open: in the to-do list, for start to take again (a \
+             subagent submitted it, session-{main}/agent-a)"
+        )
+    );
+    b.ok("start", json!({"id": 2, "review": true}));
+    let r = b.ok(
+        "set_status",
+        json!({"id": 2, "status": "in_progress", "reason": "no docs"}),
+    );
+    assert_eq!(
+        r,
+        format!("#2 returned from review -> in_progress, claimed by session-{main}")
+    );
+    b.close();
+
+    // The loop's next subagent takes #1 again, with what was missing.
+    let mut a = Client::spawn_as(&db, Some("cc-main"));
+    a.initialize();
+    pre("tu-5", Some("agent-b"));
+    let r = a.ok_call("start", json!({}), "tu-5");
+    assert!(
+        r.starts_with(&format!(
+            "#1 -> in_progress, claimed by session-{main}/agent-b"
+        )),
+        "{r}"
+    );
+    assert!(r.contains("no test for empty input"), "{r}");
+    a.close();
+}

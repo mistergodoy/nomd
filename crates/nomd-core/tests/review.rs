@@ -147,6 +147,65 @@ fn returned_work_goes_back_with_what_is_missing() {
     assert!(s.todo().unwrap().iter().any(|t| t.id == a));
 }
 
+/// Work a subagent submitted goes to the to-do list when returned (#625),
+/// though its session is open and the review asked for in_progress: not
+/// to the session's main conversation, which takes work from the list.
+/// The next start without an id (the loop's next subagent) takes it again,
+/// with what the review found missing. Returned with open, the same.
+#[test]
+fn a_subagents_returned_work_goes_to_the_to_do_list() {
+    let mut s = store();
+    let a = task(&mut s, "Lexer");
+    let one = s.start_session(Some("one")).unwrap();
+    s.set_agent(Some("worker".into()));
+    let worker = s.actor().holder();
+    assert_eq!(worker, format!("{}/worker", session_holder(one)));
+    assert_eq!(s.start_item(None, &worker).unwrap(), a);
+    s.submit_review(a, Some("lexer done"), Some(&nothing()))
+        .unwrap();
+    assert_eq!(
+        s.review_submitter(a).unwrap().as_deref(),
+        Some(worker.as_str())
+    );
+
+    s.set_agent(None);
+    let two = s.start_session(Some("two")).unwrap();
+    s.start_review(Some(a), &session_holder(two)).unwrap();
+    s.set_status(a, Status::InProgress, Some("no test for empty input"))
+        .unwrap();
+    let i = s.get_item(a).unwrap();
+    assert_eq!(
+        (i.status, i.claimed_by),
+        (Status::Open, None),
+        "not to session {one}'s main conversation"
+    );
+    assert_eq!(i.review_note.as_deref(), Some("no test for empty input"));
+    assert!(s.todo().unwrap().iter().any(|t| t.id == a));
+
+    // The loop's next subagent, in session one, takes it with start.
+    s.set_session(Some(one));
+    s.set_agent(Some("worker-2".into()));
+    let next = s.actor().holder();
+    assert_eq!(s.start_item(None, &next).unwrap(), a);
+    let i = s.get_item(a).unwrap();
+    assert_eq!(
+        (i.status, i.claimed_by.as_deref()),
+        (Status::InProgress, Some(next.as_str()))
+    );
+    assert_eq!(i.review_note.as_deref(), Some("no test for empty input"));
+
+    // Submitted again by it and returned with open: the list too.
+    s.submit_review(a, Some("lexer done, empty input tested"), Some(&nothing()))
+        .unwrap();
+    s.set_agent(None);
+    s.set_session(Some(two));
+    s.start_review(Some(a), &session_holder(two)).unwrap();
+    s.set_status(a, Status::Open, Some("still no docs"))
+        .unwrap();
+    let i = s.get_item(a).unwrap();
+    assert_eq!((i.status, i.claimed_by), (Status::Open, None));
+}
+
 /// With review required for a kind (meta, by project), done from in
 /// progress is refused, pointing at review; the database refuses it too.
 /// The owner approves from the CLI (no session), even work they submitted

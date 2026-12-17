@@ -650,8 +650,9 @@ pub fn answered_line(id: i64, given: &nomd_core::OwnerAnswer, r: &nomd_core::Ans
     line
 }
 
-/// Where work returned from review went (#553), asked to go `to`.
-pub fn returned_line(id: i64, to: Status, i: &nomd_core::Item) -> String {
+/// Where work returned from review went (#553), asked to go `to`;
+/// `by` is the conversation that submitted it.
+pub fn returned_line(id: i64, to: Status, i: &nomd_core::Item, by: Option<&str>) -> String {
     match (&i.status, &i.claimed_by) {
         (Status::InProgress, Some(h)) => {
             format!("#{id} returned from review -> in_progress, claimed by {h}")
@@ -662,6 +663,13 @@ pub fn returned_line(id: i64, to: Status, i: &nomd_core::Item) -> String {
                 i.status
             )
         }
+        // A subagent's work goes to the list for start to take (#625).
+        _ if by.is_some_and(|b| b.contains('/')) => format!(
+            "#{id} returned from review -> {}: in the to-do list, for start to take again \
+             (a subagent submitted it, {})",
+            i.status,
+            by.unwrap_or_default()
+        ),
         _ => format!(
             "#{id} returned from review -> {}: in the to-do list (the conversation that \
              submitted it is over, or it waits on another item)",
@@ -1331,7 +1339,8 @@ impl Nomd {
                 _ => {
                     s.set_status(p.id, status, reason.as_deref())?;
                     if before.status == Status::Review {
-                        done = returned_line(p.id, status, &s.get_item(p.id)?);
+                        let by = s.review_submitter(p.id)?;
+                        done = returned_line(p.id, status, &s.get_item(p.id)?, by.as_deref());
                     }
                 }
             }
