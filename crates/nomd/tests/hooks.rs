@@ -12,6 +12,19 @@ fn nomd(dir: &Path, db: &Path, args: &[&str], stdin: &str) -> Output {
     nomd_as(dir, db, args, stdin, None)
 }
 
+/// The nomd binary, out of the git environment of whoever runs the tests
+/// (`without_callers_git_env`). Every nomd of these tests comes from here
+/// (#420, from its third review), as
+/// `every_nomd_and_git_of_these_tests_is_made_out_of_the_callers_git_environment`
+/// requires: a `GIT_DIR` that reached one would send its git reads to
+/// another repository, and a hook given no database (`NOMD_DB`) would find
+/// the one of that repository and write in it.
+fn nomd_cmd() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_nomd"));
+    without_callers_git_env(&mut cmd);
+    cmd
+}
+
 /// Runs nomd as Claude Code runs the agent's commands: with its session id
 /// in the environment.
 fn nomd_as(dir: &Path, db: &Path, args: &[&str], stdin: &str, session: Option<&str>) -> Output {
@@ -28,8 +41,7 @@ fn nomd_env(
     session: Option<&str>,
     env: &[(&str, &str)],
 ) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_nomd"));
-    without_callers_git_env(&mut cmd);
+    let mut cmd = nomd_cmd();
     cmd.env_remove("CLAUDE_CODE_SESSION_ID");
     // Only Claude Code's hooks have it (#519, `nomd` alone).
     cmd.env_remove("CLAUDE_PROJECT_DIR");
@@ -921,8 +933,8 @@ fn index_ahead(index: &Path) -> std::time::SystemTime {
 /// creates and removes it. `GIT_TRACE` lists the git commands each hook
 /// runs. nomd runs here without the machine's git configuration too
 /// (`NO_GIT_CONFIG`), and, as every nomd and git of these tests, without
-/// the git environment they were run with (`without_callers_git_env`,
-/// `the_callers_git_environment_reaches_no_hook_test_of_420`). The two
+/// the git environment they were run with (`nomd_cmd`, `git_cmd`,
+/// `the_callers_git_environment_reaches_no_git_of_these_tests`). The two
 /// `git status` at the end, with the locks,
 /// show the test sees both: the first writes the index; the second, with
 /// nothing left to refresh and the index newer than every file
@@ -1038,68 +1050,207 @@ fn hooks_read_git_without_taking_the_index_lock() {
     );
 }
 
+/// What `callers_git_environments` points at, made before the tests run
+/// (#420, from its second and third reviews): `index`, a file that is no
+/// index; `fsmonitor-count.sh` and `fsmonitor-parameters.sh`, hooks for
+/// `core.fsmonitor` that, run, write `fsmonitor-count-ran` and
+/// `fsmonitor-parameters-ran`; and `project`, a repository with a nomd
+/// database (in `.git/nomd`, where a hook given no database looks for it).
+fn make_outside(outside: &Path) {
+    std::fs::write(outside.join("index"), "no index\n").unwrap();
+    for by in ["count", "parameters"] {
+        let hook = outside.join(format!("fsmonitor-{by}.sh"));
+        let ran = to_slashes(&outside.join(format!("fsmonitor-{by}-ran")));
+        std::fs::write(
+            &hook,
+            format!("#!/bin/sh\necho \"$@\" >> '{ran}'\nexit 1\n"),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    let project = outside.join("project");
+    std::fs::create_dir(&project).unwrap();
+    git(&project, &["init", "-q", "-b", "main"]);
+    let db = project.join(".git/nomd/state.db");
+    let out = nomd(&project, &db, &["init"], "");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(db.is_file(), "no database in {}", project.display());
+}
+
+/// `path` with `/` for `\`: git runs a `core.fsmonitor` hook through the
+/// shell, which takes a `\` as an escape.
+fn to_slashes(path: &Path) -> String {
+    path.to_str().unwrap().replace('\\', "/")
+}
+
+/// A git environment of whoever runs the tests, and the tests that run in
+/// it (`callers_git_environments`).
+type CallersGitEnvironment = (Vec<(&'static str, String)>, &'static [&'static str]);
+
 /// The git environments `cargo test` can come with that would reach a
-/// test (#420, from its second review), each pointing out of the test's
-/// repository, into `outside`: `GIT_DIR` at a repository not there (`git
-/// init` would make it, any other command fails), `GIT_INDEX_FILE` at
-/// `index`, a file that is no index (every command that reads it fails),
-/// and `core.ignoreStat` by `GIT_CONFIG_COUNT` and by
-/// `GIT_CONFIG_PARAMETERS`.
-fn callers_git_environments(outside: &Path) -> [Vec<(&'static str, String)>; 4] {
-    let at = |name: &str| outside.join(name).to_str().unwrap().to_owned();
+/// test (#420, from its second and third reviews), each pointing out of
+/// the test's repository, into `outside` (`make_outside`), and each seen
+/// by `outside` or by the test as soon as one git command runs with it:
+/// `GIT_DIR` at a repository not there (`git init` would make it, any
+/// other command fails) and at `project`, a repository with a nomd
+/// database (a hook given none would find that one, and write in it);
+/// `GIT_INDEX_FILE` at `index`, a file that is no index (every command
+/// that reads it fails); `core.ignoreStat` (which `git add` and `git
+/// commit` would follow) with `core.fsmonitor` at a hook that writes in
+/// `outside` (which `git status` and `git diff-index` would run), by
+/// `GIT_CONFIG_COUNT` and by `GIT_CONFIG_PARAMETERS`, each its own hook;
+/// and `GIT_TRACE`, which every git command writes to (`trace`), whatever
+/// it reads. Each comes with the tests it would be seen in
+/// (`EVERY_GIT_COMMAND`, `READS_THE_WORKTREE`).
+fn callers_git_environments(outside: &Path) -> [CallersGitEnvironment; 6] {
+    let at = |name: &str| to_slashes(&outside.join(name));
+    let fsmonitor = |by: &str| at(&format!("fsmonitor-{by}.sh"));
     [
-        vec![("GIT_DIR", at("repo.git"))],
-        vec![("GIT_INDEX_FILE", at("index"))],
-        vec![
-            ("GIT_CONFIG_COUNT", "1".to_owned()),
-            ("GIT_CONFIG_KEY_0", "core.ignoreStat".to_owned()),
-            ("GIT_CONFIG_VALUE_0", "true".to_owned()),
-        ],
-        vec![("GIT_CONFIG_PARAMETERS", "'core.ignoreStat=true'".to_owned())],
+        (vec![("GIT_DIR", at("repo.git"))], &READS_THE_WORKTREE),
+        (vec![("GIT_DIR", at("project/.git"))], &EVERY_GIT_COMMAND),
+        (vec![("GIT_INDEX_FILE", at("index"))], &READS_THE_WORKTREE),
+        (
+            vec![
+                ("GIT_CONFIG_COUNT", "2".to_owned()),
+                ("GIT_CONFIG_KEY_0", "core.ignoreStat".to_owned()),
+                ("GIT_CONFIG_VALUE_0", "true".to_owned()),
+                ("GIT_CONFIG_KEY_1", "core.fsmonitor".to_owned()),
+                ("GIT_CONFIG_VALUE_1", fsmonitor("count")),
+            ],
+            &READS_THE_WORKTREE,
+        ),
+        (
+            vec![(
+                "GIT_CONFIG_PARAMETERS",
+                format!(
+                    "'core.ignoreStat=true' 'core.fsmonitor={}'",
+                    fsmonitor("parameters")
+                ),
+            )],
+            &READS_THE_WORKTREE,
+        ),
+        (vec![("GIT_TRACE", at("trace"))], &EVERY_GIT_COMMAND),
     ]
 }
 
-/// #420, from its second review: the git environment `cargo test` comes
-/// with reaches neither the fixture of
-/// `hooks_read_git_without_taking_the_index_lock` nor the nomd whose hooks
-/// it runs (`without_callers_git_env`). Each of `callers_git_environments`
-/// is set in a child of this binary that runs it, the four at once: it
-/// passes, and nothing was made in `outside` (`repo.git` would be
-/// `GIT_DIR`'s).
+/// Every file and folder under `dir`, each file with its bytes.
+fn everything_under(dir: &Path) -> std::collections::BTreeMap<String, Option<Vec<u8>>> {
+    let mut found = std::collections::BTreeMap::new();
+    let mut folders = vec![dir.to_owned()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).unwrap() {
+            let path = entry.unwrap().path();
+            let name = to_slashes(path.strip_prefix(dir).unwrap());
+            if path.is_dir() {
+                found.insert(name, None);
+                folders.push(path);
+            } else {
+                found.insert(name, Some(std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    found
+}
+
+/// The tests the git environment of whoever runs them must not reach, in
+/// `the_callers_git_environment_reaches_no_git_of_these_tests` (#420, from
+/// its third review): the one whose fixture writes and whose hooks read the
+/// worktree and the index, and every one that gives its nomd an
+/// environment of its own instead of `nomd_env`'s, the one with no
+/// database first. `GIT_TRACE` would be seen in any of them, and a
+/// `GIT_DIR` at a repository with a database in the one with none; the
+/// other environments would go unseen where nomd reads only HEAD and the
+/// branch with git (the judges' tests), and run only in the first
+/// (`READS_THE_WORKTREE`).
+const EVERY_GIT_COMMAND: [&str; 6] = [
+    "hooks_read_git_without_taking_the_index_lock",
+    "hooks_without_a_database_do_not_block",
+    "a_failing_relevance_judge_is_said_once_and_recorded",
+    "context_runs_the_judge_it_is_asked_for_or_says_why_not",
+    "a_key_in_the_message_never_reaches_the_relevance_judge",
+    "the_topic_judge_is_jev_by_default_and_claude_without_the_key",
+];
+
+/// The test of `EVERY_GIT_COMMAND` whose git commands write and read the
+/// worktree and the index.
+const READS_THE_WORKTREE: [&str; 1] = ["hooks_read_git_without_taking_the_index_lock"];
+
+/// #420, from its second and third reviews: the git environment `cargo
+/// test` comes with reaches no git command of the tests in
+/// `EVERY_GIT_COMMAND`, neither their fixtures' (`git_cmd`) nor the ones
+/// of the nomd they run (`nomd_cmd`). Each of `callers_git_environments`
+/// is set in a child of this binary that runs its tests, one at a time
+/// (`the_summary_left_running_does_not_hold_the_hooks_output` times a hook
+/// beside them), the six children at once: they pass, and nothing in `outside` changed, nothing
+/// made there (`repo.git`, `trace`, `fsmonitor-count-ran`,
+/// `fsmonitor-parameters-ran`) and the database of `project` as it was.
 #[test]
-fn the_callers_git_environment_reaches_no_hook_test_of_420() {
-    let test = "hooks_read_git_without_taking_the_index_lock";
+fn the_callers_git_environment_reaches_no_git_of_these_tests() {
     let outside = tempfile::tempdir().unwrap();
     let o = outside.path();
-    std::fs::write(o.join("index"), "no index\n").unwrap();
+    make_outside(o);
+    let before = everything_under(o);
     let children: Vec<_> = callers_git_environments(o)
         .into_iter()
-        .map(|env| {
+        .map(|(env, tests)| {
             let child = Command::new(std::env::current_exe().unwrap())
-                .args([test, "--exact", "--nocapture"])
+                .args(tests)
+                .args(["--exact", "--test-threads=1", "--nocapture"])
                 .envs(env.iter().map(|(k, v)| (k, v)))
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap();
-            (env, child)
+            (env, tests.len(), child)
         })
         .collect();
     let mut failed = String::new();
-    for (env, child) in children {
+    for (env, tests, child) in children {
         let child = child.wait_with_output().unwrap();
         let stdout = String::from_utf8_lossy(&child.stdout);
-        if !(child.status.success() && stdout.contains("test result: ok. 1 passed")) {
+        let passed = format!("test result: ok. {tests} passed");
+        if !(child.status.success() && stdout.contains(&passed)) {
             let stderr = String::from_utf8_lossy(&child.stderr);
             failed += &format!("\n== with {env:?}:\n{stdout}\n{stderr}");
         }
     }
-    assert!(failed.is_empty(), "{failed}");
-    let left: Vec<String> = std::fs::read_dir(o)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().into_string().unwrap())
+    let after = everything_under(o);
+    let changed: std::collections::BTreeSet<&String> = after
+        .keys()
+        .chain(before.keys())
+        .filter(|name| after.get(*name) != before.get(*name))
         .collect();
-    assert_eq!(left, ["index"], "made out of the test's repository");
+    assert!(
+        failed.is_empty() && changed.is_empty(),
+        "changed out of the tests: {changed:?}{failed}"
+    );
+}
+
+/// #420, from its third review: this file makes its nomd only in
+/// `nomd_cmd` and its git only in `git_cmd`, both out of the git
+/// environment of whoever runs the tests. One made elsewhere, as the test
+/// with no database and the judges' tests made theirs, would get it.
+#[test]
+fn every_nomd_and_git_of_these_tests_is_made_out_of_the_callers_git_environment() {
+    let source = include_str!("hooks.rs");
+    for made in [
+        concat!("CARGO_BIN_", "EXE_nomd"),
+        concat!("Command::new(", "\"git\")"),
+    ] {
+        assert_eq!(
+            source.matches(made).count(),
+            1,
+            "{made} out of nomd_cmd and git_cmd"
+        );
+    }
 }
 
 /// A /clear gives the agent no turn: the handoff must already be current,
@@ -1909,7 +2060,7 @@ fn a_failing_relevance_judge_is_said_once_and_recorded() {
     let cwd = d.to_str().unwrap();
     let url = jev_down();
     let run = |event: &str, input: Value| -> (String, String) {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_nomd"));
+        let mut cmd = nomd_cmd();
         // The fake Jev is local: no proxy in the way (#393), and the
         // user's own ~/.claude settings stay out.
         for proxy in [
@@ -2067,7 +2218,7 @@ fn context_runs_the_judge_it_is_asked_for_or_says_why_not() {
     // reaches a real judge.
     let run = |cmd: &[&str], env: &[(&str, &str)]| -> (bool, String, String) {
         let _ = std::fs::remove_file(&args);
-        let mut c = Command::new(env!("CARGO_BIN_EXE_nomd"));
+        let mut c = nomd_cmd();
         for var in [
             "CLAUDE_CODE_SESSION_ID",
             "CLAUDE_PROJECT_DIR",
@@ -2174,7 +2325,7 @@ fn a_key_in_the_message_never_reaches_the_relevance_judge() {
     // environment, and the user's own ~/.claude settings stay out.
     let run = |args: &[&str], stdin: &str, relevance: &str| -> String {
         let _ = std::fs::remove_file(&read);
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_nomd"));
+        let mut cmd = nomd_cmd();
         for var in [
             "HTTP_PROXY",
             "HTTPS_PROXY",
@@ -2665,7 +2816,7 @@ fn the_topic_judge_is_jev_by_default_and_claude_without_the_key() {
     // stay out.
     let topic = |name: &str, desc: &str, seen: &str, env: &[(&str, &str)]| -> String {
         let _ = std::fs::remove_file(&read);
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_nomd"));
+        let mut cmd = nomd_cmd();
         for var in [
             "HTTP_PROXY",
             "HTTPS_PROXY",
@@ -2910,12 +3061,16 @@ fn a_secret_in_the_message_is_masked_and_in_an_item_refused() {
 
 /// #194: hooks with no database (a fresh clone of a project whose
 /// versioned settings install them) warn and let the message through.
+/// Given none (`NOMD_DB`), the hook looks for one with git: its nomd comes
+/// out of the git environment of whoever runs the tests (`nomd_cmd`), whose
+/// `GIT_DIR` would lead it to another repository's database, to write in
+/// it (#420, from its third review).
 #[test]
 fn hooks_without_a_database_do_not_block() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let run = |event: &str| {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_nomd"))
+        let mut child = nomd_cmd()
             .env_remove("NOMD_DB")
             .env_remove("CLAUDE_CODE_SESSION_ID")
             .env("NOMD_KIND_JUDGE", "off")
