@@ -654,7 +654,10 @@ pub fn answered_line(id: i64, given: &nomd_core::OwnerAnswer, r: &nomd_core::Ans
 /// other than done or awaiting_owner (#553). Returned (in_progress or
 /// open), where it went: back in progress to the conversation that
 /// submitted it, or open, in the to-do list, or out of it while it waits
-/// on another item (until every item it waits on is done or discarded).
+/// on another item: while any item it waits on, neither done nor
+/// discarded, still blocks it or is under it. The list reads the current
+/// links and parents, so removing the `blocks` link or moving that item
+/// from under it ends the wait too.
 /// Only where it went: never that start takes it, which start without an
 /// id does only as the first of the list, within the worktree's focus.
 /// Discarded, only that: it is not returned, and nothing takes it again
@@ -669,11 +672,12 @@ pub fn returned_line(s: &Store, id: i64, to: Status) -> nomd_core::Result<String
             "#{id} returned from review -> in_progress, claimed by {h}"
         ));
     }
-    // Out of the to-do list while it waits, on every item named.
+    // Out of the to-do list while any item named still blocks it or is
+    // under it, as the list reads the links and parents now.
     if let Some(why) = s.waiting_reason(id)? {
         return Ok(format!(
-            "#{id} returned from review -> {}: {why}, so it stays out of the to-do list until \
-             every item named is done or discarded",
+            "#{id} returned from review -> {}: {why}, so it stays out of the to-do list while \
+             any of them, neither done nor discarded, still blocks it or is under it",
             i.status
         ));
     }

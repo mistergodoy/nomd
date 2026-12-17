@@ -2614,7 +2614,8 @@ fn a_subagents_work_returned_from_review_goes_to_the_to_do_list() {
             "it goes back in progress to the main conversation that submitted it while that one \
              is open and the work waits on no other item; otherwise, a subagent's work included, \
              it is left open: in the to-do list, or, while it waits on an open blocker or open \
-             work under it, out of the list until every item it waits on is done or discarded"
+             work under it, out of the list until none is left: each done or discarded, its \
+             blocks link removed or moved from under it"
         ),
         "{r}"
     );
@@ -2656,12 +2657,15 @@ fn a_subagents_work_returned_from_review_goes_to_the_to_do_list() {
 }
 
 /// #625 over MCP, from review: work returned that waits on other items
-/// (open blockers, open work under it) says so, and that it stays out of
-/// the to-do list until every one is done or discarded, never that start
-/// takes it, a subagent's work as the main conversation's; start without
-/// an id passes it by, and still does once only one of its blockers is
-/// done. Work discarded in review says only that it is discarded, and
-/// nothing takes it again.
+/// (open blockers, open work under it, both on one item, several of each)
+/// says so, and that it stays out of the to-do list while any of them,
+/// neither done nor discarded, still blocks it or is under it, never that
+/// start takes it, a subagent's work as the main conversation's; start
+/// without an id passes it by, and still does once only one of its
+/// blockers is done. The list reads the links and parents now: a blocker
+/// unlinked, or work moved from under it, no longer holds it, though open.
+/// Work discarded in review says only that it is discarded, and nothing
+/// takes it again.
 #[test]
 fn returned_work_that_waits_and_discarded_work_say_where_they_went() {
     let dir = tempfile::tempdir().unwrap();
@@ -2694,8 +2698,8 @@ fn returned_work_that_waits_and_discarded_work_say_where_they_went() {
     }
     a.close();
 
-    // While in review, #1 gets two open blockers (#4, #6) and #2 open
-    // work under it (#5).
+    // While in review, #1 gets two open blockers (#4, #6); #2, one of
+    // them (#6) and two pieces of open work under it (#5, #7).
     let mut s = Store::open(&db, Actor::default()).unwrap();
     let blocker = s
         .create_item(nomd_core::NewItem::new(
@@ -2704,9 +2708,12 @@ fn returned_work_that_waits_and_discarded_work_say_where_they_went() {
         ))
         .unwrap();
     s.link(blocker, nomd_core::LinkKind::Blocks, 1).unwrap();
-    let mut child = nomd_core::NewItem::new(nomd_core::Kind::Task, "Error recovery");
-    child.parent_id = Some(2);
-    let child = s.create_item(child).unwrap();
+    let under_2 = |s: &mut Store, title: &str| {
+        let mut child = nomd_core::NewItem::new(nomd_core::Kind::Task, title);
+        child.parent_id = Some(2);
+        s.create_item(child).unwrap()
+    };
+    let child = under_2(&mut s, "Error recovery");
     let tokens = s
         .create_item(nomd_core::NewItem::new(
             nomd_core::Kind::Task,
@@ -2714,6 +2721,8 @@ fn returned_work_that_waits_and_discarded_work_say_where_they_went() {
         ))
         .unwrap();
     s.link(tokens, nomd_core::LinkKind::Blocks, 1).unwrap();
+    s.link(tokens, nomd_core::LinkKind::Blocks, 2).unwrap();
+    let messages = under_2(&mut s, "Error messages");
     drop(s);
 
     let mut b = Client::spawn_as(&db, Some("cc-r"));
@@ -2729,14 +2738,16 @@ fn returned_work_that_waits_and_discarded_work_say_where_they_went() {
         returned(&mut b, 1),
         format!(
             "#1 returned from review -> open: it waits on #{blocker}, #{tokens}, so it stays out \
-             of the to-do list until every item named is done or discarded"
+             of the to-do list while any of them, neither done nor discarded, still blocks it or \
+             is under it"
         )
     );
     assert_eq!(
         returned(&mut b, 2),
         format!(
-            "#2 returned from review -> open: open work under it: #{child}, so it stays out of \
-             the to-do list until every item named is done or discarded"
+            "#2 returned from review -> open: it waits on #{tokens}; open work under it: \
+             #{child}, #{messages}, so it stays out of the to-do list while any of them, neither \
+             done nor discarded, still blocks it or is under it"
         ),
         "not back to session-{main}, though it is open"
     );
@@ -2771,30 +2782,58 @@ fn returned_work_that_waits_and_discarded_work_say_where_they_went() {
         (i.status, i.claimed_by),
         (nomd_core::Status::Discarded, None)
     );
-    // One blocker closed is not the end of the wait: every one named is.
-    let in_list = |s: &Store| s.todo().unwrap().iter().any(|t| t.id == 1);
+    // One blocker closed is not the end of the wait; the other unlinked,
+    // still open, is: the list reads the links now.
+    let in_list = |s: &Store, id: i64| s.todo().unwrap().iter().any(|t| t.id == id);
     s.set_status(blocker, nomd_core::Status::Discarded, None)
         .unwrap();
     assert_eq!(
         s.waiting_reason(1).unwrap(),
         Some(format!("it waits on #{tokens}"))
     );
-    assert!(!in_list(&s));
+    assert!(!in_list(&s, 1));
+    s.unlink(tokens, nomd_core::LinkKind::Blocks, 1).unwrap();
+    assert_eq!(s.waiting_reason(1).unwrap(), None);
+    assert!(in_list(&s, 1));
+    // #2: one piece of work moved from under it, the other done, and it
+    // still waits on #6, open; #6 discarded, nothing is left.
+    s.update_item(
+        child,
+        nomd_core::ItemPatch {
+            parent_id: Some(None),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        s.waiting_reason(2).unwrap(),
+        Some(format!(
+            "it waits on #{tokens}; open work under it: #{messages}"
+        ))
+    );
+    s.set_status(messages, nomd_core::Status::Discarded, None)
+        .unwrap();
+    assert_eq!(
+        s.waiting_reason(2).unwrap(),
+        Some(format!("it waits on #{tokens}"))
+    );
+    assert!(!in_list(&s, 2));
     s.set_status(tokens, nomd_core::Status::Discarded, None)
         .unwrap();
-    assert!(in_list(&s));
+    assert!(in_list(&s, 2));
 }
 
-/// #625 over MCP, from review: the main conversation's work returned after
-/// its session is over goes to the to-do list and says why; work returned
-/// with open, to the list as well, said so. Neither says that start takes
-/// it.
+/// #625 over MCP, from review: the main conversation's work returned with
+/// open goes to the to-do list, said so, while that conversation is open
+/// and the work waits on nothing (returned with in_progress then, it goes
+/// back to it); returned after its session is over, to the list as well,
+/// with why. Neither says that start takes it.
 #[test]
 fn work_returned_to_a_conversation_that_is_over_or_with_open_is_in_the_to_do_list() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("state.db");
     let mut s = Store::open(&db, Actor::default()).unwrap();
-    for title in ["Write the lexer", "Write the parser"] {
+    for title in ["Write the lexer", "Write the parser", "Write the docs"] {
         s.create_item(nomd_core::NewItem::new(nomd_core::Kind::Task, title))
             .unwrap();
     }
@@ -2805,10 +2844,10 @@ fn work_returned_to_a_conversation_that_is_over_or_with_open_is_in_the_to_do_lis
     let pre = |call: &str| pre_tool_use(&db, "cc-main", call, None);
     let submit = |id: i64| json!({"id": id, "status": "review", "summary": "Written (abc1234)", "no_notes": "x"});
 
-    // The main conversation submits #1 and #2, then its session ends.
+    // The main conversation submits #1, #2 and #3.
     let mut a = Client::spawn_as(&db, Some("cc-main"));
     a.initialize();
-    for (n, id) in [(1, 1), (3, 2)] {
+    for (n, id) in [(1, 1), (3, 2), (5, 3)] {
         let (start, done) = (format!("tu-{n}"), format!("tu-{}", n + 1));
         pre(&start);
         a.ok_call("start", json!({"id": id}), &start);
@@ -2816,11 +2855,41 @@ fn work_returned_to_a_conversation_that_is_over_or_with_open_is_in_the_to_do_lis
         a.ok_call("set_status", submit(id), &done);
     }
     a.close();
+
+    // Its session open, nothing to wait on: #2 returned with open goes to
+    // the list, #3 returned with in_progress back to it.
+    let mut b = Client::spawn_as(&db, Some("cc-r"));
+    b.initialize();
+    b.ok("start", json!({"id": 2, "review": true}));
+    let r = b.ok(
+        "set_status",
+        json!({"id": 2, "status": "open", "reason": "no docs"}),
+    );
+    assert_eq!(
+        r, "#2 returned from review -> open: in the to-do list",
+        "not back to session-{main}, though it is open"
+    );
+    b.ok("start", json!({"id": 3, "review": true}));
+    let r = b.ok(
+        "set_status",
+        json!({"id": 3, "status": "in_progress", "reason": "no examples"}),
+    );
+    assert_eq!(
+        r,
+        format!("#3 returned from review -> in_progress, claimed by session-{main}")
+    );
+    b.close();
     let mut s = Store::open(&db, Actor::default()).unwrap();
+    assert_eq!(s.waiting_reason(2).unwrap(), None);
+    let i = s.get_item(2).unwrap();
+    assert_eq!((i.status, i.claimed_by), (nomd_core::Status::Open, None));
+    let todo: Vec<i64> = s.todo().unwrap().iter().map(|t| t.id).collect();
+    assert_eq!(todo, [2]);
+
+    // Then its session ends, and #1 is returned.
     s.set_session(Some(main));
     s.end_session(None).unwrap();
     drop(s);
-
     let mut b = Client::spawn_as(&db, Some("cc-r"));
     b.initialize();
     b.ok("start", json!({"id": 1, "review": true}));
@@ -2834,12 +2903,6 @@ fn work_returned_to_a_conversation_that_is_over_or_with_open_is_in_the_to_do_lis
          it is over)",
         "not back to session-{main}, which is over"
     );
-    b.ok("start", json!({"id": 2, "review": true}));
-    let r = b.ok(
-        "set_status",
-        json!({"id": 2, "status": "open", "reason": "no docs"}),
-    );
-    assert_eq!(r, "#2 returned from review -> open: in the to-do list");
     b.close();
 
     let s = Store::open(&db, Actor::default()).unwrap();

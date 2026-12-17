@@ -575,8 +575,10 @@ Two statuses keep work from ending, or stalling, out of sight:
   conversation that submitted it, if that one is still open and the work
   waits on no other item; otherwise, what a subagent submitted included,
   it is left `open`, in the to-do list, or, while it waits on an open
-  blocker or open work under it, out of the list until every item it
-  waits on is done or discarded). You approve or return from the CLI.
+  blocker or open work under it, out of the list until none is left: each
+  done or discarded, its `blocks` link removed (`nomd unlink`) or moved
+  from under it. Returned with `open` instead, it is left `open` whoever
+  submitted it). You approve or return from the CLI.
 - **`awaiting_owner`**: what only you decide waits with its question and
   two or more alternatives, each a label and what it means:
 

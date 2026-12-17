@@ -503,9 +503,10 @@ Dois status evitam que trabalho termine, ou pare, fora de vista:
   para a conversa principal que enviou, se ela ainda está aberta e o
   trabalho não depende de outro item; senão, inclusive o que um subagente
   enviou, fica `open`, na lista A Fazer, ou, enquanto depende de um
-  bloqueador aberto ou de trabalho aberto sob ele, fora da lista até tudo
-  de que depende estar pronto ou descartado). Você aprova ou devolve pela
-  CLI.
+  bloqueador aberto ou de trabalho aberto sob ele, fora da lista até não
+  restar nenhum: cada um pronto ou descartado, sem o vínculo `blocks`
+  (`nomd unlink`) ou tirado de sob ele. Devolvido com `open`, fica `open`
+  não importa quem enviou). Você aprova ou devolve pela CLI.
 - **`awaiting_owner`**: o que só você decide espera com a pergunta e duas
   ou mais alternativas, cada uma com um rótulo e o que quer dizer:
 

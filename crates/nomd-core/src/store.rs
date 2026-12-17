@@ -803,14 +803,19 @@ impl Store {
     /// [`Store::finish_item`], with what was done (#225); one submitted for
     /// review, through [`Store::submit_review`].
     ///
-    /// Work returned from review goes back in progress to the main
-    /// conversation that submitted it while that one is open and the work
-    /// waits on no other item, and to open otherwise: when a subagent
-    /// submitted it (#625), when that conversation is over, or when it
-    /// waits on another item (an open blocker, open work under it:
+    /// Work returned from review with in_progress goes back in progress to
+    /// the main conversation that submitted it while that one is open and
+    /// the work waits on no other item, and to open otherwise: when a
+    /// subagent submitted it (#625), when that conversation is over, or
+    /// when it waits on another item (an open blocker, open work under it:
     /// [`Store::waiting_reason`]), the main conversation's work included.
-    /// Open, it is in the to-do list, or out of it while it waits: it enters
-    /// the list once every item it waits on is done or discarded.
+    /// Returned with open, it is open whoever submitted it: the main
+    /// conversation's work too, with its session open and nothing to wait
+    /// on. Open, it is in the to-do list, or out of it while it waits:
+    /// while any item it waits on, neither done nor discarded, still
+    /// blocks it or is under it. The list reads the current links and
+    /// parents, so the wait also ends when the `blocks` link is removed
+    /// ([`Store::unlink`]) or that item is moved from under it.
     pub fn set_status(&mut self, id: i64, status: Status, reason: Option<&str>) -> Result<()> {
         let cur = get_item(&self.conn, id)?;
         if status == Status::Done && cur.kind.is_work() {
@@ -931,9 +936,10 @@ impl Store {
                      the owner (awaiting_owner) or discard it"
                 )));
             }
-            // Returned work goes back to the main conversation that
-            // submitted it while that one is open; otherwise (a subagent's
-            // work, #625), and when it waits on another item, to open.
+            // Returned with in_progress, work goes back to the main
+            // conversation that submitted it while that one is open;
+            // otherwise (a subagent's work, #625), when it waits on another
+            // item, and whenever it is returned with open, to open.
             let mut status = status;
             let mut claim = ch.claim.clone();
             if returning {

@@ -275,11 +275,12 @@ fn a_subagents_returned_work_goes_to_the_to_do_list() {
 }
 
 /// Returned work that waits on other items (#625, from review): open
-/// blockers, or open work under it, leave it open and out of the to-do
-/// list, a subagent's work as the main conversation's (whose session is
-/// open: it would go back to it otherwise). Start without an id passes it
-/// by, still with one of two blockers done, and takes it, with what was
-/// missing, once every item it waits on is done or discarded.
+/// blockers, or open work under it, or both, leave it open and out of the
+/// to-do list, a subagent's work as the main conversation's (whose session
+/// is open: it would go back to it otherwise). Start without an id passes
+/// it by, still with one of two blockers done, and takes it, with what was
+/// missing, once none is left; the main conversation's work, with a
+/// blocker and two pieces of work under it, still waits on the one left.
 #[test]
 fn returned_work_that_waits_stays_out_of_the_to_do_list() {
     let mut s = store();
@@ -296,19 +297,28 @@ fn returned_work_that_waits_stays_out_of_the_to_do_list() {
     s.submit_review(b, Some("parser done"), Some(&nothing()))
         .unwrap();
 
-    // While in review, a gets two open blockers and b open work under it.
+    // While in review, a gets two open blockers; b, one of them and two
+    // pieces of open work under it.
     let grammar = task(&mut s, "Grammar");
     s.link(grammar, LinkKind::Blocks, a).unwrap();
-    let mut child = NewItem::new(Kind::Task, "Error recovery");
-    child.parent_id = Some(b);
-    let recovery = s.create_item(child).unwrap();
+    let under_b = |s: &mut Store, title: &str| {
+        let mut child = NewItem::new(Kind::Task, title);
+        child.parent_id = Some(b);
+        s.create_item(child).unwrap()
+    };
+    let recovery = under_b(&mut s, "Error recovery");
     let tokens = task(&mut s, "Tokens");
     s.link(tokens, LinkKind::Blocks, a).unwrap();
+    s.link(tokens, LinkKind::Blocks, b).unwrap();
+    let messages = under_b(&mut s, "Error messages");
 
     let two = s.start_session(Some("two")).unwrap();
     for (id, why) in [
         (a, format!("it waits on #{grammar}, #{tokens}")),
-        (b, format!("open work under it: #{recovery}")),
+        (
+            b,
+            format!("it waits on #{tokens}; open work under it: #{recovery}, #{messages}"),
+        ),
     ] {
         s.start_review(Some(id), &session_holder(two)).unwrap();
         s.set_status(id, Status::InProgress, Some("no test for empty input"))
@@ -354,6 +364,11 @@ fn returned_work_that_waits_stays_out_of_the_to_do_list() {
         (Status::InProgress, Some(next.as_str()))
     );
     assert_eq!(i.review_note.as_deref(), Some("no test for empty input"));
+    assert_eq!(
+        s.waiting_reason(b).unwrap(),
+        Some(format!("open work under it: #{recovery}, #{messages}")),
+        "tokens discarded, the work under it is left"
+    );
     assert!(s.todo().unwrap().iter().all(|t| t.id != b), "still waits");
 }
 

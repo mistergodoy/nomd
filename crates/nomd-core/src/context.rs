@@ -1221,8 +1221,8 @@ of what you checked (it approves), or set_status in_progress with what is missin
 (it goes back in progress to the main conversation that submitted it while that one is open and \
 the work waits on no other item; otherwise, a subagent's work included, it is left open: in the \
 to-do list, or, while it waits on an open blocker or open work under it, out of the list until \
-every item it waits on is done or discarded). A question only the owner answers: \
-awaiting_owner, with choices.";
+none is left: each done or discarded, its blocks link removed or moved from under it). A \
+question only the owner answers: awaiting_owner, with choices.";
 
 /// The MCP server's instructions when nomd's SessionStart hook is
 /// installed: that hook already opens the session with [`GUIDE`], and

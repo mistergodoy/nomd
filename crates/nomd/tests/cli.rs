@@ -1692,9 +1692,10 @@ fn review_and_the_owners_answer_from_the_cli() {
 }
 
 /// #625 from the command line, from review: work returned that waits on
-/// another item says so, and until when, not that start takes it;
-/// returned with nothing to wait on, it is in the to-do list; discarded in
-/// review, only that.
+/// another item says so, and until when, not that start takes it; the
+/// blocker unlinked, though open, it is in the to-do list; returned with
+/// nothing to wait on, it is in the list too; discarded in review, only
+/// that.
 #[test]
 fn work_leaving_review_from_the_cli_says_where_it_went() {
     let dir = tempfile::tempdir().unwrap();
@@ -1735,7 +1736,7 @@ fn work_leaving_review_from_the_cli_says_where_it_went() {
     assert_eq!(
         back("1").trim_end(),
         "#1 returned from review -> open: it waits on #4, so it stays out of the to-do list \
-         until every item named is done or discarded"
+         while any of them, neither done nor discarded, still blocks it or is under it"
     );
     let todo = ok(d, &db, &["todo"]);
     assert!(
@@ -1744,6 +1745,14 @@ fn work_leaving_review_from_the_cli_says_where_it_went() {
     );
     assert!(
         todo.contains("waiting on another item: #1 (waits on #4)"),
+        "{todo}"
+    );
+    // The list reads the links now: #4 unlinked, still open, holds #1 no
+    // more.
+    ok(d, &db, &["unlink", "4", "blocks", "1"]);
+    let todo = ok(d, &db, &["todo"]);
+    assert!(
+        todo.contains("\n#1 ") && !todo.contains("waiting on another item"),
         "{todo}"
     );
     assert_eq!(
