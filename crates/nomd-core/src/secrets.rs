@@ -19,7 +19,8 @@
 //!
 //! What counts as a secret:
 //! - known formats, by prefix and shape: Anthropic and OpenAI-style `sk-`
-//!   keys, GitHub (`ghp_`, `github_pat_`...), GitLab, Slack, AWS access key
+//!   keys, GitHub (`ghp_`, `github_pat_`...), GitLab (the routable format,
+//!   with a dot before its version and CRC, too), Slack, AWS access key
 //!   ids, Google API keys, Stripe, npm, PyPI, SendGrid, JWTs, PEM private
 //!   keys (also indented, or on one line with its breaks written as `\n`,
 //!   as in a service account's JSON) and passwords in URLs
@@ -637,7 +638,16 @@ fn known(t: &str) -> Option<&'static str> {
         }
     }
     if let Some(r) = after("glpat-") {
-        return tail_ok(r, 20).then_some("a GitLab token");
+        // The routable format (#423) has a dot: 27 characters or more, then
+        // 2 of version and 7 of CRC in lowercase base36.
+        let routable = r.split_once('.').is_some_and(|(body, tail)| {
+            tail_ok(body, 27)
+                && tail.len() == 9
+                && tail
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase())
+        });
+        return (tail_ok(r, 20) || routable).then_some("a GitLab token");
     }
     for p in ["xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-", "xapp-"] {
         if let Some(r) = after(p) {
@@ -872,8 +882,22 @@ mod tests {
 
     const GH: &str = "ghp_1234567890abcdefghijABCDEFGHIJ123456";
 
+    /// A GitLab token built at run time, so that the source holds nothing
+    /// shaped like one: the classic format (`glpat-` and 20 characters) or
+    /// the routable one (#423: 27 characters or more, a dot, 2 of version
+    /// and 7 of CRC in lowercase base36).
+    fn glpat(routable: bool) -> String {
+        let fake = "Fake_0nly-";
+        if routable {
+            format!("glpat-{}.{}{}", fake.repeat(3), "01", "testcrc")
+        } else {
+            format!("glpat-{}", fake.repeat(2))
+        }
+    }
+
     #[test]
     fn known_formats() {
+        let (classic, routable) = (glpat(false), glpat(true));
         let cases = [
             (
                 "key sk-ant-api03-AbCdEf1234567890xyzXYZ-_abc here",
@@ -885,7 +909,8 @@ mod tests {
                 "github_pat_11ABCDEFG0123456789_abcdefghijklmnopqrstuv",
                 "GitHub",
             ),
-            ("glpat-abcdefghij1234567890", "GitLab"),
+            (classic.as_str(), "GitLab"),
+            (routable.as_str(), "GitLab"),
             ("xoxb-123456789012-abcdefABCDEF", "Slack"),
             ("AKIAIOSFODNN7EXAMPLE", "AWS"),
             ("AIzaSyA1234567890abcdefghijklmnopqrstuv", "Google"),
@@ -900,6 +925,56 @@ mod tests {
         for (text, want) in cases {
             let k = kind(text).unwrap_or_else(|| panic!("not found in {text}"));
             assert!(k.contains(want), "{text}: {k}");
+        }
+    }
+
+    #[test]
+    fn gitlab_tokens_loose_in_a_sentence() {
+        // #423: the dot of the routable format no longer hides it. Loose in
+        // a sentence, with or without a full stop after it, the token is
+        // found whole, as the classic one is.
+        let gl = "[secret: a GitLab token]";
+        for tok in [glpat(true), glpat(false)] {
+            let cases = [
+                (
+                    format!("o token {tok} vazou"),
+                    format!("o token {gl} vazou"),
+                ),
+                (
+                    format!("o token vazou: {tok}"),
+                    format!("o token vazou: {gl}"),
+                ),
+                (
+                    format!("o token vazou: {tok}."),
+                    format!("o token vazou: {gl}."),
+                ),
+                (
+                    format!("Use {tok}. Depois troque."),
+                    format!("Use {gl}. Depois troque."),
+                ),
+                (format!("(era {tok})."), format!("(era {gl}).")),
+                (format!("o token **{tok}**."), format!("o token **{gl}**.")),
+                // Assigned to a name, it keeps its kind.
+                (
+                    format!("GITLAB_TOKEN={tok}."),
+                    format!("GITLAB_TOKEN={gl}."),
+                ),
+            ];
+            for (text, want) in cases {
+                assert_eq!(mask(&text), want, "{text}");
+                assert!(scan(&mask(&text)).is_empty(), "{text}");
+                let err = refuse("the body", &text).unwrap_err().to_string();
+                assert!(err.contains("a GitLab token"), "{err}");
+                assert!(!err.contains(&tok[6..]), "{err}");
+            }
+        }
+        // The format written about is not a token.
+        for text in [
+            "o formato `glpat-….01…` tem um ponto",
+            "o prefixo glpat-. e depois",
+            r"a regra: glpat-[0-9a-zA-Z_-]{27,300}\.[0-9a-z]{2}[0-9a-z]{7}",
+        ] {
+            assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
         }
     }
 
