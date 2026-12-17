@@ -3291,4 +3291,114 @@ mod tests {
         // discarded; none archived.
         assert_eq!(by_rust.len(), 3 * 3 + 2 * 4);
     }
+
+    /// Another session changes an item of the focus right after the start
+    /// of a session read the to-do list (#417): a trace on its connection
+    /// writes from a second one when the statement after that read begins,
+    /// so any later read of the list sees the change. What the focus left
+    /// out comes from the read the titles come from: counted from a second
+    /// read, an item leaving the list made the `usize` subtraction
+    /// overflow, and one coming back showed as "outside the focus: 1 more"
+    /// with every item in the focus. Data that holds still between the
+    /// reads (`tests/focus.rs`) tells neither apart from one read.
+    #[test]
+    fn start_titles_counts_outside_the_focus_from_the_same_read() {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::sync::{Arc, Mutex};
+
+        let actor = crate::Actor {
+            worktree: Some("/repo/main".into()),
+            ..crate::Actor::default()
+        };
+        // Whether the item leaves the list (open -> in_progress) or comes
+        // back to it (in_progress -> open) between the reads.
+        for leaves in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("state.db");
+            let mut s = Store::open(&db, actor.clone()).unwrap();
+            let seen = s.list_topics().unwrap().0;
+            s.create_topic(
+                crate::topics::NewTopic {
+                    name: "parser".into(),
+                    description: "Lexer, parser and syntax errors of the input".into(),
+                    seen_version: Some(seen),
+                    ..Default::default()
+                },
+                &crate::topics::NoJudge,
+            )
+            .unwrap();
+            let ids: Vec<i64> = ["Fix the lexer", "Parse the flags", "Report the column"]
+                .into_iter()
+                .map(|title| {
+                    let mut new = crate::NewItem::new(Kind::Task, title);
+                    new.tags = vec!["parser".into()];
+                    s.create_item(new).unwrap()
+                })
+                .collect();
+            s.set_focus(&["parser".into()]).unwrap();
+            let moved = ids[1];
+            if !leaves {
+                s.set_status(moved, Status::InProgress, None).unwrap();
+            }
+
+            // The other session, and what its write gave (once).
+            let mut other = Store::open(&db, actor.clone()).unwrap();
+            let to = if leaves {
+                Status::InProgress
+            } else {
+                Status::Open
+            };
+            let wrote: Arc<Mutex<Vec<String>>> = Arc::default();
+            let log = Arc::clone(&wrote);
+            let mut read = false;
+            s.connection_mut()
+                .trace_v2(
+                    TraceEventCodes::SQLITE_TRACE_STMT,
+                    Some(move |event: TraceEvent<'_>| {
+                        let TraceEvent::Stmt(_, sql) = event else {
+                            return;
+                        };
+                        let mut log = log.lock().unwrap();
+                        if read && log.is_empty() {
+                            log.push(format!("{:?}", other.set_status(moved, to, None)));
+                        }
+                        read |= sql.contains("FROM todo i WHERE i.status = 'open'");
+                    }),
+                )
+                .unwrap();
+            let sections = s.start_titles().unwrap();
+            s.connection_mut()
+                .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+                .unwrap();
+            assert_eq!(*wrote.lock().unwrap(), ["Ok(())"], "leaves: {leaves}");
+            assert_eq!(s.get_item(moved).unwrap().status, to, "leaves: {leaves}");
+
+            // The titles are those of the read before the change, and no
+            // line says anything is outside the focus.
+            let todo = sections.last().unwrap();
+            let mut shown = Vec::new();
+            let mut summaries = Vec::new();
+            for line in &todo.lines {
+                match line {
+                    TitleLine::Entry(target, _) => shown.push(target.parts()),
+                    TitleLine::Summary(text, _) => summaries.push(text.as_str()),
+                }
+            }
+            let before: Vec<i64> = if leaves {
+                ids.clone()
+            } else {
+                vec![ids[0], ids[2]]
+            };
+            let items: Vec<_> = before.iter().map(|&id| ("item", id)).collect();
+            assert_eq!(shown, items, "leaves: {leaves}");
+            assert_eq!(
+                todo.heading,
+                format!(
+                    "todo in this worktree's focus: parser (titles of all {})",
+                    before.len()
+                )
+            );
+            assert!(summaries.is_empty(), "leaves: {leaves}: {summaries:?}");
+        }
+    }
 }

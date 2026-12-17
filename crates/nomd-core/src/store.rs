@@ -250,6 +250,14 @@ impl Store {
         &self.conn
     }
 
+    /// The connection, for the unit tests that hook into it (a trace that
+    /// writes from another connection between two statements of this one,
+    /// #417): rusqlite takes the hooks only with `&mut`.
+    #[cfg(test)]
+    pub(crate) fn connection_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+
     pub fn actor(&self) -> &Actor {
         &self.actor
     }

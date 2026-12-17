@@ -19,6 +19,8 @@ thiserror.workspace = true
 unicode-normalization = "0.1.26"
 
 [dev-dependencies]
+# `trace`: a unit test writes from another connection between two statements (#417).
+rusqlite = { workspace = true, features = ["trace"] }
 tempfile.workspace = true
 
 [lints]
