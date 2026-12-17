@@ -263,7 +263,7 @@ pub fn detail(d: &ItemDetail) -> String {
 
 /// How the resolution is introduced (#225): `Done:` on a done item;
 /// `Submitted for review:` on one in review (#553), the resolution it
-/// proposes; `Done before:` on one reopened since.
+/// proposes; `Done before:` on one reopened or discarded since (#405).
 pub fn resolution_label(status: crate::model::Status) -> &'static str {
     match status {
         crate::model::Status::Done => "Done: ",

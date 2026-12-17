@@ -454,6 +454,7 @@ pub fn pt(en: &str) -> Option<&'static str> {
         "No body." => "Sem corpo.",
         "How it ended" => "Como terminou",
         "How it ended (before it was reopened)" => "Como terminou (antes de ser reaberto)",
+        "What was done (before it was discarded)" => "O que foi feito (antes de ser descartado)",
         "Images" => "Imagens",
         "References" => "Referências",
         "Links" => "Links",

@@ -1780,11 +1780,14 @@ fn item(store: &Store, id: i64) -> Res {
             let _ = write!(c, "<p class=\"empty\">{}</p>", t("No body."));
         }
     }
-    // What was done (#225), from the resolution given when it closed.
+    // What was done (#225), from the resolution given when it closed. A
+    // discarded item that carries one was done (or submitted) and then
+    // discarded, not reopened (#405).
     if let Some(r) = &i.resolution {
         let title = match i.status {
             Status::Done => t("How it ended"),
             Status::Review => t("Submitted for review"),
+            Status::Discarded => t("What was done (before it was discarded)"),
             _ => t("How it ended (before it was reopened)"),
         };
         let _ = write!(
@@ -4681,6 +4684,63 @@ mod tests {
         assert!(p.body.contains("item create"));
         assert_eq!(get(&s, "/item/99").status, 404);
         assert_eq!(get(&s, "/nowhere").status, 404);
+    }
+
+    /// The resolution's heading says how the item stands (#405): done,
+    /// reopened since, or discarded after it was done or submitted, which
+    /// is not reopened.
+    #[test]
+    fn the_resolution_heading_follows_the_status() {
+        let mut s = store();
+        let holder = s.actor().holder();
+        let kept = Kept::Nothing("nothing to keep".into());
+        let finished = |s: &mut Store, title: &str| {
+            let id = s.create_item(NewItem::new(Kind::Task, title)).unwrap();
+            s.start_item(Some(id), &holder).unwrap();
+            s.finish_item(id, Some("Fixed in abc123"), Some(&kept))
+                .unwrap();
+            id
+        };
+        let done = finished(&mut s, "Done one");
+        let reopened = finished(&mut s, "Reopened one");
+        s.set_status(reopened, Status::Open, None).unwrap();
+        let discarded = finished(&mut s, "Discarded one");
+        s.set_status(discarded, Status::Discarded, None).unwrap();
+        let heading = |s: &Store, target: &str| {
+            let p = get(s, target);
+            assert!(p.body.contains("Fixed in abc123"), "{target}");
+            p.body
+                .split("<h2>")
+                .filter_map(|h| h.split_once("</h2>"))
+                .map(|(h, _)| h.to_owned())
+                .find(|h| h.contains("ended") || h.contains("done") || h.contains("feito"))
+                .unwrap()
+        };
+        assert_eq!(heading(&s, &format!("/item/{done}")), "How it ended");
+        assert_eq!(
+            heading(&s, &format!("/item/{reopened}")),
+            "How it ended (before it was reopened)"
+        );
+        assert_eq!(
+            heading(&s, &format!("/item/{discarded}")),
+            "What was done (before it was discarded)"
+        );
+        assert_eq!(
+            heading(&s, &format!("/pt/item/{discarded}")),
+            "O que foi feito (antes de ser descartado)"
+        );
+        // Submitted for review and discarded: not reopened either.
+        let submitted = s
+            .create_item(NewItem::new(Kind::Task, "Submitted one"))
+            .unwrap();
+        s.start_item(Some(submitted), &holder).unwrap();
+        s.submit_review(submitted, Some("Fixed in abc123"), Some(&kept))
+            .unwrap();
+        s.set_status(submitted, Status::Discarded, None).unwrap();
+        assert_eq!(
+            heading(&s, &format!("/item/{submitted}")),
+            "What was done (before it was discarded)"
+        );
     }
 
     /// A linked item reads `#N Kind: title` (#543), in the links and as
