@@ -29,6 +29,7 @@ fn nomd_env(
     env: &[(&str, &str)],
 ) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_nomd"));
+    without_callers_git_env(&mut cmd);
     cmd.env_remove("CLAUDE_CODE_SESSION_ID");
     // Only Claude Code's hooks have it (#519, `nomd` alone).
     cmd.env_remove("CLAUDE_PROJECT_DIR");
@@ -812,15 +813,49 @@ fn input_the_hook_cannot_read_never_bars_the_message() {
 /// takes as never changed, and `core.fsmonitor` makes the first read start
 /// git's daemon, which creates `.git/fsmonitor--daemon`. Git for Windows
 /// also reads `/dev/null` as an empty file. The fixtures' git commands run
-/// with it, and nomd too where what it reads is the test.
+/// with it (`git_cmd`), and nomd too where what it reads is the test.
 const NO_GIT_CONFIG: [(&str, &str); 2] = [
     ("GIT_CONFIG_NOSYSTEM", "1"),
     ("GIT_CONFIG_GLOBAL", "/dev/null"),
 ];
 
+/// Takes the git environment of whoever runs the tests off `cmd`, the
+/// fixtures' git commands and every nomd (#420, from its second review):
+/// every `GIT_...` of this process. `cargo test` run from a git hook, by
+/// an alias or under `git -c` comes with them: `GIT_DIR` and
+/// `GIT_INDEX_FILE` would send a fixture's `git init`, `git add` and `git
+/// commit` to another repository or index, and nomd's reads with them;
+/// `GIT_CONFIG_COUNT` with its `GIT_CONFIG_KEY_<n>` and
+/// `GIT_CONFIG_VALUE_<n>`, and `GIT_CONFIG_PARAMETERS` (what `git -c`
+/// leaves to what it runs), bring back configuration `NO_GIT_CONFIG` does
+/// not keep out, `core.ignoreStat` included. All of them, not a list: the
+/// others change what a test reads too (`GIT_WORK_TREE`,
+/// `GIT_OBJECT_DIRECTORY`, `GIT_OPTIONAL_LOCKS`...). What a test gives
+/// after it (`NO_GIT_CONFIG`, `GIT_TRACE`) stays.
+fn without_callers_git_env(cmd: &mut Command) -> &mut Command {
+    for (key, _) in std::env::vars_os() {
+        if key
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("GIT_")
+        {
+            cmd.env_remove(key);
+        }
+    }
+    cmd
+}
+
+/// A git command for a test's own use, its fixture and its checks: out of
+/// the git environment of whoever runs the tests and of the machine's git
+/// configuration.
+fn git_cmd() -> Command {
+    let mut cmd = Command::new("git");
+    without_callers_git_env(&mut cmd).envs(NO_GIT_CONFIG);
+    cmd
+}
+
 fn git(dir: &Path, args: &[&str]) {
-    let ok = Command::new("git")
-        .envs(NO_GIT_CONFIG)
+    let ok = git_cmd()
         .args(args)
         .current_dir(dir)
         .output()
@@ -885,7 +920,10 @@ fn index_ahead(index: &Path) -> std::time::SystemTime {
 /// nothing written moves the modification time of `.git`, where git
 /// creates and removes it. `GIT_TRACE` lists the git commands each hook
 /// runs. nomd runs here without the machine's git configuration too
-/// (`NO_GIT_CONFIG`). The two `git status` at the end, with the locks,
+/// (`NO_GIT_CONFIG`), and, as every nomd and git of these tests, without
+/// the git environment they were run with (`without_callers_git_env`,
+/// `the_callers_git_environment_reaches_no_hook_test_of_420`). The two
+/// `git status` at the end, with the locks,
 /// show the test sees both: the first writes the index; the second, with
 /// nothing left to refresh and the index newer than every file
 /// (`index_ahead`), only takes the lock, as the modification time of the
@@ -974,8 +1012,7 @@ fn hooks_read_git_without_taking_the_index_lock() {
     traced("stop", input);
 
     let locked_status = || {
-        let status = Command::new("git")
-            .envs(NO_GIT_CONFIG)
+        let status = git_cmd()
             .args(["status", "--porcelain"])
             .env_remove("GIT_OPTIONAL_LOCKS")
             .current_dir(d)
@@ -999,6 +1036,70 @@ fn hooks_read_git_without_taking_the_index_lock() {
         modified(&git_dir) != at,
         "a lock taken and let go did not move .git: nothing above was tested"
     );
+}
+
+/// The git environments `cargo test` can come with that would reach a
+/// test (#420, from its second review), each pointing out of the test's
+/// repository, into `outside`: `GIT_DIR` at a repository not there (`git
+/// init` would make it, any other command fails), `GIT_INDEX_FILE` at
+/// `index`, a file that is no index (every command that reads it fails),
+/// and `core.ignoreStat` by `GIT_CONFIG_COUNT` and by
+/// `GIT_CONFIG_PARAMETERS`.
+fn callers_git_environments(outside: &Path) -> [Vec<(&'static str, String)>; 4] {
+    let at = |name: &str| outside.join(name).to_str().unwrap().to_owned();
+    [
+        vec![("GIT_DIR", at("repo.git"))],
+        vec![("GIT_INDEX_FILE", at("index"))],
+        vec![
+            ("GIT_CONFIG_COUNT", "1".to_owned()),
+            ("GIT_CONFIG_KEY_0", "core.ignoreStat".to_owned()),
+            ("GIT_CONFIG_VALUE_0", "true".to_owned()),
+        ],
+        vec![("GIT_CONFIG_PARAMETERS", "'core.ignoreStat=true'".to_owned())],
+    ]
+}
+
+/// #420, from its second review: the git environment `cargo test` comes
+/// with reaches neither the fixture of
+/// `hooks_read_git_without_taking_the_index_lock` nor the nomd whose hooks
+/// it runs (`without_callers_git_env`). Each of `callers_git_environments`
+/// is set in a child of this binary that runs it, the four at once: it
+/// passes, and nothing was made in `outside` (`repo.git` would be
+/// `GIT_DIR`'s).
+#[test]
+fn the_callers_git_environment_reaches_no_hook_test_of_420() {
+    let test = "hooks_read_git_without_taking_the_index_lock";
+    let outside = tempfile::tempdir().unwrap();
+    let o = outside.path();
+    std::fs::write(o.join("index"), "no index\n").unwrap();
+    let children: Vec<_> = callers_git_environments(o)
+        .into_iter()
+        .map(|env| {
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args([test, "--exact", "--nocapture"])
+                .envs(env.iter().map(|(k, v)| (k, v)))
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            (env, child)
+        })
+        .collect();
+    let mut failed = String::new();
+    for (env, child) in children {
+        let child = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        if !(child.status.success() && stdout.contains("test result: ok. 1 passed")) {
+            let stderr = String::from_utf8_lossy(&child.stderr);
+            failed += &format!("\n== with {env:?}:\n{stdout}\n{stderr}");
+        }
+    }
+    assert!(failed.is_empty(), "{failed}");
+    let left: Vec<String> = std::fs::read_dir(o)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(left, ["index"], "made out of the test's repository");
 }
 
 /// A /clear gives the agent no turn: the handoff must already be current,
