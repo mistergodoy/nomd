@@ -213,6 +213,71 @@ fn the_users_log_configuration_does_not_change_what_is_read() {
     );
 }
 
+/// Takes the modification time of `path` back to 2001: its stat no longer
+/// matches the index, so the next refresh of the index rewrites it.
+fn stat_changed(path: &Path) {
+    let then = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(then)
+        .unwrap();
+}
+
+/// #420: reading git never writes the index, so a `git add` or a `git
+/// commit` running beside a hook never finds `.git/index.lock` taken.
+/// With a file whose stat no longer matches the index, `git status`
+/// refreshes the index and writes it back under the lock unless optional
+/// locks are off (`changed_files`), and `git diff HEAD` writes it even
+/// then (`renamed_to`, which reads with `git diff-index`). The last `git
+/// status`, with the locks, shows the file makes git write it.
+#[test]
+fn reading_git_never_writes_the_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    sh(d, &["init", "-q", "-b", "main"]);
+    sh(d, &["config", "user.name", "t"]);
+    sh(d, &["config", "user.email", "t@example.invalid"]);
+    sh(d, &["config", "core.autocrlf", "false"]);
+    std::fs::write(d.join("a.txt"), "a\n").unwrap();
+    let lines: String = (1..=50).map(|n| format!("line {n}\n")).collect();
+    std::fs::write(d.join("old.txt"), &lines).unwrap();
+    sh(d, &["add", "-A"]);
+    sh(d, &["commit", "-qm", "init"]);
+    // Renamed by git mv, then changed: only the rename detection of a
+    // diff against the worktree finds where it went.
+    sh(d, &["mv", "old.txt", "new.txt"]);
+    std::fs::write(d.join("new.txt"), format!("{lines}one more\n")).unwrap();
+    stat_changed(&d.join("a.txt"));
+    let index = || std::fs::read(d.join(".git/index")).unwrap();
+    let before = index();
+
+    assert_eq!(git::renamed_to(d, "old.txt").as_deref(), Some("new.txt"));
+    assert!(index() == before, "renamed_to wrote the index");
+    // a.txt has its content: not changed.
+    assert_eq!(git::changed_files(d), ["new.txt"]);
+    assert!(index() == before, "changed_files wrote the index");
+    assert!(git::info(d).is_some());
+    assert!(git::head_and_branch(d).is_some());
+    assert_eq!(git::ls_files(d).unwrap(), ["a.txt", "new.txt"]);
+    assert!(git::unpushed_files(d).is_empty());
+    assert_eq!(git::worktrees(d).len(), 1);
+    assert!(index() == before, "a read wrote the index");
+
+    let status = Command::new("git")
+        .args(["status", "--porcelain"])
+        .env_remove("GIT_OPTIONAL_LOCKS")
+        .current_dir(d)
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    assert!(
+        index() != before,
+        "git status with its locks did not write the index: nothing above was tested"
+    );
+}
+
 #[test]
 fn outside_git_nothing_changed() {
     let dir = tempfile::tempdir().unwrap();

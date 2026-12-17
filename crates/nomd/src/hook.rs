@@ -560,8 +560,10 @@ fn handle(event: Event, db: Option<PathBuf>, input: Input) -> Result<Option<Stri
     // last hook with no turn open is left out (#222, #262); the Stop hook
     // ends a turn, and what moved before it is the session's. It answers
     // the commits HEAD moved by since the session's previous hook, for its
-    // log (#499).
-    let note = |store: &mut Store, prompt: Option<&str>, between: bool| -> Result<Option<String>> {
+    // log (#499), and the files changed it read: the message's context
+    // takes them from here instead of a second `git status` (#420).
+    type Seen = (Option<String>, Vec<String>);
+    let note = |store: &mut Store, prompt: Option<&str>, between: bool| -> Result<Seen> {
         let files = git::changed_files(&cwd);
         // The branch too: HEAD counts for the session's branch only while
         // it is on it (#266).
@@ -590,7 +592,7 @@ fn handle(event: Event, db: Option<PathBuf>, input: Input) -> Result<Option<Stri
         if let Some((h, _)) = &head {
             store.note_amend(h, &git::amended_from(&cwd))?;
         }
-        Ok(moved)
+        Ok((moved, files))
     };
 
     // The hook's entry in the session's log (#499): its name, what it was
@@ -613,7 +615,7 @@ fn handle(event: Event, db: Option<PathBuf>, input: Input) -> Result<Option<Stri
                 if compact {
                     store.reset_context()?;
                 }
-                commits = note(&mut store, None, true)?;
+                commits = note(&mut store, None, true)?.0;
                 // A new process: no turn runs until the first message. A
                 // compaction can come in the middle of one.
                 if !compact {
@@ -659,7 +661,8 @@ fn handle(event: Event, db: Option<PathBuf>, input: Input) -> Result<Option<Stri
                 // Stop hook (#263): what moved before it, with none open, is
                 // not the session's (#222).
                 let auto = automatic(&prompt);
-                commits = note(&mut store, (!auto).then_some(prompt.as_str()), true)?;
+                let (moved, changed) = note(&mut store, (!auto).then_some(prompt.as_str()), true)?;
+                commits = moved;
                 args = Some(prompt.clone());
                 store.set_turn_open(true)?;
                 if auto {
@@ -676,7 +679,6 @@ fn handle(event: Event, db: Option<PathBuf>, input: Input) -> Result<Option<Stri
                         &DEFAULT_COUNTER,
                     )?;
                 }
-                let changed = git::changed_files(&cwd);
                 let judge = crate::relevance::from_env();
                 let ctx = store.context_prompt_with(
                     &prompt,
@@ -708,7 +710,7 @@ fn handle(event: Event, db: Option<PathBuf>, input: Input) -> Result<Option<Stri
                 if store.attach_session(session)?.is_none() {
                     return Ok(None);
                 }
-                commits = note(&mut store, None, false)?;
+                commits = note(&mut store, None, false)?.0;
                 // What the turn left waiting on the owner (#554): shown to
                 // them, without holding the turn.
                 let asked = owner_notice(&store.asked_since_stop()?);
@@ -739,7 +741,7 @@ fn handle(event: Event, db: Option<PathBuf>, input: Input) -> Result<Option<Stri
                     return Ok(None);
                 }
                 // Manual between turns, automatic in the middle of one.
-                commits = note(&mut store, None, true)?;
+                commits = note(&mut store, None, true)?.0;
                 let Some(text) = store.compact_instructions()? else {
                     break 'hook Ok(None);
                 };
@@ -783,7 +785,7 @@ fn handle(event: Event, db: Option<PathBuf>, input: Input) -> Result<Option<Stri
             }
             Event::SessionEnd => {
                 if let Some(id) = store.attach_session(session)? {
-                    commits = note(&mut store, None, true)?;
+                    commits = note(&mut store, None, true)?.0;
                     store.set_turn_open(false)?;
                     store.end_session(git::head_commit(&cwd).as_deref())?;
                     if store.sessions_to_summarize()?.contains(&id) {

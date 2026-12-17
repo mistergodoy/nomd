@@ -817,6 +817,97 @@ fn git(dir: &Path, args: &[&str]) {
     assert!(ok, "git {args:?}");
 }
 
+/// #420: no hook writes the index, so a `git add` or a `git commit` beside
+/// one never finds `.git/index.lock` taken; and a message's hook runs `git
+/// status` once, its context taking the files the session's draft got.
+/// A file whose stat no longer matches the index makes `git status` write
+/// it back unless optional locks are off; `GIT_TRACE` lists the git
+/// commands each hook runs.
+#[test]
+fn hooks_read_git_without_writing_the_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = &dir.path().join("repo");
+    std::fs::create_dir_all(d.join("src/parser")).unwrap();
+    let db = d.join("state.db");
+    git(d, &["init", "-q", "-b", "main"]);
+    git(d, &["config", "user.name", "t"]);
+    git(d, &["config", "user.email", "t@example.invalid"]);
+    git(d, &["config", "core.autocrlf", "false"]);
+    std::fs::write(d.join("a.txt"), "a\n").unwrap();
+    std::fs::write(d.join("src/parser/lex.rs"), "fn lex() {}\n").unwrap();
+    git(d, &["add", "-A"]);
+    git(d, &["commit", "-qm", "first"]);
+    ok(d, &db, &["init"]);
+    ok(
+        d,
+        &db,
+        &["rule", "add", "Parsers never panic", "-s", "src/parser/**"],
+    );
+    std::fs::write(d.join("src/parser/lex.rs"), "fn lex() { todo!() }\n").unwrap();
+    // Its content as committed, its stat not.
+    let then = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    std::fs::File::options()
+        .write(true)
+        .open(d.join("a.txt"))
+        .unwrap()
+        .set_modified(then)
+        .unwrap();
+    let index = || std::fs::read(d.join(".git/index")).unwrap();
+    let before = index();
+
+    let input = json!({"session_id": "cc-locks", "cwd": d.to_str().unwrap()});
+    // The git commands a hook ran, by GIT_TRACE's lines.
+    let traced = |event: &str, input: Value| -> Vec<String> {
+        let trace = dir.path().join(format!("{event}.trace"));
+        let out = nomd_env(
+            d,
+            &db,
+            &["hook", event],
+            &input.to_string(),
+            None,
+            &[("GIT_TRACE", trace.to_str().unwrap())],
+        );
+        assert!(
+            out.status.success(),
+            "hook {event}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        if event == "prompt" {
+            let v: Value = serde_json::from_str(&stdout).unwrap();
+            assert!(context(&v).contains("Parsers never panic"), "{v}");
+        }
+        assert!(index() == before, "hook {event} wrote the index");
+        std::fs::read_to_string(&trace)
+            .unwrap()
+            .lines()
+            .filter_map(|l| {
+                l.split_once("trace: built-in: git ")
+                    .map(|(_, c)| c.to_owned())
+            })
+            .collect()
+    };
+    traced("session-start", input.clone());
+    let mut prompt = input.clone();
+    prompt["prompt"] = json!("go on with the lexer");
+    let ran = traced("prompt", prompt);
+    let status: Vec<&String> = ran.iter().filter(|c| c.starts_with("status")).collect();
+    assert_eq!(status.len(), 1, "{ran:#?}");
+    traced("stop", input);
+
+    let status = Command::new("git")
+        .args(["status", "--porcelain"])
+        .env_remove("GIT_OPTIONAL_LOCKS")
+        .current_dir(d)
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    assert!(
+        index() != before,
+        "git status with its locks did not write the index: nothing above was tested"
+    );
+}
+
 /// A /clear gives the agent no turn: the handoff must already be current,
 /// so a commit after it is asked for at the end of the turn, like a write.
 #[test]

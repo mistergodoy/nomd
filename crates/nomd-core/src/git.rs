@@ -7,9 +7,30 @@
 //! signed commit before it, whatever the format) and, in a log of one
 //! path, `--no-follow` (`log.follow` follows it, and fails with
 //! `--full-diff`).
+//!
+//! Every call only reads, and none takes `.git/index.lock` (#420): the
+//! hooks run them while the user or another session may be running `git
+//! add` or `git commit` in the same worktree, which fail with "Unable to
+//! create '.git/index.lock': File exists" while a reader holds it. Each
+//! one starts from `git()`, which turns those locks off.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+/// A `git` command that takes no optional lock (#420). `git status`
+/// refreshes the index and, by default, writes it back under
+/// `.git/index.lock`; `GIT_OPTIONAL_LOCKS=0`, what `--no-optional-locks`
+/// sets and git's documentation asks of whoever runs it in the
+/// background, leaves that write out. The variable, not the option: a git
+/// older than 2.15 ignores it instead of refusing the call. `git diff`
+/// against the worktree writes the refreshed index even so (git 2.55), so
+/// none runs here: [`renamed_to`] reads with `git diff-index`, which
+/// never writes it.
+fn git() -> Command {
+    let mut cmd = Command::new("git");
+    cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    cmd
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitInfo {
@@ -28,11 +49,7 @@ fn run(dir: &Path, args: &[&str]) -> Option<String> {
 
 /// Untrimmed stdout: porcelain formats start lines with a space.
 fn run_raw(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .ok()?;
+    let out = git().args(args).current_dir(dir).output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -125,7 +142,10 @@ pub fn ls_files(dir: &Path) -> Option<Vec<String>> {
 /// of it, followed while the new name is gone too. `None` when git knows
 /// no rename of it (deleted, or never there).
 pub fn renamed_to(dir: &Path, path: &str) -> Option<String> {
-    let pending = run_raw(dir, &["diff", "-M", "--name-status", "-z", "HEAD"]);
+    // diff-index, not diff: `git diff HEAD` writes the index it refreshes
+    // even without optional locks (#420). Unrefreshed, a file whose stat
+    // changed comes as modified: never a rename.
+    let pending = run_raw(dir, &["diff-index", "-M", "--name-status", "-z", "HEAD"]);
     let mut path = path.to_owned();
     let mut found = None;
     for _ in 0..10 {
@@ -744,7 +764,7 @@ fn patch_ids(dir: &Path, patches: &str) -> Option<Vec<(String, String)>> {
     if patches.trim().is_empty() {
         return None;
     }
-    let mut child = Command::new("git")
+    let mut child = git()
         .args(["patch-id", "--stable"])
         .current_dir(dir)
         .stdin(Stdio::piped())
@@ -816,7 +836,7 @@ pub fn head_moves(dir: &Path, old: &str, new: &str, max: usize) -> Vec<String> {
 
 /// Whether commit `a` is contained in `b`.
 pub fn is_ancestor(dir: &Path, a: &str, b: &str) -> bool {
-    Command::new("git")
+    git()
         .args(["merge-base", "--is-ancestor", a, b])
         .current_dir(dir)
         .output()
