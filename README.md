@@ -163,7 +163,10 @@ changed elsewhere since then is reported as a conflict and left alone.
 Handoffs from other branches that one of its sessions closed are pending
 again; when that would take the start of a session past its 3,500 tokens, the
 discard is refused, and names the pending handoffs to close first (`nomd
-handoff --close N`), the branch's own among them.
+handoff --close N`, from another branch: closed on this one, a handoff from
+elsewhere is put back too), the branch's own among them. When the handoffs put
+back do not fit even alone, no close makes room, and the error says so: the
+branch stays active (`nomd branch merged` keeps its work instead).
 Merged branches, including merged-and-deleted ones, are detected from git.
 
 The base branch, whose writes are definitive, is recorded by `nomd init`

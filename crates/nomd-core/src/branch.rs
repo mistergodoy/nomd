@@ -22,8 +22,9 @@
 //!   brief and the pending handoffs past
 //!   [`START_BUDGET`](crate::context::START_BUDGET) (#345): then the
 //!   discard is refused, as `set_brief` and `record_session` are (#172),
-//!   naming the pending handoffs to close first, the branch's own among
-//!   them.
+//!   naming the pending handoffs to close first, from another branch, the
+//!   branch's own among them; or, when the handoffs put back do not fit
+//!   even alone, saying that no close makes room.
 //!
 //! A session on a branch other than the base takes over only that
 //! branch's handoffs (`Store::record_session`, #149).
@@ -117,6 +118,15 @@
 //!   #172) does not stop one. Not cut nor put back closed, as the
 //!   automatic handoff is (#286): that one must not fail, and a discard
 //!   can wait for someone to choose what to close.
+//!   A handoff closed on the branch more than once (closed, written again
+//!   by its session, #211, closed again) is put back and counted once.
+//!   The handoffs to close are closed from another branch: closed on the
+//!   one being discarded, a handoff from elsewhere is one more it puts
+//!   back (the plan cannot tell that close from the branch's work), and
+//!   the error says so. When the handoffs put back do not fit even alone
+//!   ([`OverBudget::never_fits`]), nothing closed or shortened makes room:
+//!   the error says the discard cannot be applied and the branch stays
+//!   active (`nomd branch merged` keeps its work instead).
 //! - `nomd branch discard <name>` only shows the plan; `--yes` applies it.
 //!
 //! # Detection (run by `nomd verify` at the start of every session)
@@ -351,6 +361,22 @@ impl DiscardPlan {
             [one] => format!("the handoff of session {one}"),
             many => format!("the handoffs of sessions {}", many.join(", ")),
         };
+        let head = format!(
+            "discarding {branch} would put back as pending {back} (taken over or closed on \
+             {branch}), and the brief and the pending handoffs would go from {} to {} tokens, \
+             past the {START_BUDGET} the start of every session reads whole",
+            o.now, o.after
+        );
+        if o.never_fits() {
+            // Nothing the other way says makes room: they are closed, and
+            // the brief may be empty already.
+            return Some(format!(
+                "{head}. They take {} tokens by themselves: no handoff closed nor brief \
+                 shortened makes room, so this discard cannot be applied, and {branch} stays \
+                 active (`nomd branch merged {branch}` keeps its work instead of reverting it)",
+                o.back
+            ));
+        }
         let list: Vec<String> = o
             .pending
             .iter()
@@ -370,28 +396,30 @@ impl DiscardPlan {
             .collect();
         let closable: usize = o.pending.iter().map(|h| h.tokens).sum();
         let close = "close with close_handoff (`nomd handoff --close SESSION`)";
+        // Closed on the branch, a handoff from elsewhere is one more this
+        // discard puts back: `plan` cannot tell that close from the
+        // branch's work.
+        let elsewhere = format!(
+            ", from a branch other than {branch} (closed on {branch}, a handoff from \
+             elsewhere is put back too)"
+        );
         let way = if list.is_empty() {
             format!("shorten the brief by about {over} tokens")
         } else if closable < over {
             format!(
-                "{close} the pending handoffs ({}) and shorten the brief by about {} tokens",
+                "{close} the pending handoffs ({}){elsewhere}, and shorten the brief by about {} \
+                 tokens",
                 list.join("; "),
                 over - closable
             )
         } else {
             format!(
                 "{close} pending handoffs whose next step is done or dropped, {over} tokens or \
-                 more of them ({})",
+                 more of them ({}){elsewhere}",
                 list.join("; ")
             )
         };
-        Some(format!(
-            "discarding {branch} would put back as pending {back} (taken over or closed on \
-             {branch}), and the brief and the pending handoffs would go from {} to {} tokens, \
-             past the {START_BUDGET} the start of every session reads whole: {way}, then \
-             discard again",
-            o.now, o.after
-        ))
+        Some(format!("{head}: {way}; then discard again"))
     }
 }
 
@@ -403,10 +431,21 @@ pub struct OverBudget {
     pub now: usize,
     /// And with the handoffs the discard puts back.
     pub after: usize,
+    /// Tokens the handoffs the discard puts back take by themselves.
+    pub back: usize,
     /// The handoffs pending now, which `close_handoff` can close: the
     /// discarded branch's own first, whose work the discard reverts, then
     /// the others, oldest first.
     pub pending: Vec<PendingHandoff>,
+}
+
+impl OverBudget {
+    /// The handoffs the discard puts back do not fit even alone: no
+    /// handoff closed nor brief shortened makes room (#345), so the discard
+    /// is refused for as long as they stand closed as the branch left them.
+    pub fn never_fits(&self) -> bool {
+        self.back > crate::context::START_BUDGET
+    }
 }
 
 /// A pending handoff, as [`OverBudget`] lists it.
@@ -718,7 +757,9 @@ fn plan(conn: &Connection, branch: &str) -> Result<DiscardPlan> {
     // ---- handoffs from elsewhere this branch took over or closed: the
     // work that carried them on is undone, so they are pending again. Only
     // while they still stand as this branch left them; the branch's own
-    // chain of handoffs stays as it is.
+    // chain of handoffs stays as it is. A handoff closed here, written
+    // again by its session (#211) and closed here again has one event each
+    // time, all reverted, but is put back, and counted, once (#345).
     for e in events
         .iter()
         .filter(|e| e.target_type == "session" && e.field.as_deref() == Some("taken_over"))
@@ -734,7 +775,9 @@ fn plan(conn: &Connection, branch: &str) -> Result<DiscardPlan> {
             |r| r.get(0),
         )?;
         if still {
-            p.handoffs.push(id);
+            if !p.handoffs.contains(&id) {
+                p.handoffs.push(id);
+            }
             p.handoff_events.push(e.id);
         }
     }
@@ -754,7 +797,7 @@ fn over_budget(conn: &Connection, branch: &str, back: &[i64]) -> Result<Option<O
         return Ok(None);
     }
     let now = start_budget_used(conn, None)?;
-    let mut after = now;
+    let mut tokens = 0;
     for id in back {
         let s = conn.query_row(
             &format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE id = ?1"),
@@ -762,9 +805,10 @@ fn over_budget(conn: &Connection, branch: &str, back: &[i64]) -> Result<Option<O
             session_from_row,
         )?;
         if s.summary.is_some() {
-            after += handoff_tokens(&s);
+            tokens += handoff_tokens(&s);
         }
     }
+    let after = now + tokens;
     if now > START_BUDGET || after <= START_BUDGET {
         return Ok(None);
     }
@@ -781,6 +825,7 @@ fn over_budget(conn: &Connection, branch: &str, back: &[i64]) -> Result<Option<O
     Ok(Some(OverBudget {
         now,
         after,
+        back: tokens,
         pending,
     }))
 }

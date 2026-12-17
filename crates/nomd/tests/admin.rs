@@ -116,6 +116,57 @@ fn a_discard_past_the_start_budget_is_refused_from_the_cli() {
     assert!(ok(d, &["handoff"]).contains("Go on with A"));
 }
 
+/// #345: when the handoffs a discard puts back do not fit even alone, the
+/// plan says that no close makes room, not to close handoffs until they fit.
+#[test]
+fn a_discard_whose_handoffs_never_fit_says_so_from_the_cli() {
+    let tmp = repo();
+    let d = tmp.path();
+    let long = |what: &str| format!("Did a long piece of {what} on main. ").repeat(140);
+    ok(
+        d,
+        &["handoff", "--summary", &long("A"), "--next", "Go on with A"],
+    );
+    git(d, &["checkout", "-q", "-b", "feat"]);
+    ok(d, &["handoff", "--close", "1"]);
+    git(d, &["checkout", "-q", "main"]);
+    ok(
+        d,
+        &["handoff", "--summary", &long("C"), "--next", "Go on with C"],
+    );
+    git(d, &["checkout", "-q", "feat"]);
+    ok(d, &["handoff", "--close", "2"]);
+    ok(
+        d,
+        &[
+            "handoff",
+            "--summary",
+            "Tried on feat",
+            "--next",
+            "Drop feat",
+        ],
+    );
+
+    git(d, &["checkout", "-q", "main"]);
+    let plan = ok(d, &["branch", "discard", "feat"]);
+    assert!(
+        plan.contains("refused: discarding feat")
+            && plan.contains("no handoff closed nor brief shortened makes room"),
+        "{plan}"
+    );
+    assert!(
+        plan.contains("--yes is refused, and no close makes room"),
+        "{plan}"
+    );
+    let out = run(d, &["branch", "discard", "feat", "--yes"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("feat stays active"),
+        "{out:?}"
+    );
+    assert!(ok(d, &["branch", "ls"]).contains("active"));
+}
+
 #[test]
 fn verify_backup_export() {
     let tmp = repo();

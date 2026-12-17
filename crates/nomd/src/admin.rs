@@ -203,10 +203,16 @@ pub fn discard(store: &mut Store, name: &str, yes: bool) -> Result<()> {
     if !yes {
         let plan = store.discard_plan(name)?;
         print_plan(&plan);
-        if plan.over_budget.is_some() {
-            outln!(
-                "\nnothing changed: nomd branch discard {name} --yes is refused until the handoffs fit"
-            );
+        if let Some(o) = &plan.over_budget {
+            if o.never_fits() {
+                outln!(
+                    "\nnothing changed: nomd branch discard {name} --yes is refused, and no close makes room"
+                );
+            } else {
+                outln!(
+                    "\nnothing changed: nomd branch discard {name} --yes is refused until the handoffs fit"
+                );
+            }
         } else {
             outln!("\nnothing changed yet: nomd branch discard {name} --yes applies it");
         }

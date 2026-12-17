@@ -170,8 +170,13 @@ campo que alguém mudou em outro lugar depois disso é relatado como conflito e
 não é tocado. Handoffs de outras branches que uma sessão dela fechou voltam a
 ficar pendentes; quando isso levaria o início de sessão além dos 3.500
 tokens, o descarte é recusado, e diz quais handoffs pendentes fechar antes
-(`nomd handoff --close N`), os da própria branch entre eles. Branches
-mergeadas, inclusive as mergeadas e apagadas, são detectadas pelo git.
+(`nomd handoff --close N`, de outra branch: fechado nesta, um handoff de fora
+também volta), os da própria branch entre eles. Quando os handoffs devolvidos
+não cabem nem sozinhos, nenhum fechamento abre espaço, e o erro diz isso: a
+branch fica ativa (`nomd branch merged` mantém o trabalho dela em vez de
+revertê-lo).
+Branches mergeadas, inclusive as mergeadas e apagadas, são detectadas pelo
+git.
 
 A branch base, cujas escritas são definitivas, é gravada pelo `nomd init`
 (`origin/HEAD`, senão a branch atual). Renomeada depois (`git branch -M main`

@@ -1478,6 +1478,222 @@ fn a_start_already_past_its_budget_does_not_stop_a_discard() {
     assert!(pending(&s).contains(&a));
 }
 
+/// Tokens the handoff of session `id` takes at the start of a session.
+fn handoff_tokens(s: &Store, id: i64) -> usize {
+    use nomd_core::context::{DEFAULT_COUNTER, TokenCounter};
+    DEFAULT_COUNTER.tokens(&nomd_core::render::handoff(
+        &s.get_session(id).unwrap().unwrap(),
+    ))
+}
+
+/// `taken_over` events of session `id`'s handoff on `branch`, and how many
+/// of them are not reverted.
+fn take_over_events(s: &Store, id: i64, branch: &str) -> (i64, i64) {
+    s.connection()
+        .query_row(
+            "SELECT count(*), count(*) - count(reverted_at) FROM events
+              WHERE target_type = 'session' AND target_id = ?1
+                AND field = 'taken_over' AND branch = ?2",
+            rusqlite::params![id.to_string(), branch],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+}
+
+/// #345, from the review: a handoff closed on the branch, written again by
+/// its session (pending again, #211) and closed there again has two
+/// `taken_over` events on the branch. The discard puts it back, and counts
+/// it, once: counted twice, it would refuse a discard that fits.
+#[test]
+fn a_handoff_closed_twice_on_the_branch_is_put_back_once() {
+    let mut s = store();
+    s.set_base_branch("main").unwrap();
+    start(&mut s, "a");
+    let a = s
+        .record_session(
+            &"Did a long piece of A on main. ".repeat(140),
+            "Go on with A",
+        )
+        .unwrap();
+
+    s.set_location(Some("feat".into()), Some("/wt/feat".into()));
+    start(&mut s, "b");
+    s.close_handoff(a).unwrap();
+    let b = s
+        .record_session(&"Tried B on feat, at length. ".repeat(60), "Drop feat")
+        .unwrap();
+
+    // A's session writes its handoff again, on main: pending again.
+    s.set_location(Some("main".into()), Some("/repo".into()));
+    s.start_session(Some("a")).unwrap();
+    s.record_session(
+        &"Did a longer piece of A on main. ".repeat(135),
+        "Go on with A, again",
+    )
+    .unwrap();
+    assert_eq!(pending(&s), vec![b, a]);
+
+    // Closed again on feat.
+    s.set_location(Some("feat".into()), Some("/wt/feat".into()));
+    s.start_session(Some("b")).unwrap();
+    s.close_handoff(a).unwrap();
+    assert_eq!(pending(&s), vec![b]);
+    assert_eq!(take_over_events(&s, a, "feat"), (2, 2));
+
+    // Once fits; twice would not.
+    let (now, back) = (handoff_tokens(&s, b), handoff_tokens(&s, a));
+    assert!(now + back <= 3500 && now + 2 * back > 3500, "{now} {back}");
+
+    s.set_location(Some("main".into()), Some("/repo".into()));
+    let plan = s.discard_plan("feat").unwrap();
+    assert_eq!(plan.handoffs, [a], "put back once");
+    assert_eq!(plan.over_budget, None, "counted once, it fits");
+    let done = s.discard_branch("feat").unwrap();
+    assert_eq!(done.handoffs, [a]);
+    assert_eq!(pending(&s), vec![b, a]);
+    // Both closes reverted, one put back.
+    assert_eq!(take_over_events(&s, a, "feat"), (2, 0));
+    assert_eq!(take_over_events(&s, a, "discard:feat"), (1, 1));
+}
+
+/// #345, from the review: when the handoffs a discard puts back take the
+/// start past its budget even alone, no handoff closed nor brief shortened
+/// makes room. The error says so, and that the branch stays active,
+/// instead of naming handoffs to close that would not do.
+#[test]
+fn a_discard_whose_handoffs_do_not_fit_even_alone_says_no_close_makes_room() {
+    let mut s = store();
+    s.set_base_branch("main").unwrap();
+    start(&mut s, "a");
+    let a = s
+        .record_session(
+            &"Did a long piece of A on main. ".repeat(140),
+            "Go on with A",
+        )
+        .unwrap();
+    s.set_location(Some("feat".into()), Some("/wt/feat".into()));
+    start(&mut s, "b");
+    s.close_handoff(a).unwrap();
+
+    s.set_location(Some("main".into()), Some("/repo".into()));
+    start(&mut s, "c");
+    let c = s
+        .record_session(
+            &"Did a long piece of C on main. ".repeat(140),
+            "Go on with C",
+        )
+        .unwrap();
+    s.set_location(Some("feat".into()), Some("/wt/feat".into()));
+    s.start_session(Some("b")).unwrap();
+    s.close_handoff(c).unwrap();
+    let b = s.record_session("Tried on feat", "Drop feat").unwrap();
+    assert_eq!(pending(&s), vec![b]);
+
+    s.set_location(Some("main".into()), Some("/repo".into()));
+    let plan = s.discard_plan("feat").unwrap();
+    assert_eq!(plan.handoffs, [a, c]);
+    let over = plan.over_budget.clone().expect("past the budget");
+    assert_eq!(over.back, handoff_tokens(&s, a) + handoff_tokens(&s, c));
+    assert!(over.back > 3500 && over.never_fits(), "{over:?}");
+    let why = plan.refusal().unwrap();
+    let err = s.discard_branch("feat").unwrap_err().to_string();
+    assert_eq!(err, why);
+    for part in [
+        format!("the handoffs of sessions {a}, {c}"),
+        format!("They take {} tokens by themselves", over.back),
+        "no handoff closed nor brief shortened makes room".to_owned(),
+        "this discard cannot be applied, and feat stays active".to_owned(),
+        "`nomd branch merged feat`".to_owned(),
+    ] {
+        assert!(err.contains(&part), "{part:?} in {err}");
+    }
+    assert!(
+        !err.contains("close_handoff") && !err.contains("discard again"),
+        "{err}"
+    );
+
+    // Indeed: with feat's handoff closed and no brief, it is still refused.
+    s.close_handoff(b).unwrap();
+    let plan = s.discard_plan("feat").unwrap();
+    let over = plan.over_budget.expect("still past the budget");
+    assert!(over.now == 0 && over.never_fits(), "{over:?}");
+    assert!(s.discard_branch("feat").is_err());
+    assert!(s.discard_plan("feat").is_ok(), "still active");
+}
+
+/// The handoffs of `the_handoffs_to_close_are_closed_from_another_branch`:
+/// A from main closed on feat, feat's own B, short, and M from main,
+/// pending (its session never got B). Putting A back takes the start past
+/// its budget; closing M makes room, closing B does not.
+fn closed_on_feat_and_pending_on_main() -> (Store, i64, i64, i64) {
+    let mut s = store();
+    s.set_base_branch("main").unwrap();
+    start(&mut s, "a");
+    let a = s
+        .record_session(
+            &"Did a long piece of A on main. ".repeat(140),
+            "Go on with A",
+        )
+        .unwrap();
+    s.set_location(Some("feat".into()), Some("/wt/feat".into()));
+    start(&mut s, "b");
+    s.close_handoff(a).unwrap();
+    let b = s.record_session("Tried on feat", "Drop feat").unwrap();
+    s.set_location(Some("main".into()), Some("/repo".into()));
+    s.start_session(Some("m")).unwrap();
+    let m = s
+        .record_session(&"Did M on main, at length. ".repeat(130), "Go on with M")
+        .unwrap();
+    assert_eq!(pending(&s), vec![m, b]);
+    let (a_t, b_t, m_t) = (
+        handoff_tokens(&s, a),
+        handoff_tokens(&s, b),
+        handoff_tokens(&s, m),
+    );
+    assert!(b_t + m_t + a_t > 3500, "refused");
+    assert!(m_t + a_t > 3500 && b_t + a_t <= 3500, "{a_t} {b_t} {m_t}");
+    (s, a, b, m)
+}
+
+/// #345, from the review: a pending handoff from elsewhere closed on the
+/// branch being discarded is one more the discard puts back (`plan` cannot
+/// tell that close from the branch's work), so the error says to close the
+/// handoffs it names from another branch.
+#[test]
+fn the_handoffs_to_close_are_closed_from_another_branch() {
+    let (mut s, a, b, m) = closed_on_feat_and_pending_on_main();
+    let err = s.discard_branch("feat").unwrap_err().to_string();
+    for part in [
+        format!("session {b} on feat"),
+        format!("session {m} on main"),
+        "from a branch other than feat".to_owned(),
+        "closed on feat, a handoff from elsewhere is put back too".to_owned(),
+        "then discard again".to_owned(),
+    ] {
+        assert!(err.contains(&part), "{part:?} in {err}");
+    }
+
+    // Closed on feat, M is put back too: still refused.
+    s.set_location(Some("feat".into()), Some("/wt/feat".into()));
+    s.start_session(Some("b")).unwrap();
+    s.close_handoff(m).unwrap();
+    s.set_location(Some("main".into()), Some("/repo".into()));
+    let plan = s.discard_plan("feat").unwrap();
+    assert_eq!(plan.handoffs, [a, m]);
+    assert!(plan.over_budget.is_some());
+    assert!(s.discard_branch("feat").is_err());
+
+    // Closed from main, as the error says, it makes room.
+    let (mut s, a, b, m) = closed_on_feat_and_pending_on_main();
+    s.start_session(Some("d")).unwrap();
+    s.close_handoff(m).unwrap();
+    let plan = s.discard_plan("feat").unwrap();
+    assert_eq!(plan.handoffs, [a]);
+    assert_eq!(plan.over_budget, None);
+    s.discard_branch("feat").unwrap();
+    assert_eq!(pending(&s), vec![b, a]);
+}
+
 #[test]
 fn a_handoff_past_the_start_budget_is_refused_when_written() {
     // #172: the start reads the brief and the pending handoffs whole, so
