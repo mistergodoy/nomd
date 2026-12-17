@@ -806,8 +806,21 @@ fn input_the_hook_cannot_read_never_bars_the_message() {
     }
 }
 
+/// Out of the machine's git configuration (#420, from its review): the
+/// system's and the user's, where `core.ignoreStat` marks every file `git
+/// add` and `git commit` touch assume-unchanged, which `git status` then
+/// takes as never changed, and `core.fsmonitor` makes the first read start
+/// git's daemon, which creates `.git/fsmonitor--daemon`. Git for Windows
+/// also reads `/dev/null` as an empty file. The fixtures' git commands run
+/// with it, and nomd too where what it reads is the test.
+const NO_GIT_CONFIG: [(&str, &str); 2] = [
+    ("GIT_CONFIG_NOSYSTEM", "1"),
+    ("GIT_CONFIG_GLOBAL", "/dev/null"),
+];
+
 fn git(dir: &Path, args: &[&str]) {
     let ok = Command::new("git")
+        .envs(NO_GIT_CONFIG)
         .args(args)
         .current_dir(dir)
         .output()
@@ -847,6 +860,23 @@ fn modified(path: &Path) -> std::time::SystemTime {
     std::fs::metadata(path).unwrap().modified().unwrap()
 }
 
+/// Puts the modification time of the index `index` a day ahead, and gives
+/// it as the filesystem keeps it. No file is then as new as the index, so
+/// none of its entries is "racy", which makes `git status` with the locks
+/// write it again with the same bytes (2.43, 2.52 and 2.55 do, with the
+/// index no newer than a file); and an index written again, `index.lock`
+/// renamed over it, has the time of the write.
+fn index_ahead(index: &Path) -> std::time::SystemTime {
+    let ahead = std::time::SystemTime::now() + std::time::Duration::from_secs(86_400);
+    std::fs::File::options()
+        .write(true)
+        .open(index)
+        .unwrap()
+        .set_modified(ahead)
+        .unwrap();
+    modified(index)
+}
+
 /// #420: no hook takes `.git/index.lock`, so a `git add` or a `git commit`
 /// beside one never finds it taken; and a message's hook runs `git status`
 /// once, its context taking the files the session's draft got. A file
@@ -854,9 +884,12 @@ fn modified(path: &Path) -> std::time::SystemTime {
 /// back unless optional locks are off; a lock taken and let go with
 /// nothing written moves the modification time of `.git`, where git
 /// creates and removes it. `GIT_TRACE` lists the git commands each hook
-/// runs. The two `git status` at the end, with the locks, show the test
-/// sees both: the first writes the index; the second, with nothing left
-/// to refresh, only takes the lock.
+/// runs. nomd runs here without the machine's git configuration too
+/// (`NO_GIT_CONFIG`). The two `git status` at the end, with the locks,
+/// show the test sees both: the first writes the index; the second, with
+/// nothing left to refresh and the index newer than every file
+/// (`index_ahead`), only takes the lock, as the modification time of the
+/// index, which does not move, shows.
 #[test]
 fn hooks_read_git_without_taking_the_index_lock() {
     let dir = tempfile::tempdir().unwrap();
@@ -871,12 +904,17 @@ fn hooks_read_git_without_taking_the_index_lock() {
     std::fs::write(d.join("src/parser/lex.rs"), "fn lex() {}\n").unwrap();
     git(d, &["add", "-A"]);
     git(d, &["commit", "-qm", "first"]);
-    ok(d, &db, &["init"]);
-    ok(
-        d,
-        &db,
+    for args in [
+        &["init"][..],
         &["rule", "add", "Parsers never panic", "-s", "src/parser/**"],
-    );
+    ] {
+        let out = nomd_env(d, &db, args, "", None, &NO_GIT_CONFIG);
+        assert!(
+            out.status.success(),
+            "nomd {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
     std::fs::write(d.join("src/parser/lex.rs"), "fn lex() { todo!() }\n").unwrap();
     // Its content as committed, its stat not.
     std::fs::File::options()
@@ -894,13 +932,14 @@ fn hooks_read_git_without_taking_the_index_lock() {
     // The git commands a hook ran, by GIT_TRACE's lines.
     let traced = |event: &str, input: Value| -> Vec<String> {
         let trace = dir.path().join(format!("{event}.trace"));
+        let [nosystem, global] = NO_GIT_CONFIG;
         let out = nomd_env(
             d,
             &db,
             &["hook", event],
             &input.to_string(),
             None,
-            &[("GIT_TRACE", trace.to_str().unwrap())],
+            &[("GIT_TRACE", trace.to_str().unwrap()), nosystem, global],
         );
         assert!(
             out.status.success(),
@@ -936,6 +975,7 @@ fn hooks_read_git_without_taking_the_index_lock() {
 
     let locked_status = || {
         let status = Command::new("git")
+            .envs(NO_GIT_CONFIG)
             .args(["status", "--porcelain"])
             .env_remove("GIT_OPTIONAL_LOCKS")
             .current_dir(d)
@@ -944,14 +984,17 @@ fn hooks_read_git_without_taking_the_index_lock() {
         assert!(status.status.success());
     };
     locked_status();
-    let written = index();
     assert!(
-        written != before,
+        index() != before,
         "git status with its locks did not write the index: nothing above was tested"
     );
+    let index_at = index_ahead(&git_dir.join("index"));
     let at = dir_back_to_2001(&git_dir);
     locked_status();
-    assert!(index() == written, "the second git status wrote the index");
+    assert!(
+        modified(&git_dir.join("index")) == index_at,
+        "the second git status wrote the index: .git moved by that write, not only the lock"
+    );
     assert!(
         modified(&git_dir) != at,
         "a lock taken and let go did not move .git: nothing above was tested"

@@ -3,8 +3,53 @@ use std::process::Command;
 
 use nomd_core::{git, location};
 
+/// The git commands of a test's own (its fixture and its checks) run out
+/// of the machine's configuration (#420, from its review): the system's
+/// and the user's would reach them, and `core.ignoreStat` there marks every
+/// file `git add` and `git commit` touch assume-unchanged, which `git
+/// status` and `git diff-index` then take as never changed, removed or
+/// not. Git for Windows also reads `/dev/null` as an empty file. nomd's
+/// reads have the machine's configuration unless the test runs them in a
+/// child without it (`runs_without_git_config`); the bit they would skip a
+/// file by comes from the index, which the fixture no longer sets.
+const NO_GIT_CONFIG: [(&str, &str); 2] = [
+    ("GIT_CONFIG_NOSYSTEM", "1"),
+    ("GIT_CONFIG_GLOBAL", "/dev/null"),
+];
+
+/// Set in the child that `runs_without_git_config` runs a test in.
+const CHILD_WITHOUT_GIT_CONFIG: &str = "NOMD_TEST_CHILD_WITHOUT_GIT_CONFIG";
+
+/// Whether the test `name` runs in this process: one without the machine's
+/// git configuration, nomd's reads included. They inherit this process's
+/// environment, which a test does not change (`set_var` is unsafe, and the
+/// workspace forbids it), and the machine's configuration would reach
+/// them: with `core.fsmonitor` on, the first read starts git's daemon,
+/// which creates `.git/fsmonitor--daemon` (#420, from its review). Out of
+/// such a process, it runs the test again in a child of this binary with
+/// `NO_GIT_CONFIG`, requires it passed, and says no.
+fn runs_without_git_config(name: &str) -> bool {
+    if std::env::var_os(CHILD_WITHOUT_GIT_CONFIG).is_some() {
+        return true;
+    }
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args([name, "--exact", "--nocapture"])
+        .envs(NO_GIT_CONFIG)
+        .env(CHILD_WITHOUT_GIT_CONFIG, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(
+        child.status.success() && stdout.contains("test result: ok. 1 passed"),
+        "{name}, run without the machine's git configuration:\n{stdout}\n{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    false
+}
+
 fn sh(dir: &Path, args: &[&str]) {
     let ok = Command::new("git")
+        .envs(NO_GIT_CONFIG)
         .args(args)
         .current_dir(dir)
         .output()
@@ -106,6 +151,7 @@ fn accented_paths_come_as_they_are() {
 
 fn out(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
+        .envs(NO_GIT_CONFIG)
         .args(args)
         .current_dir(dir)
         .output()
@@ -130,6 +176,7 @@ fn signed_commit(d: &Path, message: &str) -> String {
          \n{message}\n"
     );
     let mut child = Command::new("git")
+        .envs(NO_GIT_CONFIG)
         .args(["hash-object", "-t", "commit", "-w", "--stdin"])
         .current_dir(d)
         .stdin(std::process::Stdio::piped())
@@ -254,6 +301,23 @@ fn modified(path: &Path) -> std::time::SystemTime {
     std::fs::metadata(path).unwrap().modified().unwrap()
 }
 
+/// Puts the modification time of the index `index` a day ahead, and gives
+/// it as the filesystem keeps it. No file is then as new as the index, so
+/// none of its entries is "racy", which makes `git status` with the locks
+/// write it again with the same bytes (2.43, 2.52 and 2.55 do, with the
+/// index no newer than a file); and an index written again, `index.lock`
+/// renamed over it, has the time of the write.
+fn index_ahead(index: &Path) -> std::time::SystemTime {
+    let ahead = std::time::SystemTime::now() + std::time::Duration::from_secs(86_400);
+    std::fs::File::options()
+        .write(true)
+        .open(index)
+        .unwrap()
+        .set_modified(ahead)
+        .unwrap();
+    modified(index)
+}
+
 /// #420: reading git never takes `.git/index.lock`, so a `git add` or a
 /// `git commit` running beside a hook never finds it taken. With a file
 /// whose stat no longer matches the index, `git status` refreshes the
@@ -263,10 +327,14 @@ fn modified(path: &Path) -> std::time::SystemTime {
 /// go with nothing written leaves the index as it was, but moves the
 /// modification time of `.git`, where git creates and removes it. The two
 /// `git status` at the end, with the locks, show the test sees both: the
-/// first writes the index; the second, with nothing left to refresh, only
-/// takes the lock.
+/// first writes the index; the second, with nothing left to refresh and
+/// the index newer than every file (`index_ahead`), only takes the lock,
+/// as the modification time of the index, which does not move, shows.
 #[test]
 fn reading_git_never_takes_the_index_lock() {
+    if !runs_without_git_config("reading_git_never_takes_the_index_lock") {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     sh(d, &["init", "-q", "-b", "main"]);
@@ -317,6 +385,7 @@ fn reading_git_never_takes_the_index_lock() {
 
     let locked_status = || {
         let status = Command::new("git")
+            .envs(NO_GIT_CONFIG)
             .args(["status", "--porcelain"])
             .env_remove("GIT_OPTIONAL_LOCKS")
             .current_dir(d)
@@ -325,14 +394,17 @@ fn reading_git_never_takes_the_index_lock() {
         assert!(status.status.success());
     };
     locked_status();
-    let written = index();
     assert!(
-        written != before,
+        index() != before,
         "git status with its locks did not write the index: nothing above was tested"
     );
+    let index_at = index_ahead(&git_dir.join("index"));
     let at = dir_back_to_2001(&git_dir);
     locked_status();
-    assert!(index() == written, "the second git status wrote the index");
+    assert!(
+        modified(&git_dir.join("index")) == index_at,
+        "the second git status wrote the index: .git moved by that write, not only the lock"
+    );
     assert!(
         modified(&git_dir) != at,
         "a lock taken and let go did not move .git: nothing above was tested"
@@ -349,6 +421,9 @@ fn reading_git_never_takes_the_index_lock() {
 /// shows.
 #[test]
 fn renamed_to_finds_a_rename_only_the_worktree_holds() {
+    if !runs_without_git_config("renamed_to_finds_a_rename_only_the_worktree_holds") {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     sh(d, &["init", "-q", "-b", "main"]);
@@ -369,6 +444,7 @@ fn renamed_to_finds_a_rename_only_the_worktree_holds() {
     assert_eq!(git::renamed_to(d, "two.txt").as_deref(), Some("three.txt"));
 
     let cached = Command::new("git")
+        .envs(NO_GIT_CONFIG)
         .args(["diff-index", "--cached", "-M", "--name-status", "HEAD"])
         .current_dir(d)
         .output()
