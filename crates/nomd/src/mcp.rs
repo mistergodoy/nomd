@@ -668,7 +668,9 @@ pub fn answered_line(id: i64, given: &nomd_core::OwnerAnswer, r: &nomd_core::Ans
 /// id does only as the first of the list, within the worktree's focus.
 /// Open, waiting or not, it says the focus of each worktree that leaves
 /// it out, this one first ([`Store::focus_leaving_out`]): `todo` and
-/// `start` without an id there do not see it.
+/// `start` without an id there do not see it. Waiting, also that they
+/// leave it out even once the wait ends, and that `todo` with all topics,
+/// which only lifts the focus, lists it in the to-do list only then.
 /// Discarded, only that: it is not returned, and nothing takes it again
 /// (#625).
 pub fn returned_line(s: &Store, id: i64, to: Status) -> nomd_core::Result<String> {
@@ -688,7 +690,7 @@ pub fn returned_line(s: &Store, id: i64, to: Status) -> nomd_core::Result<String
             "#{id} returned from review -> {}: {why}, so it stays out of the to-do list while \
              any task, bug or debt, neither done nor discarded, blocks it or is under it{}",
             i.status,
-            out_of_focus(s, id, ", and")?
+            out_of_focus(s, id, true)?
         ));
     }
     let who = if to == Status::Open {
@@ -704,15 +706,18 @@ pub fn returned_line(s: &Store, id: i64, to: Status) -> nomd_core::Result<String
     Ok(format!(
         "#{id} returned from review -> {}: in the to-do list{who}{}",
         i.status,
-        out_of_focus(s, id, ", but")?
+        out_of_focus(s, id, false)?
     ))
 }
 
-/// Where the to-do list leaves item `id` out (#625), after `then`:
-/// `<then> outside the focus of this worktree (cli) and of worktree <root>
-/// (web), where ...`, the worktrees whose focus has none of its topics;
-/// empty when none.
-fn out_of_focus(s: &Store, id: i64, then: &str) -> nomd_core::Result<String> {
+/// Where the to-do list leaves item `id` out (#625): `, but outside the
+/// focus of this worktree (cli) and of worktree <root> (web), where ...`,
+/// the worktrees whose focus has none of its topics; empty when none.
+/// For an item that `waits` (`, and outside ...`), that the focus leaves
+/// it out even once the wait ends, and that without it (`todo` with all
+/// topics) it is in the list only then: lifting the focus does not lift
+/// the wait.
+fn out_of_focus(s: &Store, id: i64, waits: bool) -> nomd_core::Result<String> {
     let out = s.focus_leaving_out(id)?;
     if out.is_empty() {
         return Ok(String::new());
@@ -724,11 +729,19 @@ fn out_of_focus(s: &Store, id: i64, then: &str) -> nomd_core::Result<String> {
             Some(r) => format!("worktree {r} ({})", topics.join(", ")),
         })
         .collect();
-    Ok(format!(
-        "{then} outside the focus of {}, where todo and start without an id leave it out (todo \
-         with all topics lists it)",
-        each.join(" and of ")
-    ))
+    let each = each.join(" and of ");
+    Ok(if waits {
+        format!(
+            ", and outside the focus of {each}, where todo and start without an id leave it out \
+             even once the wait ends (todo with all topics lists it in the to-do list only once \
+             the wait ends)"
+        )
+    } else {
+        format!(
+            ", but outside the focus of {each}, where todo and start without an id leave it out \
+             (todo with all topics lists it)"
+        )
+    })
 }
 
 /// What closing a piece of work leaves to remember (#236): notes or why

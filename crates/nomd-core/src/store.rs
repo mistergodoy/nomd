@@ -2169,7 +2169,9 @@ impl Store {
 
     /// The topics this worktree focuses on (#167): `todo` and the start of
     /// a session list only their items, and say how many are left out.
-    /// Empty: no focus. A topic merged or gone since is dropped.
+    /// Empty: no focus. A topic merged since reads as the one it went into
+    /// (its alias now); one that no longer names a topic or alias is
+    /// dropped.
     pub fn focus(&self) -> Result<Vec<String>> {
         let value: Option<String> = self
             .conn
@@ -2184,10 +2186,11 @@ impl Store {
 
     /// The worktrees whose focus leaves item `id` out of the to-do list
     /// as `todo` and `start` without an id read it there (#625): each
-    /// with its focus, when the item has none of its topics; this
-    /// worktree first, as `None`, the others by their root. Empty when no
-    /// focus leaves it out, which says nothing of whether it is in the
-    /// list: that is the list's to say.
+    /// with its focus, resolved as [`Store::focus`] reads it (a topic
+    /// merged since as the one it went into), when the item has none of
+    /// its topics; this worktree first, as `None`, the others by their
+    /// root. Empty when no focus leaves it out, which says nothing of
+    /// whether it is in the list: that is the list's to say.
     pub fn focus_leaving_out(&self, id: i64) -> Result<Vec<(Option<String>, Vec<String>)>> {
         let item = vec![self.get_item(id)?];
         let here = self.actor.worktree.as_deref().unwrap_or("");
@@ -3121,8 +3124,10 @@ impl Writer<'_> {
 }
 
 /// The topics of a focus as stored (`value`, names or aliases separated
-/// by commas), resolved, each once; a topic merged or gone since is
-/// dropped ([`Store::focus`]).
+/// by commas), resolved, each once ([`Store::focus`]): a topic merged
+/// since is an alias of the one it went into, and reads as that one; a
+/// word that no longer names a topic or alias (an alias removed since) is
+/// dropped.
 fn focus_topics(conn: &Connection, value: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for t in value.split(',').filter(|t| !t.is_empty()) {

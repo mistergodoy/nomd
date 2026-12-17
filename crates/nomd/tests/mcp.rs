@@ -3015,8 +3015,10 @@ fn work_returned_to_a_conversation_that_is_over_or_with_open_is_in_the_to_do_lis
 /// #625 over MCP, from review: work returned to the to-do list says so
 /// with the focus of each worktree that has none of its topics, this one
 /// first, then the others by their root, since todo and start without an
-/// id there leave it out; work that waits says it too; with a topic of
-/// every focus, only that it is in the list. Here todo leaves out the work
+/// id there leave it out; work that waits says it too, and that they leave
+/// it out even once the wait ends, while todo with all topics lists it in
+/// the to-do list only then; with a topic of every focus, only that it is
+/// in the list. Here todo leaves out the work
 /// outside this worktree's focus, todo with all topics lists it, and the
 /// loop's next subagent takes the first of the list within the focus, not
 /// the oldest of it.
@@ -3137,21 +3139,23 @@ fn work_returned_out_of_a_worktrees_focus_says_so() {
         returned(&mut b, 4, "in_progress"),
         format!("#4 returned from review -> open: in the to-do list ({subagent})")
     );
-    // #6 blocks #5 while in review: it waits, and once it no longer does,
-    // the focus of both worktrees still leaves it out.
+    // #6, open (never started), blocks #5, linked while #5 is in review:
+    // #5 waits, and the focus of both worktrees leaves it out even once
+    // the wait ends; todo with all topics, which only lifts the focus,
+    // lists it in the to-do list only then.
     b.ok("link", json!({"src": 6, "kind": "blocks", "dst": 5}));
     assert_eq!(
         returned(&mut b, 5, "in_progress"),
-        format!(
-            "#5 returned from review -> open: it waits on #6, so it stays out of the to-do list \
-             while any task, bug or debt, neither done nor discarded, blocks it or is under it, \
-             and outside the focus of this worktree (cli) and of worktree /repo/feature \
-             (parser), {leave}"
-        )
+        "#5 returned from review -> open: it waits on #6, so it stays out of the to-do list \
+         while any task, bug or debt, neither done nor discarded, blocks it or is under it, and \
+         outside the focus of this worktree (cli) and of worktree /repo/feature (parser), where \
+         todo and start without an id leave it out even once the wait ends (todo with all \
+         topics lists it in the to-do list only once the wait ends)"
     );
 
     // Here todo leaves out #1 and #3, and says so; with all topics, it
-    // lists them. #5 waits.
+    // lists them. #5 waits: in the line of what waits, not in the list,
+    // with all topics too.
     let todo = b.ok("todo", json!({}));
     assert!(
         todo.contains("\n#2 ")
@@ -3159,6 +3163,7 @@ fn work_returned_out_of_a_worktrees_focus_says_so() {
             && todo.contains("\n#6 ")
             && !todo.contains("\n#1 ")
             && !todo.contains("\n#3 ")
+            && !todo.contains("\n#5 ")
             && todo.contains("outside the focus: 2 more"),
         "{todo}"
     );
@@ -3166,9 +3171,26 @@ fn work_returned_out_of_a_worktrees_focus_says_so() {
     assert!(
         [1, 2, 3, 4, 6]
             .iter()
-            .all(|id| todo.contains(&format!("\n#{id} "))),
+            .all(|id| todo.contains(&format!("\n#{id} ")))
+            && !todo.contains("\n#5 ")
+            && todo.contains("waiting on another item: #5 (waits on #6)"),
         "{todo}"
     );
+    // Once the wait ends, the focus here still leaves #5 out; with all
+    // topics, it is in the list.
+    b.ok(
+        "link",
+        json!({"src": 6, "kind": "blocks", "dst": 5, "remove": true}),
+    );
+    let todo = b.ok("todo", json!({}));
+    assert!(
+        !todo.contains("\n#5 ")
+            && !todo.contains("waiting on another item")
+            && todo.contains("outside the focus: 3 more"),
+        "{todo}"
+    );
+    let todo = b.ok("todo", json!({"all_topics": true}));
+    assert!(todo.contains("\n#5 "), "{todo}");
     b.close();
 
     // The loop's next subagent takes #2, the first within the focus, not

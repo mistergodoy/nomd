@@ -147,3 +147,79 @@ fn todo_by_topic_and_focus_per_worktree() {
     assert!(s.focus().unwrap().is_empty());
     assert!(s.set_focus(&["nope".into()]).is_err());
 }
+
+/// A topic merged into another stays in a focus as the one it went into
+/// (#625): the focus keeps the names it was set with, the merge leaves the
+/// old name as an alias, and `focus`, `todo_view` and `focus_leaving_out`
+/// resolve it, each topic once. Only once that alias is removed too is
+/// the old name dropped from the focus.
+#[test]
+fn a_merged_topic_in_a_focus_reads_as_the_one_it_went_into() {
+    use nomd_core::topics::TopicPatch;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let mut s = Store::open(&db, actor("/repo/main")).unwrap();
+    topic(&mut s, "parser", "Parser and syntax errors of the input");
+    topic(
+        &mut s,
+        "cli",
+        "Command line flags, exit codes and terminal output",
+    );
+    topic(&mut s, "lexer", "Tokens and the scanner of the source text");
+    let p = item(&mut s, "Fix the parser", &["parser"]);
+    let l = item(&mut s, "Fix the lexer", &["lexer"]);
+    let c = item(&mut s, "Add --json", &["cli"]);
+    s.set_focus(&["cli".into(), "lexer".into()]).unwrap();
+    drop(s);
+    let mut other = Store::open(&db, actor("/repo/feature")).unwrap();
+    other.set_focus(&["lexer".into(), "parser".into()]).unwrap();
+    drop(other);
+
+    // Before the merge: this worktree leaves out the parser's item, the
+    // other one the cli's.
+    let mut s = Store::open(&db, actor("/repo/main")).unwrap();
+    let here = |s: &Store, id| s.focus_leaving_out(id).unwrap();
+    let feature = |topics: &[&str]| {
+        vec![(
+            Some("/repo/feature".to_owned()),
+            topics.iter().map(|t| (*t).to_owned()).collect::<Vec<_>>(),
+        )]
+    };
+    assert_eq!(
+        here(&s, p),
+        vec![(None, vec!["cli".to_owned(), "lexer".to_owned()])]
+    );
+    assert_eq!(here(&s, c), feature(&["lexer", "parser"]));
+    assert!(here(&s, l).is_empty());
+
+    // lexer goes into parser: in each focus it reads as parser, once, and
+    // the parser's items are no longer left out here.
+    s.merge_topic("lexer", "parser").unwrap();
+    assert_eq!(s.focus().unwrap(), vec!["cli", "parser"]);
+    let v = s.todo_view(&[], false, false).unwrap();
+    assert_eq!((ids(&v), v.outside), (vec![p, l, c], 0));
+    assert!(here(&s, p).is_empty() && here(&s, l).is_empty());
+    assert_eq!(here(&s, c), feature(&["parser"]));
+    drop(s);
+    let other = Store::open(&db, actor("/repo/feature")).unwrap();
+    assert_eq!(other.focus().unwrap(), vec!["parser"]);
+    drop(other);
+
+    // lexer, removed as an alias of parser, no longer names a topic: this
+    // worktree's focus drops it, and leaves the parser's items out again.
+    let mut s = Store::open(&db, actor("/repo/main")).unwrap();
+    s.update_topic(
+        "parser",
+        TopicPatch {
+            remove_aliases: vec!["lexer".into()],
+            ..Default::default()
+        },
+        &NoJudge,
+    )
+    .unwrap();
+    assert_eq!(s.focus().unwrap(), vec!["cli"]);
+    let v = s.todo_view(&[], false, false).unwrap();
+    assert_eq!((ids(&v), v.outside), (vec![c], 2));
+    assert_eq!(here(&s, p), vec![(None, vec!["cli".to_owned()])]);
+    assert_eq!(here(&s, c), feature(&["parser"]));
+}
