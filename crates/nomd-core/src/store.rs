@@ -804,12 +804,13 @@ impl Store {
     /// review, through [`Store::submit_review`].
     ///
     /// Work returned from review goes back in progress to the main
-    /// conversation that submitted it while that one is open, and to open
-    /// otherwise: when a subagent submitted it (#625), when that
-    /// conversation is over, or when it waits on another item. Open, it is
-    /// in the to-do list, for start without an id to take again, unless it
-    /// waits on another item ([`Store::waiting_reason`]): then it enters
-    /// the list once that is done. The item says which.
+    /// conversation that submitted it while that one is open and the work
+    /// waits on no other item, and to open otherwise: when a subagent
+    /// submitted it (#625), when that conversation is over, or when it
+    /// waits on another item (an open blocker, open work under it:
+    /// [`Store::waiting_reason`]), the main conversation's work included.
+    /// Open, it is in the to-do list, or out of it while it waits: it enters
+    /// the list once every item it waits on is done or discarded.
     pub fn set_status(&mut self, id: i64, status: Status, reason: Option<&str>) -> Result<()> {
         let cur = get_item(&self.conn, id)?;
         if status == Status::Done && cur.kind.is_work() {

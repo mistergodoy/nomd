@@ -1218,9 +1218,11 @@ is none in no_notes.";
 pub const HINT_REVIEW: &str = "To review it: read its summary (Submitted for review) against \
 the item and the changes it names (commits, files, tests). Then set_status done with a summary \
 of what you checked (it approves), or set_status in_progress with what is missing in reason \
-(it goes back to the main conversation that submitted it while that one is open; otherwise, a \
-subagent's work included, to the to-do list, for start to take again once nothing it waits on \
-is open). A question only the owner answers: awaiting_owner, with choices.";
+(it goes back in progress to the main conversation that submitted it while that one is open and \
+the work waits on no other item; otherwise, a subagent's work included, it is left open: in the \
+to-do list, or, while it waits on an open blocker or open work under it, out of the list until \
+every item it waits on is done or discarded). A question only the owner answers: \
+awaiting_owner, with choices.";
 
 /// The MCP server's instructions when nomd's SessionStart hook is
 /// installed: that hook already opens the session with [`GUIDE`], and

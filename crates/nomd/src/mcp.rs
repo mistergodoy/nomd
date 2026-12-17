@@ -652,10 +652,13 @@ pub fn answered_line(id: i64, given: &nomd_core::OwnerAnswer, r: &nomd_core::Ans
 
 /// What became of item `id`, in review, after a status change to `to`
 /// other than done or awaiting_owner (#553). Returned (in_progress or
-/// open), where it went: back to the conversation that submitted it, or
-/// to open, in the to-do list unless it waits on another item (then not
-/// for start to take until that is done). Discarded, only that: it is not
-/// returned, and nothing takes it again (#625).
+/// open), where it went: back in progress to the conversation that
+/// submitted it, or open, in the to-do list, or out of it while it waits
+/// on another item (until every item it waits on is done or discarded).
+/// Only where it went: never that start takes it, which start without an
+/// id does only as the first of the list, within the worktree's focus.
+/// Discarded, only that: it is not returned, and nothing takes it again
+/// (#625).
 pub fn returned_line(s: &Store, id: i64, to: Status) -> nomd_core::Result<String> {
     let i = s.get_item(id)?;
     if !matches!(to, Status::InProgress | Status::Open) {
@@ -666,11 +669,11 @@ pub fn returned_line(s: &Store, id: i64, to: Status) -> nomd_core::Result<String
             "#{id} returned from review -> in_progress, claimed by {h}"
         ));
     }
-    // Out of the to-do list while it waits: start without an id skips it.
+    // Out of the to-do list while it waits, on every item named.
     if let Some(why) = s.waiting_reason(id)? {
         return Ok(format!(
-            "#{id} returned from review -> {}: {why}, so it is out of the to-do list until \
-             that is done; start takes it then",
+            "#{id} returned from review -> {}: {why}, so it stays out of the to-do list until \
+             every item named is done or discarded",
             i.status
         ));
     }
@@ -682,10 +685,9 @@ pub fn returned_line(s: &Store, id: i64, to: Status) -> nomd_core::Result<String
     }
     let by = s.review_submitter(id)?;
     Ok(match by.as_deref() {
-        // A subagent's work goes to the list for start to take (#625).
+        // A subagent's work goes to the list, not to its session (#625).
         Some(b) if b.contains('/') => format!(
-            "#{id} returned from review -> {}: in the to-do list, for start to take again \
-             (a subagent submitted it, {b})",
+            "#{id} returned from review -> {}: in the to-do list (a subagent submitted it, {b})",
             i.status
         ),
         Some(_) => format!(

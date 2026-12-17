@@ -1692,8 +1692,9 @@ fn review_and_the_owners_answer_from_the_cli() {
 }
 
 /// #625 from the command line, from review: work returned that waits on
-/// another item says so, not that start takes it; returned with nothing
-/// to wait on, it is in the to-do list; discarded in review, only that.
+/// another item says so, and until when, not that start takes it;
+/// returned with nothing to wait on, it is in the to-do list; discarded in
+/// review, only that.
 #[test]
 fn work_leaving_review_from_the_cli_says_where_it_went() {
     let dir = tempfile::tempdir().unwrap();
@@ -1733,8 +1734,8 @@ fn work_leaving_review_from_the_cli_says_where_it_went() {
     };
     assert_eq!(
         back("1").trim_end(),
-        "#1 returned from review -> open: it waits on #4, so it is out of the to-do list \
-         until that is done; start takes it then"
+        "#1 returned from review -> open: it waits on #4, so it stays out of the to-do list \
+         until every item named is done or discarded"
     );
     let todo = ok(d, &db, &["todo"]);
     assert!(

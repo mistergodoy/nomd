@@ -499,11 +499,13 @@ Dois status evitam que trabalho termine, ou pare, fora de vista:
   inclusive um subagente revisor, nunca a que enviou. O revisor pega o
   próximo item em revisão com `start` e `review` (`nomd start --review`),
   confere com o que o resumo cita e aprova (`done`, com o que conferiu) ou
-  devolve (`in_progress` com o que falta em `reason`, que volta para a
-  conversa principal que enviou, se ainda aberta; senão, inclusive o que
-  um subagente enviou, vai para a lista A Fazer, onde o próximo `start` o
-  pega, quando nada de que dependa, um bloqueador ou trabalho aberto sob
-  ele, estiver aberto). Você aprova ou devolve pela CLI.
+  devolve (`in_progress` com o que falta em `reason`: volta em andamento
+  para a conversa principal que enviou, se ela ainda está aberta e o
+  trabalho não depende de outro item; senão, inclusive o que um subagente
+  enviou, fica `open`, na lista A Fazer, ou, enquanto depende de um
+  bloqueador aberto ou de trabalho aberto sob ele, fora da lista até tudo
+  de que depende estar pronto ou descartado). Você aprova ou devolve pela
+  CLI.
 - **`awaiting_owner`**: o que só você decide espera com a pergunta e duas
   ou mais alternativas, cada uma com um rótulo e o que quer dizer:
 

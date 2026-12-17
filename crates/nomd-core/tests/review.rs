@@ -274,12 +274,12 @@ fn a_subagents_returned_work_goes_to_the_to_do_list() {
     );
 }
 
-/// Returned work that waits on another item (#625, from review): an open
-/// blocker, or open work under it, leaves it open and out of the to-do
+/// Returned work that waits on other items (#625, from review): open
+/// blockers, or open work under it, leave it open and out of the to-do
 /// list, a subagent's work as the main conversation's (whose session is
 /// open: it would go back to it otherwise). Start without an id passes it
-/// by, and takes it, with what was missing, once nothing it waits on is
-/// open.
+/// by, still with one of two blockers done, and takes it, with what was
+/// missing, once every item it waits on is done or discarded.
 #[test]
 fn returned_work_that_waits_stays_out_of_the_to_do_list() {
     let mut s = store();
@@ -296,16 +296,18 @@ fn returned_work_that_waits_stays_out_of_the_to_do_list() {
     s.submit_review(b, Some("parser done"), Some(&nothing()))
         .unwrap();
 
-    // While in review, a gets an open blocker and b open work under it.
+    // While in review, a gets two open blockers and b open work under it.
     let grammar = task(&mut s, "Grammar");
     s.link(grammar, LinkKind::Blocks, a).unwrap();
     let mut child = NewItem::new(Kind::Task, "Error recovery");
     child.parent_id = Some(b);
     let recovery = s.create_item(child).unwrap();
+    let tokens = task(&mut s, "Tokens");
+    s.link(tokens, LinkKind::Blocks, a).unwrap();
 
     let two = s.start_session(Some("two")).unwrap();
     for (id, why) in [
-        (a, format!("it waits on #{grammar}")),
+        (a, format!("it waits on #{grammar}, #{tokens}")),
         (b, format!("open work under it: #{recovery}")),
     ] {
         s.start_review(Some(id), &session_holder(two)).unwrap();
@@ -325,7 +327,7 @@ fn returned_work_that_waits_stays_out_of_the_to_do_list() {
         );
     }
 
-    // The loop's next subagent: not a, which cannot start; the blocker
+    // The loop's next subagent: not a, which cannot start; the blockers
     // first, then a.
     s.set_session(Some(one));
     s.set_agent(Some("worker-2".into()));
@@ -335,6 +337,15 @@ fn returned_work_that_waits_stays_out_of_the_to_do_list() {
     assert_eq!(s.start_item(None, &next).unwrap(), grammar);
     s.finish_item(grammar, Some("grammar written"), Some(&nothing()))
         .unwrap();
+    // One of two done: a still waits, out of the list.
+    assert_eq!(
+        s.waiting_reason(a).unwrap(),
+        Some(format!("it waits on #{tokens}"))
+    );
+    assert!(s.todo().unwrap().iter().all(|t| t.id != a));
+    let e = invalid(s.start_item(Some(a), &next));
+    assert!(e.contains(&format!("it waits on #{tokens}")), "{e}");
+    s.set_status(tokens, Status::Discarded, None).unwrap();
     assert_eq!(s.waiting_reason(a).unwrap(), None);
     assert_eq!(s.start_item(None, &next).unwrap(), a);
     let i = s.get_item(a).unwrap();

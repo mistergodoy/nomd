@@ -571,11 +571,12 @@ Two statuses keep work from ending, or stalling, out of sight:
   reviewer takes the next item in review with `start` and `review`
   (`nomd start --review`), checks it against what the summary names, and
   approves it (`done`, with what it checked) or returns it (`in_progress`
-  with what is missing in `reason`, which goes back to the main
-  conversation that submitted it, if still open; otherwise, what a
-  subagent submitted included, it goes to the to-do list, for the next
-  `start` to take, once nothing it waits on, a blocker or open work under
-  it, is open). You approve or return from the CLI.
+  with what is missing in `reason`: it goes back in progress to the main
+  conversation that submitted it, if that one is still open and the work
+  waits on no other item; otherwise, what a subagent submitted included,
+  it is left `open`, in the to-do list, or, while it waits on an open
+  blocker or open work under it, out of the list until every item it
+  waits on is done or discarded). You approve or return from the CLI.
 - **`awaiting_owner`**: what only you decide waits with its question and
   two or more alternatives, each a label and what it means:
 
