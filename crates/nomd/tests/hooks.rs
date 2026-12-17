@@ -1060,12 +1060,8 @@ fn make_outside(outside: &Path) {
     std::fs::write(outside.join("index"), "no index\n").unwrap();
     for by in ["count", "parameters"] {
         let hook = outside.join(format!("fsmonitor-{by}.sh"));
-        let ran = to_slashes(&outside.join(format!("fsmonitor-{by}-ran")));
-        std::fs::write(
-            &hook,
-            format!("#!/bin/sh\necho \"$@\" >> '{ran}'\nexit 1\n"),
-        )
-        .unwrap();
+        let ran = sq(&to_slashes(&outside.join(format!("fsmonitor-{by}-ran"))));
+        std::fs::write(&hook, format!("#!/bin/sh\necho \"$@\" >> {ran}\nexit 1\n")).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1091,9 +1087,32 @@ fn to_slashes(path: &Path) -> String {
     path.to_str().unwrap().replace('\\', "/")
 }
 
-/// A git environment of whoever runs the tests, and the tests that run in
-/// it (`callers_git_environments`).
-type CallersGitEnvironment = (Vec<(&'static str, String)>, &'static [&'static str]);
+/// `s` in single quotes, each `'` in it as `'\''`: one word for the shell
+/// that runs a `core.fsmonitor` hook (the path of the hook as it is, or a
+/// space in it splits it, and git, the hook failed, reads as if there were
+/// none: #420, from its fourth review), and the quoting
+/// `GIT_CONFIG_PARAMETERS` reads.
+fn sq(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// Where a git environment of whoever runs the tests shows when a git
+/// command, or a nomd, runs with it (`callers_git_environments`).
+enum Seen {
+    /// The git command fails.
+    Fails,
+    /// Something is written in `outside`, under that name.
+    Writes(&'static str),
+}
+
+/// A git environment of whoever runs the tests
+/// (`callers_git_environments`).
+struct CallersGitEnvironment {
+    env: Vec<(&'static str, String)>,
+    /// The tests that run in it.
+    tests: &'static [&'static str],
+    seen: Seen,
+}
 
 /// The git environments `cargo test` can come with that would reach a
 /// test (#420, from its second and third reviews), each pointing out of
@@ -1106,18 +1125,25 @@ type CallersGitEnvironment = (Vec<(&'static str, String)>, &'static [&'static st
 /// that reads it fails); `core.ignoreStat` (which `git add` and `git
 /// commit` would follow) with `core.fsmonitor` at a hook that writes in
 /// `outside` (which `git status` and `git diff-index` would run), by
-/// `GIT_CONFIG_COUNT` and by `GIT_CONFIG_PARAMETERS`, each its own hook;
-/// and `GIT_TRACE`, which every git command writes to (`trace`), whatever
-/// it reads. Each comes with the tests it would be seen in
-/// (`EVERY_GIT_COMMAND`, `READS_THE_WORKTREE`).
+/// `GIT_CONFIG_COUNT` and by `GIT_CONFIG_PARAMETERS`, each its own hook,
+/// its path quoted (`sq`); and `GIT_TRACE`, which every git command
+/// writes to (`trace`), whatever it reads. Each comes with the tests it
+/// would be seen in (`EVERY_GIT_COMMAND`, `READS_THE_WORKTREE`).
 fn callers_git_environments(outside: &Path) -> [CallersGitEnvironment; 6] {
     let at = |name: &str| to_slashes(&outside.join(name));
-    let fsmonitor = |by: &str| at(&format!("fsmonitor-{by}.sh"));
+    let fsmonitor = |by: &str| sq(&at(&format!("fsmonitor-{by}.sh")));
+    let probe = |env, tests, seen| CallersGitEnvironment { env, tests, seen };
+    let worktree = &READS_THE_WORKTREE[..];
+    let every = &EVERY_GIT_COMMAND[..];
     [
-        (vec![("GIT_DIR", at("repo.git"))], &READS_THE_WORKTREE),
-        (vec![("GIT_DIR", at("project/.git"))], &EVERY_GIT_COMMAND),
-        (vec![("GIT_INDEX_FILE", at("index"))], &READS_THE_WORKTREE),
-        (
+        probe(vec![("GIT_DIR", at("repo.git"))], worktree, Seen::Fails),
+        probe(
+            vec![("GIT_DIR", at("project/.git"))],
+            every,
+            Seen::Writes("project/.git/nomd/"),
+        ),
+        probe(vec![("GIT_INDEX_FILE", at("index"))], worktree, Seen::Fails),
+        probe(
             vec![
                 ("GIT_CONFIG_COUNT", "2".to_owned()),
                 ("GIT_CONFIG_KEY_0", "core.ignoreStat".to_owned()),
@@ -1125,19 +1151,26 @@ fn callers_git_environments(outside: &Path) -> [CallersGitEnvironment; 6] {
                 ("GIT_CONFIG_KEY_1", "core.fsmonitor".to_owned()),
                 ("GIT_CONFIG_VALUE_1", fsmonitor("count")),
             ],
-            &READS_THE_WORKTREE,
+            worktree,
+            Seen::Writes("fsmonitor-count-ran"),
         ),
-        (
+        probe(
             vec![(
                 "GIT_CONFIG_PARAMETERS",
                 format!(
-                    "'core.ignoreStat=true' 'core.fsmonitor={}'",
-                    fsmonitor("parameters")
+                    "{} {}",
+                    sq("core.ignoreStat=true"),
+                    sq(&format!("core.fsmonitor={}", fsmonitor("parameters")))
                 ),
             )],
-            &READS_THE_WORKTREE,
+            worktree,
+            Seen::Writes("fsmonitor-parameters-ran"),
         ),
-        (vec![("GIT_TRACE", at("trace"))], &EVERY_GIT_COMMAND),
+        probe(
+            vec![("GIT_TRACE", at("trace"))],
+            every,
+            Seen::Writes("trace"),
+        ),
     ]
 }
 
@@ -1158,6 +1191,53 @@ fn everything_under(dir: &Path) -> std::collections::BTreeMap<String, Option<Vec
         }
     }
     found
+}
+
+/// What changed in a folder from `before` to `after` (`everything_under`).
+fn changes(
+    before: &std::collections::BTreeMap<String, Option<Vec<u8>>>,
+    after: &std::collections::BTreeMap<String, Option<Vec<u8>>>,
+) -> std::collections::BTreeSet<String> {
+    after
+        .keys()
+        .chain(before.keys())
+        .filter(|name| after.get(*name) != before.get(*name))
+        .cloned()
+        .collect()
+}
+
+/// The positive control of
+/// `the_callers_git_environment_reaches_no_git_of_these_tests` (#420, from
+/// its fourth review): without the isolation, the probe fires. `probe`'s
+/// environment given back to the `git status` nomd's hooks run
+/// (`git_cmd`, which takes it off, then the environment), in `repo`, a
+/// repository with a commit and a file changed since, and to a hook given
+/// no database (`hook_without_database`) there, shows where it says
+/// (`Seen`): with a hook of `core.fsmonitor`, its file written, which a
+/// path the shell splits (a space in `outside`) would not write, the
+/// status passing all the same.
+fn shows_where_it_says(outside: &Path, repo: &Path, probe: &CallersGitEnvironment) {
+    let before = everything_under(outside);
+    let status = git_cmd()
+        .args(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .envs(probe.env.iter().map(|(k, v)| (k, v)))
+        .current_dir(repo)
+        .output()
+        .unwrap();
+    hook_without_database(repo, "prompt", &probe.env);
+    let changed = changes(&before, &everything_under(outside));
+    let shown = match probe.seen {
+        Seen::Fails => !status.status.success(),
+        Seen::Writes(name) => changed.iter().any(|c| c.starts_with(name)),
+    };
+    assert!(
+        shown,
+        "{:?}, given to a git status and a hook, did not show (changed: {changed:?}): \
+         the probe sees nothing\n{}",
+        probe.env,
+        String::from_utf8_lossy(&status.stderr)
+    );
 }
 
 /// The tests the git environment of whoever runs them must not reach, in
@@ -1183,73 +1263,106 @@ const EVERY_GIT_COMMAND: [&str; 6] = [
 /// worktree and the index.
 const READS_THE_WORKTREE: [&str; 1] = ["hooks_read_git_without_taking_the_index_lock"];
 
-/// #420, from its second and third reviews: the git environment `cargo
-/// test` comes with reaches no git command of the tests in
+/// #420, from its second, third and fourth reviews: the git environment
+/// `cargo test` comes with reaches no git command of the tests in
 /// `EVERY_GIT_COMMAND`, neither their fixtures' (`git_cmd`) nor the ones
 /// of the nomd they run (`nomd_cmd`). Each of `callers_git_environments`
 /// is set in a child of this binary that runs its tests, one at a time
-/// (`the_summary_left_running_does_not_hold_the_hooks_output` times a hook
-/// beside them), the six children at once: they pass, and nothing in `outside` changed, nothing
-/// made there (`repo.git`, `trace`, `fsmonitor-count-ran`,
-/// `fsmonitor-parameters-ran`) and the database of `project` as it was.
+/// (`the_summary_left_running_does_not_hold_the_hooks_output` times a
+/// hook beside them), the six children at once: they pass, and nothing in
+/// `outside` changed, nothing made there (`repo.git`, `trace`,
+/// `fsmonitor-count-ran`, `fsmonitor-parameters-ran`) and the database of
+/// `project` as it was. Then each environment, given to a git status and a
+/// hook, shows where it says (`shows_where_it_says`): nothing seen above
+/// is nothing there. `outside` has a space and a `'` in its name, which
+/// every path to it in a configuration the shell reads has to survive
+/// (`sq`).
 #[test]
 fn the_callers_git_environment_reaches_no_git_of_these_tests() {
-    let outside = tempfile::tempdir().unwrap();
+    let outside = tempfile::Builder::new()
+        .prefix("nomd's outside ")
+        .tempdir()
+        .unwrap();
     let o = outside.path();
     make_outside(o);
     let before = everything_under(o);
     let children: Vec<_> = callers_git_environments(o)
         .into_iter()
-        .map(|(env, tests)| {
+        .map(|probe| {
             let child = Command::new(std::env::current_exe().unwrap())
-                .args(tests)
+                .args(probe.tests)
                 .args(["--exact", "--test-threads=1", "--nocapture"])
-                .envs(env.iter().map(|(k, v)| (k, v)))
+                .envs(probe.env.iter().map(|(k, v)| (k, v)))
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap();
-            (env, tests.len(), child)
+            (probe, child)
         })
         .collect();
     let mut failed = String::new();
-    for (env, tests, child) in children {
+    for (probe, child) in children {
         let child = child.wait_with_output().unwrap();
         let stdout = String::from_utf8_lossy(&child.stdout);
-        let passed = format!("test result: ok. {tests} passed");
+        let passed = format!("test result: ok. {} passed", probe.tests.len());
         if !(child.status.success() && stdout.contains(&passed)) {
             let stderr = String::from_utf8_lossy(&child.stderr);
-            failed += &format!("\n== with {env:?}:\n{stdout}\n{stderr}");
+            failed += &format!("\n== with {:?}:\n{stdout}\n{stderr}", probe.env);
         }
     }
-    let after = everything_under(o);
-    let changed: std::collections::BTreeSet<&String> = after
-        .keys()
-        .chain(before.keys())
-        .filter(|name| after.get(*name) != before.get(*name))
-        .collect();
+    let changed = changes(&before, &everything_under(o));
     assert!(
         failed.is_empty() && changed.is_empty(),
         "changed out of the tests: {changed:?}{failed}"
     );
+
+    let repo = tempfile::tempdir().unwrap();
+    let r = repo.path();
+    git(r, &["init", "-q", "-b", "main"]);
+    git(r, &["config", "user.name", "t"]);
+    git(r, &["config", "user.email", "t@example.invalid"]);
+    std::fs::write(r.join("a.txt"), "a\n").unwrap();
+    git(r, &["add", "-A"]);
+    git(r, &["commit", "-qm", "first"]);
+    std::fs::write(r.join("a.txt"), "b\n").unwrap();
+    for probe in callers_git_environments(o) {
+        shows_where_it_says(o, r, &probe);
+    }
 }
 
-/// #420, from its third review: this file makes its nomd only in
-/// `nomd_cmd` and its git only in `git_cmd`, both out of the git
-/// environment of whoever runs the tests. One made elsewhere, as the test
-/// with no database and the judges' tests made theirs, would get it.
+/// #420, from its third and fourth reviews: this file makes its nomd only
+/// in `nomd_cmd` and its git only in `git_cmd`, both out of the git
+/// environment of whoever runs the tests, and runs nothing else but this
+/// binary, in the children of
+/// `the_callers_git_environment_reaches_no_git_of_these_tests`, whose
+/// tests make theirs in those two. A command made elsewhere, as the test
+/// with no database and the judges' tests made theirs, would get it, and
+/// so would one made from a name or a path kept elsewhere, or by the
+/// whole path of the type: every `Command` made and every binary of the
+/// package named counts, not only the two literals. The strings sought
+/// are split, so their own do not count.
 #[test]
 fn every_nomd_and_git_of_these_tests_is_made_out_of_the_callers_git_environment() {
     let source = include_str!("hooks.rs");
-    for made in [
-        concat!("CARGO_BIN_", "EXE_nomd"),
-        concat!("Command::new(", "\"git\")"),
-    ] {
-        assert_eq!(
-            source.matches(made).count(),
-            1,
-            "{made} out of nomd_cmd and git_cmd"
-        );
+    let count = |s: &str| source.matches(s).count();
+    let made = [
+        concat!("Command", "::new(env!(\"CARGO_BIN_", "EXE_nomd\"))"),
+        concat!("Command", "::new(\"git\")"),
+        concat!("Command", "::new(std::env::current_exe().unwrap())"),
+    ];
+    for one in made {
+        assert_eq!(count(one), 1, "{one}");
+    }
+    let new = concat!("Command", "::new");
+    assert_eq!(
+        count(new),
+        made.len(),
+        "a {new} out of nomd_cmd, git_cmd and the children of the proof"
+    );
+    let binary = concat!("CARGO_BIN_", "EXE_");
+    assert_eq!(count(binary), 1, "a {binary} out of nomd_cmd");
+    for other in [concat!("Command", " as "), concat!("Command", ">::")] {
+        assert_eq!(count(other), 0, "{other}: a Command by another name");
     }
 }
 
@@ -3059,6 +3172,35 @@ fn a_secret_in_the_message_is_masked_and_in_an_item_refused() {
     assert!(err.contains("secret") && !err.contains("ghp_"), "{err}");
 }
 
+/// The hook `event` of a nomd given no database (no `NOMD_DB`), in `dir`,
+/// with `env` on top of `nomd_cmd`'s: given none, it looks for one with
+/// git, from `dir`.
+fn hook_without_database(dir: &Path, event: &str, env: &[(&str, String)]) -> Output {
+    let mut child = nomd_cmd()
+        .env_remove("NOMD_DB")
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env("NOMD_KIND_JUDGE", "off")
+        .envs(env.iter().map(|(k, v)| (k, v)))
+        .args(["hook", event])
+        .current_dir(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            json!({"session_id": "cc-1", "cwd": dir, "prompt": "hi"})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
 /// #194: hooks with no database (a fresh clone of a project whose
 /// versioned settings install them) warn and let the message through.
 /// Given none (`NOMD_DB`), the hook looks for one with git: its nomd comes
@@ -3069,30 +3211,7 @@ fn a_secret_in_the_message_is_masked_and_in_an_item_refused() {
 fn hooks_without_a_database_do_not_block() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
-    let run = |event: &str| {
-        let mut child = nomd_cmd()
-            .env_remove("NOMD_DB")
-            .env_remove("CLAUDE_CODE_SESSION_ID")
-            .env("NOMD_KIND_JUDGE", "off")
-            .args(["hook", event])
-            .current_dir(d)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(
-                json!({"session_id": "cc-1", "cwd": d, "prompt": "hi"})
-                    .to_string()
-                    .as_bytes(),
-            )
-            .unwrap();
-        child.wait_with_output().unwrap()
-    };
+    let run = |event: &str| hook_without_database(d, event, &[]);
     let out = run("prompt");
     assert!(
         out.status.success(),

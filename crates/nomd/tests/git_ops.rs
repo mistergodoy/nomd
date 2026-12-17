@@ -5,6 +5,48 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
+/// The nomd binary, out of the git environment of whoever runs the tests
+/// (`without_callers_git_env`). Every nomd of these tests comes from here
+/// (#420, from its fourth review): given no database (`NOMD_DB`), it finds
+/// the one of the repository its git reads lead to, and a `GIT_DIR` that
+/// reached it would lead them to another repository, whose database it
+/// would write in.
+fn nomd_cmd() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_nomd"));
+    without_callers_git_env(&mut cmd);
+    cmd
+}
+
+/// A git command for a test's own use, its fixture and its checks, out of
+/// the git environment of whoever runs the tests. The machine's git
+/// configuration still reaches it (#340).
+fn git_cmd() -> Command {
+    let mut cmd = Command::new("git");
+    without_callers_git_env(&mut cmd);
+    cmd
+}
+
+/// Takes the git environment of whoever runs the tests off `cmd` (#420,
+/// from its fourth review, as in `tests/hooks.rs`): every `GIT_...` of
+/// this process. `cargo test` run from a git hook, by an alias or under
+/// `git -c` comes with them: `GIT_DIR` and `GIT_INDEX_FILE` would send a
+/// fixture's git commands and nomd's reads to another repository or index,
+/// and `GIT_CONFIG_COUNT` and `GIT_CONFIG_PARAMETERS` bring configuration
+/// to them. What a test gives after it (`GIT_EDITOR`,
+/// `GIT_SEQUENCE_EDITOR`, `GIT_COMMITTER_DATE`) stays.
+fn without_callers_git_env(cmd: &mut Command) -> &mut Command {
+    for (key, _) in std::env::vars_os() {
+        if key
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("GIT_")
+        {
+            cmd.env_remove(key);
+        }
+    }
+    cmd
+}
+
 fn run(dir: &Path, args: &[&str]) -> Output {
     run_as(dir, args, None)
 }
@@ -12,7 +54,7 @@ fn run(dir: &Path, args: &[&str]) -> Output {
 /// `nomd <args>` run by the agent of Claude Code session `session` (its
 /// Bash has `CLAUDE_CODE_SESSION_ID`), or by a person (`None`).
 fn run_as(dir: &Path, args: &[&str], session: Option<&str>) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_nomd"));
+    let mut cmd = nomd_cmd();
     cmd.env_remove("CLAUDE_CODE_SESSION_ID")
         .env("NOMD_KIND_JUDGE", "off")
         .env_remove("NOMD_DB")
@@ -41,11 +83,7 @@ fn ok_as(dir: &Path, args: &[&str], session: Option<&str>) -> String {
 }
 
 fn git(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .unwrap();
+    let out = git_cmd().args(args).current_dir(dir).output().unwrap();
     assert!(
         out.status.success(),
         "git {args:?}: {}",
@@ -327,7 +365,7 @@ fn hook_with(dir: &Path, event: &str, session: &str, more: serde_json::Value) ->
         input[k] = v.clone();
     }
     let input = input.to_string();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_nomd"))
+    let mut child = nomd_cmd()
         .env_remove("CLAUDE_CODE_SESSION_ID")
         .env("NOMD_KIND_JUDGE", "off")
         .env_remove("NOMD_DB")
@@ -509,11 +547,7 @@ fn a_session_that_left_its_branch_does_not_merge_it() {
 
 /// Output of a git command, trimmed.
 fn git_out(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .unwrap();
+    let out = git_cmd().args(args).current_dir(dir).output().unwrap();
     String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
@@ -561,7 +595,7 @@ fn writing_with_a_detached_head() {
     std::fs::write(d.join("a.txt"), "main").unwrap();
     git(d, &["commit", "-qam", "main"]);
     git(d, &["switch", "-q", "feat"]);
-    let rebase = Command::new("git")
+    let rebase = git_cmd()
         .args(["rebase", "main"])
         .current_dir(d)
         .output()
@@ -635,7 +669,7 @@ fn merging_in_every_way() {
     git(d, &["switch", "-q", "main"]);
     std::fs::write(d.join("a.txt"), "main").unwrap();
     git(d, &["commit", "-qam", "main"]);
-    let merge = Command::new("git")
+    let merge = git_cmd()
         .args(["merge", "clash"])
         .current_dir(d)
         .output()
@@ -775,7 +809,7 @@ fn squash_and_rebase_merges() {
 /// Runs git with `GIT_SEQUENCE_EDITOR` set to a sed script over the todo
 /// list of an interactive rebase.
 fn git_interactive(dir: &Path, sed: &str, args: &[&str]) {
-    let out = Command::new("git")
+    let out = git_cmd()
         .args(args)
         .env("GIT_SEQUENCE_EDITOR", format!("sed -i -e '{sed}'"))
         .env("GIT_EDITOR", "true")
@@ -892,7 +926,7 @@ fn rebasing_a_branch() {
     std::fs::write(d.join("a.txt"), "main again").unwrap();
     git(d, &["commit", "-qam", "main again"]);
     git(d, &["switch", "-q", "aborted"]);
-    let rebase = Command::new("git")
+    let rebase = git_cmd()
         .args(["rebase", "main"])
         .current_dir(d)
         .output()
@@ -965,7 +999,7 @@ fn cherry_picks_patches_and_reverted_merges() {
     commit(d, "g.txt");
     git(d, &["switch", "-q", "main"]);
     let diff = patches.path().join("applied.diff");
-    let out = Command::new("git")
+    let out = git_cmd()
         .args(["diff", "--binary", "main...applied"])
         .current_dir(d)
         .output()
@@ -1411,7 +1445,7 @@ struct Mcp {
 impl Mcp {
     fn start(dir: &Path, session: &str) -> Self {
         use std::process::Stdio;
-        let mut child = Command::new(env!("CARGO_BIN_EXE_nomd"))
+        let mut child = nomd_cmd()
             .arg("mcp")
             .env("CLAUDE_CODE_SESSION_ID", session)
             .env("NOMD_KIND_JUDGE", "off")
@@ -2044,7 +2078,7 @@ fn fetching_pulling_and_force_pushing() {
 /// `git <args>` with its clock (of the reflog entries it writes, and of
 /// any commit) at `at`, in seconds since the epoch.
 fn git_at(dir: &Path, at: u64, args: &[&str]) {
-    let out = Command::new("git")
+    let out = git_cmd()
         .args(args)
         .env("GIT_COMMITTER_DATE", format!("{at} +0000"))
         .current_dir(dir)
@@ -2251,7 +2285,7 @@ fn gc_and_rewritten_history() {
     commit(d, "c.txt");
     git(d, &["switch", "-q", "main"]);
     commit(d, "d.txt");
-    let out = std::process::Command::new("git")
+    let out = git_cmd()
         .args([
             "filter-branch",
             "-f",
@@ -2426,4 +2460,33 @@ fn tags_notes_and_read_only_commands() {
     assert!(active(d, "feat"), "{}", ok(d, &["branch", "ls"]));
     assert_eq!(pending(d, "1").as_deref(), Some("feat"));
     assert_eq!(events(), before, "nothing changed in the database");
+}
+
+/// #420, from its fourth review: this file makes its nomd only in
+/// `nomd_cmd` and its git only in `git_cmd`, both out of the git
+/// environment of whoever runs the tests. Every `Command` made and every
+/// binary of the package named counts, not only the two literals; the
+/// strings sought are split, so their own do not count.
+#[test]
+fn every_nomd_and_git_of_these_tests_is_made_out_of_the_callers_git_environment() {
+    let source = include_str!("git_ops.rs");
+    let count = |s: &str| source.matches(s).count();
+    let made = [
+        concat!("Command", "::new(env!(\"CARGO_BIN_", "EXE_nomd\"))"),
+        concat!("Command", "::new(\"git\")"),
+    ];
+    for one in made {
+        assert_eq!(count(one), 1, "{one}");
+    }
+    let new = concat!("Command", "::new");
+    assert_eq!(
+        count(new),
+        made.len(),
+        "a {new} out of nomd_cmd and git_cmd"
+    );
+    let binary = concat!("CARGO_BIN_", "EXE_");
+    assert_eq!(count(binary), 1, "a {binary} out of nomd_cmd");
+    for other in [concat!("Command", " as "), concat!("Command", ">::")] {
+        assert_eq!(count(other), 0, "{other}: a Command by another name");
+    }
 }
