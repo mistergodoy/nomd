@@ -178,6 +178,10 @@ fn handle(
         Received::Cut => return write_page(stream, &Page::plain(400, CUT), false),
         Received::TooLarge => return refuse(stream, Page::plain(431, HEADERS_TOO_LARGE)),
     };
+    // Not knowing the method, a body may still be coming.
+    let Ok(request_line) = String::from_utf8(request_line) else {
+        return refuse(stream, Page::plain(400, NOT_UTF8));
+    };
     let lock = || store.lock().unwrap_or_else(|p| p.into_inner());
     let (page, head) = if request_line.starts_with("POST ") {
         let body = match read_body(&mut reader, h.content_length.unwrap_or(0))? {
@@ -200,6 +204,7 @@ const CUT: &str = "the request ended before it was whole";
 const HEADERS_TOO_LARGE: &str = "the request's headers pass 16 KiB (cookies set by other servers \
                                  on localhost count: a cookie is sent to every port)";
 const BODY_TOO_LARGE: &str = "the form passes 16 KiB, with the request's headers";
+const NOT_UTF8: &str = "the request line is not UTF-8 (a link's address goes percent-encoded)";
 
 /// What came of reading a request, or the body of one.
 #[derive(Debug)]
@@ -217,9 +222,16 @@ enum Received<T> {
 /// The request line and the headers, up to the blank line after them, out
 /// of what is left of [`MAX_REQUEST`] in `reader`. Running out of it is
 /// [`Received::TooLarge`], not the end of the headers (#401).
+///
+/// Lines are read as bytes (#402): a header is bytes, and one this server
+/// does not read (a cookie in Latin-1 that another server on localhost
+/// set) must not drop the request. The request line comes as it was sent,
+/// for [`handle`] to refuse it if it is not UTF-8; the headers are read
+/// with what is not UTF-8 replaced, so a `Host` with such a byte is not
+/// this machine's (403).
 fn read_head<R: Read>(
     reader: &mut BufReader<Take<R>>,
-) -> std::io::Result<Received<(String, Headers)>> {
+) -> std::io::Result<Received<(Vec<u8>, Headers)>> {
     // A line with no line break: the reader came to its end.
     let ended = |reader: &BufReader<Take<R>>| {
         if reader.get_ref().limit() == 0 {
@@ -228,21 +240,22 @@ fn read_head<R: Read>(
             Received::Cut
         }
     };
-    let mut request_line = String::new();
-    reader.read_line(&mut request_line)?;
+    let mut request_line = Vec::new();
+    reader.read_until(b'\n', &mut request_line)?;
     if request_line.is_empty() {
         return Ok(Received::Nothing);
     }
-    if !request_line.ends_with('\n') {
+    if !request_line.ends_with(b"\n") {
         return Ok(ended(reader));
     }
     let mut h = Headers::default();
     loop {
-        let mut line = String::new();
-        reader.read_line(&mut line)?;
-        if !line.ends_with('\n') {
+        let mut line = Vec::new();
+        reader.read_until(b'\n', &mut line)?;
+        if !line.ends_with(b"\n") {
             return Ok(ended(reader));
         }
+        let line = String::from_utf8_lossy(&line);
         let line = line.trim_end();
         if line.is_empty() {
             return Ok(Received::Whole((request_line, h)));
@@ -4733,7 +4746,7 @@ mod tests {
         let Received::Whole((line, h)) = head(&ok) else {
             panic!("{ok}")
         };
-        assert_eq!(line, "GET /todo HTTP/1.1\r\n");
+        assert_eq!(line, b"GET /todo HTTP/1.1\r\n");
         assert_eq!(h.host.as_deref(), Some("127.0.0.1:7700"));
         // Exactly the limit, the blank line its last bytes; one byte more.
         let cookie = |n: usize| {
@@ -4776,6 +4789,32 @@ mod tests {
         let big = format!("{post}{}", "a".repeat(max));
         assert!(matches!(form(&big, left), Received::Whole(b) if b.len() as u64 == left));
         assert!(matches!(form(&big, left + 1), Received::TooLarge));
+    }
+
+    /// A byte that is not UTF-8 does not end the reading (#402): before,
+    /// `read_line` failed with `InvalidData` and the connection closed with
+    /// no answer. A header the page does not read is left alone, the
+    /// request line comes as it was sent, and a `Host` with such a byte is
+    /// not this machine's.
+    #[test]
+    fn bytes_that_are_not_utf8_are_read() {
+        let head = |raw: &[u8]| {
+            let mut r = BufReader::new(Read::take(raw, MAX_REQUEST));
+            match read_head(&mut r).unwrap() {
+                Received::Whole(head) => head,
+                other => panic!("{other:?}"),
+            }
+        };
+        // `nome=João` in Latin-1, as another server on localhost set it.
+        let (line, h) =
+            head(b"GET /todo HTTP/1.1\r\nCookie: nome=Jo\xe3o\r\nHost: localhost:7700\r\n\r\n");
+        assert_eq!(line, b"GET /todo HTTP/1.1\r\n");
+        assert_eq!(h.host.as_deref(), Some("localhost:7700"));
+        let (line, h) = head(b"GET /\xff HTTP/1.1\r\nHost: 127.0.0.1:7700\r\n\r\n");
+        assert!(String::from_utf8(line).is_err());
+        assert_eq!(h.host.as_deref(), Some("127.0.0.1:7700"));
+        let (_, h) = head(b"GET / HTTP/1.1\r\nHost: 127.0.0.1:7700\xff\r\n\r\n");
+        assert!(!host_ok(h.host.as_deref(), 7700), "{:?}", h.host);
     }
 
     /// The time is for the whole request (#401): a client that sends a byte

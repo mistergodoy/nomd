@@ -33,8 +33,13 @@ impl Drop for Server {
 }
 
 fn request(port: u16, raw: &str) -> String {
+    request_bytes(port, raw.as_bytes())
+}
+
+/// The answer, read as text, to a request that may not be.
+fn request_bytes(port: u16, raw: &[u8]) -> String {
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    s.write_all(raw.as_bytes()).unwrap();
+    s.write_all(raw).unwrap();
     let mut out = String::new();
     s.read_to_string(&mut out).unwrap();
     out
@@ -238,4 +243,49 @@ fn requests_past_16_kib_are_refused_whole() {
     let mut cut = String::new();
     s.read_to_string(&mut cut).unwrap();
     assert!(cut.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{cut}");
+}
+
+/// A byte that is not UTF-8 gets an answer (#402): before, the connection
+/// closed with none, and a cookie in Latin-1 that another server on
+/// localhost set (cookies are sent to every port) left every page blank.
+#[test]
+fn bytes_that_are_not_utf8_get_an_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    nomd(d, &db, &["init"]);
+    let (_server, port) = serve(d, &db);
+    let host = format!("Host: 127.0.0.1:{port}\r\n");
+    let raw = |parts: &[&[u8]]| parts.concat();
+
+    let cookie = request_bytes(
+        port,
+        &raw(&[
+            b"GET /todo HTTP/1.1\r\n",
+            host.as_bytes(),
+            b"Cookie: nome=Jo\xe3o\r\n\r\n",
+        ]),
+    );
+    assert!(cookie.starts_with("HTTP/1.1 200 OK\r\n"), "{cookie}");
+    let target = request_bytes(
+        port,
+        &raw(&[b"GET /\xff HTTP/1.1\r\n", host.as_bytes(), b"\r\n"]),
+    );
+    assert!(
+        target.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+        "{target}"
+    );
+    assert!(target.ends_with("is not UTF-8 (a link's address goes percent-encoded)\n"));
+    let foreign = request_bytes(
+        port,
+        &raw(&[
+            b"GET /todo HTTP/1.1\r\nHost: 127.0.0.1:",
+            port.to_string().as_bytes(),
+            b"\xff\r\n\r\n",
+        ]),
+    );
+    assert!(
+        foreign.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+        "{foreign}"
+    );
 }
