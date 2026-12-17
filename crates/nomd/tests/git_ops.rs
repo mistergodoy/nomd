@@ -1896,6 +1896,89 @@ fn adding_moving_and_removing_worktrees() {
     assert_eq!(pending(d, "1").as_deref(), Some("feat"));
 }
 
+/// #421: the markdown archive is one for every worktree, as the database
+/// is, and a file's path is relative to the worktree it was archived
+/// from. Asked back from another worktree, by `nomd md restore` or by
+/// `md_done` with `keep` from a session working there, it goes into that
+/// one, and the answer says where; archived in a worktree since removed,
+/// into the one asking.
+#[test]
+fn putting_back_a_markdown_file_from_another_worktree() {
+    let tmp = repo();
+    let d = tmp.path();
+    std::fs::create_dir_all(d.join("docs")).unwrap();
+    std::fs::write(d.join("docs/notas.md"), "# Notas\n\n- Uma nota.\n").unwrap();
+    std::fs::write(d.join("docs/guia.md"), "# Guia\n\n- Um passo.\n").unwrap();
+    ok(d, &["md", "scan", "--apply"]);
+    assert!(!d.join("docs/notas.md").exists());
+    let side = tempfile::tempdir().unwrap();
+    let feat = side.path().join("feat");
+    git(
+        d,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat",
+            feat.to_str().unwrap(),
+        ],
+    );
+    let db = d.join(".git").join("nomd").join("state.db");
+    let id = |path: &str| -> i64 {
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .query_row("SELECT id FROM md_files WHERE path = ?1", [path], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    };
+
+    // The reproduction (MD-13): from feat, back where it was.
+    let notas = id("docs/notas.md").to_string();
+    let said = ok(&feat, &["md", "restore", &notas]);
+    assert!(
+        said.starts_with(&format!("md #{notas}: put back at docs/notas.md in "))
+            && said.contains("where it was archived from"),
+        "{said}"
+    );
+    assert!(d.join("docs/notas.md").is_file());
+    assert!(!feat.join("docs").exists());
+    let ls = ok(&feat, &["md", "ls"]);
+    assert!(
+        ls.lines()
+            .any(|l| l.contains("restored") && l.contains("docs/notas.md")),
+        "{ls}"
+    );
+
+    // A session working in feat, at the user's request.
+    hook(d, "session-start", "cc-a");
+    hook(d, "prompt", "cc-a");
+    let mut mcp = Mcp::start(d, "cc-a");
+    let said = mcp.call_from(
+        &feat,
+        "cc-a",
+        "tu-1",
+        "md_done",
+        serde_json::json!({"id": id("docs/guia.md"), "keep": true, "note": "for people"}),
+    );
+    mcp.close();
+    assert!(said.contains("where it was archived from"), "{said}");
+    assert!(d.join("docs/guia.md").is_file());
+    assert!(!feat.join("docs").exists());
+
+    // Archived in feat, which is removed: into the worktree asking.
+    std::fs::write(feat.join("plano.md"), "# Plano\n\n- Fazer.\n").unwrap();
+    ok(&feat, &["md", "scan", "--apply"]);
+    git(
+        d,
+        &["worktree", "remove", "--force", feat.to_str().unwrap()],
+    );
+    let said = ok(d, &["md", "restore", &id("plano.md").to_string()]);
+    assert!(said.contains("is gone"), "{said}");
+    assert!(d.join("plano.md").is_file());
+}
+
 /// #193: remotes. A branch merged on the remote (a PR) is pending until a
 /// fetch, and merged after it without a pull, also on a remote not named
 /// origin (the base's upstream). A rewritten branch pushed with --force

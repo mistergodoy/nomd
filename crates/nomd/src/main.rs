@@ -733,6 +733,9 @@ enum MdCommand {
         force: bool,
     },
     /// Put an archived file back where it was, when the user wants it back.
+    ///
+    /// Into the worktree it was archived from, whichever worktree this runs
+    /// in; into this one only when that one is gone (removed or moved).
     Restore {
         id: i64,
         /// Why it goes back. The note of what it became, if it was

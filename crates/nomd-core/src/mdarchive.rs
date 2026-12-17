@@ -51,6 +51,19 @@
 //!    ([`Store::md_restore`]) only when the user asks (decision of the
 //!    owner, 08/12/2026), and a later scan leaves it where it is.
 //!
+//! **Worktrees** (#421): the database, and so the archive and the
+//! inventory, is one for every worktree (#12), and the start of a session
+//! in any of them says what is pending, so a file archived in one is
+//! converted, and may be asked back, from another. Its path is relative
+//! to the worktree the scan ran in, and its row keeps that worktree's
+//! root: put back, it goes into that one, whichever asks, and the answer
+//! names it. Into the one asking only when the row does not say (archived
+//! before v28) or that worktree is gone (removed, or moved, and then the
+//! one asking is most likely where it went). Not refused when asked from
+//! another worktree: the agent converting in one, whose `md_done` with
+//! `keep` runs there, would have no way left to put the file back where
+//! the user wants it.
+//!
 //! A **symbolic link** (`AGENTS.md -> CLAUDE.md`) is what Claude Code
 //! reads through it: the scan inventories the content it points to, and
 //! the archive keeps a copy of that content as a file of its own, never the
@@ -172,6 +185,10 @@ pub struct MdFile {
     pub category: Option<String>,
     /// One line on what the file does, from the skim.
     pub summary: Option<String>,
+    /// The root of the worktree it was archived from, which `path` is
+    /// relative to and where it goes back (#421). `None` for a file
+    /// archived before v28.
+    pub worktree: Option<String>,
 }
 
 /// The categories a skim gives a file, in the order they are converted:
@@ -500,7 +517,8 @@ fn is_symlink(path: &Path) -> bool {
 }
 
 /// Archives the files `found` marks to archive into `archive_root` and
-/// records them (see the module docs). Returns the rows written, in order.
+/// records them (see the module docs), each with `root`, the worktree it
+/// leaves, where it goes back (#421). Returns the rows written, in order.
 /// A file leaves the worktree only once its copy is checked and recorded
 /// (#415): whatever fails, or stops the process, it is in the worktree or
 /// recorded with its copy, never in the archive alone. The first failure
@@ -542,7 +560,7 @@ pub fn archive(
             f,
             &rel,
             duplicate_of,
-            &root.join(&f.path),
+            root,
             &archive_root.join(&rel),
             link,
         )
@@ -558,8 +576,15 @@ pub fn archive(
     Ok(written)
 }
 
-/// The row of `f`, archived at `rel`. Returns its id.
-fn insert_md(store: &Store, f: &Found, rel: &str, duplicate_of: Option<i64>) -> Result<i64> {
+/// The row of `f`, archived at `rel` from the worktree at `root`. Returns
+/// its id.
+fn insert_md(
+    store: &Store,
+    f: &Found,
+    rel: &str,
+    duplicate_of: Option<i64>,
+    root: &Path,
+) -> Result<i64> {
     // Converted as it is archived: a duplicate, read in its first copy, and
     // an empty file, with nothing to read (#354).
     let converted: Option<String> = match duplicate_of {
@@ -569,12 +594,12 @@ fn insert_md(store: &Store, f: &Found, rel: &str, duplicate_of: Option<i64>) -> 
     let conn = store.connection();
     conn.execute(
         "INSERT INTO md_files(path, sha256, bytes, lines, parts, archive_path, status,
-                              duplicate_of, done_at, session_id, note)
+                              duplicate_of, done_at, session_id, note, worktree)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6,
                  CASE WHEN ?9 IS NULL THEN 'pending' ELSE 'converted' END, ?7,
                  CASE WHEN ?9 IS NULL THEN NULL
                       ELSE strftime('%Y-%m-%dT%H:%M:%SZ','now') END,
-                 ?8, ?9)",
+                 ?8, ?9, ?10)",
         params![
             f.path,
             f.sha256,
@@ -584,27 +609,30 @@ fn insert_md(store: &Store, f: &Found, rel: &str, duplicate_of: Option<i64>) -> 
             rel,
             duplicate_of,
             store.actor().session_id,
-            converted
+            converted,
+            root.to_string_lossy()
         ],
     )?;
     Ok(conn.last_insert_rowid())
 }
 
-/// Archives `f`, at `from` in the worktree, to `to` (`rel` in the
+/// Archives `f`, in the worktree at `root`, to `to` (`rel` in the
 /// archive): its content (for a symbolic link, `link`, what it pointed to
 /// when the archive began) checked against the scan, written at `to` as a
-/// file of its own and checked there, recorded, and only then `from` is
-/// removed (#415). On any failure, `Err` says why and what was done is
-/// undone: `from` stays, with no row and nothing new in the archive.
+/// file of its own and checked there, recorded with `root`, and only then
+/// it leaves the worktree (#415). On any failure, `Err` says why and what
+/// was done is undone: it stays, with no row and nothing new in the
+/// archive.
 fn archive_one(
     store: &Store,
     f: &Found,
     rel: &str,
     duplicate_of: Option<i64>,
-    from: &Path,
+    root: &Path,
     to: &Path,
     link: Option<std::io::Result<Vec<u8>>>,
 ) -> std::result::Result<i64, String> {
+    let from = &root.join(&f.path);
     let is_link = link.is_some();
     let what = if is_link {
         "what the symbolic link points to"
@@ -647,7 +675,7 @@ fn archive_one(
             let _ = std::fs::remove_file(to);
         }
     };
-    let id = insert_md(store, f, rel, duplicate_of).map_err(|e| {
+    let id = insert_md(store, f, rel, duplicate_of, root).map_err(|e| {
         undo_copy();
         format!("cannot record it ({e})")
     })?;
@@ -679,6 +707,56 @@ fn archive_one(
         return Err(why);
     }
     Ok(id)
+}
+
+/// Where archived file `f` goes back when the worktree at `root` asks for
+/// it (#421), and what the answer adds to its path when that is not
+/// `root`. The inventory is one for every worktree, as the database is
+/// (#12), and `f.path` is relative to the worktree it was archived from:
+/// into that one, from whichever worktree it is asked. Into `root` when
+/// the row does not say (archived before v28), or when that worktree is
+/// gone: removed, or moved (`git worktree move`), and then the one asking
+/// is most likely where it went.
+fn home(root: &Path, f: &MdFile) -> (PathBuf, String) {
+    let Some(from) = f.worktree.as_deref().map(Path::new) else {
+        return (root.to_path_buf(), String::new());
+    };
+    if same_dir(from, root) {
+        (root.to_path_buf(), String::new())
+    } else if still_there(root, from) {
+        let said = format!(" in {}, where it was archived from", from.display());
+        (from.to_path_buf(), said)
+    } else {
+        let said = format!(
+            " in {} ({}, where it was archived from, is gone)",
+            root.display(),
+            from.display()
+        );
+        (root.to_path_buf(), said)
+    }
+}
+
+/// Whether `dir`, the worktree a file was archived from, is still there
+/// (#421): a folder and, when `root` is in git, the root of a worktree of
+/// the same repository, not a folder left where one was removed, nor one
+/// inside another worktree.
+fn still_there(root: &Path, dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let Some(here) = git::info(root) else {
+        return true;
+    };
+    git::info(dir)
+        .is_some_and(|g| same_dir(&g.toplevel, dir) && same_dir(&g.common_dir, &here.common_dir))
+}
+
+/// Whether `a` and `b` are the same folder, written either way: on
+/// Windows git gives `C:/x`, a short 8.3 name may come instead of the long
+/// one (#210), and the case may differ.
+fn same_dir(a: &Path, b: &Path) -> bool {
+    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    canonical(a) == canonical(b)
 }
 
 // ----------------------------------------------------------------- parts
@@ -978,7 +1056,7 @@ pub fn split_parts(text: &str, max: usize) -> Vec<Part> {
 // ------------------------------------------------------------ the store
 
 const MD_COLUMNS: &str = "id, path, sha256, bytes, lines, parts, archive_path, archived_at, \
-    status, parts_read, duplicate_of, done_at, note, category, summary";
+    status, parts_read, duplicate_of, done_at, note, category, summary, worktree";
 
 fn md_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MdFile> {
     let read: String = r.get(9)?;
@@ -998,6 +1076,7 @@ fn md_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MdFile> {
         note: r.get(12)?,
         category: r.get(13)?,
         summary: r.get(14)?,
+        worktree: r.get(15)?,
     })
 }
 
@@ -1291,16 +1370,19 @@ impl Store {
         Ok(())
     }
 
-    /// Puts archived file `id` back at its path in the worktree at `root`
-    /// (documentation for people, or a mistake). Refused if a file is
-    /// there now, or a symbolic link, even one pointing nowhere: the copy
-    /// would be written where it points. The row and the file change
-    /// together (#415): the row is updated in a transaction that takes the
-    /// database first and commits once the file is back, and a failure
-    /// undoes both. A converted file keeps what it became (#348): `note`,
-    /// why it goes back, comes after the note of the conversion, which
-    /// stays, as do when and by which session it was converted. Returns
-    /// the path.
+    /// Puts archived file `id` back at its path in the worktree it was
+    /// archived from (documentation for people, or a mistake), whichever
+    /// worktree `root`, the one asking, is (#421); into `root` when the
+    /// row does not say (archived before v28) or that worktree is gone.
+    /// Refused if a file is there now, or a symbolic link, even one
+    /// pointing nowhere: the copy would be written where it points. The
+    /// row and the file change together (#415): the row is updated in a
+    /// transaction that takes the database first and commits once the file
+    /// is back, and a failure undoes both. A converted file keeps what it
+    /// became (#348): `note`, why it goes back, comes after the note of the
+    /// conversion, which stays, as do when and by which session it was
+    /// converted. Returns where it went: the path, and the worktree when it
+    /// is not `root`.
     pub fn md_restore(
         &mut self,
         root: &Path,
@@ -1313,10 +1395,11 @@ impl Store {
         if f.status == "restored" {
             return Err(Error::invalid(format!("md #{id} was already put back")));
         }
-        let to = root.join(&f.path);
+        let (into, said) = home(root, &f);
+        let to = into.join(&f.path);
         if to.symlink_metadata().is_ok() {
             return Err(Error::invalid(format!(
-                "md #{id}: {} exists again; not overwritten",
+                "md #{id}: {} exists again{said}; not overwritten",
                 f.path
             )));
         }
@@ -1353,7 +1436,7 @@ impl Store {
         if let Err(e) = copied {
             let _ = std::fs::remove_file(&to);
             return Err(Error::invalid(format!(
-                "md #{id}: cannot put {} back ({e}); still archived",
+                "md #{id}: cannot put {} back{said} ({e}); still archived",
                 f.path
             )));
         }
@@ -1361,7 +1444,7 @@ impl Store {
             let _ = std::fs::remove_file(&to);
             return Err(e.into());
         }
-        Ok(f.path)
+        Ok(format!("{}{said}", f.path))
     }
 
     /// For the start of a session: the archived files still to convert,

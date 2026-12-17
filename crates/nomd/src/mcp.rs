@@ -43,8 +43,10 @@
 //! own. The hook records the folder the call is made from, and git is read
 //! there: what the call writes takes that worktree's branch, as the CLI in
 //! the agent's shell does, so `nomd branch discard` reverts it with the
-//! rest of the branch's work; `todo` goes by that worktree's focus, and an
-//! archived markdown file goes back into it. Without the record, the
+//! rest of the branch's work; `todo` goes by that worktree's focus. An
+//! archived markdown file goes back into the worktree it was archived
+//! from, whichever asks (#421), and into the call's only when that one is
+//! gone. Without the record, the
 //! worktree the session's hooks last read HEAD in (`commit_worktree`,
 //! #261), which lags a move made during the turn; without either, the
 //! server's folder. The branch is read again at each write, since it can
@@ -1033,8 +1035,8 @@ pub struct MdDone {
     /// With keep: why it goes back; the note of what it became stays.
     #[serde(default)]
     note: Option<String>,
-    /// Only when the user asks for the file back: put it back where it was
-    /// in the worktree. Files stay archived otherwise.
+    /// Only when the user asks for the file back: put it back where it was,
+    /// in the worktree it was archived from. Files stay archived otherwise.
     #[serde(default)]
     keep: bool,
     /// Close it even with parts not read.
@@ -1680,8 +1682,10 @@ impl Nomd {
         let root = self.root.clone();
         self.with(true, |s| {
             if p.keep {
-                // Into the worktree the call comes from (#454), as the CLI
-                // puts it back into the one it runs in.
+                // Asked from the worktree the call comes from (#454), as the
+                // CLI from the one it runs in: the file goes back into the
+                // one it was archived from (#421), into this one only when
+                // that one is gone.
                 let root = s.actor().worktree.as_ref().map_or(root, PathBuf::from);
                 let dir = s.md_archive_dir()?;
                 let path = s.md_restore(&root, &dir, p.id, p.note.as_deref())?;

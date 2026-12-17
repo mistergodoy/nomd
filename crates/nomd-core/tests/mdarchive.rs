@@ -1558,3 +1558,201 @@ fn verify_compares_the_inventory_with_the_archive() {
     );
     assert!(!found.iter().any(|m| m.contains("c.md")), "{found:?}");
 }
+
+/// A repository on `main` at `root`, with a tracked `CLAUDE.md` committed:
+/// one commit, for worktrees (#421).
+fn repo_with_rules(root: &Path) {
+    std::fs::create_dir_all(root).unwrap();
+    git(root, &["init", "-q", "-b", "main"]);
+    git(root, &["config", "user.name", "t"]);
+    git(root, &["config", "user.email", "t@example.invalid"]);
+    write(
+        root,
+        "CLAUDE.md",
+        "# Rules\n\n- Run the tests before a commit.\n",
+    );
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "rules"]);
+}
+
+/// #421: the inventory is one for every worktree, as the database is, and
+/// a file's path is relative to the worktree it was archived from. Asked
+/// back from another worktree it goes into that one, untracked or tracked
+/// (the other worktree's own copy of a tracked file is no reason to
+/// refuse), and the answer says where. From the worktree it came from,
+/// however its root is written, the path alone. A row from before v28,
+/// with no worktree, goes into the one asking, as before.
+#[test]
+fn a_file_goes_back_into_the_worktree_it_was_archived_from() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("repo");
+    repo_with_rules(&main);
+    write(&main, "docs/notas.md", "# Notas\n\n- Uma nota.\n");
+    write(&main, "here.md", "# Here\n");
+    write(&main, "again.md", "# Again\n");
+    write(&main, "old.md", "# Old\n");
+    let feat = dir.path().join("feat");
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat",
+            feat.to_str().unwrap(),
+        ],
+    );
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let archive = main.join(".git").join("nomd").join("archive");
+    let found = mdarchive::scan(&s, &main, &[]).unwrap();
+    let rows = mdarchive::archive(&mut s, &main, &archive, &found).unwrap();
+    assert_eq!(rows.len(), 5, "{rows:?}");
+    assert!(
+        rows.iter()
+            .all(|r| r.worktree.as_deref() == Some(main.to_str().unwrap())),
+        "{rows:?}"
+    );
+    let id = |p: &str| rows.iter().find(|r| r.path == p).unwrap().id;
+    assert!(!main.join("CLAUDE.md").exists());
+    assert!(feat.join("CLAUDE.md").is_file(), "the worktree's own copy");
+
+    // The reproduction (MD-13): asked from feat, back in the repository.
+    let said = s
+        .md_restore(&feat, &archive, id("docs/notas.md"), None)
+        .unwrap();
+    assert_eq!(
+        said,
+        format!(
+            "docs/notas.md in {}, where it was archived from",
+            main.display()
+        )
+    );
+    assert!(main.join("docs/notas.md").is_file());
+    assert!(!feat.join("docs").exists());
+    assert_eq!(s.md_file(id("docs/notas.md")).unwrap().status, "restored");
+    // Tracked: feat has its copy, the repository gets its own back.
+    let said = s
+        .md_restore(&feat, &archive, id("CLAUDE.md"), Some("for people"))
+        .unwrap();
+    assert!(said.starts_with("CLAUDE.md in "), "{said}");
+    assert!(main.join("CLAUDE.md").is_file());
+    // Written there again: refused, saying where, and nothing in feat.
+    write(&main, "again.md", "# Again, by hand\n");
+    let err = s
+        .md_restore(&feat, &archive, id("again.md"), None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains(&format!(
+            "again.md exists again in {}, where it was archived from; not overwritten",
+            main.display()
+        )),
+        "{err}"
+    );
+    assert!(!feat.join("again.md").exists());
+    assert_eq!(s.md_file(id("again.md")).unwrap().status, "pending");
+
+    // From where it came from, written another way.
+    let said = s
+        .md_restore(&main.join("docs").join(".."), &archive, id("here.md"), None)
+        .unwrap();
+    assert_eq!(said, "here.md");
+    assert!(main.join("here.md").is_file());
+
+    // Archived before v28: nothing says where from.
+    s.connection()
+        .execute(
+            "UPDATE md_files SET worktree = NULL WHERE id = ?1",
+            [id("old.md")],
+        )
+        .unwrap();
+    let said = s.md_restore(&feat, &archive, id("old.md"), None).unwrap();
+    assert_eq!(said, "old.md");
+    assert!(feat.join("old.md").is_file());
+    assert!(!main.join("old.md").exists());
+}
+
+/// #421: when the worktree a file was archived from is gone, it goes into
+/// the one asking, and the answer says the other is gone: moved (`git
+/// worktree move`, and the one asking is most likely where it went), or a
+/// folder made again where it was, inside another worktree, which is no
+/// worktree of its own.
+#[test]
+fn a_file_from_a_worktree_that_is_gone_goes_into_the_one_asking() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("repo");
+    repo_with_rules(&main);
+    let feat = main.join(".claude").join("worktrees").join("feat");
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat",
+            feat.to_str().unwrap(),
+        ],
+    );
+    write(&feat, "a.md", "# A\n");
+    write(&feat, "b.md", "# B\n");
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let archive = main.join(".git").join("nomd").join("archive");
+    let found = mdarchive::scan(&s, &feat, &["CLAUDE.md".to_owned()]).unwrap();
+    let rows = mdarchive::archive(&mut s, &feat, &archive, &found).unwrap();
+    let id = |p: &str| rows.iter().find(|r| r.path == p).unwrap().id;
+
+    let moved = dir.path().join("moved");
+    git(
+        &main,
+        &[
+            "worktree",
+            "move",
+            feat.to_str().unwrap(),
+            moved.to_str().unwrap(),
+        ],
+    );
+    let said = s.md_restore(&moved, &archive, id("a.md"), None).unwrap();
+    assert_eq!(
+        said,
+        format!(
+            "a.md in {} ({}, where it was archived from, is gone)",
+            moved.display(),
+            feat.display()
+        )
+    );
+    assert!(moved.join("a.md").is_file());
+
+    // A folder where it was, inside the repository: no worktree.
+    std::fs::create_dir_all(&feat).unwrap();
+    let said = s.md_restore(&main, &archive, id("b.md"), None).unwrap();
+    assert!(
+        said.starts_with("b.md in ") && said.ends_with("is gone)"),
+        "{said}"
+    );
+    assert!(main.join("b.md").is_file());
+    assert!(!feat.join("b.md").exists());
+}
+
+/// #421, outside git (`.nomd/`): a file's path is relative to the folder
+/// the scan ran in, and it goes back into that folder, asked from another.
+#[test]
+fn outside_git_a_file_goes_back_into_the_folder_it_was_archived_from() {
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("sub");
+    write(&sub, "notes.md", "# Notes\n");
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let archive = dir.path().join(".nomd").join("archive");
+    let found = mdarchive::scan(&s, &sub, &[]).unwrap();
+    let rows = mdarchive::archive(&mut s, &sub, &archive, &found).unwrap();
+    let said = s
+        .md_restore(dir.path(), &archive, rows[0].id, None)
+        .unwrap();
+    assert_eq!(
+        said,
+        format!("notes.md in {}, where it was archived from", sub.display())
+    );
+    assert!(sub.join("notes.md").is_file());
+    assert!(!dir.path().join("notes.md").exists());
+}

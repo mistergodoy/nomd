@@ -53,6 +53,7 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0025_work_blocks.sql"),
     include_str!("../migrations/0026_handoff_files.sql"),
     include_str!("../migrations/0027_review_owner.sql"),
+    include_str!("../migrations/0028_md_worktree.sql"),
 ];
 
 /// The versions whose migration rebuilds a table other tables refer to by
