@@ -2609,7 +2609,14 @@ fn a_subagents_work_returned_from_review_goes_to_the_to_do_list() {
     let mut b = Client::spawn_as(&db, Some("cc-r"));
     b.initialize();
     let r = b.ok("start", json!({"id": 1, "review": true}));
-    assert!(r.contains("a subagent's work, to the to-do list"), "{r}");
+    assert!(
+        r.contains(
+            "it goes back to the main conversation that submitted it while that one is open; \
+             otherwise, a subagent's work included, to the to-do list, for start to take again \
+             once nothing it waits on is open"
+        ),
+        "{r}"
+    );
     let r = b.ok(
         "set_status",
         json!({"id": 1, "status": "in_progress", "reason": "no test for empty input"}),
@@ -2645,4 +2652,113 @@ fn a_subagents_work_returned_from_review_goes_to_the_to_do_list() {
     );
     assert!(r.contains("no test for empty input"), "{r}");
     a.close();
+}
+
+/// #625 over MCP, from review: work returned that waits on another item
+/// (an open blocker, open work under it) says so, not that start takes it
+/// again, a subagent's work as the main conversation's; start without an
+/// id passes it by. Work discarded in review says only that it is
+/// discarded, and nothing takes it again.
+#[test]
+fn returned_work_that_waits_and_discarded_work_say_where_they_went() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let mut s = Store::open(&db, Actor::default()).unwrap();
+    for title in ["Write the lexer", "Write the parser", "Write the docs"] {
+        s.create_item(nomd_core::NewItem::new(nomd_core::Kind::Task, title))
+            .unwrap();
+    }
+    s.set_review_kinds(&[nomd_core::Kind::Task]).unwrap();
+    let main = s.start_session(Some("cc-main")).unwrap();
+    s.start_session(Some("cc-r")).unwrap();
+    drop(s);
+    let pre = |call: &str, agent: Option<&str>| pre_tool_use(&db, "cc-main", call, agent);
+    let submit = |id: i64| json!({"id": id, "status": "review", "summary": "Written (abc1234)", "no_notes": "x"});
+
+    // A subagent submits #1 and #3; the main conversation, #2.
+    let mut a = Client::spawn_as(&db, Some("cc-main"));
+    a.initialize();
+    for (n, id, agent) in [
+        (1, 1, Some("agent-a")),
+        (3, 2, None),
+        (5, 3, Some("agent-a")),
+    ] {
+        let (start, done) = (format!("tu-{n}"), format!("tu-{}", n + 1));
+        pre(&start, agent);
+        a.ok_call("start", json!({"id": id}), &start);
+        pre(&done, agent);
+        a.ok_call("set_status", submit(id), &done);
+    }
+    a.close();
+
+    // While in review, #1 gets an open blocker (#4) and #2 open work
+    // under it (#5).
+    let mut s = Store::open(&db, Actor::default()).unwrap();
+    let blocker = s
+        .create_item(nomd_core::NewItem::new(
+            nomd_core::Kind::Task,
+            "Pick a grammar",
+        ))
+        .unwrap();
+    s.link(blocker, nomd_core::LinkKind::Blocks, 1).unwrap();
+    let mut child = nomd_core::NewItem::new(nomd_core::Kind::Task, "Error recovery");
+    child.parent_id = Some(2);
+    let child = s.create_item(child).unwrap();
+    drop(s);
+
+    let mut b = Client::spawn_as(&db, Some("cc-r"));
+    b.initialize();
+    let returned = |b: &mut Client, id: i64| {
+        b.ok("start", json!({"id": id, "review": true}));
+        b.ok(
+            "set_status",
+            json!({"id": id, "status": "in_progress", "reason": "no test for empty input"}),
+        )
+    };
+    assert_eq!(
+        returned(&mut b, 1),
+        format!(
+            "#1 returned from review -> open: it waits on #{blocker}, so it is out of the to-do \
+             list until that is done; start takes it then"
+        )
+    );
+    assert_eq!(
+        returned(&mut b, 2),
+        format!(
+            "#2 returned from review -> open: open work under it: #{child}, so it is out of \
+             the to-do list until that is done; start takes it then"
+        ),
+        "not back to session-{main}, though it is open"
+    );
+    b.ok("start", json!({"id": 3, "review": true}));
+    let r = b.ok("set_status", json!({"id": 3, "status": "discarded"}));
+    assert_eq!(r, "#3 -> discarded");
+    b.close();
+
+    // The loop's next subagent takes the blocker, not #1, #2 or #3.
+    let mut a = Client::spawn_as(&db, Some("cc-main"));
+    a.initialize();
+    pre("tu-7", Some("agent-b"));
+    let r = a.ok_call("start", json!({}), "tu-7");
+    assert!(
+        r.starts_with(&format!(
+            "#{blocker} -> in_progress, claimed by session-{main}/agent-b"
+        )),
+        "{r}"
+    );
+    a.close();
+    let s = Store::open(&db, Actor::default()).unwrap();
+    for id in [1, 2] {
+        let i = s.get_item(id).unwrap();
+        assert_eq!(
+            (i.status, i.claimed_by),
+            (nomd_core::Status::Open, None),
+            "#{id}"
+        );
+    }
+    let i = s.get_item(3).unwrap();
+    assert_eq!(
+        (i.status, i.claimed_by),
+        (nomd_core::Status::Discarded, None)
+    );
 }

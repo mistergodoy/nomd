@@ -500,9 +500,10 @@ Dois status evitam que trabalho termine, ou pare, fora de vista:
   próximo item em revisão com `start` e `review` (`nomd start --review`),
   confere com o que o resumo cita e aprova (`done`, com o que conferiu) ou
   devolve (`in_progress` com o que falta em `reason`, que volta para a
-  conversa que enviou, se ainda aberta; o que um subagente enviou volta
-  para a lista A Fazer, onde o próximo `start` o pega). Você aprova ou
-  devolve pela CLI.
+  conversa principal que enviou, se ainda aberta; senão, inclusive o que
+  um subagente enviou, vai para a lista A Fazer, onde o próximo `start` o
+  pega, quando nada de que dependa, um bloqueador ou trabalho aberto sob
+  ele, estiver aberto). Você aprova ou devolve pela CLI.
 - **`awaiting_owner`**: o que só você decide espera com a pergunta e duas
   ou mais alternativas, cada uma com um rótulo e o que quer dizer:
 

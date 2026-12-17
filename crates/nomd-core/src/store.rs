@@ -804,10 +804,12 @@ impl Store {
     /// review, through [`Store::submit_review`].
     ///
     /// Work returned from review goes back in progress to the main
-    /// conversation that submitted it while that one is open, and to the
-    /// to-do list (open) otherwise: when a subagent submitted it (#625),
-    /// when that conversation is over, or when it waits on another item.
-    /// The item says which.
+    /// conversation that submitted it while that one is open, and to open
+    /// otherwise: when a subagent submitted it (#625), when that
+    /// conversation is over, or when it waits on another item. Open, it is
+    /// in the to-do list, for start without an id to take again, unless it
+    /// waits on another item ([`Store::waiting_reason`]): then it enters
+    /// the list once that is done. The item says which.
     pub fn set_status(&mut self, id: i64, status: Status, reason: Option<&str>) -> Result<()> {
         let cur = get_item(&self.conn, id)?;
         if status == Status::Done && cur.kind.is_work() {
@@ -930,8 +932,7 @@ impl Store {
             }
             // Returned work goes back to the main conversation that
             // submitted it while that one is open; otherwise (a subagent's
-            // work, #625), and when it waits on another item, to the to-do
-            // list.
+            // work, #625), and when it waits on another item, to open.
             let mut status = status;
             let mut claim = ch.claim.clone();
             if returning {
@@ -1609,6 +1610,14 @@ impl Store {
     /// holder (`session-N`, `session-N/<agent>`), `None` for a person.
     pub fn review_submitter(&self, id: i64) -> Result<Option<String>> {
         submitter(&self.conn, id)
+    }
+
+    /// What keeps item `id` out of the to-do list, and from starting: an
+    /// open blocker or open work under it, said as `start` refuses it
+    /// (`it waits on #3; open work under it: #8`). `None` when nothing
+    /// does.
+    pub fn waiting_reason(&self, id: i64) -> Result<Option<String>> {
+        waiting_reason(&self.conn, id)
     }
 
     /// The kinds whose done needs review in this project (#553): none

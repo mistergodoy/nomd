@@ -1931,8 +1931,7 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
             } else {
                 store.set_status(id, status, reason.as_deref())?;
                 if before.status == Status::Review {
-                    let by = store.review_submitter(id)?;
-                    done = mcp::returned_line(id, status, &store.get_item(id)?, by.as_deref());
+                    done = mcp::returned_line(store, id, status)?;
                 }
             }
             outln!("{done}");

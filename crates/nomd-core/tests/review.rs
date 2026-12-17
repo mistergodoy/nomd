@@ -26,6 +26,27 @@ fn nothing() -> Kept {
     Kept::Nothing("nothing to keep in a test".into())
 }
 
+/// The changes recorded to `field` of item `id`, oldest first: `old ->
+/// new` (NULL for none), with the session and the agent that made each.
+fn changes(s: &Store, id: i64, field: &str) -> Vec<(String, Option<i64>, Option<String>)> {
+    let mut stmt = s
+        .connection()
+        .prepare(
+            "SELECT coalesce(old_value, 'NULL') || ' -> ' || coalesce(new_value, 'NULL'),
+                    session_id, agent
+               FROM events
+              WHERE target_type = 'item' AND target_id = ?1 AND field = ?2
+              ORDER BY id",
+        )
+        .unwrap();
+    stmt.query_map([id.to_string(), field.to_owned()], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+    })
+    .unwrap()
+    .collect::<Result<_, _>>()
+    .unwrap()
+}
+
 fn choices(labels: &[(&str, &str)]) -> Vec<Choice> {
     labels
         .iter()
@@ -150,8 +171,10 @@ fn returned_work_goes_back_with_what_is_missing() {
 /// Work a subagent submitted goes to the to-do list when returned (#625),
 /// though its session is open and the review asked for in_progress: not
 /// to the session's main conversation, which takes work from the list.
-/// The next start without an id (the loop's next subagent) takes it again,
-/// with what the review found missing. Returned with open, the same.
+/// The return is one change, review to open, made by the reviewer, who
+/// lets go of it (no claim, no claimed_at). The next start without an id
+/// (the loop's next subagent) takes it again, with what the review found
+/// missing. Returned with open, the same.
 #[test]
 fn a_subagents_returned_work_goes_to_the_to_do_list() {
     let mut s = store();
@@ -170,17 +193,46 @@ fn a_subagents_returned_work_goes_to_the_to_do_list() {
 
     s.set_agent(None);
     let two = s.start_session(Some("two")).unwrap();
-    s.start_review(Some(a), &session_holder(two)).unwrap();
+    let reviewer = session_holder(two);
+    s.start_review(Some(a), &reviewer).unwrap();
+    assert!(s.get_item(a).unwrap().claimed_at.is_some());
     s.set_status(a, Status::InProgress, Some("no test for empty input"))
         .unwrap();
     let i = s.get_item(a).unwrap();
     assert_eq!(
-        (i.status, i.claimed_by),
-        (Status::Open, None),
+        (i.status, i.claimed_by, i.claimed_at),
+        (Status::Open, None, None),
         "not to session {one}'s main conversation"
     );
     assert_eq!(i.review_note.as_deref(), Some("no test for empty input"));
     assert!(s.todo().unwrap().iter().any(|t| t.id == a));
+    let w = Some("worker".to_owned());
+    assert_eq!(
+        changes(&s, a, "status"),
+        [
+            ("open -> in_progress".to_owned(), Some(one), w.clone()),
+            ("in_progress -> review".to_owned(), Some(one), w.clone()),
+            ("review -> open".to_owned(), Some(two), None),
+        ],
+        "straight to open, never in progress with the main conversation"
+    );
+    assert_eq!(
+        changes(&s, a, "claimed_by"),
+        [
+            (format!("NULL -> {worker}"), Some(one), w.clone()),
+            (format!("{worker} -> NULL"), Some(one), w.clone()),
+            (format!("NULL -> {reviewer}"), Some(two), None),
+            (format!("{reviewer} -> NULL"), Some(two), None),
+        ]
+    );
+    assert_eq!(
+        changes(&s, a, "review_note"),
+        [(
+            "NULL -> no test for empty input".to_owned(),
+            Some(two),
+            None
+        )]
+    );
 
     // The loop's next subagent, in session one, takes it with start.
     s.set_session(Some(one));
@@ -192,18 +244,148 @@ fn a_subagents_returned_work_goes_to_the_to_do_list() {
         (i.status, i.claimed_by.as_deref()),
         (Status::InProgress, Some(next.as_str()))
     );
+    assert!(i.claimed_at.is_some());
     assert_eq!(i.review_note.as_deref(), Some("no test for empty input"));
+    assert_eq!(
+        changes(&s, a, "status").last(),
+        Some(&(
+            "open -> in_progress".to_owned(),
+            Some(one),
+            Some("worker-2".to_owned())
+        ))
+    );
 
     // Submitted again by it and returned with open: the list too.
     s.submit_review(a, Some("lexer done, empty input tested"), Some(&nothing()))
         .unwrap();
     s.set_agent(None);
     s.set_session(Some(two));
-    s.start_review(Some(a), &session_holder(two)).unwrap();
+    s.start_review(Some(a), &reviewer).unwrap();
     s.set_status(a, Status::Open, Some("still no docs"))
         .unwrap();
     let i = s.get_item(a).unwrap();
-    assert_eq!((i.status, i.claimed_by), (Status::Open, None));
+    assert_eq!(
+        (i.status, i.claimed_by, i.claimed_at),
+        (Status::Open, None, None)
+    );
+    assert_eq!(
+        changes(&s, a, "status").last(),
+        Some(&("review -> open".to_owned(), Some(two), None))
+    );
+}
+
+/// Returned work that waits on another item (#625, from review): an open
+/// blocker, or open work under it, leaves it open and out of the to-do
+/// list, a subagent's work as the main conversation's (whose session is
+/// open: it would go back to it otherwise). Start without an id passes it
+/// by, and takes it, with what was missing, once nothing it waits on is
+/// open.
+#[test]
+fn returned_work_that_waits_stays_out_of_the_to_do_list() {
+    let mut s = store();
+    let a = task(&mut s, "Lexer");
+    let b = task(&mut s, "Parser");
+    let one = s.start_session(Some("one")).unwrap();
+    s.set_agent(Some("worker".into()));
+    let worker = s.actor().holder();
+    s.start_item(Some(a), &worker).unwrap();
+    s.submit_review(a, Some("lexer done"), Some(&nothing()))
+        .unwrap();
+    s.set_agent(None);
+    s.start_item(Some(b), &session_holder(one)).unwrap();
+    s.submit_review(b, Some("parser done"), Some(&nothing()))
+        .unwrap();
+
+    // While in review, a gets an open blocker and b open work under it.
+    let grammar = task(&mut s, "Grammar");
+    s.link(grammar, LinkKind::Blocks, a).unwrap();
+    let mut child = NewItem::new(Kind::Task, "Error recovery");
+    child.parent_id = Some(b);
+    let recovery = s.create_item(child).unwrap();
+
+    let two = s.start_session(Some("two")).unwrap();
+    for (id, why) in [
+        (a, format!("it waits on #{grammar}")),
+        (b, format!("open work under it: #{recovery}")),
+    ] {
+        s.start_review(Some(id), &session_holder(two)).unwrap();
+        s.set_status(id, Status::InProgress, Some("no test for empty input"))
+            .unwrap();
+        let i = s.get_item(id).unwrap();
+        assert_eq!(
+            (i.status, i.claimed_by, i.claimed_at),
+            (Status::Open, None, None),
+            "#{id}"
+        );
+        assert_eq!(s.waiting_reason(id).unwrap(), Some(why));
+        assert!(s.todo().unwrap().iter().all(|t| t.id != id), "#{id}");
+        assert_eq!(
+            changes(&s, id, "status").last(),
+            Some(&("review -> open".to_owned(), Some(two), None))
+        );
+    }
+
+    // The loop's next subagent: not a, which cannot start; the blocker
+    // first, then a.
+    s.set_session(Some(one));
+    s.set_agent(Some("worker-2".into()));
+    let next = s.actor().holder();
+    let e = invalid(s.start_item(Some(a), &next));
+    assert!(e.contains("cannot start"), "{e}");
+    assert_eq!(s.start_item(None, &next).unwrap(), grammar);
+    s.finish_item(grammar, Some("grammar written"), Some(&nothing()))
+        .unwrap();
+    assert_eq!(s.waiting_reason(a).unwrap(), None);
+    assert_eq!(s.start_item(None, &next).unwrap(), a);
+    let i = s.get_item(a).unwrap();
+    assert_eq!(
+        (i.status, i.claimed_by.as_deref()),
+        (Status::InProgress, Some(next.as_str()))
+    );
+    assert_eq!(i.review_note.as_deref(), Some("no test for empty input"));
+    assert!(s.todo().unwrap().iter().all(|t| t.id != b), "still waits");
+}
+
+/// A subagent's work discarded in review is closed, not returned (#625,
+/// from review): no claim, no note of what was missing, out of the to-do
+/// list, and start without an id does not take it again.
+#[test]
+fn a_subagents_work_discarded_in_review_is_not_taken_again() {
+    let mut s = store();
+    let a = task(&mut s, "Lexer");
+    let one = s.start_session(Some("one")).unwrap();
+    s.set_agent(Some("worker".into()));
+    let worker = s.actor().holder();
+    s.start_item(None, &worker).unwrap();
+    s.submit_review(a, Some("lexer done"), Some(&nothing()))
+        .unwrap();
+
+    s.set_agent(None);
+    let two = s.start_session(Some("two")).unwrap();
+    let reviewer = session_holder(two);
+    s.start_review(Some(a), &reviewer).unwrap();
+    s.set_status(a, Status::Discarded, None).unwrap();
+    let i = s.get_item(a).unwrap();
+    assert_eq!(
+        (i.status, i.claimed_by, i.claimed_at, i.review_note),
+        (Status::Discarded, None, None, None)
+    );
+    assert!(i.closed_at.is_some());
+    assert!(s.todo().unwrap().iter().all(|t| t.id != a));
+    assert_eq!(
+        changes(&s, a, "status").last(),
+        Some(&("review -> discarded".to_owned(), Some(two), None))
+    );
+    assert_eq!(
+        changes(&s, a, "claimed_by").last(),
+        Some(&(format!("{reviewer} -> NULL"), Some(two), None))
+    );
+
+    s.set_session(Some(one));
+    s.set_agent(Some("worker-2".into()));
+    let next = s.actor().holder();
+    let e = invalid(s.start_item(None, &next));
+    assert!(e.contains("nothing to do"), "{e}");
 }
 
 /// With review required for a kind (meta, by project), done from in

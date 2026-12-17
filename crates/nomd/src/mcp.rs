@@ -650,32 +650,55 @@ pub fn answered_line(id: i64, given: &nomd_core::OwnerAnswer, r: &nomd_core::Ans
     line
 }
 
-/// Where work returned from review went (#553), asked to go `to`;
-/// `by` is the conversation that submitted it.
-pub fn returned_line(id: i64, to: Status, i: &nomd_core::Item, by: Option<&str>) -> String {
-    match (&i.status, &i.claimed_by) {
-        (Status::InProgress, Some(h)) => {
-            format!("#{id} returned from review -> in_progress, claimed by {h}")
-        }
-        _ if to == Status::Open => {
-            format!(
-                "#{id} returned from review -> {}: in the to-do list",
-                i.status
-            )
-        }
+/// What became of item `id`, in review, after a status change to `to`
+/// other than done or awaiting_owner (#553). Returned (in_progress or
+/// open), where it went: back to the conversation that submitted it, or
+/// to open, in the to-do list unless it waits on another item (then not
+/// for start to take until that is done). Discarded, only that: it is not
+/// returned, and nothing takes it again (#625).
+pub fn returned_line(s: &Store, id: i64, to: Status) -> nomd_core::Result<String> {
+    let i = s.get_item(id)?;
+    if !matches!(to, Status::InProgress | Status::Open) {
+        return Ok(format!("#{id} -> {}", i.status));
+    }
+    if let (Status::InProgress, Some(h)) = (&i.status, &i.claimed_by) {
+        return Ok(format!(
+            "#{id} returned from review -> in_progress, claimed by {h}"
+        ));
+    }
+    // Out of the to-do list while it waits: start without an id skips it.
+    if let Some(why) = s.waiting_reason(id)? {
+        return Ok(format!(
+            "#{id} returned from review -> {}: {why}, so it is out of the to-do list until \
+             that is done; start takes it then",
+            i.status
+        ));
+    }
+    if to == Status::Open {
+        return Ok(format!(
+            "#{id} returned from review -> {}: in the to-do list",
+            i.status
+        ));
+    }
+    let by = s.review_submitter(id)?;
+    Ok(match by.as_deref() {
         // A subagent's work goes to the list for start to take (#625).
-        _ if by.is_some_and(|b| b.contains('/')) => format!(
+        Some(b) if b.contains('/') => format!(
             "#{id} returned from review -> {}: in the to-do list, for start to take again \
-             (a subagent submitted it, {})",
-            i.status,
-            by.unwrap_or_default()
-        ),
-        _ => format!(
-            "#{id} returned from review -> {}: in the to-do list (the conversation that \
-             submitted it is over, or it waits on another item)",
+             (a subagent submitted it, {b})",
             i.status
         ),
-    }
+        Some(_) => format!(
+            "#{id} returned from review -> {}: in the to-do list (the conversation that \
+             submitted it is over)",
+            i.status
+        ),
+        None => format!(
+            "#{id} returned from review -> {}: in the to-do list (submitted outside a \
+             conversation)",
+            i.status
+        ),
+    })
 }
 
 /// What closing a piece of work leaves to remember (#236): notes or why
@@ -1339,8 +1362,7 @@ impl Nomd {
                 _ => {
                     s.set_status(p.id, status, reason.as_deref())?;
                     if before.status == Status::Review {
-                        let by = s.review_submitter(p.id)?;
-                        done = returned_line(p.id, status, &s.get_item(p.id)?, by.as_deref());
+                        done = returned_line(s, p.id, status)?;
                     }
                 }
             }

@@ -308,8 +308,8 @@ pub const CLI: &[Entry] = &[
             ),
             ex(
                 r#"nomd status 12 in_progress --reason "no test for empty input""#,
-                "Returns work from review to the conversation that submitted it (a subagent's, to the to-do list), with what is missing.",
-                "Devolve da revisão para a conversa que enviou (a de um subagente, para a lista A Fazer), com o que falta.",
+                "Returns work from review, with what is missing: to the main conversation that submitted it while that one is open; otherwise (a subagent's work, a conversation that is over) to the to-do list, once nothing it waits on is open.",
+                "Devolve da revisão, com o que falta: para a conversa principal que enviou, enquanto ela está aberta; senão (trabalho de subagente, conversa que acabou), para a lista A Fazer, quando nada de que dependa estiver aberto.",
             ),
             ex(
                 r#"nomd status 12 awaiting_owner --reason "Which storage?" --choice "SQLite: one file" --choice "Postgres: a server""#,

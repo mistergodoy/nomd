@@ -1690,3 +1690,69 @@ fn review_and_the_owners_answer_from_the_cli() {
     assert!(ok(d, &db, &["show", "1"]).contains("Reviewed by the owner: read it"));
     assert!(ok(d, &db, &["review", "off"]).contains("review: off"));
 }
+
+/// #625 from the command line, from review: work returned that waits on
+/// another item says so, not that start takes it; returned with nothing
+/// to wait on, it is in the to-do list; discarded in review, only that.
+#[test]
+fn work_leaving_review_from_the_cli_says_where_it_went() {
+    let dir = tempfile::tempdir().unwrap();
+    let (d, db) = (dir.path(), dir.path().join("state.db"));
+    ok(d, &db, &["init"]);
+    ok(d, &db, &["add", "Write the lexer"]); // #1
+    ok(d, &db, &["add", "Write the docs"]); // #2
+    ok(d, &db, &["add", "Write the tests"]); // #3
+    ok(d, &db, &["add", "Pick a grammar"]); // #4
+    ok(d, &db, &["review", "on", "task"]);
+    for id in ["1", "2", "3"] {
+        ok(d, &db, &["start", id]);
+        let submit = [
+            "status",
+            id,
+            "review",
+            "--summary",
+            "written",
+            "--no-notes",
+            "x",
+        ];
+        ok(d, &db, &submit);
+    }
+    ok(d, &db, &["link", "4", "blocks", "1"]);
+    let back = |id: &str| {
+        ok(
+            d,
+            &db,
+            &[
+                "status",
+                id,
+                "in_progress",
+                "--reason",
+                "no test for empty input",
+            ],
+        )
+    };
+    assert_eq!(
+        back("1").trim_end(),
+        "#1 returned from review -> open: it waits on #4, so it is out of the to-do list \
+         until that is done; start takes it then"
+    );
+    let todo = ok(d, &db, &["todo"]);
+    assert!(
+        todo.contains("todo:\n#4 ") && !todo.contains("\n#1 "),
+        "{todo}"
+    );
+    assert!(
+        todo.contains("waiting on another item: #1 (waits on #4)"),
+        "{todo}"
+    );
+    assert_eq!(
+        ok(d, &db, &["status", "2", "discarded"]).trim_end(),
+        "#2 -> discarded"
+    );
+    // Submitted at a terminal, no conversation to go back to.
+    assert_eq!(
+        back("3").trim_end(),
+        "#3 returned from review -> open: in the to-do list (submitted outside a \
+         conversation)"
+    );
+}
