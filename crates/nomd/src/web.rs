@@ -3102,13 +3102,16 @@ fn session_card(s: &Session) -> String {
             );
         }
         (Some(at), Some(by)) => {
+            // To that session's own page, as the card's title does: an
+            // anchor (#s-N) only works where its card is drawn on the same
+            // page, never on /session/N (#404).
             let _ = write!(
                 head,
                 " <span class=\"badge st-done\">{}</span>",
                 tf(
                     "taken over by {} {}",
                     &[
-                        &format!("<a href=\"#s-{by}\">{}</a>", tf("session {}", &[&by])),
+                        &format!("<a href=\"/session/{by}\">{}</a>", tf("session {}", &[&by])),
                         &esc(&render::time(at))
                     ]
                 )
@@ -4189,7 +4192,21 @@ mod tests {
         assert!(pending.contains("Did the second part"));
         assert!(!pending.contains("Did the first part"));
         assert!(taken.contains("Did the first part"));
-        assert!(taken.contains(&format!("taken over by <a href=\"#s-{second}\">")));
+        let link = format!("taken over by <a href=\"/session/{second}\">");
+        assert!(taken.contains(&link));
+        // On the first session's own page too, where the card of the one
+        // that took over is not drawn: a link, not a dead anchor (#404).
+        let own = get(&s, &format!("/session/{first}")).body;
+        assert!(own.contains(&link), "{own}");
+        assert!(!own.contains("href=\"#s-"), "{own}");
+        assert!(
+            get(&s, &format!("/pt/session/{first}"))
+                .body
+                .contains(&format!(
+                    "<a href=\"/pt/session/{second}\">sessão {second}</a>"
+                )),
+            "kept under /pt/"
+        );
         assert!(
             !get(&s, "/").body.contains("Did the first part"),
             "start: pending only"
