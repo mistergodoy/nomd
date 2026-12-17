@@ -657,9 +657,11 @@ pub fn answered_line(id: i64, given: &nomd_core::OwnerAnswer, r: &nomd_core::Ans
 /// on another item: while any task, bug or debt, neither done nor
 /// discarded, blocks it or is under it, as the to-do list reads it. Said
 /// that way, not as the ways the wait ends: the list reads the links,
-/// parents, kinds and statuses as they are now, so an item that both
-/// blocks it and is under it holds it until neither is so, and one made
-/// a decision or note no longer holds it.
+/// parents, kinds and statuses as they are now, all at once, so an item
+/// that both blocks it and is under it still holds it with one of the
+/// two relations left, but only while it is a task, bug or debt, neither
+/// done nor discarded; done, discarded, or made a decision or note, it no
+/// longer holds it, both relations intact.
 /// Only where it went: never that start takes it, which start without an
 /// id does only as the first of the list, within the worktree's focus.
 /// Discarded, only that: it is not returned, and nothing takes it again

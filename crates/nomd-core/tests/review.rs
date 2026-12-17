@@ -376,9 +376,11 @@ fn returned_work_that_waits_stays_out_of_the_to_do_list() {
 /// Returned work waits while the to-do list sees it waiting (#625, from
 /// review): while any task, bug or debt, neither done nor discarded,
 /// blocks it or is under it. An item that both blocks it and is under it
-/// holds it until neither is so, whichever relation ends first; one made
-/// a decision or note no longer holds it, under it or blocking it, though
-/// open; and start without an id takes the work then.
+/// still holds it with one of the two relations left, whichever ends
+/// first; one only under it or only blocking it, made a decision or note,
+/// no longer holds it, though open; and start without an id takes the
+/// work then. One that is both and lets go with both relations intact:
+/// `an_item_both_blocking_and_under_returned_work_lets_go_relations_intact`.
 #[test]
 fn returned_work_waits_while_the_list_sees_it_waiting() {
     let mut s = store();
@@ -474,6 +476,108 @@ fn returned_work_waits_while_the_list_sees_it_waiting() {
 
     s.set_session(Some(one));
     s.set_agent(Some("worker-2".into()));
+    let next = s.actor().holder();
+    assert_eq!(s.start_item(None, &next).unwrap(), a);
+    assert_eq!(
+        s.get_item(a).unwrap().review_note.as_deref(),
+        Some("no test for empty input")
+    );
+}
+
+/// The wait of returned work does not end only when both relations of an
+/// item that blocks it and is under it end (#625, from review): with both
+/// intact, that item no longer holds it once done, discarded, made a
+/// decision or made a note; until then, it does.
+#[test]
+fn an_item_both_blocking_and_under_returned_work_lets_go_relations_intact() {
+    let mut s = store();
+    let a = task(&mut s, "Lexer");
+    let one = s.start_session(Some("one")).unwrap();
+    s.set_agent(Some("worker".into()));
+    let worker = s.actor().holder();
+    s.start_item(Some(a), &worker).unwrap();
+    s.submit_review(a, Some("lexer done"), Some(&nothing()))
+        .unwrap();
+    s.set_agent(None);
+
+    // While in review: four items, each both under a and blocking it.
+    let mut both = Vec::new();
+    for title in ["Grammar", "Tokens", "Spec", "Error messages"] {
+        let mut child = NewItem::new(Kind::Task, title);
+        child.parent_id = Some(a);
+        let id = s.create_item(child).unwrap();
+        s.link(id, LinkKind::Blocks, a).unwrap();
+        both.push(id);
+    }
+    let [grammar, tokens, spec, messages] = both[..] else {
+        unreachable!()
+    };
+    let two = s.start_session(Some("two")).unwrap();
+    s.start_review(Some(a), &session_holder(two)).unwrap();
+    s.set_status(a, Status::InProgress, Some("no test for empty input"))
+        .unwrap();
+    let in_list = |s: &Store| s.todo().unwrap().iter().any(|t| t.id == a);
+    let why = |s: &Store| s.waiting_reason(a).unwrap();
+    let waits_on = |ids: &[i64]| {
+        let ids: Vec<String> = ids.iter().map(|n| format!("#{n}")).collect();
+        let ids = ids.join(", ");
+        Some(format!("it waits on {ids}; open work under it: {ids}"))
+    };
+    assert_eq!(why(&s), waits_on(&[grammar, tokens, spec, messages]));
+    assert!(!in_list(&s));
+
+    // grammar done, still under a and blocking it: no longer holds it.
+    s.set_session(Some(one));
+    s.set_agent(Some("worker-2".into()));
+    let next = s.actor().holder();
+    s.start_item(Some(grammar), &next).unwrap();
+    s.finish_item(grammar, Some("grammar written"), Some(&nothing()))
+        .unwrap();
+    s.set_agent(None);
+    assert_eq!(why(&s), waits_on(&[tokens, spec, messages]));
+    // tokens discarded, both relations intact: no longer either.
+    s.set_status(tokens, Status::Discarded, None).unwrap();
+    assert_eq!(why(&s), waits_on(&[spec, messages]));
+    assert!(!in_list(&s));
+    // spec made a decision and messages a note, both open, both still
+    // under a and blocking it: neither holds it.
+    let kind = |k: Kind| ItemPatch {
+        kind: Some(k),
+        ..Default::default()
+    };
+    s.update_item(spec, kind(Kind::Decision)).unwrap();
+    assert_eq!(why(&s), waits_on(&[messages]));
+    assert!(!in_list(&s));
+    s.update_item(messages, kind(Kind::Note)).unwrap();
+    assert_eq!(why(&s), None);
+    assert!(in_list(&s));
+
+    // Every relation is still there: none was ended to free a.
+    let blocks = |id: i64| -> i64 {
+        s.connection()
+            .query_row(
+                "SELECT count(*) FROM links WHERE src_id = ?1 AND dst_id = ?2 AND kind = 'blocks'",
+                [id, a],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    for (id, status) in [
+        (grammar, Status::Done),
+        (tokens, Status::Discarded),
+        (spec, Status::Open),
+        (messages, Status::Open),
+    ] {
+        let i = s.get_item(id).unwrap();
+        assert_eq!(
+            (i.status, i.parent_id, blocks(id)),
+            (status, Some(a), 1),
+            "#{id}"
+        );
+    }
+
+    // The loop's next subagent takes a again, with what was missing.
+    s.set_agent(Some("worker-3".into()));
     let next = s.actor().holder();
     assert_eq!(s.start_item(None, &next).unwrap(), a);
     assert_eq!(

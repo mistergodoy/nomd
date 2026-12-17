@@ -2661,8 +2661,11 @@ fn a_subagents_work_returned_from_review_goes_to_the_to_do_list() {
 /// debt, neither done nor discarded, blocks it or is under it, never that
 /// start takes it, a subagent's work as the main conversation's; start
 /// without an id passes it by, and still does once only one of its
-/// blockers is done. The list reads the links and parents now: a blocker
-/// unlinked, or work moved from under it, no longer holds it, though open.
+/// blockers is done. The list reads the links and parents now: here no
+/// item both blocks it and is under it, so a blocker unlinked, or work
+/// moved from under it, no longer holds it, though open (one that is
+/// both, unlinked, still holds it while under it:
+/// `returned_work_waits_while_the_list_sees_it_waiting`).
 /// Work discarded in review says only that it is discarded, and nothing
 /// takes it again.
 #[test]
@@ -2794,8 +2797,8 @@ fn returned_work_that_waits_and_discarded_work_say_where_they_went() {
     s.unlink(tokens, nomd_core::LinkKind::Blocks, 1).unwrap();
     assert_eq!(s.waiting_reason(1).unwrap(), None);
     assert!(in_list(&s, 1));
-    // #2: one piece of work moved from under it, the other done, and it
-    // still waits on #6, open; #6 discarded, nothing is left.
+    // #2: one piece of work moved from under it, the other discarded, and
+    // it still waits on the tokens, open; those discarded, nothing is left.
     s.update_item(
         child,
         nomd_core::ItemPatch {

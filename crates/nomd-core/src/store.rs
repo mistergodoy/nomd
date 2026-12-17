@@ -814,9 +814,11 @@ impl Store {
     /// on. Open, it is in the to-do list, or out of it while it waits:
     /// while any task, bug or debt, neither done nor discarded, blocks it
     /// or is under it ([`Store::waiting_reason`]). The list reads the
-    /// links, parents, kinds and statuses as they are now: an item that
-    /// both blocks it and is under it holds it until neither is so, and
-    /// one made a decision or note no longer holds it.
+    /// links, parents, kinds and statuses as they are now, all at once: an
+    /// item that both blocks it and is under it still holds it with one of
+    /// the two relations left, but only while it is a task, bug or debt,
+    /// neither done nor discarded; done, discarded, or made a decision or
+    /// note, it no longer holds it, both relations intact.
     pub fn set_status(&mut self, id: i64, status: Status, reason: Option<&str>) -> Result<()> {
         let cur = get_item(&self.conn, id)?;
         if status == Status::Done && cur.kind.is_work() {
