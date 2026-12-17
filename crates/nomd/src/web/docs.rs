@@ -12,8 +12,8 @@
 //! open, the whole text, the usage line, the examples and a table of
 //! arguments (help, default, accepted values, required, repeatable). `/docs?open=1` renders
 //! them all open, to read through or search with the browser. A command
-//! group (`rule`, `topic`, `branch`) lists its subcommands, which follow as
-//! entries of their own. Hidden commands (the hook entry points) are left
+//! group (`rule`, `topic`, `branch`, `md`) lists its subcommands, with the
+//! same summaries as theirs, and they follow as entries of their own. Hidden commands (the hook entry points) are left
 //! out, and so is the global `--db`, said once at the top.
 
 use std::fmt::Write as _;
@@ -171,12 +171,15 @@ fn cli_entry(path: &[String], cmd: &clap::Command, open: bool) -> String {
             let mut p = path.to_vec();
             p.push(sub.get_name().to_owned());
             let about = sub.get_about().map(|a| a.to_string()).unwrap_or_default();
+            // The same summary as the subcommand's own entry, in the page's
+            // language (#407).
+            let summary = paragraphs(&about).into_iter().next().unwrap_or_default();
             let _ = write!(
                 s,
                 "<li><a href=\"#{}\"><code>nomd {}</code></a> {}</li>",
                 esc(&anchor("cli", &p)),
                 esc(&p.join(" ")),
-                paragraphs(&about).into_iter().next().unwrap_or_default()
+                summary_in_lang(usage::cli(&p.join(" ")), &summary)
             );
         }
         s.push_str("</ul></details>");
@@ -574,6 +577,16 @@ mod tests {
         assert!(pt.contains("<code>nomd link</code> <span class=\"sum\">Liga dois itens</span>"));
         assert!(pt.contains("<dd>O 5 sai da lista A Fazer até o 3 terminar.</dd>"));
         assert!(pt.contains("<span class=\"sum\">Move um item para open"));
+        // A group's list of subcommands has the same summaries as their
+        // own entries (#407).
+        let listed = "<a href=\"#cli-branch-ls\"><code>nomd branch ls</code></a> ";
+        assert!(en.contains(&format!(
+            "{listed}Branches known to the database and what the repository says</li>"
+        )));
+        assert!(pt.contains(&format!(
+            "{listed}As branches que o banco conhece e o que o repositório diz delas</li>"
+        )));
+        assert!(!pt.contains("Branches known to the database"));
         assert!(
             pt.contains("Words are matched by stem"),
             "details stay in English"
