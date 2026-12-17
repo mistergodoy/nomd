@@ -174,3 +174,68 @@ fn attached_images_show_on_the_item_page() {
     assert!(get(port, "/files/..%2Fstate.db").starts_with("HTTP/1.1 404"));
     assert!(get(port, "/files/0000000000000000-other.png").starts_with("HTTP/1.1 404"));
 }
+
+/// Past 16 KiB the request is refused (#401): headers with 431 wherever
+/// the `Host` is, a form with 413; and the refusal arrives whole however
+/// much more the client sends (the rest is read and thrown away, not left
+/// to reset the connection).
+#[test]
+fn requests_past_16_kib_are_refused_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    nomd(d, &db, &["init"]);
+    let (_server, port) = serve(d, &db);
+    let host = format!("Host: 127.0.0.1:{port}\r\n");
+    let refused = |out: &str| {
+        assert!(
+            out.starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\n"),
+            "{out}"
+        );
+        assert!(out.ends_with("a cookie is sent to every port)\n"), "{out}");
+    };
+    for n in [17_000, 40_000, 200_000] {
+        let a = "a".repeat(n);
+        refused(&request(
+            port,
+            &format!("GET /todo HTTP/1.1\r\n{host}Cookie: {a}\r\n\r\n"),
+        ));
+        refused(&request(
+            port,
+            &format!("GET /todo HTTP/1.1\r\nCookie: {a}\r\n{host}\r\n"),
+        ));
+    }
+    refused(&request(
+        port,
+        &format!("GET /{} HTTP/1.1\r\n{host}\r\n", "a".repeat(20_000)),
+    ));
+    // Up to the limit, served.
+    let ok = format!("GET /todo HTTP/1.1\r\n{host}Cookie: \r\n\r\n");
+    let a = "a".repeat(16 * 1024 - ok.len());
+    let full = request(
+        port,
+        &format!("GET /todo HTTP/1.1\r\n{host}Cookie: {a}\r\n\r\n"),
+    );
+    assert!(full.starts_with("HTTP/1.1 200 OK\r\n"), "{full}");
+
+    let form = request(
+        port,
+        &format!(
+            "POST /owner HTTP/1.1\r\n{host}Content-Type: application/x-www-form-urlencoded\r\n\
+             Content-Length: 20000\r\n\r\n{}",
+            "a".repeat(20_000)
+        ),
+    );
+    assert!(
+        form.starts_with("HTTP/1.1 413 Content Too Large\r\n"),
+        "{form}"
+    );
+    // The headers' end not sent before the client stops: 400.
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.write_all(format!("GET /todo HTTP/1.1\r\n{host}").as_bytes())
+        .unwrap();
+    s.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut cut = String::new();
+    s.read_to_string(&mut cut).unwrap();
+    assert!(cut.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{cut}");
+}

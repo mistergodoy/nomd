@@ -55,21 +55,25 @@
 //! The HTTP side is the standard library only: GET and HEAD, and POST on
 //! `/owner` alone; one thread per connection (browsers open idle
 //! connections ahead, and one must not hold up the others), bound to
-//! 127.0.0.1, requests up to 16 KiB and 10 s. Pages are HTML built here,
-//! with no JavaScript; filters are GET forms, so every view is a URL. Only
-//! `Host` `127.0.0.1:<port>` or `localhost:<port>` is served (DNS
-//! rebinding); all database text is escaped; responses carry a script-less
-//! `Content-Security-Policy` (images from this server only, forms to it
-//! only), `frame-ancestors 'none'`, `nosniff`, `no-referrer` and
-//! `no-store`.
+//! 127.0.0.1. A request (line, headers and a form's body) is up to 16 KiB:
+//! longer headers are refused with 431, a longer form with 413, and what
+//! the client still sends is read and thrown away for a moment, so the
+//! refusal is not cut short by a reset. It all has to arrive within 10 s
+//! of the connection, however it is spread out (#401). Pages are HTML
+//! built here, with no JavaScript; filters are GET forms, so every view is
+//! a URL. Only `Host` `127.0.0.1:<port>` or `localhost:<port>` is served
+//! (DNS rebinding); all database text is escaped; responses carry a
+//! script-less `Content-Security-Policy` (images from this server only,
+//! forms to it only), `frame-ancestors 'none'`, `nosniff`, `no-referrer`
+//! and `no-store`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::io::{BufRead, BufReader, Read, Take, Write};
+use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use nomd_core::context::GUIDE;
@@ -91,9 +95,17 @@ use i18n::{Lang, t, tf};
 
 pub const DEFAULT_PORT: u16 = 7700;
 
-/// Request line and headers; anything longer is refused.
+/// Request line, headers and a form's body; anything longer is refused
+/// (431 for the headers, 413 for the body).
 const MAX_REQUEST: u64 = 16 * 1024;
+/// The whole request, from the connection on: each read waits only for
+/// what is left of it, so a byte every few seconds does not stretch it
+/// (#401).
 const TIMEOUT: Duration = Duration::from_secs(10);
+/// After a refusal, how long and how much of the rest of the request is
+/// read and thrown away (see [`linger`]).
+const LINGER: Duration = Duration::from_secs(2);
+const LINGER_MAX: u64 = 1024 * 1024;
 /// Sessions shown on the handoff page unless `limit` says otherwise.
 const HANDOFF_LIMIT: usize = 30;
 /// Longer event values fold into a `<details>`.
@@ -157,22 +169,83 @@ fn handle(
     stream: &TcpStream,
     port: u16,
 ) -> std::io::Result<()> {
-    stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
-    let mut reader = BufReader::new(Read::take(stream, MAX_REQUEST));
+    let until = Instant::now() + TIMEOUT;
+    let mut reader = BufReader::new(Read::take(Until { stream, until }, MAX_REQUEST));
+    let (request_line, h) = match read_head(&mut reader)? {
+        Received::Whole(head) => head,
+        Received::Nothing => return Ok(()), // opened and closed without a request
+        Received::Cut => return write_page(stream, &Page::plain(400, CUT), false),
+        Received::TooLarge => return refuse(stream, Page::plain(431, HEADERS_TOO_LARGE)),
+    };
+    let lock = || store.lock().unwrap_or_else(|p| p.into_inner());
+    let (page, head) = if request_line.starts_with("POST ") {
+        let body = match read_body(&mut reader, h.content_length.unwrap_or(0))? {
+            Received::Whole(body) => body,
+            Received::Nothing | Received::Cut => {
+                return write_page(stream, &Page::plain(400, CUT), false);
+            }
+            Received::TooLarge => return refuse(stream, Page::plain(413, BODY_TOO_LARGE)),
+        };
+        let body = String::from_utf8_lossy(&body);
+        let page = post(&request_line, &h, &body, port, lock, || answers.open());
+        (page, false)
+    } else {
+        answer(&request_line, h.host.as_deref(), port, lock)
+    };
+    write_page(stream, &page, head)
+}
+
+const CUT: &str = "the request ended before it was whole";
+const HEADERS_TOO_LARGE: &str = "the request's headers pass 16 KiB (cookies set by other servers \
+                                 on localhost count: a cookie is sent to every port)";
+const BODY_TOO_LARGE: &str = "the form passes 16 KiB, with the request's headers";
+
+/// What came of reading a request, or the body of one.
+#[derive(Debug)]
+enum Received<T> {
+    Whole(T),
+    /// Closed without a byte: a connection opened ahead and not used.
+    Nothing,
+    /// The client stopped sending before the end: the blank line after the
+    /// headers, or the `Content-Length` bytes of the body.
+    Cut,
+    /// Past [`MAX_REQUEST`] before the end, the rest of it unread.
+    TooLarge,
+}
+
+/// The request line and the headers, up to the blank line after them, out
+/// of what is left of [`MAX_REQUEST`] in `reader`. Running out of it is
+/// [`Received::TooLarge`], not the end of the headers (#401).
+fn read_head<R: Read>(
+    reader: &mut BufReader<Take<R>>,
+) -> std::io::Result<Received<(String, Headers)>> {
+    // A line with no line break: the reader came to its end.
+    let ended = |reader: &BufReader<Take<R>>| {
+        if reader.get_ref().limit() == 0 {
+            Received::TooLarge
+        } else {
+            Received::Cut
+        }
+    };
     let mut request_line = String::new();
-    if reader.read_line(&mut request_line)? == 0 {
-        return Ok(()); // opened and closed without a request
+    reader.read_line(&mut request_line)?;
+    if request_line.is_empty() {
+        return Ok(Received::Nothing);
+    }
+    if !request_line.ends_with('\n') {
+        return Ok(ended(reader));
     }
     let mut h = Headers::default();
     loop {
         let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
-            break;
+        reader.read_line(&mut line)?;
+        if !line.ends_with('\n') {
+            return Ok(ended(reader));
         }
         let line = line.trim_end();
         if line.is_empty() {
-            break;
+            return Ok(Received::Whole((request_line, h)));
         }
         if let Some((name, value)) = line.split_once(':') {
             let value = Some(value.trim().to_owned());
@@ -186,19 +259,82 @@ fn handle(
             }
         }
     }
-    let lock = || store.lock().unwrap_or_else(|p| p.into_inner());
-    let (page, head) = if request_line.starts_with("POST ") {
-        // The form's body, within what is left of the request's bytes.
-        let mut body = Vec::new();
-        let n = h.content_length.unwrap_or(0).min(MAX_REQUEST);
-        Read::take(&mut reader, n).read_to_end(&mut body)?;
-        let body = String::from_utf8_lossy(&body);
-        let page = post(&request_line, &h, &body, port, lock, || answers.open());
-        (page, false)
+}
+
+/// A form's body of `len` bytes, out of what is left of [`MAX_REQUEST`]
+/// after the headers: more than that is [`Received::TooLarge`] before a
+/// byte of it is read.
+fn read_body<R: Read>(
+    reader: &mut BufReader<Take<R>>,
+    len: u64,
+) -> std::io::Result<Received<Vec<u8>>> {
+    // What the buffer holds was already counted against the limit.
+    let left = reader.get_ref().limit() + reader.buffer().len() as u64;
+    if len > left {
+        return Ok(Received::TooLarge);
+    }
+    let mut body = Vec::new();
+    reader.by_ref().take(len).read_to_end(&mut body)?;
+    Ok(if (body.len() as u64) < len {
+        Received::Cut
     } else {
-        answer(&request_line, h.host.as_deref(), port, lock)
+        Received::Whole(body)
+    })
+}
+
+/// A stream read up to a moment: each read waits only for the time left,
+/// so the deadline holds for the whole request and not for each read
+/// (#401). Past it, a read fails with `TimedOut`.
+struct Until<'a> {
+    stream: &'a TcpStream,
+    until: Instant,
+}
+
+impl Read for Until<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            let left = self.until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the request came too slowly",
+                ));
+            }
+            self.stream.set_read_timeout(Some(left))?;
+            match self.stream.read(buf) {
+                // The OS's timeout (`TimedOut` on Windows, `WouldBlock`
+                // elsewhere), maybe a tick early: the deadline decides.
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) => {}
+                read => return read,
+            }
+        }
+    }
+}
+
+/// Refuses a request whose rest is still coming: the answer, then
+/// [`linger`].
+fn refuse(stream: &TcpStream, page: Page) -> std::io::Result<()> {
+    write_page(stream, &page, false)?;
+    linger(stream);
+    Ok(())
+}
+
+/// After an answer to a request not read to its end: nothing more is sent
+/// (the client sees the answer end), and what it still sends is read and
+/// thrown away, for [`LINGER`] or [`LINGER_MAX`] bytes at most. A socket
+/// closed with bytes unread is reset, and the reset can throw away the
+/// answer before the client reads it (#401).
+fn linger(stream: &TcpStream) {
+    let _ = stream.shutdown(Shutdown::Write);
+    let rest = Until {
+        stream,
+        until: Instant::now() + LINGER,
     };
-    write_page(stream, &page, head)
+    let _ = std::io::copy(&mut rest.take(LINGER_MAX), &mut std::io::sink());
 }
 
 /// The page for one request; `head`: send headers only.
@@ -382,6 +518,8 @@ fn write_page(mut out: &TcpStream, page: &Page, head: bool) -> std::io::Result<(
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        413 => "Content Too Large",
+        431 => "Request Header Fields Too Large",
         _ => "Internal Server Error",
     };
     let allow = if page.status == 405 {
@@ -4578,6 +4716,107 @@ mod tests {
         assert_eq!(text("see #12."), "see <a href=\"/item/12\">#12</a>.");
         assert_eq!(text("it's a#1 #x"), "it&#39;s a#1 #x");
         assert_eq!(text("<b>"), "&lt;b&gt;");
+    }
+
+    /// The request is read up to `MAX_REQUEST` (#401): headers past it are
+    /// refused, not taken as ended, wherever the `Host` is; a form's body
+    /// counts too.
+    #[test]
+    fn requests_past_the_limit_are_refused() {
+        let max = MAX_REQUEST as usize;
+        let head = |raw: &str| {
+            let mut r = BufReader::new(Read::take(raw.as_bytes(), MAX_REQUEST));
+            read_head(&mut r).unwrap()
+        };
+        let host = "Host: 127.0.0.1:7700\r\n";
+        let ok = format!("GET /todo HTTP/1.1\r\n{host}\r\n");
+        let Received::Whole((line, h)) = head(&ok) else {
+            panic!("{ok}")
+        };
+        assert_eq!(line, "GET /todo HTTP/1.1\r\n");
+        assert_eq!(h.host.as_deref(), Some("127.0.0.1:7700"));
+        // Exactly the limit, the blank line its last bytes; one byte more.
+        let cookie = |n: usize| {
+            format!(
+                "GET /todo HTTP/1.1\r\n{host}Cookie: {}\r\n\r\n",
+                "a".repeat(n)
+            )
+        };
+        let pad = max - ok.len() - "Cookie: \r\n".len();
+        assert_eq!(cookie(pad).len(), max);
+        assert!(matches!(head(&cookie(pad)), Received::Whole(_)));
+        assert!(matches!(head(&cookie(pad + 1)), Received::TooLarge));
+        // Before, the `Host` past the limit made it a 403, and a long
+        // request line too.
+        let before = format!(
+            "GET /todo HTTP/1.1\r\nCookie: {}\r\n{host}\r\n",
+            "a".repeat(17_000)
+        );
+        assert!(matches!(head(&before), Received::TooLarge));
+        let long_line = format!("GET /{} HTTP/1.1\r\n{host}\r\n", "a".repeat(20_000));
+        assert!(matches!(head(&long_line), Received::TooLarge));
+        // Closed early: without a byte, or before the blank line.
+        assert!(matches!(head(""), Received::Nothing));
+        let unended = format!("GET / HTTP/1.1\r\n{host}");
+        assert!(matches!(head(&unended), Received::Cut));
+        assert!(matches!(head("GET / HTTP/1.1"), Received::Cut));
+
+        // A form's body: within what the headers left, whole or cut.
+        let form = |raw: &str, len: u64| {
+            let mut r = BufReader::new(Read::take(raw.as_bytes(), MAX_REQUEST));
+            let Received::Whole(_) = read_head(&mut r).unwrap() else {
+                panic!("{raw}")
+            };
+            read_body(&mut r, len).unwrap()
+        };
+        let post = format!("POST /owner HTTP/1.1\r\n{host}\r\nid=1&choice=a");
+        assert!(matches!(form(&post, 13), Received::Whole(b) if b == b"id=1&choice=a"));
+        assert!(matches!(form(&post, 20), Received::Cut));
+        let left = (max - (post.len() - 13)) as u64;
+        let big = format!("{post}{}", "a".repeat(max));
+        assert!(matches!(form(&big, left), Received::Whole(b) if b.len() as u64 == left));
+        assert!(matches!(form(&big, left + 1), Received::TooLarge));
+    }
+
+    /// The time is for the whole request (#401): a client that sends a byte
+    /// every 100 ms, each read well within what it waits, is cut off when
+    /// the request's time is up (before, each read got the whole time
+    /// again, and it held on for as long as it kept sending).
+    #[test]
+    fn a_slow_request_runs_out_of_time() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.write_all(b"GET / HTTP/1.1\r\nCookie: ").unwrap();
+            // Until the server closes, or for 5 s.
+            for _ in 0..50 {
+                std::thread::sleep(Duration::from_millis(100));
+                if c.write_all(b"a").is_err() {
+                    break;
+                }
+            }
+        });
+        let (stream, _) = listener.accept().unwrap();
+        let start = Instant::now();
+        let until = start + Duration::from_millis(800);
+        let mut r = BufReader::new(Read::take(
+            Until {
+                stream: &stream,
+                until,
+            },
+            MAX_REQUEST,
+        ));
+        let err = read_head(&mut r).unwrap_err();
+        let took = start.elapsed();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+        assert!(
+            took >= Duration::from_millis(800) && took < Duration::from_secs(4),
+            "{took:?}"
+        );
+        drop(r);
+        drop(stream);
+        client.join().unwrap();
     }
 
     #[test]
