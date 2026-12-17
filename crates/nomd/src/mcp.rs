@@ -46,7 +46,8 @@
 //! rest of the branch's work; `todo` goes by that worktree's focus. An
 //! archived markdown file goes back into the worktree it was archived
 //! from, whichever asks (#421), and into the call's only when that one is
-//! gone. Without the record, the
+//! gone or the file was archived before nomd kept the worktree (schema
+//! v28). Without the record, the
 //! worktree the session's hooks last read HEAD in (`commit_worktree`,
 //! #261), which lags a move made during the turn; without either, the
 //! server's folder. The branch is read again at each write, since it can

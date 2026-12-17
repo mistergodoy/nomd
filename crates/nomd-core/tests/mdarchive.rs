@@ -1579,9 +1579,11 @@ fn repo_with_rules(root: &Path) {
 /// a file's path is relative to the worktree it was archived from. Asked
 /// back from another worktree it goes into that one, untracked or tracked
 /// (the other worktree's own copy of a tracked file is no reason to
-/// refuse), and the answer says where. From the worktree it came from,
-/// however its root is written, the path alone. A row from before v28,
-/// with no worktree, goes into the one asking, as before.
+/// refuse), and the answer says where; asked again, from there too, it is
+/// refused and nothing is written. From the worktree it came from,
+/// however its root is written (on Windows, `\\?\` and another case too),
+/// the path alone. A row from before v28, with no worktree, goes into the
+/// one asking, as before.
 #[test]
 fn a_file_goes_back_into_the_worktree_it_was_archived_from() {
     let dir = tempfile::tempdir().unwrap();
@@ -1589,6 +1591,7 @@ fn a_file_goes_back_into_the_worktree_it_was_archived_from() {
     repo_with_rules(&main);
     write(&main, "docs/notas.md", "# Notas\n\n- Uma nota.\n");
     write(&main, "here.md", "# Here\n");
+    write(&main, "case.md", "# Case\n");
     write(&main, "again.md", "# Again\n");
     write(&main, "old.md", "# Old\n");
     let feat = dir.path().join("feat");
@@ -1607,7 +1610,7 @@ fn a_file_goes_back_into_the_worktree_it_was_archived_from() {
     let archive = main.join(".git").join("nomd").join("archive");
     let found = mdarchive::scan(&s, &main, &[]).unwrap();
     let rows = mdarchive::archive(&mut s, &main, &archive, &found).unwrap();
-    assert_eq!(rows.len(), 5, "{rows:?}");
+    assert_eq!(rows.len(), 6, "{rows:?}");
     assert!(
         rows.iter()
             .all(|r| r.worktree.as_deref() == Some(main.to_str().unwrap())),
@@ -1631,6 +1634,18 @@ fn a_file_goes_back_into_the_worktree_it_was_archived_from() {
     assert!(main.join("docs/notas.md").is_file());
     assert!(!feat.join("docs").exists());
     assert_eq!(s.md_file(id("docs/notas.md")).unwrap().status, "restored");
+    // Asked again from feat: refused, and nothing written in either.
+    std::fs::write(main.join("docs/notas.md"), "# Notas, edited\n").unwrap();
+    let err = s
+        .md_restore(&feat, &archive, id("docs/notas.md"), None)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("was already put back"), "{err}");
+    assert!(!feat.join("docs").exists());
+    assert_eq!(
+        std::fs::read_to_string(main.join("docs/notas.md")).unwrap(),
+        "# Notas, edited\n"
+    );
     // Tracked: feat has its copy, the repository gets its own back.
     let said = s
         .md_restore(&feat, &archive, id("CLAUDE.md"), Some("for people"))
@@ -1659,6 +1674,17 @@ fn a_file_goes_back_into_the_worktree_it_was_archived_from() {
         .unwrap();
     assert_eq!(said, "here.md");
     assert!(main.join("here.md").is_file());
+    // On Windows, verbatim (`\\?\`) and in capitals: the same folder.
+    #[cfg(windows)]
+    {
+        let odd = std::path::PathBuf::from(format!(
+            r"\\?\{}",
+            main.display().to_string().to_uppercase()
+        ));
+        let said = s.md_restore(&odd, &archive, id("case.md"), None).unwrap();
+        assert_eq!(said, "case.md");
+        assert!(main.join("case.md").is_file());
+    }
 
     // Archived before v28: nothing says where from.
     s.connection()
@@ -1677,7 +1703,9 @@ fn a_file_goes_back_into_the_worktree_it_was_archived_from() {
 /// the one asking, and the answer says the other is gone: moved (`git
 /// worktree move`, and the one asking is most likely where it went), or a
 /// folder made again where it was, inside another worktree, which is no
-/// worktree of its own.
+/// worktree of its own, even with a `.git` file that gives it the
+/// repository's git common dir and itself as toplevel: gone is what `git
+/// worktree list` says in the one asking.
 #[test]
 fn a_file_from_a_worktree_that_is_gone_goes_into_the_one_asking() {
     let dir = tempfile::tempdir().unwrap();
@@ -1697,6 +1725,7 @@ fn a_file_from_a_worktree_that_is_gone_goes_into_the_one_asking() {
     );
     write(&feat, "a.md", "# A\n");
     write(&feat, "b.md", "# B\n");
+    write(&feat, "c.md", "# C\n");
     let mut s = Store::open_in_memory(Actor::default()).unwrap();
     let archive = main.join(".git").join("nomd").join("archive");
     let found = mdarchive::scan(&s, &feat, &["CLAUDE.md".to_owned()]).unwrap();
@@ -1733,6 +1762,26 @@ fn a_file_from_a_worktree_that_is_gone_goes_into_the_one_asking() {
     );
     assert!(main.join("b.md").is_file());
     assert!(!feat.join("b.md").exists());
+
+    // The same folder made a worktree in all but git's list: a `.git` file
+    // pointing at the repository. Read in it, git gives the repository's
+    // common dir and the folder as toplevel, as in a worktree.
+    std::fs::write(
+        feat.join(".git"),
+        format!("gitdir: {}\n", main.join(".git").display()),
+    )
+    .unwrap();
+    let g = nomd_core::git::info(&feat).expect("git reads the folder as a worktree");
+    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap();
+    assert_eq!(canonical(&g.toplevel), canonical(&feat));
+    assert_eq!(canonical(&g.common_dir), canonical(&main.join(".git")));
+    let said = s.md_restore(&main, &archive, id("c.md"), None).unwrap();
+    assert!(
+        said.starts_with("c.md in ") && said.ends_with("is gone)"),
+        "{said}"
+    );
+    assert!(main.join("c.md").is_file());
+    assert!(!feat.join("c.md").exists());
 }
 
 /// #421, outside git (`.nomd/`): a file's path is relative to the folder
@@ -1740,6 +1789,10 @@ fn a_file_from_a_worktree_that_is_gone_goes_into_the_one_asking() {
 #[test]
 fn outside_git_a_file_goes_back_into_the_folder_it_was_archived_from() {
     let dir = tempfile::tempdir().unwrap();
+    if nomd_core::git::ls_files(dir.path()).is_some() {
+        eprintln!("skipped: the temporary folder is inside a git worktree");
+        return;
+    }
     let sub = dir.path().join("sub");
     write(&sub, "notes.md", "# Notes\n");
     let mut s = Store::open_in_memory(Actor::default()).unwrap();
@@ -1755,4 +1808,266 @@ fn outside_git_a_file_goes_back_into_the_folder_it_was_archived_from() {
     );
     assert!(sub.join("notes.md").is_file());
     assert!(!dir.path().join("notes.md").exists());
+}
+
+/// A link at `link` to the folder `target`: a symbolic link, or on Windows
+/// a junction, which needs no privilege (`mklink /J`). Rust reads both as
+/// links (`is_symlink`).
+fn folder_link(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        let out = Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "mklink /J: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert!(is_link(link), "{} is a link", link.display());
+}
+
+/// #421, from its review: a folder on the path of a file put back made a
+/// link (symbolic, or a junction) would take the copy where it points, out
+/// of the worktree. Refused, asked from another worktree or from the one
+/// it came from, at any depth, with nothing written where the link points
+/// and the row as it was; with the folder real again, it goes back.
+#[test]
+fn a_file_never_goes_back_through_a_folder_made_a_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("repo");
+    repo_with_rules(&main);
+    write(&main, "docs/notas.md", "# Notas\n");
+    write(&main, "docs/sub/fundo.md", "# Fundo\n");
+    let feat = dir.path().join("feat");
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat",
+            feat.to_str().unwrap(),
+        ],
+    );
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let archive = main.join(".git").join("nomd").join("archive");
+    let found = mdarchive::scan(&s, &main, &["CLAUDE.md".to_owned()]).unwrap();
+    let rows = mdarchive::archive(&mut s, &main, &archive, &found).unwrap();
+    let id = |p: &str| rows.iter().find(|r| r.path == p).unwrap().id;
+    let outside = tempfile::tempdir().unwrap();
+
+    // docs made a link out of the worktree.
+    let _ = std::fs::remove_dir_all(main.join("docs"));
+    folder_link(outside.path(), &main.join("docs"));
+    for asking in [&feat, &main] {
+        let err = s
+            .md_restore(asking, &archive, id("docs/notas.md"), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("cannot put docs/notas.md back")
+                && err.contains("docs is a link")
+                && err.contains("still archived"),
+            "{err}"
+        );
+    }
+    assert!(!outside.path().join("notas.md").exists());
+    assert_eq!(s.md_file(id("docs/notas.md")).unwrap().status, "pending");
+
+    // Deeper: docs a folder, docs/sub a link.
+    std::fs::remove_dir(main.join("docs")).unwrap();
+    std::fs::create_dir(main.join("docs")).unwrap();
+    folder_link(outside.path(), &main.join("docs").join("sub"));
+    let err = s
+        .md_restore(&feat, &archive, id("docs/sub/fundo.md"), None)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("docs/sub is a link"), "{err}");
+    assert!(!outside.path().join("fundo.md").exists());
+    assert_eq!(
+        s.md_file(id("docs/sub/fundo.md")).unwrap().status,
+        "pending"
+    );
+
+    // A file where a folder is.
+    std::fs::remove_dir(main.join("docs").join("sub")).unwrap();
+    std::fs::write(main.join("docs").join("sub"), "a file\n").unwrap();
+    let err = s
+        .md_restore(&feat, &archive, id("docs/sub/fundo.md"), None)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("docs/sub is not a folder"), "{err}");
+
+    // Real folders again (docs/sub made by the put back).
+    std::fs::remove_file(main.join("docs").join("sub")).unwrap();
+    for p in ["docs/notas.md", "docs/sub/fundo.md"] {
+        s.md_restore(&feat, &archive, id(p), None).unwrap();
+        assert!(main.join(p).is_file(), "{p}");
+    }
+    assert!(outside.path().read_dir().unwrap().next().is_none());
+}
+
+/// #421, from its review: git on disk that does not answer is not outside
+/// git, where any folder would do. When `git worktree list` fails in the
+/// worktree asking, whether the one a file came from is still a worktree
+/// cannot be told: the file stays archived, written nowhere. Once git
+/// answers, it goes back there.
+#[test]
+fn when_git_cannot_tell_the_worktree_is_still_there_the_file_stays_archived() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("repo");
+    repo_with_rules(&main);
+    let feat = dir.path().join("feat");
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat",
+            feat.to_str().unwrap(),
+        ],
+    );
+    write(&feat, "d.md", "# D\n");
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let archive = main.join(".git").join("nomd").join("archive");
+    let found = mdarchive::scan(&s, &feat, &["CLAUDE.md".to_owned()]).unwrap();
+    let rows = mdarchive::archive(&mut s, &feat, &archive, &found).unwrap();
+    let d = rows[0].id;
+
+    // A configuration git cannot read: every git command fails.
+    let config = main.join(".git").join("config");
+    let kept = std::fs::read(&config).unwrap();
+    std::fs::write(&config, "[core\n").unwrap();
+    assert!(nomd_core::git::worktree_list(&main).is_none());
+    let err = s
+        .md_restore(&main, &archive, d, None)
+        .unwrap_err()
+        .to_string();
+    std::fs::write(&config, &kept).unwrap();
+    assert!(
+        err.contains("cannot tell whether")
+            && err.contains("git worktree list")
+            && err.contains("still archived"),
+        "{err}"
+    );
+    assert!(!main.join("d.md").exists() && !feat.join("d.md").exists());
+    assert_eq!(s.md_file(d).unwrap().status, "pending");
+
+    let said = s.md_restore(&main, &archive, d, None).unwrap();
+    assert!(said.ends_with("where it was archived from"), "{said}");
+    assert!(feat.join("d.md").is_file());
+    assert!(!main.join("d.md").exists());
+}
+
+/// #421, from its review: two put backs at once. They reach one file now
+/// from any worktree: the same row asked from two, or two rows of one
+/// path. The status is read again under the database's lock and the file
+/// is created new: the one that goes second is refused, and what the first
+/// wrote stays. Here the first holds the lock while the second, already
+/// past its first look at the row, waits for it.
+#[test]
+fn two_put_backs_at_once_never_write_over_each_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("repo");
+    repo_with_rules(&main);
+    let feat = dir.path().join("feat");
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat",
+            feat.to_str().unwrap(),
+        ],
+    );
+    let db = dir.path().join("db").join("state.db");
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    let mut s = Store::open(&db, Actor::default()).unwrap();
+    let archive = s.md_archive_dir().unwrap();
+    let exclude = ["CLAUDE.md".to_owned()];
+    write(&main, "same.md", "# Same\n");
+    write(&main, "notes.md", "# Notes, first\n");
+    let mut rows = Vec::new();
+    for second in [None, Some("# Notes, second\n")] {
+        if let Some(text) = second {
+            write(&main, "notes.md", text);
+        }
+        let found = mdarchive::scan(&s, &main, &exclude).unwrap();
+        rows.extend(mdarchive::archive(&mut s, &main, &archive, &found).unwrap());
+    }
+    let id = |p: &str, sha: &str| {
+        rows.iter()
+            .find(|r| r.path == p && r.sha256.starts_with(sha))
+            .unwrap()
+            .id
+    };
+    let same = id("same.md", "");
+    let first = id(
+        "notes.md",
+        &mdarchive::sha256_hex(b"# Notes, first\n")[..12],
+    );
+    let second = id(
+        "notes.md",
+        &mdarchive::sha256_hex(b"# Notes, second\n")[..12],
+    );
+    drop(s);
+
+    // `row` put back from feat, while another put back holds the lock and
+    // does `other` (the same row, or another of the same path), writing
+    // `text` at `path` in the repository.
+    let race = |row: i64, other: i64, path: &str, text: &str| -> String {
+        let holder = rusqlite::Connection::open(&db).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let mut s = Store::open(&db, Actor::default()).unwrap();
+        let (feat, archive) = (feat.clone(), archive.clone());
+        let asking = std::thread::spawn(move || {
+            s.md_restore(&feat, &archive, row, None)
+                .map_err(|e| e.to_string())
+        });
+        // Past its first look at the row, waiting for the lock.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        holder
+            .execute(
+                "UPDATE md_files SET status = 'restored' WHERE id = ?1",
+                [other],
+            )
+            .unwrap();
+        write(&main, path, text);
+        holder.execute_batch("COMMIT").unwrap();
+        asking.join().unwrap().unwrap_err()
+    };
+
+    let err = race(same, same, "same.md", "# Same, by the first\n");
+    assert!(err.contains("was already put back"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(main.join("same.md")).unwrap(),
+        "# Same, by the first\n"
+    );
+    assert!(!feat.join("same.md").exists());
+
+    let err = race(first, second, "notes.md", "# Notes, second\n");
+    assert!(
+        err.contains("notes.md exists again in ") && err.contains("not overwritten"),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(main.join("notes.md")).unwrap(),
+        "# Notes, second\n"
+    );
+    let s = Store::open(&db, Actor::default()).unwrap();
+    assert_eq!(s.md_file(first).unwrap().status, "pending");
 }

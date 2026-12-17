@@ -59,10 +59,16 @@
 //! root: put back, it goes into that one, whichever asks, and the answer
 //! names it. Into the one asking only when the row does not say (archived
 //! before v28) or that worktree is gone (removed, or moved, and then the
-//! one asking is most likely where it went). Not refused when asked from
-//! another worktree: the agent converting in one, whose `md_done` with
-//! `keep` runs there, would have no way left to put the file back where
-//! the user wants it.
+//! one asking is most likely where it went). Gone is what the repository
+//! of the one asking says: a worktree `git worktree list` no longer gives
+//! there; when git is on disk and does not answer, the file stays
+//! archived. Not refused when asked from another worktree: the agent
+//! converting in one, whose `md_done` with `keep` runs there, would have
+//! no way left to put the file back where the user wants it. Put back
+//! from any worktree, it never goes through a link (a folder on its path
+//! made a symbolic link or a junction) nor over a file: it is created new,
+//! so two put backs that reach one path, from two worktrees, do not write
+//! over each other.
 //!
 //! A **symbolic link** (`AGENTS.md -> CLAUDE.md`) is what Claude Code
 //! reads through it: the scan inventories the content it points to, and
@@ -716,47 +722,202 @@ fn archive_one(
 /// into that one, from whichever worktree it is asked. Into `root` when
 /// the row does not say (archived before v28), or when that worktree is
 /// gone: removed, or moved (`git worktree move`), and then the one asking
-/// is most likely where it went.
-fn home(root: &Path, f: &MdFile) -> (PathBuf, String) {
+/// is most likely where it went. `Err`, saying why, when git cannot tell
+/// whether it is gone ([`still_there`]): the file stays archived rather
+/// than go into the wrong checkout.
+fn home(root: &Path, f: &MdFile) -> std::result::Result<(PathBuf, String), String> {
     let Some(from) = f.worktree.as_deref().map(Path::new) else {
-        return (root.to_path_buf(), String::new());
+        return Ok((root.to_path_buf(), String::new()));
     };
     if same_dir(from, root) {
-        (root.to_path_buf(), String::new())
-    } else if still_there(root, from) {
-        let said = format!(" in {}, where it was archived from", from.display());
-        (from.to_path_buf(), said)
-    } else {
-        let said = format!(
-            " in {} ({}, where it was archived from, is gone)",
-            root.display(),
-            from.display()
-        );
-        (root.to_path_buf(), said)
+        return Ok((root.to_path_buf(), String::new()));
+    }
+    match still_there(root, from) {
+        Some(true) => {
+            let said = format!(" in {}, where it was archived from", from.display());
+            Ok((from.to_path_buf(), said))
+        }
+        Some(false) => {
+            let said = format!(
+                " in {} ({}, where it was archived from, is gone)",
+                root.display(),
+                from.display()
+            );
+            Ok((root.to_path_buf(), said))
+        }
+        None => Err(format!(
+            "cannot tell whether {}, where it was archived from, is still a worktree of \
+             this repository (`git worktree list` failed in {})",
+            from.display(),
+            root.display()
+        )),
     }
 }
 
 /// Whether `dir`, the worktree a file was archived from, is still there
-/// (#421): a folder and, when `root` is in git, the root of a worktree of
-/// the same repository, not a folder left where one was removed, nor one
-/// inside another worktree.
-fn still_there(root: &Path, dir: &Path) -> bool {
-    if !dir.is_dir() {
-        return false;
+/// (#421), as the repository of `root`, the one asking, says it: a folder
+/// (not a symbolic link or a junction left where it was) and, in git, one
+/// of the worktrees `git worktree list` gives in `root`. That list is what
+/// git keeps of its worktrees: the same toplevel and git common dir read
+/// in `dir` are not enough, since a `.git` file pointing at the repository
+/// gives them to any folder. Outside git, the folder is enough. `None`
+/// when git does not answer but is on disk (a `.git` entry in `root`, in
+/// `dir` or in a folder above either): git failing is not being outside
+/// git, where any folder would do.
+fn still_there(root: &Path, dir: &Path) -> Option<bool> {
+    // The metadata of the entry itself: a link is no folder here.
+    if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return Some(false);
     }
-    let Some(here) = git::info(root) else {
-        return true;
-    };
-    git::info(dir)
-        .is_some_and(|g| same_dir(&g.toplevel, dir) && same_dir(&g.common_dir, &here.common_dir))
+    match git::worktree_list(root) {
+        Some(list) => Some(list.iter().any(|(w, _)| same_dir(Path::new(w), dir))),
+        None if git_on_disk(root) || git_on_disk(dir) => None,
+        None => Some(true),
+    }
+}
+
+/// Whether `dir` is in a git worktree as the disk shows it, without git:
+/// a `.git` entry in it or in a folder above (#421).
+fn git_on_disk(dir: &Path) -> bool {
+    dir.ancestors()
+        .any(|d| d.join(".git").symlink_metadata().is_ok())
 }
 
 /// Whether `a` and `b` are the same folder, written either way: on
-/// Windows git gives `C:/x`, a short 8.3 name may come instead of the long
-/// one (#210), and the case may differ.
+/// Windows git gives `C:/x`, a caller may give `\\?\C:\x`, a short 8.3
+/// name may come instead of the long one (#210), and the case may differ;
+/// `canonicalize` gives each the one form the disk has. A path that does
+/// not exist is compared as written.
 fn same_dir(a: &Path, b: &Path) -> bool {
     let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     canonical(a) == canonical(b)
+}
+
+/// Why a file was not put back ([`write_back`]).
+enum NotBack {
+    /// A file or a link is at its path now: not overwritten.
+    There,
+    /// Anything else, in a few words.
+    Cannot(String),
+}
+
+/// What [`write_back`] wrote, to take back if the row cannot change.
+struct Written {
+    file: PathBuf,
+    /// The folders made for it, outermost first.
+    made: Vec<PathBuf>,
+}
+
+impl Written {
+    fn undo(self) {
+        let _ = std::fs::remove_file(&self.file);
+        unmake(&self.made);
+    }
+}
+
+/// Takes away the folders `made` for a file put back, deepest first, each
+/// only while empty.
+fn unmake(made: &[PathBuf]) {
+    for d in made.iter().rev() {
+        let _ = std::fs::remove_dir(d);
+    }
+}
+
+/// Writes the archived copy at `copy` back as `rel` in the worktree at
+/// `into` (#421, #415). Every folder on the way is a folder of that
+/// worktree: made one at a time where missing, refused where it is a
+/// symbolic link or, on Windows, a junction (`is_symlink` there takes
+/// every name surrogate), which would take the copy where it points, out
+/// of the worktree, or into another one. The file is created new
+/// (`create_new`, which no file and no link, even one pointing nowhere,
+/// lets through), so two put backs going to one path, from two worktrees
+/// or two processes, never write over each other, nor over what someone
+/// wrote there meanwhile. On a failure, what was made is taken back.
+fn write_back(into: &Path, rel: &str, copy: &Path) -> std::result::Result<Written, NotBack> {
+    let mut names = Vec::new();
+    for c in Path::new(rel).components() {
+        match c {
+            std::path::Component::Normal(n) => names.push(n),
+            _ => return Err(NotBack::Cannot("not a path inside the worktree".into())),
+        }
+    }
+    let Some((name, folders)) = names.split_last() else {
+        return Err(NotBack::Cannot("no path".into()));
+    };
+    // The copy first: missing, nothing in the worktree changes.
+    let mut from = std::fs::File::open(copy).map_err(|e| NotBack::Cannot(e.to_string()))?;
+    let mut made = Vec::new();
+    let mut dir = into.to_path_buf();
+    for (i, n) in folders.iter().enumerate() {
+        dir.push(n);
+        if let Err(why) = real_folder(&dir, &mut made) {
+            unmake(&made);
+            let shown: Vec<_> = folders[..=i].iter().map(|n| n.to_string_lossy()).collect();
+            return Err(NotBack::Cannot(format!("{} {why}", shown.join("/"))));
+        }
+    }
+    let file = dir.join(name);
+    let created = if file.symlink_metadata().is_ok() {
+        Err(std::io::ErrorKind::AlreadyExists.into())
+    } else {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&file)
+    };
+    let mut out = match created {
+        Ok(out) => out,
+        Err(e) => {
+            unmake(&made);
+            return Err(if e.kind() == std::io::ErrorKind::AlreadyExists {
+                NotBack::There
+            } else {
+                NotBack::Cannot(e.to_string())
+            });
+        }
+    };
+    let written = Written { file, made };
+    let copied = std::io::copy(&mut from, &mut out).and_then(|_| out.sync_all());
+    drop(out);
+    if let Err(e) = copied {
+        written.undo();
+        return Err(NotBack::Cannot(e.to_string()));
+    }
+    Ok(written)
+}
+
+/// `dir`, a folder on the way to a file put back, as a folder of the
+/// worktree ([`write_back`]): made where missing (and added to `made`),
+/// refused where it is a link or no folder. `Err` says what it is, to
+/// follow its name.
+fn real_folder(dir: &Path, made: &mut Vec<PathBuf>) -> std::result::Result<(), String> {
+    let mut tried = false;
+    loop {
+        // The metadata of the entry itself, never of what a link points to.
+        match dir.symlink_metadata() {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(
+                    "is a link (symbolic link or junction): the copy would go where it points"
+                        .into(),
+                );
+            }
+            Ok(m) if m.is_dir() => return Ok(()),
+            Ok(_) => return Err("is not a folder".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !tried => {
+                tried = true;
+                match std::fs::create_dir(dir) {
+                    Ok(()) => {
+                        made.push(dir.to_path_buf());
+                        return Ok(());
+                    }
+                    // Made meanwhile, by someone else: as it is now.
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(format!("cannot be made ({e})")),
+                }
+            }
+            Err(e) => return Err(format!("cannot be read ({e})")),
+        }
+    }
 }
 
 // ----------------------------------------------------------------- parts
@@ -1373,16 +1534,21 @@ impl Store {
     /// Puts archived file `id` back at its path in the worktree it was
     /// archived from (documentation for people, or a mistake), whichever
     /// worktree `root`, the one asking, is (#421); into `root` when the
-    /// row does not say (archived before v28) or that worktree is gone.
-    /// Refused if a file is there now, or a symbolic link, even one
-    /// pointing nowhere: the copy would be written where it points. The
-    /// row and the file change together (#415): the row is updated in a
-    /// transaction that takes the database first and commits once the file
-    /// is back, and a failure undoes both. A converted file keeps what it
-    /// became (#348): `note`, why it goes back, comes after the note of the
-    /// conversion, which stays, as do when and by which session it was
-    /// converted. Returns where it went: the path, and the worktree when it
-    /// is not `root`.
+    /// row does not say (archived before v28) or that worktree is gone, as
+    /// `git worktree list` read in `root` says; refused when git cannot
+    /// tell. Refused if a file is there now, or a link, even one pointing
+    /// nowhere, or if a folder on the way is a link (symbolic, or a
+    /// junction): the copy would be written where it points. The row and
+    /// the file change together (#415): the row is updated in a
+    /// transaction that takes the database first, reads the status again
+    /// under it (another put back of the row, from another worktree or
+    /// process, may have gone first) and commits once the file is back,
+    /// created new, and a failure undoes both. A converted file keeps what
+    /// it became (#348):
+    /// `note`, why it goes back, comes after the note of the conversion,
+    /// which stays, as do when and by which session it was converted.
+    /// Returns where it went: the path, and the worktree when it is not
+    /// `root`.
     pub fn md_restore(
         &mut self,
         root: &Path,
@@ -1392,25 +1558,24 @@ impl Store {
     ) -> Result<String> {
         crate::secrets::refuse_opt("the note", note)?;
         let f = self.md_file(id)?;
+        let already = || Error::invalid(format!("md #{id} was already put back"));
         if f.status == "restored" {
-            return Err(Error::invalid(format!("md #{id} was already put back")));
+            return Err(already());
         }
-        let (into, said) = home(root, &f);
-        let to = into.join(&f.path);
-        if to.symlink_metadata().is_ok() {
-            return Err(Error::invalid(format!(
-                "md #{id}: {} exists again{said}; not overwritten",
-                f.path
-            )));
-        }
-        // Immediate: a busy database fails here, before the file is back.
+        // Before the transaction: git runs here, not with the database
+        // taken. The worktree of a row never changes.
+        let (into, said) = home(root, &f)
+            .map_err(|why| Error::invalid(format!("md #{id}: {why}; still archived")))?;
+        // Immediate: a busy database fails here, before the file is back,
+        // and two put backs take turns from here on.
         let tx = rusqlite::Transaction::new_unchecked(
             self.connection(),
             rusqlite::TransactionBehavior::Immediate,
         )?;
         // Old values on the right, whatever the order: a converted row
-        // keeps its note, its date and its session (#348).
-        tx.execute(
+        // keeps its note, its date and its session (#348). Only a row not
+        // put back yet, read under the lock.
+        let changed = tx.execute(
             "UPDATE md_files
                 SET status = 'restored',
                     note = CASE WHEN ?1 IS NULL OR ?1 = note THEN note
@@ -1420,28 +1585,30 @@ impl Store {
                                       ELSE ?2 END,
                     done_at = CASE WHEN status = 'converted' THEN done_at
                                    ELSE strftime('%Y-%m-%dT%H:%M:%SZ','now') END
-              WHERE id = ?3",
+              WHERE id = ?3 AND status <> 'restored'",
             params![
                 note.map(str::trim).filter(|n| !n.is_empty()),
                 self.actor().session_id,
                 id
             ],
         )?;
-        let copied = to
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::copy(archive_root.join(&f.archive_path), &to));
-        // Nothing was at `to` (checked above): what is there now is this
-        // copy, whole or cut.
-        if let Err(e) = copied {
-            let _ = std::fs::remove_file(&to);
-            return Err(Error::invalid(format!(
-                "md #{id}: cannot put {} back{said} ({e}); still archived",
-                f.path
-            )));
+        if changed == 0 {
+            return Err(already());
         }
+        let written = write_back(&into, &f.path, &archive_root.join(&f.archive_path)).map_err(
+            |e| match e {
+                NotBack::There => Error::invalid(format!(
+                    "md #{id}: {} exists again{said}; not overwritten",
+                    f.path
+                )),
+                NotBack::Cannot(why) => Error::invalid(format!(
+                    "md #{id}: cannot put {} back{said} ({why}); still archived",
+                    f.path
+                )),
+            },
+        )?;
         if let Err(e) = tx.commit() {
-            let _ = std::fs::remove_file(&to);
+            written.undo();
             return Err(e.into());
         }
         Ok(format!("{}{said}", f.path))

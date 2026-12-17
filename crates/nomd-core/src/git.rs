@@ -439,9 +439,15 @@ pub fn branch_exists(dir: &Path, branch: &str) -> bool {
 /// root and the branch it is on (`None`: detached or bare). Empty outside
 /// git.
 pub fn worktrees(dir: &Path) -> Vec<(String, Option<String>)> {
-    let Some(out) = run(dir, &["worktree", "list", "--porcelain"]) else {
-        return Vec::new();
-    };
+    worktree_list(dir).unwrap_or_default()
+}
+
+/// [`worktrees`], or `None` when git does not answer: outside git, or git
+/// missing or failing. For a caller that must not read a failure as "no
+/// worktree" (#421); in a repository the list has the main worktree at
+/// least.
+pub fn worktree_list(dir: &Path) -> Option<Vec<(String, Option<String>)>> {
+    let out = run(dir, &["worktree", "list", "--porcelain"])?;
     let mut list: Vec<(String, Option<String>)> = Vec::new();
     for line in out.lines() {
         if let Some(path) = line.strip_prefix("worktree ") {
@@ -455,7 +461,7 @@ pub fn worktrees(dir: &Path) -> Vec<(String, Option<String>)> {
             list.pop();
         }
     }
-    list
+    Some(list)
 }
 
 /// Where HEAD was each time this worktree left `branch`, and when it left

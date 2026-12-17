@@ -1984,6 +1984,19 @@ fn putting_back_a_markdown_file_from_another_worktree() {
             .any(|l| l.contains("restored") && l.contains("docs/notas.md")),
         "{ls}"
     );
+    // Asked again from feat: refused, nothing written in either.
+    std::fs::write(d.join("docs/notas.md"), "# Notas, edited\n").unwrap();
+    let again = run(&feat, &["md", "restore", &notas]);
+    let err = String::from_utf8_lossy(&again.stderr);
+    assert!(
+        !again.status.success() && err.contains("was already put back"),
+        "{err}"
+    );
+    assert!(!feat.join("docs").exists());
+    assert_eq!(
+        std::fs::read_to_string(d.join("docs/notas.md")).unwrap(),
+        "# Notas, edited\n"
+    );
 
     // A session working in feat, at the user's request.
     hook(d, "session-start", "cc-a");

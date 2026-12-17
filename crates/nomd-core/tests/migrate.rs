@@ -414,3 +414,64 @@ fn a_foreign_key_broken_before_0027_does_not_stop_it() {
         .unwrap();
     assert_eq!(broken, 1);
 }
+
+/// #421: 0028 keeps with each archived markdown file the worktree it left.
+/// A row archived before keeps everything it had, with no worktree: put
+/// back, it goes into the worktree asking, as before, and the answer is
+/// its path alone.
+#[test]
+fn a_markdown_file_archived_before_0028_goes_back_into_the_worktree_asking() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("state.db");
+    let conn = old_database(&path, 27);
+    conn.execute(
+        "INSERT INTO md_files(id, path, sha256, bytes, lines, parts, archive_path, status,
+                              note, category, summary)
+         VALUES (1, 'docs/notas.md', 'abcdef0123456789', 21, 3, 1,
+                 'abcdef012345/docs/notas.md', 'converted', 'note #9', 'other', 'Notas.')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let mut s = Store::open(&path, Actor::default()).unwrap();
+    assert_eq!(version(&path), db::schema_version());
+    let f = s.md_file(1).unwrap();
+    assert_eq!(
+        (
+            f.path.as_str(),
+            f.status.as_str(),
+            f.note.as_deref(),
+            f.category.as_deref(),
+            f.summary.as_deref(),
+            f.parts,
+        ),
+        (
+            "docs/notas.md",
+            "converted",
+            Some("note #9"),
+            Some("other"),
+            Some("Notas."),
+            1
+        )
+    );
+    assert_eq!(f.worktree, None);
+
+    let archive = s.md_archive_dir().unwrap();
+    let copy = archive.join(&f.archive_path);
+    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    std::fs::write(&copy, "# Notas\n\n- Uma nota.\n").unwrap();
+    let asking = tmp.path().join("work");
+    std::fs::create_dir_all(&asking).unwrap();
+    let said = s.md_restore(&asking, &archive, 1, None).unwrap();
+    assert_eq!(said, "docs/notas.md");
+    assert_eq!(
+        std::fs::read_to_string(asking.join("docs/notas.md")).unwrap(),
+        "# Notas\n\n- Uma nota.\n"
+    );
+    let f = s.md_file(1).unwrap();
+    assert_eq!(
+        (f.status.as_str(), f.note.as_deref()),
+        ("restored", Some("note #9"))
+    );
+}

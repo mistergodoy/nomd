@@ -735,7 +735,9 @@ enum MdCommand {
     /// Put an archived file back where it was, when the user wants it back.
     ///
     /// Into the worktree it was archived from, whichever worktree this runs
-    /// in; into this one only when that one is gone (removed or moved).
+    /// in; into this one only when that one is gone (removed or moved), or
+    /// when the file was archived before nomd kept the worktree (schema
+    /// v28), with nothing saying where from.
     Restore {
         id: i64,
         /// Why it goes back. The note of what it became, if it was
