@@ -2613,8 +2613,10 @@ fn a_subagents_work_returned_from_review_goes_to_the_to_do_list() {
         r.contains(
             "it goes back in progress to the main conversation that submitted it while that one \
              is open and the work waits on no other item; otherwise, a subagent's work included, \
-             it is left open: in the to-do list, or out of it while any task, bug or debt, \
-             neither done nor discarded, blocks it or is under it)"
+             it is left open: in the to-do list, except where a worktree's focus has none of its \
+             topics (todo and start without an id there leave it out; the reply says which), or \
+             out of it while any task, bug or debt, neither done nor discarded, blocks it or is \
+             under it)"
         ),
         "{r}"
     );
@@ -3008,4 +3010,178 @@ fn work_returned_to_a_conversation_that_is_over_or_with_open_is_in_the_to_do_lis
         let i = s.get_item(id).unwrap();
         assert_eq!((i.status, i.claimed_by), (nomd_core::Status::Open, None));
     }
+}
+
+/// #625 over MCP, from review: work returned to the to-do list says so
+/// with the focus of each worktree that has none of its topics, this one
+/// first, then the others by their root, since todo and start without an
+/// id there leave it out; work that waits says it too; with a topic of
+/// every focus, only that it is in the list. Here todo leaves out the work
+/// outside this worktree's focus, todo with all topics lists it, and the
+/// loop's next subagent takes the first of the list within the focus, not
+/// the oldest of it.
+#[test]
+fn work_returned_out_of_a_worktrees_focus_says_so() {
+    use nomd_core::topics::{NewTopic, NoJudge};
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let mut s = Store::open(&db, Actor::default()).unwrap();
+    for (name, description) in [
+        ("parser", "Lexer, parser and syntax errors of the input"),
+        ("cli", "Command line flags, exit codes and terminal output"),
+    ] {
+        let seen = s.list_topics().unwrap().0;
+        let new = NewTopic {
+            name: name.into(),
+            description: description.into(),
+            seen_version: Some(seen),
+            ..Default::default()
+        };
+        s.create_topic(new, &NoJudge).unwrap();
+    }
+    for (title, tags) in [
+        ("Write the lexer", vec!["parser"]),
+        ("Add --json", vec!["cli"]),
+        ("Write the README", vec![]),
+        ("Parse the flags", vec!["parser", "cli"]),
+        ("Write the man page", vec![]),
+        ("Pick the flags", vec!["cli"]),
+    ] {
+        let mut new = nomd_core::NewItem::new(nomd_core::Kind::Task, title);
+        new.tags = tags.into_iter().map(str::to_owned).collect();
+        s.create_item(new).unwrap();
+    }
+    s.set_review_kinds(&[nomd_core::Kind::Task]).unwrap();
+    let main = s.start_session(Some("cc-main")).unwrap();
+    s.start_session(Some("cc-r")).unwrap();
+    drop(s);
+    // This worktree works on the cli, as `nomd focus` run here sets it;
+    // another one, on the parser.
+    let out = Command::new(env!("CARGO_BIN_EXE_nomd"))
+        .args(["focus", "cli"])
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env("NOMD_KIND_JUDGE", "off")
+        .env("NOMD_RELEVANCE", "off")
+        .env("NOMD_DB", &db)
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let other = Actor {
+        worktree: Some("/repo/feature".into()),
+        ..Actor::default()
+    };
+    Store::open(&db, other)
+        .unwrap()
+        .set_focus(&["parser".into()])
+        .unwrap();
+
+    // A subagent submits #1, #2, #4 and #5; the main conversation, #3.
+    let pre = |call: &str, agent: Option<&str>| pre_tool_use(&db, "cc-main", call, agent);
+    let submit = |id: i64| json!({"id": id, "status": "review", "summary": "Written (abc1234)", "no_notes": "x"});
+    let mut a = Client::spawn_as(&db, Some("cc-main"));
+    a.initialize();
+    for (n, id, agent) in [
+        (1, 1, Some("agent-a")),
+        (3, 2, Some("agent-a")),
+        (5, 3, None),
+        (7, 4, Some("agent-a")),
+        (9, 5, Some("agent-a")),
+    ] {
+        let (start, done) = (format!("tu-{n}"), format!("tu-{}", n + 1));
+        pre(&start, agent);
+        a.ok_call("start", json!({"id": id}), &start);
+        pre(&done, agent);
+        a.ok_call("set_status", submit(id), &done);
+    }
+    a.close();
+
+    let mut b = Client::spawn_as(&db, Some("cc-r"));
+    b.initialize();
+    let returned = |b: &mut Client, id: i64, status: &str| {
+        b.ok("start", json!({"id": id, "review": true}));
+        b.ok(
+            "set_status",
+            json!({"id": id, "status": status, "reason": "no test for empty input"}),
+        )
+    };
+    let subagent = format!("a subagent submitted it, session-{main}/agent-a");
+    let leave = "where todo and start without an id leave it out (todo with all topics lists it)";
+    assert_eq!(
+        returned(&mut b, 1, "in_progress"),
+        format!(
+            "#1 returned from review -> open: in the to-do list ({subagent}), but outside the \
+             focus of this worktree (cli), {leave}"
+        )
+    );
+    assert_eq!(
+        returned(&mut b, 2, "in_progress"),
+        format!(
+            "#2 returned from review -> open: in the to-do list ({subagent}), but outside the \
+             focus of worktree /repo/feature (parser), {leave}"
+        )
+    );
+    assert_eq!(
+        returned(&mut b, 3, "open"),
+        format!(
+            "#3 returned from review -> open: in the to-do list, but outside the focus of this \
+             worktree (cli) and of worktree /repo/feature (parser), {leave}"
+        ),
+        "not back to session-{main}, returned with open"
+    );
+    assert_eq!(
+        returned(&mut b, 4, "in_progress"),
+        format!("#4 returned from review -> open: in the to-do list ({subagent})")
+    );
+    // #6 blocks #5 while in review: it waits, and once it no longer does,
+    // the focus of both worktrees still leaves it out.
+    b.ok("link", json!({"src": 6, "kind": "blocks", "dst": 5}));
+    assert_eq!(
+        returned(&mut b, 5, "in_progress"),
+        format!(
+            "#5 returned from review -> open: it waits on #6, so it stays out of the to-do list \
+             while any task, bug or debt, neither done nor discarded, blocks it or is under it, \
+             and outside the focus of this worktree (cli) and of worktree /repo/feature \
+             (parser), {leave}"
+        )
+    );
+
+    // Here todo leaves out #1 and #3, and says so; with all topics, it
+    // lists them. #5 waits.
+    let todo = b.ok("todo", json!({}));
+    assert!(
+        todo.contains("\n#2 ")
+            && todo.contains("\n#4 ")
+            && todo.contains("\n#6 ")
+            && !todo.contains("\n#1 ")
+            && !todo.contains("\n#3 ")
+            && todo.contains("outside the focus: 2 more"),
+        "{todo}"
+    );
+    let todo = b.ok("todo", json!({"all_topics": true}));
+    assert!(
+        [1, 2, 3, 4, 6]
+            .iter()
+            .all(|id| todo.contains(&format!("\n#{id} "))),
+        "{todo}"
+    );
+    b.close();
+
+    // The loop's next subagent takes #2, the first within the focus, not
+    // #1, the oldest.
+    let mut a = Client::spawn_as(&db, Some("cc-main"));
+    a.initialize();
+    pre("tu-11", Some("agent-b"));
+    let r = a.ok_call("start", json!({}), "tu-11");
+    assert!(
+        r.starts_with(&format!(
+            "#2 -> in_progress, claimed by session-{main}/agent-b"
+        )),
+        "{r}"
+    );
+    a.close();
 }

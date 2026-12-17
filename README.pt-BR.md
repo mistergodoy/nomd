@@ -504,8 +504,10 @@ Dois status evitam que trabalho termine, ou pare, fora de vista:
   trabalho não depende de outro item; senão, inclusive o que um subagente
   enviou, fica `open`, na lista A Fazer, ou fora dela enquanto uma task,
   bug ou debt, nem pronta nem descartada, o bloqueia ou está sob ele.
-  Devolvido com `open`, fica `open` não importa quem enviou). Você aprova
-  ou devolve pela CLI.
+  Devolvido com `open`, fica `open` não importa quem enviou. Na lista,
+  uma worktree cujo foco, `nomd focus`, não tem nenhum dos tópicos dele o
+  deixa fora do `todo` e do `start` sem id ali, e a resposta diz esse
+  foco). Você aprova ou devolve pela CLI.
 - **`awaiting_owner`**: o que só você decide espera com a pergunta e duas
   ou mais alternativas, cada uma com um rótulo e o que quer dizer:
 

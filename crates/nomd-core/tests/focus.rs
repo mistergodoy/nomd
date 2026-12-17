@@ -111,11 +111,34 @@ fn todo_by_topic_and_focus_per_worktree() {
     assert!(start.contains("outside the focus: 2 more"), "{start}");
     assert!(!start.contains("Fix the lexer"), "{start}");
 
-    // Another worktree has its own (none).
+    // The focus that leaves an item out of the list (#625): this
+    // worktree's, with none of its topics; none for one with them.
+    let here = |s: &Store, id| s.focus_leaving_out(id).unwrap();
+    assert_eq!(here(&s, p), vec![(None, vec!["cli".to_owned()])]);
+    assert_eq!(here(&s, none), vec![(None, vec!["cli".to_owned()])]);
+    assert!(here(&s, both).is_empty() && here(&s, c).is_empty());
+
+    // Another worktree has its own (none); from it, this one's is named
+    // by its root.
     drop(s);
-    let other = Store::open(&db, actor("/repo/feature")).unwrap();
+    let mut other = Store::open(&db, actor("/repo/feature")).unwrap();
     assert!(other.focus().unwrap().is_empty());
     assert_eq!(ids(&other.todo_view(&[], false, false).unwrap()).len(), 4);
+    assert_eq!(
+        here(&other, p),
+        vec![(Some("/repo/main".to_owned()), vec!["cli".to_owned()])]
+    );
+    // With a focus of its own, it comes first.
+    other.set_focus(&["parser".into()]).unwrap();
+    assert_eq!(
+        here(&other, none),
+        vec![
+            (None, vec!["parser".to_owned()]),
+            (Some("/repo/main".to_owned()), vec!["cli".to_owned()])
+        ]
+    );
+    assert!(here(&other, both).is_empty());
+    other.set_focus(&[]).unwrap();
     drop(other);
 
     // Cleared.

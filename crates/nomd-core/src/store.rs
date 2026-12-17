@@ -807,11 +807,15 @@ impl Store {
     /// the main conversation that submitted it while that one is open and
     /// the work waits on no other item, and to open otherwise: when a
     /// subagent submitted it (#625), when that conversation is over, or
-    /// when it waits on another item (an open blocker, open work under it:
+    /// when it waits on another item (a task, bug or debt, neither done
+    /// nor discarded, that blocks it or is under it:
     /// [`Store::waiting_reason`]), the main conversation's work included.
     /// Returned with open, it is open whoever submitted it: the main
     /// conversation's work too, with its session open and nothing to wait
-    /// on. Open, it is in the to-do list, or out of it while it waits:
+    /// on. Open, it is in the to-do list, which `todo` and `start` without
+    /// an id read within the worktree's focus (one with a focus leaves out
+    /// an item with none of its topics: [`Store::focus_leaving_out`]), or
+    /// out of it while it waits:
     /// while any task, bug or debt, neither done nor discarded, blocks it
     /// or is under it ([`Store::waiting_reason`]). The list reads the
     /// links, parents, kinds and statuses as they are now, all at once: an
@@ -1622,10 +1626,11 @@ impl Store {
         submitter(&self.conn, id)
     }
 
-    /// What keeps item `id` out of the to-do list, and from starting: an
-    /// open blocker or open work under it, said as `start` refuses it
-    /// (`it waits on #3; open work under it: #8`). `None` when nothing
-    /// does.
+    /// What keeps item `id` out of the to-do list, and from starting: any
+    /// task, bug or debt, neither done nor discarded (open, in progress,
+    /// in review, blocked or waiting on the owner), that blocks it or is
+    /// under it, said as `start` refuses it (`it waits on #3; open work
+    /// under it: #8`). `None` when nothing does.
     pub fn waiting_reason(&self, id: i64) -> Result<Option<String>> {
         waiting_reason(&self.conn, id)
     }
@@ -2174,12 +2179,28 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?;
-        let mut out: Vec<String> = Vec::new();
-        for t in value.iter().flat_map(|v| v.split(',')) {
-            if let Ok(name) = crate::topics::resolve_tag(&self.conn, t)
-                && !out.contains(&name)
-            {
-                out.push(name);
+        Ok(focus_topics(&self.conn, value.as_deref().unwrap_or("")))
+    }
+
+    /// The worktrees whose focus leaves item `id` out of the to-do list
+    /// as `todo` and `start` without an id read it there (#625): each
+    /// with its focus, when the item has none of its topics; this
+    /// worktree first, as `None`, the others by their root. Empty when no
+    /// focus leaves it out, which says nothing of whether it is in the
+    /// list: that is the list's to say.
+    pub fn focus_leaving_out(&self, id: i64) -> Result<Vec<(Option<String>, Vec<String>)>> {
+        let item = vec![self.get_item(id)?];
+        let here = self.actor.worktree.as_deref().unwrap_or("");
+        let mut out = Vec::new();
+        for (root, value) in self.focused_worktrees()? {
+            let topics = focus_topics(&self.conn, &value);
+            if topics.is_empty() || !self.with_topics(item.clone(), &topics, false)?.is_empty() {
+                continue;
+            }
+            if root == here {
+                out.insert(0, (None, topics));
+            } else if !root.is_empty() {
+                out.push((Some(root), topics));
             }
         }
         Ok(out)
@@ -3099,10 +3120,25 @@ impl Writer<'_> {
     }
 }
 
-/// A due date as stored: a real calendar day written `YYYY-MM-DD`.
-/// What item `id` waits on: the open tasks, bugs and debts that block it
-/// and the ones under it (#230, #323: a decision or note holds, it does
-/// not pend, so it neither blocks nor keeps open what it is under).
+/// The topics of a focus as stored (`value`, names or aliases separated
+/// by commas), resolved, each once; a topic merged or gone since is
+/// dropped ([`Store::focus`]).
+fn focus_topics(conn: &Connection, value: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for t in value.split(',').filter(|t| !t.is_empty()) {
+        if let Ok(name) = crate::topics::resolve_tag(conn, t)
+            && !out.contains(&name)
+        {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// What item `id` waits on: the tasks, bugs and debts, neither done nor
+/// discarded, that block it and the ones under it (#230, #323: a decision
+/// or note holds, it does not pend, so it neither blocks nor keeps open
+/// what it is under).
 fn waits_on(conn: &Connection, id: i64) -> Result<(Vec<i64>, Vec<i64>)> {
     let ids = |sql: &str| -> Result<Vec<i64>> {
         let mut stmt = conn.prepare_cached(sql)?;
@@ -3171,6 +3207,7 @@ fn check_parent(conn: &Connection, kind: Kind, parent: i64) -> Result<()> {
     Ok(())
 }
 
+/// A due date as stored: a real calendar day written `YYYY-MM-DD`.
 fn check_due(conn: &Connection, due: &str) -> Result<String> {
     let due = due.trim();
     let ok: bool = conn.query_row("SELECT date(?1) IS ?1", [due], |r| r.get(0))?;

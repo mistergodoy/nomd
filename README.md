@@ -576,8 +576,10 @@ Two statuses keep work from ending, or stalling, out of sight:
   waits on no other item; otherwise, what a subagent submitted included,
   it is left `open`, in the to-do list, or out of it while any task, bug
   or debt, neither done nor discarded, blocks it or is under it. Returned
-  with `open` instead, it is left `open` whoever submitted it). You
-  approve or return from the CLI.
+  with `open` instead, it is left `open` whoever submitted it. In the
+  list, a worktree whose focus, `nomd focus`, has none of its topics
+  leaves it out of `todo` and of `start` without an id there, and the
+  reply names that focus). You approve or return from the CLI.
 - **`awaiting_owner`**: what only you decide waits with its question and
   two or more alternatives, each a label and what it means:
 

@@ -1220,8 +1220,10 @@ the item and the changes it names (commits, files, tests). Then set_status done 
 of what you checked (it approves), or set_status in_progress with what is missing in reason \
 (it goes back in progress to the main conversation that submitted it while that one is open and \
 the work waits on no other item; otherwise, a subagent's work included, it is left open: in the \
-to-do list, or out of it while any task, bug or debt, neither done nor discarded, blocks it or is \
-under it). A question only the owner answers: awaiting_owner, with choices.";
+to-do list, except where a worktree's focus has none of its topics (todo and start without an id \
+there leave it out; the reply says which), or out of it while any task, bug or debt, neither done \
+nor discarded, blocks it or is under it). A question only the owner answers: awaiting_owner, with \
+choices.";
 
 /// The MCP server's instructions when nomd's SessionStart hook is
 /// installed: that hook already opens the session with [`GUIDE`], and

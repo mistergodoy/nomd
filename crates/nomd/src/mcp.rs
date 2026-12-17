@@ -666,6 +666,9 @@ pub fn answered_line(id: i64, given: &nomd_core::OwnerAnswer, r: &nomd_core::Ans
 /// longer holds it, both relations intact.
 /// Only where it went: never that start takes it, which start without an
 /// id does only as the first of the list, within the worktree's focus.
+/// Open, waiting or not, it says the focus of each worktree that leaves
+/// it out, this one first ([`Store::focus_leaving_out`]): `todo` and
+/// `start` without an id there do not see it.
 /// Discarded, only that: it is not returned, and nothing takes it again
 /// (#625).
 pub fn returned_line(s: &Store, id: i64, to: Status) -> nomd_core::Result<String> {
@@ -683,34 +686,49 @@ pub fn returned_line(s: &Store, id: i64, to: Status) -> nomd_core::Result<String
     if let Some(why) = s.waiting_reason(id)? {
         return Ok(format!(
             "#{id} returned from review -> {}: {why}, so it stays out of the to-do list while \
-             any task, bug or debt, neither done nor discarded, blocks it or is under it",
-            i.status
+             any task, bug or debt, neither done nor discarded, blocks it or is under it{}",
+            i.status,
+            out_of_focus(s, id, ", and")?
         ));
     }
-    if to == Status::Open {
-        return Ok(format!(
-            "#{id} returned from review -> {}: in the to-do list",
-            i.status
-        ));
+    let who = if to == Status::Open {
+        String::new()
+    } else {
+        match s.review_submitter(id)?.as_deref() {
+            // A subagent's work goes to the list, not to its session (#625).
+            Some(b) if b.contains('/') => format!(" (a subagent submitted it, {b})"),
+            Some(_) => " (the conversation that submitted it is over)".to_owned(),
+            None => " (submitted outside a conversation)".to_owned(),
+        }
+    };
+    Ok(format!(
+        "#{id} returned from review -> {}: in the to-do list{who}{}",
+        i.status,
+        out_of_focus(s, id, ", but")?
+    ))
+}
+
+/// Where the to-do list leaves item `id` out (#625), after `then`:
+/// `<then> outside the focus of this worktree (cli) and of worktree <root>
+/// (web), where ...`, the worktrees whose focus has none of its topics;
+/// empty when none.
+fn out_of_focus(s: &Store, id: i64, then: &str) -> nomd_core::Result<String> {
+    let out = s.focus_leaving_out(id)?;
+    if out.is_empty() {
+        return Ok(String::new());
     }
-    let by = s.review_submitter(id)?;
-    Ok(match by.as_deref() {
-        // A subagent's work goes to the list, not to its session (#625).
-        Some(b) if b.contains('/') => format!(
-            "#{id} returned from review -> {}: in the to-do list (a subagent submitted it, {b})",
-            i.status
-        ),
-        Some(_) => format!(
-            "#{id} returned from review -> {}: in the to-do list (the conversation that \
-             submitted it is over)",
-            i.status
-        ),
-        None => format!(
-            "#{id} returned from review -> {}: in the to-do list (submitted outside a \
-             conversation)",
-            i.status
-        ),
-    })
+    let each: Vec<String> = out
+        .iter()
+        .map(|(root, topics)| match root {
+            None => format!("this worktree ({})", topics.join(", ")),
+            Some(r) => format!("worktree {r} ({})", topics.join(", ")),
+        })
+        .collect();
+    Ok(format!(
+        "{then} outside the focus of {}, where todo and start without an id leave it out (todo \
+         with all topics lists it)",
+        each.join(" and of ")
+    ))
 }
 
 /// What closing a piece of work leaves to remember (#236): notes or why
