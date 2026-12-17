@@ -301,7 +301,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::model::{Item, Kind, Rule, RuleTrigger, Status};
 use crate::search::{any_of, name_terms, terms};
-use crate::{ItemFilter, Result, Store, render};
+use crate::{ItemFilter, Result, Store, TodoView, render};
 
 /// Estimates how many tokens a text costs. Behind a trait so a real
 /// tokenizer can replace the estimate.
@@ -1880,16 +1880,21 @@ impl Store {
     }
 
     /// The to-do items the start of a session lists as titles, and how
-    /// many there are in all (#95): the to-do list, most urgent first, then
-    /// oldest (`Store::todo`), cut at `START_TODO_MIN` or after the last
-    /// P0/P1 item, whichever is later. `nomd web` shows the same (#98).
-    pub fn start_todo(&self) -> Result<(Vec<Item>, usize)> {
-        // The worktree's focus (#167): only its topics.
-        let mut todo = self.with_topics(self.todo()?, &self.focus()?, false)?;
-        let total = todo.len();
-        let urgent = todo.iter().take_while(|i| i.priority <= 1).count();
-        todo.truncate(START_TODO_MIN.max(urgent));
-        Ok((todo, total))
+    /// many there are in all (#95): the to-do list as `todo` shows it
+    /// ([`Store::todo_view`]: the worktree's focus applies, #167), most
+    /// urgent first, then oldest, its items cut at `START_TODO_MIN` or
+    /// after the last P0/P1 item, whichever is later; the count is of the
+    /// items before the cut. What the focus left out (`outside`) comes from
+    /// the same read of the list: counted from a second one, which another
+    /// session can change in between, it could be fewer than the items the
+    /// first one kept (the subtraction overflowed) or name items that are
+    /// not there (#417). `nomd web` shows the same (#98).
+    pub fn start_todo(&self) -> Result<(TodoView, usize)> {
+        let mut view = self.todo_view(&[], false, false)?;
+        let total = view.items.len();
+        let urgent = view.items.iter().take_while(|i| i.priority <= 1).count();
+        view.items.truncate(START_TODO_MIN.max(urgent));
+        Ok((view, total))
     }
 
     /// The title sections of the start of a session, with their headings
@@ -1910,13 +1915,12 @@ impl Store {
             })
             .collect()
         };
-        let (todo, total) = self.start_todo()?;
-        let shown = todo.len();
-        let focus = self.focus()?;
-        let what = if focus.is_empty() {
+        let (view, total) = self.start_todo()?;
+        let shown = view.items.len();
+        let what = if view.focus.is_empty() {
             "todo".to_owned()
         } else {
-            format!("todo in this worktree's focus: {}", focus.join(", "))
+            format!("todo in this worktree's focus: {}", view.focus.join(", "))
         };
         let heading = if shown == total {
             format!("{what} (titles of all {shown})")
@@ -1926,18 +1930,17 @@ impl Store {
                  call todo for the rest)"
             )
         };
-        let mut todo: Vec<TitleLine> = todo
+        let mut todo: Vec<TitleLine> = view
+            .items
             .iter()
             .map(|i| TitleLine::Entry(Target::Item(i.id), render::item_line(i)))
             .collect();
-        if !focus.is_empty() {
-            let outside = self.todo()?.len() - total;
-            if outside > 0 {
-                todo.push(TitleLine::Summary(
-                    format!("outside the focus: {outside} more (todo with all topics lists them)"),
-                    "the line of the to-do items outside the focus: todo with all topics lists them",
-                ));
-            }
+        if view.outside > 0 {
+            let outside = view.outside;
+            todo.push(TitleLine::Summary(
+                format!("outside the focus: {outside} more (todo with all topics lists them)"),
+                "the line of the to-do items outside the focus: todo with all topics lists them",
+            ));
         }
         let waiting = render::waiting_line(&self.waiting_on_items()?);
         if !waiting.is_empty() {

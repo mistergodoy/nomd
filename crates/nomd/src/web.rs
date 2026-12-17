@@ -952,6 +952,7 @@ fn start(store: &Store) -> Res {
 
     // The same selection the start of a session injects (#98).
     let (todo, total) = store.start_todo()?;
+    let todo = todo.items;
     let count = if todo.len() == total {
         total.to_string()
     } else {
@@ -4107,6 +4108,7 @@ mod tests {
             .collect();
         s.set_status(more[6], Status::InProgress, None).unwrap();
         let (shown, total) = s.start_todo().unwrap();
+        let shown = shown.items;
         assert_eq!(total, 7);
         let p = get(&s, "/");
         assert!(p.body.contains("<span class=\"count\">5/7</span>"));
