@@ -59,7 +59,10 @@
 //! longer headers are refused with 431, a longer form with 413, and what
 //! the client still sends is read and thrown away for a moment, so the
 //! refusal is not cut short by a reset. It all has to arrive within 10 s
-//! of the connection, however it is spread out (#401). Pages are HTML
+//! of the connection, however it is spread out (#401); a connection that
+//! sends nothing in that time (one opened ahead and not used) is closed
+//! with nothing printed, and only a request begun and not ended is an
+//! error on the terminal (#403). Pages are HTML
 //! built here, with no JavaScript; filters are GET forms, so every view is
 //! a URL. Only `Host` `127.0.0.1:<port>` or `localhost:<port>` is served
 //! (DNS rebinding); all database text is escaped; responses carry a
@@ -210,7 +213,9 @@ const NOT_UTF8: &str = "the request line is not UTF-8 (a link's address goes per
 #[derive(Debug)]
 enum Received<T> {
     Whole(T),
-    /// Closed without a byte: a connection opened ahead and not used.
+    /// Closed, or silent for the request's whole time (#403), without a
+    /// byte: a connection opened ahead and not used. Not an error: it is
+    /// closed with nothing sent or printed.
     Nothing,
     /// The client stopped sending before the end: the blank line after the
     /// headers, or the `Content-Length` bytes of the body.
@@ -241,7 +246,14 @@ fn read_head<R: Read>(
         }
     };
     let mut request_line = Vec::new();
-    reader.read_until(b'\n', &mut request_line)?;
+    if let Err(e) = reader.read_until(b'\n', &mut request_line) {
+        // Silent until the deadline, not a byte sent: a connection opened
+        // ahead and not used, as one that closes (#403). A request begun
+        // and not ended in time is still an error.
+        if e.kind() != std::io::ErrorKind::TimedOut || !request_line.is_empty() {
+            return Err(e);
+        }
+    }
     if request_line.is_empty() {
         return Ok(Received::Nothing);
     }
@@ -4856,6 +4868,44 @@ mod tests {
         drop(r);
         drop(stream);
         client.join().unwrap();
+    }
+
+    /// A connection that sends nothing until the request's time is up is
+    /// one a browser opened ahead and did not use (#403): nothing came,
+    /// as when it closes, and not an error that `serve` prints (before,
+    /// three lines of `os error 10060` on Windows, then one of "the request
+    /// came too slowly"). A request line begun and not ended in time is
+    /// still an error.
+    #[test]
+    fn an_idle_connection_is_not_an_error() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let read = |sent: &'static [u8]| {
+            let (done, wait) = std::sync::mpsc::channel::<()>();
+            let client = std::thread::spawn(move || {
+                let mut c = TcpStream::connect(addr).unwrap();
+                c.write_all(sent).unwrap();
+                // Open, and silent, until the server has read.
+                let _ = wait.recv();
+            });
+            let (stream, _) = listener.accept().unwrap();
+            let start = Instant::now();
+            let mut r = BufReader::new(Read::take(
+                Until {
+                    stream: &stream,
+                    until: start + Duration::from_millis(300),
+                },
+                MAX_REQUEST,
+            ));
+            let got = read_head(&mut r);
+            assert!(start.elapsed() >= Duration::from_millis(300));
+            drop(done);
+            client.join().unwrap();
+            got
+        };
+        assert!(matches!(read(b""), Ok(Received::Nothing)));
+        let err = read(b"GET / HT").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
     }
 
     #[test]
