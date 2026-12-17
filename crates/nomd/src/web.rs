@@ -4667,6 +4667,65 @@ mod tests {
         assert_eq!(heading("### Title"), Some("Title"));
     }
 
+    /// #412 (review): a quote in a link's target or an image's alt cannot
+    /// close the attribute it goes in (`href`, `alt`) and open another, of
+    /// either kind; `<`, `>` and `&` are escaped there too. An image's
+    /// target with a quote is no attached image: the whole of it is text.
+    #[test]
+    fn markdown_link_and_image_attributes_escape_quotes() {
+        const LINK: &str = "\" rel=\"noreferrer noopener\">";
+        // Double quote in href.
+        assert_eq!(
+            inline("[a](https://x/\"onmouseover=\"y)"),
+            format!("<a href=\"https://x/&quot;onmouseover=&quot;y{LINK}a</a>")
+        );
+        // Single quote in href.
+        assert_eq!(
+            inline("[a](https://x/'onmouseover='y)"),
+            format!("<a href=\"https://x/&#39;onmouseover=&#39;y{LINK}a</a>")
+        );
+        // `<`, `>` and `&` in href.
+        assert_eq!(
+            inline("[a](https://x/<b>&c)"),
+            format!("<a href=\"https://x/&lt;b&gt;&amp;c{LINK}a</a>")
+        );
+        // Quotes in a link's text: escaped as text, not attribute.
+        assert_eq!(
+            inline("[\"a' b](https://x)"),
+            format!("<a href=\"https://x{LINK}&quot;a&#39; b</a>")
+        );
+        const IMG: &str = "<img src=\"/files/00ff00ff00ff00ff-tela.png\" alt=\"";
+        // Double quote in alt.
+        assert_eq!(
+            inline("![a\"onerror=\"alert(1)](00ff00ff00ff00ff-tela.png)"),
+            format!("{IMG}a&quot;onerror=&quot;alert(1)\">")
+        );
+        // Single quote in alt.
+        assert_eq!(
+            inline("![a'onerror='alert(1)](00ff00ff00ff00ff-tela.png)"),
+            format!("{IMG}a&#39;onerror=&#39;alert(1)\">")
+        );
+        // `<`, `>` and `&` in alt.
+        assert_eq!(
+            inline("![<b>&c](00ff00ff00ff00ff-tela.png)"),
+            format!("{IMG}&lt;b&gt;&amp;c\">")
+        );
+        // A quote in an image's target: not an attached image, text whole.
+        assert_eq!(
+            inline("![x](00ff\"onerror=\"y.png)"),
+            "![x](00ff&quot;onerror=&quot;y.png)"
+        );
+        assert_eq!(
+            inline("![x](00ff'onerror='y.png)"),
+            "![x](00ff&#39;onerror=&#39;y.png)"
+        );
+        // The same through the body's Markdown, as the item page draws it.
+        assert_eq!(
+            markdown("[a](https://x/\"y) ![b'c](00ff00ff00ff00ff-tela.png)"),
+            format!("<p><a href=\"https://x/&quot;y{LINK}a</a> {IMG}b&#39;c\"></p>")
+        );
+    }
+
     /// #412: a line of 1 MiB with a `[` at every few bytes and no `](`
     /// (minified JSON), a `](` at every few and no `)`, or `[a](http://x`
     /// repeated up to one ` )` (every target sharing that `)` and that
