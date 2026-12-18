@@ -354,6 +354,17 @@ fn hook(dir: &Path, event: &str, session: &str) -> String {
 
 /// [`hook`] with more fields in the event's input.
 fn hook_with(dir: &Path, event: &str, session: &str, more: serde_json::Value) -> String {
+    let out = hook_run(dir, event, session, more);
+    assert!(
+        out.status.success(),
+        "hook {event}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// [`hook_with`], whether it succeeds or not.
+fn hook_run(dir: &Path, event: &str, session: &str, more: serde_json::Value) -> Output {
     use std::io::Write;
     use std::process::Stdio;
     let mut input = serde_json::json!({
@@ -384,13 +395,41 @@ fn hook_with(dir: &Path, event: &str, session: &str, more: serde_json::Value) ->
         .unwrap()
         .write_all(input.as_bytes())
         .unwrap();
-    let out = child.wait_with_output().unwrap();
+    child.wait_with_output().unwrap()
+}
+
+/// Holds the database at `db` whole, as long as the connection it returns
+/// lives: no other connection reads it, and one that tries is busy past
+/// its timeout.
+fn hold_whole(db: &Path) -> rusqlite::Connection {
+    let lock = rusqlite::Connection::open(db).unwrap();
+    lock.execute_batch(
+        "PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; \
+         UPDATE sessions SET ended_at = ended_at;",
+    )
+    .unwrap();
+    let reader =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    reader.busy_timeout(std::time::Duration::ZERO).unwrap();
     assert!(
-        out.status.success(),
-        "hook {event}: {}",
-        String::from_utf8_lossy(&out.stderr)
+        reader
+            .query_row("SELECT count(*) FROM sessions", [], |r| r.get::<_, i64>(0))
+            .is_err(),
+        "held whole"
     );
-    String::from_utf8(out.stdout).unwrap()
+    lock
+}
+
+/// `out` is a failure whose message names the database at `db`: the one
+/// that could not be read.
+fn fails_naming(out: &Output, db: &Path) {
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && err.contains(&db.display().to_string()),
+        "{err}"
+    );
+    assert!(!err.contains("nomd init"), "{err}");
 }
 
 /// A commit on the current branch.
@@ -1736,9 +1775,11 @@ fn a_session_inside_a_nested_repository_keeps_its_database() {
 /// into a repository nested in it (a clone in vendor/) is compacted while
 /// another process holds the project's database whole, past the busy
 /// timeout, so that its start cannot even ask it whether it knows the
-/// session: it finds no database, or the nested one's own, and works
-/// there. The project's database has the mark all the same, and the
-/// session's next hook there opens its window, once.
+/// session: it fails, naming it, rather than finding no database or
+/// working in the nested one's own (#455). The project's database has the
+/// mark all the same, and the session's next hook there opens its
+/// window, once. A session that starts there meanwhile is new: it works
+/// in the nested one's database without asking the project's.
 #[test]
 fn a_compaction_is_marked_in_every_database_before_any_is_read() {
     let tmp = repo();
@@ -1762,44 +1803,43 @@ fn a_compaction_is_marked_in_every_database_before_any_is_read() {
         let dir = db.parent().unwrap().join("compactions").join("state.db");
         std::fs::read_dir(dir).map_or(0, Iterator::count)
     };
-    // The project's database held whole: no other connection reads it.
-    let held = || {
-        let lock = rusqlite::Connection::open(&db).unwrap();
-        lock.execute_batch(
-            "PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; \
-             UPDATE sessions SET ended_at = ended_at;",
-        )
-        .unwrap();
-        let reader =
-            rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .unwrap();
-        reader.busy_timeout(std::time::Duration::ZERO).unwrap();
-        assert!(
-            reader
-                .query_row("SELECT count(*) FROM sessions", [], |r| r.get::<_, i64>(0))
-                .is_err(),
-            "held whole"
-        );
-        lock
-    };
     let compact = serde_json::json!({"source": "compact"});
     hook(d, "session-start", "cc-a");
 
-    // vendor/lib has no database: the start finds none.
-    let lock = held();
-    let out = hook_with(&lib, "session-start", "cc-a", compact.clone());
+    // vendor/lib has no database: the start fails on the project's.
+    let lock = hold_whole(&db);
+    let out = hook_run(&lib, "session-start", "cc-a", compact.clone());
     drop(lock);
-    assert!(out.contains("no nomd database yet"), "{out}");
+    fails_naming(&out, &db);
     assert_eq!((epoch(), marks()), (0, 1));
     hook(&lib, "prompt", "cc-a");
     assert_eq!((epoch(), marks()), (1, 0));
 
-    // With a database of its own, the start works in that one.
+    // With a database of its own, the start does not work in that one.
     ok(&lib, &["init"]);
-    let lock = held();
-    let out = hook_with(&lib, "session-start", "cc-a", compact);
+    let lib_db = lib.join(".git").join("nomd").join("state.db");
+    let knows = |session: &str| -> bool {
+        rusqlite::Connection::open(&lib_db)
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM sessions WHERE external_id = ?1",
+                [session],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+            > 0
+    };
+    let lock = hold_whole(&db);
+    let out = hook_run(&lib, "session-start", "cc-a", compact);
+    fails_naming(&out, &db);
+    assert!(!knows("cc-a"));
+    // A new session, and its next message: the nested one's, the
+    // project's never read.
+    let startup = serde_json::json!({"source": "startup"});
+    hook_with(&lib, "session-start", "cc-new", startup);
+    hook(&lib, "prompt", "cc-new");
+    assert!(knows("cc-new"));
     drop(lock);
-    assert!(!out.contains("no nomd database yet"), "{out}");
     assert_eq!((epoch(), marks()), (1, 1), "the project's waits");
     hook(d, "prompt", "cc-a");
     assert_eq!((epoch(), marks()), (2, 0));
@@ -1813,7 +1853,8 @@ fn a_compaction_is_marked_in_every_database_before_any_is_read() {
 /// project's branch, and its handoff is its session's. A person (no
 /// variable), and a session no database above knows (one that started
 /// inside), get the nested repository's database or are asked for `nomd
-/// init` (#196). `--db` wins over the session.
+/// init` (#196). `--db` wins over the session. A path it gives is read
+/// from where it runs; a project's database it cannot read fails it.
 #[test]
 fn the_agents_nomd_inside_a_nested_repository_finds_its_sessions_database() {
     let tmp = repo();
@@ -1932,6 +1973,49 @@ fn the_agents_nomd_inside_a_nested_repository_finds_its_sessions_database() {
         ),
         "4"
     );
+    drop(conn);
+
+    // A file it imports by a path given from inside: read from there,
+    // recorded by its path from the project's root, in the project's
+    // database.
+    std::fs::write(clone.join("TODO.md"), "- [ ] Imported from inside\n").unwrap();
+    let applied = ok_as(&clone, &["import-md", "TODO.md", "--apply"], Some("cc-a"));
+    assert!(
+        applied.contains("vendor/lib/TODO.md (List(Task))") && applied.contains("1 item(s)"),
+        "{applied}"
+    );
+    assert!(!titles(&clone).contains("Imported from inside"));
+    let imported = titles(d)
+        .lines()
+        .find(|l| l.contains("Imported from inside"))
+        .and_then(|l| l.split_whitespace().next())
+        .map(|id| id.trim_start_matches('#').to_owned())
+        .unwrap();
+    let show = ok(d, &["show", &imported]);
+    assert!(show.contains("file: vendor/lib/TODO.md"), "{show}");
+
+    // The project's database cannot be read (#455): busy past its
+    // timeout, then not a database at all. It may be the session's, so
+    // the agent's nomd fails, naming it, instead of writing in the nested
+    // repository's database or asking for `nomd init` where there is
+    // none. A person, and a session that started inside, read nothing
+    // above.
+    let fresh = d.join("vendor").join("fresh");
+    nested_repo(&fresh);
+    let lock = hold_whole(&db);
+    fails_naming(&run_as(&clone, &["add", "while held"], Some("cc-a")), &db);
+    drop(lock);
+    std::fs::rename(&db, db.with_extension("saved")).unwrap();
+    std::fs::write(&db, vec![b'x'; 4096]).unwrap();
+    for dir in [&clone, &sub, &fresh] {
+        fails_naming(&run_as(dir, &["add", "unreadable"], Some("cc-a")), &db);
+    }
+    for dir in [&clone, &sub] {
+        let titles = titles(dir);
+        assert!(!titles.contains("while held") && !titles.contains("unreadable"));
+    }
+    asks_init(run(&fresh, &["ls"]));
+    ok_as(&clone, &["ls"], Some("cc-in-clone"));
 }
 
 /// #290: a repository never initialized, below a folder with a database

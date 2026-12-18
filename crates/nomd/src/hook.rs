@@ -92,6 +92,10 @@
 //! submodule, a clone in vendor/), the session keeps the database that
 //! knows it, found above, and git is read in that database's worktree
 //! ([`locate`]); the nomd its agent runs finds them the same way (#455).
+//! A database on the way that cannot be read, or stays busy past its
+//! timeout, may be the session's: the hook (the message's blocks) and
+//! the command fail, naming it, instead of working in another one or
+//! saying there is none.
 //!
 //! Context goes out as `hookSpecificOutput.additionalContext`, which
 //! Claude Code passes on whole up to 10,000 characters: the start, the
@@ -579,7 +583,13 @@ fn handle(event: Event, db: Option<PathBuf>, input: Input) -> Result<Option<Stri
         }
         (token, marked)
     });
-    let place = locate(&cwd, db, Some(session), true)?;
+    // A session that has just started (`startup`, or the one a /clear
+    // opens) is new: no database knows it, so the nearest is its own, and
+    // asking the others would only wait on, or fail by, one that is not
+    // (#455).
+    let new = event == Event::SessionStart
+        && matches!(input.source.as_deref(), Some("startup" | "clear"));
+    let place = locate(&cwd, db, (!new).then_some(session), true)?;
     // Found only with git, none of the candidates.
     if let Some((token, marked)) = &compaction
         && !marked.contains(&place.db)
@@ -1062,10 +1072,22 @@ pub(crate) struct Place {
 /// started inside the nested repository keeps the nearest database, or
 /// has none (#196). The command its agent runs (`CLAUDE_CODE_SESSION_ID`,
 /// #61) finds it the same way (#455); one with no session (`None`: a
-/// person at a terminal) the nearest. `git`: the database is found with
-/// git ([`location::find`]); otherwise from the `.git` entries, with git
-/// only when nothing else finds one (the hooks before every tool call,
-/// #202).
+/// person at a terminal, or a session that has just started, which no
+/// database knows) the nearest. `git`: the database is found with git
+/// ([`location::find`]); otherwise from the `.git` entries, with git only
+/// when nothing else finds one (the hooks before every tool call, #202).
+///
+/// Each database is asked only when the answer can change the choice,
+/// and once: none when there is no other database on the way up (the
+/// nearest is the session's either way: the common case, a session in
+/// its own project); a database shared by worktrees, found from a
+/// worktree and from the main one above it, once. A database that cannot
+/// be read, or stays busy past its timeout, may be the one that has the
+/// session: it fails the search, naming it, instead of letting the
+/// session work in another (the nested repository's, which would get its
+/// writes and its compactions) or be told there is no database (#455).
+/// The first such failure ends it, so the search waits at most one
+/// timeout.
 pub(crate) fn locate(
     cwd: &Path,
     db: Option<PathBuf>,
@@ -1089,26 +1111,49 @@ pub(crate) fn locate(
         location::find_without_git(cwd)
     };
     if let Some(session) = session {
-        if let Some(p) = &nearest
-            && db::knows_session(p, session)
-        {
-            return Ok(here(p.clone(), false));
+        let mut above: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for (p, dir) in location::all_without_git(cwd) {
+            let mut seen = nearest.iter().chain(above.iter().map(|(q, _)| q));
+            if !seen.any(|q| same_file(q, &p)) {
+                above.push((p, dir));
+            }
         }
-        let above = location::all_without_git(cwd)
-            .into_iter()
-            .find(|(p, _)| Some(p) != nearest.as_ref() && db::knows_session(p, session));
-        if let Some((db, dir)) = above {
-            return Ok(Place {
-                db,
-                dir,
-                explicit: false,
-            });
+        let knows = |p: &Path| {
+            db::knows_session(p, session)
+                .with_context(|| format!("reading {} to find the session's database", p.display()))
+        };
+        if !above.is_empty() {
+            if let Some(p) = &nearest
+                && knows(p)?
+            {
+                return Ok(here(p.clone(), false));
+            }
+            for (db, dir) in above {
+                if knows(&db)? {
+                    return Ok(Place {
+                        db,
+                        dir,
+                        explicit: false,
+                    });
+                }
+            }
         }
     }
     match nearest.or_else(|| if git { None } else { location::find(cwd) }) {
         Some(p) => Ok(here(p, false)),
         None => Err(NoDatabase(cwd.to_owned()).into()),
     }
+}
+
+/// Whether `a` and `b` are the same database file: the same path, or
+/// one file once links, case and short names are resolved (git spells
+/// the path its way, the `.git` entries theirs).
+fn same_file(a: &Path, b: &Path) -> bool {
+    a == b
+        || matches!(
+            (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+            (Ok(x), Ok(y)) if x == y
+        )
 }
 
 /// Every database a hook of a Claude Code session run in `cwd` may work
@@ -1118,8 +1163,8 @@ pub(crate) fn locate(
 /// [`locate`] picks from by asking each whether it knows the session. The
 /// SessionStart hook after a compaction marks it in all of them before
 /// [`locate`] opens any: a database busy past its timeout, or one that
-/// cannot be read, would make it pick another, or none, or the hook could
-/// be stopped while it waits. A database that does not know the session
+/// cannot be read, fails the hook there (#455), and the hook could be
+/// stopped while it waits. A database that does not know the session
 /// has nothing to reopen, and its mark goes with the next start on it
 /// ([`take_compactions`]); one that does, the session's or another that
 /// gave the conversation something too, opens its window.

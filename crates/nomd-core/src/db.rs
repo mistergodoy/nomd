@@ -155,22 +155,26 @@ pub fn pending_migration(path: &Path) -> Result<Option<i64>> {
 /// Whether the database at `path` has the session Claude Code knows as
 /// `external_id`, read without opening it for writing (no migration):
 /// which of the databases on the way up a hook's session belongs to
-/// (#261). `false` when it cannot be read; whoever opens it then says why.
-pub fn knows_session(path: &Path, external_id: &str) -> bool {
+/// (#261). `false` only as the database's answer: it has no such session,
+/// or no schema yet (version 0, a file nomd never opened). One that cannot
+/// be opened or read, busy past the timeout included, is an error (#455):
+/// it may have the session, and whoever asks must not take another
+/// database for the session's.
+pub fn knows_session(path: &Path, external_id: &str) -> Result<bool> {
     use rusqlite::OpenFlags;
-    let Ok(conn) = Connection::open_with_flags(
+    let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) else {
-        return false;
-    };
-    let _ = conn.busy_timeout(Duration::from_secs(5));
-    conn.query_row(
+    )?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    if user_version(&conn)? == 0 {
+        return Ok(false);
+    }
+    Ok(conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM sessions WHERE external_id = ?1)",
         [external_id.trim()],
         |r| r.get(0),
-    )
-    .unwrap_or(false)
+    )?)
 }
 
 /// Refuses a connection whose database a newer binary migrated after it

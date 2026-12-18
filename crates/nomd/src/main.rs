@@ -1354,8 +1354,9 @@ fn run(cli: Cli, name: &str) -> Result<()> {
     // knows its session, as its hooks do: gone into a repository nested in
     // the project (a submodule, a clone in vendor/), it would find there
     // that one's database, or none (#455). Git is read in `dir`, the
-    // worktree that database was found from. Anyone else: the nearest
-    // database (#196).
+    // worktree that database was found from. A database on the way that
+    // cannot be read fails the command, naming it: it may be the
+    // session's. Anyone else: the nearest database (#196).
     let hook::Place {
         db: path,
         dir,

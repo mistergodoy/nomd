@@ -16,7 +16,9 @@
 //! the nested repository (`cd`) stays in the database that knows it, and
 //! its hooks look for it above ([`all_without_git`], #261), as does the
 //! nomd its agent runs, which has the session in `CLAUDE_CODE_SESSION_ID`
-//! (#455).
+//! (#455). A database on the way that cannot be read, which may be the
+//! session's, stops the search with an error instead of passing it on to
+//! another (`db::knows_session`).
 
 use std::path::{Component, Path, PathBuf};
 
@@ -65,8 +67,8 @@ pub fn find_without_git(cwd: &Path) -> Option<PathBuf> {
 /// whose session went into a repository nested in its project (a
 /// submodule, a clone in vendor/) looks for the database that knows it
 /// above that one (#261), and so does the nomd its agent runs (#455).
-/// The same database may come more than once,
-/// from a worktree and from the main one.
+/// The same database may come more than once, from a worktree and from
+/// the main one: whoever asks each one about the session asks it once.
 pub fn all_without_git(cwd: &Path) -> Vec<(PathBuf, PathBuf)> {
     cwd.ancestors()
         .filter_map(|dir| database_in(dir).flatten().map(|p| (p, dir.to_owned())))

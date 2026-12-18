@@ -72,7 +72,10 @@ the selection is mechanical only.
   runs (it has the session in `CLAUDE_CODE_SESSION_ID`), and what it writes
   through the MCP server takes the branch of the worktree it is in. A
   person at a terminal inside the nested repository gets that one's
-  database, or is asked for `nomd init`.
+  database, or is asked for `nomd init`. A database on the way up that
+  cannot be read, or stays busy, may be the session's: the hook or the
+  command fails and names it, instead of working in the nested one or
+  asking for `nomd init`.
 - **One write path.** The agent never runs SQL. The MCP tools and the CLI call
   the same core operations; each is one `BEGIN IMMEDIATE` transaction that
   validates, writes and appends an event (who, which session, which branch).
