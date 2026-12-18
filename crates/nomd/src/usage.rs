@@ -334,9 +334,24 @@ pub const CLI: &[Entry] = &[
             ),
             ex("nomd start 12", "Item 12.", "O item 12."),
             ex(
+                "nomd start --tag contexto",
+                "The next to-do item about one topic (a name or an alias), whatever this worktree's focus.",
+                "O próximo item da lista A Fazer de um assunto (nome ou apelido), qualquer que seja o foco desta worktree.",
+            ),
+            ex(
+                "nomd start --all-topics",
+                "The next to-do item, past this worktree's focus.",
+                "O próximo item da lista A Fazer, além do foco desta worktree.",
+            ),
+            ex(
                 "nomd start --review",
                 "Takes work in review that this conversation did not submit, to review it.",
                 "Pega trabalho em revisão que esta conversa não enviou, para revisar.",
+            ),
+            ex(
+                "nomd start --review --tag contexto",
+                "The same, only work in review about one topic.",
+                "O mesmo, só trabalho em revisão de um assunto.",
             ),
         ],
     },
@@ -1018,9 +1033,19 @@ pub const MCP: &[Entry] = &[
             ),
             ex(r#"{"id": 12}"#, "Item 12.", "O item 12."),
             ex(
+                r#"{"tags": ["contexto"]}"#,
+                "The next to-do item about one topic, whatever the worktree's focus.",
+                "O próximo item da lista A Fazer de um assunto, qualquer que seja o foco da worktree.",
+            ),
+            ex(
                 r#"{"review": true}"#,
                 "Work in review this conversation did not submit, to approve or return.",
                 "Trabalho em revisão que esta conversa não enviou, para aprovar ou devolver.",
+            ),
+            ex(
+                r#"{"review": true, "tags": ["contexto"]}"#,
+                "The same, only work in review about one topic.",
+                "O mesmo, só trabalho em revisão de um assunto.",
             ),
         ],
     },

@@ -3207,3 +3207,123 @@ fn work_returned_out_of_a_worktrees_focus_says_so() {
     );
     a.close();
 }
+
+/// #635 over MCP: start without an id takes from the list todo shows with
+/// the same options: tags by a topic's name or alias, past the worktree's
+/// focus; an unknown word refused with the nearest topics; the focus
+/// without them, all_topics past it; with review, tags keep the work in
+/// review of a topic. The filters are refused with an id, and all_topics
+/// with review, which does not follow the focus.
+#[test]
+fn start_by_topic_over_mcp() {
+    use nomd_core::topics::{NewTopic, NoJudge};
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let mut s = Store::open(&db, Actor::default()).unwrap();
+    for (name, description, aliases) in [
+        (
+            "parser",
+            "Lexer, parser and syntax errors of the input",
+            vec!["grammar".to_owned()],
+        ),
+        (
+            "cli",
+            "Command line flags, exit codes and terminal output",
+            vec![],
+        ),
+    ] {
+        let seen = s.list_topics().unwrap().0;
+        let new = NewTopic {
+            name: name.into(),
+            description: description.into(),
+            aliases,
+            seen_version: Some(seen),
+            ..Default::default()
+        };
+        s.create_topic(new, &NoJudge).unwrap();
+    }
+    for (title, tags) in [
+        ("Write the README", vec![]),
+        ("Add --json", vec!["cli"]),
+        ("Write the lexer", vec!["parser"]),
+        ("Parse the flags", vec!["parser"]),
+    ] {
+        let mut new = nomd_core::NewItem::new(nomd_core::Kind::Task, title);
+        new.tags = tags.into_iter().map(str::to_owned).collect();
+        s.create_item(new).unwrap();
+    }
+    s.set_review_kinds(&[nomd_core::Kind::Task]).unwrap();
+    s.start_session(Some("cc-a")).unwrap();
+    s.start_session(Some("cc-b")).unwrap();
+    drop(s);
+    // This worktree works on the cli, as `nomd focus` run here sets it.
+    let out = Command::new(env!("CARGO_BIN_EXE_nomd"))
+        .args(["focus", "cli"])
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env("NOMD_KIND_JUDGE", "off")
+        .env("NOMD_RELEVANCE", "off")
+        .env("NOMD_DB", &db)
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let mut a = Client::spawn_as(&db, Some("cc-a"));
+    a.initialize();
+    // Tags pass over the focus, by name or alias (`tag`, one string).
+    let r = a.ok("start", json!({"tags": ["parser"]}));
+    assert!(r.starts_with("#3 -> in_progress"), "{r}");
+    let r = a.ok("start", json!({"tag": "grammar"}));
+    assert!(r.starts_with("#4 -> in_progress"), "{r}");
+    let err = a.refused("start", json!({"tags": ["parsr"]}));
+    assert!(
+        err.contains("'parsr' is not a topic") && err.contains("Did you mean 'parser'"),
+        "{err}"
+    );
+    let err = a.refused("start", json!({"tags": ["parser"]}));
+    assert!(
+        err.contains("nothing to do in the topics given (parser)"),
+        "{err}"
+    );
+    let err = a.refused("start", json!({"id": 1, "tags": ["cli"]}));
+    assert!(err.contains("leave them out with id"), "{err}");
+    let err = a.refused("start", json!({"review": true, "all_topics": true}));
+    assert!(err.contains("which review does not follow"), "{err}");
+    // Without tags, the focus; then past it.
+    let r = a.ok("start", json!({}));
+    assert!(r.starts_with("#2 -> in_progress"), "{r}");
+    let err = a.refused("start", json!({}));
+    assert!(
+        err.contains("nothing to do in this worktree's focus (cli)")
+            && err.contains("outside the focus: 1 more"),
+        "{err}"
+    );
+    let r = a.ok("start", json!({"all_topics": true}));
+    assert!(r.starts_with("#1 -> in_progress"), "{r}");
+    for id in [2, 3] {
+        a.ok(
+            "set_status",
+            json!({"id": id, "status": "review", "summary": "Written (abc1234)", "no_notes": "x"}),
+        );
+    }
+    a.close();
+
+    // Another conversation reviews: tags keep the work in review of a
+    // topic, #2, the first in review, left for later.
+    let mut b = Client::spawn_as(&db, Some("cc-b"));
+    b.initialize();
+    let r = b.ok("start", json!({"review": true, "tags": ["grammar"]}));
+    assert!(r.starts_with("#3 in review"), "{r}");
+    let err = b.refused("start", json!({"review": true, "tags": ["parser"]}));
+    assert!(
+        err.contains("nothing to review in the topics given (parser)"),
+        "{err}"
+    );
+    let r = b.ok("start", json!({"review": true}));
+    assert!(r.starts_with("#2 in review"), "{r}");
+    b.close();
+}

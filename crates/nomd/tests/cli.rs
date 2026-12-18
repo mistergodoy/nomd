@@ -478,6 +478,114 @@ fn todo_by_topic_and_the_focus() {
     assert!(ok(d, &db, &["todo"]).contains("New work"));
 }
 
+/// #635: `start` without an id takes from the list `todo` shows with the
+/// same options: `--tag` by a topic's name or alias, past this worktree's
+/// focus; an unknown word refused with the nearest topics; the focus
+/// without it, `--all-topics` past it; and with `--review`, `--tag` keeps
+/// the work in review of a topic.
+#[test]
+fn start_by_topic_and_the_focus() {
+    use nomd_core::topics::{NewTopic, NoJudge};
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    ok(d, &db, &["init"]);
+    let mut s = nomd_core::Store::open(&db, nomd_core::Actor::default()).unwrap();
+    for (name, description, aliases) in [
+        (
+            "parser",
+            "Lexer, parser and syntax errors of the input",
+            vec!["grammar".to_owned()],
+        ),
+        (
+            "cli",
+            "Command line flags, exit codes and terminal output",
+            vec![],
+        ),
+    ] {
+        let seen = s.list_topics().unwrap().0;
+        let new = NewTopic {
+            name: name.into(),
+            description: description.into(),
+            aliases,
+            seen_version: Some(seen),
+            ..Default::default()
+        };
+        s.create_topic(new, &NoJudge).unwrap();
+    }
+    drop(s);
+    ok(d, &db, &["add", "Write the README"]);
+    ok(d, &db, &["add", "Add --json", "--tag", "cli"]);
+    ok(d, &db, &["add", "Write the lexer", "--tag", "parser"]);
+    ok(d, &db, &["add", "Parse the flags", "--tag", "parser"]);
+    ok(d, &db, &["focus", "cli"]);
+    let refused = |args: &[&str]| {
+        let out = nomd(d, &db, args);
+        assert!(!out.status.success(), "nomd {args:?} was not refused");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+
+    // --tag passes over the focus, by name or alias.
+    let r = ok(d, &db, &["start", "--tag", "parser"]);
+    assert!(r.starts_with("#3 -> in_progress"), "{r}");
+    let r = ok(d, &db, &["start", "--tag", "grammar"]);
+    assert!(r.starts_with("#4 -> in_progress"), "{r}");
+    let err = refused(&["start", "--tag", "parsr"]);
+    assert!(
+        err.contains("'parsr' is not a topic") && err.contains("Did you mean 'parser'"),
+        "{err}"
+    );
+    let err = refused(&["start", "--tag", "parser"]);
+    assert!(
+        err.contains("nothing to do in the topics given (parser)"),
+        "{err}"
+    );
+    // The filters pick from a list: an id names the item.
+    refused(&["start", "1", "--tag", "cli"]);
+    refused(&["start", "1", "--all-topics"]);
+
+    // Without --tag, the focus; then past it.
+    let r = ok(d, &db, &["start"]);
+    assert!(r.starts_with("#2 -> in_progress"), "{r}");
+    let err = refused(&["start"]);
+    assert!(
+        err.contains("nothing to do in this worktree's focus (cli)")
+            && err.contains("outside the focus: 1 more"),
+        "{err}"
+    );
+    let r = ok(d, &db, &["start", "--all-topics"]);
+    assert!(r.starts_with("#1 -> in_progress"), "{r}");
+
+    // Review: --tag keeps the work in review of a topic, the first in
+    // review (#2) left for another one.
+    ok(d, &db, &["review", "on"]);
+    for id in ["2", "3"] {
+        ok(
+            d,
+            &db,
+            &[
+                "status",
+                id,
+                "review",
+                "--summary",
+                "written",
+                "--no-notes",
+                "x",
+            ],
+        );
+    }
+    let r = ok(d, &db, &["start", "--review", "--tag", "grammar"]);
+    assert!(r.starts_with("#3 in review"), "{r}");
+    let err = refused(&["start", "--review", "--tag", "parser"]);
+    assert!(
+        err.contains("nothing to review in the topics given (parser)"),
+        "{err}"
+    );
+    refused(&["start", "--review", "--all-topics"]);
+    let r = ok(d, &db, &["start", "--review"]);
+    assert!(r.starts_with("#2 in review"), "{r}");
+}
+
 /// #194: `git init` in a project that used `.nomd/state.db`: `nomd init`
 /// does not make a second database in the git directory.
 #[test]

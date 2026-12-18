@@ -1290,24 +1290,12 @@ impl Store {
     }
 
     /// Starts work on an item (#215): `id`, or the first of the to-do
-    /// list (the worktree's focus applies) that no other holder has. Claims it for `by` and moves it
-    /// to in_progress. Returns its id.
+    /// list (the worktree's focus applies) that no other holder has
+    /// ([`Store::start_next`] with no topic). Claims it for `by` and moves
+    /// it to in_progress. Returns its id.
     pub fn start_item(&mut self, id: Option<i64>, by: &str) -> Result<i64> {
-        let id = match id {
-            Some(id) => id,
-            None => self
-                .todo_view(&[], false, false)?
-                .items
-                .iter()
-                // What another conversation holds is its work.
-                .find(|i| i.claimed_by.as_deref().is_none_or(|h| h == by))
-                .map(|i| i.id)
-                .ok_or_else(|| {
-                    Error::invalid(
-                        "nothing to do: the to-do list is empty, or other sessions hold \
-                         what is in it",
-                    )
-                })?,
+        let Some(id) = id else {
+            return self.start_next(by, &[], false, false);
         };
         // Nothing is claimed for work that cannot start.
         let cur = self.get_item(id)?;
@@ -1335,6 +1323,54 @@ impl Store {
             self.set_status(id, Status::InProgress, None)?;
         }
         Ok(id)
+    }
+
+    /// Starts the first item of the to-do list as `todo` lists it with the
+    /// same filter ([`Store::todo_view`], #635) that no other holder has:
+    /// with `tags`, of any of those topics (every one with `all_tags`),
+    /// whatever the worktree's focus; without, of the focus unless
+    /// `all_topics`. Claims it for `by` and moves it to in_progress, as
+    /// [`Store::start_item`] does. Returns its id.
+    pub fn start_next(
+        &mut self,
+        by: &str,
+        tags: &[String],
+        all_tags: bool,
+        all_topics: bool,
+    ) -> Result<i64> {
+        let view = self.todo_view(tags, all_tags, all_topics)?;
+        let next = view
+            .items
+            .iter()
+            // What another conversation holds is its work.
+            .find(|i| i.claimed_by.as_deref().is_none_or(|h| h == by))
+            .map(|i| i.id);
+        let Some(id) = next else {
+            use std::fmt::Write as _;
+            // The refusal names the filter: an empty list in it is not an
+            // empty to-do list.
+            let mut msg = String::from("nothing to do");
+            if !tags.is_empty() {
+                let every = if all_tags { ", every one" } else { "" };
+                let _ = write!(msg, " in the topics given ({}{every})", tags.join(", "));
+            } else if !view.focus.is_empty() {
+                let _ = write!(msg, " in this worktree's focus ({})", view.focus.join(", "));
+            }
+            msg.push_str(": the to-do list is empty");
+            if !tags.is_empty() || !view.focus.is_empty() {
+                msg.push_str(" there");
+            }
+            msg.push_str(", or other sessions hold what is in it");
+            if view.outside > 0 {
+                let _ = write!(
+                    msg,
+                    "; outside the focus: {} more (start with all topics takes from them)",
+                    view.outside
+                );
+            }
+            return Err(Error::invalid(msg));
+        };
+        self.start_item(Some(id), by)
     }
 
     /// Closes an item as done with what was done (#215): `summary` (what
@@ -1541,56 +1577,27 @@ impl Store {
     }
 
     /// Takes work in review to review it (#553): `id`, or the first in
-    /// review (priority, then the longest waiting) that no one holds and
-    /// that `by` did not submit. Claims it for `by`, so two reviewers do
-    /// not take the same. Returns its id.
+    /// review that no one holds and that `by` did not submit
+    /// ([`Store::start_next_review`] with no topic). Claims it for `by`, so
+    /// two reviewers do not take the same. Returns its id.
     pub fn start_review(&mut self, id: Option<i64>, by: &str) -> Result<i64> {
+        let Some(id) = id else {
+            return self.start_next_review(by, &[], false);
+        };
         let by = by.trim();
-        let mine = |conn: &Connection, id: i64| -> Result<bool> {
-            Ok(by != "cli" && submitter(conn, id)?.as_deref() == Some(by))
-        };
-        let id = match id {
-            Some(id) => {
-                let cur = get_item(&self.conn, id)?;
-                if cur.status != Status::Review {
-                    return Err(Error::invalid(format!(
-                        "item {id} is {}, not in review: start it without review to work on it",
-                        cur.status
-                    )));
-                }
-                if mine(&self.conn, id)? {
-                    return Err(Error::invalid(format!(
-                        "#{id} was submitted for review by this conversation: another one \
-                         reviews it (a reviewer subagent, or another session), or the owner"
-                    )));
-                }
-                id
-            }
-            None => {
-                let waiting: Vec<i64> = self
-                    .conn
-                    .prepare(
-                        "SELECT id FROM items
-                          WHERE status = 'review' AND claimed_by IS NULL AND archived = 0
-                          ORDER BY priority, updated_at, id",
-                    )?
-                    .query_map([], |r| r.get(0))?
-                    .collect::<rusqlite::Result<_>>()?;
-                let mut found = None;
-                for id in waiting {
-                    if !mine(&self.conn, id)? {
-                        found = Some(id);
-                        break;
-                    }
-                }
-                found.ok_or_else(|| {
-                    Error::invalid(
-                        "nothing to review: no work is in review, or other conversations hold \
-                         it, or this conversation submitted it",
-                    )
-                })?
-            }
-        };
+        let cur = get_item(&self.conn, id)?;
+        if cur.status != Status::Review {
+            return Err(Error::invalid(format!(
+                "item {id} is {}, not in review: start it without review to work on it",
+                cur.status
+            )));
+        }
+        if submitted_by(&self.conn, id, by)? {
+            return Err(Error::invalid(format!(
+                "#{id} was submitted for review by this conversation: another one \
+                 reviews it (a reviewer subagent, or another session), or the owner"
+            )));
+        }
         self.write(|w| {
             let n = w.conn.execute(
                 &format!(
@@ -1618,6 +1625,47 @@ impl Store {
             }
         })?;
         Ok(id)
+    }
+
+    /// Takes the first work in review (priority, then the longest waiting)
+    /// that no one holds and that `by` did not submit, to review it, as
+    /// [`Store::start_review`] does (#635): with `tags`, of any of those
+    /// topics (every one with `all_tags`), each read as `todo` reads it
+    /// ([`Store::with_topics`]). The worktree's focus does not apply: what
+    /// waits for review is taken wherever it is, as `todo` shows it.
+    /// Returns its id.
+    pub fn start_next_review(&mut self, by: &str, tags: &[String], all_tags: bool) -> Result<i64> {
+        let sql = format!(
+            "SELECT {ITEM_COLUMNS} FROM items i
+              WHERE i.status = 'review' AND i.claimed_by IS NULL AND i.archived = 0
+              ORDER BY i.priority, i.updated_at, i.id"
+        );
+        let waiting: Vec<Item> = self
+            .conn
+            .prepare(&sql)?
+            .query_map([], item_from_row)?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut next = None;
+        for item in self.with_topics(waiting, tags, all_tags)? {
+            if !submitted_by(&self.conn, item.id, by.trim())? {
+                next = Some(item.id);
+                break;
+            }
+        }
+        let Some(id) = next else {
+            let given = if tags.is_empty() {
+                String::new()
+            } else {
+                let every = if all_tags { ", every one" } else { "" };
+                format!(" in the topics given ({}{every})", tags.join(", "))
+            };
+            let there = if tags.is_empty() { "" } else { " of them" };
+            return Err(Error::invalid(format!(
+                "nothing to review{given}: no work{there} is in review, or other conversations \
+                 hold it, or this conversation submitted it"
+            )));
+        };
+        self.start_review(Some(id), by)
     }
 
     /// Who submitted work now in review (#553): the conversation's claim
@@ -3547,6 +3595,12 @@ fn submitter(conn: &Connection, id: i64) -> Result<Option<String>> {
         )
         .optional()?;
     Ok(found.and_then(|(sid, agent)| sid.map(|s| conversation_holder(s, agent.as_deref()))))
+}
+
+/// Whether `by` (a claim holder) put item `id` in review, so it does not
+/// review it (#553). The CLI out of a session (`cli`) is a person: never.
+fn submitted_by(conn: &Connection, id: i64, by: &str) -> Result<bool> {
+    Ok(by != "cli" && submitter(conn, id)?.as_deref() == Some(by))
 }
 
 /// Where work returned from review goes back to (#553): the main

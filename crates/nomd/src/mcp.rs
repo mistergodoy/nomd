@@ -912,6 +912,18 @@ pub struct Start {
     /// set_status in_progress and what is missing in reason.
     #[serde(default)]
     review: bool,
+    /// Without id: only items with any of these topics (or their aliases),
+    /// as todo takes them, whatever the worktree's focus; with review, only
+    /// work in review of them.
+    #[serde(default, alias = "tag", deserialize_with = "flex::strings")]
+    tags: Vec<String>,
+    /// With tags: only items with every topic given.
+    #[serde(default)]
+    all_tags: bool,
+    /// Without id or review: ignore the worktree's focus (`nomd focus`),
+    /// which otherwise keeps only its topics' items.
+    #[serde(default)]
+    all_topics: bool,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -1457,15 +1469,33 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Start work: the item given, or the first of the to-do list (the next one). Claims it for this session and moves it to in_progress in one step, then shows it as show does (whole, or only what changed if this conversation already got it), with the decisions and notes related to it. Fails if another session holds it. With review: takes work in review to review it instead (the item given, or the first that this conversation did not submit)."
+        description = "Start work: the item given, or the first of the to-do list (the next one). Claims it for this session and moves it to in_progress in one step, then shows it as show does (whole, or only what changed if this conversation already got it), with the decisions and notes related to it. Fails if another session holds it. Without id, the list is todo's with the same options: tags, only some topics' items, whatever the worktree's focus (a worktree with a focus takes only from its topics unless all_topics). With review: takes work in review to review it instead (the item given, or the first that this conversation did not submit; tags: only some topics' work)."
     )]
     fn start(&self, Parameters(p): Parameters<Start>) -> ToolResult {
+        // The filters pick the item from a list (#635): the id names it.
+        if p.id.is_some() && (!p.tags.is_empty() || p.all_topics) {
+            return Err(
+                "tags and all_topics pick the item start takes from the to-do list (or from the \
+                 work in review): leave them out with id, which names the item"
+                    .into(),
+            );
+        }
+        if p.review && p.all_topics {
+            return Err(
+                "all_topics lifts the worktree's focus, which review does not follow: work in \
+                 review is taken whatever its topics (tags keeps some of them)"
+                    .into(),
+            );
+        }
         if p.review {
-            return self.start_review(p.id);
+            return self.start_review(p.id, &p.tags, p.all_tags);
         }
         self.with(true, |s| {
             let holder = Self::holder(s);
-            let id = s.start_item(p.id, &holder)?;
+            let id = match p.id {
+                Some(id) => s.start_item(Some(id), &holder)?,
+                None => s.start_next(&holder, &p.tags, p.all_tags, p.all_topics)?,
+            };
             let mark = s.event_mark()?;
             // As show answers (#131): an item this conversation already got
             // comes as what changed since (the start's own claim included),
@@ -1491,11 +1521,15 @@ impl Nomd {
     }
 
     /// `start` with review (#553): takes work in review for this
-    /// conversation to review, shown as `start` shows work.
-    fn start_review(&self, id: Option<i64>) -> ToolResult {
+    /// conversation to review, shown as `start` shows work; without an id,
+    /// of the topics `tags` if any (#635).
+    fn start_review(&self, id: Option<i64>, tags: &[String], all_tags: bool) -> ToolResult {
         self.with(true, |s| {
             let holder = Self::holder(s);
-            let id = s.start_review(id, &holder)?;
+            let id = match id {
+                Some(id) => s.start_review(Some(id), &holder)?,
+                None => s.start_next_review(&holder, tags, all_tags)?,
+            };
             let mark = s.event_mark()?;
             let text = s.show_text(id, render::History::from_flags(false, false), false)?;
             let related = Self::related(s, id, "MCP start");

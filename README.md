@@ -499,6 +499,7 @@ nomd update 12 --append --body-file found.md   # complement an item: the text go
 nomd todo                            # to do: no open blocker, no open child
 nomd todo 3                          # only the next 3, and how many more
 nomd todo --tag upload               # only the items of a topic
+nomd start --tag upload              # claim and start the next item of a topic
 nomd focus upload retry              # this worktree works on these topics
 nomd rule add "Run cargo test before every commit" --always
 nomd handoff                         # pending handoffs: where sessions stopped
@@ -569,9 +570,10 @@ Two statuses keep work from ending, or stalling, out of sight:
   (`set_status` `review`), and another conversation approves it, a
   reviewer subagent included, never the one that submitted it. The
   reviewer takes the next item in review with `start` and `review`
-  (`nomd start --review`), checks it against what the summary names, and
-  approves it (`done`, with what it checked) or returns it (`in_progress`
-  with what is missing in `reason`: it goes back in progress to the main
+  (`nomd start --review`; with `--tag`, of one topic), checks it against
+  what the summary names, and approves it (`done`, with what it checked)
+  or returns it (`in_progress` with what is missing in `reason`: it goes
+  back in progress to the main
   conversation that submitted it, if that one is still open and the work
   waits on no other item; otherwise, what a subagent submitted included,
   it is left `open`, in the to-do list, or out of it while any task, bug

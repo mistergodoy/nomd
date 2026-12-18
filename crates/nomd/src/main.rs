@@ -309,7 +309,15 @@ enum Command {
     },
     /// Start work: the item given, or the first of the to-do list. Claims
     /// it and moves it to in_progress, then shows it.
+    ///
+    /// Without an id, the list is the one `todo` shows with the same
+    /// options: `--tag` keeps the items of some topics, whatever this
+    /// worktree's focus (`nomd focus`); without it, a worktree with a focus
+    /// takes only from its topics, and `--all-topics` from every one. With
+    /// `--review`, `--tag` keeps the work in review of those topics; the
+    /// focus does not apply to it.
     Start {
+        #[arg(conflicts_with_all = ["tags", "all_topics"])]
         id: Option<i64>,
         /// Take work in review to review it instead: the item given, or the
         /// first that this conversation did not submit. Approve it with
@@ -317,6 +325,16 @@ enum Command {
         /// in_progress --reason`.
         #[arg(long)]
         review: bool,
+        /// Without an id: only items with this topic (repeatable): any of
+        /// them.
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        /// With --tag: only items with every topic given.
+        #[arg(long, requires = "tags")]
+        all_tags: bool,
+        /// Without an id: ignore this worktree's focus.
+        #[arg(long, conflicts_with_all = ["tags", "review"])]
+        all_topics: bool,
     },
     /// The owner's answer to an item waiting on them: the alternative
     /// picked, or something else. Without an answer, shows what waits on
@@ -1086,19 +1104,34 @@ fn refused(e: &clap::Error) -> ExitCode {
 
 /// `nomd start` (#215): claims the item and moves it to in_progress, then
 /// shows it as `nomd show` does: in an agent's session, an item its
-/// conversation already got comes as what changed since (#493). Out of
-/// `run`, whose frame is already large.
-fn start(store: &mut Store, id: Option<i64>, review: bool) -> Result<()> {
+/// conversation already got comes as what changed since (#493). Without
+/// an id, `tags`, `all_tags` and `all_topics` pick from the list as `todo`
+/// reads them (#635); clap refuses them with an id. Out of `run`, whose
+/// frame is already large.
+fn start(
+    store: &mut Store,
+    id: Option<i64>,
+    review: bool,
+    tags: &[String],
+    all_tags: bool,
+    all_topics: bool,
+) -> Result<()> {
     let holder = store.actor().holder();
     let id = if review {
-        let id = store.start_review(id, &holder)?;
+        let id = match id {
+            Some(id) => store.start_review(Some(id), &holder)?,
+            None => store.start_next_review(&holder, tags, all_tags)?,
+        };
         let by = store
             .review_submitter(id)?
             .unwrap_or_else(|| "the owner".to_owned());
         outln!("#{id} in review (submitted by {by}), taken by {holder} to review it\n");
         id
     } else {
-        let id = store.start_item(id, &holder)?;
+        let id = match id {
+            Some(id) => store.start_item(Some(id), &holder)?,
+            None => store.start_next(&holder, tags, all_tags, all_topics)?,
+        };
         outln!("#{id} -> in_progress, claimed by {holder}\n");
         id
     };
@@ -1947,7 +1980,13 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
             outln!("{done}");
             out!("{note}");
         }
-        Command::Start { id, review } => start(store, id, review)?,
+        Command::Start {
+            id,
+            review,
+            tags,
+            all_tags,
+            all_topics,
+        } => start(store, id, review, &tags, all_tags, all_topics)?,
         Command::Answer {
             id,
             choice,

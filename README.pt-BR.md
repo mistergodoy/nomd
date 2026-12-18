@@ -440,6 +440,10 @@ nomd add "Repetir o upload no 503" -k bug -p 1 --file src/upload.rs
 nomd link 3 blocks 5
 nomd update 12 --append --body-file achado.md   # complementa um item: o texto vai no fim do corpo
 nomd todo                            # a fazer: sem bloqueio aberto, sem filho aberto
+nomd todo 3                          # só os 3 próximos, e quantos mais há
+nomd todo --tag upload               # só os itens de um assunto
+nomd start --tag upload              # pega e começa o próximo item de um assunto
+nomd focus upload retry              # esta worktree trabalha nesses assuntos
 nomd rule add "Rodar cargo test antes de todo commit" --always
 nomd handoff                         # handoffs pendentes: onde as sessões pararam
 nomd brief --set "..."               # o brief do projeto, lido por toda sessão
@@ -497,9 +501,10 @@ Dois status evitam que trabalho termine, ou pare, fora de vista:
   task, bug ou debt não vai direto para done: o agente a envia com o mesmo
   resumo e as notas (`set_status` `review`), e outra conversa aprova,
   inclusive um subagente revisor, nunca a que enviou. O revisor pega o
-  próximo item em revisão com `start` e `review` (`nomd start --review`),
-  confere com o que o resumo cita e aprova (`done`, com o que conferiu) ou
-  devolve (`in_progress` com o que falta em `reason`: volta em andamento
+  próximo item em revisão com `start` e `review` (`nomd start --review`;
+  com `--tag`, de um assunto), confere com o que o resumo cita e aprova
+  (`done`, com o que conferiu) ou devolve (`in_progress` com o que falta
+  em `reason`: volta em andamento
   para a conversa principal que enviou, se ela ainda está aberta e o
   trabalho não depende de outro item; senão, inclusive o que um subagente
   enviou, fica `open`, na lista A Fazer, ou fora dela enquanto uma task,
