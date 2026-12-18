@@ -2238,8 +2238,12 @@ fn a_folder_on_the_way_that_cannot_be_read_stops_the_search() {
 /// agent runs there, the message's hook and the one before a call to a
 /// tool, which reads the entries instead of asking git (#202), all work
 /// in the project's database, which knows the session, and so does a
-/// person there. Without the project's database the `.nomd` may be the
-/// one, and they fail naming it. Not as root (`Denied`).
+/// person there, whose `nomd init` finds it initialized. Without the
+/// project's database the `.nomd` may be the one, and they fail naming
+/// it, `nomd init` too. The same with a `.git` in the subfolder that git
+/// goes past, to the project (an empty one, a copy with its `HEAD` and
+/// nothing else): a plain folder, with git and from the `.git` entries.
+/// Not as root (`Denied`).
 #[test]
 fn a_nomd_that_cannot_be_read_below_the_database_in_git_does_not_hide_it() {
     let tmp = repo();
@@ -2255,25 +2259,49 @@ fn a_nomd_that_cannot_be_read_below_the_database_in_git_does_not_hide_it() {
         return;
     };
     let call = |id: &str| serde_json::json!({"tool_name": "mcp__nomd__show", "tool_use_id": id});
-
-    ok_as(&tools, &["add", "The session in tools"], Some("cc-a"));
-    hook(&tools, "prompt", "cc-a");
-    hook_with(&tools, "pre-tool-use", "cc-a", call("tu-1"));
-    ok(&tools, &["add", "A person in tools"]);
-    let titles = ok(d, &["ls"]);
-    assert!(titles.contains("The session in tools"), "{titles}");
-    assert!(titles.contains("A person in tools"), "{titles}");
-
     let db = d.join(".git").join("nomd").join("state.db");
-    std::fs::rename(&db, db.with_extension("saved")).unwrap();
-    fails_naming(&run_as(&tools, &["ls"], Some("cc-a")), &below, 1);
-    fails_naming(&run(&tools, &["ls"]), &below, 1);
-    fails_naming(
-        &hook_run(&tools, "pre-tool-use", "cc-a", call("tu-2")),
-        &below,
-        1,
-    );
-    std::fs::rename(db.with_extension("saved"), &db).unwrap();
+    let dot_git = tools.join(".git");
+
+    for (case, git_entry) in [
+        ("no .git", None),
+        ("empty", Some(None)),
+        ("HEAD", Some(Some("ref: refs/heads/main\n"))),
+    ] {
+        if let Some(head) = git_entry {
+            std::fs::create_dir(&dot_git).unwrap();
+            if let Some(head) = head {
+                std::fs::write(dot_git.join("HEAD"), head).unwrap();
+            }
+        }
+        let session = format!("The session in tools, {case}");
+        let person = format!("A person in tools, {case}");
+        ok_as(&tools, &["add", &session], Some("cc-a"));
+        hook(&tools, "prompt", "cc-a");
+        hook_with(&tools, "pre-tool-use", "cc-a", call(&format!("tu-{case}")));
+        ok(&tools, &["add", &person]);
+        let init = ok(&tools, &["init"]);
+        assert!(init.contains("already initialized"), "{case}: {init}");
+        let titles = ok(d, &["ls"]);
+        assert!(titles.contains(&session), "{case}: {titles}");
+        assert!(titles.contains(&person), "{case}: {titles}");
+
+        std::fs::rename(&db, db.with_extension("saved")).unwrap();
+        fails_naming(&run_as(&tools, &["ls"], Some("cc-a")), &below, 1);
+        fails_naming(&run(&tools, &["ls"]), &below, 1);
+        fails_naming(
+            &hook_run(
+                &tools,
+                "pre-tool-use",
+                "cc-a",
+                call(&format!("tu-{case}, none")),
+            ),
+            &below,
+            1,
+        );
+        fails_naming(&run(&tools, &["init"]), &below, 1);
+        std::fs::rename(db.with_extension("saved"), &db).unwrap();
+        let _ = std::fs::remove_dir_all(&dot_git);
+    }
     drop(denied);
 }
 
@@ -2284,11 +2312,13 @@ fn a_nomd_that_cannot_be_read_below_the_database_in_git_does_not_hide_it() {
 /// the project, or to no repository when the project is a folder outside
 /// git, where it used to give the `.nomd` above. The database above, which
 /// knows the session, is not taken for the nested one's: the nomd the
-/// agent runs there and its hooks fail naming the nested one's database
+/// agent runs there and its hooks fail naming the nested one's `.git`
 /// (the message blocked with 2, the call to a tool not, 1), and so does a
-/// person there, who would get the project's. Readable again, the session
-/// is back in the project's database and the person in the nested one's.
-/// Not as root (`Denied`).
+/// person there, who would get the project's, and so does `nomd init`
+/// there, which would open the project's (where git says the folder is)
+/// and call it initialized. Readable again, the session is back in the
+/// project's database and the person in the nested one's, which `nomd
+/// init` finds initialized. Not as root (`Denied`).
 #[test]
 fn a_git_entry_that_cannot_be_read_comes_before_the_databases_above() {
     let in_git = repo();
@@ -2311,11 +2341,18 @@ fn a_git_entry_that_cannot_be_read_comes_before_the_databases_above() {
         };
         let message = serde_json::json!({"prompt": "go on"});
         let call = serde_json::json!({"tool_name": "mcp__nomd__show", "tool_use_id": "tu-1"});
-        fails_naming(&run_as(&lib, &["add", "hidden"], Some(session)), &lib_db, 1);
-        fails_naming(&hook_run(&lib, "prompt", session, message), &lib_db, 2);
-        fails_naming(&hook_run(&lib, "pre-tool-use", session, call), &lib_db, 1);
-        fails_naming(&run(&lib, &["add", "A person, hidden"]), &lib_db, 1);
+        fails_naming(
+            &run_as(&lib, &["add", "hidden"], Some(session)),
+            &dot_git,
+            1,
+        );
+        fails_naming(&hook_run(&lib, "prompt", session, message), &dot_git, 2);
+        fails_naming(&hook_run(&lib, "pre-tool-use", session, call), &dot_git, 1);
+        fails_naming(&run(&lib, &["add", "A person, hidden"]), &dot_git, 1);
+        fails_naming(&run(&lib, &["init"]), &dot_git, 1);
         drop(denied);
+        let init = ok(&lib, &["init"]);
+        assert!(init.contains("already initialized"), "{init}");
 
         ok_as(&lib, &["add", "Back in the project"], Some(session));
         ok(&lib, &["add", "A person in vendor/lib"]);

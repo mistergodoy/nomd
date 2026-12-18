@@ -2330,13 +2330,33 @@ fn dispatch(
 /// run in `cwd` finds ([`location::find`]): it would split the memory in
 /// two. `path` is where it would make one. Given with `--db`, the database
 /// is the caller's choice, and this is not asked.
+///
+/// Nor does it take for this folder's a database the commands here do not
+/// use (#455): it comes to what they come to first. `path` is in the
+/// repository git says `cwd` is in, and a place before it that cannot be
+/// read (a `.git` that git goes past, which may be a repository's with a
+/// database of its own) fails them, naming it, and fails `init` the same,
+/// even with a database at `path`, which `init` would open and call
+/// initialized.
 fn refuse_second_database(cwd: &Path, path: &Path) -> Result<()> {
-    // A folder on the way that cannot be read is its own error: nothing
+    // A place on the way that cannot be read is its own error: nothing
     // tells whether the database is there (#455).
-    if location::is_file(path)? {
+    let found = location::find(cwd)?;
+    if found.as_ref().is_some_and(|f| hook::same_file(f, path)) {
         return Ok(());
     }
-    let Some(found) = location::find(cwd)? else {
+    if location::is_file(path)? {
+        // Git's word on the repository against the `.git` entries below
+        // its root, read as git reads them (git sent elsewhere, by
+        // `GIT_DIR` and `GIT_WORK_TREE`, say).
+        bail!(
+            "{} is not the database the nomd commands run here use: they find {}. Give \
+             the one meant with --db",
+            path.display(),
+            found.map_or_else(|| "none".to_owned(), |f| f.display().to_string())
+        );
+    }
+    let Some(found) = found else {
         return Ok(());
     };
     let folder = |p: &Path| {

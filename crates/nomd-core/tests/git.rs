@@ -934,3 +934,129 @@ fn every_place_on_the_way_up_comes_in_the_order_find_takes_them() {
     assert_eq!(listed(Some(&info())), (all(2), 0));
     assert_eq!(found(), None);
 }
+
+/// #455: a `.git` entry is a repository's when git takes it for one, read
+/// the same with git and from the `.git` entries (the hooks before every
+/// tool call). A `.git` folder git goes past (empty, a copy without its
+/// `HEAD`, its `objects` or its `refs`, a `HEAD` that is no ref into
+/// `refs/` nor an object id) is a plain folder, whatever it holds: its
+/// `.nomd` comes after the database in git of the repository it is in
+/// (#299), and a database in its `nomd` folder is no repository's. One git
+/// takes is a repository's, whose database comes first. Each is checked
+/// against what git says.
+#[test]
+fn a_git_folder_git_does_not_take_for_a_repository_is_a_plain_folder() {
+    if !runs_without_git_config("a_git_folder_git_does_not_take_for_a_repository_is_a_plain_folder")
+    {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let t = tmp.path();
+    let outer = t.join("repo");
+    let tools = outer.join("tools");
+    let cwd = tools.join("deep");
+    std::fs::create_dir_all(&cwd).unwrap();
+    sh(&outer, &["init", "-q", "-b", "main"]);
+    let make = |p: &Path| {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, "").unwrap();
+    };
+    let dot_git = tools.join(".git");
+    let outer_db = outer.join(".git").join("nomd").join("state.db");
+    let below = tools.join(".nomd").join("state.db");
+    let in_dot_git = dot_git.join("nomd").join("state.db");
+    make(&outer_db);
+    make(&below);
+    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap();
+    let listed = |git: Option<&git::GitInfo>| -> (Vec<std::path::PathBuf>, usize) {
+        let places = location::places(&cwd, git, location::Reach::All);
+        let list = places
+            .list
+            .into_iter()
+            .map_while(|f| f.ok().map(|f| canonical(&f.db)))
+            .take_while(|p| p.starts_with(canonical(t)))
+            .collect();
+        (list, places.own)
+    };
+
+    let head = Some("ref: refs/heads/main\n");
+    let folder = None;
+    // What tools/.git holds, by name: a file with its text, or a folder.
+    type Entries<'a> = &'a [(&'a str, Option<&'a str>)];
+    let cases: [(&str, Entries); 9] = [
+        ("empty", &[]),
+        ("only HEAD", &[("HEAD", head)]),
+        ("no refs", &[("HEAD", head), ("objects", folder)]),
+        ("no objects", &[("HEAD", head), ("refs", folder)]),
+        (
+            "HEAD no ref",
+            &[
+                ("HEAD", Some("main\n")),
+                ("objects", folder),
+                ("refs", folder),
+            ],
+        ),
+        (
+            "HEAD out of refs/",
+            &[
+                ("HEAD", Some("ref: heads/main\n")),
+                ("objects", folder),
+                ("refs", folder),
+            ],
+        ),
+        // Git asks that refs can be searched: on Windows, only that it is
+        // there.
+        (
+            "refs a file",
+            &[("HEAD", head), ("objects", folder), ("refs", Some(""))],
+        ),
+        (
+            "a repository's",
+            &[("HEAD", head), ("objects", folder), ("refs", folder)],
+        ),
+        (
+            "detached",
+            &[
+                ("HEAD", Some("0123456789abcdef0123456789abcdef01234567\n")),
+                ("objects", folder),
+                ("refs", folder),
+            ],
+        ),
+    ];
+    let mut taken = Vec::new();
+    for (case, entries) in cases {
+        let _ = std::fs::remove_dir_all(&dot_git);
+        std::fs::create_dir(&dot_git).unwrap();
+        for (name, text) in entries {
+            match text {
+                Some(text) => std::fs::write(dot_git.join(name), text).unwrap(),
+                None => std::fs::create_dir(dot_git.join(name)).unwrap(),
+            }
+        }
+        make(&in_dot_git);
+        let info = git::info(&cwd).unwrap();
+        let repository = canonical(&info.toplevel) == canonical(&tools);
+        let expected: Vec<_> = if repository {
+            taken.push(case);
+            [&in_dot_git, &below, &outer_db]
+                .iter()
+                .map(|p| canonical(p))
+                .collect()
+        } else {
+            [&outer_db, &below].iter().map(|p| canonical(p)).collect()
+        };
+        assert_eq!(listed(None), (expected.clone(), 2), "{case}");
+        assert_eq!(listed(Some(&info)), (expected.clone(), 2), "{case}");
+        let with = location::find(&cwd).unwrap().map(|p| canonical(&p));
+        let without = location::find_without_git(&cwd)
+            .unwrap()
+            .map(|p| canonical(&p));
+        assert_eq!(with, Some(expected[0].clone()), "{case}");
+        assert_eq!(without, with, "{case}");
+    }
+    let mut expected = vec!["a repository's", "detached"];
+    if cfg!(windows) {
+        expected.insert(0, "refs a file");
+    }
+    assert_eq!(taken, expected);
+}

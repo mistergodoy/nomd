@@ -78,7 +78,10 @@ the selection is mechanical only.
   asking for `nomd init`. So does a folder on the way up that cannot be
   read, where nomd cannot tell whether a database is there, when it comes
   before the database chosen (the session's; for a person, the folder's
-  own) in the order they take precedence: one after it does not matter.
+  own) in the order they take precedence: one after it does not matter;
+  `nomd init` there fails the same way. A `.git` that git does not take
+  for a repository (empty, a copy without its `HEAD`) is a plain folder
+  for nomd too, with git and without it.
 - **One write path.** The agent never runs SQL. The MCP tools and the CLI call
   the same core operations; each is one `BEGIN IMMEDIATE` transaction that
   validates, writes and appends an event (who, which session, which branch).

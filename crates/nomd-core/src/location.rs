@@ -27,7 +27,11 @@
 //! passing it on to another (`db::knows_session`); so does a place that
 //! cannot be read, where nomd cannot tell whether there is one
 //! (`unreadable`), when it comes before the database chosen: one after it
-//! does not matter.
+//! does not matter. A `.git` entry is a repository's when git takes it for
+//! one, read the same with git and without it: a `.git` git does not take
+//! (empty, a copy without its `HEAD`) is a plain folder, as it is for git,
+//! and one whose parts cannot be read is an error, since it may be a
+//! repository's (`common_dir_in`).
 
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -70,14 +74,15 @@ pub fn find(cwd: &Path) -> io::Result<Option<PathBuf>> {
 /// The database [`find`] would find, read from the `.git` entries on the
 /// way up instead of asking git (#202): a hook that runs before every
 /// shell command cannot pay for a git process (about 40 ms on Windows).
-/// A `.git` folder is the common dir; a `.git` file (a worktree, a
-/// submodule) points at the git dir, whose `commondir` file, if any,
-/// points at the common one. A `.nomd` below the root of the repository
-/// (a project copied into it, a folder initialized before it went in) is
-/// the database only when the repository has none in git, as in [`find`]
-/// (#299): one that cannot be read below the root does not matter when
-/// there is one in git (#455). `None` when that does not lead to a
-/// database: the caller falls back to [`find`]. A place before the
+/// A `.git` folder is the common dir when git takes it for a
+/// repository's, and otherwise a plain folder, as for git; a `.git` file
+/// (a worktree, a submodule) points at the git dir, whose `commondir`
+/// file, if any, points at the common one. A `.nomd` below the root of the
+/// repository (a project copied into it, a folder initialized before it
+/// went in) is the database only when the repository has none in git, as
+/// in [`find`] (#299): one that cannot be read below the root does not
+/// matter when there is one in git (#455). `None` when that does not lead
+/// to a database: the caller falls back to [`find`]. A place before the
 /// database that cannot be read is an error (`unreadable`).
 pub fn find_without_git(cwd: &Path) -> io::Result<Option<PathBuf>> {
     places(cwd, None, Reach::Own).nearest()
@@ -144,12 +149,14 @@ impl Places {
 /// another comes before it, past its own (`Reach::All`).
 ///
 /// `git`: what git says about `cwd` ([`git::info`]), the word on the
-/// repository it is in: its common dir, and that a `.git` entry below the
-/// root of its worktree is no repository's (git found none there) when it
-/// holds no database. Without it, the `.git` entries say it all, as
-/// [`find_without_git`] reads them. A `.git` entry that cannot be read may
-/// be a repository's, whose database would come first: its error comes in
-/// the place of that database.
+/// repository it is in: its root and its common dir. Every other `.git`
+/// entry on the way is read as git reads it when it looks for the
+/// repository a folder is in (`common_dir_in`), with git and without it,
+/// so that the list is the same either way: one git does not take for a
+/// repository's (an empty `.git`, a copy without its `HEAD` or its
+/// `objects`) is a plain folder, which git goes past (#455). A `.git`
+/// entry that cannot be read may be a repository's, whose database would
+/// come first: its error comes in the place of that database.
 pub fn places(cwd: &Path, git: Option<&GitInfo>, reach: Reach) -> Places {
     let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
     // The repository git found, and how far up `cwd` its root is.
@@ -177,18 +184,13 @@ pub fn places(cwd: &Path, git: Option<&GitInfo>, reach: Reach) -> Places {
             walk.repository(dir, Some(&g.common_dir), head);
             continue;
         }
-        let below_git = root.is_some_and(|(_, at)| i < at);
+        // Read as git reads it, with git or without it: below the root
+        // git found, an entry git went past is a plain folder here too.
         match common_dir_in(dir) {
             Ok(None) => walk.folder(dir),
             Ok(Some(common)) => {
                 let head = common.as_deref().and_then(|c| walk.probe(in_git(c), dir));
-                if below_git && head.is_none() {
-                    // Git went past it to the repository above: no
-                    // repository's, and no database in it.
-                    walk.folder(dir);
-                } else {
-                    walk.repository(dir, common.as_deref(), head);
-                }
+                walk.repository(dir, common.as_deref(), head);
             }
             Err(e) => walk.repository(dir, None, Some(Err(e))),
         }
@@ -269,8 +271,14 @@ impl Walk {
 }
 
 /// The git common dir of the repository whose worktree root is `dir`,
-/// read from its `.git` entry: `None` when `dir` has none; `Some(None)`
-/// when its `.git` file names no git dir (it is no `gitdir:` line).
+/// read from its `.git` entry as git reads it when it looks for the
+/// repository a folder is in: `None` when `dir` has none, or a `.git`
+/// folder git does not take for a repository's ([`git_dir`]), which git
+/// goes past as it goes past a plain folder; `Some(None)` when its `.git`
+/// file names no git dir (it is no `gitdir:` line). A `.git` file git
+/// cannot use (no `gitdir:` line, one that leads nowhere) makes git fail
+/// there instead of going past it: it is a repository's for nomd, with no
+/// database in git, with git or without it, since git gives no word there.
 fn common_dir_in(dir: &Path) -> io::Result<Option<Option<PathBuf>>> {
     let dot_git = dir.join(".git");
     let meta = match std::fs::metadata(&dot_git) {
@@ -279,7 +287,7 @@ fn common_dir_in(dir: &Path) -> io::Result<Option<Option<PathBuf>>> {
         Err(e) => return Err(unreadable(&dot_git, e)),
     };
     if meta.is_dir() {
-        return Ok(Some(Some(dot_git)));
+        return Ok(git_dir(&dot_git)?.map(Some));
     }
     if !meta.is_file() {
         return Ok(None);
@@ -297,14 +305,99 @@ fn common_dir_in(dir: &Path) -> io::Result<Option<Option<PathBuf>>> {
     else {
         return Ok(Some(None));
     };
-    // A worktree's git dir says where the common one is; a submodule's,
-    // or a main worktree's, is it.
+    match common_of(&git_dir) {
+        Ok(common) => Ok(Some(Some(common))),
+        Err((path, e)) => Err(unreadable(&path, e)),
+    }
+}
+
+/// The common dir of the git dir `git_dir`: a worktree's says where it is
+/// (its `commondir` file); a submodule's, or a main worktree's, is it. The
+/// error says which file could not be read.
+fn common_of(git_dir: &Path) -> Result<PathBuf, (PathBuf, io::Error)> {
     let commondir = git_dir.join("commondir");
-    Ok(Some(Some(match std::fs::read_to_string(&commondir) {
-        Ok(c) => lexical(&git_dir.join(c.trim())),
-        Err(e) if absent(&e) || e.kind() == io::ErrorKind::InvalidData => git_dir,
-        Err(e) => return Err(unreadable(&commondir, e)),
-    })))
+    match std::fs::read_to_string(&commondir) {
+        Ok(c) => Ok(lexical(&git_dir.join(c.trim()))),
+        Err(e) if absent(&e) || e.kind() == io::ErrorKind::InvalidData => Ok(git_dir.to_owned()),
+        Err(e) => Err((commondir, e)),
+    }
+}
+
+/// The common dir of the folder `dot_git` (a `.git`) when git takes it for
+/// a repository's, as it does when it looks for the repository a folder
+/// is in (`is_git_directory` in git's `setup.c`): a `HEAD` git takes for
+/// one ([`head`]), and `objects` and `refs` folders in its common dir.
+/// `None` when it does not (an empty `.git`, a copy without its `HEAD` or
+/// its `objects`): git goes past it, to the repository above or to none,
+/// and so does nomd, with git and without it (#455). What it holds is not
+/// looked at, a database in its `nomd` folder included: no repository's.
+/// A part of it that cannot be read is an error: git goes past that one
+/// too, but it may be a repository's, whose database would come first.
+fn git_dir(dot_git: &Path) -> io::Result<Option<PathBuf>> {
+    let fail = |path: &Path, e: io::Error| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "could not read {} ({e}) to tell whether {} is a git repository's, whose \
+                 nomd database would come before the others: nomd does not take another one \
+                 for it; make it, and the folders on the way to it, readable",
+                path.display(),
+                dot_git.display()
+            ),
+        )
+    };
+    let at_head = dot_git.join("HEAD");
+    if !head(&at_head).map_err(|e| fail(&at_head, e))? {
+        return Ok(None);
+    }
+    let common = common_of(dot_git).map_err(|(path, e)| fail(&path, e))?;
+    for part in ["objects", "refs"] {
+        // Git asks that it can search it (`access` with `X_OK`), which a
+        // look at its `.` needs; on Windows only that it is there. One
+        // that is a file git may run, which git takes, is not taken here:
+        // no repository has one.
+        let path = common.join(part);
+        match std::fs::metadata(path.join(".")) {
+            Ok(_) => {}
+            Err(e) if absent(&e) => return Ok(None),
+            Err(e) => return Err(fail(&path, e)),
+        }
+    }
+    Ok(Some(common))
+}
+
+/// Whether git takes the file at `path` for a repository's `HEAD`
+/// (`validate_headref` in git): a link into `refs/`, or a file that
+/// starts with a symbolic ref into `refs/` (`ref: refs/heads/main`) or
+/// with an object id. `false` when it is not there.
+fn head(path: &Path) -> io::Result<bool> {
+    use std::io::Read;
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if absent(&e) => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if meta.file_type().is_symlink() {
+        return Ok(std::fs::read_link(path)?
+            .to_string_lossy()
+            .starts_with("refs/"));
+    }
+    if !meta.is_file() {
+        return Ok(false);
+    }
+    // Git reads no more than its first 255 bytes.
+    let mut text = Vec::new();
+    match std::fs::File::open(path) {
+        Ok(file) => file.take(255).read_to_end(&mut text)?,
+        Err(e) if absent(&e) => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if let Some(name) = text.strip_prefix(b"ref:") {
+        let space = |b: &u8| b" \t\n\x0b\x0c\r".contains(b);
+        let start = name.iter().position(|b| !space(b)).unwrap_or(name.len());
+        return Ok(name[start..].starts_with(b"refs/"));
+    }
+    Ok(text.len() >= 40 && text[..40].iter().all(u8::is_ascii_hexdigit))
 }
 
 /// The root of the main worktree, from the git common dir: the folder

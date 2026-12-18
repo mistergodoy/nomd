@@ -1210,7 +1210,7 @@ pub(crate) fn locate(
 /// Whether `a` and `b` are the same database file: the same path, or
 /// one file once links, case and short names are resolved (git spells
 /// the path its way, the `.git` entries theirs).
-fn same_file(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
     a == b
         || matches!(
             (std::fs::canonicalize(a), std::fs::canonicalize(b)),
