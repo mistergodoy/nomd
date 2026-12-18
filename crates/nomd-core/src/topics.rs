@@ -126,7 +126,9 @@ pub struct TopicPatch {
     pub seen_version: Option<i64>,
 }
 
-/// What a semantic judge says about a proposed topic.
+/// What a semantic judge says about a proposed topic. Each topic is named
+/// by its name or by one of its aliases (#424); a word that is neither
+/// counts for nothing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Verdict {
     /// The existing topic it is the same subject as.
@@ -170,7 +172,8 @@ pub struct Judged<T> {
     pub note: Option<String>,
 }
 
-/// The judge's verdict, kept to names that exist.
+/// The judge's verdict, kept to topics that exist, each by its name (an
+/// answer with an alias is the topic's name, #424).
 #[derive(Default)]
 struct Semantic {
     same_as: Option<String>,
@@ -195,6 +198,19 @@ fn not_run(e: String) -> String {
     format!("the semantic check did not run ({e}); only the lexical checks were made")
 }
 
+/// The topic of `pool` a name in the judge's answer stands for: its name
+/// or one of its aliases, which the judge sees in the description
+/// ([`shown`]) and may answer with, being the word nearest the proposed one
+/// (#424). A name ahead of an alias. Any other word is one the judge made
+/// up and counts for nothing.
+fn named<'a>(pool: &[&'a Known], answer: &str) -> Option<&'a Known> {
+    let n = slug(answer);
+    pool.iter()
+        .find(|k| k.name == n)
+        .or_else(|| pool.iter().find(|k| k.slugs.contains(&n)))
+        .copied()
+}
+
 /// Asks the judge, comparing with `pool`. `Err` holds the note.
 fn ask(
     judge: &dyn TopicJudge,
@@ -208,10 +224,7 @@ fn ask(
     }
     let existing: Vec<(String, String)> = pool.iter().map(|k| shown(k)).collect();
     let v = judge.judge(&existing, name, description).map_err(not_run)?;
-    let known = |n: &str| {
-        let n = slug(n);
-        pool.iter().find(|k| k.name == n).map(|k| k.name.clone())
-    };
+    let known = |n: &str| named(&pool, n).map(|k| k.name.clone());
     let same_as = v.same_as.as_deref().and_then(known);
     let close = v
         .close
@@ -548,10 +561,11 @@ fn refuse_same_name(slug: &str, pool: &[&Known]) -> Result<()> {
     }
 }
 
-/// A new alias of `own` that the judge places in another topic is
-/// ambiguous. The judge sees every topic, `own` included, without being
-/// told which one the alias is meant for: told, it tends to agree. Returns
-/// the note when the judge did not run.
+/// A new alias of `own` that the judge places in another topic, by its
+/// name or one of its aliases ([`named`]), is ambiguous. The judge sees
+/// every topic, `own` included, without being told which one the alias is
+/// meant for: told, it tends to agree. Returns the note when the judge did
+/// not run.
 fn check_alias_meaning(
     judge: &dyn TopicJudge,
     alias: &str,
@@ -559,12 +573,8 @@ fn check_alias_meaning(
     own_description: &str,
     others: &[&Known],
 ) -> Result<Option<String>> {
-    let mut existing: Vec<(String, String)> = others
-        .iter()
-        .copied()
-        .filter(|k| judged_with(k))
-        .map(shown)
-        .collect();
+    let others: Vec<&Known> = others.iter().copied().filter(|k| judged_with(k)).collect();
+    let mut existing: Vec<(String, String)> = others.iter().map(|k| shown(k)).collect();
     existing.push((own.to_owned(), own_description.to_owned()));
     existing.sort();
     let description = "a word proposed as another name (alias) for one of the topics above";
@@ -572,11 +582,7 @@ fn check_alias_meaning(
         Ok(v) => v,
         Err(e) => return Ok(Some(not_run(e))),
     };
-    let other = v
-        .same_as
-        .map(|n| slug(&n))
-        .and_then(|n| others.iter().find(|k| k.name == n && judged_with(k)));
-    match other {
+    match v.same_as.and_then(|n| named(&others, &n)) {
         Some(k) => Err(Error::invalid(format!(
             "alias '{alias}' would be ambiguous: a semantic check judged it the topic \
              '{}' ({}), not '{own}'",

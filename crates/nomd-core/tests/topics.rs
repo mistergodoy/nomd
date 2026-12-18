@@ -654,6 +654,121 @@ fn a_name_the_judge_invents_is_ignored() {
     assert_eq!((r.value.as_str(), r.note), ("backup", None));
 }
 
+/// #424: the judge sees each topic's aliases in its description and may
+/// answer with one, the word nearest the proposed one. The alias stands for
+/// its topic: only a name was taken before, and an answer with an alias was
+/// dropped as made up, so the synonym got in without a word.
+#[test]
+fn a_judge_answering_with_an_alias_names_its_topic() {
+    let mut s = seeded();
+    let judge = Fake(vec![
+        same_as("procura", "Pesquisa"),
+        close("eventos", &["pesquisa", "hooks"]),
+    ]);
+    let m = refused(judged(
+        &mut s,
+        &judge,
+        topic("procura", "Encontrar registros pelo conteúdo escrito"),
+    ));
+    assert!(
+        m.contains("semantic") && m.contains("the topic 'busca'"),
+        "{m}"
+    );
+
+    // Close by an alias: the reason is asked for the topic, by its name.
+    let t = topic("eventos", "Momentos do agente que disparam o nomd");
+    let m = refused(judged(&mut s, &judge, t.clone()));
+    assert!(
+        m.contains("- busca:") && m.contains("- hooks:") && !m.contains("pesquisa:"),
+        "{m}"
+    );
+    let ok = NewTopic {
+        distinct_from: vec![
+            (
+                "busca".into(),
+                "busca acha itens; isto são momentos do agente".into(),
+            ),
+            (
+                "hooks".into(),
+                "hooks é a integração; isto é a lista de momentos".into(),
+            ),
+        ],
+        ..t
+    };
+    assert_eq!(judged(&mut s, &judge, ok).unwrap().value, "eventos");
+
+    // A new description judged the same as another topic, by its alias.
+    let judge = Fake(vec![same_as("hooks", "pesquisa")]);
+    let patch = TopicPatch {
+        description: Some("Achar itens pelas palavras que eles contêm".into()),
+        seen_version: Some(version(&s)),
+        ..Default::default()
+    };
+    let m = refused(s.update_topic("hooks", patch, &judge));
+    assert!(
+        m.contains("semantic") && m.contains("the topic 'busca'"),
+        "{m}"
+    );
+    let (_, topics) = s.list_topics().unwrap();
+    assert!(topics.iter().all(|t| t.name != "procura"));
+}
+
+/// #424, for a new alias: the judge places it in another topic by that
+/// topic's alias, and it is ambiguous, on update and at creation. Placed in
+/// its own topic, it is accepted.
+#[test]
+fn an_alias_judged_another_topics_alias_is_ambiguous() {
+    let mut s = seeded();
+    let judge = Fake(vec![same_as("localizar", "pesquisa")]);
+    let m = refused(s.update_topic(
+        "hooks",
+        TopicPatch {
+            add_aliases: vec!["localizar".into()],
+            ..Default::default()
+        },
+        &judge,
+    ));
+    assert!(
+        m.contains("ambiguous") && m.contains("the topic 'busca'"),
+        "{m}"
+    );
+    let m = refused(judged(
+        &mut s,
+        &judge,
+        NewTopic {
+            aliases: vec!["localizar".into()],
+            ..topic(
+                "restauro",
+                "Restaurar o arquivo do banco a partir de cópias",
+            )
+        },
+    ));
+    assert!(
+        m.contains("ambiguous") && m.contains("the topic 'busca'"),
+        "{m}"
+    );
+    let (_, topics) = s.list_topics().unwrap();
+    assert!(
+        topics
+            .iter()
+            .all(|t| t.name != "restauro" && !t.aliases.iter().any(|a| a == "localizar")),
+        "nothing written"
+    );
+
+    let judge = Fake(vec![same_as("ganchos", "hooks")]);
+    let r = s
+        .update_topic(
+            "hooks",
+            TopicPatch {
+                add_aliases: vec!["ganchos".into()],
+                ..Default::default()
+            },
+            &judge,
+        )
+        .unwrap();
+    assert_eq!((r.value, r.note), (true, None));
+}
+
 #[test]
 fn the_import_marker_is_left_out_of_the_semantic_check() {
     let mut s = seeded();
