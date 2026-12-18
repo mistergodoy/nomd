@@ -223,3 +223,212 @@ fn a_merged_topic_in_a_focus_reads_as_the_one_it_went_into() {
     assert_eq!(here(&s, p), vec![(None, vec!["cli".to_owned()])]);
     assert_eq!(here(&s, c), feature(&["parser"]));
 }
+
+/// What `start` without an id takes (#635, its review): the first item
+/// of the list `todo` shows with the same options, at each start, and
+/// never one the list leaves out (waiting on a blocker, or with open work
+/// under it): by any of the topics, by every one, by a topic over the
+/// focus, by the focus, past it and with none. Once what they wait on is
+/// done, those come first.
+#[test]
+fn start_takes_the_first_of_the_list_todo_shows() {
+    use nomd_core::{Kept, LinkKind};
+
+    struct Case {
+        tags: &'static [&'static str],
+        all_tags: bool,
+        all_topics: bool,
+        focus: &'static [&'static str],
+    }
+    let case = |tags, all_tags, all_topics, focus| Case {
+        tags,
+        all_tags,
+        all_topics,
+        focus,
+    };
+    let nothing = || Some(Kept::Nothing("nothing to keep in a test".into()));
+    let new = |kind, title: &str, tags: &[&str], priority| NewItem {
+        priority,
+        tags: tags.iter().map(|t| (*t).to_owned()).collect(),
+        ..NewItem::new(kind, title)
+    };
+    for c in [
+        case(&["parser"], false, false, &[]),
+        case(&["parser", "cli"], false, false, &[]),
+        case(&["parser", "cli"], true, false, &[]),
+        case(&["cli"], false, false, &["parser"]),
+        case(&[], false, false, &["cli"]),
+        case(&[], false, true, &["cli"]),
+        case(&[], false, false, &[]),
+    ] {
+        let what = format!(
+            "tags {:?}, all_tags {}, all_topics {}, focus {:?}",
+            c.tags, c.all_tags, c.all_topics, c.focus
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        let mut s = Store::open(&db, actor("/repo/main")).unwrap();
+        topic(
+            &mut s,
+            "parser",
+            "Lexer, parser and syntax errors of the input",
+        );
+        topic(
+            &mut s,
+            "cli",
+            "Command line flags, exit codes and terminal output",
+        );
+        // The most urgent two, of both topics, wait: one on a blocker,
+        // the other on open work under it.
+        let blocker = s
+            .create_item(new(Kind::Task, "Pick the grammar", &["cli"], 3))
+            .unwrap();
+        let blocked = s
+            .create_item(new(Kind::Bug, "Parse the flags", &["parser", "cli"], 0))
+            .unwrap();
+        s.link(blocker, LinkKind::Blocks, blocked).unwrap();
+        let parent = s
+            .create_item(new(Kind::Task, "Report errors", &["parser", "cli"], 0))
+            .unwrap();
+        let child = s
+            .create_item(NewItem {
+                parent_id: Some(parent),
+                ..new(Kind::Task, "Report the column", &[], 1)
+            })
+            .unwrap();
+        let p = s
+            .create_item(new(Kind::Task, "Fix the lexer", &["parser"], 1))
+            .unwrap();
+        let cl = s
+            .create_item(new(Kind::Debt, "Add --json", &["cli"], 2))
+            .unwrap();
+        let both = s
+            .create_item(new(Kind::Task, "Print the tree", &["parser", "cli"], 2))
+            .unwrap();
+        let focus: Vec<String> = c.focus.iter().map(|t| (*t).to_owned()).collect();
+        s.set_focus(&focus).unwrap();
+        let tags: Vec<String> = c.tags.iter().map(|t| (*t).to_owned()).collect();
+
+        // Each start takes the first of the list as todo shows it then,
+        // until it is empty.
+        let mut starts = 0;
+        let mut drain = |s: &mut Store| {
+            let mut taken = Vec::new();
+            loop {
+                let first = ids(&s.todo_view(&tags, c.all_tags, c.all_topics).unwrap())
+                    .first()
+                    .copied();
+                starts += 1;
+                let holder = format!("session-{starts}");
+                let got = s.start_next(&holder, &tags, c.all_tags, c.all_topics);
+                match first {
+                    Some(first) => {
+                        assert_eq!(got.unwrap(), first, "{what}");
+                        taken.push(first);
+                    }
+                    None => {
+                        let e = got.unwrap_err().to_string();
+                        assert!(e.starts_with("nothing to do"), "{what}: {e}");
+                        return taken;
+                    }
+                }
+            }
+        };
+        let want = match (c.tags, c.all_tags, c.all_topics, c.focus) {
+            (["parser"], ..) => vec![p, both],
+            ([_, _], false, ..) => vec![p, cl, both, blocker],
+            ([_, _], true, ..) => vec![both],
+            (["cli"], ..) | ([], _, false, ["cli"]) => vec![cl, both, blocker],
+            _ => vec![child, p, cl, both, blocker],
+        };
+        assert_eq!(drain(&mut s), want, "{what}");
+
+        // What they waited on done, the two come in, the bug first.
+        for id in [blocker, child] {
+            if !want.contains(&id) {
+                s.start_item(Some(id), "session-0").unwrap();
+            }
+            s.finish_item(id, Some("done in a test"), nothing().as_ref())
+                .unwrap();
+        }
+        assert_eq!(drain(&mut s), vec![blocked, parent], "{what}");
+    }
+}
+
+/// Sessions that start at once, each on its own connection, until the
+/// list is empty (review of #635): the list is read and its first item
+/// claimed in one write transaction, so each item is taken once and no
+/// session is refused while the list still has one. The same for two
+/// reviewers taking work in review.
+#[test]
+fn sessions_starting_at_once_take_each_item_once() {
+    use nomd_core::Kept;
+    use std::sync::{Arc, Barrier};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let mut s = Store::open(&db, actor("/repo/main")).unwrap();
+    topic(
+        &mut s,
+        "parser",
+        "Lexer, parser and syntax errors of the input",
+    );
+    let todo: Vec<i64> = (0..16)
+        .map(|n| item(&mut s, &format!("Task {n}"), &["parser"]))
+        .collect();
+    let review: Vec<i64> = (0..8)
+        .map(|n| {
+            let id = item(&mut s, &format!("Reviewed {n}"), &["parser"]);
+            s.start_item(Some(id), "session-9").unwrap();
+            s.submit_review(
+                id,
+                Some("done in a test"),
+                Some(&Kept::Nothing("nothing to keep in a test".into())),
+            )
+            .unwrap();
+            id
+        })
+        .collect();
+    drop(s);
+
+    for (reviewing, all) in [(false, todo), (true, review)] {
+        let barrier = Arc::new(Barrier::new(2));
+        let sessions: Vec<_> = (1..=2)
+            .map(|n| {
+                let db = db.clone();
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    let mut s = Store::open(&db, actor("/repo/main")).unwrap();
+                    let holder = format!("session-{n}");
+                    let parser = vec!["parser".to_owned()];
+                    let mut taken = Vec::new();
+                    barrier.wait();
+                    loop {
+                        let got = if reviewing {
+                            s.start_next_review(&holder, &parser, false)
+                        } else {
+                            s.start_next(&holder, &parser, false, false)
+                        };
+                        match got {
+                            Ok(id) => taken.push(id),
+                            Err(e) => return (taken, e.to_string()),
+                        }
+                    }
+                })
+            })
+            .collect();
+        let mut taken = Vec::new();
+        for session in sessions {
+            let (ids, refusal) = session.join().unwrap();
+            let empty = if reviewing {
+                "nothing to review"
+            } else {
+                "nothing to do"
+            };
+            assert!(refusal.starts_with(empty), "{refusal}");
+            taken.extend(ids);
+        }
+        taken.sort_unstable();
+        assert_eq!(taken, all, "reviewing: {reviewing}");
+    }
+}

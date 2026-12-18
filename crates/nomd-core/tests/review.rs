@@ -124,6 +124,56 @@ fn work_in_review_is_approved_by_another_conversation() {
     );
 }
 
+/// Work in review is taken to review in the order the "awaiting review"
+/// section of todo lists it (#635, its review): most urgent first, then
+/// bugs, debts and tasks, then the oldest; not by when it was submitted,
+/// which put the task submitted first ahead of the bug and the debt.
+#[test]
+fn review_is_taken_in_the_order_todo_shows_it() {
+    let mut s = store();
+    let new = |kind, title: &str, priority| NewItem {
+        priority,
+        ..NewItem::new(kind, title)
+    };
+    let task = s.create_item(new(Kind::Task, "Task", 2)).unwrap();
+    let bug = s.create_item(new(Kind::Bug, "Bug", 2)).unwrap();
+    let debt = s.create_item(new(Kind::Debt, "Debt", 2)).unwrap();
+    let urgent = s.create_item(new(Kind::Task, "Urgent", 1)).unwrap();
+    for id in [task, bug, debt, urgent] {
+        s.start_item(Some(id), "session-9").unwrap();
+        s.submit_review(id, Some("done in a test"), Some(&nothing()))
+            .unwrap();
+    }
+    // What the section shows that no one holds.
+    let section = |s: &Store| -> Vec<i64> {
+        s.work_sections(&[], false)
+            .unwrap()
+            .into_iter()
+            .find(|(status, _)| *status == Status::Review)
+            .map(|(_, items)| {
+                items
+                    .into_iter()
+                    .filter(|i| i.claimed_by.is_none())
+                    .map(|i| i.id)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    assert_eq!(section(&s), vec![urgent, bug, debt, task]);
+    let mut taken = Vec::new();
+    for n in 1..=4 {
+        let first = section(&s)[0];
+        let id = s
+            .start_next_review(&format!("session-{n}"), &[], false)
+            .unwrap();
+        assert_eq!(id, first);
+        taken.push(id);
+    }
+    assert_eq!(taken, vec![urgent, bug, debt, task]);
+    let e = invalid(s.start_next_review("session-5", &[], false));
+    assert!(e.contains("nothing to review"), "{e}");
+}
+
 /// Returned work goes back to the conversation that submitted it while
 /// that one is open, with what the review found missing; to the to-do
 /// list once it is over. A return without a reason is refused.

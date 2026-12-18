@@ -1202,91 +1202,8 @@ impl Store {
     /// item moves it to in_progress (refused while it waits on another).
     /// Claiming again by the same holder is a no-op.
     pub fn claim(&mut self, id: i64, by: &str) -> Result<()> {
-        let by = by.trim();
-        if by.is_empty() {
-            return Err(Error::invalid("claim holder is empty"));
-        }
-        // A claim keeps one session on a piece of work (#46): tasks, bugs
-        // and debts. Decisions and notes are knowledge, not worked on
-        // (#214): a claim would only keep others from superseding or
-        // closing them.
-        let found = get_item(&self.conn, id)?;
-        let kind = found.kind;
-        if found.status == Status::Review && found.claimed_by.as_deref() != Some(by) {
-            return Err(Error::invalid(format!(
-                "item {id} is in review: start it with review to review it (another \
-                 conversation than the one that submitted it)"
-            )));
-        }
-        if !matches!(kind, Kind::Task | Kind::Bug | Kind::Debt) {
-            return Err(Error::invalid(format!(
-                "item {id} is a {kind}: decisions and notes are not claimed, only tasks, bugs \
-                 and debts. show it to read it with its links; update_item to change it"
-            )));
-        }
-        self.write(|w| {
-            // A claim is held on started work only (audit of 10/12/2026):
-            // claiming what is open starts it, unless it waits on another.
-            let before = get_item(w.conn, id)?;
-            if before.status == Status::Open && before.claimed_by.is_none() {
-                waiting_error(w.conn, id)?;
-            }
-            let n = w.conn.execute(
-                &format!(
-                    "UPDATE items SET claimed_by = ?1, claimed_at = {NOW}, updated_at = {NOW},
-                            status = CASE status WHEN 'open' THEN 'in_progress' ELSE status END
-                     WHERE id = ?2 AND claimed_by IS NULL
-                       AND status NOT IN ('done','discarded')"
-                ),
-                params![by, id],
-            )?;
-            if n == 1 {
-                if before.status == Status::Open {
-                    w.event(
-                        "item",
-                        &id.to_string(),
-                        "update",
-                        Some("status"),
-                        Some("open"),
-                        Some("in_progress"),
-                    )?;
-                }
-                return w.event(
-                    "item",
-                    &id.to_string(),
-                    "update",
-                    Some("claimed_by"),
-                    None,
-                    Some(by),
-                );
-            }
-            let cur = get_item(w.conn, id)?;
-            match cur.claimed_by.as_deref() {
-                Some(holder) if holder == by => Ok(()),
-                // A subagent works for its session's main conversation: the
-                // main one's claim covers it (#150).
-                Some(holder) if by.split_once('/').is_some_and(|(s, _)| s == holder) => Ok(()),
-                // The main conversation takes back its own subagent's claim.
-                Some(holder) if holder.split_once('/').is_some_and(|(s, _)| s == by) => {
-                    w.conn.execute(
-                        &format!(
-                            "UPDATE items SET claimed_by = ?1, updated_at = {NOW} WHERE id = ?2"
-                        ),
-                        params![by, id],
-                    )?;
-                    w.event(
-                        "item",
-                        &id.to_string(),
-                        "update",
-                        Some("claimed_by"),
-                        Some(holder),
-                        Some(by),
-                    )
-                }
-                Some(holder) => Err(Error::invalid(format!("item {id} is claimed by {holder}"))),
-                None => Err(Error::invalid(format!("item {id} is {}", cur.status))),
-            }
-        })
+        let by = holder_given(by)?;
+        self.write(|w| w.claim(id, by))
     }
 
     /// Starts work on an item (#215): `id`, or the first of the to-do
@@ -1331,6 +1248,12 @@ impl Store {
     /// whatever the worktree's focus; without, of the focus unless
     /// `all_topics`. Claims it for `by` and moves it to in_progress, as
     /// [`Store::start_item`] does. Returns its id.
+    ///
+    /// The list is read and its first item claimed in one write
+    /// transaction (review of #635): read first and claimed after, two
+    /// sessions took the same first item and the one that lost was
+    /// refused with a second one there; and a tag or focus changed in
+    /// between let an item that had left the list be taken.
     pub fn start_next(
         &mut self,
         by: &str,
@@ -1338,39 +1261,31 @@ impl Store {
         all_tags: bool,
         all_topics: bool,
     ) -> Result<i64> {
-        let view = self.todo_view(tags, all_tags, all_topics)?;
-        let next = view
-            .items
-            .iter()
-            // What another conversation holds is its work.
-            .find(|i| i.claimed_by.as_deref().is_none_or(|h| h == by))
-            .map(|i| i.id);
-        let Some(id) = next else {
-            use std::fmt::Write as _;
-            // The refusal names the filter: an empty list in it is not an
-            // empty to-do list.
-            let mut msg = String::from("nothing to do");
-            if !tags.is_empty() {
-                let every = if all_tags { ", every one" } else { "" };
-                let _ = write!(msg, " in the topics given ({}{every})", tags.join(", "));
-            } else if !view.focus.is_empty() {
-                let _ = write!(msg, " in this worktree's focus ({})", view.focus.join(", "));
-            }
-            msg.push_str(": the to-do list is empty");
-            if !tags.is_empty() || !view.focus.is_empty() {
-                msg.push_str(" there");
-            }
-            msg.push_str(", or other sessions hold what is in it");
-            if view.outside > 0 {
-                let _ = write!(
-                    msg,
-                    "; outside the focus: {} more (start with all topics takes from them)",
-                    view.outside
-                );
-            }
-            return Err(Error::invalid(msg));
-        };
-        self.start_item(Some(id), by)
+        let by = holder_given(by)?;
+        self.write(|w| {
+            let view = todo_view_of(
+                w.conn,
+                w.actor.worktree.as_deref(),
+                tags,
+                all_tags,
+                all_topics,
+            )?;
+            let next = view
+                .items
+                .iter()
+                // What another conversation holds is its work. Open work
+                // has no claim (the database holds one on started work
+                // only): the first is taken.
+                .find(|i| i.claimed_by.as_deref().is_none_or(|h| h == by))
+                .map(|i| i.id);
+            let Some(id) = next else {
+                return Err(nothing_to_do(&view, tags, all_tags));
+            };
+            // Open, unheld and waiting on nothing (the list's test), under
+            // the same lock: the claim moves it to in_progress.
+            w.claim(id, by)?;
+            Ok(id)
+        })
     }
 
     /// Closes an item as done with what was done (#215): `summary` (what
@@ -1585,87 +1500,60 @@ impl Store {
             return self.start_next_review(by, &[], false);
         };
         let by = by.trim();
-        let cur = get_item(&self.conn, id)?;
-        if cur.status != Status::Review {
-            return Err(Error::invalid(format!(
-                "item {id} is {}, not in review: start it without review to work on it",
-                cur.status
-            )));
-        }
-        if submitted_by(&self.conn, id, by)? {
-            return Err(Error::invalid(format!(
-                "#{id} was submitted for review by this conversation: another one \
-                 reviews it (a reviewer subagent, or another session), or the owner"
-            )));
-        }
-        self.write(|w| {
-            let n = w.conn.execute(
-                &format!(
-                    "UPDATE items SET claimed_by = ?1, claimed_at = {NOW}, updated_at = {NOW}
-                      WHERE id = ?2 AND status = 'review' AND claimed_by IS NULL"
-                ),
-                params![by, id],
-            )?;
-            if n == 1 {
-                return w.event(
-                    "item",
-                    &id.to_string(),
-                    "update",
-                    Some("claimed_by"),
-                    None,
-                    Some(by),
-                );
-            }
-            match get_item(w.conn, id)?.claimed_by.as_deref() {
-                Some(h) if h == by => Ok(()),
-                Some(h) => Err(Error::invalid(format!(
-                    "item {id} is claimed by {h}: another conversation is reviewing it"
-                ))),
-                None => Err(Error::invalid(format!("item {id} is no longer in review"))),
-            }
-        })?;
+        self.write(|w| w.take_review(id, by))?;
         Ok(id)
     }
 
-    /// Takes the first work in review (priority, then the longest waiting)
-    /// that no one holds and that `by` did not submit, to review it, as
-    /// [`Store::start_review`] does (#635): with `tags`, of any of those
-    /// topics (every one with `all_tags`), each read as `todo` reads it
+    /// Takes the first work in review that no one holds and that `by` did
+    /// not submit, to review it, as [`Store::start_review`] does (#635):
+    /// first as the "awaiting review" section of `todo` lists it
+    /// ([`Store::work_sections`]: most urgent first, then bugs, debts and
+    /// tasks, then the oldest); with `tags`, of any of those topics (every
+    /// one with `all_tags`), each read as `todo` reads it
     /// ([`Store::with_topics`]). The worktree's focus does not apply: what
     /// waits for review is taken wherever it is, as `todo` shows it.
     /// Returns its id.
+    ///
+    /// Read and claimed in one write transaction, as [`Store::start_next`]:
+    /// two reviewers do not pick the same one, and the one that loses
+    /// takes the next.
     pub fn start_next_review(&mut self, by: &str, tags: &[String], all_tags: bool) -> Result<i64> {
-        let sql = format!(
-            "SELECT {ITEM_COLUMNS} FROM items i
-              WHERE i.status = 'review' AND i.claimed_by IS NULL AND i.archived = 0
-              ORDER BY i.priority, i.updated_at, i.id"
-        );
-        let waiting: Vec<Item> = self
-            .conn
-            .prepare(&sql)?
-            .query_map([], item_from_row)?
-            .collect::<rusqlite::Result<_>>()?;
-        let mut next = None;
-        for item in self.with_topics(waiting, tags, all_tags)? {
-            if !submitted_by(&self.conn, item.id, by.trim())? {
-                next = Some(item.id);
-                break;
+        let by = by.trim();
+        self.write(|w| {
+            // The section's query (`list_items` with the review status),
+            // less what someone holds.
+            let sql = format!(
+                "SELECT {ITEM_COLUMNS} FROM items i
+                  WHERE i.status = 'review' AND i.claimed_by IS NULL AND i.archived = 0 {ORDER}"
+            );
+            let waiting: Vec<Item> = w
+                .conn
+                .prepare(&sql)?
+                .query_map([], item_from_row)?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut next = None;
+            for item in with_topics_of(w.conn, waiting, tags, all_tags)? {
+                if !submitted_by(w.conn, item.id, by)? {
+                    next = Some(item.id);
+                    break;
+                }
             }
-        }
-        let Some(id) = next else {
-            let given = if tags.is_empty() {
-                String::new()
-            } else {
-                let every = if all_tags { ", every one" } else { "" };
-                format!(" in the topics given ({}{every})", tags.join(", "))
+            let Some(id) = next else {
+                let given = if tags.is_empty() {
+                    String::new()
+                } else {
+                    let every = if all_tags { ", every one" } else { "" };
+                    format!(" in the topics given ({}{every})", tags.join(", "))
+                };
+                let there = if tags.is_empty() { "" } else { " of them" };
+                return Err(Error::invalid(format!(
+                    "nothing to review{given}: no work{there} is in review, or other \
+                     conversations hold it, or this conversation submitted it"
+                )));
             };
-            let there = if tags.is_empty() { "" } else { " of them" };
-            return Err(Error::invalid(format!(
-                "nothing to review{given}: no work{there} is in review, or other conversations \
-                 hold it, or this conversation submitted it"
-            )));
-        };
-        self.start_review(Some(id), by)
+            w.take_review(id, by)?;
+            Ok(id)
+        })
     }
 
     /// Who submitted work now in review (#553): the conversation's claim
@@ -2100,15 +1988,7 @@ impl Store {
 
     /// Tags of every item that has any, by item id, each list sorted.
     pub fn tags_by_item(&self) -> Result<BTreeMap<i64, Vec<String>>> {
-        let mut out: BTreeMap<i64, Vec<String>> = BTreeMap::new();
-        let mut stmt = self
-            .conn
-            .prepare("SELECT item_id, name FROM tags ORDER BY item_id, name")?;
-        for row in stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))? {
-            let (id, name): (i64, String) = row?;
-            out.entry(id).or_default().push(name);
-        }
-        Ok(out)
+        tags_by_item(&self.conn)
     }
 
     /// The to-do list: what can be started now, the open tasks, debts and
@@ -2116,10 +1996,7 @@ impl Store {
     /// left out: they are started already, and every place that shows the
     /// list shows them in a section of their own (#233).
     pub fn todo(&self) -> Result<Vec<Item>> {
-        let sql = format!("SELECT {ITEM_COLUMNS} FROM todo i WHERE i.status = 'open' {ORDER}");
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map([], item_from_row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        todo_items(&self.conn)
     }
 
     /// The tag a filter by `raw` looks for, the same in `ls`, `search`,
@@ -2134,52 +2011,20 @@ impl Store {
     /// `items` with any of the topics `tags` (every one with `all`), each
     /// as [`Store::filter_tag`] reads it. No tags: all of them.
     pub fn with_topics(&self, items: Vec<Item>, tags: &[String], all: bool) -> Result<Vec<Item>> {
-        if tags.is_empty() {
-            return Ok(items);
-        }
-        let want: Vec<String> = tags
-            .iter()
-            .map(|t| self.filter_tag(t))
-            .collect::<Result<_>>()?;
-        let by_item = self.tags_by_item()?;
-        Ok(items
-            .into_iter()
-            .filter(|i| {
-                let has = by_item.get(&i.id).map_or(&[][..], Vec::as_slice);
-                if all {
-                    want.iter().all(|w| has.contains(w))
-                } else {
-                    want.iter().any(|w| has.contains(w))
-                }
-            })
-            .collect())
+        with_topics_of(&self.conn, items, tags, all)
     }
 
     /// The to-do list as `todo` shows it (#167): with `tags`, the items with
     /// any of them (every one with `all_tags`); without, the items of this
     /// worktree's focus ([`Store::focus`]) unless `all_topics`.
     pub fn todo_view(&self, tags: &[String], all_tags: bool, all_topics: bool) -> Result<TodoView> {
-        let todo = self.todo()?;
-        if !tags.is_empty() {
-            return Ok(TodoView {
-                items: self.with_topics(todo, tags, all_tags)?,
-                focus: Vec::new(),
-                outside: 0,
-            });
-        }
-        let focus = if all_topics {
-            Vec::new()
-        } else {
-            self.focus()?
-        };
-        let total = todo.len();
-        let items = self.with_topics(todo, &focus, false)?;
-        let outside = total - items.len();
-        Ok(TodoView {
-            items,
-            focus,
-            outside,
-        })
+        todo_view_of(
+            &self.conn,
+            self.actor.worktree.as_deref(),
+            tags,
+            all_tags,
+            all_topics,
+        )
     }
 
     /// What `todo` shows before the to-do list (#591), in this order: work
@@ -2211,25 +2056,13 @@ impl Store {
         Ok(out)
     }
 
-    fn focus_key(&self) -> String {
-        format!("focus:{}", self.actor.worktree.as_deref().unwrap_or(""))
-    }
-
     /// The topics this worktree focuses on (#167): `todo` and the start of
     /// a session list only their items, and say how many are left out.
     /// Empty: no focus. A topic merged since reads as the one it went into
     /// (its alias now); one that no longer names a topic or alias is
     /// dropped.
     pub fn focus(&self) -> Result<Vec<String>> {
-        let value: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT value FROM meta WHERE key = ?1",
-                [self.focus_key()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(focus_topics(&self.conn, value.as_deref().unwrap_or("")))
+        focus_of(&self.conn, self.actor.worktree.as_deref())
     }
 
     /// The worktrees whose focus leaves item `id` out of the to-do list
@@ -2267,7 +2100,7 @@ impl Store {
                 names.push(name);
             }
         }
-        let key = self.focus_key();
+        let key = focus_key(self.actor.worktree.as_deref());
         let old: Option<String> = self
             .conn
             .query_row("SELECT value FROM meta WHERE key = ?1", [&key], |r| {
@@ -3186,6 +3019,266 @@ fn focus_topics(conn: &Connection, value: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// The `meta` key of the focus of the worktree whose root is `worktree`.
+fn focus_key(worktree: Option<&str>) -> String {
+    format!("focus:{}", worktree.unwrap_or(""))
+}
+
+/// [`Store::focus`] on `conn`, for the worktree whose root is `worktree`.
+fn focus_of(conn: &Connection, worktree: Option<&str>) -> Result<Vec<String>> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            [focus_key(worktree)],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(focus_topics(conn, value.as_deref().unwrap_or("")))
+}
+
+/// [`Store::tags_by_item`] on `conn`.
+fn tags_by_item(conn: &Connection) -> Result<BTreeMap<i64, Vec<String>>> {
+    let mut out: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+    let mut stmt = conn.prepare("SELECT item_id, name FROM tags ORDER BY item_id, name")?;
+    for row in stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))? {
+        let (id, name): (i64, String) = row?;
+        out.entry(id).or_default().push(name);
+    }
+    Ok(out)
+}
+
+/// [`Store::todo`] on `conn`.
+fn todo_items(conn: &Connection) -> Result<Vec<Item>> {
+    let sql = format!("SELECT {ITEM_COLUMNS} FROM todo i WHERE i.status = 'open' {ORDER}");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], item_from_row)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// [`Store::with_topics`] on `conn`.
+fn with_topics_of(
+    conn: &Connection,
+    items: Vec<Item>,
+    tags: &[String],
+    all: bool,
+) -> Result<Vec<Item>> {
+    if tags.is_empty() {
+        return Ok(items);
+    }
+    let want: Vec<String> = tags
+        .iter()
+        .map(|t| crate::topics::resolve_filter(conn, t))
+        .collect::<Result<_>>()?;
+    let by_item = tags_by_item(conn)?;
+    Ok(items
+        .into_iter()
+        .filter(|i| {
+            let has = by_item.get(&i.id).map_or(&[][..], Vec::as_slice);
+            if all {
+                want.iter().all(|w| has.contains(w))
+            } else {
+                want.iter().any(|w| has.contains(w))
+            }
+        })
+        .collect())
+}
+
+/// [`Store::todo_view`] on `conn`, with the focus of the worktree whose
+/// root is `worktree`: on the store's connection to show it, in a write's
+/// transaction to start its first item ([`Store::start_next`]).
+fn todo_view_of(
+    conn: &Connection,
+    worktree: Option<&str>,
+    tags: &[String],
+    all_tags: bool,
+    all_topics: bool,
+) -> Result<TodoView> {
+    let todo = todo_items(conn)?;
+    if !tags.is_empty() {
+        return Ok(TodoView {
+            items: with_topics_of(conn, todo, tags, all_tags)?,
+            focus: Vec::new(),
+            outside: 0,
+        });
+    }
+    let focus = if all_topics {
+        Vec::new()
+    } else {
+        focus_of(conn, worktree)?
+    };
+    let total = todo.len();
+    let items = with_topics_of(conn, todo, &focus, false)?;
+    let outside = total - items.len();
+    Ok(TodoView {
+        items,
+        focus,
+        outside,
+    })
+}
+
+/// The claim holder `by` names, trimmed; refused empty.
+fn holder_given(by: &str) -> Result<&str> {
+    let by = by.trim();
+    if by.is_empty() {
+        return Err(Error::invalid("claim holder is empty"));
+    }
+    Ok(by)
+}
+
+/// Why [`Store::start_next`] found nothing to start in `view`, the list
+/// read with `tags` (every one with `all_tags`). The refusal names the
+/// filter: an empty list in it is not an empty to-do list.
+fn nothing_to_do(view: &TodoView, tags: &[String], all_tags: bool) -> Error {
+    use std::fmt::Write as _;
+    let mut msg = String::from("nothing to do");
+    if !tags.is_empty() {
+        let every = if all_tags { ", every one" } else { "" };
+        let _ = write!(msg, " in the topics given ({}{every})", tags.join(", "));
+    } else if !view.focus.is_empty() {
+        let _ = write!(msg, " in this worktree's focus ({})", view.focus.join(", "));
+    }
+    msg.push_str(": the to-do list is empty");
+    if !tags.is_empty() || !view.focus.is_empty() {
+        msg.push_str(" there");
+    }
+    msg.push_str(", or other sessions hold what is in it");
+    if view.outside > 0 {
+        let _ = write!(
+            msg,
+            "; outside the focus: {} more (start with all topics takes from them)",
+            view.outside
+        );
+    }
+    Error::invalid(msg)
+}
+
+impl Writer<'_> {
+    /// [`Store::claim`] in the write's transaction, for `by` already
+    /// trimmed and not empty: [`Store::start_next`] reads the list and
+    /// claims its first item under one lock.
+    fn claim(&self, id: i64, by: &str) -> Result<()> {
+        // A claim keeps one session on a piece of work (#46): tasks, bugs
+        // and debts. Decisions and notes are knowledge, not worked on
+        // (#214): a claim would only keep others from superseding or
+        // closing them.
+        let before = get_item(self.conn, id)?;
+        let kind = before.kind;
+        if before.status == Status::Review && before.claimed_by.as_deref() != Some(by) {
+            return Err(Error::invalid(format!(
+                "item {id} is in review: start it with review to review it (another \
+                 conversation than the one that submitted it)"
+            )));
+        }
+        if !matches!(kind, Kind::Task | Kind::Bug | Kind::Debt) {
+            return Err(Error::invalid(format!(
+                "item {id} is a {kind}: decisions and notes are not claimed, only tasks, bugs \
+                 and debts. show it to read it with its links; update_item to change it"
+            )));
+        }
+        // A claim is held on started work only (audit of 10/12/2026):
+        // claiming what is open starts it, unless it waits on another.
+        if before.status == Status::Open && before.claimed_by.is_none() {
+            waiting_error(self.conn, id)?;
+        }
+        let n = self.conn.execute(
+            &format!(
+                "UPDATE items SET claimed_by = ?1, claimed_at = {NOW}, updated_at = {NOW},
+                        status = CASE status WHEN 'open' THEN 'in_progress' ELSE status END
+                 WHERE id = ?2 AND claimed_by IS NULL
+                   AND status NOT IN ('done','discarded')"
+            ),
+            params![by, id],
+        )?;
+        if n == 1 {
+            if before.status == Status::Open {
+                self.event(
+                    "item",
+                    &id.to_string(),
+                    "update",
+                    Some("status"),
+                    Some("open"),
+                    Some("in_progress"),
+                )?;
+            }
+            return self.event(
+                "item",
+                &id.to_string(),
+                "update",
+                Some("claimed_by"),
+                None,
+                Some(by),
+            );
+        }
+        let cur = get_item(self.conn, id)?;
+        match cur.claimed_by.as_deref() {
+            Some(holder) if holder == by => Ok(()),
+            // A subagent works for its session's main conversation: the
+            // main one's claim covers it (#150).
+            Some(holder) if by.split_once('/').is_some_and(|(s, _)| s == holder) => Ok(()),
+            // The main conversation takes back its own subagent's claim.
+            Some(holder) if holder.split_once('/').is_some_and(|(s, _)| s == by) => {
+                self.conn.execute(
+                    &format!("UPDATE items SET claimed_by = ?1, updated_at = {NOW} WHERE id = ?2"),
+                    params![by, id],
+                )?;
+                self.event(
+                    "item",
+                    &id.to_string(),
+                    "update",
+                    Some("claimed_by"),
+                    Some(holder),
+                    Some(by),
+                )
+            }
+            Some(holder) => Err(Error::invalid(format!("item {id} is claimed by {holder}"))),
+            None => Err(Error::invalid(format!("item {id} is {}", cur.status))),
+        }
+    }
+
+    /// [`Store::start_review`] of item `id` in the write's transaction:
+    /// claims work in review for `by` (trimmed) to review it, unless `by`
+    /// submitted it or another conversation holds it.
+    fn take_review(&self, id: i64, by: &str) -> Result<()> {
+        let cur = get_item(self.conn, id)?;
+        if cur.status != Status::Review {
+            return Err(Error::invalid(format!(
+                "item {id} is {}, not in review: start it without review to work on it",
+                cur.status
+            )));
+        }
+        if submitted_by(self.conn, id, by)? {
+            return Err(Error::invalid(format!(
+                "#{id} was submitted for review by this conversation: another one \
+                 reviews it (a reviewer subagent, or another session), or the owner"
+            )));
+        }
+        let n = self.conn.execute(
+            &format!(
+                "UPDATE items SET claimed_by = ?1, claimed_at = {NOW}, updated_at = {NOW}
+                  WHERE id = ?2 AND status = 'review' AND claimed_by IS NULL"
+            ),
+            params![by, id],
+        )?;
+        if n == 1 {
+            return self.event(
+                "item",
+                &id.to_string(),
+                "update",
+                Some("claimed_by"),
+                None,
+                Some(by),
+            );
+        }
+        match get_item(self.conn, id)?.claimed_by.as_deref() {
+            Some(h) if h == by => Ok(()),
+            Some(h) => Err(Error::invalid(format!(
+                "item {id} is claimed by {h}: another conversation is reviewing it"
+            ))),
+            None => Err(Error::invalid(format!("item {id} is no longer in review"))),
+        }
+    }
 }
 
 /// What item `id` waits on: the tasks, bugs and debts, neither done nor
@@ -4585,5 +4678,110 @@ impl Store {
         ))?;
         let rows = stmt.query_map([], rule_from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Another session starts, and takes the topic off the first item,
+    /// between one session's read of the to-do list and its claim of the
+    /// first item (review of #635): a trace on the first one's connection
+    /// makes the second, which does not wait for the lock, try both at
+    /// the statement after the read of the items' topics, the last of the
+    /// list's. Read first and claimed after, the second took the first
+    /// item there, and the first session was refused with a second item
+    /// in the list (and would have taken the first one out of its topic
+    /// had the other only changed the topic). Read and claimed in one
+    /// write transaction, nothing lands in between: the first session
+    /// takes the first item, of the topic still, and the second, after
+    /// it, the next one, not a refusal.
+    #[test]
+    fn nothing_lands_between_reading_the_list_and_claiming_its_first_item() {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::sync::{Arc, Mutex};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        let mut s = Store::open(&db, Actor::default()).unwrap();
+        let seen = s.list_topics().unwrap().0;
+        s.create_topic(
+            crate::topics::NewTopic {
+                name: "parser".into(),
+                description: "Lexer, parser and syntax errors of the input".into(),
+                seen_version: Some(seen),
+                ..Default::default()
+            },
+            &crate::topics::NoJudge,
+        )
+        .unwrap();
+        let ids: Vec<i64> = ["Fix the lexer", "Parse the flags"]
+            .into_iter()
+            .map(|title| {
+                let mut new = NewItem::new(Kind::Task, title);
+                new.tags = vec!["parser".into()];
+                s.create_item(new).unwrap()
+            })
+            .collect();
+        let (first, second) = (ids[0], ids[1]);
+        let parser = vec!["parser".to_owned()];
+
+        // The other session, which gives up at once on a held lock (the
+        // trace runs in this thread: it could not wait for this one).
+        let mut other = Store::open(&db, Actor::default()).unwrap();
+        other
+            .connection_mut()
+            .busy_timeout(std::time::Duration::ZERO)
+            .unwrap();
+        let tried: Arc<Mutex<Vec<String>>> = Arc::default();
+        let log = Arc::clone(&tried);
+        let topic = parser.clone();
+        let mut read = false;
+        s.connection_mut()
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(move |event: TraceEvent<'_>| {
+                    let TraceEvent::Stmt(_, sql) = event else {
+                        return;
+                    };
+                    let mut log = log.lock().unwrap();
+                    if read && log.is_empty() {
+                        log.push(format!(
+                            "{:?}",
+                            other.start_next("session-2", &topic, false, false)
+                        ));
+                        log.push(format!("{:?}", other.remove_tag(first, "parser")));
+                    }
+                    read |= sql.contains("FROM tags ORDER BY item_id, name");
+                }),
+            )
+            .unwrap();
+        let taken = s.start_next("session-1", &parser, false, false);
+        s.connection_mut()
+            .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+            .unwrap();
+
+        let tried = tried.lock().unwrap();
+        assert_eq!(taken.unwrap(), first, "{tried:?}");
+        assert_eq!(tried.len(), 2, "{tried:?}");
+        for t in tried.iter() {
+            assert!(t.contains("DatabaseBusy"), "{t}");
+        }
+        let i = s.get_item(first).unwrap();
+        assert_eq!(
+            (i.status, i.claimed_by.as_deref()),
+            (Status::InProgress, Some("session-1"))
+        );
+        assert_eq!(s.tags_by_item().unwrap()[&first], parser);
+
+        // The other session, after it, takes the next one.
+        let mut other = Store::open(&db, Actor::default()).unwrap();
+        assert_eq!(
+            other
+                .start_next("session-2", &parser, false, false)
+                .unwrap(),
+            second
+        );
     }
 }

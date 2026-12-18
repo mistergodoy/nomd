@@ -917,11 +917,13 @@ pub struct Start {
     /// work in review of them.
     #[serde(default, alias = "tag", deserialize_with = "flex::strings")]
     tags: Vec<String>,
-    /// With tags: only items with every topic given.
+    /// With tags: only items with every topic given (without tags it
+    /// changes nothing).
     #[serde(default)]
     all_tags: bool,
     /// Without id or review: ignore the worktree's focus (`nomd focus`),
-    /// which otherwise keeps only its topics' items.
+    /// which otherwise keeps only its topics' items. tags already pass over
+    /// the focus: with them it changes nothing.
     #[serde(default)]
     all_topics: bool,
 }
@@ -959,11 +961,13 @@ pub struct Todo {
     /// Only items with any of these topics (or their aliases).
     #[serde(default, alias = "tag", deserialize_with = "flex::strings")]
     tags: Vec<String>,
-    /// With tags: only items with every topic given.
+    /// With tags: only items with every topic given (without tags it
+    /// changes nothing).
     #[serde(default)]
     all_tags: bool,
     /// Ignore the worktree's focus (`nomd focus`), which otherwise keeps
-    /// only its topics' items.
+    /// only its topics' items. tags already pass over the focus: with them
+    /// it changes nothing.
     #[serde(default)]
     all_topics: bool,
 }
@@ -1469,7 +1473,7 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Start work: the item given, or the first of the to-do list (the next one). Claims it for this session and moves it to in_progress in one step, then shows it as show does (whole, or only what changed if this conversation already got it), with the decisions and notes related to it. Fails if another session holds it. Without id, the list is todo's with the same options: tags, only some topics' items, whatever the worktree's focus (a worktree with a focus takes only from its topics unless all_topics). With review: takes work in review to review it instead (the item given, or the first that this conversation did not submit; tags: only some topics' work)."
+        description = "Start work: the item given, or the first of the to-do list (the next one). Claims it for this session and moves it to in_progress in one step, then shows it as show does (whole, or only what changed if this conversation already got it), with the decisions and notes related to it. Fails if another session holds it (without id, the first that no one holds is taken). Without id, the list is todo's with the same options: tags, only some topics' items, whatever the worktree's focus (a worktree with a focus takes only from its topics unless all_topics; with tags, all_topics changes nothing, nor all_tags without tags). With review: takes work in review to review it instead (the item given, or the first that this conversation did not submit; tags: only some topics' work)."
     )]
     fn start(&self, Parameters(p): Parameters<Start>) -> ToolResult {
         // The filters pick the item from a list (#635): the id names it.
