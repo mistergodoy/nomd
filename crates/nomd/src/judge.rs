@@ -212,6 +212,31 @@ pub(crate) fn run_claude(program: &Path, model: &str, prompt: &str) -> Result<St
     run_claude_within(program, model, prompt, TIMEOUT)
 }
 
+/// The Claude Code CLI `program` asked once with `model`, isolated: no
+/// tools, no MCP, no settings (so no hooks), no saved session, out of every
+/// project (the temporary folder), and in no session of the one that runs
+/// it (`harness::without_session`): a nomd it ran would join it.
+fn claude_command(program: &Path, model: &str) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.args([
+        "-p",
+        "--model",
+        model,
+        "--output-format",
+        "json",
+        "--tools",
+        "",
+        "--strict-mcp-config",
+        "--setting-sources",
+        "",
+        "--no-session-persistence",
+    ]);
+    crate::harness::without_session(&mut cmd)
+        .env("NOMD_JUDGE", "off")
+        .current_dir(std::env::temp_dir());
+    cmd
+}
+
 /// [`run_claude`] with its own time limit, counted from the start of the
 /// child: writing the prompt is inside it.
 ///
@@ -227,23 +252,7 @@ pub(crate) fn run_claude_within(
     timeout: Duration,
 ) -> Result<String, String> {
     let start = Instant::now();
-    let mut child = Command::new(program)
-        .args([
-            "-p",
-            "--model",
-            model,
-            "--output-format",
-            "json",
-            "--tools",
-            "",
-            "--strict-mcp-config",
-            "--setting-sources",
-            "",
-            "--no-session-persistence",
-        ])
-        .env_remove("CLAUDE_CODE_SESSION_ID")
-        .env("NOMD_JUDGE", "off")
-        .current_dir(std::env::temp_dir())
+    let mut child = claude_command(program, model)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -473,6 +482,14 @@ mod tests {
             }
             p
         }
+    }
+
+    /// #648: the judge's `claude -p` goes without the session of whoever
+    /// asks, whichever harness's variable gives it.
+    #[test]
+    fn the_judge_runs_in_no_session() {
+        let cmd = claude_command(Path::new("claude"), "haiku");
+        crate::harness::tests::assert_removed(&cmd);
     }
 
     /// A prompt far past a pipe's buffer (64 KiB on Linux; on Windows 60 KB

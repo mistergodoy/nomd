@@ -55,20 +55,27 @@ pub fn spawn(db: &Path, sessions: &[i64]) {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    for id in sessions {
-        let mut cmd = Command::new(&exe);
-        cmd.arg("--db")
-            .arg(db)
-            .args(["summarize-session", &id.to_string()])
-            .env_remove(crate::CLAUDE_SESSION_ENV)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        if let Some(dir) = db.parent() {
-            cmd.current_dir(dir);
-        }
-        detach(&mut cmd);
+    for &id in sessions {
+        detach(&mut summary_command(&exe, db, id));
     }
+}
+
+/// `nomd summarize-session <id>` on the database `db`, run by `exe`, with no
+/// stdio, in the database's folder, and in no session of the one that
+/// starts it (`harness::without_session`): it would join that session.
+fn summary_command(exe: &Path, db: &Path, id: i64) -> Command {
+    let mut cmd = Command::new(exe);
+    cmd.arg("--db")
+        .arg(db)
+        .args(["summarize-session", &id.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    crate::harness::without_session(&mut cmd);
+    if let Some(dir) = db.parent() {
+        cmd.current_dir(dir);
+    }
+    cmd
 }
 
 /// Starts `cmd` so that it outlives the hook (and Claude Code, if it is
@@ -301,6 +308,16 @@ fn parse(stdout: &str) -> Result<(String, String), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #648: the summary goes without the session of the hook that starts
+    /// it, whichever harness's variable gives it.
+    #[test]
+    fn the_summary_runs_in_no_session() {
+        let cmd = summary_command(Path::new("nomd"), Path::new("x/state.db"), 7);
+        crate::harness::tests::assert_removed(&cmd);
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args, ["--db", "x/state.db", "summarize-session", "7"]);
+    }
 
     #[test]
     fn reads_the_conversation_from_the_transcript() {

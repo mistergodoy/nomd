@@ -1,5 +1,13 @@
 //! Claude Code hooks: `nomd hook <event>`, with the event's JSON on stdin.
 //!
+//! Other harnesses copied the format (Codex, Kimi Code, ZCode), and run
+//! the same hooks as `nomd hook --harness <h> <event>` (#647, #648): what
+//! differs from one to another (the shell tools, the field of the call's
+//! id, the messages a harness writes itself, the transcript's format) comes
+//! from `harness.rs`, never from the fields of the input. The input is read
+//! the same for all: the message (`prompt`) as a string, or as a list of
+//! parts whose text ones are joined (Kimi Code, [`prompt_text`]).
+//!
 //! - `session-start`: opens (or resumes) the session under Claude Code's
 //!   `session_id` and injects the start context; after a compaction the
 //!   deduplication starts over (a new context epoch). The compaction is
@@ -19,9 +27,10 @@
 //!   (#334). A message Claude Code writes itself
 //!   (a subagent's report, a background task's notification: see
 //!   [`automatic`]) gets nothing and does not become the session's last
-//!   request (#147). When the start never reached the conversation (the
-//!   SessionStart hook failed or timed out), it says so once and sends
-//!   the agent to `todo` ([`missed_start`], #257). When the relevance
+//!   request (#147); another harness's are not known
+//!   ([`Harness::automatic`]). When the start never reached the
+//!   conversation (the SessionStart hook failed or timed out), it says so
+//!   once and sends the agent to `todo` ([`missed_start`], #257). When the relevance
 //!   judge fails, the mechanical selection goes, and the conversation is
 //!   told once, after the context, with the reason ([`judge_failed`],
 //!   #291); every failure also goes to stderr and marks the entries it
@@ -43,14 +52,15 @@
 //! - `pre-tool-use` (PreToolUse) on shell commands, installed only when a
 //!   rule has a command trigger: the rules the command about to run
 //!   triggers, as context, once per conversation (#202, [`command_rules`]).
-//!   For every tool of Claude Code's that runs one ([`SHELL_TOOLS`]):
-//!   Bash, PowerShell (the main shell on Windows, #264) and Monitor. It
-//!   runs before every shell command, so it opens no git and the database
-//!   only.
+//!   For every tool of the harness's that runs one
+//!   ([`Harness::shell_tools`]): in Claude Code, Bash, PowerShell (the main
+//!   shell on Windows, #264) and Monitor. It runs before every shell
+//!   command, so it opens no git and the database only.
 //! - `pre-tool-use` (PreToolUse) on nomd's MCP tools: records which
 //!   conversation makes the call (`tool_calls`, by Claude Code's
-//!   `tool_use_id`): its session, its subagent when one makes it, and the
-//!   folder it is made from. The MCP server reads the call's id in its
+//!   `tool_use_id`, or the field the harness puts it in,
+//!   [`Harness::call_id`]): its session, its subagent when one makes it,
+//!   and the folder it is made from. The MCP server reads the call's id in its
 //!   `_meta` and works in that conversation, on the branch of that folder's
 //!   worktree, not of the one the server started in (#454). Its process
 //!   outlives a `/clear`, after which Claude
@@ -67,7 +77,8 @@
 //! - `session-end`: closes the session (time, commit) and releases its
 //!   claims. Without a handoff, its draft becomes one, and a model is
 //!   started in the background to rewrite it from the transcript
-//!   (`summary.rs`).
+//!   (`summary.rs`), when it is Claude Code's
+//!   ([`Harness::claude_transcript`]): another harness's is not noted.
 //!
 //! Every hook that opens the database, `pre-tool-use` included, first
 //! takes the compactions of its session that wait next to it
@@ -113,12 +124,15 @@
 //! Other failures exit 1: Claude Code shows them and carries on. A command
 //! line clap refuses, such as an event this nomd does not know (hooks a
 //! newer one installed), fails as its event does, not with clap's 2, which
-//! would block in Stop and PreToolUse too ([`refused`], #289). Input the
-//! hook cannot read ([`BadInput`]: not JSON, no `session_id`) exits 1 in
-//! the message's hook too: it comes the same when the message is sent
-//! again (#334). Before that, little is refused: a field in a shape nomd
-//! does not expect is absent ([`lenient`]), and half an emoji's UTF-16
-//! pair, escaped alone, is U+FFFD ([`mend_surrogates`]).
+//! would block in Stop and PreToolUse too ([`refused`], #289); a harness
+//! this nomd does not know (`--harness`, hooks a newer one installed) fails
+//! without blocking, whatever the event, as an event it does not know
+//! does, which is what a nomd from before `--harness` takes the harness
+//! for. Input the hook cannot read ([`BadInput`]: not JSON, no
+//! `session_id`) exits 1 in the message's hook too: it comes the same when
+//! the message is sent again (#334). Before that, little is refused: a
+//! field in a shape nomd does not expect is absent ([`lenient`]), and half
+//! an emoji's UTF-16 pair, escaped alone, is U+FFFD ([`mend_surrogates`]).
 //!
 //! `init --hooks` writes each hook in exec form ([`install`], #519):
 //! `"command": "nomd"` with `"args": ["hook", "<event>"]`, which Claude
@@ -161,6 +175,8 @@ use nomd_core::{Actor, Store, db, git, location};
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::harness::{CallId, Harness};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Event {
     SessionStart,
@@ -201,15 +217,22 @@ impl Event {
         }
     }
 
-    /// The tools the hook runs for, one settings group each (the
-    /// `matcher`); `[None]`: the event has no matcher. `shell`: the hook
-    /// also runs before every shell command (rules with a command
-    /// trigger, #202), one group per tool that runs one ([`SHELL_TOOLS`]):
-    /// an install from before #264, with only `Bash`, gets the others.
+    /// The tools Claude Code runs the hook for, one settings group each
+    /// (the `matcher`); `[None]`: the event has no matcher. `shell`: the
+    /// hook also runs before every shell command (rules with a command
+    /// trigger, #202), one group per tool that runs one
+    /// ([`Harness::shell_tools`]): an install from before #264, with only
+    /// `Bash`, gets the others.
     fn matchers(self, shell: bool) -> Vec<Option<&'static str>> {
         match self {
             Event::PreToolUse => std::iter::once(NOMD_TOOLS)
-                .chain(SHELL_TOOLS.into_iter().filter(|_| shell))
+                .chain(
+                    Harness::ClaudeCode
+                        .shell_tools()
+                        .iter()
+                        .copied()
+                        .filter(|_| shell),
+                )
                 .map(Some)
                 .collect(),
             _ => vec![None],
@@ -231,14 +254,6 @@ impl Event {
 /// The PreToolUse matcher: the tools of the MCP server registered as
 /// `nomd` (what `init` registers).
 const NOMD_TOOLS: &str = "mcp__nomd__.*";
-
-/// Claude Code's tools that run a shell command, given as `command`: the
-/// PreToolUse matchers of the hook on shell commands (#202), one exact
-/// name each. On Windows, PowerShell is the main shell and Bash the other
-/// one (#264); Monitor runs a command in the background, its events
-/// streamed to the conversation. A tool missing on a platform never
-/// matches.
-const SHELL_TOOLS: [&str; 3] = ["Bash", "PowerShell", "Monitor"];
 
 /// The time limit `init --hooks` gives each hook. Claude Code kills a hook
 /// that passes it and takes nothing from it: what a hook waits for (the
@@ -270,8 +285,8 @@ struct Input {
     /// SessionStart: startup, resume, clear, compact, fork.
     #[serde(default, deserialize_with = "lenient")]
     source: Option<String>,
-    /// UserPromptSubmit.
-    #[serde(default, deserialize_with = "lenient")]
+    /// UserPromptSubmit: a string, or a list of parts ([`prompt_text`]).
+    #[serde(default, deserialize_with = "prompt_text")]
     prompt: Option<String>,
     /// Stop: already continuing because of a stop hook.
     #[serde(default, deserialize_with = "lenient")]
@@ -282,6 +297,10 @@ struct Input {
     /// PreToolUse: the call's id, which the MCP server gets in `_meta`.
     #[serde(default, deserialize_with = "lenient")]
     tool_use_id: Option<String>,
+    /// PreToolUse: the call's id where Kimi Code puts it
+    /// ([`Harness::call_id`]).
+    #[serde(default, deserialize_with = "lenient")]
+    tool_call_id: Option<String>,
     /// PreToolUse: the tool called (`Bash`, `PowerShell`, `mcp__nomd__show`).
     #[serde(default, deserialize_with = "lenient")]
     tool_name: Option<String>,
@@ -306,6 +325,39 @@ where
 {
     let value = serde_json::Value::deserialize(d)?;
     Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
+/// The message of UserPromptSubmit: a string (Claude Code, Codex), or a
+/// list of parts (Kimi Code: `[{"type": "text", "text": "..."}]`, with an
+/// image as a part of its own), whose text parts are the message, one
+/// line apart. A list with no text part, or another shape, reads as absent
+/// ([`lenient`]).
+fn prompt_text<'de, D>(d: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::String(s) => Some(s),
+        serde_json::Value::Array(parts) => {
+            let texts: Vec<&str> = parts
+                .iter()
+                .filter(|p| p["type"] == "text")
+                .filter_map(|p| p["text"].as_str())
+                .collect();
+            (!texts.is_empty()).then(|| texts.join("\n"))
+        }
+        _ => None,
+    })
+}
+
+impl Input {
+    /// The PreToolUse call's id, from the field `harness` puts it in.
+    fn call_id(&self, harness: Harness) -> Option<&str> {
+        match harness.call_id() {
+            CallId::ToolUseId => self.tool_use_id.as_deref(),
+            CallId::ToolCallId => self.tool_call_id.as_deref(),
+        }
+    }
 }
 
 /// Claude Code's input on stdin, which is the same each time the event
@@ -398,10 +450,10 @@ impl std::fmt::Display for BadInput {
     }
 }
 
-pub fn run(event: Event, db: Option<PathBuf>) -> ExitCode {
+pub fn run(event: Event, harness: Harness, db: Option<PathBuf>) -> ExitCode {
     respond(
         event,
-        read_input().and_then(|input| handle(event, db, input)),
+        read_input().and_then(|input| handle(event, harness, db, input)),
     )
 }
 
@@ -448,28 +500,65 @@ fn failure(event: Option<Event>) -> ExitCode {
 /// Whether a command line is `nomd hook ...`, and its event as written
 /// (`Some(None)`: none). Only for a command line clap refused (#289), which
 /// therefore cannot be read with clap: the words that are not options,
-/// `--db` (the one global option with a value) taking the next word.
+/// `--db` (the one global option with a value) and `--harness` taking the
+/// next word.
 pub fn invoked(args: impl IntoIterator<Item = OsString>) -> Option<Option<String>> {
+    let (words, _) = words(args);
+    let mut words = words.into_iter();
+    (words.next()? == "hook").then(|| words.next())
+}
+
+/// The harness a command line clap refused names (`--harness <h>` or
+/// `--harness=<h>`): `None` when it names none, `Some(None)` when
+/// `--harness` has no word after it. As [`invoked`] reads it.
+pub fn invoked_harness(args: impl IntoIterator<Item = OsString>) -> Option<Option<String>> {
+    words(args).1
+}
+
+/// The words of a command line that are not options, and the harness it
+/// names ([`invoked_harness`]).
+fn words(args: impl IntoIterator<Item = OsString>) -> (Vec<String>, Option<Option<String>>) {
     let mut words = Vec::new();
+    let mut harness = None;
     let mut args = args.into_iter().skip(1);
     while let Some(arg) = args.next() {
+        let text = arg.to_string_lossy();
         if arg == "--db" {
             args.next();
-        } else if !arg.to_string_lossy().starts_with('-') {
-            words.push(arg);
+        } else if arg == "--harness" {
+            harness = Some(args.next().map(|w| w.to_string_lossy().into_owned()));
+        } else if let Some(h) = text.strip_prefix("--harness=") {
+            harness = Some(Some(h.to_owned()));
+        } else if !text.starts_with('-') {
+            words.push(text.into_owned());
         }
     }
-    let mut words = words.into_iter();
-    (words.next()? == "hook").then(|| words.next().map(|w| w.to_string_lossy().into_owned()))
+    (words, harness)
 }
 
 /// `nomd hook` with a command line clap refused: an event this nomd does
 /// not know (hooks installed by a newer one, #165), an empty `--db`, an
 /// option it does not take. Clap's message on stderr and the exit code of
 /// the event's other failures ([`failure`]), not clap's 2: an unknown
-/// event is never the message's, which every nomd knows.
-pub fn refused(e: &clap::Error, event: Option<&str>) -> ExitCode {
+/// event is never the message's, which every nomd knows. A harness this
+/// nomd does not know (`harness`, as [`invoked_harness`] reads it), or a
+/// `--harness` with none, fails without blocking whatever the event (#648):
+/// hooks a newer nomd installed for a harness this one cannot serve, which
+/// must not bar the message or the stop.
+pub fn refused(e: &clap::Error, event: Option<&str>, harness: Option<Option<&str>>) -> ExitCode {
     let _ = e.print();
+    if let Some(named) = harness
+        && named.is_none_or(|w| Harness::from_str(w, false).is_err())
+    {
+        if let Some(word) = named {
+            eprintln!(
+                "nomd: nomd {} has no harness `{word}`; if a newer nomd installed these hooks, \
+                 install that version",
+                env!("CARGO_PKG_VERSION")
+            );
+        }
+        return failure(None);
+    }
     let known = event.and_then(|w| Event::from_str(w, false).ok());
     if let (Some(word), None) = (event, known) {
         eprintln!(
@@ -493,7 +582,9 @@ pub fn refused(e: &clap::Error, event: Option<&str>) -> ExitCode {
 /// read only then: `nomd` typed in a terminal, or run from a script, gets
 /// clap's help as before (`None`). Input that names no event of nomd's, or
 /// that cannot be read ([`BadInput`]), gets clap's message and the exit
-/// code of a failure that does not block (1).
+/// code of a failure that does not block (1). Claude Code's only: the other
+/// harnesses' hooks are written with `hook --harness <h> <event>` whole
+/// ([`Harness::hook_args`]).
 pub fn bare(e: &clap::Error, db: Option<PathBuf>) -> Option<ExitCode> {
     use std::io::IsTerminal as _;
     if std::env::args_os().len() != 1
@@ -515,7 +606,10 @@ pub fn bare(e: &clap::Error, db: Option<PathBuf>) -> Option<ExitCode> {
         }
         return Some(failure(None));
     };
-    Some(respond(event, input.and_then(|i| handle(event, db, i))))
+    Some(respond(
+        event,
+        input.and_then(|i| handle(event, Harness::ClaudeCode, db, i)),
+    ))
 }
 
 /// The message goes through: the error on stderr, and for the message and
@@ -565,7 +659,12 @@ fn schema_too_new(e: &anyhow::Error) -> bool {
     })
 }
 
-fn handle(event: Event, db: Option<PathBuf>, input: Input) -> Result<Option<String>> {
+fn handle(
+    event: Event,
+    harness: Harness,
+    db: Option<PathBuf>,
+    input: Input,
+) -> Result<Option<String>> {
     // No wait for the database goes past it.
     let until = Instant::now() + DB_WAIT;
     let Some(session) = input.session_id.as_deref().filter(|s| !s.trim().is_empty()) else {
@@ -580,11 +679,11 @@ fn handle(event: Event, db: Option<PathBuf>, input: Input) -> Result<Option<Stri
         let shell = input
             .tool_name
             .as_deref()
-            .is_some_and(|t| SHELL_TOOLS.contains(&t));
+            .is_some_and(|t| harness.shell_tools().contains(&t));
         return if shell {
             command_rules(&cwd, db, session, &input, until)
         } else {
-            record_call(&cwd, db, session, &input, until)
+            record_call(&cwd, db, session, input.call_id(harness), &input, until)
         };
     }
     if matches!(event, Event::SubagentStart | Event::SubagentStop) && input.agent_id.is_none() {
@@ -631,7 +730,12 @@ fn handle(event: Event, db: Option<PathBuf>, input: Input) -> Result<Option<Stri
     let (path, mut store, cwd) = open(place, session, until)?;
     // When the hook started, for the session's log (#499).
     let mark = store.call_mark()?;
-    let transcript = input.transcript_path.as_deref();
+    // Only one the summarizer can read (`summary.rs`): another harness's
+    // session that ends without a handoff keeps its draft as one.
+    let transcript = input
+        .transcript_path
+        .as_deref()
+        .filter(|_| harness.claude_transcript());
     // What the hook sees goes into the session's draft. `between`: the
     // hook can run between the session's turns, so what moved since its
     // last hook with no turn open is left out (#222, #262); the Stop hook
@@ -743,7 +847,7 @@ fn handle(event: Event, db: Option<PathBuf>, input: Input) -> Result<Option<Stri
                 // A turn starts, or goes on if the last one never reached the
                 // Stop hook (#263): what moved before it, with none open, is
                 // not the session's (#222).
-                let auto = automatic(&prompt);
+                let auto = harness.automatic(&prompt);
                 let (moved, changed) = note(&mut store, (!auto).then_some(prompt.as_str()), true)?;
                 commits = moved;
                 args = Some(prompt.clone());
@@ -752,7 +856,7 @@ fn handle(event: Event, db: Option<PathBuf>, input: Input) -> Result<Option<Stri
                     break 'hook Ok(None);
                 }
                 // Recorded before the message's context, as it goes before it.
-                let missed = missed_start(&store, &cwd)?;
+                let missed = missed_start(&store, &cwd, harness)?;
                 if let Some(line) = missed {
                     store.record_text(
                         "prompt",
@@ -918,14 +1022,16 @@ project brief and the pending handoffs. Call the nomd tool todo: it brings what 
 was not given (without the tool, `nomd context` prints the start).\n";
 
 /// [`MISSED_START`] when nomd's SessionStart hook is installed for the
-/// worktree and its start did not reach this conversation in its current
+/// worktree, in the `harness` the hook runs in
+/// ([`Harness::start_hook_installed`]), and its start did not reach this
+/// conversation in its current
 /// epoch (#257): it failed or timed out (it fails without blocking, #53),
 /// and this hook opened the session. Known by what was delivered: the
 /// guide that opens every start ([`Store::guide_given`]), which `todo`
 /// also brings. Once per epoch: the conversation keeps the line. `None`
 /// otherwise; without the start hook nothing was meant to start the
 /// conversation, and the MCP server's instructions are the guide itself.
-fn missed_start(store: &Store, cwd: &Path) -> Result<Option<&'static str>> {
+fn missed_start(store: &Store, cwd: &Path, harness: Harness) -> Result<Option<&'static str>> {
     if store.guide_given()? || store.text_given(Piece::MissedStart)? {
         return Ok(None);
     }
@@ -934,7 +1040,7 @@ fn missed_start(store: &Store, cwd: &Path) -> Result<Option<&'static str>> {
         .worktree
         .as_deref()
         .map_or_else(|| cwd.to_owned(), PathBuf::from);
-    Ok(start_hook_installed(&root).then_some(MISSED_START))
+    Ok(harness.start_hook_installed(&root).then_some(MISSED_START))
 }
 
 /// The most characters of the judge's error that go into
@@ -1464,7 +1570,7 @@ pub(crate) fn take_compactions(db: &Path, store: &mut Store, session: Option<&st
     Ok(())
 }
 
-/// PreToolUse on shell commands (#202, [`SHELL_TOOLS`]): the rules whose
+/// PreToolUse on shell commands (#202, [`Harness::shell_tools`]): the rules whose
 /// command trigger matches the command the agent is about to run, once
 /// per conversation. It runs before every shell command, so it stays
 /// cheap: no git (the database is found from the `.git` entries, the
@@ -1504,7 +1610,8 @@ fn command_rules(
 }
 
 /// PreToolUse on nomd's MCP tools: records which conversation makes the
-/// call (`tool_calls`, by Claude Code's `tool_use_id`): the session, and
+/// call (`tool_calls`, by its id `call`: Claude Code's `tool_use_id`, or
+/// where the harness puts it, [`Harness::call_id`]): the session, and
 /// the subagent when one makes it (#146). The MCP server reads it back
 /// from the call's `_meta`: after a `/clear` its process goes on in
 /// another session than the one it started in, and only the call says
@@ -1517,14 +1624,11 @@ fn record_call(
     cwd: &Path,
     db: Option<PathBuf>,
     session: &str,
+    call: Option<&str>,
     input: &Input,
     until: Instant,
 ) -> Result<Option<String>> {
-    let Some(call) = input
-        .tool_use_id
-        .as_deref()
-        .filter(|c| !c.trim().is_empty())
-    else {
+    let Some(call) = call.filter(|c| !c.trim().is_empty()) else {
         return Ok(None);
     };
     let (mut store, dir) = open_without_git(cwd, db, session, until)?;
@@ -1622,11 +1726,10 @@ enum Form {
 /// which form.
 fn form(hook: &serde_json::Value, event: Event) -> Option<Form> {
     let command = hook["command"].as_str()?.trim();
+    let words = Harness::ClaudeCode.hook_args(event);
     match hook.get("args") {
-        Some(args) => {
-            (command == PROGRAM && *args == json!(["hook", event.arg()])).then_some(Form::Exec)
-        }
-        None => (command == format!("{PROGRAM} hook {}", event.arg())).then_some(Form::Shell),
+        Some(args) => (command == PROGRAM && *args == json!(words)).then_some(Form::Exec),
+        None => (command == format!("{PROGRAM} {}", words.join(" "))).then_some(Form::Shell),
     }
 }
 
@@ -1635,7 +1738,7 @@ fn entry(event: Event) -> serde_json::Value {
     json!({
         "type": "command",
         "command": PROGRAM,
-        "args": ["hook", event.arg()],
+        "args": Harness::ClaudeCode.hook_args(event),
         "timeout": TIMEOUT.as_secs(),
     })
 }
@@ -1650,7 +1753,10 @@ fn to_exec(hook: &mut serde_json::Value, event: Event) {
     for (key, value) in fields {
         if key == "command" {
             exec.insert(key.clone(), json!(PROGRAM));
-            exec.insert("args".to_owned(), json!(["hook", event.arg()]));
+            exec.insert(
+                "args".to_owned(),
+                json!(Harness::ClaudeCode.hook_args(event)),
+            );
         } else {
             exec.insert(key.clone(), value.clone());
         }
@@ -1673,18 +1779,20 @@ fn has_command(groups: &[serde_json::Value], event: Event, matcher: Option<&str>
 /// Whether Claude Code runs nomd's SessionStart hook for the worktree at
 /// `root`: in its `.claude/settings.local.json` or `.claude/settings.json`
 /// (where `init --hooks` writes), or in the user's `~/.claude/settings.json`.
-/// The MCP server then leaves the guide to the start context (#82).
+/// The MCP server then leaves the guide to the start context (#82). Claude
+/// Code's: [`Harness::start_hook_installed`] asks it for that harness.
 pub fn start_hook_installed(root: &Path) -> bool {
     hook_installed(root, Event::SessionStart, None)
 }
 
 /// Whether nomd's PreToolUse hook on shell commands is installed for the
 /// worktree at `root` (#202), where [`start_hook_installed`] looks: for
-/// every tool that runs one ([`SHELL_TOOLS`]). An install from before #264
-/// has only `Bash`, and a command run with PowerShell would pass without
-/// its rules.
+/// every tool of Claude Code's that runs one ([`Harness::shell_tools`]).
+/// An install from before #264 has only `Bash`, and a command run with
+/// PowerShell would pass without its rules.
 pub fn shell_hook_installed(root: &Path) -> bool {
-    SHELL_TOOLS
+    Harness::ClaudeCode
+        .shell_tools()
         .iter()
         .all(|&tool| hook_installed(root, Event::PreToolUse, Some(tool)))
 }
@@ -1755,8 +1863,9 @@ pub struct Installed {
 /// Claude Code would run both. Other hooks are kept.
 ///
 /// `shell`: also the PreToolUse hook on shell commands, for the rules
-/// with a command trigger (#202, [`SHELL_TOOLS`]); without them, no
-/// process runs before every shell command.
+/// with a command trigger (#202, [`Harness::shell_tools`]); without them, no
+/// process runs before every shell command. The events are Claude Code's
+/// ([`Harness::events`]): all of them.
 pub fn install(settings: &mut serde_json::Value, shell: bool) -> Result<Installed> {
     let Some(root) = settings.as_object_mut() else {
         bail!("the settings file is not a JSON object");
@@ -1767,7 +1876,7 @@ pub fn install(settings: &mut serde_json::Value, shell: bool) -> Result<Installe
         .as_object_mut()
         .context("\"hooks\" in the settings file is not a JSON object")?;
     let mut done = Installed::default();
-    for event in Event::ALL {
+    for event in Harness::ClaudeCode.events() {
         let groups = hooks
             .entry(event.name())
             .or_insert_with(|| json!([]))
@@ -1921,6 +2030,73 @@ mod tests {
         assert_eq!(words("nomd --db hook stop"), None);
         assert_eq!(words("nomd add hook"), None);
         assert_eq!(words("nomd"), None);
+    }
+
+    /// #648: `--harness` takes its word, before the event or after it, and
+    /// the word is what [`refused`] reads.
+    #[test]
+    fn a_refused_hook_names_its_harness() {
+        let line = |line: &str| line.split(' ').map(OsString::from).collect::<Vec<_>>();
+        let event = |e: &str| Some(Some(e.to_owned()));
+        let harness = |h: &str| Some(Some(h.to_owned()));
+        for (args, e, h) in [
+            ("nomd hook --harness foo prompt", "prompt", harness("foo")),
+            ("nomd hook prompt --harness foo", "prompt", harness("foo")),
+            ("nomd hook --harness=kimi stop", "stop", harness("kimi")),
+            (
+                "nomd --db x.db hook --harness codex new",
+                "new",
+                harness("codex"),
+            ),
+            ("nomd hook stop", "stop", None),
+        ] {
+            assert_eq!(invoked(line(args)), event(e), "{args}");
+            assert_eq!(invoked_harness(line(args)), h, "{args}");
+        }
+        assert_eq!(
+            invoked_harness(line("nomd hook prompt --harness")),
+            Some(None)
+        );
+        assert_eq!(invoked(line("nomd hook --harness")), Some(None));
+    }
+
+    /// #648: the message as Kimi Code sends it, a list of parts: its text
+    /// parts, one line apart; the call's id in `tool_call_id`, read for
+    /// Kimi Code only.
+    #[test]
+    fn the_input_of_kimi_code_is_read() {
+        let input = parse_input(
+            r#"{"hook_event_name":"UserPromptSubmit","session_id":"session_abc",
+                "session_title":"Fix the login page","client_type":"kimi_code_cli",
+                "cwd":"/p","agent_id":"main",
+                "prompt":[{"type":"text","text":"see #12"},{"type":"image","url":"x.png"},
+                          {"type":"text","text":"and #13"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(input.prompt.as_deref(), Some("see #12\nand #13"));
+        assert_eq!(input.session_id.as_deref(), Some("session_abc"));
+        for (prompt, read) in [
+            (r#""plain""#, Some("plain")),
+            (r#"[{"type":"image","url":"x.png"}]"#, None),
+            ("[]", None),
+            (r#"{"type":"text","text":"x"}"#, None),
+            (r#"[{"type":"text","text":7}]"#, None),
+            ("null", None),
+        ] {
+            let input = parse_input(&format!(r#"{{"session_id":"s","prompt":{prompt}}}"#)).unwrap();
+            assert_eq!(input.prompt.as_deref(), read, "{prompt}");
+        }
+        let call = parse_input(
+            r#"{"session_id":"s","tool_name":"mcp__nomd__show","tool_call_id":"call_1"}"#,
+        )
+        .unwrap();
+        assert_eq!(call.call_id(Harness::Kimi), Some("call_1"));
+        assert_eq!(call.call_id(Harness::ClaudeCode), None);
+        let call = parse_input(r#"{"session_id":"s","tool_use_id":"toolu_1","tool_call_id":"c"}"#)
+            .unwrap();
+        assert_eq!(call.call_id(Harness::ClaudeCode), Some("toolu_1"));
+        assert_eq!(call.call_id(Harness::Codex), Some("toolu_1"));
+        assert_eq!(call.call_id(Harness::Kimi), Some("c"));
     }
 
     /// #334: half of a UTF-16 pair, escaped alone, is U+FFFD; a whole pair,

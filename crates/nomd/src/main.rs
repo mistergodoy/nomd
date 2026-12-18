@@ -5,6 +5,7 @@
 
 mod admin;
 mod eval;
+mod harness;
 mod hook;
 mod judge;
 mod kind_judge;
@@ -28,6 +29,7 @@ use nomd_core::{
     mdarchive, render,
 };
 
+use harness::Harness;
 use output::{out, outln};
 use similar::Via;
 
@@ -49,14 +51,27 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Create the database (shared by every worktree of the repository).
+    #[command(group(
+        clap::ArgGroup::new("claude_hooks")
+            .args(["hooks", "harnesses"])
+            .multiple(true)
+    ))]
     Init {
         /// Also install the Claude Code hooks in .claude/settings.local.json
-        /// of this worktree, and the /handoff skill in .claude/skills/.
+        /// of this worktree, and the /handoff skill in .claude/skills/ (as
+        /// `--harness claude`).
         #[arg(long)]
         hooks: bool,
-        /// With --hooks: leave Claude Code's auto memory on in this project
-        /// (by default it is turned off, so the database is the only memory).
-        #[arg(long, requires = "hooks")]
+        /// Set nomd up for this agent harness too (repeatable): `claude`
+        /// installs the Claude Code hooks, as --hooks; for codex, kimi,
+        /// opencode and zcode, whose hooks this nomd does not install yet,
+        /// it says how to register the MCP server there.
+        #[arg(long = "harness", value_enum, value_name = "HARNESS")]
+        harnesses: Vec<Harness>,
+        /// With --hooks (or --harness claude): leave Claude Code's auto
+        /// memory on in this project (by default it is turned off, so the
+        /// database is the only memory).
+        #[arg(long, requires = "claude_hooks")]
         keep_auto_memory: bool,
     },
     /// Create an item.
@@ -454,7 +469,13 @@ enum Command {
         clear: bool,
     },
     /// Run the MCP server on stdio (for `claude mcp add nomd -- nomd mcp`).
-    Mcp,
+    Mcp {
+        /// The agent harness that runs it (default: Claude Code): its
+        /// instructions point to the guide only where that harness's nomd
+        /// start hook brings it, and give it whole everywhere else.
+        #[arg(long, value_enum, default_value_t)]
+        harness: Harness,
+    },
     /// Print the context the hooks would inject (nothing is recorded).
     Context {
         /// Context for this message (UserPromptSubmit); without it, the
@@ -606,7 +627,13 @@ enum Command {
     },
     /// Claude Code hook entry point; reads the event JSON on stdin.
     #[command(hide = true)]
-    Hook { event: hook::Event },
+    Hook {
+        /// The harness that runs the hook (default: Claude Code), written
+        /// before the event (`harness.rs`).
+        #[arg(long, value_enum, default_value_t)]
+        harness: Harness,
+        event: hook::Event,
+    },
     /// Rewrites the automatic handoff of a session that ended without one,
     /// from its transcript (started by the hooks in the background).
     #[command(hide = true)]
@@ -1048,11 +1075,11 @@ fn main_on_big_stack() -> ExitCode {
         Err(e) => return refused(&e),
     };
     // Humans read local time; the hooks and the MCP server keep UTC.
-    if !matches!(cli.command, Command::Hook { .. } | Command::Mcp) {
+    if !matches!(cli.command, Command::Hook { .. } | Command::Mcp { .. }) {
         render::set_time_format(admin::local_time);
     }
-    if let Command::Hook { event } = cli.command {
-        return hook::run(event, cli.db);
+    if let Command::Hook { event, harness } = cli.command {
+        return hook::run(event, harness, cli.db);
     }
     match run(cli, &name) {
         Ok(()) => ExitCode::SUCCESS,
@@ -1091,12 +1118,16 @@ fn parse() -> Result<(Cli, String), clap::Error> {
 /// for --help and --version. A hook's exit code is Claude Code's verdict,
 /// and 2 would stop the Stop hook from letting the agent stop and refuse
 /// every nomd tool in PreToolUse: `nomd hook` exits as its other failures
-/// do instead ([`hook::refused`], #289). `nomd` alone, run as a hook by a
+/// do instead ([`hook::refused`], #289), and one for a harness this nomd
+/// does not know fails without blocking (#648). `nomd` alone, run as a hook by a
 /// Claude Code that does not know the exec form `init --hooks` writes, is
 /// the hook its input names ([`hook::bare`], #519).
 fn refused(e: &clap::Error) -> ExitCode {
     match hook::invoked(std::env::args_os()) {
-        Some(event) if e.use_stderr() => hook::refused(e, event.as_deref()),
+        Some(event) if e.use_stderr() => {
+            let harness = hook::invoked_harness(std::env::args_os());
+            hook::refused(e, event.as_deref(), harness.as_ref().map(Option::as_deref))
+        }
         Some(_) => e.exit(),
         None => {
             // What clap would take from `NOMD_DB` (empty: not set).
@@ -1235,18 +1266,6 @@ fn text_file(path: &Path) -> Result<String> {
     Ok(text.replace("\r\n", "\n"))
 }
 
-/// Claude Code puts its session id in the environment of the commands its
-/// agent runs: the same id the hooks receive as `session_id`.
-pub(crate) const CLAUDE_SESSION_ENV: &str = "CLAUDE_CODE_SESSION_ID";
-
-/// The Claude Code session this process runs in, if any.
-pub(crate) fn claude_session() -> Option<String> {
-    std::env::var(CLAUDE_SESSION_ENV)
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-}
-
 /// Set to 1, a development build migrates the database it found by itself.
 pub(crate) const ALLOW_MIGRATE_ENV: &str = "NOMD_ALLOW_MIGRATE";
 
@@ -1323,9 +1342,28 @@ fn run(cli: Cli, name: &str) -> Result<()> {
 
     if let Command::Init {
         hooks,
+        harnesses,
         keep_auto_memory,
     } = cli.command
     {
+        // `--hooks` is Claude Code's; each harness once, in the order given.
+        let mut set: Vec<Harness> = Vec::new();
+        for h in hooks
+            .then_some(Harness::ClaudeCode)
+            .into_iter()
+            .chain(harnesses)
+        {
+            if !set.contains(&h) {
+                set.push(h);
+            }
+        }
+        let claude = set.contains(&Harness::ClaudeCode);
+        if keep_auto_memory && !claude {
+            bail!(
+                "--keep-auto-memory is about Claude Code's auto memory: it goes with --hooks or \
+                 --harness claude"
+            );
+        }
         let explicit = cli.db.is_some();
         let path = cli.db.unwrap_or_else(|| location::default_path(&cwd));
         if !explicit {
@@ -1334,13 +1372,18 @@ fn run(cli: Cli, name: &str) -> Result<()> {
         guard_migration(&path, explicit)?;
         // Read before anything is made: settings the hooks cannot go into
         // stop `init --hooks` with no database and no skill made (#375).
-        let settings = hooks.then(|| LocalSettings::read(&cwd)).transpose()?;
+        let settings = claude.then(|| LocalSettings::read(&cwd)).transpose()?;
         init(&path, &cwd, actor_in(&cwd))?;
         if let Some(settings) = settings {
             // The hook before every shell command only when a rule needs
             // it (#202).
             let shell = Store::open_read_only(&path)?.has_command_triggers()?;
             install_hooks(settings, !keep_auto_memory, shell)?;
+        }
+        // The harnesses whose hooks this nomd does not install yet: what
+        // is left to the user (#648).
+        for left in set.into_iter().filter_map(Harness::left_to_do) {
+            outln!("{left}");
         }
         return Ok(());
     }
@@ -1369,7 +1412,14 @@ fn run(cli: Cli, name: &str) -> Result<()> {
         db: path,
         dir,
         explicit,
-    } = hook::locate(&cwd, cli.db, claude_session().as_deref(), true, None).map_err(|e| {
+    } = hook::locate(
+        &cwd,
+        cli.db,
+        harness::session_from_env().as_deref(),
+        true,
+        None,
+    )
+    .map_err(|e| {
         if e.is::<hook::NoDatabase>() {
             anyhow!("no nomd database found here; run `nomd init`")
         } else {
@@ -1393,8 +1443,8 @@ fn run(cli: Cli, name: &str) -> Result<()> {
     // previews and records nothing; the MCP server joins per call.
     if !matches!(
         cli.command,
-        Command::Mcp | Command::Context { .. } | Command::SummarizeSession { .. }
-    ) && let Some(ext) = claude_session()
+        Command::Mcp { .. } | Command::Context { .. } | Command::SummarizeSession { .. }
+    ) && let Some(ext) = harness::session_from_env()
     {
         store.join_open_session(&ext)?;
         // Its conversation's compactions first (#449): what it reads and
@@ -1403,8 +1453,8 @@ fn run(cli: Cli, name: &str) -> Result<()> {
         hook::take_compactions(&path, &mut store, Some(&ext))?;
     }
 
-    if let Command::Mcp = cli.command {
-        return mcp::serve(store, path, dir);
+    if let Command::Mcp { harness } = cli.command {
+        return mcp::serve(store, path, dir, harness);
     }
     // In a session, the command goes into its log (#499), with what it
     // failed with; the time and the last event before it, so it comes
@@ -1500,7 +1550,7 @@ fn dispatch(
         Command::Init { .. }
         | Command::Hook { .. }
         | Command::Web { .. }
-        | Command::Mcp
+        | Command::Mcp { .. }
         | Command::Eval { .. } => {
             unreachable!()
         }
@@ -2238,7 +2288,7 @@ fn dispatch(
             // terminal above all, is not the agent of the session open in
             // this worktree, and its handoff must not take the place of
             // that session's (#260): it goes into a session of its own.
-            let ext = claude_session();
+            let ext = harness::session_from_env();
             let guess = match (&ext, store.actor().session_id) {
                 (Some(_), None) => store.newest_open_session()?,
                 _ => None,

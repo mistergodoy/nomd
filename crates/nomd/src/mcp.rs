@@ -16,13 +16,25 @@
 //! `show` gives it the whole item the first time even if the main
 //! conversation has it, and what it writes is its own.
 //!
-//! Without that record (no hook), the server joins the open session whose
-//! id Claude Code passes in `CLAUDE_CODE_SESSION_ID` (undocumented,
-//! observed in Claude Code 2.1.337); if it ended (a `/clear`), the latest
+//! Without that record (no hook), the server joins the open session the
+//! call's `_meta` names, where the harness sends one (OpenCode's
+//! `ai.opencode/sessionID`, ChatGPT's `openai/session`:
+//! `harness::META_SESSION`, #648), per call: one server serves every
+//! conversation of its folder there. Then the open session whose id the
+//! harness passes in its environment (`harness::SESSION_ENV`: Claude Code's
+//! `CLAUDE_CODE_SESSION_ID`, undocumented, observed in Claude Code
+//! 2.1.337); if it ended (a `/clear`), the latest
 //! open session of its worktree opened by a hook, which may be another
 //! conversation's; without hooks, it starts its own. It does so on the
 //! first tool call, not on `initialize`, so a health check opens no
-//! session. Every event it writes carries that session.
+//! session. Every event it writes carries that session. A session the
+//! `_meta` names that no hook opened is not started under that id: the
+//! call goes on as one without it.
+//!
+//! The server is told the harness that runs it (`nomd mcp --harness <h>`,
+//! Claude Code without it): its instructions point to the guide only where
+//! that harness's nomd start hook brings the guide, and give it whole
+//! everywhere else (`Harness::start_hook_installed`, #82).
 //!
 //! The session it started itself it also ends (#317): no SessionEnd hook
 //! will, and its claims would keep the items it left in progress from
@@ -107,6 +119,7 @@ use rmcp::handler::server::wrapper::Parameters;
 use rmcp::{ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router};
 use serde::Deserialize;
 
+use crate::harness::Harness;
 use crate::similar::Via;
 
 tokio::task_local! {
@@ -114,12 +127,15 @@ tokio::task_local! {
     static CALL: CallScope;
 }
 
-/// The tool call being served: its `tool_use_id` (from its `_meta`),
+/// The tool call being served: its `tool_use_id` and the session the
+/// harness names (from its `_meta`),
 /// where [`Nomd::with`] leaves the conversation it works in and when it
 /// started, to record it in the session's log once answered (#499), and
 /// whether the client cancelled it (#314).
 struct CallScope {
     id: Option<String>,
+    /// The session the call's `_meta` names (`harness::session_from_meta`).
+    session: Option<String>,
     started: Arc<Mutex<Option<Started>>>,
     cancelled: Interrupt,
 }
@@ -194,9 +210,11 @@ fn parse_all<T: FromStr<Err = nomd_core::Error>>(items: &[String]) -> Result<Vec
 }
 
 impl Nomd {
-    pub fn new(store: Store, db: PathBuf, cwd: PathBuf) -> Self {
+    /// The server, run by `harness`: whose start hook decides between the
+    /// guide and a pointer to it in the instructions.
+    pub fn new(store: Store, db: PathBuf, cwd: PathBuf, harness: Harness) -> Self {
         let root = nomd_core::git::info(&cwd).map_or_else(|| cwd.clone(), |g| g.toplevel);
-        let instructions = if crate::hook::start_hook_installed(&root) {
+        let instructions = if harness.start_hook_installed(&root) {
             nomd_core::context::GUIDE_POINTER
         } else {
             nomd_core::context::GUIDE
@@ -261,13 +279,21 @@ impl Nomd {
                 (o.agent, o.dir)
             }
             None => {
-                // Without the hook: Claude Code's session, while open.
+                // Without the hook: the session the call names, while open
+                // (#648); then the harness's session, while open.
                 // After a /clear it has ended, and ensure_session guesses
                 // from this server's worktree, where a new session opens:
                 // this server's own, which it ends when it stops (#317).
                 let cwd = state.cwd.clone();
                 state.go_to(&cwd, write, &mut fresh);
-                if let Some(ext) = crate::claude_session() {
+                let named = CALL.try_with(|c| c.session.clone()).ok().flatten();
+                let joined = match named {
+                    Some(ext) => state.store.join_open_session(&ext).map_err(err)?,
+                    None => None,
+                };
+                if joined.is_none()
+                    && let Some(ext) = crate::harness::session_from_env()
+                {
                     state.store.join_open_session(&ext).map_err(err)?;
                 }
                 let (id, started) = state.store.join_or_start_session().map_err(err)?;
@@ -2066,6 +2092,7 @@ impl Nomd {
             .and_then(|v| v.as_str())
             .map(str::to_owned);
         let call_id = call.clone();
+        let session = crate::harness::session_from_meta(&context.meta);
         let tool = request.name.clone();
         let args = request.arguments.as_ref().map(call_args);
         let started = Arc::new(Mutex::new(None));
@@ -2075,6 +2102,7 @@ impl Nomd {
         let cancelled: Interrupt = Arc::new(move || token.is_cancelled());
         let scope = CallScope {
             id: call,
+            session,
             started: Arc::clone(&started),
             cancelled: Arc::clone(&cancelled),
         };
@@ -2235,11 +2263,11 @@ impl ServerHandler for Nomd {
 /// Serves MCP on stdin/stdout until the client disconnects (closes stdin),
 /// then ends the session the server started itself, if it did (#317).
 /// Nothing else may write to stdout while it runs.
-pub fn serve(store: Store, db: PathBuf, cwd: PathBuf) -> anyhow::Result<()> {
+pub fn serve(store: Store, db: PathBuf, cwd: PathBuf, harness: Harness) -> anyhow::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let nomd = Nomd::new(store, db, cwd);
+    let nomd = Nomd::new(store, db, cwd, harness);
     let served = runtime.block_on({
         let nomd = nomd.clone();
         async move {
@@ -2275,7 +2303,12 @@ mod tests {
     async fn a_panicking_tool_answers_with_an_error_and_the_next_call_works() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open_in_memory(Actor::default()).unwrap();
-        let nomd = Nomd::new(store, dir.path().join("state.db"), dir.path().to_owned());
+        let nomd = Nomd::new(
+            store,
+            dir.path().join("state.db"),
+            dir.path().to_owned(),
+            Harness::ClaudeCode,
+        );
 
         let answer = unpanicked("md_read", async { panicking_tool(&nomd) }).await;
         let Ok(rmcp::model::CallToolResponse::Complete(result)) = answer else {

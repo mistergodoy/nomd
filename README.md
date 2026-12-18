@@ -388,6 +388,45 @@ after `claude mcp add`, open a new session to get the tools. Without them the
 agent is told to use the CLI, which does the same, handoff included
 (`nomd handoff --summary "..." --next "..."`).
 
+## Other harnesses
+
+`init --hooks` installs Claude Code's hooks; this nomd installs no other
+harness's yet. Its MCP server works in any harness that runs a stdio
+server: register `nomd mcp --harness <h>` there, and its instructions carry
+the whole usage guide (with Claude Code's hooks in the same worktree they
+would only point to the guide those hooks bring).
+
+```sh
+nomd init --harness codex     # the database, and what is left to do in Codex
+```
+
+There nomd works through the MCP server alone: the agent starts from
+`todo` and ends with `record_session`, as the guide asks, but gets no
+context per message, no handoff asked for at the end of a turn and no rules
+before shell commands. The server works in the newest session nomd's
+hooks opened in the worktree, or in one of its own, ended when the harness
+closes it.
+
+| Harness | MCP server | nomd's hooks | Session of the agent's `nomd` |
+|---|---|---|---|
+| Claude Code | `claude mcp add nomd -- nomd mcp` | `nomd init --hooks` | `CLAUDE_CODE_SESSION_ID` |
+| Codex (CLI, IDE extension, ChatGPT desktop) | stdio, `--harness codex` | not yet | not read yet |
+| Kimi Code | stdio, `--harness kimi`; it does not read a server's instructions, so the guide does not reach the agent | not yet | `KIMI_CODE_SESSION_ID` |
+| OpenCode | stdio, `--harness opencode` | not yet (it takes a plugin) | `OPENCODE_SESSION_ID` |
+| ZCode (Z.ai) | stdio, `--harness zcode` | not yet | `CLAUDE_CODE_SESSION_ID`, which ZCode sets |
+| ChatGPT (web) | remote servers only: not supported | none | none |
+
+The agent's `nomd` commands take their session from the first of
+`NOMD_SESSION_ID` (nomd's own, for adapters), `CLAUDE_CODE_SESSION_ID`,
+`KIMI_CODE_SESSION_ID` and `OPENCODE_SESSION_ID` that is set; a tool call
+that names its session in `_meta` (OpenCode's `ai.opencode/sessionID`,
+ChatGPT's `openai/session`) works in it when hooks opened it. The hooks
+themselves take each harness's input in the format Codex, Kimi Code and
+ZCode copied from Claude Code, as `nomd hook --harness <h> <event>`: the
+harness goes before the event, so a nomd older than that fails without
+blocking. DeepSeek and GLM are models: used through Claude Code, Codex or
+OpenCode, nomd works as that harness allows.
+
 ## Migrating from markdown to the database
 
 > [!IMPORTANT]

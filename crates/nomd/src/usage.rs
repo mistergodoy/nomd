@@ -51,6 +51,13 @@ pub const CLI: &[Entry] = &[
                 "Only the database, for use from the CLI or the MCP server.",
                 "Só o banco, para usar pela CLI ou pelo servidor MCP.",
             ),
+            ex(
+                "nomd init --harness codex",
+                "The database, and how to register the MCP server in Codex: this nomd does not \
+                 install its hooks there yet.",
+                "O banco, e como registrar o servidor MCP no Codex: este nomd ainda não instala \
+                 os hooks dele.",
+            ),
         ],
     },
     Entry {
@@ -675,11 +682,20 @@ pub const CLI: &[Entry] = &[
     Entry {
         name: "mcp",
         pt: "Roda o servidor MCP no stdio (para `claude mcp add nomd -- nomd mcp`)",
-        examples: &[ex(
-            "nomd mcp",
-            "Started by Claude Code after `claude mcp add nomd -- nomd mcp`.",
-            "Iniciado pelo Claude Code depois de `claude mcp add nomd -- nomd mcp`.",
-        )],
+        examples: &[
+            ex(
+                "nomd mcp",
+                "Started by Claude Code after `claude mcp add nomd -- nomd mcp`.",
+                "Iniciado pelo Claude Code depois de `claude mcp add nomd -- nomd mcp`.",
+            ),
+            ex(
+                "nomd mcp --harness codex",
+                "Started by Codex: the whole guide in its instructions, since no nomd hook of \
+                 Codex's brings it.",
+                "Iniciado pelo Codex: o guia inteiro nas instruções, já que nenhum hook do nomd \
+                 no Codex o traz.",
+            ),
+        ],
     },
     Entry {
         name: "context",
