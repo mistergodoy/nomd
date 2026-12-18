@@ -127,6 +127,138 @@ fn a_hard_cut_keeps_a_multibyte_space_and_character_whole() {
     assert!(last.text.chars().count() <= 1500 * 4);
 }
 
+/// A long paragraph in Japanese, then one in Chinese: numbered sentences
+/// that end in `。`, `！？`, `？` or `！` with no space after them, some
+/// closing a quote or a bracket, one in five followed by U+3000.
+fn cjk_paragraphs() -> [(&'static str, Vec<String>); 2] {
+    let japanese = (1..=600)
+        .map(|k| match k % 5 {
+            0 => format!("「第{k}番目の文は引用で、かぎかっこを閉じます。」"),
+            1 => format!("これは第{k}番目の文で、長い段落の途中にあります。"),
+            2 => format!("本当に第{k}番目まで続くのですか！？"),
+            3 => format!("値は３．１４で、版はｖ１．２です（第{k}番目の注記。）"),
+            _ => format!("第{k}番目の文は全角スペースで終わります。\u{3000}"),
+        })
+        .collect();
+    let chinese = (1..=1000)
+        .map(|k| match k % 5 {
+            0 => format!("他说：“第{k}句是一段引用。”"),
+            1 => format!("这是第{k}句话，它在一个很长的段落里。"),
+            2 => format!("真的有第{k}句吗？"),
+            3 => format!("太好了，第{k}句写完了！"),
+            _ => format!("（第{k}句是括号里的说明。）"),
+        })
+        .collect();
+    [("# 設計メモ\n\n", japanese), ("# 设计笔记\n\n", chinese)]
+}
+
+/// #471: Chinese and Japanese end a sentence with no space after it. A
+/// paragraph in them longer than a part breaks after a `。` (with the
+/// stop, quote or bracket that closes with it), into parts as full as in
+/// any other language, not one sentence the whole paragraph long: kept
+/// whole up to four parts, then cut anywhere. A `．` between digits or
+/// Latin letters is no stop.
+#[test]
+fn chinese_and_japanese_paragraphs_break_after_a_stop_with_no_space() {
+    for (heading, sentences) in cjk_paragraphs() {
+        let para: String = sentences.concat();
+        let text = format!("{heading}{para}\n");
+        assert!(para.chars().count() > 2 * PART_CHARS, "{heading}");
+        let title = heading.trim_end();
+        for max in [1500, PART_CHARS] {
+            let parts = split_parts(&text, max);
+            assert!(parts.len() > 2, "{heading} {max}: {}", parts.len());
+            let joined: String = parts.iter().map(|p| p.text.as_str()).collect();
+            assert_eq!(joined, text, "{heading} {max}");
+            for (n, p) in parts.iter().enumerate() {
+                let body = p.text.strip_prefix(heading).unwrap_or(&p.text);
+                let size = body.chars().count();
+                assert!(size <= max, "{heading} {max}: part {n} of {size}");
+                let first = body.chars().next().unwrap();
+                assert!(
+                    !"。！？．」』）”".contains(first),
+                    "{heading} {max}: part {n} starts with {first:?}"
+                );
+                if n + 1 < parts.len() {
+                    assert!(
+                        sentences.iter().any(|s| p.text.ends_with(s.as_str())),
+                        "{heading} {max}: part {n} ends mid-sentence: {:?}",
+                        p.text.chars().rev().take(20).collect::<String>()
+                    );
+                    assert!(size > max - 100, "{heading} {max}: part {n} of {size}");
+                }
+                if n > 0 {
+                    assert_eq!(p.under, [title], "{heading} {max}");
+                }
+            }
+            for s in &sentences {
+                assert!(
+                    parts.iter().any(|p| p.text.contains(s.as_str())),
+                    "{heading} {max}: {s} was cut"
+                );
+            }
+        }
+    }
+
+    // Where each cut falls, in short paragraphs: past the quote or the
+    // bracket a stop closes, past `！？` together; not at a decimal point
+    // or a version's dot, which a stop at the end of a sentence is.
+    let cases: [(&str, &[&str]); 3] = [
+        (
+            "「はい。」と言った。（注。）次！？終わり。",
+            &["「はい。」", "と言った。", "（注。）", "次！？", "終わり。"],
+        ),
+        ("他说：“好。”然后走了。", &["他说：“好。”", "然后走了。"]),
+        (
+            "値は３．１４です。版はｖ１．２です。これは例である．次の文。\n",
+            &[
+                "値は３．１４です。",
+                "版はｖ１．２です。",
+                "これは例である．",
+                "次の文。\n",
+            ],
+        ),
+    ];
+    for (text, want) in cases {
+        let got: Vec<String> = split_parts(text, 3).into_iter().map(|p| p.text).collect();
+        assert_eq!(got, want, "{text}");
+    }
+}
+
+/// #471: the skim of a Japanese file opens with its first sentences, up
+/// to about a skim's size and ending where a sentence ends, not with a
+/// piece cut in the middle of one.
+#[test]
+fn the_skim_of_a_japanese_file_opens_with_whole_sentences() {
+    let [(heading, sentences), _] = cjk_paragraphs();
+    let text = format!("{heading}{}\n", sentences.concat());
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    write(root, "notes.md", &text);
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let archive = root.join(".git").join("nomd").join("archive");
+    let found = mdarchive::scan(&s, root, &[]).unwrap();
+    let f = mdarchive::archive(&mut s, root, &archive, &found).unwrap()[0].clone();
+    assert_eq!(f.parts, split_parts(&text, PART_CHARS).len() as i64);
+    assert!(f.parts > 2, "{}", f.parts);
+    let skim = s.md_skim(&archive, f.id).unwrap();
+    let opening = skim
+        .split_once("opening:\n\n")
+        .and_then(|(_, o)| o.split_once("\n(skim only"))
+        .map(|(o, _)| o.trim_end())
+        .unwrap_or_else(|| panic!("{skim}"));
+    let body = opening
+        .strip_prefix(heading)
+        .unwrap_or_else(|| panic!("{opening}"));
+    assert!(body.starts_with(sentences[0].as_str()), "{opening}");
+    let size = body.chars().count();
+    assert!((1400..=1500).contains(&size), "{size}");
+    let whole = sentences.iter().position(|s| body.ends_with(s.trim_end()));
+    let whole = whole.unwrap_or_else(|| panic!("ends mid-sentence: {opening}"));
+    assert_eq!(body.trim_end(), sentences[..=whole].concat().trim_end());
+}
+
 /// #349: a heading goes with the block after it even when the two pass
 /// the size together; no part is headings alone.
 #[test]

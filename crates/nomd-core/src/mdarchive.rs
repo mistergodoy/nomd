@@ -140,11 +140,13 @@
 //! long tool result, so it is read in parts of about [`PART_CHARS`]
 //! characters. A part ends between blocks (a paragraph, a list, a code
 //! block, a heading), never inside a sentence: an oversized paragraph is
-//! split after a sentence ends, and a single sentence longer than a part
-//! stays whole. A code block is split only when it alone is longer than a
-//! part, and then between lines. A heading is never the last block of a
-//! part, nor a part's only text: the block after it goes in with it even
-//! past the size. A part starts at a heading when it is already well filled.
+//! split after a sentence ends (in Chinese and Japanese too, at a `。`
+//! with no space after it, with the `」` or `）` it closes: #471), and a
+//! single sentence longer than a part stays whole. A code block is split
+//! only when it alone is longer than a part, and then between lines. A
+//! heading is never the last block of a part, nor a part's only text: the
+//! block after it goes in with it even past the size. A part starts at a
+//! heading when it is already well filled.
 //! Each part says the headings it falls under. Joined, the parts are the
 //! file, less the byte order mark an editor may put at its start: the
 //! copy in the archive keeps it, the text read from it does not. An empty
@@ -1794,24 +1796,61 @@ fn blocks(text: &str) -> Vec<Block> {
     out
 }
 
+/// Ends a sentence in Chinese or Japanese, where no space follows it
+/// (#471): the ideographic full stop, the wide `！` and `？`, the wide `．`
+/// of technical writing (not before a digit or a Latin letter: see
+/// [`wide_stop_ends`]) and the halfwidth `｡`.
+fn wide_stop(c: char) -> bool {
+    matches!(c, '。' | '！' | '？' | '．' | '｡')
+}
+
+/// Whether the wide stop `c` ends a sentence before `next`: a `．` followed
+/// by a digit or a Latin letter, half or full width, is a decimal point or
+/// the dot in a name (`３．１４`, `ｖ１．２`), not a stop.
+fn wide_stop_ends(c: char, next: Option<char>) -> bool {
+    c != '．'
+        || !next.is_some_and(|n| {
+            n.is_ascii_alphanumeric() || matches!(n, '０'..='９' | 'Ａ'..='Ｚ' | 'ａ'..='ｚ')
+        })
+}
+
+/// The quotes and brackets a sentence may close after its stop (`。」`,
+/// `。）`, `。”` in Chinese).
+const CLOSERS: &str = "」』）】〕〉》］｝〗〙｣”’)";
+
+/// What may follow a wide stop and belongs with it: another stop (`！？`)
+/// and the quote or bracket the sentence closes ([`CLOSERS`]), so the next
+/// part does not start with it.
+fn after_stop(c: char) -> bool {
+    wide_stop(c) || c == '!' || c == '?' || CLOSERS.contains(c)
+}
+
 /// Where a sentence ends inside `text`: byte offsets just past the end
 /// (after the punctuation and the whitespace that follows it), and at
-/// each line that starts a list item.
+/// each line that starts a list item. A Chinese or Japanese stop
+/// ([`wide_stop`]) ends one with no space after it too, with the stops
+/// and closing quotes that follow it ([`after_stop`]).
 fn sentence_ends(text: &str) -> Vec<usize> {
     let mut ends = Vec::new();
     let chars: Vec<(usize, char)> = text.char_indices().collect();
+    // Past the characters from `j` on that `keep` takes: the offset there.
+    let past = |mut j: usize, keep: &dyn Fn(char) -> bool| {
+        while chars.get(j).is_some_and(|&(_, w)| keep(w)) {
+            j += 1;
+        }
+        j
+    };
+    let at = |j: usize| chars.get(j).map_or(text.len(), |x| x.0);
     for (k, &(i, c)) in chars.iter().enumerate() {
         let next = chars.get(k + 1).map(|x| x.1);
         if matches!(c, '.' | '!' | '?' | '…') && next.is_some_and(char::is_whitespace) {
             // Past the punctuation and the whitespace after it.
-            let mut j = k + 1;
-            while let Some(&(_, w)) = chars.get(j) {
-                if !w.is_whitespace() {
-                    break;
-                }
-                j += 1;
-            }
-            ends.push(chars.get(j).map_or(text.len(), |x| x.0));
+            ends.push(at(past(k + 1, &char::is_whitespace)));
+        } else if wide_stop(c) && wide_stop_ends(c, next) {
+            // Past the stop, what closes with it and any whitespace; the
+            // offset where the next character starts, never `i + 1` (#470).
+            let j = past(k + 1, &after_stop);
+            ends.push(at(past(j, &char::is_whitespace)));
         } else if c == '\n' {
             let rest = &text[i + 1..];
             let t = rest.trim_start();
