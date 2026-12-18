@@ -429,10 +429,12 @@ nomd md scan --exclude "docs/site/**"
 nomd md scan --apply
 ```
 
-Each file is copied to `.git/nomd/archive/<first 12 of its SHA-256>/<its path>`,
-checked against its checksum there and recorded, and only then leaves the
-worktree: if any step fails, the file stays where it was and the archive
-stops there, naming it. A file with the same content as another still
+Each file is copied to `.git/nomd/archive/<first 12 of its SHA-256>/<16 hex>/<its path>`,
+in a folder of its own, checked against its checksum there and recorded,
+and only then leaves the worktree: if any step fails, the file stays where
+it was and the archive stops there, naming it. A file put back while it is
+archived (`nomd md restore`, from another session) stays where it is, and
+the scan says so. A file with the same content as another still
 archived is archived too, but the agent reads it only once (a copy of a
 content that was put back is read again); an empty one (nothing but
 blank lines, or nothing at all) is archived as already converted, since

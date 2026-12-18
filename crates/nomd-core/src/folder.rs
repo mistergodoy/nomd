@@ -102,14 +102,14 @@ pub(crate) enum Removed {
 /// A folder held open.
 pub(crate) struct Folder(File);
 
-/// How many fresh names [`Folder::create`] and [`Folder::make`] try.
-const TRIES: usize = 16;
+/// How many fresh names [`Folder::create`] and [`Folder::make`] try, and
+/// the archive for the folder of a copy (#474).
+pub(crate) const TRIES: usize = 16;
 
-/// A name no one else has, for what is made before it gets its own: a dot
-/// first (hidden on Unix), then 16 hex digits of a hash keyed at random.
-/// A put back stopped halfway (the process killed) may leave one beside
-/// where the file goes.
-fn fresh() -> OsString {
+/// 16 hex digits of a hash keyed at random, of the process, a count and
+/// the time: for a name no one else has, made with what refuses a name
+/// taken, and another tried if it was.
+pub(crate) fn random_hex() -> String {
     use std::hash::{BuildHasher, RandomState};
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNT: AtomicU64 = AtomicU64::new(0);
@@ -118,7 +118,14 @@ fn fresh() -> OsString {
         COUNT.fetch_add(1, Ordering::Relaxed),
         std::time::SystemTime::now(),
     ));
-    format!(".nomd-put-back-{n:016x}").into()
+    format!("{n:016x}")
+}
+
+/// A name no one else has, for what is made before it gets its own: a dot
+/// first (hidden on Unix), then [`random_hex`]. A put back stopped halfway
+/// (the process killed) may leave one beside where the file goes.
+fn fresh() -> OsString {
+    format!(".nomd-put-back-{}", random_hex()).into()
 }
 
 impl Id {

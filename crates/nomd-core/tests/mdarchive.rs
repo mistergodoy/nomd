@@ -1750,7 +1750,8 @@ fn a_symbolic_link_is_archived_by_its_content_and_leaves_the_worktree() {
     assert!(get("shared.md").link.is_some());
 
     // What the archive before #273 left there: the link itself, moved.
-    // Replaced by the content, never written through.
+    // Left as it is, never written through: each copy goes into a folder
+    // of its own (#474).
     let old = archive.join(&agents.sha256[..12]).join("AGENTS.md");
     std::fs::create_dir_all(old.parent().unwrap()).unwrap();
     assert!(symlink(Path::new("CLAUDE.md"), &old, false));
@@ -1771,6 +1772,7 @@ fn a_symbolic_link_is_archived_by_its_content_and_leaves_the_worktree() {
             r.path
         );
     }
+    assert!(is_link(&old), "what was there before is left as it is");
     assert!(
         outside.path().join("shared.md").is_file(),
         "what a link points to stays"
@@ -1826,7 +1828,14 @@ fn a_symbolic_link_that_cannot_be_archived_stays_with_nothing_recorded() {
     let mut s = Store::open_in_memory(Actor::default()).unwrap();
     let archive = root.join(".git").join("nomd").join("archive");
     let found = mdarchive::scan(&s, root, &[]).unwrap();
-    let copy = archive.join(&found[0].sha256[..12]).join("AGENTS.md");
+    let copied = || {
+        !copies_of(
+            &archive,
+            "AGENTS.md",
+            "# Rules\n\n- Run the tests before a commit.\n",
+        )
+        .is_empty()
+    };
 
     // What it points to changed since the scan.
     write(root, "CLAUDE.md", "# Rules\n\n- Something else.\n");
@@ -1838,7 +1847,7 @@ fn a_symbolic_link_that_cannot_be_archived_stays_with_nothing_recorded() {
         "{err}"
     );
     assert!(is_link(&root.join("AGENTS.md")));
-    assert!(copy.symlink_metadata().is_err());
+    assert!(!copied());
     assert!(s.md_files(None).unwrap().is_empty());
 
     // What it points to is gone.
@@ -1851,7 +1860,7 @@ fn a_symbolic_link_that_cannot_be_archived_stays_with_nothing_recorded() {
         "{err}"
     );
     assert!(is_link(&root.join("AGENTS.md")));
-    assert!(copy.symlink_metadata().is_err());
+    assert!(!copied());
     assert!(s.md_files(None).unwrap().is_empty());
 }
 
@@ -1911,11 +1920,23 @@ fn outside_git_a_folder_link_is_not_followed_and_a_dangling_link_is_left_out() {
     assert_eq!(paths, ["notes.md"]);
 }
 
-/// The copy of `path` (content `text`) in `archive`.
+/// The copies of `path` (content `text`) in `archive`: each in a folder of
+/// its own under the first 12 of its SHA-256 (#474).
+fn copies_of(archive: &Path, path: &str, text: &str) -> Vec<std::path::PathBuf> {
+    let top = archive.join(&mdarchive::sha256_hex(text.as_bytes())[..12]);
+    let Ok(own) = top.read_dir() else {
+        return Vec::new();
+    };
+    own.map(|d| d.unwrap().path().join(path))
+        .filter(|p| p.symlink_metadata().is_ok())
+        .collect()
+}
+
+/// The one copy of `path` (content `text`) in `archive`.
 fn copy_of(archive: &Path, path: &str, text: &str) -> std::path::PathBuf {
-    archive
-        .join(&mdarchive::sha256_hex(text.as_bytes())[..12])
-        .join(path)
+    let mut all = copies_of(archive, path, text);
+    assert_eq!(all.len(), 1, "{all:?}");
+    all.pop().unwrap()
 }
 
 /// #415: a file leaves the worktree only once its copy is checked and
@@ -1950,11 +1971,7 @@ fn a_file_that_cannot_be_recorded_stays_in_the_worktree_with_nothing_archived() 
         "{err}"
     );
     assert_eq!(std::fs::read_to_string(root.join("b.md")).unwrap(), "# B\n");
-    assert!(
-        copy_of(&archive, "b.md", "# B\n")
-            .symlink_metadata()
-            .is_err()
-    );
+    assert!(copies_of(&archive, "b.md", "# B\n").is_empty());
     assert!(root.join("c.md").is_file(), "the archive stopped at b.md");
     let rows = s.md_files(None).unwrap();
     assert_eq!(
@@ -1983,7 +2000,6 @@ fn a_file_changed_since_the_scan_or_whose_copy_cannot_be_written_stays_in_place(
     let mut s = Store::open_in_memory(Actor::default()).unwrap();
     let archive = root.join(".git").join("nomd").join("archive");
     let found = mdarchive::scan(&s, root, &[]).unwrap();
-    let copy = copy_of(&archive, "notes.md", "# Notes\n");
 
     write(root, "notes.md", "# Notes\n\n- edited since the scan\n");
     let err = mdarchive::archive(&mut s, root, &archive, &found)
@@ -1998,12 +2014,14 @@ fn a_file_changed_since_the_scan_or_whose_copy_cannot_be_written_stays_in_place(
             .unwrap()
             .contains("edited")
     );
-    assert!(copy.symlink_metadata().is_err());
+    assert!(copies_of(&archive, "notes.md", "# Notes\n").is_empty());
     assert!(s.md_files(None).unwrap().is_empty());
 
-    // Something else where the copy goes: it is not written there.
+    // A file where the folder of its copies goes: no copy is written.
     write(root, "notes.md", "# Notes\n");
-    std::fs::create_dir_all(&copy).unwrap();
+    let top = archive.join(&found[0].sha256[..12]);
+    std::fs::create_dir_all(&archive).unwrap();
+    std::fs::write(&top, "").unwrap();
     let err = mdarchive::archive(&mut s, root, &archive, &found)
         .unwrap_err()
         .to_string();
@@ -2011,7 +2029,7 @@ fn a_file_changed_since_the_scan_or_whose_copy_cannot_be_written_stays_in_place(
         err.contains("notes.md: cannot write its copy in the archive"),
         "{err}"
     );
-    assert!(root.join("notes.md").is_file() && copy.is_dir());
+    assert!(root.join("notes.md").is_file() && top.is_file());
     assert!(s.md_files(None).unwrap().is_empty());
 }
 
@@ -2090,11 +2108,7 @@ fn a_file_that_cannot_be_removed_stays_with_nothing_recorded() {
         "{err}"
     );
     assert!(root.join("docs/notes.md").is_file());
-    assert!(
-        copy_of(&archive, "docs/notes.md", "# Notes\n")
-            .symlink_metadata()
-            .is_err()
-    );
+    assert!(copies_of(&archive, "docs/notes.md", "# Notes\n").is_empty());
     assert!(s.md_files(None).unwrap().is_empty());
 }
 

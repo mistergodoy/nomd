@@ -27,13 +27,20 @@
 //!    went back is not recorded, and reading it again costs a reading,
 //!    where pointing it at a row never converted would lose it.
 //! 2. **Archive** ([`archive`]): each file to convert is copied to
-//!    `<database dir>/archive/<first 12 of its SHA-256>/<its path>` (inside
-//!    `.git`, so out of the worktree and of what Claude Code loads), the
+//!    `<database dir>/archive/<first 12 of its SHA-256>/<16 hex>/<its
+//!    path>` (inside `.git`, so out of the worktree and of what Claude Code
+//!    loads), in a folder made new for it, never shared with another row
+//!    (#474: two worktrees may archive the same path with the same content
+//!    at once, and one taking its copy back would take the other's), the
 //!    copy checked against its checksum there, and it gets a row in
 //!    `md_files`; only then it leaves the worktree (#415). Whatever fails,
 //!    or stops the process, a file is in the worktree or recorded with its
 //!    copy, never in the archive alone, where nothing would find it; `nomd
-//!    verify` compares the rows with the archive. A duplicate is archived
+//!    verify` compares the rows with the archive. It leaves under the
+//!    database's lock, its row read again: a put back, which looks at the
+//!    worktree with that lock held, may have come between the row and that,
+//!    found the file still there and taken it as put back; then it stays
+//!    (#474). A duplicate is archived
 //!    as converted, pointing at the first copy, and an empty file as
 //!    converted too, with the note [`EMPTY_NOTE`]: a session is never told
 //!    to read a file with no part. A first copy put back before it is
@@ -597,16 +604,23 @@ fn is_symlink(path: &Path) -> bool {
 
 /// Archives the files `found` marks to archive into `archive_root` and
 /// records them (see the module docs), each with `root`, the worktree it
-/// leaves, where it goes back (#421). Returns the rows written, in order.
+/// leaves, where it goes back (#421). Returns the rows written, in order,
+/// as each stood once its file was out: what the scan said of a file may
+/// have changed since (#474). Whether it is a duplicate, and of which row,
+/// is decided again as its row is written ([`Action::Duplicate`]); and a
+/// row put back meanwhile, by another process, while its file was still
+/// in the worktree, comes back `restored`, its file left where the put
+/// back found it (`take_out`).
+///
 /// A file leaves the worktree only once its copy is checked and recorded
 /// (#415): whatever fails, or stops the process, it is in the worktree or
-/// recorded with its copy, never in the archive alone. The first failure
-/// stops the archive with an error that names the file, left in place
-/// with nothing recorded; the files archived before it stay archived. A
-/// symbolic link is archived by the content it points to, read before
-/// anything moves (#273). Whether a file is a duplicate, and of which row,
-/// is decided again as its row is written ([`Action::Duplicate`]): what
-/// the scan said may have changed since.
+/// recorded with its copy, never in the archive alone. Each copy goes into
+/// a folder of its own (`Copied`), never shared with another row, so
+/// taking one back never takes another's. The first failure stops the
+/// archive with an error that names the file, left in place with nothing
+/// recorded; the files archived before it stay archived. A symbolic link is
+/// archived by the content it points to, read before anything moves
+/// (#273).
 pub fn archive(
     store: &mut Store,
     root: &Path,
@@ -625,19 +639,109 @@ pub fn archive(
         if matches!(f.action, Action::Keep(_)) {
             continue;
         }
-        let rel = format!("{}/{}", &f.sha256[..12], f.path);
         let link = linked.remove(f.path.as_str());
-        let id =
-            archive_one(store, f, &rel, root, &archive_root.join(&rel), link).map_err(|why| {
-                let before = match written.len() {
-                    0 => String::new(),
-                    n => format!(" ({n} file(s) archived before it: `nomd md ls`)"),
-                };
-                Error::invalid(format!("{}: {why}; left in place{before}", f.path))
-            })?;
+        let id = archive_one(store, f, root, archive_root, link).map_err(|why| {
+            let before = match written.len() {
+                0 => String::new(),
+                n => format!(" ({n} file(s) archived before it: `nomd md ls`)"),
+            };
+            Error::invalid(format!("{}: {why}; left in place{before}", f.path))
+        })?;
         written.push(store.md_file(id)?);
     }
     Ok(written)
+}
+
+/// The copy of a file in the archive (#415), in a folder of its own:
+/// `<first 12 of its SHA-256>/<16 hex digits>/<its path>`. The folder is
+/// made new, by a call that refuses one already there (another name tried
+/// if it was), so no other row, from this process or another, a scan of
+/// another worktree with the same path and content included, ever has its
+/// copy there: taking this one back ([`Copied::undo`]) never takes a copy
+/// another row points to (#474). The same content archived again gets a
+/// copy of its own too.
+struct Copied {
+    /// Relative to the archive, with forward slashes: the row's
+    /// `archive_path`.
+    rel: String,
+    /// The folder of its own.
+    own: PathBuf,
+    /// The copy.
+    file: PathBuf,
+}
+
+impl Copied {
+    /// Writes `content`, of `f`, into a folder of its own made in the
+    /// archive at `archive_root`, as a file made new, and checks it there
+    /// against `f`'s checksum. On failure what was made is taken back, and
+    /// `Err` says why.
+    fn write(
+        archive_root: &Path,
+        f: &Found,
+        content: &[u8],
+    ) -> std::result::Result<Copied, String> {
+        let cannot = |why: String| format!("cannot write its copy in the archive ({why})");
+        let top = archive_root.join(&f.sha256[..12]);
+        std::fs::create_dir_all(&top).map_err(|e| cannot(e.to_string()))?;
+        let mut tries = 0;
+        let (name, own) = loop {
+            let name = folder::random_hex();
+            let own = top.join(&name);
+            match std::fs::create_dir(&own) {
+                Ok(()) => break (name, own),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::AlreadyExists && tries < folder::TRIES =>
+                {
+                    tries += 1;
+                }
+                Err(e) => return Err(cannot(e.to_string())),
+            }
+        };
+        let copied = Copied {
+            rel: format!("{}/{name}/{}", &f.sha256[..12], f.path),
+            file: own.join(&f.path),
+            own,
+        };
+        let checked = copied
+            .file
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| {
+                let mut out = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&copied.file)?;
+                std::io::Write::write_all(&mut out, content)?;
+                drop(out);
+                std::fs::read(&copied.file)
+            })
+            .map(|b| sha256_hex(&b) == f.sha256);
+        match checked {
+            Ok(true) => Ok(copied),
+            Ok(false) => {
+                copied.undo();
+                Err(cannot("it does not match its checksum".into()))
+            }
+            Err(e) => {
+                copied.undo();
+                Err(cannot(e.to_string()))
+            }
+        }
+    }
+
+    /// Takes the copy back, and the folders made for it, from the deepest
+    /// up to its own, each only while empty. Nobody else writes in them:
+    /// the folder of its own was made new by this archive.
+    fn undo(&self) {
+        let _ = std::fs::remove_file(&self.file);
+        let mut dir = self.file.parent();
+        while let Some(d) = dir.filter(|d| d.starts_with(&self.own)) {
+            if std::fs::remove_dir(d).is_err() || d == self.own {
+                break;
+            }
+            dir = d.parent();
+        }
+    }
 }
 
 /// The row a new copy of the content `sha256` is a duplicate of: the first
@@ -759,19 +863,19 @@ fn insert_md(store: &Store, f: &Found, rel: &str, root: &Path) -> Result<i64> {
     Ok(id)
 }
 
-/// Archives `f`, in the worktree at `root`, to `to` (`rel` in the
-/// archive): its content (for a symbolic link, `link`, what it pointed to
-/// when the archive began) checked against the scan, written at `to` as a
-/// file of its own and checked there, recorded with `root`, and only then
-/// it leaves the worktree (#415). On any failure, `Err` says why and what
-/// was done is undone: it stays, with no row and nothing new in the
+/// Archives `f`, in the worktree at `root`, into the archive at
+/// `archive_root`: its content (for a symbolic link, `link`, what it
+/// pointed to when the archive began) checked against the scan, written as
+/// a file of its own in a folder of its own and checked there ([`Copied`]),
+/// recorded with `root`, and only then it leaves the worktree (#415), under
+/// the database's lock ([`take_out`]). On any failure, `Err` says why and
+/// what was done is undone: it stays, with no row and nothing new in the
 /// archive.
 fn archive_one(
     store: &Store,
     f: &Found,
-    rel: &str,
     root: &Path,
-    to: &Path,
+    archive_root: &Path,
     link: Option<std::io::Result<Vec<u8>>>,
 ) -> std::result::Result<i64, String> {
     let from = &root.join(&f.path);
@@ -787,43 +891,63 @@ fn archive_one(
     if sha256_hex(&content) != f.sha256 {
         return Err(format!("{what} changed since the scan"));
     }
-    // The same content archived before at this path stays as it is: a row
-    // may point to it. A link here (the archive before #273 moved the link
-    // itself) is replaced, never written through.
-    let wrote = is_symlink(to) || !std::fs::read(to).is_ok_and(|b| sha256_hex(&b) == f.sha256);
-    if wrote {
-        let copied = to
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| {
-                if is_symlink(to) {
-                    std::fs::remove_file(to)?;
-                }
-                std::fs::write(to, &content)?;
-                std::fs::read(to)
-            })
-            .map(|b| sha256_hex(&b) == f.sha256);
-        if !matches!(copied, Ok(true)) {
-            let _ = std::fs::remove_file(to);
-            let why = copied.err().map_or_else(
-                || "it does not match its checksum".to_owned(),
-                |e| e.to_string(),
-            );
-            return Err(format!("cannot write its copy in the archive ({why})"));
-        }
-    }
-    let undo_copy = || {
-        if wrote {
-            let _ = std::fs::remove_file(to);
-        }
-    };
-    let id = insert_md(store, f, rel, root).map_err(|e| {
-        undo_copy();
+    let copied = Copied::write(archive_root, f, &content)?;
+    meanwhile("copied");
+    let id = insert_md(store, f, &copied.rel, root).map_err(|e| {
+        copied.undo();
         format!("cannot record it ({e})")
     })?;
-    // What leaves the worktree is what was archived: the record may have
-    // waited for the database. A link is only a name: what it points to
-    // stays.
+    meanwhile("recorded");
+    take_out(store, id, f, from, is_link, &copied)?;
+    Ok(id)
+}
+
+/// Takes `f`, recorded as row `id` with its copy `copied`, out of the
+/// worktree, at `from` (#415). In a transaction that takes the database
+/// first, as a put back does ([`Store::md_restore`]), which looks at the
+/// worktree and writes in it with that lock held: the two take turns, and
+/// neither sees the other halfway (#474). The row is read again under the
+/// lock. Put back meanwhile, the put back found the file still there, as
+/// archived, and took it as put back: it stays, the user's again, and the
+/// row comes back `restored`. Otherwise it leaves, if it is still what was
+/// archived (a link is only a name: what it points to stays), and a put
+/// back after that writes it again.
+///
+/// When it cannot leave (it changed, or cannot be removed), the row is
+/// deleted in the same transaction and the copy taken back, and `Err` says
+/// why. A row that cannot be deleted (a duplicate recorded since points at
+/// it), or a database that cannot be taken, leaves the row recorded with
+/// its copy, and `Err` says that too: the next scan archives the file as
+/// its duplicate.
+fn take_out(
+    store: &Store,
+    id: i64,
+    f: &Found,
+    from: &Path,
+    is_link: bool,
+    copied: &Copied,
+) -> std::result::Result<(), String> {
+    let kept = |why: String| format!("{why}; md #{id} stays recorded with its copy");
+    let tx = rusqlite::Transaction::new_unchecked(
+        store.connection(),
+        rusqlite::TransactionBehavior::Immediate,
+    )
+    .map_err(|e| kept(format!("cannot take the database to remove it ({e})")))?;
+    let status: Option<String> = tx
+        .query_row("SELECT status FROM md_files WHERE id = ?1", [id], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(|e| kept(format!("cannot read its row again ({e})")))?;
+    match status.as_deref() {
+        Some("restored") => return Ok(()),
+        Some(_) => {}
+        None => {
+            copied.undo();
+            return Err(format!("its row, md #{id}, went while it was archived"));
+        }
+    }
+    meanwhile("taking");
     let removed = if is_link {
         std::fs::remove_file(from).map_err(|e| format!("cannot remove the symbolic link ({e})"))
     } else {
@@ -836,19 +960,18 @@ fn archive_one(
                 .map_err(|e| format!("cannot remove it from the worktree ({e})")),
         }
     };
-    if let Err(why) = removed {
-        let forgot = store
-            .connection()
-            .execute("DELETE FROM md_files WHERE id = ?1", [id]);
-        if forgot.is_err() {
-            // Left recorded with its copy: the next scan archives the file
-            // as its duplicate.
-            return Err(format!("{why}; md #{id} stays recorded with its copy"));
-        }
-        undo_copy();
-        return Err(why);
+    // Out of the worktree, nothing to write: the lock goes with `tx`.
+    let Err(why) = removed else {
+        return Ok(());
+    };
+    let forgot = tx
+        .execute("DELETE FROM md_files WHERE id = ?1", [id])
+        .and_then(|_| tx.commit());
+    if forgot.is_err() {
+        return Err(kept(why));
     }
-    Ok(id)
+    copied.undo();
+    Err(why)
 }
 
 /// Where archived file `f` goes back when the worktree at `root` asks for
@@ -1559,8 +1682,9 @@ impl Written {
     }
 }
 
-/// A test's hook at a step of [`write_back`] (#421): what it put for
-/// `step` runs there, once, on the thread of the put back.
+/// A test's hook at a step of [`write_back`] (#421), or of [`archive_one`]
+/// and [`take_out`] (#474): what it put for `step` runs there, once, on
+/// the thread of the put back or of the archive.
 #[cfg(test)]
 fn meanwhile(step: &str) {
     let hook = tests::MEANWHILE.with(|m| m.borrow_mut().remove(step));
@@ -2470,8 +2594,10 @@ impl Store {
     /// goes back (a folder moved or made a link, another name given to the
     /// file) refuses it, the file emptied and taken back (see the module
     /// docs). The archived copy itself there, a file of its own (left by a
-    /// put back that could not finish), is taken as put back, and the
-    /// answer says so. The row
+    /// put back that could not finish, or not yet taken out by the scan
+    /// that recorded it), is taken as put back, and the answer says so: the
+    /// scan takes its file out under the same lock, the row read again, and
+    /// leaves a file put back meanwhile where it is (`take_out`, #474). The row
     /// and the file change together (#415): the row is updated in a
     /// transaction that takes the database first, reads the status again
     /// under it (another put back of the row, from another worktree or
@@ -2821,11 +2947,12 @@ mod tests {
     use std::cell::RefCell;
     use std::process::Command;
 
-    /// What a test runs at a step of [`write_back`], by the step's name.
+    /// What a test runs at a step of [`write_back`] or of the archive, by
+    /// the step's name.
     type Hooks = HashMap<&'static str, Box<dyn FnOnce()>>;
 
     thread_local! {
-        /// What a test runs at a step of [`write_back`] ([`meanwhile`]).
+        /// What a test runs at a step ([`meanwhile`]).
         pub(super) static MEANWHILE: RefCell<Hooks> = RefCell::new(HashMap::new());
     }
 
@@ -3761,5 +3888,171 @@ mod tests {
         );
         let s = Store::open(&db, Actor::default()).unwrap();
         assert_eq!(s.md_file(first).unwrap().status, "pending");
+    }
+
+    /// A store on a database file in `dir`, and its archive.
+    fn store_in(dir: &Path) -> (PathBuf, Store, PathBuf) {
+        let db = dir.join("db").join("state.db");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let s = Store::open(&db, Actor::default()).unwrap();
+        let archive_dir = s.md_archive_dir().unwrap();
+        (db, s, archive_dir)
+    }
+
+    /// #474: the scan records a file, then takes it out of the worktree. A
+    /// put back of its row in between, by another process, finds the file
+    /// still there, as archived, and takes it as put back: the scan, which
+    /// takes the file out under the database's lock with the row read
+    /// again, leaves it where it is, put back. A put back that comes while
+    /// the scan holds that lock waits for it (told by the busy handler of
+    /// its connection, as in the race of two put backs), and then writes
+    /// the file again.
+    #[test]
+    fn a_file_put_back_while_it_is_archived_stays_put_back() {
+        use std::rc::Rc;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q"]);
+        let (db, mut s, archive_dir) = store_in(dir.path());
+
+        // Between its row and taking it out.
+        std::fs::write(root.join("notes.md"), "# Notes\n").unwrap();
+        let found = scan(&s, &root, &[]).unwrap();
+        let said = Rc::new(RefCell::new(String::new()));
+        {
+            let (db, root, archive_dir) = (db.clone(), root.clone(), archive_dir.clone());
+            let said = Rc::clone(&said);
+            at_step("recorded", move || {
+                let mut other = Store::open(&db, Actor::default()).unwrap();
+                let id = other.md_files(None).unwrap()[0].id;
+                *said.borrow_mut() = other.md_restore(&root, &archive_dir, id, None).unwrap();
+            });
+        }
+        let rows = archive(&mut s, &root, &archive_dir, &found).unwrap();
+        assert!(MEANWHILE.with(|m| m.borrow().is_empty()));
+        assert_eq!(
+            *said.borrow(),
+            "notes.md (it was there already, as archived)"
+        );
+        assert_eq!(rows[0].status, "restored");
+        assert_eq!(
+            std::fs::read_to_string(root.join("notes.md")).unwrap(),
+            "# Notes\n"
+        );
+        assert!(s.md_pending_line().unwrap().is_none());
+        let again = scan(&s, &root, &[]).unwrap();
+        assert!(matches!(&again[0].action, Action::Keep(why) if why.contains("put back")));
+
+        // While the scan takes it out, holding the lock.
+        std::fs::write(root.join("todo.md"), "# Todo\n").unwrap();
+        let found = scan(&s, &root, &[]).unwrap();
+        type Asking = std::thread::JoinHandle<std::result::Result<String, String>>;
+        let asking: Rc<RefCell<Option<Asking>>> = Rc::new(RefCell::new(None));
+        {
+            let (db, root, archive_dir) = (db.clone(), root.clone(), archive_dir.clone());
+            let asking = Rc::clone(&asking);
+            at_step("taking", move || {
+                let mut other = Store::open(&db, Actor::default()).unwrap();
+                let id = other.md_files(Some("pending")).unwrap()[0].id;
+                let waits = Arc::new(AtomicBool::new(false));
+                let told = Arc::clone(&waits);
+                other
+                    .connection_mut()
+                    .busy_handler(Some(move |tries: i32| {
+                        told.store(true, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(5));
+                        tries < 2000
+                    }))
+                    .unwrap();
+                let thread = std::thread::spawn(move || {
+                    other
+                        .md_restore(&root, &archive_dir, id, None)
+                        .map_err(|e| e.to_string())
+                });
+                let since = Instant::now();
+                while !waits.load(Ordering::SeqCst) {
+                    if thread.is_finished() {
+                        panic!("it did not wait for the lock: {:?}", thread.join());
+                    }
+                    assert!(since.elapsed() < Duration::from_secs(60), "never waited");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                *asking.borrow_mut() = Some(thread);
+            });
+        }
+        let rows = archive(&mut s, &root, &archive_dir, &found).unwrap();
+        let thread = asking.borrow_mut().take().expect("the hook ran");
+        assert_eq!(thread.join().unwrap().unwrap(), "todo.md");
+        assert_eq!(s.md_file(rows[0].id).unwrap().status, "restored");
+        assert_eq!(
+            std::fs::read_to_string(root.join("todo.md")).unwrap(),
+            "# Todo\n"
+        );
+    }
+
+    /// #474: each copy goes into a folder of its own in the archive. Two
+    /// worktrees with a file of the same path and content, archived at
+    /// once: the second scan writes, records and takes out its own while
+    /// the first is between its copy and its row; then the first one's file
+    /// changes, so it deletes its row and takes its copy back. The second's
+    /// copy stays: a shared one would be gone, and its row with it.
+    #[test]
+    fn two_scans_of_one_path_and_content_never_share_a_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = (dir.path().join("one"), dir.path().join("two"));
+        for r in [&one, &two] {
+            std::fs::create_dir_all(r).unwrap();
+            git(r, &["init", "-q"]);
+            std::fs::write(r.join("notes.md"), "# Notes\n").unwrap();
+        }
+        let (db, mut s, archive_dir) = store_in(dir.path());
+        let found = scan(&s, &one, &[]).unwrap();
+        {
+            let (db, one, two, archive_dir) =
+                (db.clone(), one.clone(), two.clone(), archive_dir.clone());
+            at_step("copied", move || {
+                let mut other = Store::open(&db, Actor::default()).unwrap();
+                let found = scan(&other, &two, &[]).unwrap();
+                let rows = archive(&mut other, &two, &archive_dir, &found).unwrap();
+                assert_eq!(rows[0].status, "pending");
+                std::fs::write(one.join("notes.md"), "# Notes, edited\n").unwrap();
+            });
+        }
+        let err = archive(&mut s, &one, &archive_dir, &found)
+            .unwrap_err()
+            .to_string();
+        assert!(MEANWHILE.with(|m| m.borrow().is_empty()));
+        assert!(
+            err.contains("notes.md: it changed while it was archived; left in place"),
+            "{err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(one.join("notes.md")).unwrap(),
+            "# Notes, edited\n"
+        );
+        assert!(!two.join("notes.md").exists());
+        let rows = s.md_files(None).unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.worktree.as_deref(), Some(&*two.to_string_lossy()));
+        assert!(
+            s.md_part(&archive_dir, row.id, 1)
+                .unwrap()
+                .contains("# Notes")
+        );
+        let check = s.md_archive_check(&archive_dir).unwrap();
+        assert!(
+            check.missing.is_empty() && check.changed.is_empty() && check.unrecorded.is_empty(),
+            "{check:?}"
+        );
+        s.md_restore(&two, &archive_dir, row.id, None).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(two.join("notes.md")).unwrap(),
+            "# Notes\n"
+        );
     }
 }

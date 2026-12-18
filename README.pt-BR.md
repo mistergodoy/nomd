@@ -372,10 +372,11 @@ nomd md scan --exclude "docs/site/**"
 nomd md scan --apply
 ```
 
-Cada arquivo é copiado para `.git/nomd/archive/<12 primeiros do SHA-256>/<caminho>`,
-conferido pelo checksum lá e registrado, e só então sai da worktree: se
-algum passo falha, ele fica onde estava e o arquivamento para ali, dizendo
-qual. Um arquivo com o mesmo conteúdo de outro ainda arquivado também é
+Cada arquivo é copiado para `.git/nomd/archive/<12 primeiros do SHA-256>/<16 hex>/<caminho>`,
+numa pasta só dele, conferido pelo checksum lá e registrado, e só então sai
+da worktree: se algum passo falha, ele fica onde estava e o arquivamento
+para ali, dizendo qual. Um arquivo trazido de volta enquanto é arquivado
+(`nomd md restore`, de outra sessão) fica onde está, e o scan diz isso. Um arquivo com o mesmo conteúdo de outro ainda arquivado também é
 arquivado, mas o agente o lê uma vez só (a cópia de um conteúdo que foi
 trazido de volta é lida de novo). O Claude Code deixa de carregá-los,
 então nada vem em dobro. Os arquivos versionados aparecem como apagados no
