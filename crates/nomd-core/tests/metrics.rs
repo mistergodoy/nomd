@@ -122,9 +122,72 @@ fn a_change_after_the_delivery_is_a_hit_even_after_an_earlier_one() {
     assert_eq!(st.missed, vec![id], "{st:?}");
 }
 
+/// #441: within one second, the event the delivery saw tells a change
+/// before it from one after it. A change before the delivery is no hit
+/// and makes the item a miss (worked on before it was given); a change
+/// after it is a hit, and no miss.
+#[test]
+fn a_change_in_the_second_of_the_delivery_goes_by_the_event_it_saw() {
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let new = |s: &mut Store, t: &str| s.create_item(NewItem::new(Kind::Task, t)).unwrap();
+    let before = new(&mut s, "changed just before it was given");
+    let after = new(&mut s, "changed just after it was given");
+    let sid = s.start_session(Some("claude-1")).unwrap();
+    let raise = |s: &mut Store, id: i64| {
+        s.update_item(
+            id,
+            ItemPatch {
+                priority: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    assert!(raise(&mut s, before));
+    let ctx = s
+        .context_prompt(
+            &format!("#{before} #{after}"),
+            &[],
+            PROMPT_BUDGET,
+            &DEFAULT_COUNTER,
+        )
+        .unwrap();
+    assert_eq!(ctx.injected, 2);
+    assert!(raise(&mut s, after));
+    // All in one second. Events are append-only: the trigger goes, in this
+    // test's database only.
+    s.connection()
+        .execute_batch(
+            "DROP TRIGGER events_append_only;
+             UPDATE events SET at = '2000-01-01T10:00:00Z';
+             UPDATE injections SET at = '2000-01-01T10:00:00Z';",
+        )
+        .unwrap();
+
+    let st = s.session_stat(sid).unwrap().unwrap();
+    assert_eq!(
+        st.outcomes.get(&before),
+        Some(&ItemOutcome::Noise),
+        "{st:?}"
+    );
+    assert_eq!(st.outcomes.get(&after), Some(&ItemOutcome::Hit), "{st:?}");
+    assert_eq!(st.missed, vec![before], "{st:?}");
+
+    // A delivery recorded before `seen_event` was kept goes by the time: a
+    // change in its second counts as after it.
+    s.connection()
+        .execute("UPDATE injections SET seen_event = NULL", [])
+        .unwrap();
+    let st = s.session_stat(sid).unwrap().unwrap();
+    assert_eq!(st.outcomes.get(&before), Some(&ItemOutcome::Hit), "{st:?}");
+    assert_eq!(st.outcomes.get(&after), Some(&ItemOutcome::Hit), "{st:?}");
+    assert!(st.missed.is_empty(), "{st:?}");
+}
+
 /// #301: a `show` before the delivery is the agent looking for the item (a
 /// miss), not a read of what was given; only a `show` after it is. Within
-/// one second too: the order the entries were recorded in tells.
+/// one second too: the order the entries were recorded in tells, for the
+/// miss as well (#441).
 #[test]
 fn a_show_before_the_delivery_is_not_a_read() {
     let mut s = Store::open_in_memory(Actor::default()).unwrap();
@@ -133,12 +196,6 @@ fn a_show_before_the_delivery_is_not_a_read() {
     let close = new(&mut s, "looked for in the second it was given");
     let sid = s.start_session(Some("claude-1")).unwrap();
     s.record_pull(early, "MCP show", "the item").unwrap();
-    s.connection()
-        .execute(
-            "UPDATE injections SET at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 hour')",
-            [],
-        )
-        .unwrap();
     s.record_pull(close, "MCP show", "the item").unwrap();
     // A compaction: the conversation lost both, a message brings them
     // whole, and the agent leaves them alone.
@@ -152,6 +209,16 @@ fn a_show_before_the_delivery_is_not_a_read() {
         )
         .unwrap();
     assert_eq!(ctx.injected, 2);
+    // `early` pulled an hour before; `close` pulled in the second of the
+    // delivery.
+    s.connection()
+        .execute(
+            "UPDATE injections SET at = CASE WHEN origin = 'pulled' AND target_id = ?1
+                                             THEN '2000-01-01T09:00:00Z'
+                                             ELSE '2000-01-01T10:00:00Z' END",
+            [early],
+        )
+        .unwrap();
 
     let st = s.session_stat(sid).unwrap().unwrap();
     assert_eq!(
@@ -171,9 +238,8 @@ fn a_show_before_the_delivery_is_not_a_read() {
         }),
         "{st:?}"
     );
-    // The miss still goes by the time, so whether `close` is one depends on
-    // the clock (#441).
-    assert!(st.missed.contains(&early), "{st:?}");
+    // Both looked for before they were given, `close` in the same second.
+    assert_eq!(st.missed, vec![early, close], "{st:?}");
 
     // Pulled again, after the delivery: now a read, and still a miss.
     s.record_pull(early, "MCP show", "the item").unwrap();

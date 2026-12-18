@@ -4581,17 +4581,14 @@ mod tests {
             .unwrap();
         s.record_pull(2, "MCP show", "#2 Use SQLite for state")
             .unwrap();
-        // Later than the change, which is now (events are append-only):
-        // in the same second the title line would count as before it.
+        // Both in the second of the change: they read it (`seen_event`),
+        // so they come after it, in the metrics too (#441).
         let c = s.connection();
         c.execute(
-            "UPDATE injections SET title_only = 1, at = '2999-01-01T10:05:00Z'
-              WHERE via = 'MCP claim'",
-            [],
-        )
-        .unwrap();
-        c.execute(
-            "UPDATE injections SET at = '2999-01-01T10:10:00Z' WHERE via = 'MCP show'",
+            "UPDATE injections SET title_only = (via = 'MCP claim'),
+                                   at = (SELECT max(at) FROM events
+                                          WHERE target_type = 'item' AND target_id = '2')
+              WHERE via IN ('MCP claim', 'MCP show')",
             [],
         )
         .unwrap();

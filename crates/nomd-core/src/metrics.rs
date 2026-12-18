@@ -12,6 +12,16 @@
 //!   given it first (it had to look for it). Items the session created are
 //!   not misses.
 //!
+//! "After" and "before" go by order, not by time (#441, as the context
+//! does, #132): times have one-second resolution, so they cannot tell
+//! what came first within a second. Two entries of `injections` (a
+//! delivery, a pull, a title line) go by the order they were recorded in,
+//! their ids. An entry and an event go by the last event when the entry's
+//! text was read (`seen_event`): it came after that event and before the
+//! next. Entries recorded before `seen_event` was kept compare with events
+//! by time, where an event in the same second as the entry counts as after
+//! it.
+//!
 //! Only start/prompt injections of items in full count. A title line
 //! (`injections.title_only`: the start's item lists, an index line) is
 //! neither hit nor noise, and an item the session got as a title before
@@ -282,6 +292,36 @@ struct Row {
     title_only: bool,
     piece: Option<String>,
     via: Option<String>,
+    seen_event: Option<i64>,
+}
+
+/// Where an entry of `injections` stands among the session's entries and
+/// events (#441, see the module doc).
+#[derive(Debug)]
+struct Mark {
+    /// Its id: the order it was recorded in among the entries.
+    row: i64,
+    at: String,
+    /// The last event when its text was read; `None` in entries recorded
+    /// before it was kept.
+    seen: Option<i64>,
+}
+
+impl Mark {
+    /// Whether it came before entry `other`.
+    fn before(&self, other: &Mark) -> bool {
+        self.row < other.row
+    }
+
+    /// Whether it came before event `id`, recorded at `at`: the event came
+    /// after the last one it saw. Without that mark, by time, where the
+    /// same second counts as before.
+    fn before_event(&self, id: i64, at: &str) -> bool {
+        match self.seen {
+            Some(seen) => seen < id,
+            None => self.at.as_str() <= at,
+        }
+    }
 }
 
 /// What tells one message's entries from another's (#305).
@@ -308,7 +348,7 @@ fn stats_of(
     // Tokens and counts by origin.
     let mut stmt = conn.prepare(
         "SELECT id, origin, target_type, target_id, tokens, at, signals, title_only, agent, text,
-                piece, via
+                piece, via, seen_event
            FROM injections WHERE session_id = ?1 ORDER BY id",
     )?;
     let all = stmt
@@ -326,6 +366,7 @@ fn stats_of(
                     title_only: r.get(7)?,
                     piece: r.get(10)?,
                     via: r.get(11)?,
+                    seen_event: r.get(12)?,
                 },
                 r.get::<_, Option<String>>(8)?,
             ))
@@ -369,15 +410,15 @@ fn stats_of(
     };
     // First time each item reached the session, given vs pulled,
     // and the signals that first brought it.
-    let mut given: BTreeMap<i64, String> = BTreeMap::new();
+    let mut given: BTreeMap<i64, Mark> = BTreeMap::new();
     let mut why: BTreeMap<i64, Vec<Option<Signal>>> = BTreeMap::new();
-    let mut pulled: BTreeMap<i64, String> = BTreeMap::new();
+    let mut pulled: BTreeMap<i64, Mark> = BTreeMap::new();
     // Items pulled after they were first given: a read (#301). The rows
     // come in the order they were recorded, so "after" holds even within
     // one second, where comparing the times would not tell.
     let mut pulled_after_given: BTreeSet<i64> = BTreeSet::new();
     // First time each item came as a title line only.
-    let mut listed: BTreeMap<i64, String> = BTreeMap::new();
+    let mut listed: BTreeMap<i64, Mark> = BTreeMap::new();
     let mut prompts: BTreeSet<Message> = BTreeSet::new();
     let mut failed_prompts: BTreeSet<Message> = BTreeSet::new();
     for row in rows {
@@ -395,6 +436,7 @@ fn stats_of(
             prompts.insert(m);
         }
         let Row {
+            id: row_id,
             origin,
             kind,
             target: id,
@@ -402,6 +444,7 @@ fn stats_of(
             at,
             signals,
             title_only,
+            seen_event,
             ..
         } = row;
         match origin.as_str() {
@@ -416,15 +459,20 @@ fn stats_of(
         if kind != "item" {
             continue;
         }
+        let mark = Mark {
+            row: row_id,
+            at,
+            seen: seen_event,
+        };
         if title_only {
-            listed.entry(id).or_insert(at);
+            listed.entry(id).or_insert(mark);
         } else if origin == "pulled" {
             if given.contains_key(&id) {
                 pulled_after_given.insert(id);
             }
-            pulled.entry(id).or_insert(at);
+            pulled.entry(id).or_insert(mark);
         } else if let std::collections::btree_map::Entry::Vacant(slot) = given.entry(id) {
-            slot.insert(at);
+            slot.insert(mark);
             let parsed: Vec<Option<Signal>> = signals
                 .as_deref()
                 .unwrap_or("")
@@ -448,25 +496,28 @@ fn stats_of(
     // Items the session changed, and created. The last change by any
     // conversation decides a hit (any change since the delivery, #248); the
     // first change by the main one, a miss (did it work on the item before
-    // it was given?).
-    let mut last_changed: BTreeMap<i64, String> = BTreeMap::new();
-    let mut changed_here: BTreeMap<i64, String> = BTreeMap::new();
+    // it was given?). Each as the event's id and time (#441): the last
+    // change keeps the last id and the latest time, for the entries
+    // without `seen_event`.
+    let mut last_changed: BTreeMap<i64, (i64, String)> = BTreeMap::new();
+    let mut changed_here: BTreeMap<i64, (i64, String)> = BTreeMap::new();
     let mut created: BTreeSet<i64> = BTreeSet::new();
     let mut stmt = conn.prepare(
-        "SELECT target_id, action, at, agent FROM events
+        "SELECT id, target_id, action, at, agent FROM events
                   WHERE session_id = ?1 AND target_type = 'item' ORDER BY id",
     )?;
     let rows = stmt
         .query_map([sid], |r| {
             Ok((
-                r.get::<_, String>(0)?,
+                r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
-                r.get::<_, Option<String>>(3)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (id, action, at, agent) in rows {
+    for (event, id, action, at, agent) in rows {
         let Ok(id) = id.parse::<i64>() else { continue };
         if action == "create" {
             created.insert(id);
@@ -476,29 +527,35 @@ fn stats_of(
                 agents.insert(a);
             }
             None => {
-                changed_here.entry(id).or_insert_with(|| at.clone());
+                changed_here
+                    .entry(id)
+                    .or_insert_with(|| (event, at.clone()));
             }
         }
         let last = last_changed.entry(id).or_default();
-        if at > *last {
-            *last = at;
+        last.0 = event;
+        if at > last.1 {
+            last.1 = at;
         }
     }
     s.subagents = agents.len() as i64;
 
     s.injected = given.len() as i64;
-    for (id, at) in &given {
-        let (kind, outcome): (ItemOutcome, fn(&mut Outcome) -> &mut i64) =
-            if last_changed.get(id).is_some_and(|c| c >= at) {
-                s.hits += 1;
-                (ItemOutcome::Hit, |o| &mut o.hits)
-            } else if pulled_after_given.contains(id) {
-                s.read += 1;
-                (ItemOutcome::Read, |o| &mut o.read)
-            } else {
-                s.noise += 1;
-                (ItemOutcome::Noise, |o| &mut o.noise)
-            };
+    for (id, delivery) in &given {
+        // A change after the delivery: its last one came after it.
+        let changed_since = last_changed
+            .get(id)
+            .is_some_and(|(event, at)| delivery.before_event(*event, at));
+        let (kind, outcome): (ItemOutcome, fn(&mut Outcome) -> &mut i64) = if changed_since {
+            s.hits += 1;
+            (ItemOutcome::Hit, |o| &mut o.hits)
+        } else if pulled_after_given.contains(id) {
+            s.read += 1;
+            (ItemOutcome::Read, |o| &mut o.read)
+        } else {
+            s.noise += 1;
+            (ItemOutcome::Noise, |o| &mut o.noise)
+        };
         s.outcomes.insert(*id, kind);
         for signal in &why[id] {
             let o = s.by_signal.entry(*signal).or_default();
@@ -513,14 +570,16 @@ fn stats_of(
         .filter(|id| !created.contains(id))
         .collect();
     for id in looked_up {
-        let first_use = [pulled.get(&id), changed_here.get(&id)]
-            .into_iter()
-            .flatten()
-            .min()
-            .cloned()
-            .unwrap_or_default();
-        let before = |m: &BTreeMap<i64, String>| m.get(&id).is_some_and(|g| *g <= first_use);
-        if !before(&given) && !before(&listed) {
+        // Given, or listed by its title, before the session first went for
+        // it: before its first pull (by the order of the entries) and before
+        // its first change (by the event the entry saw), whichever it has.
+        let pull = pulled.get(&id);
+        let change = changed_here.get(&id);
+        let ahead = |m: &Mark| {
+            pull.is_none_or(|p| m.before(p))
+                && change.is_none_or(|(event, at)| m.before_event(*event, at))
+        };
+        if !given.get(&id).is_some_and(ahead) && !listed.get(&id).is_some_and(ahead) {
             s.misses += 1;
             s.missed.push(id);
         }
