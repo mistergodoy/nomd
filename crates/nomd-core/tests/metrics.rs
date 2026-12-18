@@ -184,6 +184,110 @@ fn a_change_in_the_second_of_the_delivery_goes_by_the_event_it_saw() {
     assert!(st.missed.is_empty(), "{st:?}");
 }
 
+/// #441: the entries need not be recorded in the order their text was read
+/// in: a delivery whose judge took long is recorded after one that read a
+/// later event. Every delivery counts, not only the first recorded: one
+/// recorded second that read the event before the first change still came
+/// before that change and the first pull, so the item is a hit and no
+/// miss. In one session with entries from before `seen_event` was kept,
+/// each goes by its own: such a delivery by the time.
+#[test]
+fn every_delivery_counts_not_only_the_first_recorded() {
+    use nomd_core::metrics::MissEntry;
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let id = s
+        .create_item(NewItem::new(Kind::Task, "given twice"))
+        .unwrap();
+    let sid = s.start_session(Some("claude-1")).unwrap();
+    let deliver = |s: &mut Store| {
+        let ctx = s
+            .context_prompt(&format!("#{id}"), &[], PROMPT_BUDGET, &DEFAULT_COUNTER)
+            .unwrap();
+        assert_eq!(ctx.injected, 1);
+    };
+    deliver(&mut s);
+    // A compaction: the item may come again.
+    s.reset_context().unwrap();
+    deliver(&mut s);
+    assert!(
+        s.update_item(
+            id,
+            ItemPatch {
+                priority: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    );
+    s.record_pull(id, "MCP show", "the item").unwrap();
+    let c = s.connection();
+    let change: i64 = c
+        .query_row(
+            "SELECT id FROM events WHERE session_id = ?1 AND field = 'priority'",
+            [sid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let deliveries: Vec<i64> = c
+        .prepare(
+            "SELECT id FROM injections
+              WHERE origin = 'prompt' AND target_type = 'item' AND NOT title_only ORDER BY id",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let [first, second] = deliveries[..] else {
+        panic!("{deliveries:?}")
+    };
+    // All in the second of the change.
+    c.execute(
+        "UPDATE injections SET at = (SELECT at FROM events WHERE id = ?1)",
+        [change],
+    )
+    .unwrap();
+    let seen = |delivery: i64, event: Option<i64>| {
+        c.execute(
+            "UPDATE injections SET seen_event = ?2 WHERE id = ?1",
+            (delivery, event),
+        )
+        .unwrap();
+    };
+    let stat = || s.session_stat(sid).unwrap().unwrap();
+
+    // The first recorded read the change; the second, the event before.
+    seen(first, Some(change));
+    seen(second, Some(change - 1));
+    let st = stat();
+    assert_eq!(st.outcomes.get(&id), Some(&ItemOutcome::Hit), "{st:?}");
+    assert!(st.missed.is_empty(), "{st:?}");
+
+    // The second from before `seen_event` was kept, in the second of the
+    // change: by the time, before it.
+    seen(second, None);
+    let st = stat();
+    assert_eq!(st.outcomes.get(&id), Some(&ItemOutcome::Hit), "{st:?}");
+    assert!(st.missed.is_empty(), "{st:?}");
+
+    // And in the second after it: both came after the change, so it is no
+    // hit (the pull after them is a read) and the change is the miss.
+    c.execute(
+        "UPDATE injections SET at = strftime('%Y-%m-%dT%H:%M:%SZ', at, '+1 second')
+          WHERE id = ?1",
+        [second],
+    )
+    .unwrap();
+    let st = stat();
+    assert_eq!(st.outcomes.get(&id), Some(&ItemOutcome::Read), "{st:?}");
+    assert_eq!(st.missed, vec![id], "{st:?}");
+    assert_eq!(
+        st.miss_entries.get(&id),
+        Some(&MissEntry::Change(change)),
+        "{st:?}"
+    );
+}
+
 /// #301: a `show` before the delivery is the agent looking for the item (a
 /// miss), not a read of what was given; only a `show` after it is. Within
 /// one second too: the order the entries were recorded in tells, for the

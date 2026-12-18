@@ -81,7 +81,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use nomd_core::context::GUIDE;
 use nomd_core::markdown::{Fenced, Fences};
-use nomd_core::metrics::{Injection, SessionStats};
+use nomd_core::metrics::{Injection, MissEntry, SessionStats};
 use nomd_core::session_log::{Call, CallVia, Change, Entry};
 use nomd_core::topics::Topic;
 use nomd_core::{
@@ -2431,40 +2431,19 @@ fn log_section(store: &Store, id: i64, st: &SessionStats, q: &Query) -> Res {
     let from = (page - 1) * LOG_PAGE;
     let rows = &shown[from..(from + LOG_PAGE).min(shown.len())];
 
-    // What the agent went for without being given it, the first time: over
-    // the whole log, whatever page shows it. The entry that is the miss,
-    // as the metrics count it (#428): the main conversation's first pull
-    // of the item in full, or its first change of it, whichever came
-    // first. A subagent's pull or change and a title line are no miss:
-    // the badge goes past them.
-    let mut missed: BTreeSet<i64> = st.missed.iter().copied().collect();
+    // What the agent went for without being given it, the first time,
+    // whatever page shows it: the entry the metrics count as the miss
+    // (#428), the main conversation's first pull of the item in full or its
+    // first change of it, whichever came first by the order the metrics go
+    // by (#441), which is not always the log's (by time first). A
+    // subagent's pull or change and a title line are no miss.
     let mut misses: BTreeSet<i64> = BTreeSet::new();
     let mut missed_changes: BTreeSet<i64> = BTreeSet::new();
-    for e in &log {
-        match e {
-            Entry::Context(j)
-                if j.target_type == "item"
-                    && j.origin == "pulled"
-                    && j.agent.is_none()
-                    && !j.title_only
-                    && missed.remove(&j.target_id) =>
-            {
-                misses.insert(j.id);
-            }
-            Entry::Change(ch)
-                if ch.event.target_type == "item"
-                    && ch.agent.is_none()
-                    && !ch.by_nomd
-                    && ch
-                        .event
-                        .target_id
-                        .parse()
-                        .is_ok_and(|id: i64| missed.remove(&id)) =>
-            {
-                missed_changes.insert(ch.event.id);
-            }
-            _ => {}
-        }
+    for entry in st.miss_entries.values() {
+        match *entry {
+            MissEntry::Pull(j) => misses.insert(j),
+            MissEntry::Change(event) => missed_changes.insert(event),
+        };
     }
     // The context window the page starts in.
     let context_of = |e: &&Entry| match e {
@@ -4607,6 +4586,63 @@ mod tests {
         assert!(rows[2].contains("<td>MCP show</td>"), "{}", rows[2]);
         assert!(!rows[2].contains(MISS), "the pull after: {}", rows[2]);
         assert_eq!(b.matches(MISS).count(), 1, "{b}");
+    }
+
+    /// The miss badge goes by the order the metrics go by (#441), not the
+    /// log's, which sorts by time first: a pull that read the event before
+    /// the change came before the change, although it was recorded in the
+    /// next second and the log shows it after. A pull recorded before
+    /// `seen_event` was kept, in the change's second, counts as before it
+    /// too, as in the metrics.
+    #[test]
+    fn miss_badge_goes_by_the_event_the_pull_read() {
+        let mut s = store();
+        let sid = s.actor().session_id.unwrap();
+        s.record_pull(2, "MCP show", "#2 Use SQLite for state")
+            .unwrap();
+        let patch = nomd_core::ItemPatch {
+            priority: Some(1),
+            ..nomd_core::ItemPatch::default()
+        };
+        assert!(s.update_item(2, patch).unwrap());
+        let check = |s: &Store| {
+            let b = get(s, &format!("/session/{sid}")).body;
+            assert!(
+                b.contains("Missed</dt><dd><a href=\"/item/2\">#2</a></dd>"),
+                "{b}"
+            );
+            let rows = log_rows(&b, 2);
+            assert_eq!(rows.len(), 2, "{rows:#?}");
+            assert!(rows[0].contains("class=\"change\""), "{}", rows[0]);
+            assert!(!rows[0].contains(MISS), "the change: {}", rows[0]);
+            assert!(rows[1].contains("<td>MCP show</td>"), "{}", rows[1]);
+            assert!(rows[1].contains(MISS), "the pull: {}", rows[1]);
+            assert_eq!(b.matches(MISS).count(), 1, "{b}");
+        };
+        let change_at =
+            "(SELECT max(at) FROM events WHERE target_type = 'item' AND target_id = '2')";
+        // The pull recorded in the second after the change.
+        s.connection()
+            .execute(
+                &format!(
+                    "UPDATE injections SET at = strftime('%Y-%m-%dT%H:%M:%SZ', {change_at}, \
+                     '+1 second') WHERE via = 'MCP show'"
+                ),
+                [],
+            )
+            .unwrap();
+        check(&s);
+        // Recorded before `seen_event` was kept, in the change's second.
+        s.connection()
+            .execute(
+                &format!(
+                    "UPDATE injections SET seen_event = NULL, at = {change_at} \
+                     WHERE via = 'MCP show'"
+                ),
+                [],
+            )
+            .unwrap();
+        check(&s);
     }
 
     /// The session's log (#499): calls, context and changes in order,

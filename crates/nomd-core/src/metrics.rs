@@ -22,6 +22,15 @@
 //! by time, where an event in the same second as the entry counts as after
 //! it.
 //!
+//! The order the entries were recorded in need not be the one their text
+//! was read in: a delivery whose judge took long is recorded after one
+//! that read a later event. So every delivery and title line of an item
+//! counts, not only the first recorded: a hit is a change after any of
+//! them, and no miss needs one before both the first pull and the first
+//! change. The entry that is the miss ([`MissEntry`], the badge of the
+//! session's page, #428) is the first pull or the first change, whichever
+//! came first by the pull's `seen_event`.
+//!
 //! Only start/prompt injections of items in full count. A title line
 //! (`injections.title_only`: the start's item lists, an index line) is
 //! neither hit nor noise, and an item the session got as a title before
@@ -119,6 +128,8 @@ pub struct SessionStats {
     pub outcomes: BTreeMap<i64, ItemOutcome>,
     /// The missed items, by id.
     pub missed: Vec<i64>,
+    /// The entry that is each missed item's miss (#428).
+    pub miss_entries: BTreeMap<i64, MissEntry>,
     /// Subagents of the session that used nomd, the tokens that reached
     /// them (the guide, what they pulled) and how many items they pulled
     /// whole: distinct per subagent, title lines left out (#306).
@@ -280,6 +291,17 @@ impl ItemOutcome {
     }
 }
 
+/// The entry that is an item's miss (#428): the main conversation's first
+/// pull of it in full or its first change of it, whichever came first
+/// (see the module doc).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissEntry {
+    /// The pull, by its id in `injections`.
+    Pull(i64),
+    /// The change, by its event's id.
+    Change(i64),
+}
+
 /// One entry of `injections`, as the stats read it.
 struct Row {
     id: i64,
@@ -408,17 +430,19 @@ fn stats_of(
         0 => Message::Second(row.at.clone()),
         n => Message::Call(calls[n - 1].0),
     };
-    // First time each item reached the session, given vs pulled,
-    // and the signals that first brought it.
-    let mut given: BTreeMap<i64, Mark> = BTreeMap::new();
+    // Every time each item was given in full (at start, by a message), in
+    // the order recorded, and the signals that first brought it; the first
+    // time it was pulled. Every delivery counts, not only the first
+    // recorded: that one may have read a later event (see the module doc).
+    let mut given: BTreeMap<i64, Vec<Mark>> = BTreeMap::new();
     let mut why: BTreeMap<i64, Vec<Option<Signal>>> = BTreeMap::new();
     let mut pulled: BTreeMap<i64, Mark> = BTreeMap::new();
     // Items pulled after they were first given: a read (#301). The rows
     // come in the order they were recorded, so "after" holds even within
     // one second, where comparing the times would not tell.
     let mut pulled_after_given: BTreeSet<i64> = BTreeSet::new();
-    // First time each item came as a title line only.
-    let mut listed: BTreeMap<i64, Mark> = BTreeMap::new();
+    // Every time each item came as a title line only.
+    let mut listed: BTreeMap<i64, Vec<Mark>> = BTreeMap::new();
     let mut prompts: BTreeSet<Message> = BTreeSet::new();
     let mut failed_prompts: BTreeSet<Message> = BTreeSet::new();
     for row in rows {
@@ -465,29 +489,28 @@ fn stats_of(
             seen: seen_event,
         };
         if title_only {
-            listed.entry(id).or_insert(mark);
+            listed.entry(id).or_default().push(mark);
         } else if origin == "pulled" {
             if given.contains_key(&id) {
                 pulled_after_given.insert(id);
             }
             pulled.entry(id).or_insert(mark);
-        } else if let std::collections::btree_map::Entry::Vacant(slot) = given.entry(id) {
-            slot.insert(mark);
-            let parsed: Vec<Option<Signal>> = signals
-                .as_deref()
-                .unwrap_or("")
-                .split(',')
-                .filter_map(Signal::parse)
-                .map(Some)
-                .collect();
-            why.insert(
-                id,
+        } else {
+            why.entry(id).or_insert_with(|| {
+                let parsed: Vec<Option<Signal>> = signals
+                    .as_deref()
+                    .unwrap_or("")
+                    .split(',')
+                    .filter_map(Signal::parse)
+                    .map(Some)
+                    .collect();
                 if parsed.is_empty() {
                     vec![None]
                 } else {
                     parsed
-                },
-            );
+                }
+            });
+            given.entry(id).or_default().push(mark);
         }
     }
     s.prompts_with_context = prompts.len() as i64;
@@ -541,11 +564,11 @@ fn stats_of(
     s.subagents = agents.len() as i64;
 
     s.injected = given.len() as i64;
-    for (id, delivery) in &given {
-        // A change after the delivery: its last one came after it.
+    for (id, deliveries) in &given {
+        // A change after a delivery: its last one came after one of them.
         let changed_since = last_changed
             .get(id)
-            .is_some_and(|(event, at)| delivery.before_event(*event, at));
+            .is_some_and(|(event, at)| deliveries.iter().any(|d| d.before_event(*event, at)));
         let (kind, outcome): (ItemOutcome, fn(&mut Outcome) -> &mut i64) = if changed_since {
             s.hits += 1;
             (ItemOutcome::Hit, |o| &mut o.hits)
@@ -571,18 +594,36 @@ fn stats_of(
         .collect();
     for id in looked_up {
         // Given, or listed by its title, before the session first went for
-        // it: before its first pull (by the order of the entries) and before
-        // its first change (by the event the entry saw), whichever it has.
+        // it: some delivery or title line before its first pull (by the
+        // order of the entries) and before its first change (by the event
+        // the entry saw), whichever it has.
         let pull = pulled.get(&id);
         let change = changed_here.get(&id);
         let ahead = |m: &Mark| {
             pull.is_none_or(|p| m.before(p))
                 && change.is_none_or(|(event, at)| m.before_event(*event, at))
         };
-        if !given.get(&id).is_some_and(ahead) && !listed.get(&id).is_some_and(ahead) {
-            s.misses += 1;
-            s.missed.push(id);
+        if given
+            .get(&id)
+            .into_iter()
+            .chain(listed.get(&id))
+            .flatten()
+            .any(ahead)
+        {
+            continue;
         }
+        // The miss is the pull, unless the change came before it.
+        let entry = match (pull, change) {
+            (Some(p), Some((event, at))) if !p.before_event(*event, at) => {
+                MissEntry::Change(*event)
+            }
+            (Some(p), _) => MissEntry::Pull(p.row),
+            (None, Some((event, _))) => MissEntry::Change(*event),
+            (None, None) => continue,
+        };
+        s.misses += 1;
+        s.missed.push(id);
+        s.miss_entries.insert(id, entry);
     }
     Ok(s)
 }
