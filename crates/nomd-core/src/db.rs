@@ -19,7 +19,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 use crate::{Error, Result};
 
@@ -89,7 +89,7 @@ pub fn open_read_only(path: &Path) -> Result<Connection> {
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
     let found = user_version(&conn)?;
     let supported = schema_version();
     if found > supported {
@@ -121,13 +121,50 @@ fn prepare(mut conn: Connection) -> Result<Connection> {
     Ok(conn)
 }
 
+/// How long a connection waits for a lock another one holds before SQLite
+/// answers "database is locked" (`SQLITE_BUSY`).
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
 fn configure(conn: &Connection) -> Result<()> {
-    conn.busy_timeout(Duration::from_secs(5))?;
-    // Returns the resulting mode ("memory" for in-memory databases).
-    conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0))?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    wal(conn)?;
     // Per connection: SQLite ships with foreign keys off.
     conn.pragma_update(None, "foreign_keys", true)?;
     Ok(())
+}
+
+/// Puts the database in WAL mode, trying again while another connection
+/// holds its write lock, up to [`BUSY_TIMEOUT`] (#476).
+///
+/// On a database not yet in WAL (a new file) the pragma is a write that
+/// starts as a read: it reads the header, then takes the write lock to
+/// change it. A lock asked for while already reading does not go through
+/// the busy handler: SQLite answers `SQLITE_BUSY` at once, since waiting
+/// could deadlock with a writer that waits for the readers to leave. Two
+/// connections creating the same database together met there nearly
+/// every time, and one of them failed at once with "database is locked",
+/// whatever the busy timeout. The other one's change takes a moment;
+/// after it the header says WAL, and the pragma only reads.
+fn wal(conn: &Connection) -> Result<()> {
+    let started = std::time::Instant::now();
+    let mut pause = Duration::from_millis(1);
+    loop {
+        // Returns the resulting mode ("memory" for in-memory databases).
+        match conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0)) {
+            Ok(_) => return Ok(()),
+            Err(e) if busy(&e) && started.elapsed() < BUSY_TIMEOUT => {
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(Duration::from_millis(50));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// Whether `e` is SQLite's `SQLITE_BUSY` ("database is locked"), any of
+/// its extended codes.
+fn busy(e: &rusqlite::Error) -> bool {
+    e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
 }
 
 pub fn user_version(conn: &Connection) -> Result<i64> {
@@ -147,7 +184,7 @@ pub fn pending_migration(path: &Path) -> Result<Option<i64>> {
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
     let found = user_version(&conn)?;
     Ok((found > 0 && found < schema_version()).then_some(found))
 }
@@ -168,7 +205,7 @@ pub fn knows_session(path: &Path, external_id: &str) -> Result<bool> {
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
     if user_version(&conn)? == 0 && !has_table(&conn, "sessions")? {
         return Ok(false);
     }
@@ -212,6 +249,15 @@ pub fn check_version(conn: &Connection) -> Result<()> {
 /// opened the database again. The first read takes no lock: an
 /// up-to-date database, the common case, opens without the write lock.
 ///
+/// Waiting for the lock while another connection migrates lasts as long
+/// as the version moves (#476). SQLite's busy handler polls, it does not
+/// queue: the other connection takes the lock again right after each of
+/// its steps, before the waiting one wakes up to try, so the busy timeout
+/// (`BUSY_TIMEOUT`) ran over its whole migration, and a slow one (a
+/// debug build on a loaded machine) failed the wait with "database is
+/// locked". It gives up only after a timeout in which the version did not
+/// move.
+///
 /// The first step a connection applies backs the database up first
 /// (`pre_migration_backup`), under the same lock; not one that was new
 /// (version 0) when the connection first read it, which has nothing to
@@ -241,7 +287,27 @@ fn migrate_steps(conn: &mut Connection) -> Result<()> {
     while found < supported {
         let rebuild = REBUILDS.contains(&found);
         conn.pragma_update(None, "foreign_keys", !rebuild)?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // By a shared reference, so that the wait below can read the
+        // version on this connection: the `&mut` one of
+        // `transaction_with_behavior` would stay borrowed by the attempt.
+        // Nothing is open on it, held here by `&mut`.
+        let tx = match Transaction::new_unchecked(conn, TransactionBehavior::Immediate) {
+            Ok(tx) => tx,
+            Err(e) if busy(&e) => {
+                // The busy timeout passed waiting for the lock. Another
+                // connection migrating takes it again right after each of
+                // its steps, before this one wakes up to try: the timeout
+                // runs over its whole migration, not one step (#476).
+                // While the version moves it is getting on: wait again.
+                let now = user_version(conn)?;
+                if now == found {
+                    return Err(e.into());
+                }
+                found = now;
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
         found = user_version(&tx)?;
         if found >= supported {
             // Another connection finished it meanwhile.
@@ -411,7 +477,7 @@ fn pre_migration_backup(conn: &Connection, found: i64) -> Result<()> {
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    reader.busy_timeout(Duration::from_secs(5))?;
+    reader.busy_timeout(BUSY_TIMEOUT)?;
     backup(&reader, &prefix, PRE_MIGRATION_KEEP)?;
     Ok(())
 }

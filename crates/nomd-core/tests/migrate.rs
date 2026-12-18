@@ -2,7 +2,7 @@
 //! (#243), one whose data a released migration does not handle (#246).
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nomd_core::{Actor, Status, Store, db};
 use rusqlite::Connection;
@@ -146,17 +146,134 @@ fn two_connections_creating_a_database_migrate_it_once() {
     let opens: Vec<_> = (0..2)
         .map(|_| {
             let path = path.clone();
-            std::thread::spawn(move || db::open(&path).map(drop))
+            std::thread::spawn(move || {
+                let started = Instant::now();
+                (db::open(&path).map(drop), started.elapsed())
+            })
         })
         .collect();
     std::thread::sleep(Duration::from_millis(500));
     blocker.execute_batch("ROLLBACK").unwrap();
     drop(blocker);
-    for open in opens {
-        open.join().unwrap().unwrap();
-    }
+    // Both joined before the check, and the message keeps what failed and
+    // how long each open took (#476: one failed once, its error not kept).
+    let opened: Vec<_> = opens.into_iter().map(|o| o.join().unwrap()).collect();
+    assert!(opened.iter().all(|(r, _)| r.is_ok()), "{}", said(&opened));
     assert_eq!(version(&path), db::schema_version());
     assert!(pre_migration_backups(&path).is_empty());
+}
+
+/// What each open did and how long it took, for a failure's message.
+fn said(opened: &[(nomd_core::Result<()>, Duration)]) -> String {
+    opened
+        .iter()
+        .enumerate()
+        .map(|(i, (r, took))| match r {
+            Ok(()) => format!("open {i}: ok in {took:?}"),
+            Err(e) => format!("open {i}: failed in {took:?}: {e} ({e:?})"),
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// #476: putting a new file in WAL reads its header and then takes the
+/// write lock to change it, and SQLite answers a lock asked for while
+/// reading at once, without the busy handler. Two opens of a file that
+/// does not exist yet failed nearly every time, one of them with
+/// "database is locked" after a millisecond or two; with the lock held by
+/// another connection, every time. They wait for it now.
+#[test]
+fn two_connections_creating_a_new_file_both_open_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("held.db");
+    // Another connection taking the write lock of the new file, not yet in
+    // WAL: it is what a connection changing its journal mode holds.
+    let holder = Connection::open(&path).unwrap();
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let open = {
+        let path = path.clone();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            (db::open(&path).map(drop), started.elapsed())
+        })
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    holder.execute_batch("ROLLBACK").unwrap();
+    let opened = open.join().unwrap();
+    assert!(opened.0.is_ok(), "{}", said(&[opened]));
+    let mode: String = Connection::open(&path)
+        .unwrap()
+        .pragma_query_value(None, "journal_mode", |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode, "wal");
+    assert_eq!(version(&path), db::schema_version());
+
+    for round in 0..10 {
+        let path = tmp.path().join(format!("new-{round}.db"));
+        let together = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let opens: Vec<_> = (0..2)
+            .map(|_| {
+                let (path, together) = (path.clone(), together.clone());
+                std::thread::spawn(move || {
+                    together.wait();
+                    let started = Instant::now();
+                    (db::open(&path).map(drop), started.elapsed())
+                })
+            })
+            .collect();
+        let opened: Vec<_> = opens.into_iter().map(|o| o.join().unwrap()).collect();
+        assert!(
+            opened.iter().all(|(r, _)| r.is_ok()),
+            "round {round}: {}",
+            said(&opened)
+        );
+        assert_eq!(version(&path), db::schema_version());
+    }
+}
+
+/// #476: the busy handler polls, it does not queue. A connection migrating
+/// the database takes the lock again right after each step, before one
+/// that waits wakes up to try, and the busy timeout (5 s) ran over its
+/// whole migration: past it the open that waited failed with "database is
+/// locked". It waits as long as the version moves.
+#[test]
+fn an_open_waits_while_another_connection_migrates_past_the_busy_timeout() {
+    use rusqlite::TransactionBehavior;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("state.db");
+    drop(old_database(&path, 10));
+    let mut migrating = Connection::open(&path).unwrap();
+    migrating.busy_timeout(Duration::from_secs(60)).unwrap();
+    // Off for the rebuild of 0027, as migrate does for that step.
+    migrating
+        .pragma_update(None, "foreign_keys", false)
+        .unwrap();
+    // A slow migration, step by step: 19 steps of 0.35 s, 6.65 s in all.
+    let (took_lock, lock_taken) = std::sync::mpsc::channel();
+    let steps = std::thread::spawn(move || {
+        loop {
+            let tx = migrating
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            let _ = took_lock.send(());
+            // Read under the lock, as migrate does: the open may have got
+            // in between two steps and gone on from there.
+            let found = db::user_version(&tx).unwrap();
+            if found >= db::schema_version() {
+                break;
+            }
+            tx.execute_batch(db::MIGRATIONS[found as usize]).unwrap();
+            tx.pragma_update(None, "user_version", found + 1).unwrap();
+            std::thread::sleep(Duration::from_millis(350));
+            tx.commit().unwrap();
+        }
+    });
+    lock_taken.recv().unwrap();
+    let started = Instant::now();
+    let opened = (db::open(&path).map(drop), started.elapsed());
+    steps.join().unwrap();
+    assert!(opened.0.is_ok(), "{}", said(&[opened]));
+    assert_eq!(version(&path), db::schema_version());
 }
 
 /// Until v17 a decision or note could be in progress or blocked, with a
