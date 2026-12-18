@@ -36,6 +36,58 @@ fn external_id_resumes_the_same_session() {
     assert_ne!(a, c);
 }
 
+/// #449: a compaction opens its session's new context window once,
+/// whoever takes it and however many times: its token is recorded with
+/// the window. One of a session the database does not know opens nothing
+/// and records nothing.
+#[test]
+fn a_compaction_opens_its_window_once() {
+    use nomd_core::Compaction;
+    let mut s = store();
+    s.start_session(Some("claude-abc")).unwrap();
+    let other = s.start_session(Some("claude-xyz")).unwrap();
+    let epoch = |s: &mut Store, id: &str| {
+        s.attach_session(id).unwrap().unwrap();
+        s.context_epoch().unwrap()
+    };
+    assert_eq!(epoch(&mut s, "claude-abc"), 0);
+
+    // The id as Claude Code gives it, spaces and all, is the session's.
+    assert_eq!(
+        s.take_compaction(" claude-abc\n", "t1").unwrap(),
+        Compaction::Opened
+    );
+    assert_eq!(epoch(&mut s, "claude-abc"), 1);
+    assert_eq!(
+        s.take_compaction("claude-abc", "t1").unwrap(),
+        Compaction::Taken
+    );
+    assert_eq!(epoch(&mut s, "claude-abc"), 1, "once");
+    // Another compaction of the same session: another window.
+    assert_eq!(
+        s.take_compaction("claude-abc", "t2").unwrap(),
+        Compaction::Opened
+    );
+    assert_eq!(epoch(&mut s, "claude-abc"), 2);
+    // The same token is another session's own.
+    assert_eq!(
+        s.take_compaction("claude-xyz", "t1").unwrap(),
+        Compaction::Opened
+    );
+    assert_eq!(epoch(&mut s, "claude-xyz"), 1);
+    assert_eq!(s.actor().session_id, Some(other));
+
+    assert_eq!(
+        s.take_compaction("claude-new", "t3").unwrap(),
+        Compaction::NoSession
+    );
+    let recorded: i64 = s
+        .connection()
+        .query_row("SELECT count(*) FROM compactions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(recorded, 3);
+}
+
 #[test]
 fn handoff_is_the_latest_session_with_a_summary() {
     let mut s = store();

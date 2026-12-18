@@ -117,6 +117,26 @@ pub struct CallOrigin {
     pub dir: Option<String>,
 }
 
+/// What [`Store::take_compaction`] did with a compaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Compaction {
+    /// It opened its session's new context window, now.
+    Opened,
+    /// It was taken before: its window is already open.
+    Taken,
+    /// No session of this database has that id: nothing was given to its
+    /// conversation before the compaction (sessions are never deleted),
+    /// so the compaction has no window to open.
+    NoSession,
+}
+
+/// Advances the context epoch of session `?1`: its conversation lost what
+/// was injected ([`Store::reset_context`], [`Store::take_compaction`]).
+const RESET_CONTEXT: &str = "UPDATE sessions SET context_epoch = context_epoch + 1,
+        context_reset_at = strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+        context_reset_event = (SELECT COALESCE(MAX(id), 0) FROM events)
+  WHERE id = ?1";
+
 impl Actor {
     /// The claim holder this actor works as: its conversation's in a
     /// session ([`conversation_holder`]), `cli` without one.
@@ -4198,15 +4218,56 @@ impl Store {
     /// relevant may be injected again. Telemetry, not an audited write.
     pub fn reset_context(&mut self) -> Result<()> {
         if let Some(id) = self.actor.session_id {
-            self.conn.execute(
-                "UPDATE sessions SET context_epoch = context_epoch + 1,
-                        context_reset_at = strftime('%Y-%m-%dT%H:%M:%SZ','now'),
-                        context_reset_event = (SELECT COALESCE(MAX(id), 0) FROM events)
-                  WHERE id = ?1",
-                [id],
-            )?;
+            self.conn.execute(RESET_CONTEXT, [id])?;
         }
         Ok(())
+    }
+
+    /// Opens the new context window of Claude Code session `external_id`
+    /// for the compaction `token` names (#449), once: in one transaction,
+    /// the token goes into `compactions` and the epoch advances (as
+    /// [`Store::reset_context`]), unless the token is already there. Any
+    /// number of processes may take the same compaction, at the same time
+    /// or one after another: the epoch advances for the first only. One
+    /// taken before is known without the write lock: a token, once in,
+    /// never leaves.
+    pub fn take_compaction(&mut self, external_id: &str, token: &str) -> Result<Compaction> {
+        let Some(id) = self
+            .conn
+            .query_row(
+                "SELECT id FROM sessions WHERE external_id = ?1",
+                [external_id.trim()],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+        else {
+            return Ok(Compaction::NoSession);
+        };
+        let taken: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM compactions WHERE session_id = ?1 AND token = ?2)",
+            params![id, token],
+            |r| r.get(0),
+        )?;
+        if taken {
+            return Ok(Compaction::Taken);
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let new = tx.execute(
+            "INSERT INTO compactions(session_id, token) VALUES (?1, ?2)
+             ON CONFLICT(session_id, token) DO NOTHING",
+            params![id, token],
+        )? == 1;
+        if new {
+            tx.execute(RESET_CONTEXT, [id])?;
+        }
+        tx.commit()?;
+        Ok(if new {
+            Compaction::Opened
+        } else {
+            Compaction::Taken
+        })
     }
 
     /// Records the handoff of the current session: what was done and what

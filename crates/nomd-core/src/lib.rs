@@ -34,6 +34,6 @@ pub use model::{
     OwnerAnswer, RefKind, Rule, RuleTrigger, SearchHit, Session, Status, Waiting,
 };
 pub use store::{
-    Actor, Answered, BRIEF_MAX_CHARS, CallOrigin, Interrupt, Kept, Store, TodoView, WAIT_MARK,
-    choice_line, conversation_holder, session_holder,
+    Actor, Answered, BRIEF_MAX_CHARS, CallOrigin, Compaction, Interrupt, Kept, Store, TodoView,
+    WAIT_MARK, choice_line, conversation_holder, session_holder,
 };

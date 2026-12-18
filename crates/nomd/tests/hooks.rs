@@ -2102,113 +2102,444 @@ fn a_message_says_when_the_start_never_came() {
     assert!(!prompt("fine", "hello").contains(missed));
 }
 
+/// A project for the compaction tests (#449): hooks installed, an
+/// `always` rule and a brief, in `state.db`, whose compactions wait in
+/// `compactions/state.db/` beside it.
+struct Compacting {
+    dir: tempfile::TempDir,
+    db: std::path::PathBuf,
+}
+
+/// The `always` rule of [`Compacting`]: it comes again in a new window.
+const ALWAYS: &str = "Answer in Portuguese";
+/// The brief of [`Compacting`]: it comes with a whole start.
+const BRIEF: &str = "A parser for config files.";
+/// What the message says when the start did not reach the conversation.
+const MISSED: &str = "did not reach this conversation";
+
+impl Compacting {
+    fn new() -> Compacting {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        ok(dir.path(), &db, &["init", "--hooks"]);
+        ok(dir.path(), &db, &["rule", "add", ALWAYS, "--always"]);
+        ok(dir.path(), &db, &["brief", "--set", BRIEF]);
+        Compacting { dir, db }
+    }
+
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    /// Hook `event` of Claude Code session `session` on the database `db`,
+    /// with `extra` in its input.
+    fn run_on(&self, db: &Path, session: &str, event: &str, extra: &Value) -> Output {
+        let cwd = self.path().to_str().unwrap();
+        let mut input = json!({"session_id": session, "cwd": cwd});
+        for (k, v) in extra.as_object().unwrap() {
+            input[k] = v.clone();
+        }
+        // The user's own ~/.claude settings stay out of the test.
+        let home = [("USERPROFILE", cwd), ("HOME", cwd)];
+        nomd_env(
+            self.path(),
+            db,
+            &["hook", event],
+            &input.to_string(),
+            None,
+            &home,
+        )
+    }
+
+    /// Hook `event` of session "s" ("73" in hex) on `state.db`.
+    fn run(&self, event: &str, extra: Value) -> Output {
+        self.run_on(&self.db, "s", event, &extra)
+    }
+
+    /// The context epoch of session "s".
+    fn epoch(&self) -> i64 {
+        epoch_on(&self.db, "s")
+    }
+
+    /// Where the compactions of `state.db` wait.
+    fn marks_dir(&self) -> std::path::PathBuf {
+        self.path().join("compactions").join("state.db")
+    }
+
+    /// The names in [`Compacting::marks_dir`], in order.
+    fn marks(&self) -> Vec<String> {
+        let mut names: Vec<String> = match std::fs::read_dir(self.marks_dir()) {
+            Ok(dir) => dir
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        names.sort();
+        names
+    }
+
+    /// A compaction of session "s" whose start fails before it gets to the
+    /// database: another connection holds the write lock the whole run,
+    /// past the hook's busy timeout. Its mark waits.
+    fn failed_compaction(&self) {
+        let before = self.marks().len();
+        let lock = rusqlite::Connection::open(&self.db).unwrap();
+        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let failed = self.run("session-start", json!({"source": "compact"}));
+        lock.execute_batch("ROLLBACK").unwrap();
+        drop(lock);
+        assert!(!failed.status.success(), "the start failed");
+        let err = String::from_utf8_lossy(&failed.stderr);
+        assert!(err.contains("locked") || err.contains("busy"), "{err}");
+        assert_eq!(self.marks().len(), before + 1, "the compaction waits");
+    }
+}
+
+/// The context a hook that went well gave ("" for none).
+fn context_of(out: &Output) -> String {
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    if text.trim().is_empty() {
+        return String::new();
+    }
+    let v: Value = serde_json::from_str(&text).unwrap();
+    context(&v).to_owned()
+}
+
+/// The context epoch of Claude Code session `session` in the database
+/// `db`.
+fn epoch_on(db: &Path, session: &str) -> i64 {
+    let mut store = Store::open(db, Actor::default()).unwrap();
+    store.attach_session(session).unwrap().unwrap();
+    store.context_epoch().unwrap()
+}
+
 /// #449: the conversation was compacted and nomd's SessionStart hook
 /// failed before it advanced the context epoch (here the database is busy
 /// past the hook's busy timeout: another connection holds the write lock
 /// the whole run). The compaction still opens a new context window: the
 /// next message says the start did not come and brings the `always` rules
 /// again, as after a start that never came (#257). A compaction whose start
-/// came opens one window, not two.
+/// came opens one window, not two; a mark whose compaction was taken, left
+/// behind by a hook that died before removing it, opens none.
 #[test]
 fn a_compaction_whose_start_failed_still_opens_a_new_context_window() {
-    let dir = tempfile::tempdir().unwrap();
-    let d = dir.path();
-    let db = d.join("state.db");
-    ok(d, &db, &["init", "--hooks"]);
-    ok(d, &db, &["rule", "add", "Answer in Portuguese", "--always"]);
-    ok(d, &db, &["brief", "--set", "A parser for config files."]);
-    let cwd = d.to_str().unwrap();
-    // The user's own ~/.claude settings stay out of the test.
-    let home = [("USERPROFILE", cwd), ("HOME", cwd)];
-    let run = |event: &str, extra: Value| -> Output {
-        let mut input = json!({"session_id": "s", "cwd": cwd});
-        for (k, v) in extra.as_object().unwrap() {
-            input[k] = v.clone();
-        }
-        nomd_env(d, &db, &["hook", event], &input.to_string(), None, &home)
-    };
-    let context_of = |out: &Output| -> String {
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let text = String::from_utf8_lossy(&out.stdout);
-        if text.trim().is_empty() {
-            return String::new();
-        }
-        let v: Value = serde_json::from_str(&text).unwrap();
-        context(&v).to_owned()
-    };
-    let epoch = || {
-        let mut store = Store::open(&db, Actor::default()).unwrap();
-        store.attach_session("s").unwrap().unwrap();
-        store.context_epoch().unwrap()
-    };
-    // The compactions waiting for their window, marked next to the database.
-    let marks = || match std::fs::read_dir(d.join("compactions")) {
-        Ok(dir) => dir.count(),
-        Err(_) => 0,
-    };
-    let missed = "did not reach this conversation";
-    let rule = "Answer in Portuguese";
-
-    let start = context_of(&run("session-start", json!({"source": "startup"})));
-    assert!(start.contains(rule), "{start}");
-    let first = context_of(&run("prompt", json!({"prompt": "hello"})));
-    assert!(!first.contains(rule), "given by the start: {first}");
-    assert!(!first.contains(missed), "{first}");
+    let p = Compacting::new();
+    let start = context_of(&p.run("session-start", json!({"source": "startup"})));
+    assert!(start.contains(ALWAYS), "{start}");
+    let first = context_of(&p.run("prompt", json!({"prompt": "hello"})));
+    assert!(!first.contains(ALWAYS), "given by the start: {first}");
+    assert!(!first.contains(MISSED), "{first}");
     // PreCompact prints plain text, the summary's instructions.
     assert!(
-        run("pre-compact", json!({"trigger": "auto"}))
+        p.run("pre-compact", json!({"trigger": "auto"}))
             .status
             .success()
     );
-    assert_eq!(epoch(), 0);
+    assert_eq!(p.epoch(), 0);
 
     // The compaction, with the database busy the whole time.
-    let lock = rusqlite::Connection::open(&db).unwrap();
-    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
-    let failed = run("session-start", json!({"source": "compact"}));
-    lock.execute_batch("ROLLBACK").unwrap();
-    drop(lock);
-    assert!(!failed.status.success(), "the start failed");
-    let err = String::from_utf8_lossy(&failed.stderr);
-    assert!(err.contains("locked") || err.contains("busy"), "{err}");
-    assert_eq!(epoch(), 0);
-    assert_eq!(marks(), 1, "the compaction waits");
+    p.failed_compaction();
+    assert_eq!(p.epoch(), 0);
 
     // The next message is in the compacted conversation: a new window.
-    let next = context_of(&run("prompt", json!({"prompt": "go on"})));
-    assert!(next.contains(missed), "{next}");
-    assert!(next.contains(rule), "{next}");
-    assert_eq!(epoch(), 1);
-    assert_eq!(marks(), 0);
-    let again = context_of(&run("prompt", json!({"prompt": "and now?"})));
-    assert!(!again.contains(missed) && !again.contains(rule), "{again}");
-    assert_eq!(epoch(), 1, "once");
+    let next = context_of(&p.run("prompt", json!({"prompt": "go on"})));
+    assert!(next.contains(MISSED), "{next}");
+    assert!(next.contains(ALWAYS), "{next}");
+    assert_eq!(p.epoch(), 1);
+    assert!(p.marks().is_empty());
+    let again = context_of(&p.run("prompt", json!({"prompt": "and now?"})));
+    assert!(
+        !again.contains(MISSED) && !again.contains(ALWAYS),
+        "{again}"
+    );
+    assert_eq!(p.epoch(), 1, "once");
 
     // A compaction whose start came: one window more, not two.
-    let start = context_of(&run("session-start", json!({"source": "compact"})));
-    assert!(start.contains("A parser for config files."), "{start}");
-    assert_eq!(epoch(), 2);
-    assert_eq!(marks(), 0);
-    let after = context_of(&run("prompt", json!({"prompt": "next"})));
-    assert!(!after.contains(missed) && !after.contains(rule), "{after}");
-    assert_eq!(epoch(), 2);
+    let start = context_of(&p.run("session-start", json!({"source": "compact"})));
+    assert!(start.contains(BRIEF), "{start}");
+    assert_eq!(p.epoch(), 2);
+    assert!(p.marks().is_empty());
+    let after = context_of(&p.run("prompt", json!({"prompt": "next"})));
+    assert!(
+        !after.contains(MISSED) && !after.contains(ALWAYS),
+        "{after}"
+    );
+    assert_eq!(p.epoch(), 2);
 
     // A resume of the conversation in the same window: what is new only.
-    let resumed = context_of(&run("session-start", json!({"source": "resume"})));
-    assert!(!resumed.contains("A parser for config files."), "{resumed}");
-    assert_eq!(epoch(), 2);
+    let resumed = context_of(&p.run("session-start", json!({"source": "resume"})));
+    assert!(!resumed.contains(BRIEF), "{resumed}");
+    assert_eq!(p.epoch(), 2);
     // One whose compaction never got its window (the mark left, made here
-    // by hand: "s" in hex): a new window, and its start comes whole.
-    std::fs::create_dir_all(d.join("compactions")).unwrap();
-    std::fs::write(d.join("compactions").join("73"), "").unwrap();
-    let resumed = context_of(&run("session-start", json!({"source": "resume"})));
-    assert!(resumed.contains("A parser for config files."), "{resumed}");
-    assert_eq!(epoch(), 3);
-    assert_eq!(marks(), 0);
+    // by hand): a new window, and its start comes whole.
+    std::fs::write(p.marks_dir().join("73.0123456789abcdef"), "").unwrap();
+    let resumed = context_of(&p.run("session-start", json!({"source": "resume"})));
+    assert!(resumed.contains(BRIEF), "{resumed}");
+    assert_eq!(p.epoch(), 3);
+    assert!(p.marks().is_empty());
+
+    // A mark whose compaction was taken: the hook that took it died before
+    // removing it. It opens nothing again, and goes.
+    let conn = rusqlite::Connection::open(&p.db).unwrap();
+    conn.execute(
+        "INSERT INTO compactions(session_id, token)
+         SELECT id, 'feed' FROM sessions WHERE external_id = 's'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    std::fs::write(p.marks_dir().join("73.feed"), "").unwrap();
+    let still = context_of(&p.run("prompt", json!({"prompt": "still here?"})));
+    assert!(
+        !still.contains(MISSED) && !still.contains(ALWAYS),
+        "{still}"
+    );
+    assert_eq!(p.epoch(), 3);
+    assert!(p.marks().is_empty());
+}
+
+/// #449: hooks of the session running at the same time take a
+/// compaction's mark, all of them waiting for the database together: its
+/// window opens once, and none of them goes by the window the
+/// conversation lost, because the mark goes only after the epoch
+/// advanced. Also with the compaction's own start among them, which opens
+/// its window once whoever takes its mark.
+#[test]
+fn hooks_at_the_same_time_open_a_compactions_window_once() {
+    let p = Compacting::new();
+    context_of(&p.run("session-start", json!({"source": "startup"})));
+    p.failed_compaction();
+    let given_before = |epoch: i64| -> i64 {
+        rusqlite::Connection::open(&p.db)
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM injections i JOIN sessions s ON s.id = i.session_id
+                  WHERE s.external_id = 's' AND i.epoch < ?1",
+                [epoch],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    let lost = given_before(1);
+    // They all start with the database busy, so that they find the mark
+    // and wait for the lock together; it is let go well within their busy
+    // timeout.
+    let all = |events: &[(&str, Value)]| {
+        let p = &p;
+        let lock = rusqlite::Connection::open(&p.db).unwrap();
+        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+        std::thread::scope(|s| {
+            let runs: Vec<_> = events
+                .iter()
+                .map(|(event, extra)| s.spawn(move || p.run_on(&p.db, "s", event, extra)))
+                .collect();
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            lock.execute_batch("ROLLBACK").unwrap();
+            for (run, (event, _)) in runs.into_iter().zip(events) {
+                let out = run.join().unwrap();
+                assert!(
+                    out.status.success(),
+                    "{event}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        });
+    };
+
+    let shell = json!({"tool_name": "Bash", "tool_input": {"command": "ls"}});
+    let mut events = vec![("pre-tool-use", shell.clone()), ("pre-tool-use", shell)];
+    for n in 0..6 {
+        events.push(("prompt", json!({"prompt": format!("message {n}")})));
+    }
+    all(&events);
+    assert_eq!(p.epoch(), 1, "once");
+    assert!(p.marks().is_empty());
+    assert_eq!(given_before(1), lost, "nothing given in the lost window");
+
+    // The compaction's start among the hooks: one window more.
+    let mut events = vec![("session-start", json!({"source": "compact"}))];
+    for n in 0..5 {
+        events.push(("prompt", json!({"prompt": format!("next {n}")})));
+    }
+    all(&events);
+    assert_eq!(p.epoch(), 2, "once");
+    assert!(p.marks().is_empty());
+}
+
+/// What keeps a file from being removed until it is dropped: on Windows
+/// the file open without sharing its deletion, on Unix its folder
+/// read-only.
+struct Held {
+    #[cfg(windows)]
+    _file: std::fs::File,
+    #[cfg(unix)]
+    dir: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl Drop for Held {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+/// Keeps `file` from being removed ([`Held`]). `None` where that does not
+/// stop this user (root, on Unix).
+fn hold(file: &Path) -> Option<Held> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ | FILE_SHARE_WRITE, without FILE_SHARE_DELETE.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2)
+            .open(file)
+            .unwrap();
+        Some(Held { _file: file })
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = file.parent().unwrap().to_owned();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let held = Held { dir };
+        let probe = held.dir.join("probe");
+        if std::fs::write(&probe, "").is_ok() {
+            let _ = std::fs::remove_file(&probe);
+            return None;
+        }
+        Some(held)
+    }
+}
+
+/// #449: a hook that cannot take a compaction (the database busy) fails
+/// and leaves its mark to the next one. One that takes it and cannot
+/// remove its mark (said on stderr) leaves it behind: the mark opens
+/// nothing again, and goes once it can.
+#[test]
+fn a_compaction_mark_left_behind_opens_its_window_once() {
+    let p = Compacting::new();
+    context_of(&p.run("session-start", json!({"source": "startup"})));
+    p.failed_compaction();
+
+    // The next hook cannot take it either: the database is still busy.
+    let lock = rusqlite::Connection::open(&p.db).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let busy = p.run("prompt", json!({"prompt": "go on"}));
+    lock.execute_batch("ROLLBACK").unwrap();
+    drop(lock);
+    assert!(!busy.status.success());
+    assert_eq!(p.epoch(), 0);
+    assert_eq!(p.marks().len(), 1, "the compaction still waits");
+
+    // The one after takes it, and cannot remove the mark.
+    let mark = p.marks_dir().join(&p.marks()[0]);
+    let Some(held) = hold(&mark) else {
+        return;
+    };
+    let out = p.run("prompt", json!({"prompt": "go on"}));
+    let next = context_of(&out);
+    assert!(next.contains(MISSED) && next.contains(ALWAYS), "{next}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("could not remove the mark"), "{err}");
+    assert_eq!(p.epoch(), 1);
+    assert_eq!(p.marks().len(), 1, "left behind");
+    let again = context_of(&p.run("prompt", json!({"prompt": "and now?"})));
+    assert!(
+        !again.contains(MISSED) && !again.contains(ALWAYS),
+        "{again}"
+    );
+    assert_eq!(p.epoch(), 1, "once");
+
+    drop(held);
+    context_of(&p.run("prompt", json!({"prompt": "and then?"})));
+    assert_eq!(p.epoch(), 1);
+    assert!(p.marks().is_empty());
+}
+
+/// #449: a compaction waits for its own database: the session's hooks on
+/// another one in the same folder, which does not know the session or
+/// does, neither take its mark nor remove it.
+#[test]
+fn a_compaction_waits_for_its_own_database() {
+    let p = Compacting::new();
+    let other = p.path().join("other.db");
+    ok(p.path(), &other, &["init"]);
+    context_of(&p.run("session-start", json!({"source": "startup"})));
+    p.failed_compaction();
+
+    // The first does not know the session (and opens it), the second does.
+    for n in 0..2 {
+        let prompt = json!({"prompt": format!("elsewhere {n}")});
+        context_of(&p.run_on(&other, "s", "prompt", &prompt));
+        assert_eq!(p.marks().len(), 1, "it still waits");
+        assert_eq!(epoch_on(&other, "s"), 0);
+    }
+    let next = context_of(&p.run("prompt", json!({"prompt": "back"})));
+    assert!(next.contains(MISSED), "{next}");
+    assert_eq!(p.epoch(), 1);
+    assert!(p.marks().is_empty());
+    assert_eq!(epoch_on(&other, "s"), 0);
+}
+
+/// #449: a compaction whose mark cannot be made (said on stderr) opens
+/// its window when its start gets to the database, once.
+#[test]
+fn a_compaction_whose_mark_cannot_be_made_opens_its_window_at_its_start() {
+    let p = Compacting::new();
+    context_of(&p.run("session-start", json!({"source": "startup"})));
+    // A file where the marks' folder goes.
+    std::fs::write(p.path().join("compactions"), "").unwrap();
+    let out = p.run("session-start", json!({"source": "compact"}));
+    let start = context_of(&out);
+    assert!(start.contains(BRIEF), "{start}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("could not mark the compaction"), "{err}");
+    assert_eq!(p.epoch(), 1);
+    let next = context_of(&p.run("prompt", json!({"prompt": "go on"})));
+    assert!(!next.contains(MISSED) && !next.contains(ALWAYS), "{next}");
+    assert_eq!(p.epoch(), 1);
+}
+
+/// #449: the start of a session takes the compactions other sessions left
+/// waiting (one whose hooks never reached the database again); one of a
+/// session the database does not know goes with nothing to open, and what
+/// is not a mark stays. A resume after such a compaction gets its start
+/// whole: what the conversation has is what its window has, whichever
+/// hook opened the window.
+#[test]
+fn a_start_takes_the_compactions_other_sessions_left() {
+    let p = Compacting::new();
+    let startup = json!({"source": "startup"});
+    context_of(&p.run_on(&p.db, "s", "session-start", &startup));
+    context_of(&p.run_on(&p.db, "t", "session-start", &startup));
+    let dir = p.marks_dir();
+    std::fs::create_dir_all(dir.join("73.cc")).unwrap();
+    for name in ["74.aa", "75.bb", "junk"] {
+        std::fs::write(dir.join(name), "").unwrap();
+    }
+
+    context_of(&p.run_on(&p.db, "n", "session-start", &startup));
+    // "t" ("74"): its compaction opened its window; "u" ("75") is no
+    // session; a folder is no mark.
+    assert_eq!(epoch_on(&p.db, "t"), 1);
+    assert_eq!(p.epoch(), 0);
+    assert_eq!(p.marks(), ["73.cc", "junk"]);
+    let mut store = Store::open(&p.db, Actor::default()).unwrap();
+    assert_eq!(store.attach_session("u").unwrap(), None);
+    drop(store);
+
+    let resume = json!({"source": "resume"});
+    let t = context_of(&p.run_on(&p.db, "t", "session-start", &resume));
+    assert!(t.contains(BRIEF), "compacted, its start comes whole: {t}");
+    let s = context_of(&p.run_on(&p.db, "s", "session-start", &resume));
+    assert!(!s.contains(BRIEF), "in its window, what is new only: {s}");
 }
 
 /// A Jev on a local port that answers every request with 503, as a
