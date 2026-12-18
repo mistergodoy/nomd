@@ -99,7 +99,10 @@
 //! timeout, may be the session's: the hook (the message's blocks) and
 //! the command fail, naming it, instead of working in another one or
 //! saying there is none. So does a folder on the way that cannot be read,
-//! where nothing can tell whether the session's database is there.
+//! where nothing can tell whether the session's database is there, when
+//! it comes before the database that knows the session in the order the
+//! places take precedence (`location::places`), the same with git and
+//! without it.
 //!
 //! Context goes out as `hookSpecificOutput.additionalContext`, which
 //! Claude Code passes on whole up to 10,000 characters: the start, the
@@ -1088,20 +1091,24 @@ pub(crate) struct Place {
 /// ([`location::find`]); otherwise from the `.git` entries, with git only
 /// when nothing else finds one (the hooks before every tool call, #202).
 ///
-/// Each database is asked only when the answer can change the choice,
-/// and once: none when there is no other database on the way up (the
-/// nearest is the session's either way: the common case, a session in
-/// its own project); a database shared by worktrees, found from a
-/// worktree and from the main one above it, once. A database that cannot
-/// be read, or stays busy past its timeout, may be the one that has the
-/// session: it fails the search, naming it, instead of letting the
-/// session work in another (the nested repository's, which would get its
-/// writes and its compactions) or be told there is no database (#455).
-/// So does a folder on the way that cannot be read, where the search
-/// cannot tell whether there is a database (`location`'s errors), when
-/// the search gets to it: one above the session's database does not
-/// matter. The first such failure ends it, so the search waits at most
-/// one timeout.
+/// The places are taken in one list, nearest first, in the order
+/// [`location::find`] takes them ([`location::places`]): the same with
+/// git and without it, and the same for the session's database and for
+/// the nearest, so that no place is asked before one that takes
+/// precedence over it (#455). Each database is asked only when the answer
+/// can change the choice, and once: none when it is the only one on the
+/// way up (the nearest is the session's either way: the common case, a
+/// session in its own project); a database shared by worktrees, found
+/// from a worktree and from the main one above it, once. A database that
+/// cannot be read, or stays busy past its timeout, may be the one that
+/// has the session: it fails the search, naming it, instead of letting
+/// the session work in another (the nested repository's, which would get
+/// its writes and its compactions) or be told there is no database
+/// (#455). So does a place on the way that cannot be read, where the
+/// search cannot tell whether there is a database (`location`'s errors),
+/// when it comes before the database chosen: the session's, or with no
+/// session the nearest; one after it does not matter. The first such
+/// failure ends it, so the search waits at most one timeout.
 pub(crate) fn locate(
     cwd: &Path,
     db: Option<PathBuf>,
@@ -1114,51 +1121,60 @@ pub(crate) fn locate(
         explicit,
     };
     if let Some(p) = db {
-        if !p.is_file() {
+        // A folder on the way that cannot be read is its own error, not
+        // "does not exist".
+        if !location::is_file(&p)? {
             bail!("{} does not exist; run `nomd init`", p.display());
         }
         return Ok(here(p, true));
     }
-    let nearest = if git {
-        location::find(cwd)?
+    let info = if git { git::info(cwd) } else { None };
+    // Past the folder's own places only for a session.
+    let reach = if session.is_some() {
+        location::Reach::All
     } else {
-        location::find_without_git(cwd)?
+        location::Reach::Own
     };
-    if let Some(session) = session {
-        // In the order they are asked; a folder that cannot be read, in
-        // its place.
-        let mut above: Vec<std::io::Result<(PathBuf, PathBuf)>> = Vec::new();
-        for found in location::all_without_git(cwd) {
-            if let Ok((p, _)) = &found {
-                let mut seen = nearest
-                    .iter()
-                    .chain(above.iter().filter_map(|f| f.as_ref().ok().map(|(q, _)| q)));
-                if seen.any(|q| same_file(q, p)) {
-                    continue;
-                }
-            }
-            above.push(found);
+    let location::Places { list, own } = location::places(cwd, info.as_ref(), reach);
+    // Each database once, where it first comes; a place that cannot be
+    // read, in its place. The first of the folder's own is the nearest,
+    // whose git is read in `cwd`.
+    let mut places: Vec<(bool, std::io::Result<location::Found>)> = Vec::new();
+    for (i, found) in list.into_iter().enumerate() {
+        if let Ok(f) = &found
+            && places
+                .iter()
+                .any(|(_, p)| matches!(p, Ok(g) if same_file(&g.db, &f.db)))
+        {
+            continue;
         }
-        let knows = |p: &Path| {
-            db::knows_session(p, session)
-                .with_context(|| format!("reading {} to find the session's database", p.display()))
+        places.push((i == 0 && own > 0, found));
+    }
+    let knows = |p: &Path, session: &str| {
+        db::knows_session(p, session)
+            .with_context(|| format!("reading {} to find the session's database", p.display()))
+    };
+    let alone = places.len() == 1;
+    let mut nearest = None;
+    for (first, found) in places {
+        let found = found?;
+        let Some(session) = session else {
+            nearest = first.then_some(found.db);
+            break;
         };
-        if !above.is_empty() {
-            if let Some(p) = &nearest
-                && knows(p)?
-            {
-                return Ok(here(p.clone(), false));
-            }
-            for found in above {
-                let (db, dir) = found?;
-                if knows(&db)? {
-                    return Ok(Place {
-                        db,
-                        dir,
-                        explicit: false,
-                    });
+        if (alone && first) || knows(&found.db, session)? {
+            return Ok(if first {
+                here(found.db, false)
+            } else {
+                Place {
+                    db: found.db,
+                    dir: found.dir,
+                    explicit: false,
                 }
-            }
+            });
+        }
+        if first {
+            nearest = Some(found.db);
         }
     }
     let nearest = match nearest {
@@ -1184,11 +1200,11 @@ fn same_file(a: &Path, b: &Path) -> bool {
 
 /// Every database a hook of a Claude Code session run in `cwd` may work
 /// in, found without opening any and without git (#449): the one given
-/// with --db/NOMD_DB; otherwise the nearest ([`location::find_without_git`])
-/// and every other on the way up ([`location::all_without_git`]), which
-/// [`locate`] picks from by asking each whether it knows the session. The
-/// SessionStart hook after a compaction marks it in all of them before
-/// [`locate`] opens any: a database busy past its timeout, or one that
+/// with --db/NOMD_DB; otherwise every one on the way up, the nearest
+/// first ([`location::places`]), which [`locate`] picks from by asking
+/// each whether it knows the session. The SessionStart hook after a
+/// compaction marks it in all of them before [`locate`] opens any: a
+/// database busy past its timeout, or one that
 /// cannot be read, fails the hook there (#455), and the hook could be
 /// stopped while it waits. A database that does not know the session
 /// has nothing to reopen, and its mark goes with the next start on it
@@ -1207,15 +1223,10 @@ fn candidates(cwd: &Path, db: Option<&Path>) -> Vec<PathBuf> {
         };
     }
     let mut all: Vec<PathBuf> = Vec::new();
-    let found = location::find_without_git(cwd)
-        .ok()
-        .flatten()
+    let found = location::places(cwd, None, location::Reach::All)
+        .list
         .into_iter()
-        .chain(
-            location::all_without_git(cwd)
-                .into_iter()
-                .filter_map(|f| f.ok().map(|(p, _)| p)),
-        );
+        .filter_map(|f| f.ok().map(|f| f.db));
     for p in found {
         if !all.contains(&p) {
             all.push(p);

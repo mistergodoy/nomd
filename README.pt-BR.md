@@ -78,7 +78,9 @@ chave, a seleção é só mecânica.
   que continua ocupado, pode ser o da sessão: o hook ou o comando falha e
   diz qual é, em vez de trabalhar no do aninhado ou pedir `nomd init`.
   Também uma pasta no caminho para cima que não se lê, onde o nomd não
-  sabe dizer se há um banco.
+  sabe dizer se há um banco, quando vem antes do banco escolhido (o da
+  sessão; para uma pessoa, o da própria pasta) na ordem de precedência:
+  uma depois dele não importa.
 - **Um único caminho de escrita.** O agente nunca roda SQL. As ferramentas MCP
   e a CLI chamam as mesmas operações do núcleo; cada uma é uma transação
   `BEGIN IMMEDIATE` que valida, grava e acrescenta um evento (quem, qual

@@ -440,8 +440,59 @@ fn hold_whole(db: &Path) -> rusqlite::Connection {
 fn fails_naming(out: &Output, db: &Path, code: i32) {
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(code), "{err}");
-    assert!(err.contains(&db.display().to_string()), "{err}");
+    // Git, on Windows, spells the folders before `nomd` with '/'.
+    let slashes = |s: &str| s.replace('\\', "/");
+    assert!(
+        slashes(&err).contains(&slashes(&db.display().to_string())),
+        "{err}"
+    );
     assert!(!err.contains("nomd init"), "{err}");
+}
+
+/// Every access to the folder `dir` taken away while it lives, given back
+/// when it goes, also when the test fails (#455): its mode on Unix (000,
+/// then 755); on Windows, a deny for everyone that what is in it inherits,
+/// then taken off. There the system still says a path that is not there
+/// is not (bypass traverse checking), and hides only what is: `probe`, a
+/// file in `dir` that cannot be read now. `None` when it can: root, on
+/// Unix, reads it all the same.
+struct Denied(std::path::PathBuf);
+
+impl Denied {
+    fn new(dir: &Path, probe: &Path) -> Option<Self> {
+        let denied = Self(dir.to_owned());
+        assert!(denied.set(false), "denying {dir:?}");
+        std::fs::metadata(probe).is_err().then_some(denied)
+    }
+
+    /// Whether it took.
+    fn set(&self, readable: bool) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if readable { 0o755 } else { 0o000 };
+            std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(mode)).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            let change: &[&str] = if readable {
+                &["/remove:d", "*S-1-1-0"]
+            } else {
+                &["/deny", "*S-1-1-0:(OI)(CI)(F)"]
+            };
+            Command::new("icacls")
+                .arg(&self.0)
+                .args(change)
+                .output()
+                .is_ok_and(|out| out.status.success())
+        }
+    }
+}
+
+impl Drop for Denied {
+    fn drop(&mut self) {
+        self.set(true);
+    }
 }
 
 /// A commit on the current branch.
@@ -2130,12 +2181,9 @@ fn the_agents_nomd_inside_a_nested_repository_finds_its_sessions_database() {
 /// blocked with 2, the call to a tool not, 1). A person there, and a
 /// session that started inside, which the nested one's database knows,
 /// never get that far. Readable again, the session is back in the
-/// project's database. Unix only, and not as root, whom no permission
-/// stops.
-#[cfg(unix)]
+/// project's database. Not as root, whom no permission stops (`Denied`).
 #[test]
 fn a_folder_on_the_way_that_cannot_be_read_stops_the_search() {
-    use std::os::unix::fs::PermissionsExt;
     let tmp = repo();
     let d = tmp.path();
     let lib = d.join("vendor").join("lib");
@@ -2146,12 +2194,9 @@ fn a_folder_on_the_way_that_cannot_be_read_stops_the_search() {
     hook(d, "prompt", "cc-a");
     let folder = d.join(".git").join("nomd");
     let db = folder.join("state.db");
-    let mode = |m| std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(m)).unwrap();
-    mode(0o000);
-    if std::fs::metadata(&db).is_ok() {
-        mode(0o755);
+    let Some(denied) = Denied::new(&folder, &db) else {
         return;
-    }
+    };
     let asks_init = |out: Output| {
         let err = String::from_utf8_lossy(&out.stderr).into_owned();
         assert!(!out.status.success() && err.contains("nomd init"), "{err}");
@@ -2181,9 +2226,106 @@ fn a_folder_on_the_way_that_cannot_be_read_stops_the_search() {
     ok_as(&lib, &["add", "Started inside"], Some("cc-in"));
     assert!(ok(&lib, &["ls"]).contains("Started inside"));
 
-    mode(0o755);
+    drop(denied);
     ok_as(&lib, &["add", "Back in the project"], Some("cc-a"));
     assert!(ok(d, &["ls"]).contains("Back in the project"));
+}
+
+/// #455: a `.nomd` below the root of the project (a subfolder with a
+/// database of its own, made before the project was a repository or
+/// copied into it) that cannot be read comes after the project's database
+/// in git (#299), read with git or from the `.git` entries: the nomd the
+/// agent runs there, the message's hook and the one before a call to a
+/// tool, which reads the entries instead of asking git (#202), all work
+/// in the project's database, which knows the session, and so does a
+/// person there. Without the project's database the `.nomd` may be the
+/// one, and they fail naming it. Not as root (`Denied`).
+#[test]
+fn a_nomd_that_cannot_be_read_below_the_database_in_git_does_not_hide_it() {
+    let tmp = repo();
+    let d = tmp.path();
+    hook(d, "session-start", "cc-a");
+    hook(d, "prompt", "cc-a");
+    let tools = d.join("tools");
+    let folder = tools.join(".nomd");
+    let below = folder.join("state.db");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(&below, "").unwrap();
+    let Some(denied) = Denied::new(&folder, &below) else {
+        return;
+    };
+    let call = |id: &str| serde_json::json!({"tool_name": "mcp__nomd__show", "tool_use_id": id});
+
+    ok_as(&tools, &["add", "The session in tools"], Some("cc-a"));
+    hook(&tools, "prompt", "cc-a");
+    hook_with(&tools, "pre-tool-use", "cc-a", call("tu-1"));
+    ok(&tools, &["add", "A person in tools"]);
+    let titles = ok(d, &["ls"]);
+    assert!(titles.contains("The session in tools"), "{titles}");
+    assert!(titles.contains("A person in tools"), "{titles}");
+
+    let db = d.join(".git").join("nomd").join("state.db");
+    std::fs::rename(&db, db.with_extension("saved")).unwrap();
+    fails_naming(&run_as(&tools, &["ls"], Some("cc-a")), &below, 1);
+    fails_naming(&run(&tools, &["ls"]), &below, 1);
+    fails_naming(
+        &hook_run(&tools, "pre-tool-use", "cc-a", call("tu-2")),
+        &below,
+        1,
+    );
+    std::fs::rename(db.with_extension("saved"), &db).unwrap();
+    drop(denied);
+}
+
+/// #455: a `.git` entry on the way up that cannot be read may be a
+/// repository's, whose database comes before every one above it. Here a
+/// repository nested in the project (a clone in vendor/) has a database
+/// of its own, and its `.git` folder cannot be read: git goes past it, to
+/// the project, or to no repository when the project is a folder outside
+/// git, where it used to give the `.nomd` above. The database above, which
+/// knows the session, is not taken for the nested one's: the nomd the
+/// agent runs there and its hooks fail naming the nested one's database
+/// (the message blocked with 2, the call to a tool not, 1), and so does a
+/// person there, who would get the project's. Readable again, the session
+/// is back in the project's database and the person in the nested one's.
+/// Not as root (`Denied`).
+#[test]
+fn a_git_entry_that_cannot_be_read_comes_before_the_databases_above() {
+    let in_git = repo();
+    let outside = tempfile::tempdir().unwrap();
+    ok(outside.path(), &["init"]);
+    for (d, session) in [(in_git.path(), "cc-a"), (outside.path(), "cc-o")] {
+        hook(d, "session-start", session);
+        hook(d, "prompt", session);
+        let lib = d.join("vendor").join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        if d == in_git.path() {
+            std::fs::write(d.join(".git").join("info").join("exclude"), "vendor/\n").unwrap();
+        }
+        git(&lib, &["init", "-q", "-b", "trunk"]);
+        ok(&lib, &["init"]);
+        let dot_git = lib.join(".git");
+        let lib_db = dot_git.join("nomd").join("state.db");
+        let Some(denied) = Denied::new(&dot_git, &lib_db) else {
+            return;
+        };
+        let message = serde_json::json!({"prompt": "go on"});
+        let call = serde_json::json!({"tool_name": "mcp__nomd__show", "tool_use_id": "tu-1"});
+        fails_naming(&run_as(&lib, &["add", "hidden"], Some(session)), &lib_db, 1);
+        fails_naming(&hook_run(&lib, "prompt", session, message), &lib_db, 2);
+        fails_naming(&hook_run(&lib, "pre-tool-use", session, call), &lib_db, 1);
+        fails_naming(&run(&lib, &["add", "A person, hidden"]), &lib_db, 1);
+        drop(denied);
+
+        ok_as(&lib, &["add", "Back in the project"], Some(session));
+        ok(&lib, &["add", "A person in vendor/lib"]);
+        let project = ok(d, &["ls"]);
+        let nested = ok(&lib, &["ls"]);
+        assert!(project.contains("Back in the project"), "{project}");
+        assert!(!project.contains("A person") && !project.contains("hidden"));
+        assert!(nested.contains("A person in vendor/lib"), "{nested}");
+        assert!(!nested.contains("Back in the project") && !nested.contains("hidden"));
+    }
 }
 
 /// #290: a repository never initialized, below a folder with a database
@@ -2934,7 +3076,8 @@ fn tags_notes_and_read_only_commands() {
 /// `nomd_cmd` and its git only in `git_cmd`, both out of the git
 /// environment of whoever runs the tests. Every `Command` made and every
 /// binary of the package named counts, not only the two literals; the
-/// strings sought are split, so their own do not count.
+/// strings sought are split, so their own do not count. The one other
+/// command, Windows' `icacls` in `Denied` (#455), reads no git.
 #[test]
 fn every_nomd_and_git_of_these_tests_is_made_out_of_the_callers_git_environment() {
     let source = include_str!("git_ops.rs");
@@ -2942,6 +3085,7 @@ fn every_nomd_and_git_of_these_tests_is_made_out_of_the_callers_git_environment(
     let made = [
         concat!("Command", "::new(env!(\"CARGO_BIN_", "EXE_nomd\"))"),
         concat!("Command", "::new(\"git\")"),
+        concat!("Command", "::new(\"icacls\")"),
     ];
     for one in made {
         assert_eq!(count(one), 1, "{one}");

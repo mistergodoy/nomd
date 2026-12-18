@@ -858,3 +858,79 @@ fn finding_without_git_gives_what_find_gives() {
         assert_eq!(both(&deep(root)), Some(canonical(&copied(root))));
     }
 }
+
+/// #455: every place on the way up comes in one list, in the order `find`
+/// takes them (`location::places`), the same read with git and from the
+/// `.git` entries: a repository nested in another first, its database in
+/// git before the `.nomd` below its root (#299); then the one it is in,
+/// the same way, with the one made before `git init` at its root (#194);
+/// then the `.nomd` of the folder outside git above them. The first of the
+/// folder's own places is what `find` and `find_without_git` give, and a
+/// repository with no database of its own has none, whatever is above it
+/// (#290).
+#[test]
+fn every_place_on_the_way_up_comes_in_the_order_find_takes_them() {
+    if !runs_without_git_config("every_place_on_the_way_up_comes_in_the_order_find_takes_them") {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let t = tmp.path();
+    let outer = t.join("repo");
+    let nested = outer.join("x").join("nested");
+    let cwd = nested.join("s").join("deep");
+    std::fs::create_dir_all(&cwd).unwrap();
+    for r in [&outer, &nested] {
+        sh(r, &["init", "-q", "-b", "main"]);
+    }
+    let db = |dir: &Path, sub: &str| dir.join(sub).join("state.db");
+    let dbs = [
+        db(&nested, ".git/nomd"),
+        db(&nested, "s/.nomd"),
+        db(&outer, ".git/nomd"),
+        db(&outer, "x/.nomd"),
+        db(&outer, ".nomd"),
+        db(t, ".nomd"),
+    ];
+    for p in &dbs {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, "").unwrap();
+    }
+    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap();
+    // The places from `cwd`, up to the folder outside git (what is above
+    // the temporary folder is the machine's), and how many are its own.
+    let listed = |git: Option<&git::GitInfo>| -> (Vec<std::path::PathBuf>, usize) {
+        let places = location::places(&cwd, git, location::Reach::All);
+        let list = places
+            .list
+            .into_iter()
+            .map_while(|f| f.ok().map(|f| canonical(&f.db)))
+            .take_while(|p| p.starts_with(canonical(t)))
+            .collect();
+        (list, places.own)
+    };
+    let info = || git::info(&cwd).unwrap();
+    let all = |from: usize| dbs[from..].iter().map(|p| canonical(p)).collect::<Vec<_>>();
+    assert_eq!(listed(None), (all(0), 2));
+    assert_eq!(listed(Some(&info())), (all(0), 2));
+    let found = || {
+        let with = location::find(&cwd).unwrap().map(|p| canonical(&p));
+        let without = location::find_without_git(&cwd)
+            .unwrap()
+            .map(|p| canonical(&p));
+        assert_eq!(with, without);
+        with
+    };
+    assert_eq!(found(), Some(canonical(&dbs[0])));
+
+    // Without the one in git, the `.nomd` below its root.
+    std::fs::remove_file(&dbs[0]).unwrap();
+    assert_eq!(listed(None), (all(1), 1));
+    assert_eq!(listed(Some(&info())), (all(1), 1));
+    assert_eq!(found(), Some(canonical(&dbs[1])));
+
+    // Without it, none of its own: never one of those above.
+    std::fs::remove_file(&dbs[1]).unwrap();
+    assert_eq!(listed(None), (all(2), 0));
+    assert_eq!(listed(Some(&info())), (all(2), 0));
+    assert_eq!(found(), None);
+}

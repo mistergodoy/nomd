@@ -2331,7 +2331,9 @@ fn dispatch(
 /// two. `path` is where it would make one. Given with `--db`, the database
 /// is the caller's choice, and this is not asked.
 fn refuse_second_database(cwd: &Path, path: &Path) -> Result<()> {
-    if path.is_file() {
+    // A folder on the way that cannot be read is its own error: nothing
+    // tells whether the database is there (#455).
+    if location::is_file(path)? {
         return Ok(());
     }
     let Some(found) = location::find(cwd)? else {
