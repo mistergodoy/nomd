@@ -700,6 +700,85 @@ fn claude_code_configuration_stays_at_any_depth() {
     assert!(archived.iter().all(|p| !root.join(p).exists()));
 }
 
+/// #644: the configuration other agent harnesses read as such stays, as
+/// Claude Code's does (#350): the skills and agents of `.agents` (Codex,
+/// Kimi Code, OpenCode) and of `.kimi-code`, and OpenCode's agents,
+/// commands, skills and plugins, the older singular folders included, at
+/// any depth. Their instruction files (`.kimi-code/AGENTS.md`, Codex's
+/// `AGENTS.override.md`) are memory: archived, and converted first, as
+/// `AGENTS.md` is; so is what lies in those folders outside the
+/// configuration, and a folder only ending in their names.
+#[test]
+fn other_harnesses_configuration_stays_at_any_depth() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    let agents = "agent configuration in .agents (Codex, Kimi Code, OpenCode)";
+    let kimi = "Kimi Code configuration";
+    let opencode = "OpenCode configuration";
+    let kept = [
+        (".agents/skills/deploy/SKILL.md", agents),
+        ("packages/web/.agents/skills/x/SKILL.md", agents),
+        (".agents/agents/reviewer.md", agents),
+        ("lib/.Agents/Skills/y/SKILL.md", agents),
+        (".kimi-code/skills/release/SKILL.md", kimi),
+        ("apps/cli/.kimi-code/agents/coder.md", kimi),
+        (".opencode/agents/review.md", opencode),
+        (".opencode/agent/old.md", opencode),
+        (".opencode/mode/plan.md", opencode),
+        (".opencode/commands/ship.md", opencode),
+        (".opencode/command/test.md", opencode),
+        (".opencode/skills/x/SKILL.md", opencode),
+        ("tools/.opencode/plugins/p/README.md", opencode),
+        (".opencode/plugin/q/README.md", opencode),
+    ];
+    let archived = [
+        ".kimi-code/AGENTS.md",
+        ".agents/AGENTS.md",
+        ".agents/notes.md",
+        ".opencode/notes.md",
+        ".codex/notes.md",
+        "AGENTS.override.md",
+        "packages/api/AGENTS.local.md",
+        "packages/web/my.agents/skills/x/SKILL.md",
+        "packages/web/x.opencode/agents/a.md",
+        "docs/agents/skills.md",
+    ];
+    for p in kept.iter().map(|(p, _)| *p).chain(archived) {
+        write(root, p, &format!("# {p}\n"));
+    }
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let archive = root.join(".git").join("nomd").join("archive");
+    let found = mdarchive::scan(&s, root, &[]).unwrap();
+    let action = |p: &str| {
+        found
+            .iter()
+            .find(|f| f.path == p)
+            .map(|f| f.action.clone())
+            .unwrap_or_else(|| panic!("{p} not found"))
+    };
+    for (p, why) in kept {
+        assert_eq!(action(p), Action::Keep(why.into()), "{p}");
+    }
+    for p in archived {
+        assert_eq!(action(p), Action::Archive, "{p}");
+    }
+    let rows = mdarchive::archive(&mut s, root, &archive, &found).unwrap();
+    assert_eq!(rows.len(), archived.len());
+    assert!(kept.iter().all(|(p, _)| root.join(p).is_file()));
+    assert!(archived.iter().all(|p| !root.join(p).exists()));
+    // The instruction files come first in the conversion, not skimmed.
+    let first = [
+        ".kimi-code/AGENTS.md",
+        ".agents/AGENTS.md",
+        "AGENTS.override.md",
+        "packages/api/AGENTS.local.md",
+    ];
+    for p in archived {
+        assert_eq!(mdarchive::is_agent_file(p), first.contains(&p), "{p}");
+    }
+}
+
 #[test]
 fn inventory_archive_read_convert_and_put_back() {
     let dir = tempfile::tempdir().unwrap();

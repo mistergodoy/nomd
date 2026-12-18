@@ -361,9 +361,14 @@ nomd md scan
 Ele lista cada `.md` que o git conhece na worktree (versionado, ou não
 versionado e não ignorado, subpastas incluídas) com as linhas, em quantas
 partes o agente vai lê-lo, o começo do SHA-256 e o que vai acontecer com ele.
-Só a configuração do próprio Claude Code fica (`.claude/skills`, `commands`,
-`agents`, `output-styles`, `plugins`), numa pasta `.claude` de qualquer nível,
-então a de um pacote (`packages/web/.claude/skills`) fica também. Para manter
+Só a configuração dos próprios harnesses de agente fica: a do Claude Code
+(`.claude/skills`, `commands`, `agents`, `output-styles`, `plugins`), as
+skills e os agentes em `.agents` (Codex, Kimi Code, OpenCode) e em
+`.kimi-code`, e os agentes, comandos, skills e plugins do OpenCode em
+`.opencode`. Uma pasta dessas fica em qualquer nível, então a de um pacote
+(`packages/web/.claude/skills`) fica também. `AGENTS.override.md` (Codex) e
+`AGENTS.local.md` são convertidos primeiro, como o `AGENTS.md` e o
+`CLAUDE.md`. Para manter
 mais coisa onde está:
 
 ```sh

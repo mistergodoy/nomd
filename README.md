@@ -415,10 +415,14 @@ nomd md scan
 
 It lists every `.md` git knows in the worktree (tracked, or untracked and not
 ignored, subfolders included) with its lines, how many parts the agent will
-read it in, the start of its SHA-256 and what happens to it. Only Claude
-Code's own configuration stays (`.claude/skills`, `commands`, `agents`,
-`output-styles`, `plugins`), in a `.claude` folder at any depth, so a
-package's own (`packages/web/.claude/skills`) stays too. A file that would
+read it in, the start of its SHA-256 and what happens to it. Only the agent
+harnesses' own configuration stays: Claude Code's (`.claude/skills`,
+`commands`, `agents`, `output-styles`, `plugins`), the skills and agents in
+`.agents` (Codex, Kimi Code, OpenCode) and `.kimi-code`, and OpenCode's
+agents, commands, skills and plugins in `.opencode`. Such a folder stays at
+any depth, so a package's own (`packages/web/.claude/skills`) stays too.
+`AGENTS.override.md` (Codex) and `AGENTS.local.md` are converted first, as
+`AGENTS.md` and `CLAUDE.md` are. A file that would
 not read whole as text also stays, with where it fails: saved in a legacy
 encoding (CP1252, Latin-1), it needs saving as UTF-8 and scanning again.
 UTF-16 with a byte order mark, what `>` writes in Windows PowerShell 5.1,

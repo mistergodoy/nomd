@@ -10,13 +10,16 @@
 //!
 //! 1. **Inventory** ([`scan`]): every `.md` git knows in the worktree
 //!    (tracked, or untracked and not ignored), with its size, lines and
-//!    SHA-256. Every one is archived but Claude Code's own configuration
-//!    (`.claude/skills`, `commands`, `agents`, `output-styles`,
-//!    `plugins`, in a `.claude` folder at any depth, a package's in a
-//!    monorepo included), what `--exclude` names, a file put back
-//!    before with the same content, at the path it was put back to, and a
-//!    file that does not read as text whole ([`decode`]: CP1252, say), which
-//!    stays with the reason until saved as UTF-8 (#351). A README
+//!    SHA-256. Every one is archived but the agent harnesses' own
+//!    configuration (`.claude/skills`, `commands`, `agents`,
+//!    `output-styles`, `plugins`; the skills and agents of `.agents`
+//!    and `.kimi-code`; the agents, commands, skills and plugins of
+//!    `.opencode`; in such a folder at any depth, a package's in a
+//!    monorepo included: `HARNESS_CONFIG`), what `--exclude` names, a
+//!    file put back before with the same content, at the path it was put
+//!    back to, and a file that does not read as text whole ([`decode`]:
+//!    CP1252, say), which stays with the reason until saved as UTF-8
+//!    (#351). A README
 //!    goes too, and stays archived. A file with nothing but blank space in
 //!    it, or nothing at all (a `TODO.md` created and never filled), is
 //!    empty: there is nothing in it to read or convert (#354). Any other
@@ -59,7 +62,8 @@
 //!    what is pending ([`Store::md_pending_line`]). The agent reads the
 //!    inventory first, then works in a fixed order (decision of the owner,
 //!    08/12/2026, #136; [`conversion_rank`]): the `AGENTS.md` and
-//!    `CLAUDE.md` files, which set how the project works; then a subagent
+//!    `CLAUDE.md` files and their variants ([`is_agent_file`]), which set
+//!    how the project works; then a subagent
 //!    skims the others ([`Store::md_skim`]: outline and opening, not
 //!    counted as read) and records what each does and its main subject
 //!    ([`Store::md_classify`]); then the files of standing rules, of
@@ -291,11 +295,17 @@ pub struct MdFile {
 /// (tasks, bugs, debts, next steps), anything else.
 pub const CATEGORIES: [&str; 4] = ["rules", "decisions", "todo", "other"];
 
-/// `AGENTS.md`, `CLAUDE.md` or `CLAUDE.local.md`, in any folder: converted
-/// before everything else, and not skimmed.
+/// A file an agent harness loads as its instructions, in any folder:
+/// converted before everything else, and not skimmed. `AGENTS.md`,
+/// `CLAUDE.md` and `CLAUDE.local.md`; `AGENTS.override.md`, which Codex
+/// reads in a folder's place of its `AGENTS.md`; and `AGENTS.local.md`,
+/// the personal one of the DeepSeek harness (#644, #646).
 pub fn is_agent_file(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
-    matches!(name.as_str(), "agents.md" | "claude.md" | "claude.local.md")
+    matches!(
+        name.as_str(),
+        "agents.md" | "agents.override.md" | "agents.local.md" | "claude.md" | "claude.local.md"
+    )
 }
 
 /// Where a file comes in the conversion (#136), lowest first: the agent
@@ -325,29 +335,72 @@ fn is_markdown(path: &str) -> bool {
     p.ends_with(".md") || p.ends_with(".markdown")
 }
 
-/// Why a file stays where it is whatever `--exclude` says: only Claude
-/// Code's own configuration, which it reads as such (a skill, a command,
-/// an agent), not as memory. Everything else is judged by its content,
-/// by the agent, never by its name (#133).
+/// The folders of each agent harness's own configuration, which it reads
+/// as such (a skill, a command, an agent, a plugin), not as memory, with
+/// the reason [`kept_by_rule`] gives. Archived, the harness would lose
+/// them (#644; where each harness looks for them: #646):
+/// - Claude Code: `.claude/` (#350);
+/// - `.agents/`, which Codex, Kimi Code and OpenCode share: skills
+///   (`<name>/SKILL.md`) in all three, agents in Kimi Code;
+/// - Kimi Code: `.kimi-code/`, its skills and agents;
+/// - OpenCode: `.opencode/`, its agents, commands, skills and plugins,
+///   the older singular folders (`agent/`, `mode/`, `command/`, `plugin/`)
+///   included, which version 2 still reads.
 ///
-/// In a `.claude` folder at any depth, not only the worktree's (#350):
-/// Claude Code finds the skills of a nested one (`packages/web/.claude`,
-/// in a monorepo), and a package opened on its own has its `.claude` as
-/// the project's. The folder has to be named `.claude` itself
-/// (`my.claude/skills` is not one).
+/// What an instruction file holds (`.kimi-code/AGENTS.md`, `.claude/rules/`)
+/// is memory, and is converted.
+const HARNESS_CONFIG: [(&str, &[&str]); 4] = [
+    (
+        "Claude Code configuration",
+        &[
+            ".claude/skills/",
+            ".claude/commands/",
+            ".claude/agents/",
+            ".claude/output-styles/",
+            ".claude/plugins/",
+        ],
+    ),
+    (
+        "agent configuration in .agents (Codex, Kimi Code, OpenCode)",
+        &[".agents/skills/", ".agents/agents/"],
+    ),
+    (
+        "Kimi Code configuration",
+        &[".kimi-code/skills/", ".kimi-code/agents/"],
+    ),
+    (
+        "OpenCode configuration",
+        &[
+            ".opencode/agents/",
+            ".opencode/agent/",
+            ".opencode/mode/",
+            ".opencode/commands/",
+            ".opencode/command/",
+            ".opencode/skills/",
+            ".opencode/plugins/",
+            ".opencode/plugin/",
+        ],
+    ),
+];
+
+/// Why a file stays where it is whatever `--exclude` says: only an agent
+/// harness's own configuration ([`HARNESS_CONFIG`]). Everything else is
+/// judged by its content, by the agent, never by its name (#133).
+///
+/// In such a folder at any depth, not only the worktree's (#350): Claude
+/// Code finds the skills of a nested `.claude` (`packages/web/.claude`, in
+/// a monorepo), Codex and OpenCode look for `.agents/skills` in every
+/// folder from where they run up to the root, and a package opened on its
+/// own has its folders as the project's. The folder has to be named so
+/// itself (`my.claude/skills` is not one).
 fn kept_by_rule(path: &str) -> Option<&'static str> {
     let lower = path.to_lowercase();
-    const CLAUDE_CONFIG: [&str; 5] = [
-        ".claude/skills/",
-        ".claude/commands/",
-        ".claude/agents/",
-        ".claude/output-styles/",
-        ".claude/plugins/",
-    ];
-    CLAUDE_CONFIG
-        .iter()
-        .any(|c| lower.starts_with(c) || lower.contains(&format!("/{c}")))
-        .then_some("Claude Code configuration")
+    HARNESS_CONFIG.iter().find_map(|(why, folders)| {
+        folders
+            .iter()
+            .any(|c| lower.starts_with(c) || lower.contains(&format!("/{c}")))
+            .then_some(*why)
+    })
 }
 
 /// Lowercase hex SHA-256 of `bytes`.
