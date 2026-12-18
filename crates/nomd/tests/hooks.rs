@@ -2102,6 +2102,115 @@ fn a_message_says_when_the_start_never_came() {
     assert!(!prompt("fine", "hello").contains(missed));
 }
 
+/// #449: the conversation was compacted and nomd's SessionStart hook
+/// failed before it advanced the context epoch (here the database is busy
+/// past the hook's busy timeout: another connection holds the write lock
+/// the whole run). The compaction still opens a new context window: the
+/// next message says the start did not come and brings the `always` rules
+/// again, as after a start that never came (#257). A compaction whose start
+/// came opens one window, not two.
+#[test]
+fn a_compaction_whose_start_failed_still_opens_a_new_context_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    ok(d, &db, &["init", "--hooks"]);
+    ok(d, &db, &["rule", "add", "Answer in Portuguese", "--always"]);
+    ok(d, &db, &["brief", "--set", "A parser for config files."]);
+    let cwd = d.to_str().unwrap();
+    // The user's own ~/.claude settings stay out of the test.
+    let home = [("USERPROFILE", cwd), ("HOME", cwd)];
+    let run = |event: &str, extra: Value| -> Output {
+        let mut input = json!({"session_id": "s", "cwd": cwd});
+        for (k, v) in extra.as_object().unwrap() {
+            input[k] = v.clone();
+        }
+        nomd_env(d, &db, &["hook", event], &input.to_string(), None, &home)
+    };
+    let context_of = |out: &Output| -> String {
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8_lossy(&out.stdout);
+        if text.trim().is_empty() {
+            return String::new();
+        }
+        let v: Value = serde_json::from_str(&text).unwrap();
+        context(&v).to_owned()
+    };
+    let epoch = || {
+        let mut store = Store::open(&db, Actor::default()).unwrap();
+        store.attach_session("s").unwrap().unwrap();
+        store.context_epoch().unwrap()
+    };
+    // The compactions waiting for their window, marked next to the database.
+    let marks = || match std::fs::read_dir(d.join("compactions")) {
+        Ok(dir) => dir.count(),
+        Err(_) => 0,
+    };
+    let missed = "did not reach this conversation";
+    let rule = "Answer in Portuguese";
+
+    let start = context_of(&run("session-start", json!({"source": "startup"})));
+    assert!(start.contains(rule), "{start}");
+    let first = context_of(&run("prompt", json!({"prompt": "hello"})));
+    assert!(!first.contains(rule), "given by the start: {first}");
+    assert!(!first.contains(missed), "{first}");
+    // PreCompact prints plain text, the summary's instructions.
+    assert!(
+        run("pre-compact", json!({"trigger": "auto"}))
+            .status
+            .success()
+    );
+    assert_eq!(epoch(), 0);
+
+    // The compaction, with the database busy the whole time.
+    let lock = rusqlite::Connection::open(&db).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let failed = run("session-start", json!({"source": "compact"}));
+    lock.execute_batch("ROLLBACK").unwrap();
+    drop(lock);
+    assert!(!failed.status.success(), "the start failed");
+    let err = String::from_utf8_lossy(&failed.stderr);
+    assert!(err.contains("locked") || err.contains("busy"), "{err}");
+    assert_eq!(epoch(), 0);
+    assert_eq!(marks(), 1, "the compaction waits");
+
+    // The next message is in the compacted conversation: a new window.
+    let next = context_of(&run("prompt", json!({"prompt": "go on"})));
+    assert!(next.contains(missed), "{next}");
+    assert!(next.contains(rule), "{next}");
+    assert_eq!(epoch(), 1);
+    assert_eq!(marks(), 0);
+    let again = context_of(&run("prompt", json!({"prompt": "and now?"})));
+    assert!(!again.contains(missed) && !again.contains(rule), "{again}");
+    assert_eq!(epoch(), 1, "once");
+
+    // A compaction whose start came: one window more, not two.
+    let start = context_of(&run("session-start", json!({"source": "compact"})));
+    assert!(start.contains("A parser for config files."), "{start}");
+    assert_eq!(epoch(), 2);
+    assert_eq!(marks(), 0);
+    let after = context_of(&run("prompt", json!({"prompt": "next"})));
+    assert!(!after.contains(missed) && !after.contains(rule), "{after}");
+    assert_eq!(epoch(), 2);
+
+    // A resume of the conversation in the same window: what is new only.
+    let resumed = context_of(&run("session-start", json!({"source": "resume"})));
+    assert!(!resumed.contains("A parser for config files."), "{resumed}");
+    assert_eq!(epoch(), 2);
+    // One whose compaction never got its window (the mark left, made here
+    // by hand: "s" in hex): a new window, and its start comes whole.
+    std::fs::create_dir_all(d.join("compactions")).unwrap();
+    std::fs::write(d.join("compactions").join("73"), "").unwrap();
+    let resumed = context_of(&run("session-start", json!({"source": "resume"})));
+    assert!(resumed.contains("A parser for config files."), "{resumed}");
+    assert_eq!(epoch(), 3);
+    assert_eq!(marks(), 0);
+}
+
 /// A Jev on a local port that answers every request with 503, as a
 /// TypeSafe that is down does.
 fn jev_down() -> String {

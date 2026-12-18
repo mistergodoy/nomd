@@ -2,9 +2,13 @@
 //!
 //! - `session-start`: opens (or resumes) the session under Claude Code's
 //!   `session_id` and injects the start context; after a compaction the
-//!   deduplication starts over. A resume of a session that already started
+//!   deduplication starts over (a new context epoch). The compaction is
+//!   marked next to the database before the database is opened, and the
+//!   first hook of the session that reaches it takes the mark and advances
+//!   the epoch: this one, or the next if this one fails before (#449,
+//!   [`mark_compaction`]). A resume of a session that already started
 //!   keeps its conversation, so it gets only what is new
-//!   (`Store::context_resume`).
+//!   (`Store::context_resume`), unless a compaction's mark was left.
 //! - `prompt` (UserPromptSubmit): injects what the message points at. A
 //!   broken database blocks the message (exit 2) instead of letting the
 //!   agent work without its memory; input the hook cannot read does not
@@ -549,9 +553,18 @@ fn handle(event: Event, db: Option<PathBuf>, input: Input) -> Result<Option<Stri
     if matches!(event, Event::SubagentStart | Event::SubagentStop) && input.agent_id.is_none() {
         return Ok(None);
     }
+    let place = locate(&cwd, db, session, true)?;
+    // A compaction is marked before anything can fail on the database: if
+    // this hook goes no further, the next one opens the context window it
+    // did not (#449).
+    let compact = event == Event::SessionStart && input.source.as_deref() == Some("compact");
+    if compact {
+        mark_compaction(&place.db, session);
+    }
     // From here on, `cwd` is where git is read: the event's folder, or the
     // worktree whose database knows the session (#261).
-    let (path, mut store, cwd) = open(&cwd, db, session)?;
+    let (path, mut store, cwd) = open(place)?;
+    let caught_up = catch_up_compaction(&path, &mut store, session)?;
     // When the hook started, for the session's log (#499).
     let mark = store.call_mark()?;
     let transcript = input.transcript_path.as_deref();
@@ -604,15 +617,18 @@ fn handle(event: Event, db: Option<PathBuf>, input: Input) -> Result<Option<Stri
         match event {
             Event::SessionStart => {
                 // The session started before and its conversation was not
-                // compacted (a resume): the first start is still in it.
-                let compact = input.source.as_deref() == Some("compact");
-                let again = store.attach_session(session)?.is_some() && !compact;
+                // compacted (a resume): the first start is still in it. A
+                // compaction whose start failed, caught up just now, took it.
+                let again = store.attach_session(session)?.is_some() && !compact && !caught_up;
                 store.start_session(Some(session))?;
                 if let Some(s) = input.source.as_deref() {
                     name = format!("SessionStart {s}");
                 }
                 store.set_context_via(Some(name.clone()));
-                if compact {
+                // Its mark, taken above, already opened the new window;
+                // without one (it could not be made, or another hook of the
+                // session took it first), it opens here.
+                if compact && !caught_up {
                     store.reset_context()?;
                 }
                 commits = note(&mut store, None, true)?.0;
@@ -1049,10 +1065,9 @@ fn locate(cwd: &Path, db: Option<PathBuf>, session: &str, git: bool) -> Result<P
     }
 }
 
-/// The store of a hook of session `session` run in `cwd` ([`locate`]), and
-/// the folder its git readings come from.
-fn open(cwd: &Path, db: Option<PathBuf>, session: &str) -> Result<(PathBuf, Store, PathBuf)> {
-    let place = locate(cwd, db, session, true)?;
+/// The store of a hook at `place` ([`locate`]), and the folder its git
+/// readings come from.
+fn open(place: Place) -> Result<(PathBuf, Store, PathBuf)> {
     crate::guard_migration(&place.db, place.explicit)?;
     let (branch, worktree) = crate::location_of(&place.dir);
     let actor = Actor {
@@ -1064,6 +1079,76 @@ fn open(cwd: &Path, db: Option<PathBuf>, session: &str) -> Result<(PathBuf, Stor
     let store =
         Store::open(&place.db, actor).with_context(|| format!("opening {}", place.db.display()))?;
     Ok((place.db, store, place.dir))
+}
+
+/// Where compactions wait to open their context window (#449): next to
+/// the database, as `files/` and `backups/`.
+const COMPACTIONS_DIR: &str = "compactions";
+
+/// The mark of a compaction of Claude Code session `session` for the
+/// database at `db`: an empty file named by the session's id in hex, so
+/// that any id makes one file name and no two ids make the same.
+fn compaction_mark(db: &Path, session: &str) -> Option<PathBuf> {
+    let name: String = session.bytes().map(|b| format!("{b:02x}")).collect();
+    Some(db.parent()?.join(COMPACTIONS_DIR).join(name))
+}
+
+/// Marks a compaction of `session` (#449), outside the database, which
+/// holds the context epoch: the SessionStart hook after a compaction makes
+/// the mark before it opens the database, and whichever hook of the
+/// session reaches the database first takes it and advances the epoch
+/// ([`catch_up_compaction`]), that one or a later one if it fails before
+/// (the database busy past its timeout, an error opening it, the hook
+/// stopped at its time limit). A mark that cannot be made (said on
+/// stderr) leaves the SessionStart hook to advance the epoch itself, as
+/// before.
+fn mark_compaction(db: &Path, session: &str) {
+    let Some(mark) = compaction_mark(db, session) else {
+        return;
+    };
+    let made = mark
+        .parent()
+        .is_some_and(|dir| std::fs::create_dir_all(dir).is_ok())
+        && std::fs::write(&mark, b"").is_ok();
+    if !made {
+        eprintln!("nomd: could not mark the compaction in {}", mark.display());
+    }
+}
+
+/// Takes the mark of a compaction of `session` left for the database at
+/// `db` ([`mark_compaction`]) and advances the context epoch of its
+/// session: the conversation lost what was given. Whether it did. One stat
+/// when there is no mark, the common case. The mark goes before the epoch
+/// advances, so that two hooks never both advance it for one compaction,
+/// and comes back if the epoch does not advance. A mark that cannot be
+/// removed is left (said on stderr) without advancing the epoch: advancing
+/// it at every hook would empty the conversation's context at each one.
+fn catch_up_compaction(db: &Path, store: &mut Store, session: &str) -> Result<bool> {
+    let Some(mark) = compaction_mark(db, session).filter(|m| m.exists()) else {
+        return Ok(false);
+    };
+    if store.attach_session(session)?.is_none() {
+        // A session this database does not know starts with nothing given.
+        let _ = std::fs::remove_file(&mark);
+        return Ok(false);
+    }
+    match std::fs::remove_file(&mark) {
+        Ok(()) => {}
+        // Another hook of the session took it.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            eprintln!(
+                "nomd: could not take the compaction's mark {}: {e}",
+                mark.display()
+            );
+            return Ok(false);
+        }
+    }
+    if let Err(e) = store.reset_context() {
+        mark_compaction(db, session);
+        return Err(e.into());
+    }
+    Ok(true)
 }
 
 /// PreToolUse on shell commands (#202, [`SHELL_TOOLS`]): the rules whose
