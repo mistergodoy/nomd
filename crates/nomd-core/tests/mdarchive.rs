@@ -1835,6 +1835,15 @@ fn folder_link(target: &Path, link: &Path) {
     assert!(is_link(link), "{} is a link", link.display());
 }
 
+/// Takes away the link [`folder_link`] made, not what it points to: on
+/// Windows a junction goes as a folder, on Unix a link as a file.
+fn unlink_folder(link: &Path) {
+    #[cfg(windows)]
+    std::fs::remove_dir(link).unwrap();
+    #[cfg(not(windows))]
+    std::fs::remove_file(link).unwrap();
+}
+
 /// #421, from its review: a folder on the path of a file put back made a
 /// link (symbolic, or a junction) would take the copy where it points, out
 /// of the worktree. Refused, asked from another worktree or from the one
@@ -1885,7 +1894,7 @@ fn a_file_never_goes_back_through_a_folder_made_a_link() {
     assert_eq!(s.md_file(id("docs/notas.md")).unwrap().status, "pending");
 
     // Deeper: docs a folder, docs/sub a link.
-    std::fs::remove_dir(main.join("docs")).unwrap();
+    unlink_folder(&main.join("docs"));
     std::fs::create_dir(main.join("docs")).unwrap();
     folder_link(outside.path(), &main.join("docs").join("sub"));
     let err = s
@@ -1900,7 +1909,7 @@ fn a_file_never_goes_back_through_a_folder_made_a_link() {
     );
 
     // A file where a folder is.
-    std::fs::remove_dir(main.join("docs").join("sub")).unwrap();
+    unlink_folder(&main.join("docs").join("sub"));
     std::fs::write(main.join("docs").join("sub"), "a file\n").unwrap();
     let err = s
         .md_restore(&feat, &archive, id("docs/sub/fundo.md"), None)
@@ -1971,13 +1980,14 @@ fn when_git_cannot_tell_the_worktree_is_still_there_the_file_stays_archived() {
     assert!(!main.join("d.md").exists());
 }
 
-/// #421, from its review: gone is only what is certain. A worktree whose
+/// #421, from its reviews: gone is only what is certain. A worktree whose
 /// folder was removed by hand is one git would prune: with nothing at its
 /// path it is gone, and the file goes into the one asking; with a folder
 /// made again there, it cannot be told, and the file stays archived,
 /// written nowhere. One locked (`git worktree lock`: on a drive not
-/// mounted, say) is kept by git with no folder: it cannot be told either,
-/// until it is unlocked.
+/// mounted, say) is kept by git with no folder, and never said to be
+/// pruned: with nothing there, or a folder made again that is not its
+/// checkout, it cannot be told either, until it is unlocked.
 #[test]
 fn a_worktree_git_would_prune_or_keeps_locked_is_not_taken_for_gone() {
     let dir = tempfile::tempdir().unwrap();
@@ -2030,9 +2040,19 @@ fn a_worktree_git_would_prune_or_keeps_locked_is_not_taken_for_gone() {
     );
     assert!(main.join("a.md").is_file());
 
-    // Locked, and its folder not there.
+    // Locked, and a folder made again where it was, with no checkout: git
+    // says nothing of one locked, but its `.git` is not there.
     git(&main, &["worktree", "lock", "kept"]);
     std::fs::remove_dir_all(&kept).unwrap();
+    std::fs::create_dir(&kept).unwrap();
+    refused(
+        &mut s,
+        "k.md",
+        "keeps it (locked), and the folder at its path is not its checkout",
+    );
+    assert!(!kept.join("k.md").exists() && !main.join("k.md").exists());
+    // Locked, and its folder not there.
+    std::fs::remove_dir(&kept).unwrap();
     refused(&mut s, "k.md", "keeps it (locked)");
     assert!(!main.join("k.md").exists());
     git(&main, &["worktree", "unlock", "kept"]);
@@ -2041,12 +2061,67 @@ fn a_worktree_git_would_prune_or_keeps_locked_is_not_taken_for_gone() {
     assert!(main.join("k.md").is_file());
 }
 
+/// #421, from its review: a link left where the worktree a file came from
+/// was, even one to the worktree asking, is not that worktree: the folder
+/// it leads to is the one asking, but git's record says what is at its
+/// path, and one locked with a link there cannot be told. Gone once git
+/// keeps no record of it.
+#[test]
+fn a_link_where_the_worktree_was_is_not_the_one_asking() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("repo");
+    repo_with_rules(&main);
+    let feat = dir.path().join("feat");
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat",
+            feat.to_str().unwrap(),
+        ],
+    );
+    write(&feat, "f.md", "# F\n");
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let archive = main.join(".git").join("nomd").join("archive");
+    let found = mdarchive::scan(&s, &feat, &["CLAUDE.md".to_owned()]).unwrap();
+    let rows = mdarchive::archive(&mut s, &feat, &archive, &found).unwrap();
+    let f = rows[0].id;
+
+    git(&main, &["worktree", "lock", "feat"]);
+    std::fs::remove_dir_all(&feat).unwrap();
+    folder_link(&main, &feat);
+    let err = s
+        .md_restore(&main, &archive, f, None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("cannot tell whether")
+            && err.contains("a link (symbolic link or junction) or a file is where its folder was")
+            && err.contains("still archived"),
+        "{err}"
+    );
+    assert!(!main.join("f.md").exists());
+    assert_eq!(s.md_file(f).unwrap().status, "pending");
+
+    // No record of it: gone, and into the one asking.
+    git(&main, &["worktree", "unlock", "feat"]);
+    unlink_folder(&feat);
+    git(&main, &["worktree", "prune"]);
+    let said = s.md_restore(&main, &archive, f, None).unwrap();
+    assert!(said.ends_with("is gone)"), "{said}");
+    assert!(main.join("f.md").is_file());
+}
+
 /// #421, from its review: a put back stopped after its file was made and
 /// before its row changed leaves the archived copy at its path and the
 /// row pending. Asked again, that copy, a file of its own with the
 /// archived content, is taken as put back, and the answer says so;
-/// anything else there (half of it, say) is not overwritten, and a link,
-/// even to the same content, is no file of its own.
+/// anything else there (half of it, say) is not overwritten, and neither
+/// a link, even to the same content, nor a hard link to the copy in the
+/// archive is a file of its own.
 #[test]
 fn the_archived_copy_left_at_its_path_is_taken_as_put_back() {
     let dir = tempfile::tempdir().unwrap();
@@ -2084,6 +2159,21 @@ fn the_archived_copy_left_at_its_path_is_taken_as_put_back() {
         err.contains("half.md exists again; not overwritten"),
         "{err}"
     );
+    // A hard link to the copy in the archive: the same content, but every
+    // edit in the worktree would change the archive too.
+    std::fs::remove_file(root.join("half.md")).unwrap();
+    let copy = copy_of(&archive, "half.md", "# Half\n\n- One.\n");
+    std::fs::hard_link(&copy, root.join("half.md")).unwrap();
+    let err = s
+        .md_restore(root, &archive, id("half.md"), None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("half.md exists again; not overwritten"),
+        "{err}"
+    );
+    std::fs::remove_file(root.join("half.md")).unwrap();
+    write(root, "half.md", "# Half\n");
     assert_eq!(s.md_file(id("half.md")).unwrap().status, "pending");
     assert_eq!(
         std::fs::read_to_string(root.join("half.md")).unwrap(),
@@ -2140,4 +2230,35 @@ fn a_worktree_with_a_line_break_in_its_name_is_still_one() {
     assert!(said.ends_with("where it was archived from"), "{said}");
     assert!(feat.join("n.md").is_file());
     assert!(!main.join("n.md").exists());
+}
+
+/// #421, from its review: `git worktree list` is read as bytes, so on
+/// Linux a worktree whose root is not UTF-8 is still that root, byte for
+/// byte, and its common dir too. (Only where a name can be any bytes: not
+/// on Windows, nor on macOS, whose file systems refuse one.) The row of a
+/// file archived from it keeps the root as text, as every worktree path in
+/// the database: that limit is #421's note.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_worktree_whose_name_is_not_utf8_is_read_as_it_is() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("repo");
+    repo_with_rules(&main);
+    let feat = dir.path().join(std::ffi::OsStr::from_bytes(b"fe\xffat"));
+    let ok = Command::new("git")
+        .args(["worktree", "add", "-q", "-b", "feat"])
+        .arg(&feat)
+        .current_dir(&main)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+    let list = nomd_core::git::worktree_list(&main).unwrap();
+    assert!(list.iter().any(|w| w.path == feat), "{list:?}");
+    let common = nomd_core::git::common_dir(&feat).unwrap();
+    assert_eq!(
+        std::fs::canonicalize(common).unwrap(),
+        std::fs::canonicalize(main.join(".git")).unwrap()
+    );
 }

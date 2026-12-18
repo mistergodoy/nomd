@@ -11,6 +11,7 @@ pub mod db;
 pub mod draft;
 mod error;
 pub mod export;
+mod folder;
 pub mod git;
 pub mod images;
 pub mod import;

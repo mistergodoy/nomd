@@ -52,78 +52,401 @@ pub fn std_handles_not_inherited() {
 #[cfg(not(windows))]
 pub fn std_handles_not_inherited() {}
 
-/// Which file `file` is: the serial number of its volume and its index on
-/// it (`GetFileInformationByHandle`), the same by whatever name or link it
-/// is reached, and another for another file (#421). std gives them only in
-/// nightly (`windows_by_handle`). Off Windows, `Unsupported`.
-#[cfg(windows)]
-#[allow(unsafe_code)]
-pub fn file_id(file: &std::fs::File) -> std::io::Result<(u32, u64)> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-    };
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: the handle is the open file's, valid while `file` is
-    // borrowed, and stays std's; `info` is a plain struct owned here, of
-    // the type the call fills, and read only after it says it filled it.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
-    Ok((info.dwVolumeSerialNumber, index))
+/// What a file or folder is, read by a handle open on it (#421).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Info {
+    /// The serial number of its volume.
+    pub volume: u64,
+    /// Which one it is on the volume: the 128 bits of `FileIdInfo`, which
+    /// ReFS needs (its 64-bit index is not unique there), or the 64-bit
+    /// index where the file system gives no such id.
+    pub id: u128,
+    /// How many names (hard links) it has.
+    pub links: u32,
+    /// A folder (a junction too: a folder that is a link).
+    pub folder: bool,
+    /// A symbolic link or a junction: a reparse point whose tag is a name
+    /// surrogate, what std's `is_symlink` counts. Another reparse point (a
+    /// file kept by OneDrive, say) is what it holds.
+    pub link: bool,
 }
 
-/// Off Windows: the device and inode std gives (`MetadataExt`) are the
-/// same thing.
-#[cfg(not(windows))]
-pub fn file_id(_: &std::fs::File) -> std::io::Result<(u32, u64)> {
-    Err(std::io::ErrorKind::Unsupported.into())
-}
-
-/// Where `file` is now: the path Windows has for the open file
-/// (`GetFinalPathNameByHandleW`), with every link and junction on the way
-/// resolved, in the form `std::fs::canonicalize` gives (`\\?\C:\...`).
-/// Unlike `canonicalize` on its name, it is where the file that was opened
-/// went, even if a folder on its path changed since (#421). Off Windows,
+/// What `file`, open, is ([`Info`]): `GetFileInformationByHandle`, and
+/// `GetFileInformationByHandleEx` for the reparse tag and the 128-bit id.
+/// std gives the id only in nightly (`windows_by_handle`). Off Windows,
 /// `Unsupported`.
 #[cfg(windows)]
 #[allow(unsafe_code)]
-pub fn final_path(file: &std::fs::File) -> std::io::Result<std::path::PathBuf> {
-    use std::os::windows::ffi::OsStringExt;
+pub fn info(file: &std::fs::File) -> std::io::Result<Info> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_ATTRIBUTE_TAG_INFO, FILE_ID_INFO, FileAttributeTagInfo, FileIdInfo,
+        GetFileInformationByHandle, GetFileInformationByHandleEx,
     };
-    let mut buf = vec![0u16; 260];
-    loop {
-        let room = u32::try_from(buf.len()).unwrap_or(u32::MAX);
-        // SAFETY: the handle is the open file's, valid while `file` is
-        // borrowed, and stays std's; the call writes at most `room` units
-        // into `buf`, which has that many, and returns how many it wrote
-        // (without the closing NUL), or the room it needs, or 0.
-        let n = unsafe {
-            GetFinalPathNameByHandleW(
-                file.as_raw_handle(),
-                buf.as_mut_ptr(),
-                room,
-                FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
-            )
-        } as usize;
-        if n == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        if n < buf.len() {
-            buf.truncate(n);
-            return Ok(std::ffi::OsString::from_wide(&buf).into());
-        }
-        // Too small: `n` is the room needed, the closing NUL included.
-        buf.resize(n, 0);
+    let handle = file.as_raw_handle();
+    let mut basic = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is the open file's, valid while `file` is
+    // borrowed, and stays std's; `basic` is a plain struct owned here, of
+    // the type the call fills, and read only after it says it filled it.
+    if unsafe { GetFileInformationByHandle(handle, &mut basic) } == 0 {
+        return Err(std::io::Error::last_os_error());
     }
+    let link = basic.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 && {
+        let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
+        // SAFETY: as above; the class names the struct passed, and the
+        // size given is its own.
+        let read = unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FileAttributeTagInfo,
+                (&raw mut tag).cast(),
+                size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+            )
+        } != 0;
+        // A name surrogate (`IsReparseTagNameSurrogate`). A tag that
+        // cannot be read counts as a link: not followed, not gone into.
+        !read || tag.ReparseTag & 0x2000_0000 != 0
+    };
+    let mut ids = FILE_ID_INFO::default();
+    // SAFETY: as for the tag.
+    let long = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileIdInfo,
+            (&raw mut ids).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    } != 0;
+    let (volume, id) = if long {
+        (
+            ids.VolumeSerialNumber,
+            u128::from_le_bytes(ids.FileId.Identifier),
+        )
+    } else {
+        (
+            u64::from(basic.dwVolumeSerialNumber),
+            (u128::from(basic.nFileIndexHigh) << 32) | u128::from(basic.nFileIndexLow),
+        )
+    };
+    Ok(Info {
+        volume,
+        id,
+        links: basic.nNumberOfLinks,
+        folder: basic.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0,
+        link,
+    })
 }
 
-/// Off Windows: where an open file is comes another way (`/proc`).
+/// Off Windows: what std's `MetadataExt` gives.
 #[cfg(not(windows))]
-pub fn final_path(_: &std::fs::File) -> std::io::Result<std::path::PathBuf> {
+pub fn info(_: &std::fs::File) -> std::io::Result<Info> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// What [`open_at`] opens, or makes, in a folder (#421). Each opens the
+/// entry itself: a symbolic link or a junction there is opened as what it
+/// is ([`Info::link`]), never followed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum At {
+    /// What is there, to go into if it is a folder: to make entries in it
+    /// and open those below it. Not shared for deleting, so while it is
+    /// open nobody renames, moves or deletes it, and the way to what is
+    /// made in it stays as it is.
+    Folder,
+    /// A new folder, made and opened in one step; fails if anything is
+    /// there. Held as [`At::Folder`] is, and open for [`delete`].
+    NewFolder,
+    /// A new file, made and opened in one step, to read, write, rename
+    /// ([`rename_at`]) and [`delete`]; fails if anything is there. Shared
+    /// with nobody: while it is open no other process opens it to read it,
+    /// write in it, move it or delete it. Another name (a hard link) can
+    /// still be given to it (`CreateHardLinkW` asks for no access that
+    /// sharing stops): [`Info::links`] tells.
+    NewFile,
+    /// A file there, to read, shared only for reading: while it is open
+    /// nobody writes in it, moves it or deletes it.
+    File,
+    /// Whatever is there, only to tell what it is ([`info`]). Shared every
+    /// way, it stands in nobody's way.
+    Entry,
+}
+
+/// `name` in UTF-16, refused unless it is one plain name: not empty, not
+/// `.` or `..`, with no separator, no `:` (which names a stream of a
+/// file) and no NUL.
+#[cfg(windows)]
+fn one_name(name: &std::ffi::OsStr) -> std::io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = name.encode_wide().collect();
+    let odd = |c: &u16| [0, u16::from(b'\\'), u16::from(b'/'), u16::from(b':')].contains(c);
+    if wide.is_empty() || name == "." || name == ".." || wide.iter().any(odd) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not one plain name",
+        ));
+    }
+    Ok(wide)
+}
+
+/// Opens, or makes, `name` in the folder `dir` as `at` says, by
+/// `NtCreateFile` relative to the folder's handle, as `openat` does on
+/// Unix: what is looked up is that one name in that folder, wherever the
+/// folder is now, never a path from the root that another process could
+/// change on the way (#421). Case is compared as `CreateFileW` does
+/// (`OBJ_CASE_INSENSITIVE`, which a folder made case sensitive overrides).
+/// Off Windows, `Unsupported`.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub fn open_at(
+    dir: &std::fs::File,
+    name: &std::ffi::OsStr,
+    at: At,
+) -> std::io::Result<std::fs::File> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
+        FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+        NtCreateFile,
+    };
+    use windows_sys::Win32::Foundation::{
+        OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, UNICODE_STRING,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+        SYNCHRONIZE,
+    };
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+    let wide = one_name(name)?;
+    let bytes = u16::try_from(wide.len() * 2)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "name too long"))?;
+    let folder = FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    let not_deleting = FILE_SHARE_READ | FILE_SHARE_WRITE;
+    let own = FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT;
+    let (access, share, disposition, options) = match at {
+        At::Folder => (
+            folder,
+            not_deleting,
+            FILE_OPEN,
+            own | FILE_OPEN_FOR_BACKUP_INTENT,
+        ),
+        At::NewFolder => (
+            folder | DELETE,
+            not_deleting,
+            FILE_CREATE,
+            own | FILE_OPEN_FOR_BACKUP_INTENT | FILE_DIRECTORY_FILE,
+        ),
+        At::NewFile => (
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE,
+            0,
+            FILE_CREATE,
+            own | FILE_NON_DIRECTORY_FILE,
+        ),
+        At::File => (
+            FILE_GENERIC_READ,
+            FILE_SHARE_READ,
+            FILE_OPEN,
+            own | FILE_NON_DIRECTORY_FILE,
+        ),
+        At::Entry => (
+            FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_OPEN,
+            own | FILE_OPEN_FOR_BACKUP_INTENT,
+        ),
+    };
+    let object = UNICODE_STRING {
+        Length: bytes,
+        MaximumLength: bytes,
+        Buffer: wide.as_ptr().cast_mut(),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: dir.as_raw_handle(),
+        ObjectName: &object,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        SecurityDescriptor: std::ptr::null(),
+        SecurityQualityOfService: std::ptr::null(),
+    };
+    let mut handle = std::ptr::null_mut();
+    let mut status = IO_STATUS_BLOCK::default();
+    // SAFETY: every pointer is to a value owned here that outlives the
+    // call: `object` (whose buffer, `wide`, has the `bytes` it says, and
+    // is only read), `attributes` (whose root is the folder's handle,
+    // valid while `dir` is borrowed, and stays std's), `status` and
+    // `handle`, which the call fills; no allocation size and no extended
+    // attributes (null, 0).
+    let code = unsafe {
+        NtCreateFile(
+            &mut handle,
+            access,
+            &attributes,
+            &mut status,
+            std::ptr::null(),
+            FILE_ATTRIBUTE_NORMAL,
+            share,
+            disposition,
+            options,
+            std::ptr::null(),
+            0,
+        )
+    };
+    if code < 0 {
+        // SAFETY: only maps a status code to an error code.
+        let error = unsafe { RtlNtStatusToDosError(code) };
+        return Err(std::io::Error::from_raw_os_error(error as i32));
+    }
+    // SAFETY: a handle the call just opened, owned by nothing else: the
+    // `File` closes it.
+    Ok(unsafe { std::fs::File::from_raw_handle(handle) })
+}
+
+/// Off Windows: `openat` (`rustix`), in nomd-core.
+#[cfg(not(windows))]
+pub fn open_at(_: &std::fs::File, _: &std::ffi::OsStr, _: At) -> std::io::Result<std::fs::File> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// Gives `file`, open for deleting ([`At::NewFile`]), the name `name` in
+/// the folder `dir`, if nothing has it (`AlreadyExists` otherwise):
+/// `NtSetInformationFile` with `FileRenameInformation`, not replacing,
+/// relative to the folder's handle (`SetFileInformationByHandle` refuses a
+/// root folder). By the file's handle: the one renamed is that file,
+/// wherever it is (#421). Off Windows, `Unsupported`.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub fn rename_at(
+    file: &std::fs::File,
+    dir: &std::fs::File,
+    name: &std::ffi::OsStr,
+) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_RENAME_INFORMATION, FileRenameInformation, NtSetInformationFile,
+    };
+    use windows_sys::Win32::Foundation::RtlNtStatusToDosError;
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+    let wide = one_name(name)?;
+    let bytes = wide.len() * 2;
+    let head = std::mem::offset_of!(FILE_RENAME_INFORMATION, FileName);
+    // The name follows the header: u64s, for the header's alignment (it
+    // holds a handle).
+    let size = head + bytes;
+    let mut buf = vec![0u64; size.div_ceil(8)];
+    let info = buf.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
+    let too_long = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "name too long");
+    let length = u32::try_from(bytes).map_err(|_| too_long())?;
+    let size = u32::try_from(size).map_err(|_| too_long())?;
+    // SAFETY: `buf` is zeroed (`ReplaceIfExists` false), aligned for the
+    // header and at least `size` bytes long, room for the header and the
+    // name after it; the writes stay inside it. The root is the folder's
+    // handle, valid while `dir` is borrowed.
+    unsafe {
+        (*info).RootDirectory = dir.as_raw_handle();
+        (*info).FileNameLength = length;
+        std::ptr::copy_nonoverlapping(
+            wide.as_ptr(),
+            (&raw mut (*info).FileName).cast::<u16>(),
+            wide.len(),
+        );
+    }
+    let mut status = IO_STATUS_BLOCK::default();
+    // SAFETY: the handle is the open file's, valid while `file` is
+    // borrowed; the class names the struct in `buf`, of the size given,
+    // which outlives the call, as `status`, which the call fills.
+    let code = unsafe {
+        NtSetInformationFile(
+            file.as_raw_handle(),
+            &mut status,
+            info.cast(),
+            size,
+            FileRenameInformation,
+        )
+    };
+    if code < 0 {
+        // SAFETY: only maps a status code to an error code.
+        let error = unsafe { RtlNtStatusToDosError(code) };
+        return Err(std::io::Error::from_raw_os_error(error as i32));
+    }
+    Ok(())
+}
+
+/// Off Windows: `renameat2` with `RENAME_NOREPLACE` (`rustix`), in
+/// nomd-core.
+#[cfg(not(windows))]
+pub fn rename_at(_: &std::fs::File, _: &std::fs::File, _: &std::ffi::OsStr) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// Deletes `file`, open for deleting ([`At::NewFile`], [`At::NewFolder`]),
+/// by its handle: that file, wherever it is, never what another process
+/// put at its name (#421). Its name goes at once where the file system
+/// can (POSIX semantics), or else when the last handle to it closes. A
+/// folder only when empty (`DirectoryNotEmpty`). Off Windows,
+/// `Unsupported`.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub fn delete(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{
+        ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO,
+        FILE_DISPOSITION_INFO_EX, FileDispositionInfo, FileDispositionInfoEx,
+        SetFileInformationByHandle,
+    };
+    let handle = file.as_raw_handle();
+    let posix = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+    };
+    // SAFETY: the handle is the open file's, valid while `file` is
+    // borrowed; the class names the struct passed, of the size given,
+    // owned here.
+    let done = unsafe {
+        SetFileInformationByHandle(
+            handle,
+            FileDispositionInfoEx,
+            (&raw const posix).cast(),
+            size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+        )
+    };
+    if done != 0 {
+        return Ok(());
+    }
+    let e = std::io::Error::last_os_error();
+    let older = [
+        ERROR_INVALID_PARAMETER,
+        ERROR_INVALID_FUNCTION,
+        ERROR_NOT_SUPPORTED,
+    ];
+    if !e
+        .raw_os_error()
+        .is_some_and(|c| older.iter().any(|o| *o as i32 == c))
+    {
+        return Err(e);
+    }
+    // A file system, or a Windows, without POSIX semantics.
+    let old = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: as above.
+    let done = unsafe {
+        SetFileInformationByHandle(
+            handle,
+            FileDispositionInfo,
+            (&raw const old).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    if done == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Off Windows: `unlinkat` (`rustix`), in nomd-core.
+#[cfg(not(windows))]
+pub fn delete(_: &std::fs::File) -> std::io::Result<()> {
     Err(std::io::ErrorKind::Unsupported.into())
 }

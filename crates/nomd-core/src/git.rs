@@ -49,11 +49,45 @@ fn run(dir: &Path, args: &[&str]) -> Option<String> {
 
 /// Untrimmed stdout: porcelain formats start lines with a space.
 fn run_raw(dir: &Path, args: &[&str]) -> Option<String> {
+    run_bytes(dir, args).map(|out| String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Stdout as git wrote it, byte for byte: on Unix a path is any bytes,
+/// and read as text one that is not UTF-8 would come back another (#421).
+fn run_bytes(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let out = git().args(args).current_dir(dir).output().ok()?;
     if !out.status.success() {
         return None;
     }
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    Some(out.stdout)
+}
+
+/// A path git wrote, as bytes: on Unix those bytes, whatever they are; on
+/// Windows git writes UTF-8.
+pub(crate) fn path_from_bytes(bytes: Vec<u8>) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        PathBuf::from(std::ffi::OsString::from_vec(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
+
+/// The repository's git common dir, absolute, as git gives it read in
+/// `dir`, byte for byte (#421); `None` when git does not answer.
+pub fn common_dir(dir: &Path) -> Option<PathBuf> {
+    let mut out = run_bytes(
+        dir,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    // Only the line break git ends it with: a name may end in a space.
+    if out.last() == Some(&b'\n') {
+        out.pop();
+    }
+    (!out.is_empty()).then(|| path_from_bytes(out))
 }
 
 /// `None` when `dir` is not inside a git worktree or git is not installed.
@@ -443,15 +477,15 @@ pub fn worktrees(dir: &Path) -> Vec<(String, Option<String>)> {
         .unwrap_or_default()
         .into_iter()
         .filter(|w| !w.prunable)
-        .map(|w| (w.path, w.branch))
+        .map(|w| (w.path.to_string_lossy().into_owned(), w.branch))
         .collect()
 }
 
 /// A worktree as `git worktree list` gives it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Worktree {
-    /// Its root, as git wrote it.
-    pub path: String,
+    /// Its root, as git wrote it, byte for byte.
+    pub path: PathBuf,
     /// The branch it is on; `None`: detached, or bare.
     pub branch: Option<String>,
     /// `prunable`: git's record of it points to a `.git` that is not there
@@ -467,20 +501,21 @@ pub struct Worktree {
 /// or older than 2.36 (no `-z`). For a caller that must not read a failure
 /// as "no worktree" (#421); in a repository the list has the main worktree
 /// at least. Read with `-z`: a root with a line break in its name is one
-/// root, not two lines.
+/// root, not two lines. Read as bytes: on Unix a root whose name is not
+/// UTF-8 is that root, not another.
 pub fn worktree_list(dir: &Path) -> Option<Vec<Worktree>> {
-    let out = run_raw(dir, &["worktree", "list", "--porcelain", "-z"])?;
+    let out = run_bytes(dir, &["worktree", "list", "--porcelain", "-z"])?;
     Some(parse_worktree_list(&out))
 }
 
 /// `git worktree list --porcelain -z` as [`Worktree`]s: fields end with a
 /// NUL, and a worktree with one more.
-fn parse_worktree_list(out: &str) -> Vec<Worktree> {
+fn parse_worktree_list(out: &[u8]) -> Vec<Worktree> {
     let mut list: Vec<Worktree> = Vec::new();
-    for field in out.split('\0') {
-        if let Some(path) = field.strip_prefix("worktree ") {
+    for field in out.split(|b| *b == 0) {
+        if let Some(path) = field.strip_prefix(b"worktree ") {
             list.push(Worktree {
-                path: path.to_owned(),
+                path: path_from_bytes(path.to_vec()),
                 branch: None,
                 prunable: false,
                 locked: false,
@@ -490,11 +525,11 @@ fn parse_worktree_list(out: &str) -> Vec<Worktree> {
         let Some(last) = list.last_mut() else {
             continue;
         };
-        if let Some(b) = field.strip_prefix("branch refs/heads/") {
-            last.branch = Some(b.to_owned());
-        } else if field == "prunable" || field.starts_with("prunable ") {
+        if let Some(b) = field.strip_prefix(b"branch refs/heads/") {
+            last.branch = Some(String::from_utf8_lossy(b).into_owned());
+        } else if field == b"prunable" || field.starts_with(b"prunable ") {
             last.prunable = true;
-        } else if field == "locked" || field.starts_with("locked ") {
+        } else if field == b"locked" || field.starts_with(b"locked ") {
             last.locked = true;
         }
     }
@@ -917,9 +952,9 @@ mod tests {
                    worktree /r/w1\0HEAD 1808\0branch refs/heads/w1\0\
                    prunable gitdir file points to non-existent location\0\0\
                    worktree /r/w2\0HEAD 1808\0branch refs/heads/w2\0locked a\nb\0\0";
-        let list = parse_worktree_list(out);
+        let list = parse_worktree_list(out.as_bytes());
         let w = |path: &str, branch: Option<&str>, prunable: bool, locked: bool| Worktree {
-            path: path.to_owned(),
+            path: path.into(),
             branch: branch.map(str::to_owned),
             prunable,
             locked,
@@ -933,6 +968,6 @@ mod tests {
                 w("/r/w2", Some("w2"), false, true),
             ]
         );
-        assert!(parse_worktree_list("").is_empty());
+        assert!(parse_worktree_list(b"").is_empty());
     }
 }

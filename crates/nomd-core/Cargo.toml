@@ -18,10 +18,16 @@ sha2 = "0.11"
 thiserror.workspace = true
 unicode-normalization = "0.1.26"
 
-# Which file an open file is, and where it went (#421): std has no stable
-# way on Windows.
+# A put back of a .md goes into the worktree relative to a folder held open
+# (#421): on Windows by handle (`NtCreateFile` and the calls by handle, in
+# nomd-win, which std does not have), on Unix by `openat` and its kin
+# (rustix, already in the lock through tempfile, so nomd-core keeps
+# forbidding `unsafe`).
 [target.'cfg(windows)'.dependencies]
 nomd-win.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }
 
 [dev-dependencies]
 # `trace`: a unit test writes from another connection between two statements (#417).

@@ -740,8 +740,9 @@ enum MdCommand {
     /// v28), with nothing saying where from. Refused, the file still
     /// archived, when whether it is gone cannot be told: git failing, a
     /// worktree git would prune with a folder made again where it was
-    /// (`git worktree prune` settles it), a locked one whose folder is not
-    /// there.
+    /// (`git worktree prune` settles it), a folder at its path that is not
+    /// its checkout, a locked one whose folder is not there, a link where
+    /// it was.
     Restore {
         id: i64,
         /// Why it goes back. The note of what it became, if it was
