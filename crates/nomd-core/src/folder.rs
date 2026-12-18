@@ -11,20 +11,23 @@
 //!
 //! What holding gives is not the same on both:
 //!
-//! - **Windows**: a folder held ([`Folder::sub`], [`Folder::make`]) is not
-//!   shared for deleting, so while it is open nobody renames, moves or
-//!   deletes it; a file made ([`Folder::create`]) is shared with nobody, so
-//!   no other process opens it to read it, write in it or move it. Another
-//!   name (a hard link) can still be given to it, which its link count
-//!   ([`Meta::links`]) tells. A folder is made and opened in one step, and
-//!   what was made is removed by its handle ([`Folder::remove`]): that one,
-//!   never what is at its name.
+//! - **Windows**: a folder held ([`Folder::open`], [`Folder::sub`],
+//!   [`Folder::make`]) is not shared for deleting, so while it is open
+//!   nobody renames, moves or deletes it, nor a folder above it (Windows
+//!   does not rename a folder with something open below it); a file made
+//!   ([`Folder::create`]) is shared with nobody, so no other process opens
+//!   it to read it, write in it or move it. Another name (a hard link) can
+//!   still be given to it, which its link count ([`Meta::links`]) tells. A
+//!   folder is made and opened in one step, and what was made is removed
+//!   by its handle ([`Folder::remove`]): that one, never what is at its
+//!   name.
 //! - **Unix**: nothing keeps another process from moving a folder held, or
 //!   from linking or moving a file made. What is held is which one it is
 //!   ([`Id`]), and that is checked by name from the folder above
-//!   ([`Folder::look`]). A folder made is made under a fresh name and given
-//!   its own by a rename that replaces nothing ([`Folder::make`]), so the
-//!   one opened is the one made. Removing goes by the name in the folder
+//!   ([`Folder::look`]), or for the first one by its path ([`Meta::at`]). A
+//!   folder made is made under a fresh name and given its own by a rename
+//!   that replaces nothing ([`Folder::make`]), so the one opened is the one
+//!   made. Removing goes by the name in the folder
 //!   held, once what is there is checked to be the one made: a swap in
 //!   between, by a process that knows the name, is a window no Unix call
 //!   closes (`unlinkat` has no "only if it is this one").
@@ -120,11 +123,19 @@ impl Meta {
     pub(crate) fn of(file: &File) -> io::Result<Meta> {
         sys::meta(file)
     }
+
+    /// Of what is at `path` itself: a link there is not followed, the
+    /// folders above it are. `None` when nothing is there (nor a way to it).
+    pub(crate) fn at(path: &Path) -> io::Result<Option<Meta>> {
+        sys::at(path)
+    }
 }
 
 impl Folder {
-    /// The folder at `path`, links on the way followed: the worktree's own
-    /// folder, which is where it is, whatever leads there.
+    /// The folder at `path`, held: a link there (symbolic, or a junction)
+    /// is not followed (`NotADirectory`, or on Unix the system's error for
+    /// a link), the folders above it are, as the worktree's path, given by
+    /// git or the caller, leads there.
     pub(crate) fn open(path: &Path) -> io::Result<Folder> {
         let folder = Folder(sys::open(path)?);
         if folder.meta()?.kind != Kind::Folder {
@@ -258,8 +269,17 @@ mod sys {
         Ok(meta_of(&rustix::fs::fstat(file)?))
     }
 
+    pub(super) fn at(path: &Path) -> io::Result<Option<Meta>> {
+        match rustix::fs::lstat(path) {
+            Ok(st) => Ok(Some(meta_of(&st))),
+            Err(Errno::NOENT | Errno::NOTDIR) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Never through a link there (`O_NOFOLLOW`), as [`sub`].
     pub(super) fn open(path: &Path) -> io::Result<File> {
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         Ok(rustix::fs::open(path, flags, Mode::empty())?.into())
     }
 
@@ -357,7 +377,7 @@ mod sys {
         Ok((now.kind == Kind::File && now.id == seen.id).then_some(file))
     }
 
-    pub(super) fn rename(dir: &File, from: &OsStr, _: &File, to: &OsStr) -> io::Result<()> {
+    pub(super) fn rename(dir: &File, from: &OsStr, file: &File, to: &OsStr) -> io::Result<()> {
         #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
         {
             use rustix::fs::RenameFlags;
@@ -368,8 +388,14 @@ mod sys {
             }
         }
         // A second name, which fails if taken, then the first one goes.
+        // If it cannot, the second goes again (once checked to be the
+        // file), so the file is not left under its own name too, where
+        // taking it back (by the first) would leave it empty.
         rustix::fs::linkat(dir, from, dir, to, AtFlags::empty())?;
-        rustix::fs::unlinkat(dir, from, AtFlags::empty())?;
+        if let Err(e) = rustix::fs::unlinkat(dir, from, AtFlags::empty()) {
+            let _ = remove(dir, to, file);
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -409,6 +435,7 @@ mod sys {
     const FILE_SHARE_WRITE: u32 = 0x2;
     const FILE_SHARE_DELETE: u32 = 0x4;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
     fn meta_of(i: nomd_win::Info) -> Meta {
         let kind = if i.link {
@@ -438,12 +465,35 @@ mod sys {
         Ok(meta_of(nomd_win::info(file)?))
     }
 
-    /// Held as [`At::Folder`] holds one: not shared for deleting.
+    /// Shared every way, as [`At::Entry`]: it stands in nobody's way.
+    pub(super) fn at(path: &Path) -> io::Result<Option<Meta>> {
+        let entry = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path);
+        match entry {
+            Ok(entry) => Ok(Some(meta(&entry)?)),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Held as [`At::Folder`] holds one: not shared for deleting, and the
+    /// entry itself, a junction or a symbolic link there not followed
+    /// ([`super::Folder::open`] refuses one).
     pub(super) fn open(path: &Path) -> io::Result<File> {
         std::fs::OpenOptions::new()
             .access_mode(FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)
     }
 

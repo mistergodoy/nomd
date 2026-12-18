@@ -71,21 +71,31 @@
 //! agent converting in one, whose `md_done` with `keep` runs there, would
 //! have no way left to put the file back where the user wants it.
 //!
-//! **Putting a file back** (#421): it goes in by the worktree's folders
-//! held open one by one (module `folder`: `openat` on Unix, handles on
-//! Windows), each opened by its name in the one above and never followed
-//! if it is a link (symbolic, or a junction); a missing one is made, and
-//! opened as it is made. The file is made under a fresh name in the last
-//! one, written, and given its own by a rename that replaces nothing:
-//! never over a file or a link, so two put backs that reach one path, from
-//! two worktrees or two processes, do not write over each other, and the
-//! file is there whole or not at all. Before a byte goes in, after the
-//! last, and once it has its name, it is checked to be where it was made:
-//! every folder at its name in the one above, the same one (by identity),
-//! and no other name (a hard link) given to the file. Otherwise it is
-//! emptied and taken back, by what it is (Windows: its handle; Unix: its
-//! name in the folder held, once checked to be it), and the put back is
-//! refused; a folder made goes the same way, only while empty.
+//! **Putting a file back** (#421): the worktree's own folder is held open
+//! from the moment it is taken for the one the file goes into: the one it
+//! was archived from is opened (a link there not followed) before git's
+//! record of it is read, and what is checked of it, its `.git` leading to
+//! that record and back, is read by the folder held, which the record's
+//! path must lead to, and which must still be at its path once all is
+//! read. That folder, never its path opened again, is what the file goes
+//! into. It goes in by the worktree's folders held open one by one (module
+//! `folder`: `openat` on Unix, handles on Windows), each opened by its
+//! name in the one above and never followed if it is a link (symbolic, or
+//! a junction); a missing one is made, and opened as it is made. The file
+//! is made under a fresh name in the last one, written, and given its own
+//! by a rename that replaces nothing: never over a file or a link, so two
+//! put backs that reach one path, from two worktrees or two processes, do
+//! not write over each other, and the file is there whole or not at all.
+//! Before a byte goes in, after the last, and once it has its name, it is
+//! checked to be where it was made: the worktree's path still leading to
+//! the folder held (a file at its root too), every folder below at its
+//! name in the one above, the same one (by identity), and no other name (a
+//! hard link) given to the file. Otherwise it is emptied and taken back,
+//! by what it is (Windows: its handle; Unix: its name in the folder held,
+//! once checked to be it), and the put back is refused; a folder made goes
+//! the same way, only while empty. A worktree whose own folder is a link
+//! (its path as git or the caller gives it, which git gives resolved) is
+//! refused, as a link where a folder of the path is.
 //!
 //! What that guards against is another process of the same user (an
 //! agent, an editor, a script) changing the worktree while a file goes
@@ -95,12 +105,15 @@
 //! is no secret from such a process, which can read it while it is
 //! written (on Unix; Windows shares the file with nobody) or keep it by a
 //! hard link made once the last check passed, when the file is in its
-//! place like any other of the worktree. On Unix nothing stops a folder
-//! held from moving: one moved out of the worktree while the copy is
-//! written carries it there until the next check takes it back (emptied,
-//! by the folder held, wherever it went), and a move between the checks
-//! of two folders of the way, or a swap between the check of what is at a
-//! name and its `unlinkat`, is a window no Unix call closes. Where the
+//! place like any other of the worktree. On Windows a folder held, the
+//! worktree's own included, is not shared for deleting, and neither it nor
+//! a folder above it can be renamed or moved while it is held. On Unix
+//! nothing stops a folder held from moving, the worktree's own or one
+//! above it: one moved out of the worktree while the copy is written
+//! carries it there until the next check takes it back (emptied, by the
+//! folder held, wherever it went), and a move between the checks of two
+//! folders of the way, or a swap between the check of what is at a name
+//! and its `unlinkat`, is a window no Unix call closes. Where the
 //! system has no rename that replaces nothing (a Unix other than Linux
 //! and macOS, or a file system without one), a folder is made under its
 //! own name and opened by it, and one put there in between would be taken
@@ -767,33 +780,109 @@ fn archive_one(
 /// most likely where it went. `Err`, saying why, when whether it is gone
 /// cannot be told ([`Origin::Unknown`]): the file stays archived rather
 /// than go into the wrong checkout.
-fn home(root: &Path, f: &MdFile) -> std::result::Result<(PathBuf, String), String> {
-    let Some(from) = f.worktree.as_deref().map(Path::new) else {
-        return Ok((root.to_path_buf(), String::new()));
+///
+/// The folder it goes into comes held ([`Root`]), never as a path to open
+/// again: the worktree it was archived from is held before anything is
+/// checked of it, and what [`origin`] checks is read by the folder held,
+/// which is the one [`write_back`] writes in. Along with it, what is said
+/// of where it went; `Err` says why it cannot go back.
+fn home(root: &Path, f: &MdFile) -> std::result::Result<(Root, String), String> {
+    let asking = |said: String| match Root::open(root) {
+        Ok(held) => Ok((held, said)),
+        Err(e) => Err(format!(
+            "cannot put {} back{said} ({})",
+            f.path,
+            unheld(root, &e)
+        )),
     };
-    // A link where it was, even one to `root`, is not it: git's record
-    // says what it is.
-    if from == root || (matches!(Entry::at(from), Entry::Folder) && same_dir(from, root)) {
-        return Ok((root.to_path_buf(), String::new()));
+    let Some(from) = f.worktree.as_deref().map(Path::new) else {
+        return asking(String::new());
+    };
+    if from == root {
+        return asking(String::new());
     }
-    match origin(root, from) {
-        Origin::Here => {
+    let entry = match Entry::at(from) {
+        // The one asking, written another way. A link where it was, even
+        // one to `root`, is not it: git's record says what it is.
+        Entry::Folder(held) if Id::of_path(root).is_ok_and(|id| id == held.id) => {
+            return Ok((held, String::new()));
+        }
+        entry => entry,
+    };
+    meanwhile("held");
+    match (origin(root, from, &entry), entry) {
+        (Origin::Here, Entry::Folder(held)) => {
             let said = format!(" in {}, where it was archived from", from.display());
-            Ok((from.to_path_buf(), said))
+            Ok((held, said))
         }
-        Origin::Gone => {
-            let said = format!(
-                " in {} ({}, where it was archived from, is gone)",
-                root.display(),
-                from.display()
-            );
-            Ok((root.to_path_buf(), said))
-        }
-        Origin::Unknown(why) => Err(format!(
+        (Origin::Gone, _) => asking(format!(
+            " in {} ({}, where it was archived from, is gone)",
+            root.display(),
+            from.display()
+        )),
+        (Origin::Unknown(why), _) => Err(format!(
             "cannot tell whether {}, where it was archived from, is still a worktree of \
              this repository ({why})",
             from.display()
         )),
+        // Here is only for a folder held ([`listed`], [`outside_git`]).
+        (Origin::Here, _) => Err(format!(
+            "cannot tell whether {}, where it was archived from, is still a worktree of \
+             this repository (its folder is not held)",
+            from.display()
+        )),
+    }
+}
+
+/// The folder of the worktree a file goes back into, held open from the
+/// moment it is taken for that one ([`home`]) to the end of the put back
+/// (#421): what is checked of it is read by the folder held, and what is
+/// written goes into it, never by its path again, which another process
+/// could make lead elsewhere meanwhile. Its path stays, for what is said
+/// and to check that it still leads to it ([`Root::in_place`]).
+struct Root {
+    dir: Folder,
+    /// Which folder it is.
+    id: Id,
+    /// Its path, as git or the caller gives it.
+    at: PathBuf,
+}
+
+impl Root {
+    /// The folder at `at`, held; a link there (symbolic, or a junction) is
+    /// not followed ([`Folder::open`]).
+    fn open(at: &Path) -> std::io::Result<Root> {
+        let dir = Folder::open(at)?;
+        let id = dir.meta()?.id;
+        Ok(Root {
+            dir,
+            id,
+            at: at.to_path_buf(),
+        })
+    }
+
+    /// Whether its path still leads to it: the folder there, not a link,
+    /// is the one held ([`Id`]). On Windows nobody moves it while it is
+    /// held; on Unix it can be moved, a folder above it too, or a link put
+    /// where it was, and what is written in it would then be elsewhere.
+    fn in_place(&self) -> bool {
+        matches!(Meta::at(&self.at), Ok(Some(m)) if m.kind == Kind::Folder && m.id == self.id)
+    }
+}
+
+/// Why the folder at `at` cannot be held ([`Root::open`] failed with
+/// `e`), for what is said.
+fn unheld(at: &Path, e: &std::io::Error) -> String {
+    match Meta::at(at) {
+        Ok(Some(m)) if m.kind == Kind::Link => format!(
+            "the worktree's folder at {} is a link (symbolic link or junction)",
+            at.display()
+        ),
+        Ok(Some(m)) if m.kind != Kind::Folder => {
+            format!("the worktree at {} is not a folder", at.display())
+        }
+        Ok(None) => format!("the worktree's folder at {} is not there", at.display()),
+        _ => format!("the worktree cannot be read ({e})"),
     }
 }
 
@@ -811,9 +900,9 @@ enum Origin {
 
 /// What is at the path of the worktree a file was archived from, read
 /// without following a link ([`origin`]).
-#[derive(Debug)]
 enum Entry {
-    Folder,
+    /// A folder, held from here on ([`Root`]).
+    Folder(Root),
     /// A symbolic link or a junction (left where the folder was), or a
     /// file.
     NoFolder,
@@ -822,12 +911,29 @@ enum Entry {
     Unreadable(std::io::Error),
 }
 
+impl std::fmt::Debug for Entry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Entry::Folder(held) => write!(f, "Folder({})", held.at.display()),
+            Entry::NoFolder => f.write_str("NoFolder"),
+            Entry::Missing => f.write_str("Missing"),
+            Entry::Unreadable(e) => write!(f, "Unreadable({e})"),
+        }
+    }
+}
+
 impl Entry {
+    /// The folder at `dir` held, or what is there instead.
     fn at(dir: &Path) -> Entry {
-        match dir.symlink_metadata() {
-            // `is_dir` is false for a link, to a folder or not.
-            Ok(m) if m.is_dir() => Entry::Folder,
-            Ok(_) => Entry::NoFolder,
+        let e = match Root::open(dir) {
+            Ok(held) => return Entry::Folder(held),
+            Err(e) => e,
+        };
+        match Meta::at(dir) {
+            Ok(None) => Entry::Missing,
+            Ok(Some(m)) if m.kind != Kind::Folder => Entry::NoFolder,
+            // A folder that cannot be opened (closed to this user).
+            Ok(Some(_)) => Entry::Unreadable(e),
             Err(e) if is_missing(&e) => Entry::Missing,
             Err(e) => Entry::Unreadable(e),
         }
@@ -852,21 +958,28 @@ fn is_missing(e: &std::io::Error) -> bool {
 }
 
 /// What `dir`, the worktree a file was archived from, is now (#421), as
-/// the repository of `root`, the one asking, says it. In git, the record
-/// `git worktree list` read in `root` has of it is what counts, with what
-/// is at its path, which must be its checkout ([`checked_out`]): the same
-/// toplevel and git common dir read in `dir` are not enough, since a
-/// `.git` file pointing at the repository gives them to any folder. When
+/// the repository of `root`, the one asking, says it, `entry` being what
+/// is at its path ([`Entry::at`]). In git, the record `git worktree list`
+/// read in `root` has of it is what counts, with what is at its path,
+/// which must be its checkout ([`checked_out`]): the same toplevel and git
+/// common dir read in `dir` are not enough, since a `.git` file pointing
+/// at the repository gives them to any folder. A folder there is read by
+/// the folder held, which the record's path must lead to, and which must
+/// still be at its path once all is read: else it cannot be told. When
 /// git is on disk and does not answer (a `.git` entry in `root`, in `dir`
 /// or in a folder above either), it cannot be told: git failing is not
 /// being outside git, where any folder would do.
-fn origin(root: &Path, dir: &Path) -> Origin {
-    let entry = Entry::at(dir);
-    match (git::worktree_list(root), git::common_dir(root)) {
+fn origin(root: &Path, dir: &Path, entry: &Entry) -> Origin {
+    let origin = match (git::worktree_list(root), git::common_dir(root)) {
         (Some(list), Some(common)) => {
-            let found = list.iter().position(|w| same_dir(&w.path, dir));
-            let checkout =
-                matches!(entry, Entry::Folder) && checked_out(dir, &common, found == Some(0));
+            let found = list.iter().position(|w| match entry {
+                Entry::Folder(held) => Id::of_path(&w.path).is_ok_and(|id| id == held.id),
+                _ => same_dir(&w.path, dir),
+            });
+            let checkout = match entry {
+                Entry::Folder(held) => checked_out(held, &common, found == Some(0)),
+                _ => false,
+            };
             listed(found.map(|i| &list[i]), entry, checkout)
         }
         (None, None) if !git_on_disk(root) && !git_on_disk(dir) => outside_git(entry),
@@ -875,6 +988,13 @@ fn origin(root: &Path, dir: &Path) -> Origin {
             root.display()
         )),
         _ => Origin::Unknown(format!("`git worktree list` failed in {}", root.display())),
+    };
+    match entry {
+        Entry::Folder(held) if !held.in_place() => Origin::Unknown(
+            "its folder was moved, or something else put at its path, while it was looked at"
+                .into(),
+        ),
+        _ => origin,
     }
 }
 
@@ -889,7 +1009,7 @@ fn origin(root: &Path, dir: &Path) -> Origin {
 /// a folder made again where it was, a record kept with a folder there
 /// that is not its checkout (git never says one locked is to prune) or
 /// with nothing there (locked), a link or a file where the folder was.
-fn listed(w: Option<&git::Worktree>, entry: Entry, checkout: bool) -> Origin {
+fn listed(w: Option<&git::Worktree>, entry: &Entry, checkout: bool) -> Origin {
     let Some(w) = w else {
         return match entry {
             Entry::Unreadable(_) => entry.unknown(),
@@ -898,14 +1018,14 @@ fn listed(w: Option<&git::Worktree>, entry: Entry, checkout: bool) -> Origin {
     };
     let locked = if w.locked { " (locked)" } else { "" };
     match entry {
-        Entry::Folder if !w.prunable && checkout => Origin::Here,
+        Entry::Folder(_) if !w.prunable && checkout => Origin::Here,
         Entry::Missing if w.prunable => Origin::Gone,
-        Entry::Folder if w.prunable => Origin::Unknown(
+        Entry::Folder(_) if w.prunable => Origin::Unknown(
             "git would prune it (its `.git` is gone) and a folder is there again: \
              `git worktree prune` drops it"
                 .into(),
         ),
-        Entry::Folder => Origin::Unknown(format!(
+        Entry::Folder(_) => Origin::Unknown(format!(
             "`git worktree list` keeps it{locked}, and the folder at its path is not its \
              checkout: its `.git` does not lead to git's record of it"
         )),
@@ -918,15 +1038,15 @@ fn listed(w: Option<&git::Worktree>, entry: Entry, checkout: bool) -> Origin {
 
 /// [`origin`] outside git: a folder there is enough, and nothing there is
 /// gone.
-fn outside_git(entry: Entry) -> Origin {
+fn outside_git(entry: &Entry) -> Origin {
     match entry {
-        Entry::Folder => Origin::Here,
+        Entry::Folder(_) => Origin::Here,
         Entry::Missing => Origin::Gone,
         Entry::NoFolder | Entry::Unreadable(_) => entry.unknown(),
     }
 }
 
-/// Whether the folder `dir` is the checkout of a worktree of the
+/// Whether the folder `dir`, held, is the checkout of a worktree of the
 /// repository whose git common dir is `common` (#421), `main` when its
 /// record is the main worktree's: what git reads in it leads to the
 /// repository's record of it, and back. The main one: its `.git` is that
@@ -936,18 +1056,46 @@ fn outside_git(entry: Entry) -> Origin {
 /// worktree locked (it never says one is to prune), and for one not
 /// locked only that something is at `<dir>/.git`: a folder made again
 /// where one was, with no checkout, would pass for it.
-fn checked_out(dir: &Path, common: &Path, main: bool) -> bool {
-    let dotgit = dir.join(".git");
-    let Ok(m) = dotgit.symlink_metadata() else {
-        return false;
+///
+/// The `.git` is read in the folder held, by its name there. A symbolic
+/// link (or a junction) as `.git`, which git follows, is followed too, by
+/// the folder's path ([`origin`] checks, once all is read, that the path
+/// still leads to the folder held).
+fn checked_out(dir: &Root, common: &Path, main: bool) -> bool {
+    let name = std::ffi::OsStr::new(".git");
+    let (id, text) = match dir.dir.look(name) {
+        Ok(Some(m)) if m.kind == Kind::Folder => {
+            return main && Id::of_path(common).is_ok_and(|c| c == m.id);
+        }
+        Ok(Some(m)) if m.kind == Kind::File => {
+            let Ok(Some(mut file)) = dir.dir.read(name) else {
+                return false;
+            };
+            let Ok(seen) = Meta::of(&file) else {
+                return false;
+            };
+            let mut text = Vec::new();
+            if std::io::Read::read_to_end(&mut file, &mut text).is_err() {
+                return false;
+            }
+            (seen.id, text)
+        }
+        Ok(Some(m)) if m.kind == Kind::Link => {
+            let dotgit = dir.at.join(name);
+            let (Ok(followed), Ok(id)) = (std::fs::metadata(&dotgit), Id::of_path(&dotgit)) else {
+                return false;
+            };
+            if followed.is_dir() {
+                return main && Id::of_path(common).is_ok_and(|c| c == id);
+            }
+            let Ok(text) = std::fs::read(&dotgit) else {
+                return false;
+            };
+            (id, text)
+        }
+        _ => return false,
     };
-    if m.is_dir() {
-        return main && same_dir(&dotgit, common);
-    }
-    if !m.is_file() {
-        return false;
-    }
-    let Some(record) = pointed(&dotgit, "gitdir: ") else {
+    let Some(record) = pointed(text, "gitdir: ", &dir.at) else {
         return false;
     };
     if main {
@@ -958,20 +1106,22 @@ fn checked_out(dir: &Path, common: &Path, main: bool) -> bool {
             && w.parent().is_some_and(|c| same_dir(c, common))
     });
     in_repository
-        && pointed(&record.join("gitdir"), "").is_some_and(|back| same_dir(&back, &dotgit))
+        && std::fs::read(record.join("gitdir"))
+            .ok()
+            .and_then(|back| pointed(back, "", &record))
+            .is_some_and(|back| Id::of_path(&back).is_ok_and(|b| b == id))
 }
 
-/// The path written after `prefix` in the file `file`, as git reads it:
-/// the whole file but the line breaks it ends with (a path may have one
-/// inside), taken from the file's folder when relative (as git writes
-/// them with `worktree.useRelativePaths`).
-fn pointed(file: &Path, prefix: &str) -> Option<PathBuf> {
-    let mut text = std::fs::read(file).ok()?;
+/// The path written after `prefix` in `text`, the content of a file in
+/// the folder `base`, as git reads it: the whole file but the line breaks
+/// it ends with (a path may have one inside), taken from `base` when
+/// relative (as git writes them with `worktree.useRelativePaths`).
+fn pointed(mut text: Vec<u8>, prefix: &str, base: &Path) -> Option<PathBuf> {
     while text.last().is_some_and(|b| matches!(b, b'\n' | b'\r')) {
         text.pop();
     }
     let path = git::path_from_bytes(text.strip_prefix(prefix.as_bytes())?.to_vec());
-    Some(file.parent()?.join(path))
+    Some(base.join(path))
 }
 
 /// Whether `dir` is in a git worktree as the disk shows it, without git:
@@ -1073,7 +1223,7 @@ enum Back {
 /// it, and is taken back by it.
 struct Way {
     /// The worktree's folder.
-    root: Folder,
+    root: Root,
     /// The folders of the path, outermost first.
     steps: Vec<Step>,
 }
@@ -1093,7 +1243,7 @@ struct Step {
 impl Way {
     /// The folder the file goes in.
     fn last(&self) -> &Folder {
-        self.steps.last().map_or(&self.root, |s| &s.dir)
+        self.steps.last().map_or(&self.root.dir, |s| &s.dir)
     }
 
     /// One folder further: `name`, at `at` (for what is said), the folder
@@ -1146,13 +1296,18 @@ impl Way {
         Ok(())
     }
 
-    /// Whether every folder on the way is still at its name in the one
-    /// above, the same one ([`Id`]), a folder and not a link: checked name
-    /// by name from the worktree's folder down. On Windows none of them
-    /// can have moved, held as they are ([`folder`]); on Unix one can, and
-    /// a file made in it would be where it went.
+    /// Whether every folder on the way is still in its place: the
+    /// worktree's folder at its path ([`Root::in_place`]), then each at its
+    /// name in the one above, the same one ([`Id`]), a folder and not a
+    /// link, checked name by name from the worktree's folder down. On
+    /// Windows none of them can have moved, held as they are ([`folder`]);
+    /// on Unix one can, the worktree's folder or one above it too, and a
+    /// file made in it would be where it went.
     fn in_place(&self) -> bool {
-        let mut up = &self.root;
+        if !self.root.in_place() {
+            return false;
+        }
+        let mut up = &self.root.dir;
         for s in &self.steps {
             match up.look(&s.name) {
                 Ok(Some(m)) if m.kind == Kind::Folder && m.id == s.id => {}
@@ -1174,7 +1329,7 @@ impl Way {
             if !s.made {
                 continue;
             }
-            let up = steps.last().map_or(&root, |u| &u.dir);
+            let up = steps.last().map_or(&root.dir, |u| &u.dir);
             // Deleted by someone else (no name left): nothing to say.
             let deleted = s.dir.meta().is_ok_and(|m| m.links == 0);
             match up.unmake(&s.name, s.dir) {
@@ -1221,6 +1376,13 @@ impl Written {
     /// file itself, and no other name (a hard link) given to it. `Err`
     /// says what changed.
     fn alone(&self) -> std::result::Result<(), String> {
+        if !self.way.root.in_place() {
+            return Err(format!(
+                "the worktree's folder at {} was moved, or something else put at its path, \
+                 while it was put back",
+                self.way.root.at.display()
+            ));
+        }
         if !self.way.in_place() {
             return Err("a folder on its way changed while it was put back".into());
         }
@@ -1321,12 +1483,13 @@ fn meanwhile(step: &str) {
 fn meanwhile(_: &str) {}
 
 /// Writes the archived copy at `copy`, of SHA-256 `sha256`, back as `rel`
-/// in the worktree at `into` (#421, #415), by the way to it held open
-/// folder by folder ([`Way`], [`folder`]): each folder is opened by its
-/// name in the one above, never followed if it is a link (symbolic, or a
-/// junction), which would take the copy where it points, out of the
-/// worktree or into another one; one missing is made, and opened as it is
-/// made. The file is made under a fresh name in the last folder, and gets
+/// in the worktree whose folder is `into`, held since it was taken for
+/// that one ([`home`]) (#421, #415), by the way to it held open folder by
+/// folder ([`Way`], [`folder`]): each folder is opened by its name in the
+/// one above, never followed if it is a link (symbolic, or a junction),
+/// which would take the copy where it points, out of the worktree or into
+/// another one; one missing is made, and opened as it is made. The file is
+/// made under a fresh name in the last folder, and gets
 /// its own by a rename that replaces nothing: so two put backs going to
 /// one path, from two worktrees or two processes, never write over each
 /// other, nor over what someone put there meanwhile, and the file is
@@ -1334,8 +1497,9 @@ fn meanwhile(_: &str) {}
 ///
 /// Before a byte goes in, after the last one, and once the file has its
 /// name, it is checked to be where it was made and as it was made
-/// ([`Written::alone`]): a folder on its way moved or made a link, the
-/// file moved, or another name (a hard link) given to it, and it is
+/// ([`Written::alone`]): the worktree's folder no longer at its path (a
+/// file at its root included), a folder on its way moved or made a link,
+/// the file moved, or another name (a hard link) given to it, and it is
 /// emptied and taken back ([`Written::undo`]), and the put back refused;
 /// on Windows no other process can do any of that while the folders and
 /// the file are held. What is at its path already, if it is its archived
@@ -1343,7 +1507,7 @@ fn meanwhile(_: &str) {}
 /// On any failure, what was made is taken back, and what of it stays is
 /// said.
 fn write_back(
-    into: &Path,
+    into: Root,
     rel: &str,
     copy: &Path,
     sha256: &str,
@@ -1360,13 +1524,11 @@ fn write_back(
     };
     // The copy first: missing, nothing in the worktree changes.
     let mut from = std::fs::File::open(copy).map_err(|e| NotBack::Cannot(e.to_string()))?;
-    let root = Folder::open(into)
-        .map_err(|e| NotBack::Cannot(format!("the worktree cannot be read ({e})")))?;
+    let mut at = into.at.clone();
     let mut way = Way {
-        root,
+        root: into,
         steps: Vec::new(),
     };
-    let mut at = into.to_path_buf();
     for (i, n) in folders.iter().enumerate() {
         at.push(n);
         if let Err(why) = way.step(n, &at) {
@@ -2150,9 +2312,11 @@ impl Store {
             return Err(already());
         }
         // Before the transaction: git runs here, not with the database
-        // taken. The worktree of a row never changes.
+        // taken. The worktree of a row never changes. Its folder comes
+        // held: what is written goes into the one checked.
         let (into, said) = home(root, &f)
             .map_err(|why| Error::invalid(format!("md #{id}: {why}; still archived")))?;
+        meanwhile("home");
         // Immediate: a busy database fails here, before the file is back,
         // and two put backs take turns from here on.
         let tx = rusqlite::Transaction::new_unchecked(
@@ -2183,7 +2347,7 @@ impl Store {
             return Err(already());
         }
         let copy = archive_root.join(&f.archive_path);
-        let written = match write_back(&into, &f.path, &copy, &f.sha256) {
+        let written = match write_back(into, &f.path, &copy, &f.sha256) {
             Ok(Back::Written(w)) => Some(w),
             Ok(Back::Found) => None,
             Err(NotBack::There) => {
@@ -2478,10 +2642,8 @@ mod tests {
         );
     }
 
-    /// A link at `link` to the folder `target`: a symbolic link (on
-    /// Windows, where the tests above cannot move a folder held, a
-    /// junction would be made with `mklink /J`).
-    #[cfg(unix)]
+    /// A link at `link` to the folder `target`: a symbolic link, or on
+    /// Windows a junction, which needs no privilege (`mklink /J`).
     fn folder_link(target: &Path, link: &Path) {
         #[cfg(unix)]
         std::os::unix::fs::symlink(target, link).unwrap();
@@ -2511,6 +2673,11 @@ mod tests {
         std::fs::remove_dir(link).unwrap();
         #[cfg(not(windows))]
         std::fs::remove_file(link).unwrap();
+    }
+
+    /// The folder at `dir`, held, as [`home`] gives it.
+    fn held(dir: &Path) -> Root {
+        Root::open(dir).unwrap()
     }
 
     fn empty(dir: &Path) -> bool {
@@ -2688,6 +2855,272 @@ mod tests {
         assert_eq!(names, ["notas.md"], "no file left under a fresh name");
     }
 
+    /// `path` with `-kept` after its name: where [`aside`] keeps it.
+    fn kept(path: &Path) -> PathBuf {
+        let mut name = path.file_name().unwrap().to_os_string();
+        name.push("-kept");
+        path.with_file_name(name)
+    }
+
+    /// The folder at `path` moved aside ([`kept`]), and a link to `to` put
+    /// where it was.
+    #[cfg(unix)]
+    fn aside(path: &Path, to: &Path) {
+        std::fs::rename(path, kept(path)).unwrap();
+        folder_link(to, path);
+    }
+
+    /// The folder [`aside`] moved back in its place.
+    #[cfg(unix)]
+    fn back(path: &Path) {
+        unlink(path);
+        std::fs::rename(kept(path), path).unwrap();
+    }
+
+    /// The files under `dir`, at any depth, but `.git`; links not followed.
+    fn files_under(dir: &Path) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        for e in dir.read_dir().unwrap() {
+            let e = e.unwrap();
+            if e.file_name() == ".git" {
+                continue;
+            }
+            if e.file_type().unwrap().is_dir() {
+                files.extend(files_under(&e.path()));
+            } else {
+                files.push(e.path());
+            }
+        }
+        files
+    }
+
+    /// #421, from its 4th review: the worktree's folder a file goes into is
+    /// held from the moment it is taken for that worktree ([`home`]), read
+    /// by the folder held while git's record of it is checked, and written
+    /// in, never opened by its path again; before the copy goes in, after
+    /// the last byte, and once the file has its name, its path must still
+    /// lead to it, for a file at its root too. On Unix, where it can move:
+    /// moved away, or made a link to another tree, or a folder above it
+    /// made one, at any of those steps, and the put back is refused, what
+    /// was made is taken back from the folder held, wherever it went,
+    /// nothing is written in the other tree, and the row stays as it was;
+    /// between being held and being checked, whether it is still the
+    /// worktree cannot be told. The same for the worktree asking, when the
+    /// file goes there. On Windows, held, neither it nor a folder above it
+    /// moves. Left alone, the files go back.
+    #[test]
+    fn the_worktree_moved_or_made_a_link_while_a_file_goes_back_leaves_nothing_out_of_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("repo");
+        std::fs::create_dir(&main).unwrap();
+        git(&main, &["init", "-q", "-b", "main"]);
+        git(
+            &main,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "start",
+            ],
+        );
+        let trees = dir.path().join("trees");
+        let feat = trees.join("feat");
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat",
+                feat.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(feat.join("notes.md"), "# Notes\n").unwrap();
+        std::fs::create_dir(feat.join("docs")).unwrap();
+        std::fs::write(feat.join("docs").join("notas.md"), "# Notas\n").unwrap();
+        std::fs::write(main.join("top.md"), "# Top\n").unwrap();
+        let mut s = Store::open_in_memory(Actor::default()).unwrap();
+        // Out of the worktrees, which move here.
+        let archive_dir = dir.path().join("archive");
+        let mut rows = Vec::new();
+        for w in [&feat, &main] {
+            let found = scan(&s, w, &[]).unwrap();
+            rows.extend(archive(&mut s, w, &archive_dir, &found).unwrap());
+        }
+        let id = |p: &str| rows.iter().find(|r| r.path == p).unwrap().id;
+        let (notes, notas, top) = (id("notes.md"), id("docs/notas.md"), id("top.md"));
+        // Other trees, with the same folders, where a link would lead.
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(other.join("docs")).unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(elsewhere.join("feat").join("docs")).unwrap();
+
+        #[cfg(unix)]
+        {
+            let refused = |s: &mut Store, row: i64, why: &str, done: &str| {
+                let err = s
+                    .md_restore(&main, &archive_dir, row, None)
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    err.contains(why) && err.contains(done) && err.contains("still archived"),
+                    "{err}"
+                );
+                assert_eq!(s.md_file(row).unwrap().status, "pending");
+                assert!(files_under(&other).is_empty() && files_under(&elsewhere).is_empty());
+            };
+            let moved = format!(
+                "the worktree's folder at {} was moved, or something else put at its path, while \
+                 it was put back",
+                feat.display()
+            );
+
+            // Made a link to another tree once taken for the worktree,
+            // before anything is made in it: the file is made in the folder
+            // held, now aside, and taken back from there.
+            let (f, o) = (feat.clone(), other.clone());
+            at_step("home", move || aside(&f, &o));
+            refused(
+                &mut s,
+                notes,
+                &moved,
+                "nothing was written in the file made for it, which is taken back",
+            );
+            assert!(files_under(&kept(&feat)).is_empty());
+            back(&feat);
+
+            // A folder above it made a link to a tree with the same names.
+            let (t, e) = (trees.clone(), elsewhere.clone());
+            at_step("home", move || aside(&t, &e));
+            refused(
+                &mut s,
+                notas,
+                &moved,
+                "nothing was written in the file made for it, which is taken back",
+            );
+            assert!(files_under(&kept(&trees)).is_empty());
+            back(&trees);
+
+            // Made a link once held, before git's record of it is read:
+            // what is read is the folder held, no longer at its path.
+            let (f, o) = (feat.clone(), other.clone());
+            at_step("held", move || aside(&f, &o));
+            refused(
+                &mut s,
+                notes,
+                "cannot tell whether",
+                "its folder was moved, or something else put at its path, while it was \
+                 looked at",
+            );
+            assert!(files_under(&kept(&feat)).is_empty());
+            assert!(files_under(&main).is_empty());
+            back(&feat);
+
+            // Moved away while the copy is written, a file at its root:
+            // emptied, and taken back from where it went.
+            let gone = dir.path().join("gone");
+            let (f, g) = (feat.clone(), gone.clone());
+            at_step("written", move || std::fs::rename(&f, &g).unwrap());
+            refused(
+                &mut s,
+                notes,
+                &moved,
+                "the file made for it is emptied and taken back",
+            );
+            assert!(files_under(&gone).is_empty());
+            std::fs::rename(&gone, &feat).unwrap();
+
+            // Moved away once the file has its name.
+            let (f, g) = (feat.clone(), gone.clone());
+            at_step("named", move || std::fs::rename(&f, &g).unwrap());
+            refused(
+                &mut s,
+                notas,
+                &moved,
+                "the file made for it is emptied and taken back",
+            );
+            assert!(files_under(&gone).is_empty());
+            std::fs::rename(&gone, &feat).unwrap();
+
+            // The worktree asking, where its own file goes, made a link.
+            let (m, o) = (main.clone(), other.clone());
+            at_step("home", move || aside(&m, &o));
+            refused(
+                &mut s,
+                top,
+                &format!("the worktree's folder at {} was moved", main.display()),
+                "nothing was written in the file made for it, which is taken back",
+            );
+            assert!(files_under(&kept(&main)).is_empty());
+            back(&main);
+        }
+
+        // Left alone, they go back. On Windows, held: neither the worktree's
+        // folder nor one above it moves, from the moment it is taken for
+        // the worktree on.
+        #[cfg(windows)]
+        let unmoved = |dirs: &[&PathBuf]| {
+            let dirs: Vec<PathBuf> = dirs.iter().map(|d| d.to_path_buf()).collect();
+            move || {
+                for d in &dirs {
+                    assert!(
+                        std::fs::rename(d, kept(d)).is_err(),
+                        "{} moved",
+                        d.display()
+                    );
+                }
+            }
+        };
+        #[cfg(windows)]
+        for step in ["held", "home", "walked", "made", "written", "named"] {
+            at_step(step, unmoved(&[&feat, &trees]));
+        }
+        assert_eq!(
+            s.md_restore(&main, &archive_dir, notes, None).unwrap(),
+            format!("notes.md in {}, where it was archived from", feat.display())
+        );
+        #[cfg(windows)]
+        for step in ["home", "named"] {
+            at_step(step, unmoved(&[&main]));
+        }
+        assert_eq!(
+            s.md_restore(&main, &archive_dir, top, None).unwrap(),
+            "top.md"
+        );
+        assert_eq!(
+            s.md_restore(&main, &archive_dir, notas, None).unwrap(),
+            format!(
+                "docs/notas.md in {}, where it was archived from",
+                feat.display()
+            )
+        );
+        assert!(MEANWHILE.with(|m| m.borrow().is_empty()));
+        assert_eq!(
+            std::fs::read_to_string(feat.join("notes.md")).unwrap(),
+            "# Notes\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(feat.join("docs").join("notas.md")).unwrap(),
+            "# Notas\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(main.join("top.md")).unwrap(),
+            "# Top\n"
+        );
+        assert_eq!(
+            files_under(&feat).len(),
+            2,
+            "no file left under a fresh name"
+        );
+        assert!(files_under(&other).is_empty() && files_under(&elsewhere).is_empty());
+    }
+
     /// #421, from its reviews: a put back taken back takes only what it
     /// made, by what it is, not by its name: the file (emptied first) and
     /// the folders made for it, a folder only while empty. On Unix, where
@@ -2706,7 +3139,7 @@ mod tests {
         let copy = dir.path().join("copy.md");
         std::fs::write(&copy, "# Notas\n").unwrap();
         let sha = sha256_hex(b"# Notas\n");
-        let put = || match write_back(&into, "a/b/n.md", &copy, &sha) {
+        let put = || match write_back(held(&into), "a/b/n.md", &copy, &sha) {
             Ok(Back::Written(w)) => w,
             Err(NotBack::Cannot(why)) => panic!("not written: {why}"),
             _ => panic!("not written"),
@@ -2772,12 +3205,12 @@ mod tests {
         std::fs::create_dir_all(into.join("a").join("b")).unwrap();
         std::fs::write(&file, "# Notas\n").unwrap();
         assert!(matches!(
-            write_back(&into, "a/b/n.md", &copy, &sha),
+            write_back(held(&into), "a/b/n.md", &copy, &sha),
             Ok(Back::Found)
         ));
         std::fs::write(&file, "# Notas, half").unwrap();
         assert!(matches!(
-            write_back(&into, "a/b/n.md", &copy, &sha),
+            write_back(held(&into), "a/b/n.md", &copy, &sha),
             Err(NotBack::There)
         ));
         // A hard link to the copy in the archive: every edit would change
@@ -2785,7 +3218,7 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
         std::fs::hard_link(&copy, &file).unwrap();
         assert!(matches!(
-            write_back(&into, "a/b/n.md", &copy, &sha),
+            write_back(held(&into), "a/b/n.md", &copy, &sha),
             Err(NotBack::There)
         ));
         assert_eq!(std::fs::read_to_string(&copy).unwrap(), "# Notas\n");
@@ -2801,6 +3234,8 @@ mod tests {
     /// was: it cannot be told, and the file stays archived.
     #[test]
     fn a_worktree_is_gone_only_when_that_is_certain() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = || Entry::Folder(held(dir.path()));
         let w = |prunable: bool, locked: bool| git::Worktree {
             path: "/r/feat".into(),
             branch: None,
@@ -2809,42 +3244,39 @@ mod tests {
         };
         let closed = || Entry::Unreadable(std::io::ErrorKind::PermissionDenied.into());
         assert_eq!(
-            listed(Some(&w(false, false)), Entry::Folder, true),
+            listed(Some(&w(false, false)), &folder(), true),
             Origin::Here
         );
+        assert_eq!(listed(Some(&w(false, true)), &folder(), true), Origin::Here);
+        assert_eq!(listed(None, &folder(), false), Origin::Gone);
+        assert_eq!(listed(None, &Entry::Missing, false), Origin::Gone);
+        assert_eq!(listed(None, &Entry::NoFolder, false), Origin::Gone);
         assert_eq!(
-            listed(Some(&w(false, true)), Entry::Folder, true),
-            Origin::Here
-        );
-        assert_eq!(listed(None, Entry::Folder, false), Origin::Gone);
-        assert_eq!(listed(None, Entry::Missing, false), Origin::Gone);
-        assert_eq!(listed(None, Entry::NoFolder, false), Origin::Gone);
-        assert_eq!(
-            listed(Some(&w(true, false)), Entry::Missing, false),
+            listed(Some(&w(true, false)), &Entry::Missing, false),
             Origin::Gone
         );
         for (record, entry, why) in [
             (Some(w(false, false)), closed(), "its folder cannot be read"),
             (None, closed(), "its folder cannot be read"),
-            (Some(w(true, false)), Entry::Folder, "git would prune it"),
+            (Some(w(true, false)), folder(), "git would prune it"),
             (Some(w(false, true)), Entry::Missing, "keeps it (locked)"),
             (
                 Some(w(false, true)),
-                Entry::Folder,
+                folder(),
                 "keeps it (locked), and the folder",
             ),
-            (Some(w(false, false)), Entry::Folder, "is not its checkout"),
+            (Some(w(false, false)), folder(), "is not its checkout"),
             (Some(w(false, false)), Entry::NoFolder, "a link"),
         ] {
-            match listed(record.as_ref(), entry, false) {
+            match listed(record.as_ref(), &entry, false) {
                 Origin::Unknown(said) => assert!(said.contains(why), "{said}"),
                 other => panic!("{record:?}: {other:?}"),
             }
         }
-        assert_eq!(outside_git(Entry::Folder), Origin::Here);
-        assert_eq!(outside_git(Entry::Missing), Origin::Gone);
-        assert!(matches!(outside_git(closed()), Origin::Unknown(_)));
-        assert!(matches!(outside_git(Entry::NoFolder), Origin::Unknown(_)));
+        assert_eq!(outside_git(&folder()), Origin::Here);
+        assert_eq!(outside_git(&Entry::Missing), Origin::Gone);
+        assert!(matches!(outside_git(&closed()), Origin::Unknown(_)));
+        assert!(matches!(outside_git(&Entry::NoFolder), Origin::Unknown(_)));
     }
 
     /// #421, from its review: a folder is a worktree's checkout only when
@@ -2886,11 +3318,11 @@ mod tests {
             ],
         );
         let common = git::common_dir(&main).unwrap();
-        assert!(checked_out(&main, &common, true));
-        assert!(checked_out(&feat, &common, false));
+        assert!(checked_out(&held(&main), &common, true));
+        assert!(checked_out(&held(&feat), &common, false));
         // Each record its own: the main one is no linked worktree's.
-        assert!(!checked_out(&main, &common, false));
-        assert!(!checked_out(&feat, &common, true));
+        assert!(!checked_out(&held(&main), &common, false));
+        assert!(!checked_out(&held(&feat), &common, true));
 
         // A `.git` pointing at the repository.
         let other = dir.path().join("other");
@@ -2900,14 +3332,39 @@ mod tests {
             format!("gitdir: {}\n", main.join(".git").display()),
         )
         .unwrap();
-        assert!(!checked_out(&other, &common, false));
+        assert!(!checked_out(&held(&other), &common, false));
         // A copy of feat's `.git`: its record points back at feat.
         std::fs::copy(feat.join(".git"), other.join(".git")).unwrap();
-        assert!(!checked_out(&other, &common, false));
+        assert!(!checked_out(&held(&other), &common, false));
+
+        // A `.git` that is a link, which git follows (#421, from its 4th
+        // review): to the repository's folder (on Windows a junction), or
+        // on Unix, for a linked worktree, to its `.git` file kept
+        // elsewhere.
+        let sym = dir.path().join("sym");
+        std::fs::create_dir(&sym).unwrap();
+        git(&sym, &["init", "-q", "-b", "main"]);
+        let store = dir.path().join("sym.git");
+        std::fs::rename(sym.join(".git"), &store).unwrap();
+        folder_link(&store, &sym.join(".git"));
+        let sym_common = git::common_dir(&sym).unwrap();
+        assert!(checked_out(&held(&sym), &sym_common, true));
+        assert!(!checked_out(&held(&sym), &sym_common, false));
+        assert!(!checked_out(&held(&sym), &common, true));
+        #[cfg(unix)]
+        {
+            let gitfile = dir.path().join("feat.gitfile");
+            std::fs::rename(feat.join(".git"), &gitfile).unwrap();
+            std::os::unix::fs::symlink(&gitfile, feat.join(".git")).unwrap();
+            git(&feat, &["status", "--short"]);
+            assert!(checked_out(&held(&feat), &common, false));
+            assert!(!checked_out(&held(&feat), &common, true));
+        }
+
         // feat's folder made again, with no checkout.
         std::fs::remove_dir_all(&feat).unwrap();
         std::fs::create_dir(&feat).unwrap();
-        assert!(!checked_out(&feat, &common, false));
+        assert!(!checked_out(&held(&feat), &common, false));
     }
 
     /// #421, from its review: two folders are the same as the file system
