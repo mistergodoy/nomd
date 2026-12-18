@@ -387,6 +387,45 @@ fn a_session_keeps_who_opened_it_and_the_guess_goes_by_it() {
     assert_eq!(s.newest_open_session(Some("claude")).unwrap(), None);
 }
 
+/// #644 (review of 053de1e): the MCP server ends a session only while an
+/// MCP server is who opened it, read by the update that ends it: one a
+/// hook took over stays open, with its claims; one a server opened ends,
+/// its claims released. Each says whether it ended it.
+#[test]
+fn a_server_ends_only_a_session_a_server_opened() {
+    use nomd_core::{OpenedBy, Opener};
+    let mut s = store();
+    let mcp = Opener {
+        harness: "opencode",
+        by: OpenedBy::Mcp,
+    };
+    let hook = Opener {
+        by: OpenedBy::Hook,
+        ..mcp
+    };
+    let held = |s: &Store, id| s.get_item(id).unwrap().claimed_by;
+    let taken = s.open_session(Some("ses_a"), mcp).unwrap();
+    let a = s.create_item(NewItem::new(Kind::Task, "a")).unwrap();
+    s.claim(a, &nomd_core::session_holder(taken)).unwrap();
+    s.open_session(Some("ses_a"), hook).unwrap();
+    assert!(
+        !s.close_session_opened_by(taken, None, OpenedBy::Mcp)
+            .unwrap()
+    );
+    assert!(s.is_open_by(taken, OpenedBy::Hook).unwrap());
+    assert_eq!(held(&s, a), Some(nomd_core::session_holder(taken)));
+
+    let own = s.open_session(Some("ses_b"), mcp).unwrap();
+    let b = s.create_item(NewItem::new(Kind::Task, "b")).unwrap();
+    s.claim(b, &nomd_core::session_holder(own)).unwrap();
+    assert!(s.is_open_by(own, OpenedBy::Mcp).unwrap());
+    assert!(s.close_session_opened_by(own, None, OpenedBy::Mcp).unwrap());
+    assert!(!s.is_open_by(own, OpenedBy::Mcp).unwrap());
+    assert_eq!(held(&s, b), None);
+    // Ended already: nothing to end.
+    assert!(!s.close_session_opened_by(own, None, OpenedBy::Mcp).unwrap());
+}
+
 /// Start of a session as the SessionStart hook does it: the handoffs shown
 /// are recorded as given to that session.
 fn start(s: &mut Store, external: &str) -> String {

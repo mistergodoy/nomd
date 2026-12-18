@@ -22,7 +22,8 @@
 //! mark, wherever the session is when it is compacted.
 //!
 //! A note is made once per session and database, under a name hashed from
-//! the database's path ([`name_of`]), and written whole: a temporary file
+//! the database's own path, links followed (`hook::real_path`, #644;
+//! [`name_of`]), and written whole: a temporary file
 //! renamed, so that the start never reads half a path. A note that cannot
 //! be made, or a folder that cannot be read, is said on stderr and leaves
 //! that database out, without failing anything: what the process gives
@@ -98,8 +99,10 @@ fn try_note(session: &str, db: &Path) -> std::io::Result<()> {
     let Some(dir) = session_dir(session) else {
         return Ok(());
     };
-    // A relative --db/NOMD_DB is the process's folder's.
-    let db = std::path::absolute(db)?;
+    // By its own path (`hook::real_path`): one note for a database whatever
+    // path a process gave it by (a link to it, a relative --db/NOMD_DB,
+    // which is the process's folder's).
+    let db = crate::hook::real_path(db);
     let Some(path) = db.to_str() else {
         return Err(std::io::Error::other("its path is not UTF-8"));
     };

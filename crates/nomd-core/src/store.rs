@@ -165,6 +165,47 @@ impl OpenedBy {
     }
 }
 
+/// The session with an external id, as [`Store::open_session`] finds it.
+struct Found {
+    id: i64,
+    ended: Option<String>,
+    harness: Option<String>,
+    by: Option<OpenedBy>,
+}
+
+impl Found {
+    /// The session with external id `ext`, if there is one.
+    fn read(conn: &Connection, ext: &str) -> Result<Option<Self>> {
+        Ok(conn
+            .query_row(
+                "SELECT id, ended_at, harness, opened_by FROM sessions WHERE external_id = ?1",
+                [ext],
+                |r| {
+                    Ok(Found {
+                        id: r.get(0)?,
+                        ended: r.get(1)?,
+                        harness: r.get(2)?,
+                        by: r
+                            .get::<_, Option<String>>(3)?
+                            .as_deref()
+                            .and_then(OpenedBy::from_db),
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Whether `opener` opening it changes it: it ended (reopened, it is
+    /// `opener`'s), or a hook goes on with one its harness's hooks did not
+    /// open (taken over).
+    fn taken_by(&self, opener: Opener<'_>) -> bool {
+        self.ended.is_some()
+            || (opener.by == OpenedBy::Hook
+                && (self.by != Some(OpenedBy::Hook)
+                    || self.harness.as_deref() != Some(opener.harness)))
+    }
+}
+
 /// What [`Store::take_compaction`] did with a compaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Compaction {
@@ -3956,17 +3997,21 @@ impl Writer<'_> {
         Ok(id)
     }
 
-    /// Ends session `id` (see [`Store::end_session`]).
-    fn close_session(&self, id: i64, commit: Option<&str>) -> Result<()> {
+    /// Ends session `id` (see [`Store::end_session`]), only if `by` opened
+    /// it when given; says whether it ended it. Who opened it is read by
+    /// the update itself, in the transaction that ends it: nothing else
+    /// that it does (its claims released, its draft made a handoff) happens
+    /// to a session another opener took over (#644).
+    fn close_session(&self, id: i64, commit: Option<&str>, by: Option<OpenedBy>) -> Result<bool> {
         let n = self.conn.execute(
             &format!(
                 "UPDATE sessions SET ended_at = {NOW}, commit_hash = coalesce(?1, commit_hash)
-                 WHERE id = ?2 AND ended_at IS NULL"
+                 WHERE id = ?2 AND ended_at IS NULL AND (?3 IS NULL OR opened_by = ?3)"
             ),
-            params![commit, id],
+            params![commit, id, by.map(OpenedBy::as_str)],
         )?;
         if n == 0 {
-            return Ok(());
+            return Ok(false);
         }
         self.event(
             "session",
@@ -3981,7 +4026,8 @@ impl Writer<'_> {
         // Its tool calls were read when they were made (#336).
         self.conn
             .execute("DELETE FROM tool_calls WHERE session_id = ?1", [id])?;
-        self.release_claims(&session_holder(id))
+        self.release_claims(&session_holder(id))?;
+        Ok(true)
     }
 
     /// Writes session `id`'s handoff (see [`Store::record_session`]), with
@@ -4121,51 +4167,54 @@ impl Store {
     /// that id is resumed (and reopened if it had ended). Whoever reopens
     /// it becomes who opened it, and so does a hook that goes on with a
     /// session an MCP server opened: from then on its hooks end it (#644).
+    ///
+    /// What it finds is read again, and changed, in the transaction that
+    /// changes it: an MCP server that ends the session meanwhile
+    /// ([`Store::close_session_opened_by`]) ends it before, and the session
+    /// is reopened here, or finds it taken over, after; never a session
+    /// taken over that ended under the hook, nor one ended that the hook
+    /// goes on with as open. A session that goes on as it is (open, and
+    /// this opener's), the case of every hook after the first, needs no
+    /// write.
     pub fn open_session(&mut self, external_id: Option<&str>, opener: Opener<'_>) -> Result<i64> {
-        type Found = (i64, Option<String>, Option<String>, Option<String>);
         let external_id = clean_opt(external_id);
         if let Some(ext) = external_id
-            && let Some((id, ended, harness, by)) = self
-                .conn
-                .query_row(
-                    "SELECT id, ended_at, harness, opened_by FROM sessions WHERE external_id = ?1",
-                    [ext],
-                    |r| -> rusqlite::Result<Found> {
-                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-                    },
-                )
-                .optional()?
+            && let Some(found) = Found::read(&self.conn, ext)?
+            && !found.taken_by(opener)
         {
-            self.actor.session_id = Some(id);
-            let by = by.as_deref().and_then(OpenedBy::from_db);
-            let taken = ended.is_some()
-                || (opener.by == OpenedBy::Hook
-                    && (by != Some(OpenedBy::Hook) || harness.as_deref() != Some(opener.harness)));
-            if taken {
-                self.write(|w| {
-                    if let Some(ended) = &ended {
-                        w.conn
-                            .execute("UPDATE sessions SET ended_at = NULL WHERE id = ?1", [id])?;
-                        w.event(
-                            "session",
-                            &id.to_string(),
-                            "update",
-                            Some("ended_at"),
-                            Some(ended),
-                            None,
-                        )?;
-                    }
-                    // Bookkeeping of who ends it, as `turn_open`: no event.
-                    w.conn.execute(
-                        "UPDATE sessions SET harness = ?1, opened_by = ?2 WHERE id = ?3",
-                        params![opener.harness, opener.by.as_str(), id],
-                    )?;
-                    Ok(())
-                })?;
-            }
-            return Ok(id);
+            self.actor.session_id = Some(found.id);
+            return Ok(found.id);
         }
-        let id = self.write(|w| w.insert_session(external_id, Some(opener)))?;
+        let id = self.write(|w| {
+            let Some(ext) = external_id else {
+                return w.insert_session(None, Some(opener));
+            };
+            let Some(found) = Found::read(w.conn, ext)? else {
+                return w.insert_session(Some(ext), Some(opener));
+            };
+            let id = found.id;
+            if !found.taken_by(opener) {
+                return Ok(id);
+            }
+            if let Some(ended) = &found.ended {
+                w.conn
+                    .execute("UPDATE sessions SET ended_at = NULL WHERE id = ?1", [id])?;
+                w.event(
+                    "session",
+                    &id.to_string(),
+                    "update",
+                    Some("ended_at"),
+                    Some(ended),
+                    None,
+                )?;
+            }
+            // Bookkeeping of who ends it, as `turn_open`: no event.
+            w.conn.execute(
+                "UPDATE sessions SET harness = ?1, opened_by = ?2 WHERE id = ?3",
+                params![opener.harness, opener.by.as_str(), id],
+            )?;
+            Ok(id)
+        })?;
         self.actor.session_id = Some(id);
         Ok(id)
     }
@@ -4297,7 +4346,34 @@ impl Store {
 
     /// Ends session `id` (see [`Store::end_session`]).
     pub fn close_session(&mut self, id: i64, commit: Option<&str>) -> Result<()> {
-        self.write(|w| w.close_session(id, commit))
+        self.write(|w| w.close_session(id, commit, None)).map(drop)
+    }
+
+    /// Ends session `id` as [`Store::close_session`] does, only if it is
+    /// open and `by` opened it; says whether it ended it. The MCP server
+    /// ends so the sessions it works in (#317, #644): a hook that took one
+    /// over is its opener by the time the server's transaction reads it, or
+    /// takes it over after it ended, reopening it. Nothing in between: who
+    /// opened it is read by the update that ends it, in the one `BEGIN
+    /// IMMEDIATE` transaction, and its claims are released only if that
+    /// update ended it.
+    pub fn close_session_opened_by(
+        &mut self,
+        id: i64,
+        commit: Option<&str>,
+        by: OpenedBy,
+    ) -> Result<bool> {
+        self.write(|w| w.close_session(id, commit, Some(by)))
+    }
+
+    /// Whether session `id` is open and `by` opened it.
+    pub fn is_open_by(&self, id: i64, by: OpenedBy) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sessions
+                             WHERE id = ?1 AND ended_at IS NULL AND opened_by = ?2)",
+            params![id, by.as_str()],
+            |r| r.get(0),
+        )?)
     }
 
     /// Whether the actor's session wrote something, or committed, after its
@@ -4467,7 +4543,7 @@ impl Store {
                 actor: &actor,
             };
             w.write_handoff(id, summary, next_step, head.as_deref())?;
-            w.close_session(id, None)?;
+            w.close_session(id, None, None)?;
             *over = w.start_budget_used(None)? > START_BUDGET;
             w.within_start_budget("this handoff", Some(id))?;
             Ok(id)

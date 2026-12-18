@@ -484,21 +484,37 @@ impl Server {
     /// Calls `tool` with `meta` as the call's `_meta`; its text (it must
     /// succeed).
     fn call(&mut self, tool: &str, args: Value, meta: Value) -> String {
+        self.answer(tool, args, meta)
+            .unwrap_or_else(|e| panic!("{tool}: {e}"))
+    }
+
+    /// Calls `tool` with `meta` as the call's `_meta`: its text, or the
+    /// error's.
+    fn answer(&mut self, tool: &str, args: Value, meta: Value) -> Result<String, String> {
         let resp = self.request(
             "tools/call",
             json!({"name": tool, "arguments": args, "_meta": meta}),
         );
         let result = &resp["result"];
-        assert!(
-            result.is_object() && !result["isError"].as_bool().unwrap_or(false),
-            "{tool}: {resp}"
-        );
-        result["content"][0]["text"].as_str().unwrap().to_owned()
+        assert!(result.is_object(), "{tool}: {resp}");
+        let text = result["content"][0]["text"].as_str().unwrap().to_owned();
+        if result["isError"].as_bool().unwrap_or(false) {
+            Err(text)
+        } else {
+            Ok(text)
+        }
     }
 
-    fn close(mut self) {
+    fn close(self) {
+        let mut child = self.hang_up();
+        assert!(child.wait().unwrap().success());
+    }
+
+    /// Its client goes (stdin closed), and the server stops on its own:
+    /// the process, to wait for.
+    fn hang_up(self) -> Child {
         drop(self.stdin);
-        assert!(self.child.wait().unwrap().success());
+        self.child
     }
 
     /// The server dies without its client going: killed, as by a crash.
@@ -900,6 +916,237 @@ fn a_session_a_hook_took_over_is_left_to_its_hooks() {
             Some("hook".into())
         )]
     );
+}
+
+/// #644 (review of 053de1e): a hook of the harness takes the session over
+/// in the instant its last server ends it. The server, its client gone,
+/// finds no other owner and goes to end the session; the hook's write
+/// (played here by the test, in its own transaction, which holds the
+/// database's write lock until the server waits on it) makes the hooks who
+/// opened it before the server's transaction gets the lock. The server
+/// leaves it open, with its claim, to the hooks. With 053de1e, the server
+/// read who opened it before waiting, and its update, which looked only at
+/// whether it had ended, ended it and released the claim under the hook.
+#[test]
+fn a_session_a_hook_takes_over_as_its_last_server_ends_it_is_left_to_the_hook() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = project(d, &["A"]);
+    let (mut server, _) = Server::start(d, &db, &["--harness", "opencode"], &[]);
+    claim_in(&mut server, 1, "ses_a", "session-1");
+    let hook = Store::open(&db, Actor::default()).unwrap();
+    let hook = hook.connection();
+    hook.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let mut stopping = server.hang_up();
+    // The server gives up its place among the owners, finds none left and
+    // waits on the lock to end the session.
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    hook.execute_batch(
+        "UPDATE sessions SET harness = 'opencode', opened_by = 'hook' WHERE external_id = 'ses_a';
+         COMMIT",
+    )
+    .unwrap();
+    assert!(stopping.wait().unwrap().success());
+    assert_eq!(
+        session_rows(&db),
+        [(
+            1,
+            Some("ses_a".into()),
+            false,
+            Some("opencode".into()),
+            Some("hook".into())
+        )]
+    );
+    assert_eq!(holders(&db), [(1, Some("session-1".to_owned()))]);
+}
+
+/// #644 (review of 053de1e), the other way round: a hook of the harness
+/// goes on with the session its server opened, and the server ends it in
+/// the instant between the hook finding it open and taking it over (the
+/// server's end played here by the test, in a transaction that holds the
+/// database's write lock until the hook waits on it). The hook reads the
+/// session again under the lock, finds it ended and reopens it as its own:
+/// it is open, the hooks', not ended under a hook that goes on in it.
+#[test]
+fn a_hook_reopens_the_session_its_last_server_ended_as_the_hook_took_it_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = project(d, &["A"]);
+    let opener = nomd_core::Opener {
+        harness: "opencode",
+        by: nomd_core::OpenedBy::Mcp,
+    };
+    let mut server = Store::open(&db, Actor::default()).unwrap();
+    server.open_session(Some("ses_a"), opener).unwrap();
+    server
+        .connection()
+        .execute_batch("BEGIN IMMEDIATE")
+        .unwrap();
+    let mut hook = nomd_cmd(d, &db)
+        .args(["hook", "--harness", "opencode", "prompt"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = json!({"session_id": "ses_a", "cwd": d.to_str().unwrap(), "prompt": "go on"});
+    let mut stdin = hook.stdin.take().unwrap();
+    stdin.write_all(input.to_string().as_bytes()).unwrap();
+    drop(stdin);
+    // The hook finds the session open, its server's, and waits on the lock
+    // to take it over.
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    server
+        .connection()
+        .execute_batch(
+            "UPDATE sessions SET ended_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+              WHERE external_id = 'ses_a';
+             COMMIT",
+        )
+        .unwrap();
+    let out = hook.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        session_rows(&db),
+        [(
+            1,
+            Some("ses_a".into()),
+            false,
+            Some("opencode".into()),
+            Some("hook".into())
+        )]
+    );
+}
+
+/// #644 (review of 053de1e): server A opens session `ses_a` under the id
+/// of its call's `_meta`; server B, started with that id in the
+/// environment (`NOMD_SESSION_ID`), works in it with calls that name no
+/// session, and becomes one of its owners as one that came by `_meta`
+/// does. A stops (`dies`: killed): with B working in it, the session stays
+/// open, with every claim, and B, the last, ends it when it stops, the
+/// claims released, A's too. With 053de1e, B worked in it without being
+/// an owner: A stopping ended it under B, releasing B's claims, and A dead
+/// left it open when B stopped.
+fn a_server_that_came_by_the_environment_is_an_owner(dies: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = project(d, &["A", "B", "C"]);
+    let args = ["--harness", "opencode"];
+    let (mut a, _) = Server::start(d, &db, &args, &[]);
+    claim_in(&mut a, 1, "ses_a", "session-1");
+    let (mut b, _) = Server::start(d, &db, &args, &[("NOMD_SESSION_ID", "ses_a")]);
+    let unnamed = |b: &mut Server, item: i64| {
+        let text = b.call("claim", json!({"id": item}), json!({}));
+        assert!(
+            text.starts_with(&format!("#{item} claimed by session-1")),
+            "{text}"
+        );
+    };
+    unnamed(&mut b, 2);
+    if dies {
+        a.kill();
+    } else {
+        a.close();
+    }
+    assert_eq!(ended(&db), [(1, false)], "A stopped (killed: {dies})");
+    let s1 = Some("session-1".to_owned());
+    assert_eq!(holders(&db)[..2], [(1, s1.clone()), (2, s1)]);
+    unnamed(&mut b, 3);
+    b.close();
+    assert_eq!(ended(&db), [(1, true)], "A stopped (killed: {dies})");
+    assert!(holders(&db).iter().all(|(_, by)| by.is_none()));
+}
+
+/// [`a_server_that_came_by_the_environment_is_an_owner`], A stopping first.
+#[test]
+fn a_session_outlives_its_opener_under_a_server_that_came_by_the_environment() {
+    a_server_that_came_by_the_environment_is_an_owner(false);
+}
+
+/// [`a_server_that_came_by_the_environment_is_an_owner`], A dying first.
+#[test]
+fn a_server_that_came_by_the_environment_ends_the_session_of_a_dead_opener() {
+    a_server_that_came_by_the_environment_is_an_owner(true);
+}
+
+/// #644 (review of 053de1e): a server that cannot note itself among the
+/// owners of the session (here a folder where its file would go) does not
+/// work in it: the call is refused, saying why, and nothing is written;
+/// the next call, once it can, goes in as an owner. So the server that
+/// opened the session, stopping, leaves it open under the other. With
+/// 053de1e, the call went on with the server unnoted: the other one,
+/// stopping, ended the session under it and released its claims.
+#[test]
+fn a_server_that_cannot_note_itself_as_an_owner_works_in_no_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = project(d, &["A", "B"]);
+    let args = ["--harness", "opencode"];
+    let (mut a, _) = Server::start(d, &db, &args, &[]);
+    claim_in(&mut a, 1, "ses_a", "session-1");
+    let (mut b, _) = Server::start(d, &db, &args, &[]);
+    let blocked = d
+        .join("owners")
+        .join("state.db")
+        .join("1")
+        .join(b.child.id().to_string());
+    std::fs::create_dir_all(&blocked).unwrap();
+    let meta = json!({"ai.opencode/sessionID": "ses_a"});
+    let refused = b
+        .answer("claim", json!({"id": 2}), meta.clone())
+        .unwrap_err();
+    assert!(
+        refused.contains("could not note this MCP server"),
+        "{refused}"
+    );
+    let s1 = Some("session-1".to_owned());
+    assert_eq!(holders(&db), [(1, s1.clone()), (2, None)]);
+    std::fs::remove_dir(&blocked).unwrap();
+    claim_in(&mut b, 2, "ses_a", "session-1");
+    a.close();
+    assert_eq!(ended(&db), [(1, false)]);
+    assert_eq!(holders(&db), [(1, s1.clone()), (2, s1)]);
+    b.close();
+    assert_eq!(ended(&db), [(1, true)]);
+    assert!(holders(&db).iter().all(|(_, by)| by.is_none()));
+}
+
+/// #644 (review of 053de1e): two servers given two paths to one database,
+/// the database and a link to it (`--db alias.db`), keep one list of the
+/// owners of its sessions, by the database's own path: A, by the
+/// database, opens the session, B, by the link, works in it, and A stopping
+/// leaves it open under B, which ends it. With 053de1e, each kept its own
+/// list beside the path it was given, and A ended the session under B,
+/// releasing B's claim. Unix only: SQLite on Windows names the database's
+/// WAL after the path it was given, without following the link
+/// (`winFullPathname`, which reads links only under Cygwin), so two paths
+/// there are two databases to it, and the case does not come up; the
+/// owners' folder there is tested apart (`owners.rs`).
+#[cfg(unix)]
+#[test]
+fn two_paths_to_one_database_keep_one_list_of_owners() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = project(d, &["A", "B", "C"]);
+    let alias = d.join("alias.db");
+    std::os::unix::fs::symlink(&db, &alias).unwrap();
+    let args = ["--harness", "opencode"];
+    let (mut a, _) = Server::start(d, &db, &args, &[]);
+    let (mut b, _) = Server::start(d, &alias, &args, &[]);
+    claim_in(&mut a, 1, "ses_a", "session-1");
+    claim_in(&mut b, 2, "ses_a", "session-1");
+    a.close();
+    assert_eq!(ended(&db), [(1, false)]);
+    let s1 = Some("session-1".to_owned());
+    assert_eq!(holders(&db)[..2], [(1, s1.clone()), (2, s1)]);
+    claim_in(&mut b, 3, "ses_a", "session-1");
+    b.close();
+    assert_eq!(ended(&db), [(1, true)]);
+    assert!(holders(&db).iter().all(|(_, by)| by.is_none()));
 }
 
 /// #644 (review of 3d3fc2a), #61, #254: Claude Code's MCP server with no

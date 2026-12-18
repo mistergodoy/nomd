@@ -17,7 +17,23 @@
 -- Before this version only Claude Code's hooks opened sessions with an id
 -- in a released nomd (the other harnesses' and `_meta`'s came with this
 -- one), besides the handoffs imported with theirs, ended: every session
--- with an id is taken as theirs.
+-- with an id is taken as theirs. Except OpenCode's, which a nomd built
+-- between the releases (the work of #644) opened: its MCP server under the
+-- id of the call's `_meta` (`ai.opencode/sessionID`), and a hook given
+-- `--harness opencode` by hand. OpenCode names its sessions `ses_…`, as
+-- Claude Code never does (a UUID): such a session is OpenCode's, its hooks'
+-- if one of them ran in it (its log, `calls`, has the hook's entry: #499),
+-- its server's otherwise. Not told apart, and left as Claude Code's: one
+-- such a nomd opened under ChatGPT's `openai/session` (no id format known,
+-- and ChatGPT reaches no local server, #654), and one of Codex, Kimi Code or
+-- ZCode whose hooks were given `--harness` by hand (a UUID, as Claude
+-- Code's). The next hook of such a session takes it over as its harness's.
 ALTER TABLE sessions ADD COLUMN harness TEXT;
 ALTER TABLE sessions ADD COLUMN opened_by TEXT CHECK (opened_by IN ('hook', 'mcp'));
 UPDATE sessions SET harness = 'claude', opened_by = 'hook' WHERE external_id IS NOT NULL;
+UPDATE sessions
+   SET harness = 'opencode',
+       opened_by = CASE
+         WHEN EXISTS (SELECT 1 FROM calls c WHERE c.session_id = sessions.id AND c.via = 'hook')
+         THEN 'hook' ELSE 'mcp' END
+ WHERE external_id LIKE 'ses\_%' ESCAPE '\';

@@ -1364,6 +1364,23 @@ pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
         )
 }
 
+/// The database at `db` by its own path, as the system resolves it
+/// (`std::fs::canonicalize`): absolute (a relative path is the process's
+/// folder's), with links followed, and on Windows the final path of the
+/// file, by its handle. Two paths to one database, a link to it among
+/// them (`--db alias.db`, which SQLite opens as the file it points to),
+/// are one path here (#644). What nomd keeps beside a database goes by
+/// it, the same in the hooks, the MCP server and the CLI: the MCP servers
+/// that work in its sessions (`owners`), the compactions waiting
+/// ([`marks_dir`], #449) and the note of the databases a session works in
+/// (`session_dbs`). As given, made absolute, when it cannot be resolved (no
+/// file there).
+pub(crate) fn real_path(db: &Path) -> PathBuf {
+    std::fs::canonicalize(db)
+        .or_else(|_| std::path::absolute(db))
+        .unwrap_or_else(|_| db.to_owned())
+}
+
 /// Every database a hook of a Claude Code session run in `cwd` may work
 /// in, found without opening any and without git (#449): the one given
 /// with --db/NOMD_DB; otherwise every one on the way up, the nearest
@@ -1428,8 +1445,10 @@ const COMPACTIONS_DIR: &str = "compactions";
 /// The folder of the compaction marks of the database at `db`:
 /// `compactions/<its file name>` beside it, so that two databases in one
 /// folder never take each other's (the name is one the folder already
-/// holds).
+/// holds). By its own path ([`real_path`]): a hook given a link to the
+/// database marks where the server given the database takes.
 fn marks_dir(db: &Path) -> Option<PathBuf> {
+    let db = real_path(db);
     Some(db.parent()?.join(COMPACTIONS_DIR).join(db.file_name()?))
 }
 
@@ -1969,6 +1988,41 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(a.len(), 32);
         assert!(!a.contains('.'));
+    }
+
+    /// #644 (review of 053de1e): a link to the database, given for it
+    /// (`--db alias.db`), is the database to what nomd keeps beside it: the
+    /// MCP servers that work in its sessions keep one list, and the
+    /// compactions wait in one folder, its own, beside the database. On
+    /// Windows, skipped where this user may not make a link (no Developer
+    /// Mode, not an administrator: ERROR_PRIVILEGE_NOT_HELD, 1314).
+    #[test]
+    fn a_link_to_the_database_is_the_database() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("state.db");
+        std::fs::write(&db, "").unwrap();
+        let alias = tmp.path().join("alias.db");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&db, &alias);
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&db, &alias);
+        match linked {
+            Err(e) if cfg!(windows) && e.raw_os_error() == Some(1314) => {
+                eprintln!("a_link_to_the_database_is_the_database skipped: no link here ({e})");
+                return;
+            }
+            linked => linked.unwrap(),
+        }
+        let real = std::fs::canonicalize(tmp.path()).unwrap();
+        assert_eq!(real_path(&alias), real.join("state.db"));
+        let owners = |p: &Path| crate::owners::Owners::of(p).unwrap().dir().to_owned();
+        assert_eq!(owners(&alias), owners(&db));
+        assert_eq!(owners(&alias), real.join("owners").join("state.db"));
+        assert_eq!(marks_dir(&alias), marks_dir(&db));
+        assert_eq!(
+            marks_dir(&alias),
+            Some(real.join(COMPACTIONS_DIR).join("state.db"))
+        );
     }
 
     #[test]

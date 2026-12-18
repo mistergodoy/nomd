@@ -24,6 +24,11 @@
 //! ended and reopens it. A process id is the name: a live server's is its
 //! own, and the file of a dead one with the same id, which no one holds,
 //! is taken over.
+//!
+//! The folder goes by the database's own path, links followed
+//! (`hook::real_path`): servers given two paths to one database keep one
+//! list. A server that cannot note itself does not work in the session:
+//! its call is refused (`mcp.rs`, `State::enter`).
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
@@ -58,12 +63,20 @@ pub(crate) struct Owner {
 
 impl Owners {
     /// The owners of the sessions of the database at `db` (a relative
-    /// path is the process's folder's).
+    /// path is the process's folder's), by the database's own path
+    /// (`hook::real_path`): two servers given two paths to one database
+    /// (`--db` a link to it) keep one list, not one each, where the one
+    /// would end the session under the other.
     pub(crate) fn of(db: &Path) -> Option<Self> {
-        let db = std::path::absolute(db).ok()?;
+        let db = crate::hook::real_path(db);
         Some(Self {
             dir: db.parent()?.join(OWNERS_DIR).join(db.file_name()?),
         })
+    }
+
+    /// The folder where they are kept.
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
     }
 
     /// Takes the lock of the folder, waiting for whoever holds it: another
@@ -93,7 +106,7 @@ impl Owners {
         }
     }
 
-    /// Gives up `owner` (`None`: this process could not note itself) and
+    /// Gives up `owner` (`None`: none of this process) and
     /// says whether session `session` has another owner left, with the
     /// folder's lock `_held`, which the caller keeps while it ends the
     /// session: the files no process holds are removed, and the session's
