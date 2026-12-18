@@ -37,10 +37,14 @@
 //!    or stops the process, a file is in the worktree or recorded with its
 //!    copy, never in the archive alone, where nothing would find it; `nomd
 //!    verify` compares the rows with the archive. It leaves under the
-//!    database's lock, its row read again: a put back, which looks at the
+//!    database's lock, the rows read again: a put back, which looks at the
 //!    worktree with that lock held, may have come between the row and that,
-//!    found the file still there and taken it as put back; then it stays
-//!    (#474). A duplicate is archived
+//!    found the file still there and taken it as put back; then it stays,
+//!    as a file put back at its path with its content stays at the next
+//!    scan, whichever row was put back (#474: two scans of the worktree may
+//!    record it twice before either takes it out, and one row be put back
+//!    while the other, still archived, keeps its copy, to convert as it
+//!    says). A duplicate is archived
 //!    as converted, pointing at the first copy, and an empty file as
 //!    converted too, with the note [`EMPTY_NOTE`]: a session is never told
 //!    to read a file with no part. A first copy put back before it is
@@ -543,19 +547,7 @@ pub fn scan(store: &Store, root: &Path, exclude: &[String]) -> Result<Vec<Found>
         });
         let Text { text, lost } = decode(&raw);
         let sha = sha256_hex(&raw);
-        // Put back at this path with this content: decided by the rows of
-        // that path, not by the first row with the content, which may be
-        // another copy's, the one it was a duplicate of (#274).
-        let put_back: Option<i64> = store
-            .connection()
-            .query_row(
-                "SELECT id FROM md_files
-                  WHERE sha256 = ?1 AND path = ?2 AND status = 'restored'
-                  ORDER BY id LIMIT 1",
-                params![sha, path],
-                |r| r.get(0),
-            )
-            .optional()?;
+        let back = put_back(store.connection(), &sha, &path)?;
         // What the archive will most likely point it at: chosen again when
         // the row is written, under the database's lock (`insert_md`).
         let known = first_copy(store.connection(), &sha)?;
@@ -563,7 +555,7 @@ pub fn scan(store: &Store, root: &Path, exclude: &[String]) -> Result<Vec<Found>
             Action::Keep(why.to_owned())
         } else if excluded.is_match(&path) {
             Action::Keep("--exclude".to_owned())
-        } else if let Some(id) = put_back {
+        } else if let Some(id) = back {
             Action::Keep(format!("put back before (md #{id})"))
         } else if is_empty_text(&text) {
             // Before the duplicates: every file of zero bytes has the same
@@ -596,21 +588,66 @@ pub fn scan(store: &Store, root: &Path, exclude: &[String]) -> Result<Vec<Found>
     Ok(out)
 }
 
+/// The row that put a file of the content `sha256` back at `path`, if any:
+/// a file there with that content is the user's again, and the scan leaves
+/// it where it is. Decided by the rows of that path, not by the first row
+/// with the content, which may be another copy's, the one it was a
+/// duplicate of (#274). Whichever worktree the row was archived from: one
+/// gone went back into the one asking (#421), and the row does not say
+/// which that was.
+fn put_back(conn: &rusqlite::Connection, sha256: &str, path: &str) -> Result<Option<i64>> {
+    Ok(conn
+        .query_row(
+            "SELECT id FROM md_files
+              WHERE sha256 = ?1 AND path = ?2 AND status = 'restored'
+              ORDER BY id LIMIT 1",
+            params![sha256, path],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
 /// Whether `path` is a symbolic link itself (not followed).
 fn is_symlink(path: &Path) -> bool {
     path.symlink_metadata()
         .is_ok_and(|m| m.file_type().is_symlink())
 }
 
+/// A file the archive recorded ([`archive_files`]): its row, as it stood
+/// under the database's lock when the file left the worktree, or was left
+/// there (#474).
+#[derive(Debug, Clone)]
+pub struct Archived {
+    pub row: MdFile,
+    /// The file was left in the worktree, put back meanwhile: the row put
+    /// back, this one (then `restored`) or another of its path and content
+    /// (then this one stays archived with its copy, to convert as it says).
+    pub left: Option<i64>,
+}
+
+/// [`archive_files`], the rows alone.
+pub fn archive(
+    store: &mut Store,
+    root: &Path,
+    archive_root: &Path,
+    found: &[Found],
+) -> Result<Vec<MdFile>> {
+    Ok(archive_files(store, root, archive_root, found)?
+        .into_iter()
+        .map(|a| a.row)
+        .collect())
+}
+
 /// Archives the files `found` marks to archive into `archive_root` and
 /// records them (see the module docs), each with `root`, the worktree it
-/// leaves, where it goes back (#421). Returns the rows written, in order,
-/// as each stood once its file was out: what the scan said of a file may
-/// have changed since (#474). Whether it is a duplicate, and of which row,
-/// is decided again as its row is written ([`Action::Duplicate`]); and a
-/// row put back meanwhile, by another process, while its file was still
-/// in the worktree, comes back `restored`, its file left where the put
-/// back found it (`take_out`).
+/// leaves, where it goes back (#421). Returns what became of each, in
+/// order, its row as it stood under the database's lock once its file was
+/// out, or left in the worktree: what the scan said of a file may have
+/// changed since (#474). Whether it is a duplicate, and of which row, is
+/// decided again as its row is written ([`Action::Duplicate`]); and a file
+/// put back meanwhile, by another process, while it was still in the
+/// worktree, is left where the put back found it ([`Archived::left`],
+/// `take_out`), its row `restored` if that was the one put back.
 ///
 /// A file leaves the worktree only once its copy is checked and recorded
 /// (#415): whatever fails, or stops the process, it is in the worktree or
@@ -621,12 +658,12 @@ fn is_symlink(path: &Path) -> bool {
 /// recorded; the files archived before it stay archived. A symbolic link is
 /// archived by the content it points to, read before anything moves
 /// (#273).
-pub fn archive(
+pub fn archive_files(
     store: &mut Store,
     root: &Path,
     archive_root: &Path,
     found: &[Found],
-) -> Result<Vec<MdFile>> {
+) -> Result<Vec<Archived>> {
     // Read now: a link may point to a file archived before its turn, and
     // from the archive its relative target would point elsewhere (#273).
     let mut linked: HashMap<&str, std::io::Result<Vec<u8>>> = found
@@ -640,14 +677,14 @@ pub fn archive(
             continue;
         }
         let link = linked.remove(f.path.as_str());
-        let id = archive_one(store, f, root, archive_root, link).map_err(|why| {
+        let done = archive_one(store, f, root, archive_root, link).map_err(|why| {
             let before = match written.len() {
                 0 => String::new(),
                 n => format!(" ({n} file(s) archived before it: `nomd md ls`)"),
             };
             Error::invalid(format!("{}: {why}; left in place{before}", f.path))
         })?;
-        written.push(store.md_file(id)?);
+        written.push(done);
     }
     Ok(written)
 }
@@ -868,16 +905,16 @@ fn insert_md(store: &Store, f: &Found, rel: &str, root: &Path) -> Result<i64> {
 /// pointed to when the archive began) checked against the scan, written as
 /// a file of its own in a folder of its own and checked there ([`Copied`]),
 /// recorded with `root`, and only then it leaves the worktree (#415), under
-/// the database's lock ([`take_out`]). On any failure, `Err` says why and
-/// what was done is undone: it stays, with no row and nothing new in the
-/// archive.
+/// the database's lock ([`take_out`]), or is left there, put back
+/// meanwhile. On any failure, `Err` says why and what was done is undone:
+/// it stays, with no row and nothing new in the archive.
 fn archive_one(
     store: &Store,
     f: &Found,
     root: &Path,
     archive_root: &Path,
     link: Option<std::io::Result<Vec<u8>>>,
-) -> std::result::Result<i64, String> {
+) -> std::result::Result<Archived, String> {
     let from = &root.join(&f.path);
     let is_link = link.is_some();
     let what = if is_link {
@@ -898,20 +935,28 @@ fn archive_one(
         format!("cannot record it ({e})")
     })?;
     meanwhile("recorded");
-    take_out(store, id, f, from, is_link, &copied)?;
-    Ok(id)
+    take_out(store, id, f, from, is_link, &copied)
 }
 
 /// Takes `f`, recorded as row `id` with its copy `copied`, out of the
 /// worktree, at `from` (#415). In a transaction that takes the database
 /// first, as a put back does ([`Store::md_restore`]), which looks at the
 /// worktree and writes in it with that lock held: the two take turns, and
-/// neither sees the other halfway (#474). The row is read again under the
-/// lock. Put back meanwhile, the put back found the file still there, as
-/// archived, and took it as put back: it stays, the user's again, and the
-/// row comes back `restored`. Otherwise it leaves, if it is still what was
-/// archived (a link is only a name: what it points to stays), and a put
-/// back after that writes it again.
+/// neither sees the other halfway (#474). The rows are read again under
+/// the lock, and the file stays where it is when the scan, run now, would
+/// leave it there: put back at its path with its content ([`put_back`]),
+/// by its own row or by another. A put back meanwhile found the file still
+/// there, as archived, and took it as put back, the user's again; the row
+/// put back may be another than this one, which read alone would still say
+/// archived: two scans of the worktree record the file twice before either
+/// takes it out, the second row a duplicate of the first, and either one is
+/// put back. The row put back comes back `restored`; another stays archived
+/// with its copy, to convert as it says (the first copy put back unread
+/// has handed it the conversion, `hand_over`), its file the one put back.
+/// Otherwise it leaves, if it is still what was archived (a link is only a
+/// name: what it points to stays), and a put back after that writes it
+/// again. Either way, what is returned is the row as it stood under the
+/// lock, and which row put the file back.
 ///
 /// When it cannot leave (it changed, or cannot be removed), the row is
 /// deleted in the same transaction and the copy taken back, and `Err` says
@@ -926,26 +971,33 @@ fn take_out(
     from: &Path,
     is_link: bool,
     copied: &Copied,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<Archived, String> {
     let kept = |why: String| format!("{why}; md #{id} stays recorded with its copy");
     let tx = rusqlite::Transaction::new_unchecked(
         store.connection(),
         rusqlite::TransactionBehavior::Immediate,
     )
     .map_err(|e| kept(format!("cannot take the database to remove it ({e})")))?;
-    let status: Option<String> = tx
-        .query_row("SELECT status FROM md_files WHERE id = ?1", [id], |r| {
-            r.get(0)
-        })
+    let again = |e: Error| kept(format!("cannot read its row again ({e})"));
+    let row = tx
+        .query_row(
+            &format!("SELECT {MD_COLUMNS} FROM md_files WHERE id = ?1"),
+            [id],
+            md_from_row,
+        )
         .optional()
-        .map_err(|e| kept(format!("cannot read its row again ({e})")))?;
-    match status.as_deref() {
-        Some("restored") => return Ok(()),
-        Some(_) => {}
-        None => {
-            copied.undo();
-            return Err(format!("its row, md #{id}, went while it was archived"));
-        }
+        .map_err(|e| again(e.into()))?;
+    let Some(row) = row else {
+        copied.undo();
+        return Err(format!("its row, md #{id}, went while it was archived"));
+    };
+    let left = if row.status == "restored" {
+        Some(id)
+    } else {
+        put_back(&tx, &f.sha256, &f.path).map_err(again)?
+    };
+    if left.is_some() {
+        return Ok(Archived { row, left });
     }
     meanwhile("taking");
     let removed = if is_link {
@@ -962,7 +1014,7 @@ fn take_out(
     };
     // Out of the worktree, nothing to write: the lock goes with `tx`.
     let Err(why) = removed else {
-        return Ok(());
+        return Ok(Archived { row, left: None });
     };
     let forgot = tx
         .execute("DELETE FROM md_files WHERE id = ?1", [id])
@@ -2596,9 +2648,10 @@ impl Store {
     /// docs). The archived copy itself there, a file of its own (left by a
     /// put back that could not finish, or not yet taken out by the scan
     /// that recorded it), is taken as put back, and the answer says so: the
-    /// scan takes its file out under the same lock, the row read again, and
-    /// leaves a file put back meanwhile where it is (`take_out`, #474). The row
-    /// and the file change together (#415): the row is updated in a
+    /// scan takes its file out under the same lock, the rows read again, and
+    /// leaves a file put back meanwhile where it is, by this row or by
+    /// another of its path and content, a second scan's (`take_out`, #474).
+    /// The row and the file change together (#415): the row is updated in a
     /// transaction that takes the database first, reads the status again
     /// under it (another put back of the row, from another worktree or
     /// process, may have gone first) and commits once the file is back,
@@ -3991,6 +4044,115 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(root.join("todo.md")).unwrap(),
             "# Todo\n"
+        );
+    }
+
+    /// #474: two scans of one worktree record the same file before either
+    /// takes it out, the second's row a duplicate of the first's, and one
+    /// of the two rows is put back in between: the put back finds the file
+    /// still there, as archived, and takes it as put back. Neither scan
+    /// takes it out then, the one whose own row still says archived
+    /// included: a file put back at its path with its content stays,
+    /// whichever row was put back. That other row stays archived with its
+    /// copy, to convert as it says: the first copy put back unread hands
+    /// the conversion to the second (`hand_over`); with the second put
+    /// back, the first is still the copy to convert.
+    #[test]
+    fn a_file_put_back_by_either_of_two_rows_of_its_path_stays_put_back() {
+        use std::rc::Rc;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q"]);
+        let (db, mut s, archive_dir) = store_in(dir.path());
+        // Which row is put back: the first scan's (0), or the second's (1).
+        for (back, text) in [(0, "# Notes\n"), (1, "# Notes, again\n")] {
+            std::fs::write(root.join("notes.md"), text).unwrap();
+            let found = scan(&s, &root, &[]).unwrap();
+            assert_eq!(found[0].action, Action::Archive);
+            let theirs: Rc<RefCell<Vec<Archived>>> = Rc::default();
+            let said: Rc<RefCell<String>> = Rc::default();
+            {
+                let (db, root, archive_dir) = (db.clone(), root.clone(), archive_dir.clone());
+                let (theirs, said) = (Rc::clone(&theirs), Rc::clone(&said));
+                let sha = found[0].sha256.clone();
+                // The first scan's row recorded: the second scan records the
+                // file too, and before it takes it out, a row is put back.
+                at_step("recorded", move || {
+                    let mut other = Store::open(&db, Actor::default()).unwrap();
+                    let found = scan(&other, &root, &[]).unwrap();
+                    assert!(matches!(found[0].action, Action::Duplicate(_)));
+                    {
+                        let (db, root, archive_dir) =
+                            (db.clone(), root.clone(), archive_dir.clone());
+                        at_step("recorded", move || {
+                            let mut third = Store::open(&db, Actor::default()).unwrap();
+                            let rows: Vec<i64> = third
+                                .md_files(None)
+                                .unwrap()
+                                .into_iter()
+                                .filter(|r| r.sha256 == sha)
+                                .map(|r| r.id)
+                                .collect();
+                            assert_eq!(rows.len(), 2);
+                            *said.borrow_mut() = third
+                                .md_restore(&root, &archive_dir, rows[back], None)
+                                .unwrap();
+                        });
+                    }
+                    *theirs.borrow_mut() =
+                        archive_files(&mut other, &root, &archive_dir, &found).unwrap();
+                });
+            }
+            let ours = archive_files(&mut s, &root, &archive_dir, &found).unwrap();
+            assert!(MEANWHILE.with(|m| m.borrow().is_empty()));
+            let theirs = theirs.borrow();
+            let (first, second) = (&ours[0].row, &theirs[0].row);
+            let (put, kept) = if back == 0 {
+                (first.id, second.id)
+            } else {
+                (second.id, first.id)
+            };
+            assert_eq!(
+                std::fs::read_to_string(root.join("notes.md"))
+                    .ok()
+                    .as_deref(),
+                Some(text),
+                "taken out of the worktree, though md #{put} was put back"
+            );
+            assert_eq!((ours[0].left, theirs[0].left), (Some(put), Some(put)));
+            assert_eq!(second.duplicate_of.is_some(), back == 1);
+            let heir = if back == 0 {
+                format!(
+                    "; md #{kept} notes.md, archived as its duplicate, is now the copy to convert"
+                )
+            } else {
+                String::new()
+            };
+            assert_eq!(
+                *said.borrow(),
+                format!("notes.md (it was there already, as archived){heir}")
+            );
+            for (row, id) in [(first, first.id), (second, second.id)] {
+                let status = if id == put { "restored" } else { "pending" };
+                assert_eq!(row.status, status, "md #{id}");
+                assert_eq!(s.md_file(id).unwrap().status, status, "md #{id}");
+            }
+            assert!(
+                s.md_part(&archive_dir, kept, 1)
+                    .unwrap()
+                    .contains(text.trim_end())
+            );
+            let again = scan(&s, &root, &[]).unwrap();
+            assert_eq!(
+                again[0].action,
+                Action::Keep(format!("put back before (md #{put})"))
+            );
+        }
+        let check = s.md_archive_check(&archive_dir).unwrap();
+        assert!(
+            check.missing.is_empty() && check.changed.is_empty() && check.unrecorded.is_empty(),
+            "{check:?}"
         );
     }
 

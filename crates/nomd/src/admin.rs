@@ -353,9 +353,9 @@ pub fn md_scan(
         );
         return Ok(());
     }
-    let rows = mdarchive::archive(store, root, archive, &found)?;
-    let pending = rows.iter().filter(|r| r.status == "pending").count();
-    let moved = rows.iter().filter(|r| r.status != "restored").count();
+    let rows = mdarchive::archive_files(store, root, archive, &found)?;
+    let pending = rows.iter().filter(|a| a.row.status == "pending").count();
+    let moved = rows.iter().filter(|a| a.left.is_none()).count();
     outln!(
         "\nmoved {moved} file(s) to {} (each checked against its checksum); {pending} to convert.\n\
          The next session is told and converts them, reading each in parts; `nomd md ls` \
@@ -375,20 +375,22 @@ pub fn md_scan(
 
 /// The files archived otherwise than the scan said (#474), one line each:
 /// each row is decided again as it is written (a duplicate of another row,
-/// or to convert), and one may be put back meanwhile, its file left in the
-/// worktree. `rows` are those `archive` wrote, in the order of the files of
-/// `found` it archived.
+/// or to convert), and a file may be put back meanwhile, by its row or by
+/// another of its path and content, and left in the worktree. `rows` are
+/// what `archive_files` returned, each as it stood under the database's
+/// lock, in the order of the files of `found` it archived.
 fn changed_since_scan(
     found: &[nomd_core::mdarchive::Found],
-    rows: &[nomd_core::mdarchive::MdFile],
+    rows: &[nomd_core::mdarchive::Archived],
 ) -> Vec<String> {
     use nomd_core::mdarchive::{Action, EMPTY_NOTE};
     let archived = found
         .iter()
         .filter(|f| !matches!(f.action, Action::Keep(_)));
-    let id_of = |path: &str| rows.iter().find(|r| r.path == path).map(|r| r.id);
+    let id_of = |path: &str| rows.iter().find(|a| a.row.path == path).map(|a| a.row.id);
     let mut out = Vec::new();
-    for (f, r) in archived.zip(rows) {
+    for (f, a) in archived.zip(rows) {
+        let r = &a.row;
         let said = match &f.action {
             Action::Archive => "to convert".to_owned(),
             Action::Empty => "empty: nothing to convert".to_owned(),
@@ -408,6 +410,14 @@ fn changed_since_scan(
                 "empty: nothing to convert".to_owned()
             }
             _ => "to convert".to_owned(),
+        };
+        // Put back by another row of its path and content: this one stays
+        // archived with its copy, the file in the worktree.
+        let now = match a.left {
+            Some(by) if by != r.id => {
+                format!("{now}, its file left in the worktree: put back meanwhile as md #{by}")
+            }
+            _ => now,
         };
         if now != said {
             out.push(format!(
@@ -631,7 +641,7 @@ pub fn stats(store: &Store, limit: usize, baseline: &[PathBuf]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::changed_since_scan;
-    use nomd_core::mdarchive::{Action, EMPTY_NOTE, Found, MdFile};
+    use nomd_core::mdarchive::{Action, Archived, EMPTY_NOTE, Found, MdFile};
 
     fn found(path: &str, action: Action) -> Found {
         Found {
@@ -666,8 +676,15 @@ mod tests {
         }
     }
 
+    /// What the archive returned for `row`, its file taken out of the
+    /// worktree, or left there, put back as `left`.
+    fn out(row: MdFile, left: Option<i64>) -> Archived {
+        Archived { row, left }
+    }
+
     /// #474: the scan's output says which files were archived otherwise
-    /// than it said, as the database stood when each row was written.
+    /// than it said, as the database stood when each row was written and
+    /// its file taken out, or left in the worktree.
     #[test]
     fn the_scan_says_what_was_archived_otherwise() {
         let found = [
@@ -681,16 +698,24 @@ mod tests {
             found("docs/a.md", Action::Duplicate("md #3".into())),
             found("docs/b.md", Action::Duplicate("md #3".into())),
             found("notes.md", Action::Archive),
+            found("todo.md", Action::Duplicate("md #5".into())),
+            found("ideas.md", Action::Archive),
         ];
         let rows = [
-            row(10, "AGENTS.md", "pending", None),
-            row(11, "CLAUDE.md", "converted", Some(10)),
-            row(12, "TODO.md", "converted", None),
+            out(row(10, "AGENTS.md", "pending", None), None),
+            out(row(11, "CLAUDE.md", "converted", Some(10)), None),
+            out(row(12, "TODO.md", "converted", None), None),
             // The first copy was put back meanwhile: the heir.
-            row(13, "docs/a.md", "converted", Some(4)),
+            out(row(13, "docs/a.md", "converted", Some(4)), None),
             // None left archived on its own: to convert.
-            row(14, "docs/b.md", "pending", None),
-            row(15, "notes.md", "restored", None),
+            out(row(14, "docs/b.md", "pending", None), None),
+            out(row(15, "notes.md", "restored", None), Some(15)),
+            // Recorded by another scan too, as md #5, put back meanwhile,
+            // which handed this one the conversion.
+            out(row(16, "todo.md", "pending", None), Some(5)),
+            // Recorded by another scan too, as md #6, put back before this
+            // row was written: to convert, as the scan said, but left.
+            out(row(17, "ideas.md", "pending", None), Some(6)),
         ];
         assert_eq!(
             changed_since_scan(&found, &rows),
@@ -699,6 +724,10 @@ mod tests {
                 "md #14 docs/b.md: to convert (the scan said duplicate of md #3)",
                 "md #15 notes.md: put back meanwhile (`nomd md restore`), so left in the \
                  worktree (the scan said to convert)",
+                "md #16 todo.md: to convert, its file left in the worktree: put back \
+                 meanwhile as md #5 (the scan said duplicate of md #5)",
+                "md #17 ideas.md: to convert, its file left in the worktree: put back \
+                 meanwhile as md #6 (the scan said to convert)",
             ]
         );
     }
