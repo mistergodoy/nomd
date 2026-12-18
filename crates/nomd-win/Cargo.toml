@@ -10,7 +10,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 # Not the workspace's lints, which forbid `unsafe` (#335): the same ones,
 # with `unsafe` denied, so only a function that allows it by name can use

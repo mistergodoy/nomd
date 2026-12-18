@@ -18,6 +18,11 @@ sha2 = "0.11"
 thiserror.workspace = true
 unicode-normalization = "0.1.26"
 
+# Which file an open file is, and where it went (#421): std has no stable
+# way on Windows.
+[target.'cfg(windows)'.dependencies]
+nomd-win.workspace = true
+
 [dev-dependencies]
 # `trace`: a unit test writes from another connection between two statements (#417).
 rusqlite = { workspace = true, features = ["trace"] }

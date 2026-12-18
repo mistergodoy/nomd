@@ -61,14 +61,17 @@
 //! before v28) or that worktree is gone (removed, or moved, and then the
 //! one asking is most likely where it went). Gone is what the repository
 //! of the one asking says: a worktree `git worktree list` no longer gives
-//! there; when git is on disk and does not answer, the file stays
-//! archived. Not refused when asked from another worktree: the agent
-//! converting in one, whose `md_done` with `keep` runs there, would have
-//! no way left to put the file back where the user wants it. Put back
-//! from any worktree, it never goes through a link (a folder on its path
-//! made a symbolic link or a junction) nor over a file: it is created new,
-//! so two put backs that reach one path, from two worktrees, do not write
-//! over each other.
+//! there, or gives as one to prune with nothing at its path; when that
+//! cannot be told (git on disk that does not answer, a folder made again
+//! where one to prune was, a locked one with no folder, a folder that
+//! cannot be read), the file stays archived. Not refused when asked from
+//! another worktree: the agent converting in one, whose `md_done` with
+//! `keep` runs there, would have no way left to put the file back where
+//! the user wants it. Put back from any worktree, it never goes through a
+//! link (a folder on its path made a symbolic link or a junction, before
+//! or while it is made: where it was made is checked before it is
+//! written) nor over a file: it is created new, so two put backs that
+//! reach one path, from two worktrees, do not write over each other.
 //!
 //! A **symbolic link** (`AGENTS.md -> CLAUDE.md`) is what Claude Code
 //! reads through it: the scan inventories the content it points to, and
@@ -721,10 +724,10 @@ fn archive_one(
 /// (#12), and `f.path` is relative to the worktree it was archived from:
 /// into that one, from whichever worktree it is asked. Into `root` when
 /// the row does not say (archived before v28), or when that worktree is
-/// gone: removed, or moved (`git worktree move`), and then the one asking
-/// is most likely where it went. `Err`, saying why, when git cannot tell
-/// whether it is gone ([`still_there`]): the file stays archived rather
-/// than go into the wrong checkout.
+/// gone ([`Origin::Gone`]): removed, or moved (`git worktree move`), and
+/// then the one asking is most likely where it went. `Err`, saying why,
+/// when whether it is gone cannot be told ([`Origin::Unknown`]): the file
+/// stays archived rather than go into the wrong checkout.
 fn home(root: &Path, f: &MdFile) -> std::result::Result<(PathBuf, String), String> {
     let Some(from) = f.worktree.as_deref().map(Path::new) else {
         return Ok((root.to_path_buf(), String::new()));
@@ -732,12 +735,12 @@ fn home(root: &Path, f: &MdFile) -> std::result::Result<(PathBuf, String), Strin
     if same_dir(from, root) {
         return Ok((root.to_path_buf(), String::new()));
     }
-    match still_there(root, from) {
-        Some(true) => {
+    match origin(root, from) {
+        Origin::Here => {
             let said = format!(" in {}, where it was archived from", from.display());
             Ok((from.to_path_buf(), said))
         }
-        Some(false) => {
+        Origin::Gone => {
             let said = format!(
                 " in {} ({}, where it was archived from, is gone)",
                 root.display(),
@@ -745,34 +748,129 @@ fn home(root: &Path, f: &MdFile) -> std::result::Result<(PathBuf, String), Strin
             );
             Ok((root.to_path_buf(), said))
         }
-        None => Err(format!(
+        Origin::Unknown(why) => Err(format!(
             "cannot tell whether {}, where it was archived from, is still a worktree of \
-             this repository (`git worktree list` failed in {})",
-            from.display(),
-            root.display()
+             this repository ({why})",
+            from.display()
         )),
     }
 }
 
-/// Whether `dir`, the worktree a file was archived from, is still there
-/// (#421), as the repository of `root`, the one asking, says it: a folder
-/// (not a symbolic link or a junction left where it was) and, in git, one
-/// of the worktrees `git worktree list` gives in `root`. That list is what
-/// git keeps of its worktrees: the same toplevel and git common dir read
-/// in `dir` are not enough, since a `.git` file pointing at the repository
-/// gives them to any folder. Outside git, the folder is enough. `None`
-/// when git does not answer but is on disk (a `.git` entry in `root`, in
-/// `dir` or in a folder above either): git failing is not being outside
-/// git, where any folder would do.
-fn still_there(root: &Path, dir: &Path) -> Option<bool> {
-    // The metadata of the entry itself: a link is no folder here.
-    if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-        return Some(false);
+/// What the worktree a file was archived from is now, as the one asking
+/// sees it ([`origin`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Origin {
+    /// Still a worktree: the file goes back there.
+    Here,
+    /// Gone (removed, or moved): the file goes into the one asking.
+    Gone,
+    /// Cannot be told, saying why: the file stays archived.
+    Unknown(String),
+}
+
+/// What is at the path of the worktree a file was archived from, read
+/// without following a link ([`origin`]).
+#[derive(Debug)]
+enum Entry {
+    Folder,
+    /// A symbolic link or a junction (left where the folder was), or a
+    /// file.
+    NoFolder,
+    Missing,
+    /// It cannot be read: a folder above it closed to this user, say.
+    Unreadable(std::io::Error),
+}
+
+impl Entry {
+    fn at(dir: &Path) -> Entry {
+        match dir.symlink_metadata() {
+            // `is_dir` is false for a link, to a folder or not.
+            Ok(m) if m.is_dir() => Entry::Folder,
+            Ok(_) => Entry::NoFolder,
+            Err(e) if is_missing(&e) => Entry::Missing,
+            Err(e) => Entry::Unreadable(e),
+        }
     }
+
+    /// Why it tells nothing of the worktree, for [`Origin::Unknown`].
+    fn unknown(&self) -> Origin {
+        Origin::Unknown(match self {
+            Entry::Unreadable(e) => format!("its folder cannot be read: {e}"),
+            _ => "a link (symbolic link or junction) or a file is where its folder was".into(),
+        })
+    }
+}
+
+/// Whether `e` says there is nothing at the path: neither the entry nor,
+/// for a folder above it that is a file, a way to it.
+fn is_missing(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
+}
+
+/// What `dir`, the worktree a file was archived from, is now (#421), as
+/// the repository of `root`, the one asking, says it. In git, the record
+/// `git worktree list` read in `root` has of it is what counts, with what
+/// is at its path: the same toplevel and git common dir read in `dir` are
+/// not enough, since a `.git` file pointing at the repository gives them
+/// to any folder. When git is on disk and does not answer (a `.git` entry
+/// in `root`, in `dir` or in a folder above either), it cannot be told:
+/// git failing is not being outside git, where any folder would do.
+fn origin(root: &Path, dir: &Path) -> Origin {
+    let entry = Entry::at(dir);
     match git::worktree_list(root) {
-        Some(list) => Some(list.iter().any(|(w, _)| same_dir(Path::new(w), dir))),
-        None if git_on_disk(root) || git_on_disk(dir) => None,
-        None => Some(true),
+        Some(list) => listed(
+            list.iter().find(|w| same_dir(Path::new(&w.path), dir)),
+            entry,
+        ),
+        None if git_on_disk(root) || git_on_disk(dir) => {
+            Origin::Unknown(format!("`git worktree list` failed in {}", root.display()))
+        }
+        None => outside_git(entry),
+    }
+}
+
+/// [`origin`] in git, from `w`, the record of the worktree in `git
+/// worktree list`, if there is one, and `entry`, what is at its path.
+/// Gone only when that is certain: no record of it (moved, removed, or
+/// never a worktree), or a record git would prune and nothing at its path
+/// (removed by hand). Here with a record git would not prune and a folder
+/// there. Anything else cannot be told: a folder that cannot be read (its
+/// record may not have been recognized), a record to prune with a folder
+/// made again where it was, a record kept (locked) with nothing there, a
+/// link or a file where the folder was.
+fn listed(w: Option<&git::Worktree>, entry: Entry) -> Origin {
+    let Some(w) = w else {
+        return match entry {
+            Entry::Unreadable(_) => entry.unknown(),
+            _ => Origin::Gone,
+        };
+    };
+    match entry {
+        Entry::Folder if !w.prunable => Origin::Here,
+        Entry::Missing if w.prunable => Origin::Gone,
+        Entry::Folder => Origin::Unknown(
+            "git would prune it (its `.git` is gone) and a folder is there again: \
+             `git worktree prune` drops it"
+                .into(),
+        ),
+        Entry::Missing => Origin::Unknown(format!(
+            "`git worktree list` keeps it{}, and its folder is not there",
+            if w.locked { " (locked)" } else { "" }
+        )),
+        Entry::NoFolder | Entry::Unreadable(_) => entry.unknown(),
+    }
+}
+
+/// [`origin`] outside git: a folder there is enough, and nothing there is
+/// gone.
+fn outside_git(entry: Entry) -> Origin {
+    match entry {
+        Entry::Folder => Origin::Here,
+        Entry::Missing => Origin::Gone,
+        Entry::NoFolder | Entry::Unreadable(_) => entry.unknown(),
     }
 }
 
@@ -786,54 +884,262 @@ fn git_on_disk(dir: &Path) -> bool {
 /// Whether `a` and `b` are the same folder, written either way: on
 /// Windows git gives `C:/x`, a caller may give `\\?\C:\x`, a short 8.3
 /// name may come instead of the long one (#210), and the case may differ;
-/// `canonicalize` gives each the one form the disk has. A path that does
-/// not exist is compared as written.
+/// [`canonical`] gives each the one form the disk has, and [`same_path`]
+/// compares them as the file system does.
 fn same_dir(a: &Path, b: &Path) -> bool {
-    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    canonical(a) == canonical(b)
+    same_path(&canonical(a), &canonical(b))
+}
+
+/// `p` as the disk has it (`canonicalize`); when it does not exist (or
+/// cannot be read), the deepest folder above it that does, as the disk has
+/// it, with the rest as written.
+fn canonical(p: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut at = p;
+    loop {
+        if let Ok(c) = std::fs::canonicalize(at) {
+            return rest.iter().rev().fold(c, |c, n| c.join(n));
+        }
+        match (at.parent(), at.file_name()) {
+            (Some(up), Some(name)) => {
+                rest.push(name);
+                at = up;
+            }
+            _ => return p.to_path_buf(),
+        }
+    }
+}
+
+/// Whether `a` and `b` name the same entry, component by component, as
+/// the file system compares names: on Windows and macOS, case and Unicode
+/// form apart (a folder already there as `Docs` is the `docs` of a path).
+fn same_path(a: &Path, b: &Path) -> bool {
+    let names = |p: &Path| {
+        p.components()
+            .map(|c| fold(c.as_os_str()))
+            .collect::<Vec<_>>()
+    };
+    names(a) == names(b)
+}
+
+#[cfg(any(windows, target_vendor = "apple"))]
+fn fold(name: &std::ffi::OsStr) -> std::ffi::OsString {
+    use unicode_normalization::UnicodeNormalization;
+    name.to_string_lossy()
+        .nfc()
+        .collect::<String>()
+        .to_lowercase()
+        .into()
+}
+
+#[cfg(not(any(windows, target_vendor = "apple")))]
+fn fold(name: &std::ffi::OsStr) -> std::ffi::OsString {
+    name.to_os_string()
+}
+
+/// Which file or folder an entry is, by whatever name or link it is
+/// reached (#421): its device and inode, on Windows its volume and file
+/// index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileId(u64, u64);
+
+impl FileId {
+    /// Of an open file.
+    #[cfg(unix)]
+    fn of(file: &std::fs::File) -> std::io::Result<FileId> {
+        use std::os::unix::fs::MetadataExt;
+        let m = file.metadata()?;
+        Ok(FileId(m.dev(), m.ino()))
+    }
+
+    #[cfg(windows)]
+    fn of(file: &std::fs::File) -> std::io::Result<FileId> {
+        let (volume, index) = nomd_win::file_id(file)?;
+        Ok(FileId(volume.into(), index))
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn of(_: &std::fs::File) -> std::io::Result<FileId> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    /// Of the entry at `path` itself, a link not followed, and whether it
+    /// is a folder (a link is not).
+    #[cfg(unix)]
+    fn at(path: &Path) -> std::io::Result<(FileId, bool)> {
+        use std::os::unix::fs::MetadataExt;
+        let m = path.symlink_metadata()?;
+        Ok((FileId(m.dev(), m.ino()), m.is_dir()))
+    }
+
+    #[cfg(windows)]
+    fn at(path: &Path) -> std::io::Result<(FileId, bool)> {
+        use std::os::windows::fs::OpenOptionsExt;
+        // The entry itself (a link or a junction not followed), a folder
+        // too, opened only to read its attributes, shared every way.
+        const FILE_READ_ATTRIBUTES: u32 = 0x80;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let entry = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?;
+        Ok((FileId::of(&entry)?, entry.metadata()?.is_dir()))
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn at(_: &Path) -> std::io::Result<(FileId, bool)> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// Where the open `file`, made at `path`, is now (#421). The system's
+/// answer for the open file itself where it has one (Windows: its final
+/// path; Linux: `/proc/self/fd`), so a folder on the way made a link and
+/// made a folder again does not hide where it went. Elsewhere `path`
+/// resolved (`canonicalize`), and only if what is there is `file` itself.
+fn landed(file: &std::fs::File, path: &Path) -> std::io::Result<PathBuf> {
+    #[cfg(windows)]
+    if let Ok(p) = nomd_win::final_path(file) {
+        return Ok(p);
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd;
+        if let Ok(p) = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+            && p.is_absolute()
+        {
+            return Ok(p);
+        }
+    }
+    let p = std::fs::canonicalize(path)?;
+    if FileId::at(&p)?.0 == FileId::of(file)? {
+        Ok(p)
+    } else {
+        Err(std::io::Error::other("another file is at its path"))
+    }
 }
 
 /// Why a file was not put back ([`write_back`]).
 enum NotBack {
-    /// A file or a link is at its path now: not overwritten.
+    /// A file or a link other than its archived copy is at its path now:
+    /// not overwritten.
     There,
     /// Anything else, in a few words.
     Cannot(String),
 }
 
+/// What [`write_back`] did.
+enum Back {
+    /// The copy was written, to take back if the row cannot change.
+    Written(Written),
+    /// Its archived copy was at its path already, a file of its own with
+    /// that content ([`found_there`]): left by a put back that could not
+    /// record it, or put there by hand. Nothing written.
+    Found,
+}
+
 /// What [`write_back`] wrote, to take back if the row cannot change.
 struct Written {
-    file: PathBuf,
-    /// The folders made for it, outermost first.
-    made: Vec<PathBuf>,
+    /// Open from its making on.
+    file: std::fs::File,
+    /// Where it is.
+    at: PathBuf,
+    id: FileId,
+    /// The folders made for it, outermost first, each with what it was.
+    made: Vec<(PathBuf, FileId)>,
 }
 
 impl Written {
-    fn undo(self) {
-        let _ = std::fs::remove_file(&self.file);
-        unmake(&self.made);
+    /// Takes back the file and the folders made for it, each only while
+    /// it is still the one made (the same [`FileId`] at its path, a link
+    /// not followed), a folder only while empty: what someone put in their
+    /// place, or in them, meanwhile stays. What of it stays, and why, is
+    /// said, each after `; `, to follow an error; empty when nothing.
+    fn undo(self) -> String {
+        let Written { file, at, id, made } = self;
+        drop(file);
+        let mut left = Vec::new();
+        match FileId::at(&at) {
+            Ok((now, _)) if now == id => {
+                if let Err(e) = std::fs::remove_file(&at) {
+                    left.push(format!("the file made at {} stays ({e})", at.display()));
+                }
+            }
+            Err(e) if is_missing(&e) => {}
+            Ok(_) => left.push(format!(
+                "another file is at {} now, left as it is",
+                at.display()
+            )),
+            Err(e) => left.push(format!(
+                "the file made at {} cannot be read to take it back ({e})",
+                at.display()
+            )),
+        }
+        left.extend(unmake(&made));
+        left.iter().map(|l| format!("; {l}")).collect()
     }
 }
 
 /// Takes away the folders `made` for a file put back, deepest first, each
-/// only while empty.
-fn unmake(made: &[PathBuf]) {
-    for d in made.iter().rev() {
-        let _ = std::fs::remove_dir(d);
+/// only while it is the one made (its [`FileId`]) and empty. Says, to
+/// follow an error, each one of them that stays for another reason.
+fn unmake(made: &[(PathBuf, FileId)]) -> Vec<String> {
+    let mut left = Vec::new();
+    for (dir, id) in made.iter().rev() {
+        // Another one in its place is not taken away.
+        if !FileId::at(dir).is_ok_and(|(now, folder)| folder && now == *id) {
+            continue;
+        }
+        match std::fs::remove_dir(dir) {
+            // Someone put something in it.
+            Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
+            Err(e) => left.push(format!("the folder made at {} stays ({e})", dir.display())),
+            Ok(()) => {}
+        }
+    }
+    left
+}
+
+/// A test's hook at a step of [`write_back`] (#421): what it put for
+/// `step` runs there, once, on the thread of the put back.
+#[cfg(test)]
+fn meanwhile(step: &str) {
+    let hook = tests::MEANWHILE.with(|m| m.borrow_mut().remove(step));
+    if let Some(hook) = hook {
+        hook();
     }
 }
 
-/// Writes the archived copy at `copy` back as `rel` in the worktree at
-/// `into` (#421, #415). Every folder on the way is a folder of that
-/// worktree: made one at a time where missing, refused where it is a
-/// symbolic link or, on Windows, a junction (`is_symlink` there takes
-/// every name surrogate), which would take the copy where it points, out
-/// of the worktree, or into another one. The file is created new
-/// (`create_new`, which no file and no link, even one pointing nowhere,
-/// lets through), so two put backs going to one path, from two worktrees
-/// or two processes, never write over each other, nor over what someone
-/// wrote there meanwhile. On a failure, what was made is taken back.
-fn write_back(into: &Path, rel: &str, copy: &Path) -> std::result::Result<Written, NotBack> {
+#[cfg(not(test))]
+fn meanwhile(_: &str) {}
+
+/// Writes the archived copy at `copy`, of SHA-256 `sha256`, back as `rel`
+/// in the worktree at `into` (#421, #415). Every folder on the way is a
+/// folder of that worktree: made one at a time where missing, refused
+/// where it is a symbolic link or, on Windows, a junction (`is_symlink`
+/// there takes every name surrogate), which would take the copy where it
+/// points, out of the worktree, or into another one. The file is created
+/// new (`create_new`, which no file and no link, even one pointing
+/// nowhere, lets through), so two put backs going to one path, from two
+/// worktrees or two processes, never write over each other, nor over what
+/// someone wrote there meanwhile.
+///
+/// A folder may still change between that look and the making of the
+/// file, which goes by its path again. So before a byte of the copy goes
+/// in, where the file was made is asked of the system ([`landed`]): `rel`
+/// in `into` as the disk has it, or it is taken back, empty, and the put
+/// back refused (made out of the worktree through a folder made a link
+/// meanwhile, say). What is at its path already, if it is its archived
+/// copy, a file of its own there ([`found_there`]), is [`Back::Found`].
+/// On a failure, what was made is taken back ([`Written::undo`]), and what
+/// of it stays is said.
+fn write_back(
+    into: &Path,
+    rel: &str,
+    copy: &Path,
+    sha256: &str,
+) -> std::result::Result<Back, NotBack> {
     let mut names = Vec::new();
     for c in Path::new(rel).components() {
         match c {
@@ -846,51 +1152,115 @@ fn write_back(into: &Path, rel: &str, copy: &Path) -> std::result::Result<Writte
     };
     // The copy first: missing, nothing in the worktree changes.
     let mut from = std::fs::File::open(copy).map_err(|e| NotBack::Cannot(e.to_string()))?;
+    // Where the file goes, as the disk has the worktree. Name by name: in a
+    // verbatim path (`\\?\C:\...`) a `/` is no separator.
+    let meant = std::fs::canonicalize(into)
+        .map_err(|e| NotBack::Cannot(format!("the worktree cannot be read ({e})")))?;
+    let meant = names.iter().fold(meant, |p, n| p.join(n));
     let mut made = Vec::new();
     let mut dir = into.to_path_buf();
     for (i, n) in folders.iter().enumerate() {
         dir.push(n);
         if let Err(why) = real_folder(&dir, &mut made) {
-            unmake(&made);
+            let left: String = unmake(&made).iter().map(|l| format!("; {l}")).collect();
             let shown: Vec<_> = folders[..=i].iter().map(|n| n.to_string_lossy()).collect();
-            return Err(NotBack::Cannot(format!("{} {why}", shown.join("/"))));
+            return Err(NotBack::Cannot(format!("{} {why}{left}", shown.join("/"))));
         }
     }
-    let file = dir.join(name);
-    let created = if file.symlink_metadata().is_ok() {
+    meanwhile("walked");
+    let path = dir.join(name);
+    let created = if path.symlink_metadata().is_ok() {
         Err(std::io::ErrorKind::AlreadyExists.into())
     } else {
         std::fs::OpenOptions::new()
+            .read(true)
             .write(true)
             .create_new(true)
-            .open(&file)
+            .open(&path)
     };
-    let mut out = match created {
-        Ok(out) => out,
-        Err(e) => {
+    let file = match created {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            // Something there: the folders made, if any, are not empty.
             unmake(&made);
-            return Err(if e.kind() == std::io::ErrorKind::AlreadyExists {
-                NotBack::There
+            return if found_there(&path, &meant, sha256) {
+                Ok(Back::Found)
             } else {
-                NotBack::Cannot(e.to_string())
-            });
+                Err(NotBack::There)
+            };
+        }
+        Err(e) => {
+            let left: String = unmake(&made).iter().map(|l| format!("; {l}")).collect();
+            return Err(NotBack::Cannot(format!("{e}{left}")));
         }
     };
-    let written = Written { file, made };
-    let copied = std::io::copy(&mut from, &mut out).and_then(|_| out.sync_all());
-    drop(out);
-    if let Err(e) = copied {
-        written.undo();
-        return Err(NotBack::Cannot(e.to_string()));
+    let id = FileId::of(&file).map_err(|e| {
+        // Which file it is cannot be told: not taken back by its name.
+        NotBack::Cannot(format!(
+            "the file made at {} cannot be told apart ({e}), and stays",
+            path.display()
+        ))
+    })?;
+    let mut written = Written {
+        file,
+        at: path,
+        id,
+        made,
+    };
+    meanwhile("made");
+    match landed(&written.file, &written.at) {
+        Ok(at) if same_path(&at, &meant) => {}
+        Ok(at) => {
+            written.at = at;
+            let went = written.at.display().to_string();
+            let left = written.undo();
+            let taken = if left.is_empty() {
+                ", and taken back"
+            } else {
+                ""
+            };
+            return Err(NotBack::Cannot(format!(
+                "a folder on its way changed while it was put back: the file was made at \
+                 {went}, with nothing written in it{taken}{left}"
+            )));
+        }
+        Err(e) => {
+            let left = written.undo();
+            return Err(NotBack::Cannot(format!(
+                "where the file was made cannot be told ({e}){left}"
+            )));
+        }
     }
-    Ok(written)
+    let copied = std::io::copy(&mut from, &mut written.file).and_then(|_| written.file.sync_all());
+    if let Err(e) = copied {
+        let left = written.undo();
+        return Err(NotBack::Cannot(format!("{e}{left}")));
+    }
+    Ok(Back::Written(written))
+}
+
+/// Whether the entry at `path`, where a file goes back, is its archived
+/// copy already (#421): a file of its own (no link), at `meant`
+/// ([`landed`]), with the content of SHA-256 `sha256`.
+fn found_there(path: &Path, meant: &Path, sha256: &str) -> bool {
+    if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    if !landed(&file, path).is_ok_and(|at| same_path(&at, meant)) {
+        return false;
+    }
+    let mut content = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut content).is_ok() && sha256_hex(&content) == sha256
 }
 
 /// `dir`, a folder on the way to a file put back, as a folder of the
-/// worktree ([`write_back`]): made where missing (and added to `made`),
-/// refused where it is a link or no folder. `Err` says what it is, to
-/// follow its name.
-fn real_folder(dir: &Path, made: &mut Vec<PathBuf>) -> std::result::Result<(), String> {
+/// worktree ([`write_back`]): made where missing (and added to `made`,
+/// with what it is), refused where it is a link or no folder. `Err` says
+/// what it is, to follow its name.
+fn real_folder(dir: &Path, made: &mut Vec<(PathBuf, FileId)>) -> std::result::Result<(), String> {
     let mut tried = false;
     loop {
         // The metadata of the entry itself, never of what a link points to.
@@ -906,9 +1276,16 @@ fn real_folder(dir: &Path, made: &mut Vec<PathBuf>) -> std::result::Result<(), S
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && !tried => {
                 tried = true;
                 match std::fs::create_dir(dir) {
+                    // What was made, to take back only that.
                     Ok(()) => {
-                        made.push(dir.to_path_buf());
-                        return Ok(());
+                        return match FileId::at(dir) {
+                            Ok((id, true)) => {
+                                made.push((dir.to_path_buf(), id));
+                                Ok(())
+                            }
+                            Ok(_) => Err("changed as soon as it was made".into()),
+                            Err(e) => Err(format!("cannot be read once made ({e})")),
+                        };
                     }
                     // Made meanwhile, by someone else: as it is now.
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -1535,16 +1912,23 @@ impl Store {
     /// archived from (documentation for people, or a mistake), whichever
     /// worktree `root`, the one asking, is (#421); into `root` when the
     /// row does not say (archived before v28) or that worktree is gone, as
-    /// `git worktree list` read in `root` says; refused when git cannot
-    /// tell. Refused if a file is there now, or a link, even one pointing
-    /// nowhere, or if a folder on the way is a link (symbolic, or a
-    /// junction): the copy would be written where it points. The row and
-    /// the file change together (#415): the row is updated in a
+    /// `git worktree list` read in `root` says; refused when that cannot
+    /// be told (git failing, a worktree git would prune with a folder made
+    /// again where it was, a locked one with no folder, a folder that
+    /// cannot be read). Refused if a file is there now, or a link, even one
+    /// pointing nowhere, or if a folder on the way is a link (symbolic, or
+    /// a junction): the copy would be written where it points; a folder
+    /// made a link while the file is made is caught before anything is
+    /// written in it, which is taken back. The archived copy itself there,
+    /// a file of its own (left by a put back that could not finish), is
+    /// taken as put back, and the answer says so. The row
+    /// and the file change together (#415): the row is updated in a
     /// transaction that takes the database first, reads the status again
     /// under it (another put back of the row, from another worktree or
     /// process, may have gone first) and commits once the file is back,
-    /// created new, and a failure undoes both. A converted file keeps what
-    /// it became (#348):
+    /// created new, and a failure undoes both, saying what of the file
+    /// stays if it cannot be taken back. A converted file keeps what it
+    /// became (#348):
     /// `note`, why it goes back, comes after the note of the conversion,
     /// which stays, as do when and by which session it was converted.
     /// Returns where it went: the path, and the worktree when it is not
@@ -1595,23 +1979,38 @@ impl Store {
         if changed == 0 {
             return Err(already());
         }
-        let written = write_back(&into, &f.path, &archive_root.join(&f.archive_path)).map_err(
-            |e| match e {
-                NotBack::There => Error::invalid(format!(
+        let copy = archive_root.join(&f.archive_path);
+        let written = match write_back(&into, &f.path, &copy, &f.sha256) {
+            Ok(Back::Written(w)) => Some(w),
+            Ok(Back::Found) => None,
+            Err(NotBack::There) => {
+                return Err(Error::invalid(format!(
                     "md #{id}: {} exists again{said}; not overwritten",
                     f.path
-                )),
-                NotBack::Cannot(why) => Error::invalid(format!(
+                )));
+            }
+            Err(NotBack::Cannot(why)) => {
+                return Err(Error::invalid(format!(
                     "md #{id}: cannot put {} back{said} ({why}); still archived",
                     f.path
-                )),
-            },
-        )?;
+                )));
+            }
+        };
+        let found = if written.is_none() {
+            " (it was there already, as archived)"
+        } else {
+            ""
+        };
         if let Err(e) = tx.commit() {
-            written.undo();
-            return Err(e.into());
+            let left = written.map(Written::undo).unwrap_or_default();
+            if left.is_empty() {
+                return Err(e.into());
+            }
+            return Err(Error::invalid(format!(
+                "md #{id}: {e}{left}; still archived"
+            )));
         }
-        Ok(format!("{}{said}", f.path))
+        Ok(format!("{}{said}{found}", f.path))
     }
 
     /// For the start of a session: the archived files still to convert,
@@ -1842,4 +2241,383 @@ fn outline(text: &str) -> Vec<(usize, String)> {
         }
     }
     heads
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Actor;
+    use std::cell::RefCell;
+    use std::process::Command;
+
+    /// What a test runs at a step of [`write_back`], by the step's name.
+    type Hooks = HashMap<&'static str, Box<dyn FnOnce()>>;
+
+    thread_local! {
+        /// What a test runs at a step of [`write_back`] ([`meanwhile`]).
+        pub(super) static MEANWHILE: RefCell<Hooks> = RefCell::new(HashMap::new());
+    }
+
+    fn at_step(step: &'static str, hook: impl FnOnce() + 'static) {
+        MEANWHILE.with(|m| m.borrow_mut().insert(step, Box::new(hook)));
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// A link at `link` to the folder `target`: a symbolic link, or on
+    /// Windows a junction, which needs no privilege (`mklink /J`).
+    fn folder_link(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        {
+            let out = Command::new("cmd")
+                .arg("/C")
+                .arg("mklink")
+                .arg("/J")
+                .arg(link)
+                .arg(target)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "mklink /J: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        assert!(is_symlink(link), "{} is a link", link.display());
+    }
+
+    /// Takes away the link [`folder_link`] made, not what it points to.
+    fn unlink(link: &Path) {
+        #[cfg(windows)]
+        std::fs::remove_dir(link).unwrap();
+        #[cfg(not(windows))]
+        std::fs::remove_file(link).unwrap();
+    }
+
+    fn empty(dir: &Path) -> bool {
+        dir.read_dir().unwrap().next().is_none()
+    }
+
+    /// `docs` in `root` made a link to `to`, the folder kept aside.
+    fn swap(root: &Path, to: &Path) {
+        std::fs::rename(root.join("docs"), root.join("docs-kept")).unwrap();
+        folder_link(to, &root.join("docs"));
+    }
+
+    /// `docs` in `root` the folder again ([`swap`]).
+    fn swap_back(root: &Path) {
+        unlink(&root.join("docs"));
+        std::fs::rename(root.join("docs-kept"), root.join("docs")).unwrap();
+    }
+
+    /// #421, from its review: a folder on the way made a link after it was
+    /// looked at, and before the file is made by its path, takes it where
+    /// the link points; made a folder again right after, it hides where
+    /// the file went from a look by its name. Where it went is asked of the
+    /// open file before anything is written in it: out of its place, it is
+    /// taken back, empty, the put back is refused and the row stays as it
+    /// was, with nothing left where the link pointed.
+    #[test]
+    fn a_folder_made_a_link_while_the_file_is_made_takes_nothing_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        git(&root, &["init", "-q"]);
+        std::fs::write(root.join("docs").join("notas.md"), "# Notas\n").unwrap();
+        let mut s = Store::open_in_memory(Actor::default()).unwrap();
+        let archive_dir = root.join(".git").join("nomd").join("archive");
+        let found = scan(&s, &root, &[]).unwrap();
+        let id = archive(&mut s, &root, &archive_dir, &found).unwrap()[0].id;
+        let outside = tempfile::tempdir().unwrap();
+        let to = outside.path().to_path_buf();
+
+        // Made a link, and left so.
+        let r = root.clone();
+        at_step("walked", move || swap(&r, &to));
+        let err = s
+            .md_restore(&root, &archive_dir, id, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("a folder on its way changed while it was put back")
+                && err.contains("with nothing written in it, and taken back")
+                && err.contains("still archived"),
+            "{err}"
+        );
+        assert!(empty(outside.path()));
+        assert_eq!(s.md_file(id).unwrap().status, "pending");
+        swap_back(&root);
+
+        // Made a link, and a folder again once the file is made.
+        let (r, to) = (root.clone(), outside.path().to_path_buf());
+        at_step("walked", move || swap(&r, &to));
+        let r = root.clone();
+        at_step("made", move || swap_back(&r));
+        let err = s
+            .md_restore(&root, &archive_dir, id, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("changed while it was put back") && err.contains("taken back"),
+            "{err}"
+        );
+        assert!(empty(outside.path()));
+        assert!(empty(&root.join("docs")));
+        assert_eq!(s.md_file(id).unwrap().status, "pending");
+        assert!(MEANWHILE.with(|m| m.borrow().is_empty()));
+
+        // Left alone, it goes back.
+        assert_eq!(
+            s.md_restore(&root, &archive_dir, id, None).unwrap(),
+            "docs/notas.md"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("docs").join("notas.md")).unwrap(),
+            "# Notas\n"
+        );
+        assert_eq!(s.md_file(id).unwrap().status, "restored");
+        assert!(empty(outside.path()));
+    }
+
+    /// #421, from its review: a put back taken back takes only what it
+    /// made, as it made it: the file and the folders made for it, each by
+    /// what it is (its [`FileId`]), not by its name, a folder only while
+    /// empty. Another file in the place of the one made stays, and that is
+    /// said; a folder made again in the place of one made stays.
+    #[test]
+    fn taking_a_put_back_back_leaves_what_it_did_not_make() {
+        let dir = tempfile::tempdir().unwrap();
+        let into = dir.path().join("w");
+        std::fs::create_dir(&into).unwrap();
+        let copy = dir.path().join("copy.md");
+        std::fs::write(&copy, "# Notas\n").unwrap();
+        let sha = sha256_hex(b"# Notas\n");
+        let put = || match write_back(&into, "a/b/n.md", &copy, &sha) {
+            Ok(Back::Written(w)) => w,
+            _ => panic!("not written"),
+        };
+        let file = into.join("a").join("b").join("n.md");
+
+        // Taken back whole.
+        let w = put();
+        assert_eq!(w.made.len(), 2);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "# Notas\n");
+        assert_eq!(w.undo(), "");
+        assert!(!into.join("a").exists());
+
+        // Another file where the one made was: it stays, and the folders
+        // it is in.
+        let w = put();
+        std::fs::rename(&file, dir.path().join("moved.md")).unwrap();
+        std::fs::write(&file, "# Another\n").unwrap();
+        let left = w.undo();
+        assert!(
+            left.starts_with("; another file is at ") && left.ends_with("left as it is"),
+            "{left}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "# Another\n");
+        std::fs::remove_dir_all(into.join("a")).unwrap();
+
+        // A folder made again in the place of one made: it stays (made
+        // before the other goes, so it is not given the same inode).
+        let w = put();
+        std::fs::rename(&file, dir.path().join("moved-too.md")).unwrap();
+        std::fs::create_dir(into.join("a").join("c")).unwrap();
+        std::fs::remove_dir(into.join("a").join("b")).unwrap();
+        std::fs::rename(into.join("a").join("c"), into.join("a").join("b")).unwrap();
+        assert_eq!(w.undo(), "");
+        assert!(into.join("a").join("b").is_dir());
+
+        // The archived copy there already, a file of its own: found, and
+        // nothing written; anything else there: not overwritten.
+        std::fs::write(into.join("a").join("b").join("n.md"), "# Notas\n").unwrap();
+        assert!(matches!(
+            write_back(&into, "a/b/n.md", &copy, &sha),
+            Ok(Back::Found)
+        ));
+        std::fs::write(into.join("a").join("b").join("n.md"), "# Notas, half").unwrap();
+        assert!(matches!(
+            write_back(&into, "a/b/n.md", &copy, &sha),
+            Err(NotBack::There)
+        ));
+    }
+
+    /// #421, from its review: the worktree a file came from is gone only
+    /// when that is certain, and the file goes into the one asking only
+    /// then. A folder that cannot be read (closed to this user), a record
+    /// git would prune with a folder made again where it was, a record kept
+    /// (locked) with nothing there, a link where the folder was: it cannot
+    /// be told, and the file stays archived.
+    #[test]
+    fn a_worktree_is_gone_only_when_that_is_certain() {
+        let w = |prunable: bool, locked: bool| git::Worktree {
+            path: "/r/feat".into(),
+            branch: None,
+            prunable,
+            locked,
+        };
+        let closed = || Entry::Unreadable(std::io::ErrorKind::PermissionDenied.into());
+        assert_eq!(listed(Some(&w(false, false)), Entry::Folder), Origin::Here);
+        assert_eq!(listed(None, Entry::Folder), Origin::Gone);
+        assert_eq!(listed(None, Entry::Missing), Origin::Gone);
+        assert_eq!(listed(None, Entry::NoFolder), Origin::Gone);
+        assert_eq!(listed(Some(&w(true, false)), Entry::Missing), Origin::Gone);
+        for (record, entry, why) in [
+            (Some(w(false, false)), closed(), "its folder cannot be read"),
+            (None, closed(), "its folder cannot be read"),
+            (Some(w(true, false)), Entry::Folder, "git would prune it"),
+            (Some(w(false, true)), Entry::Missing, "keeps it (locked)"),
+            (Some(w(false, false)), Entry::NoFolder, "a link"),
+        ] {
+            match listed(record.as_ref(), entry) {
+                Origin::Unknown(said) => assert!(said.contains(why), "{said}"),
+                other => panic!("{record:?}: {other:?}"),
+            }
+        }
+        assert_eq!(outside_git(Entry::Folder), Origin::Here);
+        assert_eq!(outside_git(Entry::Missing), Origin::Gone);
+        assert!(matches!(outside_git(closed()), Origin::Unknown(_)));
+        assert!(matches!(outside_git(Entry::NoFolder), Origin::Unknown(_)));
+    }
+
+    /// #421, from its review: two put backs at once. They reach one file
+    /// now from any worktree: the same row asked from two, or two rows of
+    /// one path. The status is read again under the database's lock and
+    /// the file is created new: the one that goes second is refused, and
+    /// what the first wrote stays. Here the first holds the lock while the
+    /// second, already past its first look at the row, waits for it: told
+    /// by the busy handler of its connection, which SQLite calls only once
+    /// it asks for the lock, not by a time to wait.
+    #[test]
+    fn two_put_backs_at_once_never_write_over_each_other() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("repo");
+        std::fs::create_dir_all(&main).unwrap();
+        git(&main, &["init", "-q", "-b", "main"]);
+        git(
+            &main,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "start",
+            ],
+        );
+        let feat = dir.path().join("feat");
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat",
+                feat.to_str().unwrap(),
+            ],
+        );
+        let db = dir.path().join("db").join("state.db");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let mut s = Store::open(&db, Actor::default()).unwrap();
+        let archive_dir = s.md_archive_dir().unwrap();
+        std::fs::write(main.join("same.md"), "# Same\n").unwrap();
+        let mut rows = Vec::new();
+        for text in ["# Notes, first\n", "# Notes, second\n"] {
+            std::fs::write(main.join("notes.md"), text).unwrap();
+            let found = scan(&s, &main, &[]).unwrap();
+            rows.extend(archive(&mut s, &main, &archive_dir, &found).unwrap());
+        }
+        let id = |p: &str, text: &str| {
+            let sha = sha256_hex(text.as_bytes());
+            rows.iter()
+                .find(|r| r.path == p && r.sha256 == sha)
+                .unwrap()
+                .id
+        };
+        let same = id("same.md", "# Same\n");
+        let first = id("notes.md", "# Notes, first\n");
+        let second = id("notes.md", "# Notes, second\n");
+        drop(s);
+
+        // `row` put back from feat, while another put back holds the lock
+        // and does `other` (the same row, or another of the same path),
+        // writing `text` at `path` in the repository.
+        let race = |row: i64, other: i64, path: &str, text: &str| -> String {
+            let holder = rusqlite::Connection::open(&db).unwrap();
+            holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+            let mut s = Store::open(&db, Actor::default()).unwrap();
+            let waits = Arc::new(AtomicBool::new(false));
+            let told = Arc::clone(&waits);
+            s.connection_mut()
+                .busy_handler(Some(move |tries: i32| {
+                    told.store(true, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(5));
+                    tries < 2000
+                }))
+                .unwrap();
+            let (feat, archive_dir) = (feat.clone(), archive_dir.clone());
+            let asking = std::thread::spawn(move || {
+                s.md_restore(&feat, &archive_dir, row, None)
+                    .map_err(|e| e.to_string())
+            });
+            // Past its first look at the row, waiting for the lock.
+            let since = Instant::now();
+            while !waits.load(Ordering::SeqCst) {
+                if asking.is_finished() {
+                    panic!("it did not wait for the lock: {:?}", asking.join());
+                }
+                assert!(since.elapsed() < Duration::from_secs(60), "never waited");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            holder
+                .execute(
+                    "UPDATE md_files SET status = 'restored' WHERE id = ?1",
+                    [other],
+                )
+                .unwrap();
+            std::fs::write(main.join(path), text).unwrap();
+            holder.execute_batch("COMMIT").unwrap();
+            asking.join().unwrap().unwrap_err()
+        };
+
+        let err = race(same, same, "same.md", "# Same, by the first\n");
+        assert!(err.contains("was already put back"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(main.join("same.md")).unwrap(),
+            "# Same, by the first\n"
+        );
+        assert!(!feat.join("same.md").exists());
+
+        let err = race(first, second, "notes.md", "# Notes, second\n");
+        assert!(
+            err.contains("notes.md exists again in ") && err.contains("not overwritten"),
+            "{err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(main.join("notes.md")).unwrap(),
+            "# Notes, second\n"
+        );
+        let s = Store::open(&db, Actor::default()).unwrap();
+        assert_eq!(s.md_file(first).unwrap().status, "pending");
+    }
 }

@@ -737,7 +737,11 @@ enum MdCommand {
     /// Into the worktree it was archived from, whichever worktree this runs
     /// in; into this one only when that one is gone (removed or moved), or
     /// when the file was archived before nomd kept the worktree (schema
-    /// v28), with nothing saying where from.
+    /// v28), with nothing saying where from. Refused, the file still
+    /// archived, when whether it is gone cannot be told: git failing, a
+    /// worktree git would prune with a folder made again where it was
+    /// (`git worktree prune` settles it), a locked one whose folder is not
+    /// there.
     Restore {
         id: i64,
         /// Why it goes back. The note of what it became, if it was

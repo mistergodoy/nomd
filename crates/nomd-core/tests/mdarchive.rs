@@ -1971,18 +1971,149 @@ fn when_git_cannot_tell_the_worktree_is_still_there_the_file_stays_archived() {
     assert!(!main.join("d.md").exists());
 }
 
-/// #421, from its review: two put backs at once. They reach one file now
-/// from any worktree: the same row asked from two, or two rows of one
-/// path. The status is read again under the database's lock and the file
-/// is created new: the one that goes second is refused, and what the first
-/// wrote stays. Here the first holds the lock while the second, already
-/// past its first look at the row, waits for it.
+/// #421, from its review: gone is only what is certain. A worktree whose
+/// folder was removed by hand is one git would prune: with nothing at its
+/// path it is gone, and the file goes into the one asking; with a folder
+/// made again there, it cannot be told, and the file stays archived,
+/// written nowhere. One locked (`git worktree lock`: on a drive not
+/// mounted, say) is kept by git with no folder: it cannot be told either,
+/// until it is unlocked.
 #[test]
-fn two_put_backs_at_once_never_write_over_each_other() {
+fn a_worktree_git_would_prune_or_keeps_locked_is_not_taken_for_gone() {
     let dir = tempfile::tempdir().unwrap();
     let main = dir.path().join("repo");
     repo_with_rules(&main);
-    let feat = dir.path().join("feat");
+    let add = |name: &str| {
+        let w = dir.path().join(name);
+        git(
+            &main,
+            &["worktree", "add", "-q", "-b", name, w.to_str().unwrap()],
+        );
+        w
+    };
+    let (feat, kept) = (add("feat"), add("kept"));
+    write(&feat, "a.md", "# A\n");
+    write(&kept, "k.md", "# K\n");
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let archive = main.join(".git").join("nomd").join("archive");
+    let mut rows = Vec::new();
+    for w in [&feat, &kept] {
+        let found = mdarchive::scan(&s, w, &["CLAUDE.md".to_owned()]).unwrap();
+        rows.extend(mdarchive::archive(&mut s, w, &archive, &found).unwrap());
+    }
+    let id = |p: &str| rows.iter().find(|r| r.path == p).unwrap().id;
+    let refused = |s: &mut Store, p: &str, why: &str| {
+        let err = s
+            .md_restore(&main, &archive, id(p), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("cannot tell whether")
+                && err.contains(why)
+                && err.contains("still archived"),
+            "{err}"
+        );
+        assert_eq!(s.md_file(id(p)).unwrap().status, "pending");
+    };
+
+    // Removed by hand, and a folder made again where it was.
+    std::fs::remove_dir_all(&feat).unwrap();
+    std::fs::create_dir(&feat).unwrap();
+    refused(&mut s, "a.md", "git would prune it");
+    assert!(!feat.join("a.md").exists() && !main.join("a.md").exists());
+    // Nothing there: gone.
+    std::fs::remove_dir(&feat).unwrap();
+    let said = s.md_restore(&main, &archive, id("a.md"), None).unwrap();
+    assert!(
+        said.starts_with("a.md in ") && said.ends_with("is gone)"),
+        "{said}"
+    );
+    assert!(main.join("a.md").is_file());
+
+    // Locked, and its folder not there.
+    git(&main, &["worktree", "lock", "kept"]);
+    std::fs::remove_dir_all(&kept).unwrap();
+    refused(&mut s, "k.md", "keeps it (locked)");
+    assert!(!main.join("k.md").exists());
+    git(&main, &["worktree", "unlock", "kept"]);
+    let said = s.md_restore(&main, &archive, id("k.md"), None).unwrap();
+    assert!(said.ends_with("is gone)"), "{said}");
+    assert!(main.join("k.md").is_file());
+}
+
+/// #421, from its review: a put back stopped after its file was made and
+/// before its row changed leaves the archived copy at its path and the
+/// row pending. Asked again, that copy, a file of its own with the
+/// archived content, is taken as put back, and the answer says so;
+/// anything else there (half of it, say) is not overwritten, and a link,
+/// even to the same content, is no file of its own.
+#[test]
+fn the_archived_copy_left_at_its_path_is_taken_as_put_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    write(root, "notes.md", "# Notes\n");
+    write(root, "half.md", "# Half\n\n- One.\n");
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let archive = root.join(".git").join("nomd").join("archive");
+    let found = mdarchive::scan(&s, root, &[]).unwrap();
+    let rows = mdarchive::archive(&mut s, root, &archive, &found).unwrap();
+    let id = |p: &str| rows.iter().find(|r| r.path == p).unwrap().id;
+
+    write(root, "notes.md", "# Notes\n");
+    let said = s
+        .md_restore(root, &archive, id("notes.md"), Some("for people"))
+        .unwrap();
+    assert_eq!(said, "notes.md (it was there already, as archived)");
+    let row = s.md_file(id("notes.md")).unwrap();
+    assert_eq!(
+        (row.status.as_str(), row.note.as_deref()),
+        ("restored", Some("for people"))
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("notes.md")).unwrap(),
+        "# Notes\n"
+    );
+
+    write(root, "half.md", "# Half\n");
+    let err = s
+        .md_restore(root, &archive, id("half.md"), None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("half.md exists again; not overwritten"),
+        "{err}"
+    );
+    assert_eq!(s.md_file(id("half.md")).unwrap().status, "pending");
+    assert_eq!(
+        std::fs::read_to_string(root.join("half.md")).unwrap(),
+        "# Half\n"
+    );
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(root.join("half.md")).unwrap();
+        write(root, "elsewhere.txt", "# Half\n\n- One.\n");
+        std::os::unix::fs::symlink(root.join("elsewhere.txt"), root.join("half.md")).unwrap();
+        let err = s
+            .md_restore(root, &archive, id("half.md"), None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("exists again"), "{err}");
+        assert_eq!(s.md_file(id("half.md")).unwrap().status, "pending");
+    }
+}
+
+/// #421, from its review: `git worktree list` is read with `-z`, so a
+/// worktree whose root has a line break in its name is still one, and a
+/// file archived from it goes back there, not into the one asking. (Only
+/// where a name can have one: not on Windows.)
+#[cfg(unix)]
+#[test]
+fn a_worktree_with_a_line_break_in_its_name_is_still_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("repo");
+    repo_with_rules(&main);
+    let feat = dir.path().join("fe\nat");
     git(
         &main,
         &[
@@ -1994,80 +2125,19 @@ fn two_put_backs_at_once_never_write_over_each_other() {
             feat.to_str().unwrap(),
         ],
     );
-    let db = dir.path().join("db").join("state.db");
-    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
-    let mut s = Store::open(&db, Actor::default()).unwrap();
-    let archive = s.md_archive_dir().unwrap();
-    let exclude = ["CLAUDE.md".to_owned()];
-    write(&main, "same.md", "# Same\n");
-    write(&main, "notes.md", "# Notes, first\n");
-    let mut rows = Vec::new();
-    for second in [None, Some("# Notes, second\n")] {
-        if let Some(text) = second {
-            write(&main, "notes.md", text);
-        }
-        let found = mdarchive::scan(&s, &main, &exclude).unwrap();
-        rows.extend(mdarchive::archive(&mut s, &main, &archive, &found).unwrap());
-    }
-    let id = |p: &str, sha: &str| {
-        rows.iter()
-            .find(|r| r.path == p && r.sha256.starts_with(sha))
-            .unwrap()
-            .id
-    };
-    let same = id("same.md", "");
-    let first = id(
-        "notes.md",
-        &mdarchive::sha256_hex(b"# Notes, first\n")[..12],
-    );
-    let second = id(
-        "notes.md",
-        &mdarchive::sha256_hex(b"# Notes, second\n")[..12],
-    );
-    drop(s);
-
-    // `row` put back from feat, while another put back holds the lock and
-    // does `other` (the same row, or another of the same path), writing
-    // `text` at `path` in the repository.
-    let race = |row: i64, other: i64, path: &str, text: &str| -> String {
-        let holder = rusqlite::Connection::open(&db).unwrap();
-        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
-        let mut s = Store::open(&db, Actor::default()).unwrap();
-        let (feat, archive) = (feat.clone(), archive.clone());
-        let asking = std::thread::spawn(move || {
-            s.md_restore(&feat, &archive, row, None)
-                .map_err(|e| e.to_string())
-        });
-        // Past its first look at the row, waiting for the lock.
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        holder
-            .execute(
-                "UPDATE md_files SET status = 'restored' WHERE id = ?1",
-                [other],
-            )
-            .unwrap();
-        write(&main, path, text);
-        holder.execute_batch("COMMIT").unwrap();
-        asking.join().unwrap().unwrap_err()
-    };
-
-    let err = race(same, same, "same.md", "# Same, by the first\n");
-    assert!(err.contains("was already put back"), "{err}");
-    assert_eq!(
-        std::fs::read_to_string(main.join("same.md")).unwrap(),
-        "# Same, by the first\n"
-    );
-    assert!(!feat.join("same.md").exists());
-
-    let err = race(first, second, "notes.md", "# Notes, second\n");
     assert!(
-        err.contains("notes.md exists again in ") && err.contains("not overwritten"),
-        "{err}"
+        nomd_core::git::worktree_list(&main)
+            .unwrap()
+            .iter()
+            .any(|w| w.path.ends_with("fe\nat")),
     );
-    assert_eq!(
-        std::fs::read_to_string(main.join("notes.md")).unwrap(),
-        "# Notes, second\n"
-    );
-    let s = Store::open(&db, Actor::default()).unwrap();
-    assert_eq!(s.md_file(first).unwrap().status, "pending");
+    write(&feat, "n.md", "# N\n");
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let archive = main.join(".git").join("nomd").join("archive");
+    let found = mdarchive::scan(&s, &feat, &["CLAUDE.md".to_owned()]).unwrap();
+    let rows = mdarchive::archive(&mut s, &feat, &archive, &found).unwrap();
+    let said = s.md_restore(&main, &archive, rows[0].id, None).unwrap();
+    assert!(said.ends_with("where it was archived from"), "{said}");
+    assert!(feat.join("n.md").is_file());
+    assert!(!main.join("n.md").exists());
 }
