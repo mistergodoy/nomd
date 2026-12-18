@@ -20,8 +20,12 @@
 //!    goes too, and stays archived. A file with nothing but blank space in
 //!    it, or nothing at all (a `TODO.md` created and never filled), is
 //!    empty: there is nothing in it to read or convert (#354). Any other
-//!    file whose content is already in the inventory is a duplicate, a
-//!    copy of a file put back included.
+//!    file whose content is still archived on a row of its own (pending,
+//!    or converted, not as a duplicate) is a duplicate of that row. A copy
+//!    of a content whose rows were all put back, or are duplicates, is
+//!    archived to convert (#639): whether a row was converted before it
+//!    went back is not recorded, and reading it again costs a reading,
+//!    where pointing it at a row never converted would lose it.
 //! 2. **Archive** ([`archive`]): each file to convert is copied to
 //!    `<database dir>/archive/<first 12 of its SHA-256>/<its path>` (inside
 //!    `.git`, so out of the worktree and of what Claude Code loads), the
@@ -36,7 +40,10 @@
 //!    converted hands the conversion to its first duplicate still archived,
 //!    which becomes pending, the others and a later copy of the content
 //!    pointing at it (#474): otherwise the content would reach neither the
-//!    database nor, out of the worktree, the agent.
+//!    database nor, out of the worktree, the agent. So the first copy is
+//!    read again as each row is written, in the transaction of the INSERT,
+//!    which takes the database first as a put back does: a put back between
+//!    the scan and the archive may have moved it, or left none.
 //! 3. **Conversion, by the agent**: the start of the next session says
 //!    what is pending ([`Store::md_pending_line`]). The agent reads the
 //!    inventory first, then works in a fixed order (decision of the owner,
@@ -198,7 +205,10 @@ pub enum Action {
     Archive,
     /// Stays where it is, and why.
     Keep(String),
-    /// Same content as another file: archived as converted.
+    /// Same content as another file, still archived on its own or archived
+    /// before it by this scan: archived as converted, pointing at it. Which
+    /// row it points at, or whether it is archived to convert after all
+    /// (none is left), is decided again as its row is written (#474).
     Duplicate(String),
     /// Nothing but blank space, or nothing ([`is_empty_text`]): archived as
     /// converted, with [`EMPTY_NOTE`] (#354).
@@ -537,20 +547,9 @@ pub fn scan(store: &Store, root: &Path, exclude: &[String]) -> Result<Vec<Found>
                 |r| r.get(0),
             )
             .optional()?;
-        // The copy of the content still archived on its own (pending, or
-        // converted), which may be a duplicate its first copy, put back
-        // unread, handed the conversion to (#474); with none, the first
-        // row with the content.
-        let known: Option<i64> = store
-            .connection()
-            .query_row(
-                "SELECT id FROM md_files WHERE sha256 = ?1
-                  ORDER BY status = 'restored' OR duplicate_of IS NOT NULL, id
-                  LIMIT 1",
-                [&sha],
-                |r| r.get(0),
-            )
-            .optional()?;
+        // What the archive will most likely point it at: chosen again when
+        // the row is written, under the database's lock (`insert_md`).
+        let known = first_copy(store.connection(), &sha)?;
         let action = if let Some(why) = kept_by_rule(&path) {
             Action::Keep(why.to_owned())
         } else if excluded.is_match(&path) {
@@ -603,7 +602,9 @@ fn is_symlink(path: &Path) -> bool {
 /// stops the archive with an error that names the file, left in place
 /// with nothing recorded; the files archived before it stay archived. A
 /// symbolic link is archived by the content it points to, read before
-/// anything moves (#273).
+/// anything moves (#273). Whether a file is a duplicate, and of which row,
+/// is decided again as its row is written ([`Action::Duplicate`]): what
+/// the scan said may have changed since.
 pub fn archive(
     store: &mut Store,
     root: &Path,
@@ -619,39 +620,44 @@ pub fn archive(
         .collect();
     let mut written = Vec::new();
     for f in found {
-        let duplicate_of = match &f.action {
-            Action::Keep(_) => continue,
-            Action::Archive | Action::Empty => None,
-            Action::Duplicate(of) => Some(match of.strip_prefix("md #") {
-                Some(id) => id.parse::<i64>().map_err(|_| Error::invalid(of.clone()))?,
-                None => written
-                    .iter()
-                    .find(|w: &&MdFile| w.path == *of)
-                    .map(|w| w.id)
-                    .ok_or_else(|| Error::invalid(format!("{}: {of} not archived", f.path)))?,
-            }),
-        };
+        if matches!(f.action, Action::Keep(_)) {
+            continue;
+        }
         let rel = format!("{}/{}", &f.sha256[..12], f.path);
         let link = linked.remove(f.path.as_str());
-        let id = archive_one(
-            store,
-            f,
-            &rel,
-            duplicate_of,
-            root,
-            &archive_root.join(&rel),
-            link,
-        )
-        .map_err(|why| {
-            let before = match written.len() {
-                0 => String::new(),
-                n => format!(" ({n} file(s) archived before it: `nomd md ls`)"),
-            };
-            Error::invalid(format!("{}: {why}; left in place{before}", f.path))
-        })?;
+        let id =
+            archive_one(store, f, &rel, root, &archive_root.join(&rel), link).map_err(|why| {
+                let before = match written.len() {
+                    0 => String::new(),
+                    n => format!(" ({n} file(s) archived before it: `nomd md ls`)"),
+                };
+                Error::invalid(format!("{}: {why}; left in place{before}", f.path))
+            })?;
         written.push(store.md_file(id)?);
     }
     Ok(written)
+}
+
+/// The row a new copy of the content `sha256` is a duplicate of: the first
+/// still archived on its own, pending or converted, whose conversion stands
+/// for the copy's. That may be a duplicate its first copy, put back unread,
+/// handed the conversion to (`hand_over`, #474). Never a row put back, nor
+/// a duplicate: whether a row put back was converted before it went back
+/// is not recorded, and a duplicate is converted only as a copy of another
+/// (#639). With none, the copy is archived to convert: a content read
+/// before and put back is read again, which costs a reading and duplicates
+/// nothing, as the agent searches before it records.
+fn first_copy(conn: &rusqlite::Connection, sha256: &str) -> Result<Option<i64>> {
+    Ok(conn
+        .query_row(
+            "SELECT id FROM md_files
+              WHERE sha256 = ?1
+                AND (status = 'pending' OR status = 'converted' AND duplicate_of IS NULL)
+              ORDER BY id LIMIT 1",
+            [sha256],
+            |r| r.get(0),
+        )
+        .optional()?)
 }
 
 /// The note of a duplicate of row `of`, archived as converted.
@@ -701,21 +707,31 @@ fn hand_over(conn: &rusqlite::Connection, first: i64) -> Result<Option<(i64, Str
 
 /// The row of `f`, archived at `rel` from the worktree at `root`. Returns
 /// its id.
-fn insert_md(
-    store: &Store,
-    f: &Found,
-    rel: &str,
-    duplicate_of: Option<i64>,
-    root: &Path,
-) -> Result<i64> {
+///
+/// Whether it is a duplicate, and of which row ([`first_copy`]), is read
+/// here, in the transaction of the INSERT, which takes the database first,
+/// as a put back does (#474): not what the scan said, which another
+/// process may have changed since. A put back of the row the scan named,
+/// before its conversion, may have handed the conversion to a duplicate,
+/// or left no row still archived; pointing at it, the copy would be
+/// converted only by a row that never will be. And another scan may have
+/// archived the content in between: the copy is its duplicate.
+fn insert_md(store: &Store, f: &Found, rel: &str, root: &Path) -> Result<i64> {
+    let tx = rusqlite::Transaction::new_unchecked(
+        store.connection(),
+        rusqlite::TransactionBehavior::Immediate,
+    )?;
+    let duplicate_of = match f.action {
+        Action::Empty => None,
+        _ => first_copy(&tx, &f.sha256)?,
+    };
     // Converted as it is archived: a duplicate, read in its first copy, and
     // an empty file, with nothing to read (#354).
     let converted: Option<String> = match duplicate_of {
         Some(of) => Some(duplicate_note(of)),
         None => (f.action == Action::Empty).then(|| EMPTY_NOTE.to_owned()),
     };
-    let conn = store.connection();
-    conn.execute(
+    tx.execute(
         "INSERT INTO md_files(path, sha256, bytes, lines, parts, archive_path, status,
                               duplicate_of, done_at, session_id, note, worktree)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6,
@@ -736,7 +752,9 @@ fn insert_md(
             root.to_string_lossy()
         ],
     )?;
-    Ok(conn.last_insert_rowid())
+    let id = tx.last_insert_rowid();
+    tx.commit()?;
+    Ok(id)
 }
 
 /// Archives `f`, in the worktree at `root`, to `to` (`rel` in the
@@ -750,7 +768,6 @@ fn archive_one(
     store: &Store,
     f: &Found,
     rel: &str,
-    duplicate_of: Option<i64>,
     root: &Path,
     to: &Path,
     link: Option<std::io::Result<Vec<u8>>>,
@@ -798,7 +815,7 @@ fn archive_one(
             let _ = std::fs::remove_file(to);
         }
     };
-    let id = insert_md(store, f, rel, duplicate_of, root).map_err(|e| {
+    let id = insert_md(store, f, rel, root).map_err(|e| {
         undo_copy();
         format!("cannot record it ({e})")
     })?;

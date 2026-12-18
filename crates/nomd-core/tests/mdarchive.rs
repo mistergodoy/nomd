@@ -952,11 +952,189 @@ fn the_first_copy_put_back_before_its_conversion_hands_it_to_its_duplicate() {
         action("app/CLAUDE.md"),
         Action::Duplicate(format!("md #{}", claude.id))
     );
+    // And recorded so.
+    let later = mdarchive::archive(&mut s, root, &archive, &again).unwrap();
+    assert_eq!(later.len(), 1);
+    assert_eq!(later[0].path, "app/CLAUDE.md");
+    assert_eq!(
+        state(&s, later[0].id),
+        (
+            "converted".into(),
+            Some(claude.id),
+            Some(format!("same content as md #{}", claude.id))
+        )
+    );
+    assert!(root.join("app/CLAUDE.md").symlink_metadata().is_err());
 
     // Read and closed as any first copy.
     s.md_part(&archive, claude.id, 1).unwrap();
     s.md_done(claude.id, "rule R1", false).unwrap();
     assert!(s.md_pending_line().unwrap().is_none());
+}
+
+/// #474, review: the scan names the first copy, but the row is written
+/// later, and a put back in between may have moved the conversion. The
+/// copy points at the row still archived on its own as it is written,
+/// not at the one the scan named: put back unread in turn, that row hands
+/// the conversion on to it.
+#[test]
+fn a_copy_archived_after_a_put_back_follows_the_copy_to_convert_then() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let archive = root.join(".git").join("nomd").join("archive");
+    let rows = copies(&mut s, root, &archive, &["AGENTS.md", "CLAUDE.md"]);
+    let (agents, claude) = (rows[0].clone(), rows[1].clone());
+
+    write(
+        root,
+        "app/CLAUDE.md",
+        "# Rules\n\n- Run the tests before a commit.\n",
+    );
+    let found = mdarchive::scan(&s, root, &[]).unwrap();
+    let new = found.iter().find(|f| f.path == "app/CLAUDE.md").unwrap();
+    assert_eq!(new.action, Action::Duplicate(format!("md #{}", agents.id)));
+    // Another process puts the first copy back, unread, meanwhile.
+    s.md_restore(root, &archive, agents.id, None).unwrap();
+    assert_eq!(state(&s, claude.id), ("pending".into(), None, None));
+
+    let written = mdarchive::archive(&mut s, root, &archive, &found).unwrap();
+    assert_eq!(written.len(), 1);
+    let app = &written[0];
+    assert_eq!(app.path, "app/CLAUDE.md");
+    assert_eq!(
+        state(&s, app.id),
+        (
+            "converted".into(),
+            Some(claude.id),
+            Some(format!("same content as md #{}", claude.id))
+        )
+    );
+
+    // The copy to convert put back unread too: the new copy takes it.
+    let said = s.md_restore(root, &archive, claude.id, None).unwrap();
+    assert_eq!(
+        said,
+        format!(
+            "CLAUDE.md; md #{} app/CLAUDE.md, archived as its duplicate, is now the copy to convert",
+            app.id
+        )
+    );
+    assert_eq!(state(&s, app.id), ("pending".into(), None, None));
+    let line = s.md_pending_line().unwrap().unwrap();
+    assert!(
+        line.contains(&format!("md #{} app/CLAUDE.md", app.id)),
+        "{line}"
+    );
+}
+
+/// #639: a copy of a content whose rows were all put back is archived to
+/// convert, not as a duplicate of a row put back, which may never have
+/// been converted (the row does not say). The same when the only row
+/// still archived is put back between the scan and the archive. A
+/// content converted and still archived keeps its copies as duplicates.
+#[test]
+fn a_copy_of_a_content_put_back_is_archived_to_convert() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    let text = "# Rules\n\n- Run the tests before a commit.\n";
+    write(root, "AGENTS.md", text);
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let archive = root.join(".git").join("nomd").join("archive");
+    let found = mdarchive::scan(&s, root, &[]).unwrap();
+    let agents = mdarchive::archive(&mut s, root, &archive, &found).unwrap()[0].clone();
+    assert_eq!(
+        s.md_restore(root, &archive, agents.id, Some("for another tool"))
+            .unwrap(),
+        "AGENTS.md"
+    );
+
+    // A copy for Claude Code, made from the file put back.
+    write(root, "CLAUDE.md", text);
+    let found = mdarchive::scan(&s, root, &[]).unwrap();
+    let action = |found: &[mdarchive::Found], p: &str| {
+        found.iter().find(|f| f.path == p).unwrap().action.clone()
+    };
+    assert_eq!(action(&found, "CLAUDE.md"), Action::Archive);
+    let claude = mdarchive::archive(&mut s, root, &archive, &found).unwrap()[0].clone();
+    assert_eq!(claude.path, "CLAUDE.md");
+    assert_eq!(state(&s, claude.id), ("pending".into(), None, None));
+    let line = s.md_pending_line().unwrap().unwrap();
+    assert!(
+        line.contains(&format!("md #{} CLAUDE.md", claude.id)),
+        "{line}"
+    );
+
+    // Named by the scan, put back before the archive: none left.
+    write(root, "GEMINI.md", text);
+    let found = mdarchive::scan(&s, root, &[]).unwrap();
+    assert_eq!(
+        action(&found, "GEMINI.md"),
+        Action::Duplicate(format!("md #{}", claude.id))
+    );
+    s.md_restore(root, &archive, claude.id, None).unwrap();
+    let gemini = mdarchive::archive(&mut s, root, &archive, &found).unwrap()[0].clone();
+    assert_eq!(gemini.path, "GEMINI.md");
+    assert_eq!(state(&s, gemini.id), ("pending".into(), None, None));
+
+    // Converted and still archived: a copy is its duplicate.
+    s.md_part(&archive, gemini.id, 1).unwrap();
+    s.md_done(gemini.id, "rule R1", false).unwrap();
+    write(root, "docs/AGENTS.md", text);
+    let found = mdarchive::scan(&s, root, &[]).unwrap();
+    assert_eq!(
+        action(&found, "docs/AGENTS.md"),
+        Action::Duplicate(format!("md #{}", gemini.id))
+    );
+    let docs = mdarchive::archive(&mut s, root, &archive, &found).unwrap()[0].clone();
+    assert_eq!(
+        state(&s, docs.id),
+        (
+            "converted".into(),
+            Some(gemini.id),
+            Some(format!("same content as md #{}", gemini.id))
+        )
+    );
+    assert!(s.md_pending_line().unwrap().is_none());
+}
+
+/// #474, review: a file the scan found new, whose content another scan
+/// (of another worktree) archives before its row is written, is that
+/// one's duplicate: the content is read once.
+#[test]
+fn a_content_archived_by_another_scan_meanwhile_is_read_once() {
+    let one = tempfile::tempdir().unwrap();
+    let two = tempfile::tempdir().unwrap();
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let archive = one.path().join(".git").join("nomd").join("archive");
+    git(two.path(), &["init", "-q"]);
+    write(
+        two.path(),
+        "AGENTS.md",
+        "# Rules\n\n- Run the tests before a commit.\n",
+    );
+    let found = mdarchive::scan(&s, two.path(), &[]).unwrap();
+    assert_eq!(found[0].action, Action::Archive);
+
+    let first = copies(&mut s, one.path(), &archive, &["AGENTS.md"])[0].clone();
+    let rows = mdarchive::archive(&mut s, two.path(), &archive, &found).unwrap();
+    assert_eq!(
+        state(&s, rows[0].id),
+        (
+            "converted".into(),
+            Some(first.id),
+            Some(format!("same content as md #{}", first.id))
+        )
+    );
+    assert!(two.path().join("AGENTS.md").symlink_metadata().is_err());
+    let pending: Vec<i64> = s
+        .md_files(Some("pending"))
+        .unwrap()
+        .iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(pending, [first.id]);
 }
 
 /// #474, three copies: the first duplicate takes the place of the first
