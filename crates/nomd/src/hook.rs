@@ -593,7 +593,12 @@ pub fn misplaced_harness() -> ExitCode {
 /// 9fab4ef): the hooks of the other harnesses are written whole by `init`
 /// ([`Harness::hook_args`]), so a line of theirs clap refuses is one this
 /// nomd did not write, nor can read for sure, which must not bar the
-/// message either.
+/// message either. A line clap takes is no refused line, with a harness
+/// or not: `nomd hook --harness codex prompt --db <missing>` runs the
+/// hook, which fails as Claude Code's does ([`respond`], review of
+/// 83e0bb5): a `--db` (or `NOMD_DB`) that does not exist is an error
+/// someone fixes on the spot, and the message's hook blocks on it, as on
+/// a broken database (decision #200).
 pub fn refused(e: &clap::Error, event: Option<&str>, harness: Option<&NamedHarness>) -> ExitCode {
     let _ = e.print();
     if let Some(named) = harness {

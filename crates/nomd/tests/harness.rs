@@ -428,6 +428,91 @@ fn a_refused_hook_line_that_names_a_harness_never_blocks() {
     }
 }
 
+/// #648 (review of 83e0bb5): a hook given a database that is not there,
+/// with `--db` (before the command, or at the end of the line, after the
+/// event: `nomd hook --harness codex prompt --db <missing>`, a line clap
+/// takes) or `NOMD_DB`, fails as Claude Code's does, whatever the harness
+/// (decision #200: a `--db` that does not exist is an error someone fixes
+/// on the spot): the message's hook blocks (2), the others fail without
+/// blocking (1), the path named on stderr and nothing on stdout. It is not
+/// a line clap refused, which names a harness and never blocks
+/// (`hook::refused`). Nothing is created at the path, and the database
+/// found otherwise is left alone.
+#[test]
+fn a_hook_given_a_database_that_is_not_there_fails_as_claude_codes_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = project(d, &[]);
+    let missing = d.join("elsewhere").join("state.db");
+    let path = missing.to_str().unwrap();
+    let cwd = d.to_str().unwrap();
+    let inputs = [
+        (
+            "prompt",
+            json!({"session_id": "s", "cwd": cwd, "prompt": [{"type": "text", "text": "hi"}]}),
+        ),
+        (
+            "session-start",
+            json!({"session_id": "s", "cwd": cwd, "source": "startup"}),
+        ),
+        ("stop", json!({"session_id": "s", "cwd": cwd})),
+        (
+            "pre-tool-use",
+            json!({"session_id": "s", "cwd": cwd, "tool_name": "mcp__nomd__todo",
+                   "tool_use_id": "tu_1", "tool_call_id": "tc_1"}),
+        ),
+    ];
+    for harness in [
+        None,
+        Some("codex"),
+        Some("kimi"),
+        Some("opencode"),
+        Some("zcode"),
+    ] {
+        for given in ["--db before", "--db at the end", "NOMD_DB"] {
+            for (event, input) in &inputs {
+                let mut args = Vec::new();
+                if given == "--db before" {
+                    args.extend(["--db", path]);
+                }
+                args.push("hook");
+                if let Some(h) = harness {
+                    args.extend(["--harness", h]);
+                }
+                args.push(event);
+                if given == "--db at the end" {
+                    args.extend(["--db", path]);
+                }
+                let env: &[(&str, &str)] = if given == "NOMD_DB" {
+                    &[("NOMD_DB", path)]
+                } else {
+                    &[]
+                };
+                let out = run(d, &db, &args, &input.to_string(), env);
+                let err = String::from_utf8_lossy(&out.stderr);
+                let code = if *event == "prompt" { 2 } else { 1 };
+                assert_eq!(out.status.code(), Some(code), "{args:?} ({given}): {err}");
+                assert!(
+                    err.contains(path) && err.contains("does not exist; run `nomd init`"),
+                    "{args:?} ({given}): {err}"
+                );
+                assert!(out.stdout.is_empty(), "{args:?} ({given})");
+            }
+        }
+    }
+    assert!(!missing.exists(), "nothing made at the path given");
+    assert!(!missing.parent().unwrap().exists());
+    let sessions: i64 = Store::open(&db, Actor::default())
+        .unwrap()
+        .connection()
+        .query_row("SELECT count(*) FROM sessions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        sessions, 0,
+        "no hook worked in the database found otherwise"
+    );
+}
+
 /// #648: the agent's commands work in the session its harness names in the
 /// environment, read in the list's order (`harness::SESSION_ENV`): nomd's
 /// own variable first, then Claude Code's, Kimi Code's and OpenCode's; one
