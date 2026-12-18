@@ -63,13 +63,16 @@
 //! of the one asking says: a worktree `git worktree list` no longer gives
 //! there, or gives as one to prune with nothing at its path. Still there
 //! is a record of it and its checkout at its path: what git reads in the
-//! folder leads to that record, and back. When that cannot be told (git
-//! on disk that does not answer, a folder made again where one to prune
-//! was, a folder there that is not its checkout, a locked one with no
-//! folder, a link where it was, a folder that cannot be read), the file
-//! stays archived. Not refused when asked from another worktree: the
-//! agent converting in one, whose `md_done` with `keep` runs there, would
-//! have no way left to put the file back where the user wants it.
+//! folder leads to that record, and the record names back the folder's
+//! own `.git` (not the file it leads to: a link to another worktree's
+//! `.git`, a hard link or a copy of it lead to that one's record, which
+//! names that one's). When that cannot be told (git on disk that does not
+//! answer, a folder made again where one to prune was, a folder there
+//! that is not its checkout, a locked one with no folder, a link where it
+//! was, a folder that cannot be read), the file stays archived. Not
+//! refused when asked from another worktree: the agent converting in one,
+//! whose `md_done` with `keep` runs there, would have no way left to put
+//! the file back where the user wants it.
 //!
 //! **Putting a file back** (#421): the worktree's own folder is held open
 //! from the moment it is taken for the one the file goes into: the one it
@@ -1051,50 +1054,41 @@ fn outside_git(entry: &Entry) -> Origin {
 /// record is the main worktree's: what git reads in it leads to the
 /// repository's record of it, and back. The main one: its `.git` is that
 /// dir, or a file (`gitdir: <path>`) pointing at it. Another: its `.git`
-/// is a file pointing at `<common>/worktrees/<id>`, whose `gitdir` points
-/// back at this `.git`. `git worktree list` checks none of it for a
-/// worktree locked (it never says one is to prune), and for one not
-/// locked only that something is at `<dir>/.git`: a folder made again
-/// where one was, with no checkout, would pass for it.
+/// is a file pointing at `<common>/worktrees/<id>`, whose `gitdir` names
+/// back this very `.git` ([`names_own`]). `git worktree list` checks none
+/// of it for a worktree locked (it never says one is to prune), and for
+/// one not locked only that something is at `<dir>/.git`: a folder made
+/// again where one was, with no checkout, would pass for it, and so would
+/// one whose `.git` leads to another worktree's record.
 ///
 /// The `.git` is read in the folder held, by its name there. A symbolic
-/// link (or a junction) as `.git`, which git follows, is followed too, by
-/// the folder's path ([`origin`] checks, once all is read, that the path
-/// still leads to the folder held).
+/// link (or a junction) as `.git`, which git follows, is followed too
+/// ([`Folder::follow`]: only to a file or a folder, never waiting on a
+/// FIFO), and it is that link, not what it leads to, that the record must
+/// name back.
 fn checked_out(dir: &Root, common: &Path, main: bool) -> bool {
     let name = std::ffi::OsStr::new(".git");
-    let (id, text) = match dir.dir.look(name) {
-        Ok(Some(m)) if m.kind == Kind::Folder => {
-            return main && Id::of_path(common).is_ok_and(|c| c == m.id);
-        }
-        Ok(Some(m)) if m.kind == Kind::File => {
-            let Ok(Some(mut file)) = dir.dir.read(name) else {
-                return false;
-            };
-            let Ok(seen) = Meta::of(&file) else {
-                return false;
-            };
-            let mut text = Vec::new();
-            if std::io::Read::read_to_end(&mut file, &mut text).is_err() {
-                return false;
-            }
-            (seen.id, text)
-        }
-        Ok(Some(m)) if m.kind == Kind::Link => {
-            let dotgit = dir.at.join(name);
-            let (Ok(followed), Ok(id)) = (std::fs::metadata(&dotgit), Id::of_path(&dotgit)) else {
-                return false;
-            };
-            if followed.is_dir() {
-                return main && Id::of_path(common).is_ok_and(|c| c == id);
-            }
-            let Ok(text) = std::fs::read(&dotgit) else {
-                return false;
-            };
-            (id, text)
-        }
-        _ => return false,
+    let Ok(Some(entry)) = dir.dir.look(name) else {
+        return false;
     };
+    let common_is = |id: Id| main && Id::of_path(common).is_ok_and(|c| c == id);
+    let mut file = match entry.kind {
+        Kind::Folder => return common_is(entry.id),
+        Kind::File => match dir.dir.read(name) {
+            Ok(Some(file)) if Meta::of(&file).is_ok_and(|m| m.id == entry.id) => file,
+            _ => return false,
+        },
+        Kind::Link => match dir.dir.follow(name, &dir.at.join(name)) {
+            Ok(Some(folder::Reached::Folder(id))) => return common_is(id),
+            Ok(Some(folder::Reached::File(file))) => file,
+            _ => return false,
+        },
+        Kind::Other => return false,
+    };
+    let mut text = Vec::new();
+    if std::io::Read::read_to_end(&mut file, &mut text).is_err() {
+        return false;
+    }
     let Some(record) = pointed(text, "gitdir: ", &dir.at) else {
         return false;
     };
@@ -1109,7 +1103,23 @@ fn checked_out(dir: &Root, common: &Path, main: bool) -> bool {
         && std::fs::read(record.join("gitdir"))
             .ok()
             .and_then(|back| pointed(back, "", &record))
-            .is_some_and(|back| Id::of_path(&back).is_ok_and(|b| b == id))
+            .is_some_and(|back| names_own(dir, &back, &entry))
+}
+
+/// Whether `back`, the `gitdir` of a worktree's record in the repository,
+/// names the `.git` of `dir`, the folder held, `entry` being what that is
+/// (itself, a link not followed): the entry `.git` in that folder, still
+/// the one looked at. Not the file it leads to: a `.git` that is a link to
+/// another worktree's, a hard link to it or a copy of it leads to that
+/// one's record, whose `gitdir` names that one's `.git`, the same file as
+/// what this one leads to (#421, from its 5th review); git, run in `dir`,
+/// would take it for that worktree.
+fn names_own(dir: &Root, back: &Path, entry: &Meta) -> bool {
+    back.file_name() == Some(std::ffi::OsStr::new(".git"))
+        && back
+            .parent()
+            .is_some_and(|up| Id::of_path(up).is_ok_and(|id| id == dir.id))
+        && matches!(Meta::at(back), Ok(Some(m)) if m.id == entry.id && m.kind == entry.kind)
 }
 
 /// The path written after `prefix` in `text`, the content of a file in
@@ -3284,7 +3294,7 @@ mod tests {
     /// worktree, and back: not a folder made again where it was, not one
     /// with a `.git` pointing at the repository (which gives any folder
     /// its toplevel and common dir), not a copy of another worktree's
-    /// `.git`.
+    /// `.git`, nor a link or a hard link to it.
     #[test]
     fn a_folder_is_a_worktree_only_as_its_checkout() {
         let dir = tempfile::tempdir().unwrap();
@@ -3336,6 +3346,46 @@ mod tests {
         // A copy of feat's `.git`: its record points back at feat.
         std::fs::copy(feat.join(".git"), other.join(".git")).unwrap();
         assert!(!checked_out(&held(&other), &common, false));
+
+        // Another worktree, registered, whose `.git` leads to feat's record
+        // (#421, from its 5th review): a hard link to feat's `.git`, or a
+        // symbolic link to it (on Windows where this machine makes one).
+        // feat's record names back feat's `.git`, the file this one leads
+        // to, but not this one.
+        let bee = dir.path().join("bee");
+        git(
+            &main,
+            &["worktree", "add", "-q", "-b", "bee", bee.to_str().unwrap()],
+        );
+        let (dotgit, own) = (bee.join(".git"), std::fs::read(bee.join(".git")).unwrap());
+        assert!(checked_out(&held(&bee), &common, false));
+        std::fs::remove_file(&dotgit).unwrap();
+        std::fs::hard_link(feat.join(".git"), &dotgit).unwrap();
+        assert!(!checked_out(&held(&bee), &common, false), "a hard link");
+        std::fs::remove_file(&dotgit).unwrap();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(feat.join(".git"), &dotgit).map(|()| true);
+        #[cfg(windows)]
+        let linked = match std::os::windows::fs::symlink_file(feat.join(".git"), &dotgit) {
+            Err(e) if e.raw_os_error() == Some(1314) => Ok(false),
+            made => made.map(|()| true),
+        };
+        if linked.unwrap() {
+            assert!(!checked_out(&held(&bee), &common, false), "a symbolic link");
+            std::fs::remove_file(&dotgit).unwrap();
+        }
+        // On Unix a symbolic link to a FIFO: not opened, not waited on.
+        #[cfg(unix)]
+        {
+            let fifo = dir.path().join("fifo");
+            let out = Command::new("mkfifo").arg(&fifo).output().unwrap();
+            assert!(out.status.success(), "mkfifo: {out:?}");
+            std::os::unix::fs::symlink(&fifo, &dotgit).unwrap();
+            assert!(!checked_out(&held(&bee), &common, false), "a FIFO");
+            std::fs::remove_file(&dotgit).unwrap();
+        }
+        std::fs::write(&dotgit, own).unwrap();
+        assert!(checked_out(&held(&bee), &common, false));
 
         // A `.git` that is a link, which git follows (#421, from its 4th
         // review): to the repository's folder (on Windows a junction), or

@@ -74,6 +74,16 @@ pub(crate) enum Sub {
     NotFolder,
 }
 
+/// What [`Folder::follow`] found a name leads to.
+pub(crate) enum Reached {
+    /// A folder: which one.
+    Folder(Id),
+    /// A file, open to read.
+    File(File),
+    /// Anything else (a FIFO, a device, a socket): not read.
+    Other,
+}
+
 /// What [`Folder::remove`] did.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Removed {
@@ -200,6 +210,19 @@ impl Folder {
         sys::read(self, name)
     }
 
+    /// What `name` here leads to, a link there followed, as git follows a
+    /// `.git` that is a link (#421): a folder, a file open to read, or
+    /// anything else, which is not read. A FIFO or a device it leads to is
+    /// looked at, not opened, and one put there in between is not waited on
+    /// (opened without waiting, and its kind told by what was opened).
+    /// `None` when nothing is there, or a link that leads nowhere. `path`
+    /// is the entry's path, by which Windows opens it (the folder held does
+    /// not move meanwhile, nor one above it); Unix opens it by its name in
+    /// the folder held.
+    pub(crate) fn follow(&self, name: &OsStr, path: &Path) -> io::Result<Option<Reached>> {
+        sys::follow(&self.0, name, path)
+    }
+
     /// Gives `file`, made here ([`Folder::create`]) under `from`, the name
     /// `to`, if nothing has it (`AlreadyExists` otherwise): never in place
     /// of what another process put there.
@@ -235,7 +258,7 @@ pub(crate) fn not_empty(e: &io::Error) -> bool {
 
 #[cfg(unix)]
 mod sys {
-    use super::{Folder, Id, Kind, Meta, Removed, TRIES, fresh};
+    use super::{Folder, Id, Kind, Meta, Reached, Removed, TRIES, fresh};
     use rustix::fs::{AtFlags, FileType, Mode, OFlags};
     use rustix::io::Errno;
     use std::ffi::OsStr;
@@ -377,6 +400,35 @@ mod sys {
         Ok((now.kind == Kind::File && now.id == seen.id).then_some(file))
     }
 
+    /// Looked at first, the link followed (`statat` without
+    /// `AT_SYMLINK_NOFOLLOW`): only a file is opened, and without waiting
+    /// (`O_NONBLOCK`, so a FIFO put there in between does not hang it);
+    /// what was opened must be a file, the one looked at.
+    pub(super) fn follow(dir: &File, name: &OsStr, _: &Path) -> io::Result<Option<Reached>> {
+        let seen = match rustix::fs::statat(dir, name, AtFlags::empty()) {
+            Ok(st) => meta_of(&st),
+            Err(Errno::NOENT) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        match seen.kind {
+            Kind::Folder => return Ok(Some(Reached::Folder(seen.id))),
+            Kind::File => {}
+            Kind::Link | Kind::Other => return Ok(Some(Reached::Other)),
+        }
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK;
+        let file: File = match rustix::fs::openat(dir, name, flags, Mode::empty()) {
+            Ok(fd) => fd.into(),
+            Err(Errno::NOENT) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let now = meta(&file)?;
+        Ok(Some(if now.kind == Kind::File && now.id == seen.id {
+            Reached::File(file)
+        } else {
+            Reached::Other
+        }))
+    }
+
     pub(super) fn rename(dir: &File, from: &OsStr, file: &File, to: &OsStr) -> io::Result<()> {
         #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
         {
@@ -419,7 +471,7 @@ mod sys {
 
 #[cfg(windows)]
 mod sys {
-    use super::{Folder, Id, Kind, Meta, Removed};
+    use super::{Folder, Id, Kind, Meta, Reached, Removed};
     use nomd_win::At;
     use std::ffi::OsStr;
     use std::fs::File;
@@ -528,6 +580,35 @@ mod sys {
             Err(e) => return Err(e),
         };
         Ok((meta(&file)?.kind == Kind::File).then_some(file))
+    }
+
+    /// By its path, the link followed, shared every way as
+    /// [`std::fs::read`] opens it; what was opened tells what it is. A
+    /// Windows file system holds no FIFO.
+    pub(super) fn follow(_: &File, _: &OsStr, path: &Path) -> io::Result<Option<Reached>> {
+        let file = match std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        let now = meta(&file)?;
+        Ok(Some(match now.kind {
+            Kind::Folder => Reached::Folder(now.id),
+            Kind::File => Reached::File(file),
+            Kind::Link | Kind::Other => Reached::Other,
+        }))
     }
 
     pub(super) fn rename(dir: &File, _: &OsStr, file: &File, to: &OsStr) -> io::Result<()> {

@@ -2115,6 +2115,75 @@ fn a_link_where_the_worktree_was_is_not_the_one_asking() {
     assert!(main.join("f.md").is_file());
 }
 
+/// #421, from its 5th review: a worktree whose `.git` leads to another
+/// worktree's record is not its checkout, though that record names back
+/// the file it leads to: a hard link to the other's `.git`, a symbolic
+/// link to it (where this machine makes one) or a copy. git, run there,
+/// would take it for the other one. Locked, as there, git says nothing of
+/// it: the file stays archived, written in no worktree. With its own
+/// `.git` back, it goes there.
+#[test]
+fn a_worktree_whose_git_leads_to_another_ones_record_is_not_its_checkout() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("repo");
+    repo_with_rules(&main);
+    let add = |name: &str| {
+        let w = dir.path().join(name);
+        git(
+            &main,
+            &["worktree", "add", "-q", "-b", name, w.to_str().unwrap()],
+        );
+        w
+    };
+    let (feat, bee) = (add("feat"), add("bee"));
+    write(&bee, "b.md", "# B\n");
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let archive = main.join(".git").join("nomd").join("archive");
+    let found = mdarchive::scan(&s, &bee, &["CLAUDE.md".to_owned()]).unwrap();
+    let rows = mdarchive::archive(&mut s, &bee, &archive, &found).unwrap();
+    let b = rows[0].id;
+    git(&main, &["worktree", "lock", "bee"]);
+    let dotgit = bee.join(".git");
+    let own = std::fs::read(&dotgit).unwrap();
+    let refused = |s: &mut Store, how: &str| {
+        let err = s
+            .md_restore(&main, &archive, b, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("cannot tell whether")
+                && err
+                    .contains("keeps it (locked), and the folder at its path is not its checkout")
+                && err.contains("still archived"),
+            "{how}: {err}"
+        );
+        for w in [&main, &feat, &bee] {
+            assert!(!w.join("b.md").exists(), "{how}: {}", w.display());
+        }
+        assert_eq!(s.md_file(b).unwrap().status, "pending", "{how}");
+    };
+
+    std::fs::remove_file(&dotgit).unwrap();
+    std::fs::hard_link(feat.join(".git"), &dotgit).unwrap();
+    refused(&mut s, "a hard link");
+    std::fs::remove_file(&dotgit).unwrap();
+    if symlink(&feat.join(".git"), &dotgit, false) {
+        refused(&mut s, "a symbolic link");
+        std::fs::remove_file(&dotgit).unwrap();
+    }
+    std::fs::copy(feat.join(".git"), &dotgit).unwrap();
+    refused(&mut s, "a copy");
+
+    std::fs::write(&dotgit, own).unwrap();
+    let said = s.md_restore(&main, &archive, b, None).unwrap();
+    assert!(
+        said.starts_with("b.md in ") && said.ends_with(", where it was archived from"),
+        "{said}"
+    );
+    assert!(bee.join("b.md").is_file());
+    assert!(!feat.join("b.md").exists() && !main.join("b.md").exists());
+}
+
 /// #421, from its review: a put back stopped after its file was made and
 /// before its row changed leaves the archived copy at its path and the
 /// row pending. Asked again, that copy, a file of its own with the
