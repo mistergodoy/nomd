@@ -501,7 +501,7 @@ fn failure(event: Option<Event>) -> ExitCode {
 /// (`Some(None)`: none). Only for a command line clap refused (#289), which
 /// therefore cannot be read with clap: the words that are not options,
 /// `--db` (the one global option with a value) and `--harness` taking the
-/// next word.
+/// next word, unless that word is a `--harness` ([`words`]).
 pub fn invoked(args: impl IntoIterator<Item = OsString>) -> Option<Option<String>> {
     let (words, _) = words(args);
     let mut words = words.into_iter();
@@ -529,14 +529,22 @@ pub fn invoked_harness(args: impl IntoIterator<Item = OsString>) -> Option<Named
 /// The words of a command line that are not options, and the harness it
 /// names ([`invoked_harness`]). The first word is the command (`hook`) and
 /// the second its event: a `--harness` once two are read comes after it.
+/// A `--harness` (or `--harness=<h>`) is one wherever it comes, never the
+/// value of the option before it (#648, review of 9fab4ef): in `nomd hook
+/// prompt --db --harness=codex`, which clap refuses for the `--db` with no
+/// value, the harness is codex, after the event, not the `--db`'s file.
 fn words(args: impl IntoIterator<Item = OsString>) -> (Vec<String>, Option<NamedHarness>) {
+    /// The word after an option, as its value: none if it is a `--harness`.
+    fn value(args: &mut std::iter::Peekable<impl Iterator<Item = OsString>>) -> Option<OsString> {
+        args.next_if(|w| w != "--harness" && !w.to_string_lossy().starts_with("--harness="))
+    }
     let mut words = Vec::new();
     let mut harness = None;
-    let mut args = args.into_iter().skip(1);
+    let mut args = args.into_iter().skip(1).peekable();
     while let Some(arg) = args.next() {
         let text = arg.to_string_lossy();
         let name = if arg == "--harness" {
-            Some(args.next().map(|w| w.to_string_lossy().into_owned()))
+            Some(value(&mut args).map(|w| w.to_string_lossy().into_owned()))
         } else {
             text.strip_prefix("--harness=").map(|h| Some(h.to_owned()))
         };
@@ -546,7 +554,7 @@ fn words(args: impl IntoIterator<Item = OsString>) -> (Vec<String>, Option<Named
                 after_event: words.len() >= 2,
             });
         } else if arg == "--db" {
-            args.next();
+            value(&mut args);
         } else if !text.starts_with('-') {
             words.push(text.into_owned());
         }
@@ -580,23 +588,26 @@ pub fn misplaced_harness() -> ExitCode {
 /// `--harness` with none, fails without blocking whatever the event (#648):
 /// hooks a newer nomd installed for a harness this one cannot serve, which
 /// must not bar the message or the stop. So does a harness after the
-/// event ([`misplaced_harness`]).
+/// event ([`misplaced_harness`]), and any line clap refused that names a
+/// harness, one this nomd knows before the event included (review of
+/// 9fab4ef): the hooks of the other harnesses are written whole by `init`
+/// ([`Harness::hook_args`]), so a line of theirs clap refuses is one this
+/// nomd did not write, nor can read for sure, which must not bar the
+/// message either.
 pub fn refused(e: &clap::Error, event: Option<&str>, harness: Option<&NamedHarness>) -> ExitCode {
     let _ = e.print();
     if let Some(named) = harness {
-        let name = named.name.as_deref();
-        if name.is_none_or(|w| Harness::from_str(w, false).is_err()) {
-            if let Some(word) = name {
+        match named.name.as_deref() {
+            Some(word) if Harness::from_str(word, false).is_err() => {
                 eprintln!(
                     "nomd: nomd {} has no harness `{word}`; if a newer nomd installed these \
                      hooks, install that version",
                     env!("CARGO_PKG_VERSION")
                 );
+                return failure(None);
             }
-            return failure(None);
-        }
-        if named.after_event {
-            return misplaced_harness();
+            Some(_) if named.after_event => return misplaced_harness(),
+            _ => {}
         }
     }
     let known = event.and_then(|w| Event::from_str(w, false).ok());
@@ -607,7 +618,7 @@ pub fn refused(e: &clap::Error, event: Option<&str>, harness: Option<&NamedHarne
             env!("CARGO_PKG_VERSION")
         );
     }
-    failure(known)
+    failure(known.filter(|_| harness.is_none()))
 }
 
 /// `nomd` with no word at all, which clap refuses for lacking a command,
@@ -2177,6 +2188,39 @@ mod tests {
             ),
             ("nomd hook prompt --harness", "prompt", named(None, true)),
             ("nomd hook stop", "stop", None),
+            // A `--harness` is never the value of the option before it
+            // (review of 9fab4ef), in either form, before the event or
+            // after it.
+            (
+                "nomd hook prompt --db --harness=codex",
+                "prompt",
+                named(Some("codex"), true),
+            ),
+            (
+                "nomd hook prompt --db --harness codex",
+                "prompt",
+                named(Some("codex"), true),
+            ),
+            (
+                "nomd hook --db --harness=codex prompt",
+                "prompt",
+                named(Some("codex"), false),
+            ),
+            (
+                "nomd hook --db --harness codex prompt",
+                "prompt",
+                named(Some("codex"), false),
+            ),
+            (
+                "nomd --db --harness=kimi hook stop",
+                "stop",
+                named(Some("kimi"), false),
+            ),
+            (
+                "nomd hook --harness --harness=kimi prompt",
+                "prompt",
+                named(Some("kimi"), false),
+            ),
         ] {
             assert_eq!(invoked(line(args)), event(e), "{args}");
             assert_eq!(invoked_harness(line(args)), h, "{args}");

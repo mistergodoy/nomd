@@ -357,6 +357,77 @@ fn a_hook_for_a_harness_this_nomd_does_not_know_never_blocks() {
     );
 }
 
+/// #648 (review of 9fab4ef): a hook's command line that clap refuses and
+/// that names a harness fails without blocking, the message's included,
+/// with nothing run: `--harness x` and `--harness=x`, before the event and
+/// after it, with a `--db` with no value just before the harness or at the
+/// end, and with none. The `--harness` is read as one wherever it comes,
+/// not as the `--db`'s file. With 9fab4ef, `nomd hook prompt --db
+/// --harness=codex` read no harness and failed as the message's hook (2),
+/// blocking the message, and so did a harness this nomd knows before the
+/// event in a line clap refused (`nomd hook --db --harness codex prompt`).
+#[test]
+fn a_refused_hook_line_that_names_a_harness_never_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = project(d, &[]);
+    let input = json!({"session_id": "s", "cwd": d.to_str().unwrap(), "prompt": "hi"}).to_string();
+    let sessions = || -> i64 {
+        Store::open(&db, Actor::default())
+            .unwrap()
+            .connection()
+            .query_row("SELECT count(*) FROM sessions", [], |r| r.get(0))
+            .unwrap()
+    };
+    for name in ["codex", "cursor"] {
+        let joined = format!("--harness={name}");
+        let forms: [Vec<&str>; 2] = [vec![joined.as_str()], vec!["--harness", name]];
+        for form in &forms {
+            for after_event in [false, true] {
+                for db_at in ["none", "before the harness", "at the end"] {
+                    let mut harness = form.clone();
+                    if db_at == "before the harness" {
+                        harness.insert(0, "--db");
+                    }
+                    let mut args = vec!["hook"];
+                    if after_event {
+                        args.push("prompt");
+                        args.extend(&harness);
+                    } else {
+                        args.extend(&harness);
+                        args.push("prompt");
+                    }
+                    if db_at == "at the end" {
+                        args.push("--db");
+                    }
+                    let before = sessions();
+                    let out = run(d, &db, &args, &input, &[]);
+                    let err = String::from_utf8_lossy(&out.stderr);
+                    if name == "codex" && !after_event && db_at == "none" {
+                        // The one line clap takes: the hook runs.
+                        assert!(out.status.success(), "{args:?}: {err}");
+                        continue;
+                    }
+                    assert_eq!(out.status.code(), Some(1), "{args:?}: {err}");
+                    assert!(out.stdout.is_empty(), "{args:?}");
+                    assert_eq!(sessions(), before, "{args:?}: no hook ran");
+                    if name == "cursor" {
+                        assert!(err.contains("has no harness `cursor`"), "{args:?}: {err}");
+                    } else if after_event {
+                        assert!(
+                            err.contains("write --harness before the event"),
+                            "{args:?}: {err}"
+                        );
+                    }
+                    if name == "codex" && db_at != "none" {
+                        assert!(err.contains("--db"), "{args:?}: clap's refusal: {err}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// #648: the agent's commands work in the session its harness names in the
 /// environment, read in the list's order (`harness::SESSION_ENV`): nomd's
 /// own variable first, then Claude Code's, Kimi Code's and OpenCode's; one

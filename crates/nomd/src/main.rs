@@ -1126,9 +1126,9 @@ fn parse() -> Result<(Cli, String), clap::Error> {
 /// for --help and --version. A hook's exit code is Claude Code's verdict,
 /// and 2 would stop the Stop hook from letting the agent stop and refuse
 /// every nomd tool in PreToolUse: `nomd hook` exits as its other failures
-/// do instead ([`hook::refused`], #289), and one for a harness this nomd
-/// does not know, or with the harness after the event, fails without
-/// blocking (#648). `nomd` alone, run as a hook by a
+/// do instead ([`hook::refused`], #289), and one that names a harness
+/// (one this nomd does not know, after the event, or any other) fails
+/// without blocking (#648). `nomd` alone, run as a hook by a
 /// Claude Code that does not know the exec form `init --hooks` writes, is
 /// the hook its input names ([`hook::bare`], #519).
 fn refused(e: &clap::Error) -> ExitCode {
