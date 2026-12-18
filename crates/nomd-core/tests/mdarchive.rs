@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use nomd_core::mdarchive::{self, Action, PART_CHARS, split_parts};
 use nomd_core::{Actor, Store};
@@ -201,9 +202,16 @@ fn chinese_and_japanese_paragraphs_break_after_a_stop_with_no_space() {
     }
 
     // Where each cut falls, in short paragraphs: past the quote or the
-    // bracket a stop closes, past `！？` together; not at a decimal point
-    // or a version's dot, which a stop at the end of a sentence is.
-    let cases: [(&str, &[&str]); 3] = [
+    // bracket a stop closes (the halfwidth `｣` after the halfwidth `｡`,
+    // an ASCII `)` after a wide stop), past `！？` together; not at a
+    // decimal point, a version's dot or an abbreviation's, before a digit
+    // or a Latin letter (half or full width), which a stop at the end of a
+    // sentence is. A `．` taken with the stop before it is checked the
+    // same way: the one before `５` stays with it. An ASCII stop needs the
+    // space right after it: `.)` and a space is no cut (one cut less,
+    // never one inside a sentence). With parts of 3 characters, each
+    // sentence is under 12: past four times a part, a cut falls anywhere.
+    let cases: [(&str, &[&str]); 7] = [
         (
             "「はい。」と言った。（注。）次！？終わり。",
             &["「はい。」", "と言った。", "（注。）", "次！？", "終わり。"],
@@ -217,6 +225,16 @@ fn chinese_and_japanese_paragraphs_break_after_a_stop_with_no_space() {
                 "これは例である．",
                 "次の文。\n",
             ],
+        ),
+        (
+            "Ｕ．Ｓです。U．Sです。Ｖ．Ａとｖ．ａ。",
+            &["Ｕ．Ｓです。", "U．Sです。", "Ｖ．Ａとｖ．ａ。"],
+        ),
+        ("甲。．５。乙です。", &["甲。", "．５。", "乙です。"]),
+        ("｢ﾊｲ｡｣と言った｡終わり｡", &["｢ﾊｲ｡｣", "と言った｡", "終わり｡"]),
+        (
+            "(注。)次の文。(ok.) Yes. End.",
+            &["(注。)", "次の文。", "(ok.) Yes. ", "End."],
         ),
     ];
     for (text, want) in cases {
@@ -257,6 +275,41 @@ fn the_skim_of_a_japanese_file_opens_with_whole_sentences() {
     let whole = sentences.iter().position(|s| body.ends_with(s.trim_end()));
     let whole = whole.unwrap_or_else(|| panic!("ends mid-sentence: {opening}"));
     assert_eq!(body.trim_end(), sentences[..=whole].concat().trim_end());
+}
+
+/// #471: splitting a paragraph takes time in proportion to its length,
+/// whatever it holds. A run of 100 000 stops (`！！！…`, or `。」` over and
+/// over) took the rest of the run again for each stop, some 5 billion
+/// steps; a sentence every two characters had each piece counted again
+/// for every sentence; each line of a paragraph searched the rest of it
+/// for a numbered item, and each blank line after it the blank lines left.
+/// Here each split takes milliseconds: the limit is far from it, so a busy
+/// machine does not fail the test, and far below the minutes it took.
+#[test]
+fn a_long_run_of_stops_splits_in_time_proportional_to_it() {
+    let n = 100_000;
+    let texts = [
+        "！".repeat(n),
+        "。」".repeat(n / 2),
+        "甲。".repeat(n / 2),
+        "行\n".repeat(n / 2),
+        format!("段落。{}", "\n".repeat(n)),
+    ];
+    for text in &texts {
+        let start: String = text.chars().take(4).collect();
+        for max in [1500, PART_CHARS] {
+            let clock = Instant::now();
+            let parts = split_parts(text, max);
+            let took = clock.elapsed();
+            assert!(took < Duration::from_secs(5), "{start:?} {max}: {took:?}");
+            let joined: String = parts.iter().map(|p| p.text.as_str()).collect();
+            assert!(joined == *text, "{start:?} {max}");
+            assert!(parts.len() > 1, "{start:?} {max}");
+            for p in &parts {
+                assert!(p.text.chars().count() <= max * 4, "{start:?} {max}");
+            }
+        }
+    }
 }
 
 /// #349: a heading goes with the block after it even when the two pass

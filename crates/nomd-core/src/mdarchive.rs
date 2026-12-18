@@ -145,8 +145,12 @@
 //! characters. A part ends between blocks (a paragraph, a list, a code
 //! block, a heading), never inside a sentence: an oversized paragraph is
 //! split after a sentence ends (in Chinese and Japanese too, at a `。`
-//! with no space after it, with the `」` or `）` it closes: #471), and a
-//! single sentence longer than a part stays whole. A code block is split
+//! with no space after it, with the `」` or `）` it closes, but not at a
+//! `．` before a digit or a Latin letter, as in `３．１４`: #471), and a
+//! single sentence longer than a part stays whole up to four times a
+//! part. Past that (minified text, a table in one line, a paragraph with
+//! no stop it knows) it is cut just past a space, or between any two
+//! characters where there is none. A code block is split
 //! only when it alone is longer than a part, and then between lines. A
 //! heading is never the last block of a part, nor a part's only text: the
 //! block after it goes in with it even past the size. A part starts at a
@@ -1851,33 +1855,31 @@ fn blocks(text: &str) -> Vec<Block> {
     out
 }
 
-/// Ends a sentence in Chinese or Japanese, where no space follows it
-/// (#471): the ideographic full stop, the wide `！` and `？`, the wide `．`
-/// of technical writing (not before a digit or a Latin letter: see
-/// [`wide_stop_ends`]) and the halfwidth `｡`.
-fn wide_stop(c: char) -> bool {
-    matches!(c, '。' | '！' | '？' | '．' | '｡')
-}
-
-/// Whether the wide stop `c` ends a sentence before `next`: a `．` followed
-/// by a digit or a Latin letter, half or full width, is a decimal point or
-/// the dot in a name (`３．１４`, `ｖ１．２`), not a stop.
-fn wide_stop_ends(c: char, next: Option<char>) -> bool {
-    c != '．'
-        || !next.is_some_and(|n| {
+/// Whether `c` ends a sentence in Chinese or Japanese before `next`, with
+/// no space after it (#471): the ideographic full stop, the wide `！` and
+/// `？`, the halfwidth `｡` and the wide `．` of technical writing, unless
+/// a digit or a Latin letter follows it, half or full width: then it is a
+/// decimal point or the dot in a name (`３．１４`, `ｖ１．２`, `Ｕ．Ｓ`).
+fn wide_stop(c: char, next: Option<char>) -> bool {
+    match c {
+        '。' | '！' | '？' | '｡' => true,
+        '．' => !next.is_some_and(|n| {
             n.is_ascii_alphanumeric() || matches!(n, '０'..='９' | 'Ａ'..='Ｚ' | 'ａ'..='ｚ')
-        })
+        }),
+        _ => false,
+    }
 }
 
 /// The quotes and brackets a sentence may close after its stop (`。」`,
 /// `。）`, `。”` in Chinese).
 const CLOSERS: &str = "」』）】〕〉》］｝〗〙｣”’)";
 
-/// What may follow a wide stop and belongs with it: another stop (`！？`)
-/// and the quote or bracket the sentence closes ([`CLOSERS`]), so the next
-/// part does not start with it.
-fn after_stop(c: char) -> bool {
-    wide_stop(c) || c == '!' || c == '?' || CLOSERS.contains(c)
+/// What may follow a wide stop before `next` and belongs with it, so the
+/// next part does not start with it: another stop (`！？`), each checked
+/// as [`wide_stop`] checks the first (`。．５`: the `．` stays with the
+/// `５`), and the quote or bracket the sentence closes ([`CLOSERS`]).
+fn after_stop(c: char, next: Option<char>) -> bool {
+    wide_stop(c, next) || c == '!' || c == '?' || CLOSERS.contains(c)
 }
 
 /// Where a sentence ends inside `text`: byte offsets just past the end
@@ -1885,35 +1887,51 @@ fn after_stop(c: char) -> bool {
 /// each line that starts a list item. A Chinese or Japanese stop
 /// ([`wide_stop`]) ends one with no space after it too, with the stops
 /// and closing quotes that follow it ([`after_stop`]).
+///
+/// In time proportional to `text`, whatever it holds (#471): each
+/// character is looked at a bounded number of times. The stops a wide
+/// stop takes with it are not looked at again (they would end the same
+/// sentence at the same place, and a run of 100 000 `！` walked the rest
+/// of the run for each one); the whitespace after a stop is walked by it
+/// once; a line is read up to its first character that is not
+/// indentation, nor a digit of a numbered item.
 fn sentence_ends(text: &str) -> Vec<usize> {
     let mut ends = Vec::new();
     let chars: Vec<(usize, char)> = text.char_indices().collect();
-    // Past the characters from `j` on that `keep` takes: the offset there.
-    let past = |mut j: usize, keep: &dyn Fn(char) -> bool| {
-        while chars.get(j).is_some_and(|&(_, w)| keep(w)) {
+    let next = |k: usize| chars.get(k + 1).map(|x| x.1);
+    // Past the characters from `j` on that `keep` takes, each before the
+    // one after it: the index there.
+    let past = |mut j: usize, keep: &dyn Fn(char, Option<char>) -> bool| {
+        while chars.get(j).is_some_and(|&(_, w)| keep(w, next(j))) {
             j += 1;
         }
         j
     };
+    let space = |w: char, _: Option<char>| w.is_whitespace();
     let at = |j: usize| chars.get(j).map_or(text.len(), |x| x.0);
-    for (k, &(i, c)) in chars.iter().enumerate() {
-        let next = chars.get(k + 1).map(|x| x.1);
-        if matches!(c, '.' | '!' | '?' | '…') && next.is_some_and(char::is_whitespace) {
+    let mut k = 0;
+    while let Some(&(i, c)) = chars.get(k) {
+        let after = next(k);
+        k += 1;
+        if matches!(c, '.' | '!' | '?' | '…') && after.is_some_and(char::is_whitespace) {
             // Past the punctuation and the whitespace after it.
-            ends.push(at(past(k + 1, &char::is_whitespace)));
-        } else if wide_stop(c) && wide_stop_ends(c, next) {
+            ends.push(at(past(k, &space)));
+        } else if wide_stop(c, after) {
             // Past the stop, what closes with it and any whitespace; the
             // offset where the next character starts, never `i + 1` (#470).
-            let j = past(k + 1, &after_stop);
-            ends.push(at(past(j, &char::is_whitespace)));
+            // The loop goes on after what the stop took.
+            k = past(k, &after_stop);
+            ends.push(at(past(k, &space)));
         } else if c == '\n' {
-            let rest = &text[i + 1..];
-            let t = rest.trim_start();
+            // The next line, past its indentation only: in a block, only
+            // blank lines follow a blank one, so none of them starts an
+            // item further down.
+            let t = text[i + 1..].trim_start_matches(|w: char| w != '\n' && w.is_whitespace());
+            let digits = t.len() - t.trim_start_matches(|d: char| d.is_ascii_digit()).len();
             let item = t.starts_with("- ")
                 || t.starts_with("* ")
                 || t.starts_with("+ ")
-                || t.split_once(". ")
-                    .is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|d| d.is_ascii_digit()));
+                || (digits > 0 && t[digits..].starts_with(". "));
             if item {
                 ends.push(i + 1);
             }
@@ -1927,8 +1945,10 @@ fn sentence_ends(text: &str) -> Vec<usize> {
 
 /// Cuts an oversized block into pieces of at most `max` characters where
 /// it can: a paragraph after a sentence ends (a sentence longer than
-/// `max` stays whole, up to [`HARD_FACTOR`] times it), a code block
-/// between lines.
+/// `max` stays whole, up to [`HARD_FACTOR`] times it, and past that is
+/// cut at a space, or anywhere with none), a code block between lines. In
+/// time proportional to the block (#471): its characters are counted once
+/// from cut to cut, and those of a piece cut at a space once more.
 fn cut_block(b: &Block, max: usize) -> Vec<Block> {
     let text = &b.text;
     let cuts: Vec<usize> = if b.code {
@@ -1940,24 +1960,36 @@ fn cut_block(b: &Block, max: usize) -> Vec<Block> {
         sentence_ends(text)
     };
     let len = |a: usize, z: usize| text[a..z].chars().count();
+    // Each cut with the characters before it, so a piece's size is a
+    // difference: counting it again for each cut took the square of the
+    // block with a sentence every few characters.
+    let mut counted = (0, 0);
+    let cuts: Vec<(usize, usize)> = cuts
+        .into_iter()
+        .map(|c| {
+            counted = (c, counted.1 + len(counted.0, c));
+            counted
+        })
+        .collect();
+    let total = counted.1 + len(counted.0, text.len());
     // Greedy: each piece runs to the last cut that keeps it within `max`;
     // with no such cut, to the next one (a long sentence stays whole).
     let mut bounds = vec![0];
-    let mut start = 0;
-    let mut prev: Option<usize> = None;
-    for &c in &cuts {
-        if len(start, c) > max
-            && let Some(p) = prev.filter(|p| *p > start)
+    let mut start = (0, 0);
+    let mut prev: Option<(usize, usize)> = None;
+    for &(c, n) in &cuts {
+        if n - start.1 > max
+            && let Some(p) = prev.filter(|p| p.0 > start.0)
         {
-            bounds.push(p);
+            bounds.push(p.0);
             start = p;
         }
-        prev = Some(c);
+        prev = Some((c, n));
     }
-    if len(start, text.len()) > max
-        && let Some(p) = prev.filter(|p| *p > start)
+    if total - start.1 > max
+        && let Some(p) = prev.filter(|p| p.0 > start.0)
     {
-        bounds.push(p);
+        bounds.push(p.0);
     }
     bounds.push(text.len());
     // A piece still far past the limit (no sentence end in it): just past
@@ -1965,12 +1997,14 @@ fn cut_block(b: &Block, max: usize) -> Vec<Block> {
     let mut fine = vec![0];
     for w in bounds.windows(2) {
         let (mut a, z) = (w[0], w[1]);
-        while len(a, z) > max * HARD_FACTOR {
+        let mut left = len(a, z);
+        while left > max * HARD_FACTOR {
             let limit = text[a..z].char_indices().nth(max).map_or(z, |(i, _)| a + i);
             let cut = text[a..limit]
                 .char_indices()
                 .rfind(|(_, c)| c.is_whitespace())
                 .map_or(limit, |(i, c)| a + i + c.len_utf8());
+            left -= len(a, cut);
             fine.push(cut);
             a = cut;
         }
