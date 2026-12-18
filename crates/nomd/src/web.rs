@@ -2432,21 +2432,40 @@ fn log_section(store: &Store, id: i64, st: &SessionStats, q: &Query) -> Res {
     let rows = &shown[from..(from + LOG_PAGE).min(shown.len())];
 
     // What the agent went for without being given it, the first time: over
-    // the whole log, whatever page shows it.
+    // the whole log, whatever page shows it. The entry that is the miss,
+    // as the metrics count it (#428): the main conversation's first pull
+    // of the item in full, or its first change of it, whichever came
+    // first. A subagent's pull or change and a title line are no miss:
+    // the badge goes past them.
     let mut missed: BTreeSet<i64> = st.missed.iter().copied().collect();
-    let misses: BTreeSet<i64> = log
-        .iter()
-        .filter_map(|e| match e {
+    let mut misses: BTreeSet<i64> = BTreeSet::new();
+    let mut missed_changes: BTreeSet<i64> = BTreeSet::new();
+    for e in &log {
+        match e {
             Entry::Context(j)
                 if j.target_type == "item"
                     && j.origin == "pulled"
+                    && j.agent.is_none()
+                    && !j.title_only
                     && missed.remove(&j.target_id) =>
             {
-                Some(j.id)
+                misses.insert(j.id);
             }
-            _ => None,
-        })
-        .collect();
+            Entry::Change(ch)
+                if ch.event.target_type == "item"
+                    && ch.agent.is_none()
+                    && !ch.by_nomd
+                    && ch
+                        .event
+                        .target_id
+                        .parse()
+                        .is_ok_and(|id: i64| missed.remove(&id)) =>
+            {
+                missed_changes.insert(ch.event.id);
+            }
+            _ => {}
+        }
+    }
     // The context window the page starts in.
     let context_of = |e: &&Entry| match e {
         Entry::Context(j) => Some(j.epoch),
@@ -2487,7 +2506,9 @@ fn log_section(store: &Store, id: i64, st: &SessionStats, q: &Query) -> Res {
                 after_message = call.via == CallVia::Hook && call.name == "UserPromptSubmit";
                 c.push_str(&call_row(call));
             }
-            Entry::Change(ch) => c.push_str(&change_row(ch)),
+            Entry::Change(ch) => {
+                c.push_str(&change_row(ch, missed_changes.contains(&ch.event.id)));
+            }
             Entry::Context(j) => {
                 // The message a run of prompt entries answered, once above
                 // them, unless its hook's call just showed it.
@@ -2594,8 +2615,10 @@ fn call_outcome(call: &Call) -> String {
 }
 
 /// A change's row in the session's log: what it was about, and the value
-/// before and after. A claim nomd let go at the end says so.
-fn change_row(ch: &Change) -> String {
+/// before and after. A claim nomd let go at the end says so. `miss`: the
+/// change is the miss of its item, the main conversation working on it
+/// before it was given (#428).
+fn change_row(ch: &Change, miss: bool) -> String {
     let e = &ch.event;
     let target = match e.target_type.as_str() {
         "item" => format!("<a href=\"/item/{0}\">#{0}</a>", esc(&e.target_id)),
@@ -2639,10 +2662,15 @@ fn change_row(ch: &Change) -> String {
     } else {
         ""
     };
+    let outcome = if miss {
+        format!("<span class=\"badge oc-miss\">{}</span>", t("miss"))
+    } else {
+        String::new()
+    };
     format!(
         "<tr class=\"change{reverted}\"><td class=\"when\">{}</td><td>{}</td>\
          <td>{target} <span class=\"muted\">{action}</span> {}</td>\
-         <td></td><td></td><td></td><td></td></tr>",
+         <td></td><td></td><td></td><td>{outcome}</td></tr>",
         esc(&render::time(&e.at)),
         whose(how, ch.agent.as_deref()),
         change(e.old_value.as_deref(), e.new_value.as_deref())
@@ -4487,6 +4515,101 @@ mod tests {
                 .body
                 .contains(&format!("<a href=\"/session/{sid}\">Session {sid}</a>"))
         );
+    }
+
+    /// The rows of the session's log about item `id`, in order.
+    fn log_rows(body: &str, id: i64) -> Vec<&str> {
+        let log = &body[body.find("<section id=\"log\">").expect(body)..];
+        log.split("<tr")
+            .skip(1)
+            .map(|r| &r[..r.find("</tr>").unwrap_or(r.len())])
+            .filter(|r| r.contains(&format!("href=\"/item/{id}\"")))
+            .collect()
+    }
+
+    const MISS: &str = "<span class=\"badge oc-miss\">miss</span>";
+
+    /// The miss badge goes on the main conversation's pull (#428): a
+    /// subagent's pull before it is no miss, as in the metrics, and an item
+    /// only a subagent pulled is not missed at all.
+    #[test]
+    fn miss_badge_skips_a_subagents_pull() {
+        let mut s = store();
+        let sid = s.actor().session_id.unwrap();
+        s.set_agent(Some("a1".into()));
+        s.record_pull(2, "MCP show", "#2 Use SQLite for state")
+            .unwrap();
+        s.record_pull(1, "MCP show", "#1 Write the parser").unwrap();
+        s.set_agent(None);
+        s.record_pull(2, "MCP show", "#2 Use SQLite for state")
+            .unwrap();
+
+        let b = get(&s, &format!("/session/{sid}")).body;
+        assert!(
+            b.contains("Missed</dt><dd><a href=\"/item/2\">#2</a></dd>"),
+            "{b}"
+        );
+        let rows = log_rows(&b, 2);
+        assert_eq!(rows.len(), 2, "{rows:#?}");
+        assert!(rows[0].contains("(subagent a1)"), "{}", rows[0]);
+        assert!(!rows[0].contains(MISS), "the subagent's: {}", rows[0]);
+        assert!(rows[1].contains("<td>MCP show</td>"), "{}", rows[1]);
+        assert!(rows[1].contains(MISS), "the main one's: {}", rows[1]);
+        // #1: a subagent's pull only.
+        let rows = log_rows(&b, 1);
+        assert_eq!(rows.len(), 1, "{rows:#?}");
+        assert!(!rows[0].contains(MISS), "{}", rows[0]);
+        assert_eq!(b.matches(MISS).count(), 1, "{b}");
+    }
+
+    /// A miss that is a change (the main conversation worked on the item
+    /// before it was given) has the badge on the change's row (#428): not on
+    /// the title line a later claim listed the item in, nor on a pull of it
+    /// after the change.
+    #[test]
+    fn miss_badge_goes_on_the_change_not_a_later_title_line() {
+        let mut s = store();
+        let sid = s.actor().session_id.unwrap();
+        let patch = nomd_core::ItemPatch {
+            priority: Some(1),
+            ..nomd_core::ItemPatch::default()
+        };
+        assert!(s.update_item(2, patch).unwrap());
+        // A claim of another item lists #2 by its title; the agent then
+        // pulls it whole.
+        s.record_pull(2, "MCP claim", "#2 Use SQLite for state")
+            .unwrap();
+        s.record_pull(2, "MCP show", "#2 Use SQLite for state")
+            .unwrap();
+        // Later than the change, which is now (events are append-only):
+        // in the same second the title line would count as before it.
+        let c = s.connection();
+        c.execute(
+            "UPDATE injections SET title_only = 1, at = '2999-01-01T10:05:00Z'
+              WHERE via = 'MCP claim'",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE injections SET at = '2999-01-01T10:10:00Z' WHERE via = 'MCP show'",
+            [],
+        )
+        .unwrap();
+
+        let b = get(&s, &format!("/session/{sid}")).body;
+        assert!(
+            b.contains("Missed</dt><dd><a href=\"/item/2\">#2</a></dd>"),
+            "{b}"
+        );
+        let rows = log_rows(&b, 2);
+        assert_eq!(rows.len(), 3, "{rows:#?}");
+        assert!(rows[0].contains("class=\"change\""), "{}", rows[0]);
+        assert!(rows[0].contains(MISS), "the change: {}", rows[0]);
+        assert!(rows[1].contains("title line only"), "{}", rows[1]);
+        assert!(!rows[1].contains(MISS), "the title line: {}", rows[1]);
+        assert!(rows[2].contains("<td>MCP show</td>"), "{}", rows[2]);
+        assert!(!rows[2].contains(MISS), "the pull after: {}", rows[2]);
+        assert_eq!(b.matches(MISS).count(), 1, "{b}");
     }
 
     /// The session's log (#499): calls, context and changes in order,
