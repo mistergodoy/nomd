@@ -153,7 +153,9 @@
 //! block, a heading), never inside a sentence: an oversized paragraph is
 //! split after a sentence ends (in Chinese and Japanese too, at a `。`
 //! with no space after it, with the `」` or `）` it closes, but not at a
-//! `．` before a digit or a Latin letter, as in `３．１４`: #471), and a
+//! `．` before a digit or a Latin letter, as in `３．１４`: #471) or at
+//! the start of a line that starts a list item, its indentation included
+//! (one cut there, when a sentence ends just before it), and a
 //! single sentence longer than a part stays whole up to four times a
 //! part. Past that (minified text, a table in one line, a paragraph with
 //! no stop it knows) it is cut just past a space, or between any two
@@ -1899,21 +1901,27 @@ fn after_stop(c: char, next: Option<char>) -> bool {
     wide_stop(c, next) || c == '!' || c == '?' || CLOSERS.contains(c)
 }
 
-/// Where a sentence ends inside `text`: byte offsets just past the end
-/// (after the punctuation and the whitespace that follows it), and at
-/// each line that starts a list item. A Chinese or Japanese stop
+/// Where a sentence ends inside `text`, in order: byte offsets just past
+/// the end (after the punctuation and the whitespace that follows it),
+/// and at each line that starts a list item. A Chinese or Japanese stop
 /// ([`wide_stop`]) ends one with no space after it too, with the stops
-/// and closing quotes that follow it ([`after_stop`]).
+/// and closing quotes that follow it ([`after_stop`]). When the
+/// whitespace after a stop runs into a line that starts a list item
+/// (`A.\n  - B.`), the two are one cut, at the start of that line: the
+/// item keeps its indentation, as an item after no stop does, and no
+/// piece is indentation alone.
 ///
 /// In time proportional to `text`, whatever it holds (#471): each
-/// character is looked at a bounded number of times. The stops a wide
-/// stop takes with it are not looked at again (they would end the same
-/// sentence at the same place, and a run of 100 000 `！` walked the rest
-/// of the run for each one); the whitespace after a stop is walked by it
-/// once; a line is read up to its first character that is not
-/// indentation, nor a digit of a numbered item.
+/// character is looked at a bounded number of times, and the offsets come
+/// out in order, with no sort. The stops a wide stop takes with it are
+/// not looked at again (they would end the same sentence at the same
+/// place, and a run of 100 000 `！` walked the rest of the run for each
+/// one); the whitespace after a stop is walked by it at most three times
+/// (past it, back to its last line break, that line's indentation once
+/// more), and the loop goes on past it; a line is read up to its first
+/// character that is not indentation, nor a digit of a numbered item.
 fn sentence_ends(text: &str) -> Vec<usize> {
-    let mut ends = Vec::new();
+    let mut ends: Vec<usize> = Vec::new();
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let next = |k: usize| chars.get(k + 1).map(|x| x.1);
     // Past the characters from `j` on that `keep` takes, each before the
@@ -1926,37 +1934,59 @@ fn sentence_ends(text: &str) -> Vec<usize> {
     };
     let space = |w: char, _: Option<char>| w.is_whitespace();
     let at = |j: usize| chars.get(j).map_or(text.len(), |x| x.0);
+    // Whether the line that starts at byte `i` starts a list item, read
+    // past its indentation only: in a block, only blank lines follow a
+    // blank one, so none of them starts an item further down.
+    let item = |i: usize| {
+        let t = text[i..].trim_start_matches(|w: char| w != '\n' && w.is_whitespace());
+        let digits = t.len() - t.trim_start_matches(|d: char| d.is_ascii_digit()).len();
+        t.starts_with("- ")
+            || t.starts_with("* ")
+            || t.starts_with("+ ")
+            || (digits > 0 && t[digits..].starts_with(". "))
+    };
+    // The cut after a stop whose whitespace starts at `k`, and the index
+    // past that whitespace. Of the lines that start in it, only the last
+    // may start an item (the others are blank): then the cut is at the
+    // start of that line, and else past the whitespace.
+    let cut_after = |k: usize| {
+        let end = past(k, &space);
+        let line = chars[k..end].iter().rev().find(|x| x.1 == '\n');
+        let cut = line.map(|x| x.0 + 1).filter(|&l| item(l));
+        (cut.unwrap_or_else(|| at(end)), end)
+    };
     let mut k = 0;
     while let Some(&(i, c)) = chars.get(k) {
         let after = next(k);
         k += 1;
-        if matches!(c, '.' | '!' | '?' | '…') && after.is_some_and(char::is_whitespace) {
+        let cut = if matches!(c, '.' | '!' | '?' | '…') && after.is_some_and(char::is_whitespace)
+        {
             // Past the punctuation and the whitespace after it.
-            ends.push(at(past(k, &space)));
+            let (cut, end) = cut_after(k);
+            k = end;
+            Some(cut)
         } else if wide_stop(c, after) {
             // Past the stop, what closes with it and any whitespace; the
             // offset where the next character starts, never `i + 1` (#470).
-            // The loop goes on after what the stop took.
-            k = past(k, &after_stop);
-            ends.push(at(past(k, &space)));
-        } else if c == '\n' {
-            // The next line, past its indentation only: in a block, only
-            // blank lines follow a blank one, so none of them starts an
-            // item further down.
-            let t = text[i + 1..].trim_start_matches(|w: char| w != '\n' && w.is_whitespace());
-            let digits = t.len() - t.trim_start_matches(|d: char| d.is_ascii_digit()).len();
-            let item = t.starts_with("- ")
-                || t.starts_with("* ")
-                || t.starts_with("+ ")
-                || (digits > 0 && t[digits..].starts_with(". "));
-            if item {
-                ends.push(i + 1);
-            }
+            let (cut, end) = cut_after(past(k, &after_stop));
+            k = end;
+            Some(cut)
+        } else if c == '\n' && item(i + 1) {
+            Some(i + 1)
+        } else {
+            None
+        };
+        // The loop goes on past what the stop took, so each cut is past
+        // the one before it.
+        if let Some(e) = cut.filter(|&e| e < text.len()) {
+            debug_assert!(
+                ends.last().is_none_or(|&l| l < e),
+                "{:?} then {e}",
+                ends.last()
+            );
+            ends.push(e);
         }
     }
-    ends.sort_unstable();
-    ends.dedup();
-    ends.retain(|e| *e > 0 && *e < text.len());
     ends
 }
 

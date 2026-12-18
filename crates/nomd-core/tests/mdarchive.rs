@@ -282,33 +282,94 @@ fn the_skim_of_a_japanese_file_opens_with_whole_sentences() {
 /// over) took the rest of the run again for each stop, some 5 billion
 /// steps; a sentence every two characters had each piece counted again
 /// for every sentence; each line of a paragraph searched the rest of it
-/// for a numbered item, and each blank line after it the blank lines left.
-/// Here each split takes milliseconds: the limit is far from it, so a busy
-/// machine does not fail the test, and far below the minutes it took.
+/// for a numbered item, and each blank line after it the blank lines left;
+/// in a list of indented items, the cut after each stop and the one where
+/// the next item starts came out of order, and all of them were sorted.
+///
+/// Timed against itself, not against a clock (#632): each text is split
+/// at a length and at four times it, the fastest of a few runs each, so
+/// a busy machine slows both alike; four times the text must take under
+/// eight times as long, half the sixteen times a square of it would
+/// (measured in debug: from 2.3 to 4.6 times, ~100 ms the longest).
 #[test]
-fn a_long_run_of_stops_splits_in_time_proportional_to_it() {
-    let n = 100_000;
-    let texts = [
-        "！".repeat(n),
-        "。」".repeat(n / 2),
-        "甲。".repeat(n / 2),
-        "行\n".repeat(n / 2),
-        format!("段落。{}", "\n".repeat(n)),
+fn splitting_takes_time_in_proportion_to_the_text() {
+    // A text of about `n` characters.
+    type Make = fn(usize) -> String;
+    let texts: [(&str, Make); 8] = [
+        ("！！", |n| "！".repeat(n)),
+        ("。」", |n| "。」".repeat(n / 2)),
+        ("甲。", |n| "甲。".repeat(n / 2)),
+        ("行\\n", |n| "行\n".repeat(n / 2)),
+        ("blank lines", |n| format!("段落。{}", "\n".repeat(n))),
+        ("sentences", |n| "A short one. ".repeat(n / 13)),
+        ("indented items", |n| {
+            let items = "\n  - An item.\n    12. A step in it.\n  * 甲。";
+            format!("A list.{}", items.repeat(n / items.chars().count()))
+        }),
+        ("indented lines", |n| "Text.\n    ".repeat(n / 10)),
     ];
-    for text in &texts {
-        let start: String = text.chars().take(4).collect();
-        for max in [1500, PART_CHARS] {
-            let clock = Instant::now();
-            let parts = split_parts(text, max);
-            let took = clock.elapsed();
-            assert!(took < Duration::from_secs(5), "{start:?} {max}: {took:?}");
-            let joined: String = parts.iter().map(|p| p.text.as_str()).collect();
-            assert!(joined == *text, "{start:?} {max}");
-            assert!(parts.len() > 1, "{start:?} {max}");
-            for p in &parts {
-                assert!(p.text.chars().count() <= max * 4, "{start:?} {max}");
-            }
+    let n = 25_000;
+    for (name, make) in texts {
+        let fastest = |len: usize| {
+            let text = make(len);
+            (0..5)
+                .map(|_| {
+                    let clock = Instant::now();
+                    let parts = split_parts(&text, 1500);
+                    let took = clock.elapsed();
+                    let joined: String = parts.iter().map(|p| p.text.as_str()).collect();
+                    assert!(joined == text, "{name} {len}");
+                    assert!(parts.len() > 1, "{name} {len}");
+                    for p in &parts {
+                        assert!(p.text.chars().count() <= 1500 * 4, "{name} {len}");
+                    }
+                    took
+                })
+                .min()
+                .unwrap()
+                .max(Duration::from_micros(1))
+        };
+        let (short, long) = (fastest(n), fastest(4 * n));
+        let ratio = long.as_secs_f64() / short.as_secs_f64();
+        assert!(ratio < 8.0, "{name}: {short:?}, then {long:?} at 4 times");
+    }
+    // The same texts in parts of PART_CHARS, at the longer length.
+    for (name, make) in texts {
+        let text = make(4 * n);
+        let parts = split_parts(&text, PART_CHARS);
+        let joined: String = parts.iter().map(|p| p.text.as_str()).collect();
+        assert!(joined == text, "{name}");
+        assert!(parts.len() > 1, "{name}");
+        for p in &parts {
+            assert!(p.text.chars().count() <= PART_CHARS * 4, "{name}");
         }
+    }
+}
+
+/// #471: a sentence that ends just before a line that starts a list item
+/// is cut once, at the start of that line, so the item keeps its
+/// indentation, as an item after no stop does; the cut past the stop's
+/// whitespace, inside the indentation, made a piece of indentation alone.
+/// A line indented with no item is cut past the whitespace, as before.
+/// (The `.` of a numbered item's `1. ` is still read as a stop: #641.)
+#[test]
+fn a_sentence_before_an_indented_item_is_cut_at_the_start_of_its_line() {
+    let cases: [(&str, &[&str]); 5] = [
+        ("A.\n  - B.\n  - C.", &["A.\n", "  - B.\n", "  - C."]),
+        (
+            "A!\r\n\t* B?\n\t+ C…\n",
+            &["A!\r\n", "\t* B?\n", "\t+ C…\n"],
+        ),
+        (
+            "甲。\n  - 乙。」\n  - 丙。",
+            &["甲。\n", "  - 乙。」\n", "  - 丙。"],
+        ),
+        ("A\n  - B\n  - C\n", &["A\n", "  - B\n", "  - C\n"]),
+        ("A.\n  B.\n  C.", &["A.\n  ", "B.\n  ", "C."]),
+    ];
+    for (text, want) in cases {
+        let got: Vec<String> = split_parts(text, 3).into_iter().map(|p| p.text).collect();
+        assert_eq!(got, want, "{text:?}");
     }
 }
 
