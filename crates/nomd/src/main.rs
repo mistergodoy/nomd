@@ -11,6 +11,7 @@ mod judge;
 mod kind_judge;
 mod mcp;
 mod output;
+mod owners;
 mod relevance;
 mod session_dbs;
 mod similar;
@@ -2297,8 +2298,11 @@ fn dispatch(
             // this worktree, and its handoff must not take the place of
             // that session's (#260): it goes into a session of its own.
             let ext = harness::session_from_env();
+            // A session the hooks opened, of whichever harness: the
+            // variable does not say which (ZCode sets Claude Code's). Not
+            // one an MCP server opened for a conversation of its own (#644).
             let guess = match (&ext, store.actor().session_id) {
-                (Some(_), None) => store.newest_open_session()?,
+                (Some(_), None) => store.newest_open_session(None)?,
                 _ => None,
             };
             if store.actor().session_id.is_some() {

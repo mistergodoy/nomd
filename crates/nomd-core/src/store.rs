@@ -117,6 +117,54 @@ pub struct CallOrigin {
     pub dir: Option<String>,
 }
 
+/// Who opens a session, and so who ends it (#644): kept with it
+/// (`sessions.harness`, `sessions.opened_by`, schema v30).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Opener<'a> {
+    /// The harness, as `nomd hook --harness` and `nomd mcp --harness` name
+    /// it: `claude`, `codex`, `kimi`, `opencode`, `zcode`.
+    pub harness: &'a str,
+    pub by: OpenedBy,
+}
+
+impl Opener<'static> {
+    /// Claude Code's hooks: what opens a session without `--harness`.
+    pub const CLAUDE_HOOK: Opener<'static> = Opener {
+        harness: "claude",
+        by: OpenedBy::Hook,
+    };
+}
+
+/// What opened a session ([`Opener`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenedBy {
+    /// The harness's hooks, which end it (SessionEnd), or `verify --fix`
+    /// once it is quiet. Only such a session is joined by a process that
+    /// does not know its conversation's ([`Store::join_or_start_session`]).
+    Hook,
+    /// An MCP server, under the id a tool call's `_meta` named or with none
+    /// (its own): the servers that work in it end it, the last of them to
+    /// stop (`nomd mcp`, #317, #644).
+    Mcp,
+}
+
+impl OpenedBy {
+    fn as_str(self) -> &'static str {
+        match self {
+            OpenedBy::Hook => "hook",
+            OpenedBy::Mcp => "mcp",
+        }
+    }
+
+    fn from_db(s: &str) -> Option<Self> {
+        match s {
+            "hook" => Some(OpenedBy::Hook),
+            "mcp" => Some(OpenedBy::Mcp),
+            _ => None,
+        }
+    }
+}
+
 /// What [`Store::take_compaction`] did with a compaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Compaction {
@@ -3881,12 +3929,20 @@ fn handoff_texts<'a>(summary: &'a str, next_step: &'a str) -> Result<(&'a str, &
 }
 
 impl Writer<'_> {
-    /// Inserts a session in the actor's branch and worktree, and returns
-    /// its id. It is not made the actor's.
-    fn insert_session(&self, external_id: Option<&str>) -> Result<i64> {
+    /// Inserts a session in the actor's branch and worktree, opened by
+    /// `opener` (`None`: a handoff recorded apart), and returns its id. It
+    /// is not made the actor's.
+    fn insert_session(&self, external_id: Option<&str>, opener: Option<Opener<'_>>) -> Result<i64> {
         self.conn.execute(
-            "INSERT INTO sessions(external_id, branch, worktree) VALUES (?1, ?2, ?3)",
-            params![external_id, self.actor.branch, self.actor.worktree],
+            "INSERT INTO sessions(external_id, branch, worktree, harness, opened_by)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                external_id,
+                self.actor.branch,
+                self.actor.worktree,
+                opener.map(|o| o.harness),
+                opener.map(|o| o.by.as_str()),
+            ],
         )?;
         let id = self.conn.last_insert_rowid();
         self.event(
@@ -4054,41 +4110,76 @@ impl Writer<'_> {
 }
 
 impl Store {
-    /// Starts a session and makes it the actor's: every later event carries
-    /// it. With `external_id`, an existing session with that id is resumed
-    /// (and reopened if it had ended).
+    /// Starts a session as Claude Code's hooks open one
+    /// ([`Opener::CLAUDE_HOOK`]): see [`Store::open_session`].
     pub fn start_session(&mut self, external_id: Option<&str>) -> Result<i64> {
+        self.open_session(external_id, Opener::CLAUDE_HOOK)
+    }
+
+    /// Starts a session opened by `opener` and makes it the actor's: every
+    /// later event carries it. With `external_id`, an existing session with
+    /// that id is resumed (and reopened if it had ended). Whoever reopens
+    /// it becomes who opened it, and so does a hook that goes on with a
+    /// session an MCP server opened: from then on its hooks end it (#644).
+    pub fn open_session(&mut self, external_id: Option<&str>, opener: Opener<'_>) -> Result<i64> {
+        type Found = (i64, Option<String>, Option<String>, Option<String>);
         let external_id = clean_opt(external_id);
         if let Some(ext) = external_id
-            && let Some((id, ended)) = self
+            && let Some((id, ended, harness, by)) = self
                 .conn
                 .query_row(
-                    "SELECT id, ended_at FROM sessions WHERE external_id = ?1",
+                    "SELECT id, ended_at, harness, opened_by FROM sessions WHERE external_id = ?1",
                     [ext],
-                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)),
+                    |r| -> rusqlite::Result<Found> {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                    },
                 )
                 .optional()?
         {
             self.actor.session_id = Some(id);
-            if let Some(ended) = ended {
+            let by = by.as_deref().and_then(OpenedBy::from_db);
+            let taken = ended.is_some()
+                || (opener.by == OpenedBy::Hook
+                    && (by != Some(OpenedBy::Hook) || harness.as_deref() != Some(opener.harness)));
+            if taken {
                 self.write(|w| {
-                    w.conn
-                        .execute("UPDATE sessions SET ended_at = NULL WHERE id = ?1", [id])?;
-                    w.event(
-                        "session",
-                        &id.to_string(),
-                        "update",
-                        Some("ended_at"),
-                        Some(&ended),
-                        None,
-                    )
+                    if let Some(ended) = &ended {
+                        w.conn
+                            .execute("UPDATE sessions SET ended_at = NULL WHERE id = ?1", [id])?;
+                        w.event(
+                            "session",
+                            &id.to_string(),
+                            "update",
+                            Some("ended_at"),
+                            Some(ended),
+                            None,
+                        )?;
+                    }
+                    // Bookkeeping of who ends it, as `turn_open`: no event.
+                    w.conn.execute(
+                        "UPDATE sessions SET harness = ?1, opened_by = ?2 WHERE id = ?3",
+                        params![opener.harness, opener.by.as_str(), id],
+                    )?;
+                    Ok(())
                 })?;
             }
             return Ok(id);
         }
-        let id = self.write(|w| w.insert_session(external_id))?;
+        let id = self.write(|w| w.insert_session(external_id, Some(opener)))?;
         self.actor.session_id = Some(id);
         Ok(id)
+    }
+
+    /// What opened session `id` ([`Opener`]); `None` when nothing did (a
+    /// handoff recorded apart) or there is no such session.
+    pub fn opened_by(&self, id: i64) -> Result<Option<OpenedBy>> {
+        let by: Option<Option<String>> = self
+            .conn
+            .query_row("SELECT opened_by FROM sessions WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(by.flatten().as_deref().and_then(OpenedBy::from_db))
     }
 
     /// Makes the session with `external_id` the actor's, without creating
@@ -4131,18 +4222,26 @@ impl Store {
     }
 
     /// The actor's session. If it has none, or its session has ended, it
-    /// joins the newest open session a hook started for the same worktree;
-    /// failing that, it starts a new one. A guess, for a process that does
-    /// not know its conversation's session: with two conversations open in
-    /// the worktree it may take the other's (#254).
+    /// joins the newest open session Claude Code's hooks started for the
+    /// same worktree; failing that, it starts a new one: see
+    /// [`Store::join_or_start_session`].
     pub fn ensure_session(&mut self) -> Result<i64> {
-        self.join_or_start_session().map(|(id, _)| id)
+        self.join_or_start_session(Opener::CLAUDE_HOOK.harness)
+            .map(|(id, _)| id)
     }
 
-    /// [`Store::ensure_session`], also saying whether it started the
-    /// session (`true`) instead of finding one open: the MCP server with no
-    /// hooks ends the session it started itself when it stops (#317).
-    pub fn join_or_start_session(&mut self) -> Result<(i64, bool)> {
+    /// The actor's session, for a process of `harness` (as `--harness`
+    /// names it) that does not know its conversation's session: if it has
+    /// none, or its session has ended, the newest open session the hooks of
+    /// `harness` started for the same worktree; failing that, a new one,
+    /// opened by an MCP server of `harness`. Also says whether it started
+    /// the session (`true`) instead of finding one open: the MCP server ends
+    /// the session it started itself when it stops (#317).
+    ///
+    /// A guess: with two conversations of the harness open in the worktree
+    /// it may take the other's (#254). Never another harness's, nor one an
+    /// MCP server opened under the id of another conversation (#644).
+    pub fn join_or_start_session(&mut self, harness: &str) -> Result<(i64, bool)> {
         if let Some(id) = self.actor.session_id {
             let ended: Option<Option<String>> = self
                 .conn
@@ -4154,25 +4253,33 @@ impl Store {
                 return Ok((id, false));
             }
         }
-        match self.newest_open_session()? {
+        match self.newest_open_session(Some(harness))? {
             Some(id) => {
                 self.actor.session_id = Some(id);
                 Ok((id, false))
             }
-            None => Ok((self.start_session(None)?, true)),
+            None => {
+                let opener = Opener {
+                    harness,
+                    by: OpenedBy::Mcp,
+                };
+                Ok((self.open_session(None, opener)?, true))
+            }
         }
     }
 
-    /// The newest open session a hook started for the actor's worktree
-    /// (what [`Store::ensure_session`] joins), without joining it.
-    pub fn newest_open_session(&self) -> Result<Option<i64>> {
+    /// The newest open session a hook started for the actor's worktree,
+    /// one of `harness`'s hooks when given (what
+    /// [`Store::join_or_start_session`] joins), without joining it.
+    pub fn newest_open_session(&self, harness: Option<&str>) -> Result<Option<i64>> {
         Ok(self
             .conn
             .query_row(
                 "SELECT id FROM sessions
-                  WHERE ended_at IS NULL AND external_id IS NOT NULL AND worktree IS ?1
+                  WHERE ended_at IS NULL AND external_id IS NOT NULL AND opened_by = 'hook'
+                    AND worktree IS ?1 AND (?2 IS NULL OR harness = ?2)
                   ORDER BY id DESC LIMIT 1",
-                [&self.actor.worktree],
+                params![self.actor.worktree, harness],
                 |r| r.get(0),
             )
             .optional()?)
@@ -4349,7 +4456,7 @@ impl Store {
         let external_id = clean_opt(external_id);
         let head = self.head();
         self.write(|w| {
-            let id = w.insert_session(external_id)?;
+            let id = w.insert_session(external_id, None)?;
             // What follows is that session's own doing.
             let actor = Actor {
                 session_id: Some(id),

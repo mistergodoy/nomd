@@ -61,6 +61,7 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0027_review_owner.sql"),
     include_str!("../migrations/0028_md_worktree.sql"),
     include_str!("../migrations/0029_compactions.sql"),
+    include_str!("../migrations/0030_session_opener.sql"),
 ];
 
 /// The versions whose migration rebuilds a table other tables refer to by

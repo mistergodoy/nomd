@@ -351,8 +351,10 @@ cada mensagem, nem o pedido de handoff no fim do turno, nem as regras antes
 dos comandos de shell. Onde o harness nomeia a conversa em cada chamada de
 ferramenta (OpenCode), cada conversa ganha uma sessão própria, aberta com
 esse nome; nos outros, o servidor trabalha na sessão mais nova que os hooks
-do nomd abriram na worktree, ou numa própria. As sessões que o servidor
-abriu terminam quando o harness o fecha.
+do nomd daquele harness abriram na worktree, ou numa própria. A sessão que
+um servidor abriu termina quando para o último servidor que trabalha nela:
+uma conversa retomada em outro processo, com o primeiro rodando ou depois
+de ele cair, a mantém aberta até lá.
 
 | Harness | Servidor MCP | Hooks do nomd | Sessão do `nomd` do agente |
 |---|---|---|---|

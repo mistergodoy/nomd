@@ -405,9 +405,11 @@ There nomd works through the MCP server alone: the agent starts from
 context per message, no handoff asked for at the end of a turn and no rules
 before shell commands. Where the harness names the conversation in each
 tool call (OpenCode), each conversation gets a session of its own, opened
-under that name; elsewhere the server works in the newest session nomd's
-hooks opened in the worktree, or in one of its own. The sessions the server
-opened end when the harness closes it.
+under that name; elsewhere the server works in the newest session that
+harness's nomd hooks opened in the worktree, or in one of its own. A session
+a server opened ends when the last server working in it stops: a
+conversation resumed in another process, while the first runs or after it
+died, keeps it open until then.
 
 | Harness | MCP server | nomd's hooks | Session of the agent's `nomd` |
 |---|---|---|---|

@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use nomd_core::{Actor, Status, Store, db};
+use nomd_core::{Actor, OpenedBy, Status, Store, db};
 use rusqlite::Connection;
 
 /// A database left at `version` by an older binary, in WAL mode like the
@@ -568,4 +568,44 @@ fn a_markdown_file_archived_before_0028_goes_back_into_the_worktree_asking() {
         (f.status.as_str(), f.note.as_deref()),
         ("restored", Some("note #9"))
     );
+}
+
+/// #644: 0030 keeps who opened each session. Before it, a released nomd
+/// opened sessions with an id only from Claude Code's hooks: those are
+/// taken as theirs, and the guess of a process that does not know its
+/// session still finds them. A handoff recorded apart, with no id, was
+/// opened by neither.
+#[test]
+fn a_session_with_an_id_before_0030_was_opened_by_claude_codes_hooks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("state.db");
+    let conn = old_database(&path, 29);
+    conn.execute_batch(
+        "INSERT INTO sessions(id, external_id, ended_at)
+         VALUES (1, 'cc-old', NULL), (2, NULL, '2026-12-01T00:00:00Z');",
+    )
+    .unwrap();
+    drop(conn);
+
+    let mut s = Store::open(&path, Actor::default()).unwrap();
+    assert_eq!(version(&path), db::schema_version());
+    let mut stmt = s
+        .connection()
+        .prepare("SELECT id, harness, opened_by FROM sessions ORDER BY id")
+        .unwrap();
+    let rows: Vec<(i64, Option<String>, Option<String>)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    drop(stmt);
+    assert_eq!(
+        rows,
+        [
+            (1, Some("claude".into()), Some("hook".into())),
+            (2, None, None)
+        ]
+    );
+    assert_eq!(s.opened_by(1).unwrap(), Some(OpenedBy::Hook));
+    assert_eq!(s.ensure_session().unwrap(), 1);
 }

@@ -500,6 +500,62 @@ impl Server {
         drop(self.stdin);
         assert!(self.child.wait().unwrap().success());
     }
+
+    /// The server dies without its client going: killed, as by a crash.
+    fn kill(mut self) {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+    }
+}
+
+/// Every session of `db`: its id, external id, whether it ended, and its
+/// harness and what opened it (#644).
+type SessionRow = (i64, Option<String>, bool, Option<String>, Option<String>);
+
+fn session_rows(db: &Path) -> Vec<SessionRow> {
+    let s = Store::open(db, Actor::default()).unwrap();
+    let mut stmt = s
+        .connection()
+        .prepare(
+            "SELECT id, external_id, ended_at IS NOT NULL, harness, opened_by
+               FROM sessions ORDER BY id",
+        )
+        .unwrap();
+    stmt.query_map([], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+    })
+    .unwrap()
+    .collect::<Result<_, _>>()
+    .unwrap()
+}
+
+/// Whether each session of `db` ended, by id.
+fn ended(db: &Path) -> Vec<(i64, bool)> {
+    session_rows(db).iter().map(|r| (r.0, r.2)).collect()
+}
+
+/// Who holds each item of `db`, by id.
+fn holders(db: &Path) -> Vec<(i64, Option<String>)> {
+    let s = Store::open(db, Actor::default()).unwrap();
+    let mut stmt = s
+        .connection()
+        .prepare("SELECT id, claimed_by FROM items ORDER BY id")
+        .unwrap();
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// Claims item `item` through `server` in OpenCode's conversation
+/// `session` (named in `_meta`); it must be claimed by `holder`.
+fn claim_in(server: &mut Server, item: i64, session: &str, holder: &str) {
+    let meta = json!({"ai.opencode/sessionID": session});
+    let text = server.call("claim", json!({"id": item}), meta);
+    assert!(
+        text.starts_with(&format!("#{item} claimed by {holder}")),
+        "{session}: {text}"
+    );
 }
 
 /// #648: one server serves every conversation of its folder in OpenCode,
@@ -731,6 +787,192 @@ fn two_conversations_with_no_hook_and_no_session_keep_their_handoffs_apart() {
         )
         .unwrap();
     assert_eq!(claimed, 0, "the server ended both, their claims released");
+}
+
+/// #644 (review of 3d3fc2a): a conversation resumed in a new server after
+/// the one that opened its session died. The session, opened by an MCP
+/// server under the id of the call's `_meta`, is still open with its claim
+/// (no one ended it); the new server joins it and becomes one of its owners,
+/// and ends it when it stops, its claims released, the dead one's included.
+/// With 3d3fc2a, the server that joined it did not take it as its own and
+/// left it open, the claims held, until `verify --fix` a day later.
+#[test]
+fn a_session_whose_server_died_is_ended_by_the_server_that_resumed_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = project(d, &["A", "B", "C"]);
+    let args = ["--harness", "opencode"];
+
+    let (mut a, _) = Server::start(d, &db, &args, &[]);
+    claim_in(&mut a, 1, "ses_a", "session-1");
+    a.kill();
+    assert_eq!(ended(&db), [(1, false)]);
+    let held = Some("session-1".to_owned());
+    assert_eq!(holders(&db), [(1, held.clone()), (2, None), (3, None)]);
+
+    let (mut b, _) = Server::start(d, &db, &args, &[]);
+    claim_in(&mut b, 2, "ses_a", "session-1");
+    assert_eq!(holders(&db), [(1, held.clone()), (2, held), (3, None)]);
+    b.close();
+    assert_eq!(
+        session_rows(&db),
+        [(
+            1,
+            Some("ses_a".into()),
+            true,
+            Some("opencode".into()),
+            Some("mcp".into())
+        )]
+    );
+    assert!(holders(&db).iter().all(|(_, by)| by.is_none()));
+}
+
+/// #644 (review of 3d3fc2a): two servers work in one session at the same
+/// time (the conversation resumed in another process while the first
+/// runs): server A opens it, server B joins it, and one of them stops
+/// (`first`, A or B). The one that stops leaves it open, with every claim,
+/// while the other works in it; the last to stop ends it, its claims
+/// released.
+fn two_servers_in_one_session(first: char) {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = project(d, &["A", "B", "C"]);
+    let args = ["--harness", "opencode"];
+    let (mut a, _) = Server::start(d, &db, &args, &[]);
+    let (mut b, _) = Server::start(d, &db, &args, &[]);
+    claim_in(&mut a, 1, "ses_a", "session-1");
+    claim_in(&mut b, 2, "ses_a", "session-1");
+    let mut last = if first == 'A' {
+        a.close();
+        b
+    } else {
+        b.close();
+        a
+    };
+    assert_eq!(ended(&db), [(1, false)], "{first} stopped first");
+    let s1 = Some("session-1".to_owned());
+    assert_eq!(holders(&db)[..2], [(1, s1.clone()), (2, s1)]);
+    claim_in(&mut last, 3, "ses_a", "session-1");
+    last.close();
+    assert_eq!(ended(&db), [(1, true)], "{first} stopped first");
+    assert!(holders(&db).iter().all(|(_, by)| by.is_none()));
+}
+
+/// [`two_servers_in_one_session`], the one that opened the session stopping
+/// first. With 3d3fc2a, it ended the session on stopping and released the
+/// claims of the other under it.
+#[test]
+fn a_session_two_servers_work_in_outlives_the_one_that_opened_it() {
+    two_servers_in_one_session('A');
+}
+
+/// [`two_servers_in_one_session`], the one that opened the session stopping
+/// last: the other, which joined it, does not end it under it.
+#[test]
+fn a_session_two_servers_work_in_outlives_the_one_that_joined_it() {
+    two_servers_in_one_session('B');
+}
+
+/// #644: a session an MCP server opened under the id of the call's `_meta`
+/// and that a hook of the harness then goes on with (its plugin installed
+/// meanwhile) is the hooks' from then on: the server keeps working in it,
+/// and leaves it open when it stops, for the hooks to end.
+#[test]
+fn a_session_a_hook_took_over_is_left_to_its_hooks() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = project(d, &["A", "B"]);
+    let (mut server, _) = Server::start(d, &db, &["--harness", "opencode"], &[]);
+    claim_in(&mut server, 1, "ses_a", "session-1");
+    let input = json!({"session_id": "ses_a", "cwd": d.to_str().unwrap(), "prompt": "go on"});
+    hook(d, &db, Some("opencode"), "prompt", &input);
+    claim_in(&mut server, 2, "ses_a", "session-1");
+    server.close();
+    let s1 = Some("session-1".to_owned());
+    assert_eq!(holders(&db), [(1, s1.clone()), (2, s1)]);
+    assert_eq!(
+        session_rows(&db),
+        [(
+            1,
+            Some("ses_a".into()),
+            false,
+            Some("opencode".into()),
+            Some("hook".into())
+        )]
+    );
+}
+
+/// #644 (review of 3d3fc2a), #61, #254: Claude Code's MCP server with no
+/// record of the PreToolUse hook and no session in its environment guesses
+/// its conversation's session among the ones Claude Code's hooks opened in
+/// its worktree, the newest: not a newer one OpenCode's server opened under
+/// the id of its conversation, nor one Codex's hooks opened. With none, it
+/// opens one of its own. The agent's `nomd handoff` from a Claude Code
+/// session that is not open guesses among the sessions some harness's hooks
+/// opened, not one an MCP server opened. With 3d3fc2a, both took the newest
+/// open session with an id, whoever opened it.
+#[test]
+fn claude_codes_server_guesses_only_a_session_its_hooks_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = project(d, &["A", "B", "C", "D"]);
+    let cwd = d.to_str().unwrap();
+    let unrecorded = |server: &mut Server, item: i64, holder: &str| {
+        let text = server.call("claim", json!({"id": item}), json!({}));
+        assert!(
+            text.starts_with(&format!("#{item} claimed by {holder}")),
+            "{text}"
+        );
+    };
+
+    let (mut oc, _) = Server::start(d, &db, &["--harness", "opencode"], &[]);
+    claim_in(&mut oc, 1, "ses_a", "session-1");
+    // No session of Claude Code's hooks: one of its own, ended when it stops.
+    let (mut cc, _) = Server::start(d, &db, &[], &[]);
+    unrecorded(&mut cc, 2, "session-2");
+    cc.close();
+
+    let start = json!({"session_id": "cc-x", "cwd": cwd, "source": "startup"});
+    hook(d, &db, None, "session-start", &start);
+    claim_in(&mut oc, 3, "ses_b", "session-4");
+    let out = run(
+        d,
+        &db,
+        &["handoff", "--summary", "did", "--next", "next"],
+        "",
+        &[("CLAUDE_CODE_SESSION_ID", "cc-gone")],
+    );
+    assert!(out.status.success());
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(said.starts_with("session 3 recorded"), "{said}");
+
+    let start = json!({"session_id": "cx-y", "cwd": cwd, "source": "startup"});
+    hook(d, &db, Some("codex"), "session-start", &start);
+    let (mut cc, _) = Server::start(d, &db, &[], &[]);
+    unrecorded(&mut cc, 4, "session-3");
+    cc.close();
+    oc.close();
+
+    let row = |id, ext: &str, ended, harness: &str, by: &str| -> SessionRow {
+        (
+            id,
+            Some(ext.into()),
+            ended,
+            Some(harness.into()),
+            Some(by.into()),
+        )
+    };
+    assert_eq!(
+        session_rows(&db),
+        [
+            row(1, "ses_a", true, "opencode", "mcp"),
+            (2, None, true, Some("claude".into()), Some("mcp".into())),
+            // Joined, a hook's: left to its hooks.
+            row(3, "cc-x", false, "claude", "hook"),
+            row(4, "ses_b", true, "opencode", "mcp"),
+            row(5, "cx-y", false, "codex", "hook"),
+        ]
+    );
 }
 
 /// #648: the server's instructions point to the guide only where the start

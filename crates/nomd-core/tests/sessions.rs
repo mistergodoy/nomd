@@ -331,6 +331,62 @@ fn mcp_process_joins_the_hook_session_of_its_worktree() {
     assert_eq!(mcp.ensure_session().unwrap(), sid2);
 }
 
+/// #644: a session keeps who opened it. A process of a harness that does
+/// not know its session joins only one that harness's hooks opened, the
+/// newest; one an MCP server opened under the id of a conversation, or
+/// another harness's hooks, it leaves; with none it opens its own, as an
+/// MCP server. A hook that goes on with a session an MCP server opened
+/// takes it over, and whoever reopens one that ended becomes who opened it.
+#[test]
+fn a_session_keeps_who_opened_it_and_the_guess_goes_by_it() {
+    use nomd_core::{OpenedBy, Opener};
+    let mut s = store();
+    let hook = |harness| Opener {
+        harness,
+        by: OpenedBy::Hook,
+    };
+    let mcp = |harness| Opener {
+        harness,
+        by: OpenedBy::Mcp,
+    };
+    let claude = s.open_session(Some("cc-1"), hook("claude")).unwrap();
+    let codex = s.open_session(Some("cx-1"), hook("codex")).unwrap();
+    let meta = s.open_session(Some("ses_1"), mcp("opencode")).unwrap();
+    let meta_claude = s.open_session(Some("other"), mcp("claude")).unwrap();
+    assert_eq!(s.opened_by(claude).unwrap(), Some(OpenedBy::Hook));
+    assert_eq!(s.opened_by(meta).unwrap(), Some(OpenedBy::Mcp));
+    assert_eq!(s.opened_by(999).unwrap(), None);
+
+    assert_eq!(s.newest_open_session(Some("claude")).unwrap(), Some(claude));
+    assert_eq!(s.newest_open_session(Some("codex")).unwrap(), Some(codex));
+    assert_eq!(s.newest_open_session(Some("opencode")).unwrap(), None);
+    assert_eq!(s.newest_open_session(None).unwrap(), Some(codex));
+    s.set_session(None);
+    assert_eq!(s.join_or_start_session("claude").unwrap(), (claude, false));
+    s.set_session(None);
+    let (own, started) = s.join_or_start_session("opencode").unwrap();
+    assert!(started);
+    assert_eq!(s.opened_by(own).unwrap(), Some(OpenedBy::Mcp));
+    assert!(![claude, codex, meta, meta_claude].contains(&own));
+
+    // A hook goes on with the session an MCP server opened: its hooks end
+    // it from now on, and it is that harness's to guess.
+    assert_eq!(
+        s.open_session(Some("ses_1"), hook("opencode")).unwrap(),
+        meta
+    );
+    assert_eq!(s.opened_by(meta).unwrap(), Some(OpenedBy::Hook));
+    assert_eq!(s.newest_open_session(Some("opencode")).unwrap(), Some(meta));
+    // An MCP server joining a hook's leaves it the hook's.
+    s.open_session(Some("ses_1"), mcp("opencode")).unwrap();
+    assert_eq!(s.opened_by(meta).unwrap(), Some(OpenedBy::Hook));
+    // Ended, then reopened by an MCP server: the server's.
+    s.close_session(claude, None).unwrap();
+    s.open_session(Some("cc-1"), mcp("claude")).unwrap();
+    assert_eq!(s.opened_by(claude).unwrap(), Some(OpenedBy::Mcp));
+    assert_eq!(s.newest_open_session(Some("claude")).unwrap(), None);
+}
+
 /// Start of a session as the SessionStart hook does it: the handoffs shown
 /// are recorded as given to that session.
 fn start(s: &mut Store, external: &str) -> String {

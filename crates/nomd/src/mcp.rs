@@ -22,19 +22,22 @@
 //! `harness::META_SESSION`, #648), per call: one server serves every
 //! conversation of its folder there. Open, it is joined; otherwise the
 //! server opens it under that id, or reopens it if it ended, as
-//! SessionStart would, and it is the server's own, ended when it stops
-//! (#644, below): with no hook, each conversation still has its session,
-//! however their calls interleave in the one process. The `_meta` comes
-//! before the environment, which is the process's, not the call's, and may
-//! be inherited from another harness's shell (#655). Without a session in
+//! SessionStart would (#644, below): with no hook, each conversation still
+//! has its session, however their calls interleave in the one process or
+//! go from one process to another. The `_meta` comes before the
+//! environment, which is the process's, not the call's, and may be
+//! inherited from another harness's shell (#655). Without a session in
 //! `_meta`, the open session whose id the harness passes in its
 //! environment (`harness::SESSION_ENV`: Claude Code's
 //! `CLAUDE_CODE_SESSION_ID`, undocumented, observed in Claude Code
-//! 2.1.337); if it ended (a `/clear`), the latest
-//! open session of its worktree opened by a hook, which may be another
-//! conversation's; without hooks, it starts its own. It does so on the
-//! first tool call, not on `initialize`, so a health check opens no
-//! session. Every event it writes carries that session.
+//! 2.1.337); if it ended (a `/clear`), the latest open session of its
+//! worktree that the hooks of the server's harness opened (`--harness`,
+//! Claude Code without it), which may be another conversation's, never
+//! another harness's nor one a server opened for a conversation of its own
+//! (a session keeps who opened it, schema v30, #644); without such hooks,
+//! it starts its own. It does so on the first tool call, not on
+//! `initialize`, so a health check opens no session. Every event it writes
+//! carries that session.
 //!
 //! The server is told the harness that runs it (`nomd mcp --harness <h>`,
 //! Claude Code without it): its instructions point to the guide only where
@@ -44,20 +47,29 @@
 //! only way the guide reaches the agent (#647). A harness that does not
 //! read them (Kimi Code) gets no guide that way (#650).
 //!
-//! The sessions it started itself it also ends (#317): no SessionEnd hook
-//! will, and their claims would keep the items they left in progress from
-//! every later conversation. It does so when the client goes, closing
-//! stdin (how the MCP specification has a client stop a stdio server),
-//! once the calls under way have stopped, as SessionEnd does: their claims
-//! released, each draft made its handoff if it left none, which the next
-//! conversation gets as pending. A session it joined is left to its
-//! hooks. A server killed instead, or crashed, leaves its sessions open
-//! until `verify --fix` finds them quiet for a day (by their calls, #296).
-//! Without hooks a session lasts as long as the process: a conversation
-//! compacted under it stays in it (no hook says so), and `show` gives only
-//! what changed since unless asked `full`; one the harness closed while
-//! the process goes on (another OpenCode conversation of the folder) keeps
-//! its session, and its claims, open until then.
+//! The sessions the MCP servers opened, the servers end (#317): no
+//! SessionEnd hook will, and their claims would keep the items they left
+//! in progress from every later conversation. A server does so when its
+//! client goes, closing stdin (how the MCP specification has a client stop
+//! a stdio server), once the calls under way have stopped, as SessionEnd
+//! does: their claims released, each draft made its handoff if it left
+//! none, which the next conversation gets as pending. Its own, with no id,
+//! it always ends. One opened under the id of a call's `_meta` may have
+//! more than one server working in it: the conversation resumed in another
+//! process while the first runs, or after it died. Every server that
+//! opens, reopens or joins such a session is one of its owners (`owners`,
+//! next to the database), and only the last of them to stop ends it: the
+//! one that opened it does not end it, nor release its claims, under
+//! another that works in it, and the one that resumed it after the first
+//! died does end it (#644). A session a hook opened, or took over, is left
+//! to its hooks. A server killed instead, or crashed, leaves its sessions
+//! open until another of their owners stops, or `verify --fix` finds them
+//! quiet for a day (by their calls, #296). Without hooks a session lasts
+//! as long as its servers: a conversation compacted under it stays in it
+//! (no hook says so), and `show` gives only what changed since unless
+//! asked `full`; one the harness closed while the process goes on (another
+//! OpenCode conversation of the folder) keeps its session, and its claims,
+//! open until then.
 //!
 //! Each call also works where its conversation is (#454): the server stays
 //! in the folder it started in, while the session goes into another
@@ -113,7 +125,7 @@
 //! `create_item` writes after its judges: what is left is the few
 //! milliseconds of the write and the reads after it.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -124,13 +136,15 @@ use nomd_core::context::Piece;
 use nomd_core::session_log::{CallVia, NewCall};
 use nomd_core::topics::{NewTopic, TopicPatch};
 use nomd_core::{
-    Interrupt, ItemFilter, ItemPatch, Kept, Kind, LinkKind, NewItem, RefKind, Status, Store, render,
+    Interrupt, ItemFilter, ItemPatch, Kept, Kind, LinkKind, NewItem, OpenedBy, RefKind, Status,
+    Store, render,
 };
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::{ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router};
 use serde::Deserialize;
 
 use crate::harness::Harness;
+use crate::owners::{Held, Owner, Owners};
 use crate::similar::Via;
 
 tokio::task_local! {
@@ -170,6 +184,21 @@ pub struct Nomd {
     /// which nomd hooks are installed; where an archived markdown file goes
     /// back outside git.
     root: PathBuf,
+    /// The harness that runs the server (`--harness`): the sessions it
+    /// opens are that harness's, and it guesses only among the ones that
+    /// harness's hooks opened (#644).
+    harness: Harness,
+}
+
+/// A session this server ends when it stops (#317).
+enum Own {
+    /// One it started with no id, which no other process joins.
+    Alone,
+    /// One it opened, reopened or joined under the id a call's `_meta`
+    /// named, which another server may work in too (#644): ended only if
+    /// none is left. Its file among the session's owners, if it could be
+    /// made (`owners`).
+    Shared(Option<Owner>),
 }
 
 struct State {
@@ -183,10 +212,14 @@ struct State {
     /// The conversation (session and subagent) the instructions were last
     /// recorded for.
     told: Option<(i64, Option<String>)>,
-    /// The sessions this server started itself, with no hook to open one,
-    /// or opened (or reopened) under the id a call's `_meta` named (#644):
-    /// it ends them when it stops (#317).
-    own: BTreeSet<i64>,
+    /// The sessions this server ends when it stops (#317): the one it
+    /// started itself, with no hook to open one, and those it works in
+    /// under the id a call's `_meta` named that an MCP server opened, this
+    /// one or another (#644), unless another server still works in them.
+    own: BTreeMap<i64, Own>,
+    /// The MCP servers that work in each session of the database
+    /// (`owners`); `None` when its path has no folder.
+    owners: Option<Owners>,
     /// The Claude Code id of the session of the last call, by the session
     /// it is: its compactions are looked for at each call (#449), without
     /// reading it again from the database.
@@ -207,6 +240,70 @@ impl State {
             *fresh = true;
         }
     }
+
+    /// Works in session `ext`, which the call's `_meta` names, with no
+    /// record of the PreToolUse hook (#648). Open, it is joined: a hook's
+    /// is left to its hooks; one an MCP server opened makes this server one
+    /// of its owners, which end it, the last of them to stop (#644): the
+    /// conversation resumed in this process while the server that opened
+    /// it runs, or after it died. Not open, it is opened under that id, or
+    /// reopened if it ended, as SessionStart would, and this server is its
+    /// owner. So each conversation of the harness has its own session,
+    /// however their calls interleave in one process or go from one
+    /// process to another. A failure to note the server among the owners
+    /// goes to stderr: the call goes on.
+    fn meta_session(&mut self, ext: &str, harness: Harness) -> nomd_core::Result<()> {
+        let mcp = |store: &Store, id| -> nomd_core::Result<bool> {
+            Ok(store.opened_by(id)? == Some(OpenedBy::Mcp))
+        };
+        if let Some(id) = self.store.join_open_session(ext)?
+            && (self.own.contains_key(&id) || !mcp(&self.store, id)?)
+        {
+            return Ok(());
+        }
+        // Under the owners' lock (`owners`): a server that gives up the
+        // session cannot end it between this one finding it open and
+        // noting itself; ended first, it is reopened here.
+        let held = self.owners.as_ref().map(Owners::lock).transpose();
+        let held = held.unwrap_or_else(|e| {
+            eprintln!(
+                "nomd: could not take the lock of the MCP servers of this database's sessions: \
+                 {e}"
+            );
+            None
+        });
+        let id = match self.store.join_open_session(ext)? {
+            Some(id) if !mcp(&self.store, id)? => return Ok(()),
+            Some(id) => id,
+            None => self.store.open_session(Some(ext), harness.mcp_opener())?,
+        };
+        if !self.own.contains_key(&id) {
+            let owner = match (&self.owners, &held) {
+                (Some(owners), Some(held)) => owners.take(held, id).map_err(|e| {
+                    eprintln!(
+                        "nomd: could not note this MCP server as one that works in session {id}: \
+                         {e}. Another server may end it while this one works in it"
+                    );
+                }),
+                _ => Err(()),
+            };
+            self.own.insert(id, Own::Shared(owner.ok()));
+        }
+        Ok(())
+    }
+}
+
+/// Gives up this server's ownership of session `id` (`owners`) and, when
+/// no other server works in it, the owners' lock to end it under.
+fn last_owner(
+    owners: Option<&Owners>,
+    id: i64,
+    owner: Option<Owner>,
+) -> std::io::Result<Option<Held>> {
+    let owners =
+        owners.ok_or_else(|| std::io::Error::other("the database's path has no folder"))?;
+    let held = owners.lock()?;
+    Ok((!owners.give_up(&held, id, owner)?).then_some(held))
 }
 
 type ToolResult = Result<String, String>;
@@ -234,16 +331,18 @@ impl Nomd {
         Self {
             state: Arc::new(Mutex::new(State {
                 store,
+                owners: Owners::of(&db),
                 db,
                 // The store's location was read in `cwd` when it opened.
                 at: cwd.clone(),
                 cwd,
                 told: None,
-                own: BTreeSet::new(),
+                own: BTreeMap::new(),
                 external: None,
             })),
             instructions,
             root,
+            harness,
         }
     }
 
@@ -294,29 +393,24 @@ impl Nomd {
                 let cwd = state.cwd.clone();
                 state.go_to(&cwd, write, &mut fresh);
                 match CALL.try_with(|c| c.session.clone()).ok().flatten() {
-                    // Without the hook, the session the call names (#648):
-                    // joined while open; otherwise opened under that id, or
-                    // reopened if it ended, as SessionStart would, and this
-                    // server's own, which it ends when it stops (#644,
-                    // #317). So each conversation of the harness has its
-                    // own, however their calls interleave.
-                    Some(ext) => {
-                        if state.store.join_open_session(&ext).map_err(err)?.is_none() {
-                            let id = state.store.start_session(Some(&ext)).map_err(err)?;
-                            state.own.insert(id);
-                        }
-                    }
+                    // Without the hook, the session the call names (#648,
+                    // #644): `State::meta_session`.
+                    Some(ext) => state.meta_session(&ext, self.harness).map_err(err)?,
                     // Then the harness's session, while open. After a
-                    // /clear it has ended, and ensure_session guesses from
-                    // this server's worktree, where a new session opens:
-                    // this server's own (#317).
+                    // /clear it has ended, and the server guesses from its
+                    // worktree among the sessions its harness's hooks
+                    // opened (#644), where a new session opens: this
+                    // server's own (#317).
                     None => {
                         if let Some(ext) = crate::harness::session_from_env() {
                             state.store.join_open_session(&ext).map_err(err)?;
                         }
-                        let (id, started) = state.store.join_or_start_session().map_err(err)?;
+                        let (id, started) = state
+                            .store
+                            .join_or_start_session(self.harness.name())
+                            .map_err(err)?;
                         if started {
-                            state.own.insert(id);
+                            state.own.insert(id, Own::Alone);
                         }
                     }
                 }
@@ -2201,16 +2295,18 @@ impl Nomd {
         }
     }
 
-    /// Ends the sessions this server started itself, once its client is
-    /// gone (#317): with no hooks, no SessionEnd will, and their claims
-    /// would keep the items they left in progress from every later
-    /// conversation. Every one: its own without `_meta`, and those it opened
-    /// or reopened under the id a call's `_meta` named, one per
-    /// conversation (#644). As SessionEnd does: at the commit the server's
-    /// worktree is on, its claims released, and its draft made its handoff
-    /// if it left none. A session it joined, a hook's, is left to its
-    /// hooks, and so is one a hook ended meanwhile. A failure goes to
-    /// stderr: the session stays open, for `verify --fix`.
+    /// Ends the sessions this server opened, once its client is gone
+    /// (#317): with no hooks, no SessionEnd will, and their claims would
+    /// keep the items they left in progress from every later conversation.
+    /// Its own without `_meta`, and those an MCP server opened under the id
+    /// a call's `_meta` named that it works in, one per conversation, when
+    /// no other server still works in them (`owners`, #644): the last to
+    /// stop ends them, also when the one that opened them died. As
+    /// SessionEnd does: at the commit the server's worktree is on, its
+    /// claims released, and its draft made its handoff if it left none. A
+    /// session a hook opened is left to its hooks, and so is one a hook
+    /// took over or ended meanwhile. A failure goes to stderr: the session
+    /// stays open, for `verify --fix`.
     fn end_own_session(&self) {
         let mut guard = self.state.lock().unwrap_or_else(|poisoned| {
             self.state.clear_poison();
@@ -2224,16 +2320,37 @@ impl Nomd {
         let cwd = state.cwd.clone();
         state.go_to(&cwd, true, &mut false);
         let head = nomd_core::git::head_commit(&cwd);
-        let store = &mut state.store;
+        let State { store, owners, .. } = state;
         store.set_interrupt(None);
         store.set_agent(None);
-        for id in own {
+        for (id, own) in own {
+            // The owners' lock, kept while the session ends (`owners`).
+            let _held = match own {
+                Own::Alone => None,
+                Own::Shared(owner) => match last_owner(owners.as_ref(), id, owner) {
+                    Ok(Some(held)) => Some(held),
+                    // Another server works in it: the last of them ends it.
+                    Ok(None) => continue,
+                    Err(e) => {
+                        eprintln!(
+                            "nomd: could not tell whether another MCP server works in session \
+                             {id}, so it is left open (`verify --fix` ends it once quiet for a \
+                             day): {e}"
+                        );
+                        continue;
+                    }
+                },
+            };
             store.set_session(Some(id));
-            let ended = store
-                .check_version()
-                .and_then(|()| store.close_session(id, head.as_deref()));
+            let ended = store.check_version().and_then(|()| {
+                if store.opened_by(id)? == Some(OpenedBy::Mcp) {
+                    store.close_session(id, head.as_deref())
+                } else {
+                    Ok(())
+                }
+            });
             if let Err(e) = ended {
-                eprintln!("nomd: ending session {id}, which this server started: {e}");
+                eprintln!("nomd: ending session {id}, which this server opened: {e}");
             }
         }
     }

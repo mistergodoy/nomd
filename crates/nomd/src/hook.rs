@@ -830,7 +830,7 @@ fn handle(
                 // which the marks taken on opening already counted (#449).
                 let again =
                     store.attach_session(session)?.is_some() && !compact && store.guide_given()?;
-                store.start_session(Some(session))?;
+                store.open_session(Some(session), harness.hook_opener())?;
                 if let Some(s) = input.source.as_deref() {
                     name = format!("SessionStart {s}");
                 }
@@ -877,7 +877,7 @@ fn handle(
                 Ok(context_output(event, &text))
             }
             Event::Prompt => {
-                store.start_session(Some(session))?;
+                store.open_session(Some(session), harness.hook_opener())?;
                 store.set_context_via(Some("UserPromptSubmit".to_owned()));
                 // A key the user pasted goes nowhere from here: not into the
                 // database, not to the relevance judge (#169; the context

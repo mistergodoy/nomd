@@ -60,12 +60,19 @@
 //! A tool call can also name its session in `_meta` ([`META_SESSION`]),
 //! which the MCP server works in per call, before the environment's: it
 //! joins it while open, and otherwise opens it under that id, or reopens
-//! it, as its own (`mcp.rs`, #644).
+//! it; one an MCP server opened, the servers that work in it end, the last
+//! of them to stop (`mcp.rs`, `owners.rs`, #644).
+//!
+//! A session keeps the harness whose hooks or MCP server opened it, and
+//! which of them ([`Harness::hook_opener`], [`Harness::mcp_opener`]): with
+//! no session to go by, the MCP server of a harness guesses only among the
+//! sessions its harness's hooks opened (#644).
 
 use std::path::Path;
 use std::process::Command;
 
 use clap::ValueEnum;
+use nomd_core::{OpenedBy, Opener};
 
 use crate::hook::Event;
 
@@ -200,6 +207,26 @@ impl Harness {
         match self {
             Harness::ClaudeCode => vec!["hook", event.arg()],
             h => vec!["hook", "--harness", h.name(), event.arg()],
+        }
+    }
+
+    /// Who opens a session from this harness's hooks: kept with the
+    /// session, so that its hooks end it and only this harness's MCP server
+    /// guesses it (#644, `Store::join_or_start_session`).
+    pub fn hook_opener(self) -> Opener<'static> {
+        Opener {
+            harness: self.name(),
+            by: OpenedBy::Hook,
+        }
+    }
+
+    /// Who opens a session from this harness's MCP server (`nomd mcp
+    /// --harness <h>`): under the id a call's `_meta` names, or one of its
+    /// own; the servers that work in it end it (#317, #644).
+    pub fn mcp_opener(self) -> Opener<'static> {
+        Opener {
+            harness: self.name(),
+            by: OpenedBy::Mcp,
         }
     }
 
