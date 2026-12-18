@@ -910,7 +910,7 @@ fn start(store: &Store) -> Res {
         t("Earlier sessions →")
     );
     if !store.open_sessions()?.is_empty() {
-        c.push_str(&open_sessions_section(store)?);
+        c.push_str(&open_sessions_section(store, None)?);
     }
 
     let open = store.list_items(&ItemFilter::default())?;
@@ -1062,10 +1062,17 @@ fn handoff(store: &Store, q: &Query) -> Res {
         .filter(|&n| n > 0)
         .unwrap_or(HANDOFF_LIMIT);
     let branch = q.get("branch");
-    // Branches seen in the sessions shown, plus the one asked for.
     let sessions = store.handoffs(limit)?;
+    // Every pending one, whatever the limit: they are what comes next.
+    let pending = store.pending_handoffs()?;
+    // Branches seen in the sessions shown, the pending and the open ones
+    // (#427: theirs were left out, and a branch with only an open session
+    // could not be picked), plus the one asked for.
+    let open = store.open_sessions()?;
     let mut branches: BTreeSet<&str> = sessions
         .iter()
+        .chain(&pending)
+        .chain(&open)
         .filter_map(|s| s.branch.as_deref())
         .collect();
     branches.extend(branch);
@@ -1091,8 +1098,6 @@ fn handoff(store: &Store, q: &Query) -> Res {
         t("Clear")
     );
     let on_branch = |s: &&Session| branch.is_none_or(|b| s.branch.as_deref() == Some(b));
-    // Every pending one, whatever the limit: they are what comes next.
-    let pending = store.pending_handoffs()?;
     let pending: Vec<&Session> = pending.iter().filter(on_branch).collect();
     let _ = write!(
         c,
@@ -1111,7 +1116,7 @@ fn handoff(store: &Store, q: &Query) -> Res {
         c.push_str(&session_card(s));
     }
     c.push_str("</section>");
-    c.push_str(&open_sessions_section(store)?);
+    c.push_str(&open_sessions_section(store, branch)?);
     let taken: Vec<&Session> = sessions
         .iter()
         .filter(on_branch)
@@ -3209,9 +3214,15 @@ fn open_session_card(store: &Store, s: &Session) -> Res {
 }
 
 /// The "Open sessions" section: sessions running in parallel, or dead
-/// before SessionEnd (closed by `verify` after a quiet day).
-fn open_sessions_section(store: &Store) -> Res {
-    let open = store.open_sessions()?;
+/// before SessionEnd (closed by `verify` after a quiet day). `branch`:
+/// only those on it, as `/handoff?branch=` filters the page (#427); the
+/// Start page gives none.
+fn open_sessions_section(store: &Store, branch: Option<&str>) -> Res {
+    let open: Vec<Session> = store
+        .open_sessions()?
+        .into_iter()
+        .filter(|s| branch.is_none_or(|b| s.branch.as_deref() == Some(b)))
+        .collect();
     let mut c = format!(
         "<section><h2>{} <span class=\"count\">{}</span></h2><p class=\"note\">{}</p>",
         t("Open sessions"),
@@ -4311,6 +4322,71 @@ mod tests {
         let p = get(&s, "/handoff?limit=0");
         assert!(p.body.contains("Did the first part"), "{}", p.body);
         assert!(p.body.contains(&format!("value=\"{HANDOFF_LIMIT}\"")));
+    }
+
+    /// The text of the page's "Open sessions" section, title included.
+    fn open_section(body: &str) -> &str {
+        let (_, rest) = body.split_once("Open sessions").unwrap();
+        rest.split_once("</section>").unwrap().0
+    }
+
+    /// `/handoff?branch=` filters the open sessions as it does the
+    /// handoffs, and the branches of the open and pending sessions are
+    /// in the selector, whatever the limit (#427).
+    #[test]
+    fn handoff_branch_filter_reaches_open_sessions_and_the_selector() {
+        // The store's handoff, on main, is pending; one on feat/y too,
+        // older than the newest one, on main.
+        let mut s = store();
+        s.set_location(Some("feat/y".into()), None);
+        s.start_session(Some("ext-y")).unwrap();
+        s.record_session("Did the y part", "Finish y").unwrap();
+        s.set_location(Some("main".into()), None);
+        s.start_session(Some("ext-m")).unwrap();
+        s.record_session("Did the main part", "Ship main").unwrap();
+        // Two open sessions, on main and on feat/x; the page is read from
+        // a third one, which open_sessions leaves out as the current one.
+        let on_main = s.start_session(Some("ext-open-main")).unwrap();
+        s.set_location(Some("feat/x".into()), None);
+        let on_x = s.start_session(Some("ext-open-x")).unwrap();
+        s.set_location(Some("main".into()), None);
+        s.start_session(Some("ext-viewer")).unwrap();
+        let card = |id: i64| format!("id=\"s-{id}\"");
+
+        let all = get(&s, "/handoff").body;
+        let open = open_section(&all);
+        assert!(open.contains("<span class=\"count\">2</span>"), "{open}");
+        assert!(open.contains(&card(on_main)) && open.contains(&card(on_x)));
+
+        let x = get(&s, "/handoff?branch=feat/x").body;
+        let open = open_section(&x);
+        assert!(open.contains("<span class=\"count\">1</span>"), "{open}");
+        assert!(open.contains(&card(on_x)), "{open}");
+        assert!(!open.contains(&card(on_main)), "{open}");
+        assert!(x.contains("<option value=\"feat/x\" selected>feat/x</option>"));
+
+        let y = get(&s, "/handoff?branch=feat/y").body;
+        let open = open_section(&y);
+        assert!(open.contains("<span class=\"count\">0</span>"), "{open}");
+        assert!(open.contains("No open session."), "{open}");
+        assert!(y.contains("Did the y part"));
+        assert!(!y.contains("Did the main part"));
+
+        // With a limit of 1 the sessions shown are only the newest
+        // handoff, on main: feat/x (open) and feat/y (pending) still
+        // come from the other lists.
+        let one = get(&s, "/handoff?limit=1").body;
+        for b in ["main", "feat/x", "feat/y"] {
+            assert!(
+                one.contains(&format!("<option value=\"{b}\">{b}</option>")),
+                "{b}: {one}"
+            );
+        }
+
+        // The Start page shows every open session, on any branch.
+        let start = get(&s, "/").body;
+        let open = open_section(&start);
+        assert!(open.contains(&card(on_main)) && open.contains(&card(on_x)));
     }
 
     #[test]
