@@ -761,6 +761,10 @@ enum MdCommand {
     /// (`git worktree prune` settles it), a folder at its path that is not
     /// its checkout, a locked one whose folder is not there, a link where
     /// it was.
+    ///
+    /// Put back before it is converted, a file archived with copies of its
+    /// content leaves the conversion to the first of them, as the answer
+    /// says.
     Restore {
         id: i64,
         /// Why it goes back. The note of what it became, if it was

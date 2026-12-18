@@ -490,6 +490,10 @@ nomd web          # all of it in the browser
 nomd md restore 4     # back where it was; later scans leave it
 ```
 
+A file put back before its conversion that has archived copies (the same
+content at another path) leaves the conversion to one of them, and the
+answer says which.
+
 **7. Commit** the removal of the markdown files (and whatever you put back).
 
 `nomd import-md` is still there for a mechanical import by file name, without

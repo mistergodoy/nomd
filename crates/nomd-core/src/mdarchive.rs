@@ -32,7 +32,11 @@
 //!    verify` compares the rows with the archive. A duplicate is archived
 //!    as converted, pointing at the first copy, and an empty file as
 //!    converted too, with the note [`EMPTY_NOTE`]: a session is never told
-//!    to read a file with no part.
+//!    to read a file with no part. A first copy put back before it is
+//!    converted hands the conversion to its first duplicate still archived,
+//!    which becomes pending, the others and a later copy of the content
+//!    pointing at it (#474): otherwise the content would reach neither the
+//!    database nor, out of the worktree, the agent.
 //! 3. **Conversion, by the agent**: the start of the next session says
 //!    what is pending ([`Store::md_pending_line`]). The agent reads the
 //!    inventory first, then works in a fixed order (decision of the owner,
@@ -529,10 +533,16 @@ pub fn scan(store: &Store, root: &Path, exclude: &[String]) -> Result<Vec<Found>
                 |r| r.get(0),
             )
             .optional()?;
+        // The copy of the content still archived on its own (pending, or
+        // converted), which may be a duplicate its first copy, put back
+        // unread, handed the conversion to (#474); with none, the first
+        // row with the content.
         let known: Option<i64> = store
             .connection()
             .query_row(
-                "SELECT id FROM md_files WHERE sha256 = ?1 ORDER BY id LIMIT 1",
+                "SELECT id FROM md_files WHERE sha256 = ?1
+                  ORDER BY status = 'restored' OR duplicate_of IS NOT NULL, id
+                  LIMIT 1",
                 [&sha],
                 |r| r.get(0),
             )
@@ -640,6 +650,51 @@ pub fn archive(
     Ok(written)
 }
 
+/// The note of a duplicate of row `of`, archived as converted.
+fn duplicate_note(of: i64) -> String {
+    format!("same content as md #{of}")
+}
+
+/// Hands the conversion of row `first`, a first copy put back before it
+/// was converted, to its duplicates (#474). A duplicate is archived as
+/// converted only because its first copy is read: with that one put back
+/// unread, the content would never reach the database, and the duplicate,
+/// out of the worktree, would no longer be loaded either. The first of them
+/// still archived (the lowest id) becomes pending, the first copy of the
+/// content, with the classification of the one put back when it has none
+/// (it is the same text); the others still archived point at it. One put
+/// back before stays as it is. Run in the transaction of the put back, so
+/// the rows change together. Returns the new first copy, id and path.
+fn hand_over(conn: &rusqlite::Connection, first: i64) -> Result<Option<(i64, String)>> {
+    let heir: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT id, path FROM md_files
+              WHERE duplicate_of = ?1 AND status = 'converted'
+              ORDER BY id LIMIT 1",
+            [first],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((id, _)) = &heir else {
+        return Ok(None);
+    };
+    conn.execute(
+        "UPDATE md_files
+            SET status = 'pending', duplicate_of = NULL, note = NULL, done_at = NULL,
+                category = COALESCE(category, (SELECT category FROM md_files WHERE id = ?2)),
+                summary = COALESCE(summary, (SELECT summary FROM md_files WHERE id = ?2))
+          WHERE id = ?1",
+        params![id, first],
+    )?;
+    conn.execute(
+        "UPDATE md_files
+            SET duplicate_of = ?1, note = CASE WHEN note = ?3 THEN ?4 ELSE note END
+          WHERE duplicate_of = ?2 AND status = 'converted'",
+        params![id, first, duplicate_note(first), duplicate_note(*id)],
+    )?;
+    Ok(heir)
+}
+
 /// The row of `f`, archived at `rel` from the worktree at `root`. Returns
 /// its id.
 fn insert_md(
@@ -652,7 +707,7 @@ fn insert_md(
     // Converted as it is archived: a duplicate, read in its first copy, and
     // an empty file, with nothing to read (#354).
     let converted: Option<String> = match duplicate_of {
-        Some(of) => Some(format!("same content as md #{of}")),
+        Some(of) => Some(duplicate_note(of)),
         None => (f.action == Action::Empty).then(|| EMPTY_NOTE.to_owned()),
     };
     let conn = store.connection();
@@ -2344,9 +2399,12 @@ impl Store {
     /// stays if it cannot be taken back. A converted file keeps what it
     /// became (#348):
     /// `note`, why it goes back, comes after the note of the conversion,
-    /// which stays, as do when and by which session it was converted.
-    /// Returns where it went: the path, and the worktree when it is not
-    /// `root`.
+    /// which stays, as do when and by which session it was converted. A
+    /// pending file, put back before its conversion, hands it to its first
+    /// duplicate still archived, in the same transaction (`hand_over`,
+    /// #474). Returns where it went: the path, and the worktree when it is
+    /// not `root`; then, when a duplicate took its place, which one is now
+    /// the copy to convert.
     pub fn md_restore(
         &mut self,
         root: &Path,
@@ -2372,6 +2430,10 @@ impl Store {
             self.connection(),
             rusqlite::TransactionBehavior::Immediate,
         )?;
+        // What it is under the lock: it may have been converted since.
+        let was: String = tx.query_row("SELECT status FROM md_files WHERE id = ?1", [id], |r| {
+            r.get(0)
+        })?;
         // Old values on the right, whatever the order: a converted row
         // keeps its note, its date and its session (#348). Only a row not
         // put back yet, read under the lock.
@@ -2395,6 +2457,13 @@ impl Store {
         if changed == 0 {
             return Err(already());
         }
+        // Before the file moves: a failure here leaves the worktree as it
+        // is, and one after it undoes this too.
+        let heir = if was == "pending" {
+            hand_over(&tx, id)?
+        } else {
+            None
+        };
         let copy = archive_root.join(&f.archive_path);
         let written = match write_back(into, &f.path, &copy, &f.sha256) {
             Ok(Back::Written(w)) => Some(w),
@@ -2426,7 +2495,12 @@ impl Store {
                 "md #{id}: {e}{left}; still archived"
             )));
         }
-        Ok(format!("{}{said}{found}", f.path))
+        let heir = heir
+            .map(|(h, path)| {
+                format!("; md #{h} {path}, archived as its duplicate, is now the copy to convert")
+            })
+            .unwrap_or_default();
+        Ok(format!("{}{said}{found}{heir}", f.path))
     }
 
     /// For the start of a session: the archived files still to convert,

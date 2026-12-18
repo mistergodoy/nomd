@@ -433,6 +433,10 @@ pedir:
 nomd md restore 4     # volta para onde estava; os próximos scans o deixam em paz
 ```
 
+Um arquivo trazido de volta antes da conversão que tem cópias arquivadas (o
+mesmo conteúdo em outro caminho) deixa a conversão para uma delas, e a
+resposta diz qual.
+
 **7. Commite** a remoção dos arquivos markdown (e o que você trouxe de volta).
 
 O `nomd import-md` continua disponível para uma importação mecânica, pelo nome

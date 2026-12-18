@@ -772,6 +772,308 @@ fn a_duplicate_put_back_stays_and_a_new_copy_elsewhere_does_not() {
     );
 }
 
+/// Files of one content archived from `root`, in the order given, by one
+/// scan: their rows, the first copy (pending) first, then its duplicates.
+fn copies(s: &mut Store, root: &Path, archive: &Path, paths: &[&str]) -> Vec<mdarchive::MdFile> {
+    git(root, &["init", "-q"]);
+    for p in paths {
+        write(root, p, "# Rules\n\n- Run the tests before a commit.\n");
+    }
+    let found = mdarchive::scan(s, root, &[]).unwrap();
+    let mut rows = mdarchive::archive(s, root, archive, &found).unwrap();
+    rows.sort_by_key(|r| (r.status != "pending", r.id));
+    assert_eq!(rows.len(), paths.len());
+    assert_eq!(rows[0].status, "pending");
+    for dup in &rows[1..] {
+        assert_eq!(
+            (dup.status.as_str(), dup.duplicate_of),
+            ("converted", Some(rows[0].id))
+        );
+    }
+    rows
+}
+
+/// Status, duplicate_of and note of row `id`.
+fn state(s: &Store, id: i64) -> (String, Option<i64>, Option<String>) {
+    let r = s.md_file(id).unwrap();
+    (r.status, r.duplicate_of, r.note)
+}
+
+/// #474: a duplicate is archived as converted only because its first copy
+/// is read. The first copy put back before its conversion hands it to the
+/// duplicate, which becomes the copy to convert (the answer says so), and
+/// a later copy of the content is its duplicate. In the transaction of the
+/// put back: one that fails changes neither row.
+#[test]
+fn the_first_copy_put_back_before_its_conversion_hands_it_to_its_duplicate() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let archive = root.join(".git").join("nomd").join("archive");
+    let rows = copies(&mut s, root, &archive, &["AGENTS.md", "CLAUDE.md"]);
+    let (agents, claude) = (rows[0].clone(), rows[1].clone());
+    assert_eq!(
+        (agents.path.as_str(), claude.path.as_str()),
+        ("AGENTS.md", "CLAUDE.md")
+    );
+    let as_archived = |s: &Store| {
+        assert_eq!(state(s, agents.id), ("pending".into(), None, None));
+        assert_eq!(
+            state(s, claude.id),
+            (
+                "converted".into(),
+                Some(agents.id),
+                Some(format!("same content as md #{}", agents.id))
+            )
+        );
+        assert!(root.join("AGENTS.md").symlink_metadata().is_err());
+    };
+
+    // The hand-over refused by the database: nothing put back.
+    s.connection()
+        .execute_batch(
+            "CREATE TEMP TRIGGER no_hand_over BEFORE UPDATE OF duplicate_of ON md_files
+             BEGIN SELECT RAISE(ABORT, 'no hand-over'); END;",
+        )
+        .unwrap();
+    let err = s
+        .md_restore(root, &archive, agents.id, None)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("no hand-over"), "{err}");
+    as_archived(&s);
+    s.connection()
+        .execute_batch("DROP TRIGGER no_hand_over")
+        .unwrap();
+    // The file that cannot go back: nothing handed over.
+    let copy = archive.join(&agents.archive_path);
+    std::fs::rename(&copy, root.join("elsewhere")).unwrap();
+    let err = s
+        .md_restore(root, &archive, agents.id, None)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("cannot put AGENTS.md back"), "{err}");
+    as_archived(&s);
+    std::fs::rename(root.join("elsewhere"), &copy).unwrap();
+
+    let said = s
+        .md_restore(root, &archive, agents.id, Some("for another tool"))
+        .unwrap();
+    assert_eq!(
+        said,
+        format!(
+            "AGENTS.md; md #{} CLAUDE.md, archived as its duplicate, is now the copy to convert",
+            claude.id
+        )
+    );
+    assert!(root.join("AGENTS.md").is_file());
+    assert!(
+        root.join("CLAUDE.md").symlink_metadata().is_err(),
+        "the duplicate stays archived"
+    );
+    assert_eq!(
+        state(&s, agents.id),
+        ("restored".into(), None, Some("for another tool".into()))
+    );
+    assert_eq!(state(&s, claude.id), ("pending".into(), None, None));
+    assert!(s.md_file(claude.id).unwrap().done_at.is_none());
+    let line = s.md_pending_line().unwrap().unwrap();
+    assert!(
+        line.contains(&format!("md #{} CLAUDE.md", claude.id)),
+        "{line}"
+    );
+
+    // A later copy elsewhere is a duplicate of the copy to convert.
+    write(
+        root,
+        "app/CLAUDE.md",
+        "# Rules\n\n- Run the tests before a commit.\n",
+    );
+    let again = mdarchive::scan(&s, root, &[]).unwrap();
+    let action = |p: &str| again.iter().find(|f| f.path == p).unwrap().action.clone();
+    assert_eq!(
+        action("AGENTS.md"),
+        Action::Keep(format!("put back before (md #{})", agents.id))
+    );
+    assert_eq!(
+        action("app/CLAUDE.md"),
+        Action::Duplicate(format!("md #{}", claude.id))
+    );
+
+    // Read and closed as any first copy.
+    s.md_part(&archive, claude.id, 1).unwrap();
+    s.md_done(claude.id, "rule R1", false).unwrap();
+    assert!(s.md_pending_line().unwrap().is_none());
+}
+
+/// #474, three copies: the first duplicate takes the place of the first
+/// copy put back, with its classification (the same text), and the other
+/// points at it; put back in turn before its conversion, it hands the
+/// conversion on to the last.
+#[test]
+fn with_three_copies_the_first_duplicate_takes_the_place_and_the_other_follows() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let archive = root.join(".git").join("nomd").join("archive");
+    let rows = copies(
+        &mut s,
+        root,
+        &archive,
+        &["app/notes.md", "docs/notes.md", "notes.md"],
+    );
+    let (first, second, third) = (&rows[0], &rows[1], &rows[2]);
+    s.md_classify(first.id, "decisions", "Why the tests run before a commit.")
+        .unwrap();
+
+    let said = s.md_restore(root, &archive, first.id, None).unwrap();
+    assert_eq!(
+        said,
+        format!(
+            "{}; md #{} {}, archived as its duplicate, is now the copy to convert",
+            first.path, second.id, second.path
+        )
+    );
+    assert_eq!(state(&s, second.id), ("pending".into(), None, None));
+    let heir = s.md_file(second.id).unwrap();
+    assert_eq!(
+        (heir.category.as_deref(), heir.summary.as_deref()),
+        (
+            Some("decisions"),
+            Some("Why the tests run before a commit.")
+        )
+    );
+    assert_eq!(
+        state(&s, third.id),
+        (
+            "converted".into(),
+            Some(second.id),
+            Some(format!("same content as md #{}", second.id))
+        )
+    );
+    let pending: Vec<i64> = s
+        .md_files(Some("pending"))
+        .unwrap()
+        .iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(pending, [second.id]);
+
+    let said = s.md_restore(root, &archive, second.id, None).unwrap();
+    assert_eq!(
+        said,
+        format!(
+            "{}; md #{} {}, archived as its duplicate, is now the copy to convert",
+            second.path, third.id, third.path
+        )
+    );
+    assert_eq!(state(&s, third.id), ("pending".into(), None, None));
+    assert_eq!(state(&s, first.id).0, "restored");
+    assert_eq!(state(&s, second.id).0, "restored");
+    for r in [first, second] {
+        assert!(root.join(&r.path).is_file(), "{}", r.path);
+    }
+    assert!(root.join(&third.path).symlink_metadata().is_err());
+
+    // The last copy put back too: no one left to hand it to.
+    assert_eq!(
+        s.md_restore(root, &archive, third.id, None).unwrap(),
+        third.path
+    );
+    assert!(s.md_pending_line().unwrap().is_none());
+}
+
+/// #474: a duplicate put back changes nothing in the others, and one put
+/// back before is not handed the conversion: the first duplicate still
+/// archived is.
+#[test]
+fn a_duplicate_put_back_hands_nothing_over_nor_is_handed_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let archive = root.join(".git").join("nomd").join("archive");
+    let rows = copies(
+        &mut s,
+        root,
+        &archive,
+        &["AGENTS.md", "CLAUDE.md", "GEMINI.md"],
+    );
+    let (first, second, third) = (&rows[0], &rows[1], &rows[2]);
+    let dup_of = |of: i64| {
+        (
+            "converted".to_owned(),
+            Some(of),
+            Some(format!("same content as md #{of}")),
+        )
+    };
+
+    assert_eq!(
+        s.md_restore(root, &archive, second.id, None).unwrap(),
+        second.path
+    );
+    assert_eq!(state(&s, first.id), ("pending".into(), None, None));
+    assert_eq!(state(&s, third.id), dup_of(first.id));
+    let (status, of, _) = state(&s, second.id);
+    assert_eq!((status.as_str(), of), ("restored", Some(first.id)));
+
+    let said = s.md_restore(root, &archive, first.id, None).unwrap();
+    assert_eq!(
+        said,
+        format!(
+            "{}; md #{} {}, archived as its duplicate, is now the copy to convert",
+            first.path, third.id, third.path
+        )
+    );
+    assert_eq!(state(&s, third.id), ("pending".into(), None, None));
+    let (status, of, _) = state(&s, second.id);
+    assert_eq!((status.as_str(), of), ("restored", Some(first.id)));
+}
+
+/// #474: the first copy put back once converted hands nothing over: its
+/// content is in the database, and its duplicates stay converted.
+#[test]
+fn the_first_copy_put_back_once_converted_hands_nothing_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let archive = root.join(".git").join("nomd").join("archive");
+    let rows = copies(
+        &mut s,
+        root,
+        &archive,
+        &["AGENTS.md", "CLAUDE.md", "GEMINI.md"],
+    );
+    let first = &rows[0];
+    s.md_part(&archive, first.id, 1).unwrap();
+    s.md_done(first.id, "rule R1", false).unwrap();
+
+    assert_eq!(
+        s.md_restore(root, &archive, first.id, Some("for another tool"))
+            .unwrap(),
+        first.path
+    );
+    assert_eq!(
+        state(&s, first.id),
+        (
+            "restored".into(),
+            None,
+            Some("rule R1; put back: for another tool".into())
+        )
+    );
+    for dup in &rows[1..] {
+        assert_eq!(
+            state(&s, dup.id),
+            (
+                "converted".into(),
+                Some(first.id),
+                Some(format!("same content as md #{}", first.id))
+            )
+        );
+        assert!(root.join(&dup.path).symlink_metadata().is_err());
+    }
+    assert!(s.md_pending_line().unwrap().is_none());
+}
+
 #[test]
 fn the_conversion_goes_agent_files_first_then_by_category() {
     // #136.
