@@ -19,12 +19,14 @@
 //!
 //! What counts as a secret:
 //! - known formats, by prefix and shape: Anthropic and OpenAI-style `sk-`
-//!   keys, GitHub (`ghp_`, `github_pat_`...), GitLab (the routable format,
-//!   with a dot before its version and CRC, too), Slack, AWS access key
-//!   ids, Google API keys, Stripe, npm, PyPI, SendGrid, JWTs, PEM private
-//!   keys (also indented, or on one line with its breaks written as `\n`,
-//!   as in a service account's JSON) and passwords in URLs
-//!   (`scheme://user:password@host`). A key is
+//!   keys (after the prefix and the key's family, `proj-` or `ant-api03-`,
+//!   a random run of upper case, lower case and digits, or a long one of
+//!   hex; not a slug, whose hyphens separate words, #483), GitHub (`ghp_`,
+//!   `github_pat_`...), GitLab (the routable format, with a dot before its
+//!   version and CRC, too), Slack, AWS access key ids, Google API keys,
+//!   Stripe, npm, PyPI, SendGrid, JWTs, PEM private keys (also indented, or
+//!   on one line with its breaks written as `\n`, as in a service account's
+//!   JSON) and passwords in URLs (`scheme://user:password@host`). A key is
 //!   found also inside a word: after `=`, `:`, `/`, `@`, `?`, `&`, `#` or
 //!   `*` (`AWS_ACCESS_KEY_ID=AKIA…`, a token as the user of a URL,
 //!   `**ghp_…**`);
@@ -622,15 +624,38 @@ fn tail_ok(rest: &str, min: usize) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
+/// Whether `tail`, what follows `sk-` or `sk-ant-`, is the rest of a key
+/// (#483): 20 characters or more of base64url with a random run between
+/// its hyphens, either 16 or more characters that mix upper case, lower
+/// case and digits, or 32 or more of letters and digits alone (a body of
+/// hex digits, as in OpenRouter's keys). A key puts its family first, if it
+/// has one, then a random body: OpenAI's `proj-`, `svcacct-` and `admin-`
+/// before 124 or 156 characters, its legacy keys 48 characters with no
+/// family, Anthropic's `api03-` and `admin01-` before 95. The hyphens of
+/// base64url that fall in the body leave a run like that: in a simulation,
+/// in every one of a million random keys of each OpenAI format, and in all
+/// but 8 of a million Anthropic keys. In a slug the hyphens separate words
+/// (`sk-learn-tutorial-2024-intro`), and no word is such a run.
+fn sk_tail(tail: &str) -> bool {
+    tail_ok(tail, 20)
+        && tail.split('-').any(|run| {
+            let b = run.as_bytes();
+            let upper = b.iter().any(u8::is_ascii_uppercase);
+            let lower = b.iter().any(u8::is_ascii_lowercase);
+            let digit = b.iter().any(u8::is_ascii_digit);
+            (b.len() >= 16 && upper && lower && digit)
+                || (b.len() >= 32 && (upper || lower) && digit && !run.contains('_'))
+        })
+}
+
 /// The kind of a token in a known secret format.
 fn known(t: &str) -> Option<&'static str> {
     let after = |p: &str| t.strip_prefix(p);
     if let Some(r) = after("sk-ant-") {
-        return tail_ok(r, 20).then_some("an Anthropic API key");
+        return sk_tail(r).then_some("an Anthropic API key");
     }
     if let Some(r) = after("sk-") {
-        return (tail_ok(r, 20) && r.chars().any(|c| c.is_ascii_digit()))
-            .then_some("an API key (sk-)");
+        return sk_tail(r).then_some("an API key (sk-)");
     }
     for p in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"] {
         if let Some(r) = after(p) {
@@ -926,6 +951,168 @@ mod tests {
             let k = kind(text).unwrap_or_else(|| panic!("not found in {text}"));
             assert!(k.contains(want), "{text}: {k}");
         }
+    }
+
+    /// Letters and digits, for the bodies of the fake keys below.
+    const B62: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+
+    /// Base64 of `OpenAI`, in the middle of every OpenAI key.
+    const OPENAI_MARK: &str = "T3BlbkFJ";
+
+    /// `n` characters of `alphabet`, the same on every run: the random body
+    /// of a fake key, made at run time so that the source holds nothing
+    /// shaped like one.
+    fn body(seed: u64, n: usize, alphabet: &str) -> String {
+        let a = alphabet.as_bytes();
+        let mut x = seed;
+        (0..n)
+            .map(|_| {
+                // A 64-bit LCG (the constants of Knuth's MMIX), its high bits.
+                x = x
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                char::from(a[(x >> 33) as usize % a.len()])
+            })
+            .collect()
+    }
+
+    /// Keys in the shape of the real ones (#483), with their kind: OpenAI's
+    /// (`sk-proj-`, `sk-svcacct-`, `sk-admin-`, 58 or 74 characters of
+    /// base64url on each side of the mark; the legacy ones, 20 of base62 on
+    /// each side and no family), Anthropic's (`sk-ant-api03-`,
+    /// `sk-ant-admin01-`, 93 of base64url and `AA`) and keys of hex digits
+    /// (OpenRouter's `sk-or-v1-` and 64; `sk-` and 32, as other APIs in
+    /// OpenAI's mold give).
+    fn sk_keys() -> Vec<(String, &'static str)> {
+        let b64 = format!("{B62}-_");
+        let hex = "0123456789abcdef";
+        let (openai, anthropic) = ("an API key (sk-)", "an Anthropic API key");
+        let mark = |family: &str, half: usize, seed: u64, alphabet: &str| {
+            format!(
+                "sk-{family}{}{OPENAI_MARK}{}",
+                body(seed, half, alphabet),
+                body(seed + 1, half, alphabet)
+            )
+        };
+        vec![
+            (mark("proj-", 74, 1, &b64), openai),
+            (mark("proj-", 58, 3, &b64), openai),
+            (mark("svcacct-", 74, 5, &b64), openai),
+            (mark("admin-", 58, 7, &b64), openai),
+            (mark("", 20, 9, B62), openai),
+            (format!("sk-ant-api03-{}AA", body(11, 93, &b64)), anthropic),
+            (
+                format!("sk-ant-admin01-{}AA", body(12, 93, &b64)),
+                anthropic,
+            ),
+            // Hyphens of base64url in the body, one right before `AA`.
+            (
+                format!(
+                    "sk-ant-api03-{}-{}_{}-AA",
+                    body(13, 40, B62),
+                    body(14, 30, B62),
+                    body(15, 20, B62)
+                ),
+                anthropic,
+            ),
+            (
+                format!(
+                    "sk-proj-{}-{}{OPENAI_MARK}{}-{}",
+                    body(16, 3, B62),
+                    body(17, 70, B62),
+                    body(18, 70, B62),
+                    body(19, 3, B62)
+                ),
+                openai,
+            ),
+            (format!("sk-or-v1-{}", body(20, 64, hex)), openai),
+            (format!("sk-{}", body(21, 32, hex)), openai),
+        ]
+    }
+
+    #[test]
+    fn sk_keys_in_their_real_shapes() {
+        // #483: the rule that leaves slugs out still takes every format.
+        for (key, kind) in sk_keys() {
+            let k = format!("[secret: {kind}]");
+            let cases = [
+                (key.clone(), k.clone()),
+                (
+                    format!("a chave {key} vazou."),
+                    format!("a chave {k} vazou."),
+                ),
+                (
+                    format!("OPENAI_API_KEY={key}"),
+                    format!("OPENAI_API_KEY={k}"),
+                ),
+                (
+                    format!("export KEY=\"{key}\""),
+                    format!("export KEY=\"{k}\""),
+                ),
+                (
+                    format!("https://api.example.com/v1/x?key={key}&page=2"),
+                    format!("https://api.example.com/v1/x?key={k}&page=2"),
+                ),
+                (
+                    format!("https://example.com/keys/{key}/edit"),
+                    format!("https://example.com/keys/{k}/edit"),
+                ),
+                (format!("**{key}**"), format!("**{k}**")),
+            ];
+            for (text, want) in cases {
+                assert_eq!(mask(&text), want, "{text}");
+                assert!(scan(&mask(&text)).is_empty(), "{text}");
+                let err = refuse("the body", &text).unwrap_err().to_string();
+                assert!(err.contains(kind), "{err}");
+                assert!(!err.contains(&key[key.len() - 20..]), "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn slugs_after_sk_are_not_keys() {
+        // #483: `sk-` and 20 characters with a digit were taken for a key.
+        // The hyphens of a slug separate words, and the name of
+        // scikit-learn starts many: alone or in a URL (#280), none is one.
+        let slug = "sk-learn-tutorial-2024-intro";
+        let texts = [
+            slug.to_string(),
+            format!("veja {slug}."),
+            format!("https://example.com/blog/{slug}"),
+            format!("https://example.com/blog/{slug}/"),
+            format!("[o artigo](https://example.com/blog/{slug}?utm_source=x#parte-2)"),
+            format!("https://example.com/login?next=/{slug}&page=2"),
+            format!("**{slug}**"),
+            "https://example.com/sk-learn-0-24-2-release-highlights-for-2024".to_string(),
+            // Upper case and digits in its words: still words.
+            "https://example.com/wiki/sk-Learn-Python3-Tutorial-Part2-Intro".to_string(),
+            // The id a blog adds to the slug is short; so are a UUID's runs.
+            "https://medium.com/@autor/sk-learn-pipelines-explained-3f9a2c1b7e4d".to_string(),
+            "https://example.com/sk-learn-6f1c2d3e-4b5a-6978-8a9b-0c1d2e3f4a5b".to_string(),
+            // Words joined by `_`: not letters and digits alone.
+            "sk-learn_tutorial_2024_intro_to_machine_learning_part_3".to_string(),
+            "sk-ant-colony-optimization-2024-tutorial-part-1".to_string(),
+            // The formats written about.
+            "the prefixes sk-proj- and sk-ant-api03- come before the body".to_string(),
+        ];
+        let taken: Vec<(&str, Vec<Secret>)> = texts
+            .iter()
+            .map(|t| (t.as_str(), scan(t)))
+            .filter(|(_, found)| !found.is_empty())
+            .collect();
+        assert!(taken.is_empty(), "{taken:#?}");
+        for text in &texts {
+            assert!(refuse("the body", text).is_ok(), "{text}");
+            assert!(matches!(mask(text), Cow::Borrowed(_)), "{text}");
+        }
+        // Next to a key, the slug stays and the key goes.
+        let (key, kind) = &sk_keys()[0];
+        assert_eq!(
+            mask(&format!(
+                "https://example.com/blog/{slug} e OPENAI_API_KEY={key}"
+            )),
+            format!("https://example.com/blog/{slug} e OPENAI_API_KEY=[secret: {kind}]")
+        );
     }
 
     #[test]
