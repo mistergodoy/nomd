@@ -210,6 +210,12 @@ impl Store {
         Self::from_connection(db::open(path)?, actor)
     }
 
+    /// [`Store::open`] that waits for the locks of other connections never
+    /// past `until` ([`db::open_until`]): a hook's.
+    pub fn open_until(path: &Path, actor: Actor, until: std::time::Instant) -> Result<Self> {
+        Self::from_connection(db::open_until(path, until)?, actor)
+    }
+
     /// Opens an existing database for reading only (see
     /// [`db::open_read_only`]): every write method fails.
     pub fn open_read_only(path: &Path) -> Result<Self> {

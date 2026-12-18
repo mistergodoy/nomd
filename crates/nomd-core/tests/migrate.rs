@@ -180,35 +180,14 @@ fn said(opened: &[(nomd_core::Result<()>, Duration)]) -> String {
 /// write lock to change it, and SQLite answers a lock asked for while
 /// reading at once, without the busy handler. Two opens of a file that
 /// does not exist yet failed nearly every time, one of them with
-/// "database is locked" after a millisecond or two; with the lock held by
-/// another connection, every time. They wait for it now.
+/// "database is locked" after a millisecond or two. They wait for it now
+/// (with the lock held by another connection, which failed every time:
+/// the unit test `a_new_file_goes_to_wal_once_the_connection_holding_it_lets_go`
+/// in db.rs).
 #[test]
 fn two_connections_creating_a_new_file_both_open_it() {
     let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("held.db");
-    // Another connection taking the write lock of the new file, not yet in
-    // WAL: it is what a connection changing its journal mode holds.
-    let holder = Connection::open(&path).unwrap();
-    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
-    let open = {
-        let path = path.clone();
-        std::thread::spawn(move || {
-            let started = Instant::now();
-            (db::open(&path).map(drop), started.elapsed())
-        })
-    };
-    std::thread::sleep(Duration::from_millis(300));
-    holder.execute_batch("ROLLBACK").unwrap();
-    let opened = open.join().unwrap();
-    assert!(opened.0.is_ok(), "{}", said(&[opened]));
-    let mode: String = Connection::open(&path)
-        .unwrap()
-        .pragma_query_value(None, "journal_mode", |r| r.get(0))
-        .unwrap();
-    assert_eq!(mode, "wal");
-    assert_eq!(version(&path), db::schema_version());
-
-    for round in 0..10 {
+    for round in 0..5 {
         let path = tmp.path().join(format!("new-{round}.db"));
         let together = std::sync::Arc::new(std::sync::Barrier::new(2));
         let opens: Vec<_> = (0..2)
@@ -231,49 +210,47 @@ fn two_connections_creating_a_new_file_both_open_it() {
     }
 }
 
-/// #476: the busy handler polls, it does not queue. A connection migrating
-/// the database takes the lock again right after each step, before one
-/// that waits wakes up to try, and the busy timeout (5 s) ran over its
-/// whole migration: past it the open that waited failed with "database is
-/// locked". It waits as long as the version moves.
+/// #476: an open with a deadline (a hook's) waits for nothing past it.
+/// Here another connection holds the write lock the whole time, of an old
+/// database and of one whose search index another nomd built: `open`
+/// waits for it a whole busy timeout (5 s) to migrate or to reindex, this
+/// one until its deadline. How it waits while another connection's
+/// migration moves, and gives up when it stops, is in the unit tests of
+/// db.rs.
 #[test]
-fn an_open_waits_while_another_connection_migrates_past_the_busy_timeout() {
-    use rusqlite::TransactionBehavior;
+fn an_open_with_a_deadline_waits_no_longer_than_it() {
     let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("state.db");
-    drop(old_database(&path, 10));
-    let mut migrating = Connection::open(&path).unwrap();
-    migrating.busy_timeout(Duration::from_secs(60)).unwrap();
-    // Off for the rebuild of 0027, as migrate does for that step.
-    migrating
-        .pragma_update(None, "foreign_keys", false)
+    let old = tmp.path().join("old.db");
+    let reindexed = tmp.path().join("reindexed.db");
+    drop(old_database(&old, 10));
+    drop(db::open(&reindexed).unwrap());
+    Connection::open(&reindexed)
+        .unwrap()
+        .execute(
+            "UPDATE meta SET value = 'another' WHERE key = 'search_version'",
+            [],
+        )
         .unwrap();
-    // A slow migration, step by step: 19 steps of 0.35 s, 6.65 s in all.
-    let (took_lock, lock_taken) = std::sync::mpsc::channel();
-    let steps = std::thread::spawn(move || {
-        loop {
-            let tx = migrating
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .unwrap();
-            let _ = took_lock.send(());
-            // Read under the lock, as migrate does: the open may have got
-            // in between two steps and gone on from there.
-            let found = db::user_version(&tx).unwrap();
-            if found >= db::schema_version() {
-                break;
-            }
-            tx.execute_batch(db::MIGRATIONS[found as usize]).unwrap();
-            tx.pragma_update(None, "user_version", found + 1).unwrap();
-            std::thread::sleep(Duration::from_millis(350));
-            tx.commit().unwrap();
-        }
-    });
-    lock_taken.recv().unwrap();
-    let started = Instant::now();
-    let opened = (db::open(&path).map(drop), started.elapsed());
-    steps.join().unwrap();
-    assert!(opened.0.is_ok(), "{}", said(&[opened]));
-    assert_eq!(version(&path), db::schema_version());
+    for path in [&old, &reindexed] {
+        let blocker = Connection::open(path).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let started = Instant::now();
+        let err = db::open_until(path, started + Duration::from_millis(300))
+            .map(drop)
+            .unwrap_err();
+        let took = started.elapsed();
+        blocker.execute_batch("ROLLBACK").unwrap();
+        drop(blocker);
+        assert!(err.to_string().contains("database is locked"), "{err}");
+        assert!(
+            took < Duration::from_secs(2),
+            "{}: {took:?}",
+            path.display()
+        );
+        // Let go, it opens.
+        drop(db::open_until(path, Instant::now() + Duration::from_secs(5)).unwrap());
+    }
+    assert_eq!(version(&old), db::schema_version());
 }
 
 /// Until v17 a decision or note could be in progress or blocked, with a

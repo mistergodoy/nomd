@@ -102,7 +102,10 @@
 //! where nothing can tell whether the session's database is there, when
 //! it comes before the database that knows the session in the order the
 //! places take precedence (`location::places`), the same with git and
-//! without it.
+//! without it. A hook waits for the locks on its database, finding it and
+//! opening it, at most [`DB_WAIT`] from its start, another connection's
+//! migration included (#476): the message's hook still has the relevance
+//! judge to wait for within Claude Code's limit.
 //!
 //! Context goes out as `hookSpecificOutput.additionalContext`, which
 //! Claude Code passes on whole up to 10,000 characters: the start, the
@@ -143,7 +146,7 @@ use std::ffi::OsString;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use clap::ValueEnum;
@@ -241,6 +244,16 @@ const SHELL_TOOLS: [&str; 3] = ["Bash", "PowerShell", "Monitor"];
 /// that passes it and takes nothing from it: what a hook waits for (the
 /// relevance judge, `relevance.rs`) stays well under it (#265).
 pub const TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a hook waits, from its start, for the locks other connections
+/// hold on its database (#476): asking the databases on the way up for its
+/// session ([`locate`]) and opening its own, another connection's
+/// migration included, which a command or the MCP server waits for as long
+/// as its version moves (`db::open_until`). Past it the hook fails with
+/// "database is locked", saying why, instead of being killed at
+/// [`TIMEOUT`] with nothing said; the message's relevance judge comes
+/// after it, within what it leaves (`relevance.rs`).
+pub const DB_WAIT: Duration = Duration::from_secs(5);
 
 /// The fields nomd reads; Claude Code sends more. Each one is read on its
 /// own ([`lenient`]): a field in a shape nomd does not expect is absent.
@@ -553,6 +566,8 @@ fn schema_too_new(e: &anyhow::Error) -> bool {
 }
 
 fn handle(event: Event, db: Option<PathBuf>, input: Input) -> Result<Option<String>> {
+    // No wait for the database goes past it.
+    let until = Instant::now() + DB_WAIT;
     let Some(session) = input.session_id.as_deref().filter(|s| !s.trim().is_empty()) else {
         return Err(anyhow!("it has no session_id").context(BadInput));
     };
@@ -567,9 +582,9 @@ fn handle(event: Event, db: Option<PathBuf>, input: Input) -> Result<Option<Stri
             .as_deref()
             .is_some_and(|t| SHELL_TOOLS.contains(&t));
         return if shell {
-            command_rules(&cwd, db, session, &input)
+            command_rules(&cwd, db, session, &input, until)
         } else {
-            record_call(&cwd, db, session, &input)
+            record_call(&cwd, db, session, &input, until)
         };
     }
     if matches!(event, Event::SubagentStart | Event::SubagentStop) && input.agent_id.is_none() {
@@ -603,7 +618,7 @@ fn handle(event: Event, db: Option<PathBuf>, input: Input) -> Result<Option<Stri
     // (#455).
     let new = event == Event::SessionStart
         && matches!(input.source.as_deref(), Some("startup" | "clear"));
-    let place = locate(&cwd, db, (!new).then_some(session), true)?;
+    let place = locate(&cwd, db, (!new).then_some(session), true, Some(until))?;
     // Found only with git, none of the candidates.
     if let Some((token, marked)) = &compaction
         && !marked.contains(&place.db)
@@ -613,7 +628,7 @@ fn handle(event: Event, db: Option<PathBuf>, input: Input) -> Result<Option<Stri
     let compaction = compaction.map(|(token, _)| token);
     // From here on, `cwd` is where git is read: the event's folder, or the
     // worktree whose database knows the session (#261).
-    let (path, mut store, cwd) = open(place, session)?;
+    let (path, mut store, cwd) = open(place, session, until)?;
     // When the hook started, for the session's log (#499).
     let mark = store.call_mark()?;
     let transcript = input.transcript_path.as_deref();
@@ -1108,12 +1123,14 @@ pub(crate) struct Place {
 /// search cannot tell whether there is a database (`location`'s errors),
 /// when it comes before the database chosen: the session's, or with no
 /// session the nearest; one after it does not matter. The first such
-/// failure ends it, so the search waits at most one timeout.
+/// failure ends it, so the search waits at most one timeout; a hook's
+/// (`until`, [`DB_WAIT`]) waits for nothing past its deadline (#476).
 pub(crate) fn locate(
     cwd: &Path,
     db: Option<PathBuf>,
     session: Option<&str>,
     git: bool,
+    until: Option<Instant>,
 ) -> Result<Place> {
     let here = |db: PathBuf, explicit: bool| Place {
         db,
@@ -1151,8 +1168,11 @@ pub(crate) fn locate(
         places.push((i == 0 && own > 0, found));
     }
     let knows = |p: &Path, session: &str| {
-        db::knows_session(p, session)
-            .with_context(|| format!("reading {} to find the session's database", p.display()))
+        match until {
+            Some(until) => db::knows_session_until(p, session, until),
+            None => db::knows_session(p, session),
+        }
+        .with_context(|| format!("reading {} to find the session's database", p.display()))
     };
     let alone = places.len() == 1;
     let mut nearest = None;
@@ -1237,8 +1257,9 @@ fn candidates(cwd: &Path, db: Option<&Path>) -> Vec<PathBuf> {
 
 /// The store of a hook of session `session` at `place` ([`locate`]), its
 /// compactions taken ([`take_compactions`]), and the folder its git
-/// readings come from.
-fn open(place: Place, session: &str) -> Result<(PathBuf, Store, PathBuf)> {
+/// readings come from. No wait for another connection's lock while it
+/// opens goes past `until` ([`DB_WAIT`]).
+fn open(place: Place, session: &str, until: Instant) -> Result<(PathBuf, Store, PathBuf)> {
     crate::guard_migration(&place.db, place.explicit)?;
     let (branch, worktree) = crate::location_of(&place.dir);
     let actor = Actor {
@@ -1247,8 +1268,8 @@ fn open(place: Place, session: &str) -> Result<(PathBuf, Store, PathBuf)> {
         branch,
         worktree,
     };
-    let mut store =
-        Store::open(&place.db, actor).with_context(|| format!("opening {}", place.db.display()))?;
+    let mut store = Store::open_until(&place.db, actor, until)
+        .with_context(|| format!("opening {}", place.db.display()))?;
     take_compactions(&place.db, &mut store, Some(session))?;
     Ok((place.db, store, place.dir))
 }
@@ -1455,6 +1476,7 @@ fn command_rules(
     db: Option<PathBuf>,
     session: &str,
     input: &Input,
+    until: Instant,
 ) -> Result<Option<String>> {
     let Some(command) = input
         .tool_input
@@ -1464,7 +1486,7 @@ fn command_rules(
     else {
         return Ok(None);
     };
-    let (mut store, _) = open_without_git(cwd, db, session)?;
+    let (mut store, _) = open_without_git(cwd, db, session, until)?;
     if store.attach_session(session)?.is_none() {
         return Ok(None);
     }
@@ -1496,6 +1518,7 @@ fn record_call(
     db: Option<PathBuf>,
     session: &str,
     input: &Input,
+    until: Instant,
 ) -> Result<Option<String>> {
     let Some(call) = input
         .tool_use_id
@@ -1504,7 +1527,7 @@ fn record_call(
     else {
         return Ok(None);
     };
-    let (mut store, dir) = open_without_git(cwd, db, session)?;
+    let (mut store, dir) = open_without_git(cwd, db, session, until)?;
     if store.attach_session(session)?.is_some() {
         store.record_call(
             call,
@@ -1523,11 +1546,17 @@ fn record_call(
 /// rest of a turn compacted in the middle goes by the new window. Its
 /// failure does not block the call (exit 1); the MCP server and the nomd
 /// the agent runs take them themselves. With the folder git would be
-/// read in.
-fn open_without_git(cwd: &Path, db: Option<PathBuf>, session: &str) -> Result<(Store, PathBuf)> {
-    let place = locate(cwd, db, Some(session), false)?;
+/// read in. No wait for another connection's lock, finding the database
+/// or opening it, goes past `until` ([`DB_WAIT`]).
+fn open_without_git(
+    cwd: &Path,
+    db: Option<PathBuf>,
+    session: &str,
+    until: Instant,
+) -> Result<(Store, PathBuf)> {
+    let place = locate(cwd, db, Some(session), false, Some(until))?;
     crate::guard_migration(&place.db, place.explicit)?;
-    let mut store = Store::open(&place.db, Actor::default())
+    let mut store = Store::open_until(&place.db, Actor::default(), until)
         .with_context(|| format!("opening {}", place.db.display()))?;
     take_compactions(&place.db, &mut store, Some(session))?;
     Ok((store, place.dir))
@@ -1809,6 +1838,75 @@ mod tests {
             "{many}"
         );
         assert!(many.ends_with(" more: run nomd verify\n"), "{many}");
+    }
+
+    /// #476: a hook waits for the locks on its database no longer than
+    /// its deadline ([`DB_WAIT`] from its start, in a hook), opening it and
+    /// finding it: here another connection holds it the whole time, and
+    /// each wait lasted a whole busy timeout (5 s) without the deadline.
+    #[test]
+    fn a_hook_waits_for_its_database_no_longer_than_its_deadline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let soon = || Instant::now() + Duration::from_millis(300);
+        let quick = |what: &str, started: Instant, err: anyhow::Error| {
+            let took = started.elapsed();
+            assert!(
+                format!("{err:#}").contains("database is locked"),
+                "{what}: {err:#}"
+            );
+            assert!(took < Duration::from_secs(2), "{what}: {took:?}");
+        };
+
+        // An old database, whose write lock another connection holds, as
+        // one migrating it would.
+        let old = tmp.path().join("old.db");
+        let held = rusqlite::Connection::open(&old).unwrap();
+        held.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0))
+            .unwrap();
+        for sql in &db::MIGRATIONS[..10] {
+            held.execute_batch(sql).unwrap();
+        }
+        held.pragma_update(None, "user_version", 10).unwrap();
+        held.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let place = Place {
+            db: old.clone(),
+            dir: tmp.path().to_owned(),
+            explicit: true,
+        };
+        let started = Instant::now();
+        let Err(err) = open(place, "s", soon()) else {
+            panic!("opened");
+        };
+        quick("the hooks' open", started, err);
+        let started = Instant::now();
+        let Err(err) = open_without_git(tmp.path(), Some(old), "s", soon()) else {
+            panic!("opened");
+        };
+        quick("the open before a tool call", started, err);
+        held.execute_batch("ROLLBACK").unwrap();
+
+        // The nearest of two databases on the way up, held whole: asked
+        // whether it knows the session.
+        let inner = tmp.path().join("sub");
+        let mut found = Vec::new();
+        for dir in [tmp.path(), inner.as_path()] {
+            let db = dir.join(".nomd").join("state.db");
+            std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+            drop(Store::open(&db, Actor::default()).unwrap());
+            found.push(db);
+        }
+        let whole = rusqlite::Connection::open(&found[1]).unwrap();
+        whole
+            .execute_batch(
+                "PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; \
+                 UPDATE sessions SET ended_at = ended_at;",
+            )
+            .unwrap();
+        let started = Instant::now();
+        let Err(err) = locate(&inner, None, Some("s"), false, Some(soon())) else {
+            panic!("found");
+        };
+        quick("the search for the session's database", started, err);
     }
 
     #[test]

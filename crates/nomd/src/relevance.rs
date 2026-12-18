@@ -48,13 +48,18 @@ const CLAUDE_MODEL: &str = "haiku";
 /// covers its retry (`jev::post`).
 const JEV_TIMEOUT: Duration = Duration::from_secs(15);
 const CLAUDE_TIMEOUT: Duration = Duration::from_secs(20);
-/// What the hook keeps of its limit for its own work: the database, git,
-/// the selection and the answer.
+/// What the hook keeps of its limit for its own work: the database (its
+/// locks waited for up to [`hook::DB_WAIT`], #476), git, the selection and
+/// the answer.
 const HOOK_MARGIN: Duration = Duration::from_secs(10);
 const _: () = assert!(
     JEV_TIMEOUT.as_secs() + HOOK_MARGIN.as_secs() <= hook::TIMEOUT.as_secs()
         && CLAUDE_TIMEOUT.as_secs() + HOOK_MARGIN.as_secs() <= hook::TIMEOUT.as_secs(),
     "the relevance judge must answer well within the hook's time limit"
+);
+const _: () = assert!(
+    hook::DB_WAIT.as_secs() * 2 <= HOOK_MARGIN.as_secs(),
+    "the hook's wait for its database must leave it time for the rest of its work"
 );
 /// Probability from which Jev's "yes" keeps an entry. Measured on
 /// 08/12/2026 (#102) with 14 real messages, each against the database as

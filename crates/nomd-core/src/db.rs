@@ -15,9 +15,15 @@
 //! - a long-running MCP server checks the version before every call
 //!   ([`check_version`]): a newer binary may have migrated the database
 //!   under it, and it must not write into a schema it does not know.
+//!
+//! Opening waits for the locks other connections hold (#476): each wait
+//! up to `BUSY_TIMEOUT`, and while another connection migrates, for as
+//! long as the version moves ([`migrate`]). A hook, which Claude Code
+//! stops at its time limit, opens with a deadline instead ([`open_until`]):
+//! no wait goes past it, however the version moves.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 
@@ -76,7 +82,22 @@ pub fn schema_version() -> i64 {
 /// A database that already has data is backed up before a migration
 /// changes it (`backups/pre-v<N>-<time>.db`, see [`migrate`]).
 pub fn open(path: &Path) -> Result<Connection> {
-    prepare(Connection::open(path)?)
+    prepare(Connection::open(path)?, Patience::until(None))
+}
+
+/// [`open`] that waits for the locks of other connections never past
+/// `until` (#476), whatever it waits for: another connection putting a
+/// new file in WAL, migrating it (even while its version moves, which
+/// [`open`] waits for as long as it does) or reindexing it. Past it, the
+/// wait fails with "database is locked". For a hook: Claude Code stops one
+/// at its time limit and takes nothing from it, and the message's hook
+/// still has the relevance judge to wait for after it opens.
+///
+/// Only the waits: what this connection does itself, its own migration
+/// steps, goes on past it. Once open, the connection waits for each
+/// statement as one from [`open`] does (`BUSY_TIMEOUT`).
+pub fn open_until(path: &Path, until: Instant) -> Result<Connection> {
+    prepare(Connection::open(path)?, Patience::until(Some(until)))
 }
 
 /// Opens an existing database read-only (`SQLITE_OPEN_READ_ONLY`): no
@@ -111,49 +132,120 @@ pub fn open_read_only(path: &Path) -> Result<Connection> {
 
 /// In-memory database with the full schema, for tests.
 pub fn open_in_memory() -> Result<Connection> {
-    prepare(Connection::open_in_memory()?)
+    prepare(Connection::open_in_memory()?, Patience::until(None))
 }
 
-fn prepare(mut conn: Connection) -> Result<Connection> {
-    configure(&conn)?;
-    migrate(&mut conn)?;
+fn prepare(mut conn: Connection, patience: Patience) -> Result<Connection> {
+    wal(&mut conn, patience.deadline())?;
+    // Per connection: SQLite ships with foreign keys off.
+    conn.pragma_update(None, "foreign_keys", true)?;
+    migrate_with(&mut conn, patience)?;
+    wait_until(&mut conn, patience.deadline())?;
     crate::search::ensure_index(&mut conn)?;
+    // Open: from here on each statement waits up to the full timeout.
+    conn.busy_timeout(BUSY_TIMEOUT)?;
     Ok(conn)
 }
 
 /// How long a connection waits for a lock another one holds before SQLite
-/// answers "database is locked" (`SQLITE_BUSY`).
+/// answers "database is locked" (`SQLITE_BUSY`). Each wait of an open
+/// lasts up to it, and it waits again while another connection's
+/// migration moves (#476).
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn configure(conn: &Connection) -> Result<()> {
-    conn.busy_timeout(BUSY_TIMEOUT)?;
-    wal(conn)?;
-    // Per connection: SQLite ships with foreign keys off.
-    conn.pragma_update(None, "foreign_keys", true)?;
+/// How long opening a database waits for the locks other connections hold
+/// (#476).
+#[derive(Debug, Clone, Copy)]
+struct Patience {
+    /// One wait: of a lock, or the whole of the WAL retry
+    /// ([`BUSY_TIMEOUT`]; shorter in the unit tests).
+    window: Duration,
+    /// No wait goes past it, however another connection's migration
+    /// moves ([`open_until`]). `None`: [`open`], which waits while it
+    /// moves.
+    until: Option<Instant>,
+}
+
+impl Patience {
+    fn until(until: Option<Instant>) -> Self {
+        Self {
+            window: BUSY_TIMEOUT,
+            until,
+        }
+    }
+
+    /// When a wait that starts now ends: a window later, or at `until`.
+    fn deadline(self) -> Instant {
+        let end = Instant::now() + self.window;
+        self.until.map_or(end, |until| end.min(until))
+    }
+
+    /// Whether `until` has passed: no more waiting.
+    fn over(self) -> bool {
+        self.until.is_some_and(|until| Instant::now() >= until)
+    }
+}
+
+/// The pauses between tries for a lock, as SQLite's own busy handler
+/// makes them (`sqliteDefaultBusyCallback`), in milliseconds: the last one
+/// from there on.
+const PAUSES_MS: [u64; 12] = [1, 2, 5, 10, 15, 20, 25, 25, 25, 50, 50, 100];
+
+/// Makes `conn` wait for the locks other connections hold until
+/// `deadline` by the clock, then answer `SQLITE_BUSY` (#476). SQLite's
+/// busy timeout (`busy_timeout`) adds up the time its pauses should take,
+/// not the time they take: on a loaded machine each comes back late, and
+/// 150 ms of it, the last of a hook's deadline, waited 0.75 to 1.45 s
+/// (Windows, 8 test binaries at once). A deadline holds only by the
+/// clock. No pause goes past it; a try after it answers at once.
+fn wait_until(conn: &mut Connection, deadline: Instant) -> Result<()> {
+    conn.busy_handler(Some(move |tries: i32| {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        let pause = usize::try_from(tries)
+            .ok()
+            .and_then(|n| PAUSES_MS.get(n))
+            .unwrap_or(&100);
+        std::thread::sleep(Duration::from_millis(*pause).min(left));
+        true
+    }))?;
     Ok(())
 }
 
 /// Puts the database in WAL mode, trying again while another connection
-/// holds its write lock, up to [`BUSY_TIMEOUT`] (#476).
+/// holds its lock, until `deadline` (#476).
 ///
 /// On a database not yet in WAL (a new file) the pragma is a write that
 /// starts as a read: it reads the header, then takes the write lock to
-/// change it. A lock asked for while already reading does not go through
-/// the busy handler: SQLite answers `SQLITE_BUSY` at once, since waiting
-/// could deadlock with a writer that waits for the readers to leave. Two
-/// connections creating the same database together met there nearly
-/// every time, and one of them failed at once with "database is locked",
-/// whatever the busy timeout. The other one's change takes a moment;
-/// after it the header says WAL, and the pragma only reads.
-fn wal(conn: &Connection) -> Result<()> {
-    let started = std::time::Instant::now();
+/// change it. A read that becomes a write may get `SQLITE_BUSY` without
+/// the busy handler ever being called: SQLite answers at once, since
+/// waiting could deadlock with a writer that waits for the readers to
+/// leave. Two connections creating the same database together met there
+/// nearly every time, and one of them failed at once with "database is
+/// locked", whatever the busy timeout. The other one's change takes a
+/// moment; after it the header says WAL, and the pragma only reads.
+///
+/// One deadline covers the whole retry: the pauses between tries, and
+/// what SQLite itself waits inside a try ([`wait_until`]), as when a
+/// writer that holds the lock whole keeps the next try's read waiting.
+/// No pause goes past the deadline, and the try after the last one waits
+/// for nothing; a busy answer once it has passed ends the retry.
+fn wal(conn: &mut Connection, deadline: Instant) -> Result<()> {
+    wait_until(conn, deadline)?;
     let mut pause = Duration::from_millis(1);
     loop {
         // Returns the resulting mode ("memory" for in-memory databases).
         match conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0)) {
             Ok(_) => return Ok(()),
-            Err(e) if busy(&e) && started.elapsed() < BUSY_TIMEOUT => {
-                std::thread::sleep(pause);
+            Err(e) if busy(&e) => {
+                meanwhile("wal busy");
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(e.into());
+                }
+                std::thread::sleep(pause.min(left));
                 pause = (pause * 2).min(Duration::from_millis(50));
             }
             Err(e) => return Err(e.into()),
@@ -166,6 +258,21 @@ fn wal(conn: &Connection) -> Result<()> {
 fn busy(e: &rusqlite::Error) -> bool {
     e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
 }
+
+/// What a unit test does when an open met another connection's lock
+/// (`step`), before it decides whether to wait again: the other connection
+/// lets go, moves the version, or holds on.
+#[cfg(test)]
+fn meanwhile(step: &str) {
+    let hook = tests::MEANWHILE.with(|m| m.borrow_mut().take());
+    if let Some(mut hook) = hook {
+        hook(step);
+        tests::MEANWHILE.with(|m| *m.borrow_mut() = Some(hook));
+    }
+}
+
+#[cfg(not(test))]
+fn meanwhile(_: &str) {}
 
 pub fn user_version(conn: &Connection) -> Result<i64> {
     Ok(conn.pragma_query_value(None, "user_version", |r| r.get(0))?)
@@ -200,16 +307,29 @@ pub fn pending_migration(path: &Path) -> Result<Option<i64>> {
 /// 0 with the table there (zeroed by hand, or by a tool) is asked like any
 /// other: the version alone does not say the session is not there.
 pub fn knows_session(path: &Path, external_id: &str) -> Result<bool> {
+    asks_session(path, external_id, Patience::until(None))
+}
+
+/// [`knows_session`] that waits for the locks of other connections never
+/// past `until` ([`open_until`]): a hook's search for its database.
+pub fn knows_session_until(path: &Path, external_id: &str, until: Instant) -> Result<bool> {
+    asks_session(path, external_id, Patience::until(Some(until)))
+}
+
+fn asks_session(path: &Path, external_id: &str, patience: Patience) -> Result<bool> {
     use rusqlite::OpenFlags;
-    let conn = Connection::open_with_flags(
+    let mut conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    conn.busy_timeout(BUSY_TIMEOUT)?;
-    if user_version(&conn)? == 0 && !has_table(&conn, "sessions")? {
+    wait_until(&mut conn, patience.deadline())?;
+    // One read: the lock its first statement waits for keeps the others
+    // from waiting again.
+    let read = conn.unchecked_transaction()?;
+    if user_version(&read)? == 0 && !has_table(&read, "sessions")? {
         return Ok(false);
     }
-    Ok(conn.query_row(
+    Ok(read.query_row(
         "SELECT EXISTS (SELECT 1 FROM sessions WHERE external_id = ?1)",
         [external_id.trim()],
         |r| r.get(0),
@@ -241,6 +361,9 @@ pub fn check_version(conn: &Connection) -> Result<()> {
 ///
 /// Each step takes the write lock (`BEGIN IMMEDIATE`), reads the version
 /// again under it and applies only the migration of that version (#243).
+/// It asks for the lock before reading anything: a read that becomes a
+/// write may get `SQLITE_BUSY` at once, without the busy handler (see
+/// `wal`), and no step, nor the reindex after them, starts as one (#476).
 /// Another process may be migrating the same database: the MCP server and
 /// the SessionStart hook open it together at the start of a session. With
 /// the version read once, before the steps, both applied every migration:
@@ -255,8 +378,10 @@ pub fn check_version(conn: &Connection) -> Result<()> {
 /// its steps, before the waiting one wakes up to try, so the busy timeout
 /// (`BUSY_TIMEOUT`) ran over its whole migration, and a slow one (a
 /// debug build on a loaded machine) failed the wait with "database is
-/// locked". It gives up only after a timeout in which the version did not
-/// move.
+/// locked". It gives up after a timeout in which the version did not go
+/// up: it stood still, or went back, which is no migration getting on.
+/// Opened with a deadline ([`open_until`]), it gives up at the deadline
+/// too, however the version moves: each wait is cut there.
 ///
 /// The first step a connection applies backs the database up first
 /// (`pre_migration_backup`), under the same lock; not one that was new
@@ -272,13 +397,21 @@ pub fn check_version(conn: &Connection) -> Result<()> {
 /// meanwhile), the step lets go of the lock and starts over. Foreign keys
 /// are on again when `migrate` returns, whatever happened.
 pub fn migrate(conn: &mut Connection) -> Result<()> {
-    let out = migrate_steps(conn);
+    let out = migrate_with(conn, Patience::until(None));
+    // Its waits were the migration's: from here on each statement waits up
+    // to the full timeout.
+    out.and(conn.busy_timeout(BUSY_TIMEOUT).map_err(Error::from))
+}
+
+fn migrate_with(conn: &mut Connection, patience: Patience) -> Result<()> {
+    let out = migrate_steps(conn, patience);
     let on = conn.pragma_update(None, "foreign_keys", true);
     out.and(on.map_err(Error::from))
 }
 
-fn migrate_steps(conn: &mut Connection) -> Result<()> {
+fn migrate_steps(conn: &mut Connection, patience: Patience) -> Result<()> {
     let supported = schema_version();
+    wait_until(conn, patience.deadline())?;
     let mut found = user_version(conn)?;
     // A database still at 0 when this connection looked holds nothing to
     // back up, also when another connection has migrated it part of the
@@ -287,6 +420,7 @@ fn migrate_steps(conn: &mut Connection) -> Result<()> {
     while found < supported {
         let rebuild = REBUILDS.contains(&found);
         conn.pragma_update(None, "foreign_keys", !rebuild)?;
+        wait_until(conn, patience.deadline())?;
         // By a shared reference, so that the wait below can read the
         // version on this connection: the `&mut` one of
         // `transaction_with_behavior` would stay borrowed by the attempt.
@@ -294,13 +428,19 @@ fn migrate_steps(conn: &mut Connection) -> Result<()> {
         let tx = match Transaction::new_unchecked(conn, TransactionBehavior::Immediate) {
             Ok(tx) => tx,
             Err(e) if busy(&e) => {
-                // The busy timeout passed waiting for the lock. Another
-                // connection migrating takes it again right after each of
-                // its steps, before this one wakes up to try: the timeout
-                // runs over its whole migration, not one step (#476).
-                // While the version moves it is getting on: wait again.
+                meanwhile("migrate busy");
+                // The wait for the lock ran out (a window, or the
+                // deadline). Another connection migrating takes it again
+                // right after each of its steps, before this one wakes up
+                // to try: a window runs over its whole migration, not one
+                // step (#476).
+                // While the version goes up it is getting on: wait again,
+                // unless the deadline came.
+                if patience.over() {
+                    return Err(e.into());
+                }
                 let now = user_version(conn)?;
-                if now == found {
+                if now <= found {
                     return Err(e.into());
                 }
                 found = now;
@@ -325,7 +465,7 @@ fn migrate_steps(conn: &mut Connection) -> Result<()> {
             )));
         };
         if !backed_up {
-            pre_migration_backup(&tx, found)?;
+            pre_migration_backup(&tx, found, patience)?;
             backed_up = true;
         }
         let broken = if rebuild {
@@ -450,7 +590,7 @@ DROP TABLE knowledge_held;
 /// database: a migration from that version stopped midway (a step failed,
 /// and every open tries again), and that copy is the one the older binary
 /// opens. A copy per failed attempt would push it out of the rotation.
-fn pre_migration_backup(conn: &Connection, found: i64) -> Result<()> {
+fn pre_migration_backup(conn: &Connection, found: i64, patience: Patience) -> Result<()> {
     use rusqlite::OpenFlags;
     let (Some(dir), Some(path)) = (backup_dir(conn), conn.path()) else {
         return Ok(());
@@ -473,11 +613,11 @@ fn pre_migration_backup(conn: &Connection, found: i64) -> Result<()> {
     if midway {
         return Ok(());
     }
-    let reader = Connection::open_with_flags(
+    let mut reader = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    reader.busy_timeout(BUSY_TIMEOUT)?;
+    wait_until(&mut reader, patience.deadline())?;
     backup(&reader, &prefix, PRE_MIGRATION_KEEP)?;
     Ok(())
 }
@@ -589,4 +729,275 @@ pub fn daily_backup(conn: &Connection) -> Result<Option<PathBuf>> {
         return Ok(None);
     }
     backup(conn, "daily", DAILY_KEEP).map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    //! Opening while another connection holds the lock (#476). The other
+    //! connection acts when the open meets its lock ([`meanwhile`]): it
+    //! lets go, moves the version, or holds on, at that point and no other,
+    //! with windows of a fraction of a second instead of `BUSY_TIMEOUT`.
+
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    type Hook = Box<dyn FnMut(&str)>;
+
+    thread_local! {
+        /// What the test runs at each step ([`meanwhile`]).
+        pub(super) static MEANWHILE: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    /// Runs `hook` at each step of the opens of this thread while the
+    /// value it returns lives.
+    fn at_each_step(hook: impl FnMut(&str) + 'static) -> Steps {
+        MEANWHILE.with(|m| *m.borrow_mut() = Some(Box::new(hook)));
+        Steps
+    }
+
+    struct Steps;
+
+    impl Drop for Steps {
+        fn drop(&mut self) {
+            MEANWHILE.with(|m| *m.borrow_mut() = None);
+        }
+    }
+
+    /// A database left at `version` by an older binary, in WAL mode like
+    /// the ones nomd writes.
+    fn old_database(path: &Path, version: usize) {
+        let conn = Connection::open(path).unwrap();
+        conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0))
+            .unwrap();
+        for sql in &MIGRATIONS[..version] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", version as i64)
+            .unwrap();
+    }
+
+    /// Waits of `ms` milliseconds, none past `until`.
+    fn patience(ms: u64, until: Option<Instant>) -> Patience {
+        Patience {
+            window: Duration::from_millis(ms),
+            until,
+        }
+    }
+
+    fn is_busy(e: &Error) -> bool {
+        matches!(e, Error::Sqlite(e) if busy(e))
+    }
+
+    /// Another connection migrating the database at `path` a step at a
+    /// time, the write lock held from the start.
+    struct Migrating(Connection);
+
+    impl Migrating {
+        fn at(path: &Path) -> Rc<Self> {
+            let other = Self(Connection::open(path).unwrap());
+            other.hold();
+            Rc::new(other)
+        }
+
+        fn hold(&self) {
+            self.0.execute_batch("BEGIN IMMEDIATE").unwrap();
+        }
+
+        /// Applies the migration of the version it is at, and commits: the
+        /// version goes up, and the lock is free until [`Migrating::hold`].
+        fn step(&self) {
+            let found = user_version(&self.0).unwrap();
+            self.0
+                .execute_batch(MIGRATIONS[usize::try_from(found).unwrap()])
+                .unwrap();
+            self.commit(found + 1);
+        }
+
+        /// Writes `version` as its version, and commits.
+        fn commit(&self, version: i64) {
+            self.0.pragma_update(None, "user_version", version).unwrap();
+            self.0.execute_batch("COMMIT").unwrap();
+        }
+
+        fn let_go(&self) {
+            self.0.execute_batch("ROLLBACK").unwrap();
+        }
+    }
+
+    /// Putting a new file in WAL is a read that becomes a write: with
+    /// another connection holding the write lock, SQLite answers at once,
+    /// without the busy handler. The open tries again, and once the other
+    /// lets go it goes on.
+    #[test]
+    fn a_new_file_goes_to_wal_once_the_connection_holding_it_lets_go() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("new.db");
+        let holder = Connection::open(&path).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let met = Rc::new(Cell::new(0));
+        let _steps = {
+            let met = met.clone();
+            at_each_step(move |step| {
+                assert_eq!(step, "wal busy");
+                met.set(met.get() + 1);
+                if met.get() == 1 {
+                    holder.execute_batch("ROLLBACK").unwrap();
+                }
+            })
+        };
+        let conn = prepare(Connection::open(&path).unwrap(), Patience::until(None)).unwrap();
+        assert_eq!(met.get(), 1, "it met the lock once");
+        let mode: String = conn
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        assert_eq!(user_version(&conn).unwrap(), schema_version());
+    }
+
+    /// The WAL retry ends by its deadline, what SQLite waits inside a try
+    /// included. The first try meets a lock taken to write (at once),
+    /// late in the window, 150 ms before the deadline; then the other
+    /// connection holds the file whole, and the next try's read waits in
+    /// the busy handler. With the busy timeout of 5 s set once for all of
+    /// it, as before, that read waited 5 s past the deadline; now what was
+    /// left. Only that wait is measured: how late the first try's answer
+    /// comes on a loaded machine does not count.
+    #[test]
+    fn the_wal_retry_waits_no_longer_than_its_deadline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("new.db");
+        let holder = Rc::new(Connection::open(&path).unwrap());
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let window = Duration::from_millis(500);
+        let started = Instant::now();
+        let held: Rc<Cell<Option<Instant>>> = Rc::default();
+        let _steps = {
+            let (holder, held) = (holder.clone(), held.clone());
+            at_each_step(move |_| {
+                if held.get().is_none() {
+                    let late = started + window - Duration::from_millis(150);
+                    std::thread::sleep(late.saturating_duration_since(Instant::now()));
+                    holder.execute_batch("ROLLBACK; BEGIN EXCLUSIVE").unwrap();
+                    held.set(Some(Instant::now()));
+                }
+            })
+        };
+        let mut conn = Connection::open(&path).unwrap();
+        let err = wal(&mut conn, started + window).unwrap_err();
+        let waited = held.get().expect("the first try met the lock").elapsed();
+        holder.execute_batch("ROLLBACK").unwrap();
+        assert!(is_busy(&err), "{err}");
+        assert!(
+            waited < Duration::from_secs(2),
+            "{waited:?} after the file was held whole, 150 ms before the deadline"
+        );
+    }
+
+    /// An open waits as long as another connection's migration goes on, a
+    /// window at a time: here three windows, each one ending with the
+    /// version a step up.
+    #[test]
+    fn an_open_waits_while_the_version_goes_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("state.db");
+        old_database(&path, 10);
+        let other = Migrating::at(&path);
+        let met = Rc::new(Cell::new(0));
+        let _steps = {
+            let met = met.clone();
+            at_each_step(move |step| {
+                assert_eq!(step, "migrate busy");
+                met.set(met.get() + 1);
+                other.step();
+                if met.get() < 3 {
+                    other.hold();
+                }
+            })
+        };
+        let conn = prepare(Connection::open(&path).unwrap(), patience(100, None)).unwrap();
+        assert_eq!(met.get(), 3, "three windows waited");
+        assert_eq!(user_version(&conn).unwrap(), schema_version());
+    }
+
+    /// A window in which the version stood still: the open gives up, with
+    /// "database is locked".
+    #[test]
+    fn an_open_gives_up_after_a_window_in_which_the_version_stood_still() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("state.db");
+        old_database(&path, 10);
+        let other = Migrating::at(&path);
+        let met = Rc::new(Cell::new(0));
+        let _steps = {
+            let met = met.clone();
+            at_each_step(move |_| {
+                met.set(met.get() + 1);
+                // An open that waits on lets the test end.
+                if met.get() == 2 {
+                    other.let_go();
+                }
+            })
+        };
+        let started = Instant::now();
+        let err = prepare(Connection::open(&path).unwrap(), patience(100, None)).unwrap_err();
+        assert!(is_busy(&err), "{err}");
+        assert_eq!(met.get(), 1, "one window, no more");
+        assert!(started.elapsed() >= Duration::from_millis(100), "a window");
+    }
+
+    /// A version that went back is no migration getting on: the open gives
+    /// up as when it stands still.
+    #[test]
+    fn a_version_gone_back_is_no_migration_getting_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("state.db");
+        old_database(&path, 10);
+        let other = Migrating::at(&path);
+        let met = Rc::new(Cell::new(0));
+        let _steps = {
+            let met = met.clone();
+            at_each_step(move |_| {
+                met.set(met.get() + 1);
+                if met.get() == 1 {
+                    other.commit(9);
+                    other.hold();
+                } else if met.get() == 2 {
+                    other.let_go();
+                }
+            })
+        };
+        let err = prepare(Connection::open(&path).unwrap(), patience(100, None)).unwrap_err();
+        assert!(is_busy(&err), "{err}");
+        assert_eq!(met.get(), 1, "one window, no more");
+    }
+
+    /// With a deadline (a hook's) the open gives up at it, however the
+    /// version goes up: without it, this one waited until the other
+    /// connection let go, a window a step.
+    #[test]
+    fn a_deadline_ends_the_wait_however_the_version_goes_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("state.db");
+        old_database(&path, 10);
+        let other = Migrating::at(&path);
+        let met = Rc::new(Cell::new(0));
+        let _steps = {
+            let met = met.clone();
+            at_each_step(move |_| {
+                met.set(met.get() + 1);
+                other.step();
+                if met.get() < 6 {
+                    other.hold();
+                }
+            })
+        };
+        let started = Instant::now();
+        let until = started + Duration::from_millis(350);
+        let err =
+            prepare(Connection::open(&path).unwrap(), patience(100, Some(until))).unwrap_err();
+        assert!(is_busy(&err), "{err}");
+        assert!(met.get() < 6, "it waited until the other let go");
+        assert!(Instant::now() >= until);
+    }
 }

@@ -1368,7 +1368,7 @@ fn run(cli: Cli, name: &str) -> Result<()> {
         db: path,
         dir,
         explicit,
-    } = hook::locate(&cwd, cli.db, claude_session().as_deref(), true).map_err(|e| {
+    } = hook::locate(&cwd, cli.db, claude_session().as_deref(), true, None).map_err(|e| {
         if e.is::<hook::NoDatabase>() {
             anyhow!("no nomd database found here; run `nomd init`")
         } else {

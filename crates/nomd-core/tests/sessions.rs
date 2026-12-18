@@ -74,6 +74,35 @@ fn a_database_says_whether_it_knows_a_session() {
     assert!(db::knows_session(&junk, "claude-abc").is_err());
 }
 
+/// #476: asked with a deadline (a hook's search for its database), a
+/// database another connection holds whole is waited for until the
+/// deadline, not a whole busy timeout (5 s). Let go, it answers.
+#[test]
+fn a_database_held_whole_is_waited_for_until_the_deadline() {
+    use nomd_core::db;
+    use std::time::{Duration, Instant};
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("state.db");
+    let mut s = Store::open(&path, Actor::default()).unwrap();
+    s.start_session(Some("claude-abc")).unwrap();
+    drop(s);
+    let lock = rusqlite::Connection::open(&path).unwrap();
+    lock.execute_batch(
+        "PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; \
+         UPDATE sessions SET ended_at = ended_at;",
+    )
+    .unwrap();
+    let started = Instant::now();
+    let asked = db::knows_session_until(&path, "claude-abc", started + Duration::from_millis(300));
+    let took = started.elapsed();
+    drop(lock);
+    let err = asked.unwrap_err().to_string();
+    assert!(err.contains("database is locked"), "{err}");
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    let until = Instant::now() + Duration::from_secs(5);
+    assert!(db::knows_session_until(&path, "claude-abc", until).unwrap());
+}
+
 /// #449: a compaction opens its session's new context window once,
 /// whoever takes it and however many times: its token is recorded with
 /// the window. One of a session the database does not know opens nothing
