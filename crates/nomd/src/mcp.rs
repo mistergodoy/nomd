@@ -16,38 +16,48 @@
 //! `show` gives it the whole item the first time even if the main
 //! conversation has it, and what it writes is its own.
 //!
-//! Without that record (no hook), the server joins the open session the
-//! call's `_meta` names, where the harness sends one (OpenCode's
+//! Without that record (no hook), the call works in the session its
+//! `_meta` names, where the harness sends one (OpenCode's
 //! `ai.opencode/sessionID`, ChatGPT's `openai/session`:
 //! `harness::META_SESSION`, #648), per call: one server serves every
-//! conversation of its folder there. Then the open session whose id the
-//! harness passes in its environment (`harness::SESSION_ENV`: Claude Code's
+//! conversation of its folder there. Open, it is joined; otherwise the
+//! server opens it under that id, or reopens it if it ended, as
+//! SessionStart would, and it is the server's own, ended when it stops
+//! (#644, below): with no hook, each conversation still has its session,
+//! however their calls interleave in the one process. The `_meta` comes
+//! before the environment, which is the process's, not the call's, and may
+//! be inherited from another harness's shell (#655). Without a session in
+//! `_meta`, the open session whose id the harness passes in its
+//! environment (`harness::SESSION_ENV`: Claude Code's
 //! `CLAUDE_CODE_SESSION_ID`, undocumented, observed in Claude Code
 //! 2.1.337); if it ended (a `/clear`), the latest
 //! open session of its worktree opened by a hook, which may be another
 //! conversation's; without hooks, it starts its own. It does so on the
 //! first tool call, not on `initialize`, so a health check opens no
-//! session. Every event it writes carries that session. A session the
-//! `_meta` names that no hook opened is not started under that id: the
-//! call goes on as one without it.
+//! session. Every event it writes carries that session.
 //!
 //! The server is told the harness that runs it (`nomd mcp --harness <h>`,
 //! Claude Code without it): its instructions point to the guide only where
 //! that harness's nomd start hook brings the guide, and give it whole
-//! everywhere else (`Harness::start_hook_installed`, #82).
+//! everywhere else (`Harness::start_hook_installed`, #82): with the MCP
+//! server alone (no hooks, or another harness's), the instructions are the
+//! only way the guide reaches the agent (#647). A harness that does not
+//! read them (Kimi Code) gets no guide that way (#650).
 //!
-//! The session it started itself it also ends (#317): no SessionEnd hook
-//! will, and its claims would keep the items it left in progress from
+//! The sessions it started itself it also ends (#317): no SessionEnd hook
+//! will, and their claims would keep the items they left in progress from
 //! every later conversation. It does so when the client goes, closing
 //! stdin (how the MCP specification has a client stop a stdio server),
-//! once the calls under way have stopped, as SessionEnd does: its claims
-//! released, its draft made its handoff if it left none, which the next
+//! once the calls under way have stopped, as SessionEnd does: their claims
+//! released, each draft made its handoff if it left none, which the next
 //! conversation gets as pending. A session it joined is left to its
-//! hooks. A server killed instead, or crashed, leaves its session open
-//! until `verify --fix` finds it quiet for a day (by its calls, #296).
+//! hooks. A server killed instead, or crashed, leaves its sessions open
+//! until `verify --fix` finds them quiet for a day (by their calls, #296).
 //! Without hooks a session lasts as long as the process: a conversation
 //! compacted under it stays in it (no hook says so), and `show` gives only
-//! what changed since unless asked `full`.
+//! what changed since unless asked `full`; one the harness closed while
+//! the process goes on (another OpenCode conversation of the folder) keeps
+//! its session, and its claims, open until then.
 //!
 //! Each call also works where its conversation is (#454): the server stays
 //! in the folder it started in, while the session goes into another
@@ -103,6 +113,7 @@
 //! `create_item` writes after its judges: what is left is the few
 //! milliseconds of the write and the reads after it.
 
+use std::collections::BTreeSet;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -172,9 +183,10 @@ struct State {
     /// The conversation (session and subagent) the instructions were last
     /// recorded for.
     told: Option<(i64, Option<String>)>,
-    /// The session this server started itself, with no hook to open one:
-    /// it ends it when it stops (#317).
-    own: Option<i64>,
+    /// The sessions this server started itself, with no hook to open one,
+    /// or opened (or reopened) under the id a call's `_meta` named (#644):
+    /// it ends them when it stops (#317).
+    own: BTreeSet<i64>,
     /// The Claude Code id of the session of the last call, by the session
     /// it is: its compactions are looked for at each call (#449), without
     /// reading it again from the database.
@@ -227,7 +239,7 @@ impl Nomd {
                 at: cwd.clone(),
                 cwd,
                 told: None,
-                own: None,
+                own: BTreeSet::new(),
                 external: None,
             })),
             instructions,
@@ -279,26 +291,34 @@ impl Nomd {
                 (o.agent, o.dir)
             }
             None => {
-                // Without the hook: the session the call names, while open
-                // (#648); then the harness's session, while open.
-                // After a /clear it has ended, and ensure_session guesses
-                // from this server's worktree, where a new session opens:
-                // this server's own, which it ends when it stops (#317).
                 let cwd = state.cwd.clone();
                 state.go_to(&cwd, write, &mut fresh);
-                let named = CALL.try_with(|c| c.session.clone()).ok().flatten();
-                let joined = match named {
-                    Some(ext) => state.store.join_open_session(&ext).map_err(err)?,
-                    None => None,
-                };
-                if joined.is_none()
-                    && let Some(ext) = crate::harness::session_from_env()
-                {
-                    state.store.join_open_session(&ext).map_err(err)?;
-                }
-                let (id, started) = state.store.join_or_start_session().map_err(err)?;
-                if started {
-                    state.own = Some(id);
+                match CALL.try_with(|c| c.session.clone()).ok().flatten() {
+                    // Without the hook, the session the call names (#648):
+                    // joined while open; otherwise opened under that id, or
+                    // reopened if it ended, as SessionStart would, and this
+                    // server's own, which it ends when it stops (#644,
+                    // #317). So each conversation of the harness has its
+                    // own, however their calls interleave.
+                    Some(ext) => {
+                        if state.store.join_open_session(&ext).map_err(err)?.is_none() {
+                            let id = state.store.start_session(Some(&ext)).map_err(err)?;
+                            state.own.insert(id);
+                        }
+                    }
+                    // Then the harness's session, while open. After a
+                    // /clear it has ended, and ensure_session guesses from
+                    // this server's worktree, where a new session opens:
+                    // this server's own (#317).
+                    None => {
+                        if let Some(ext) = crate::harness::session_from_env() {
+                            state.store.join_open_session(&ext).map_err(err)?;
+                        }
+                        let (id, started) = state.store.join_or_start_session().map_err(err)?;
+                        if started {
+                            state.own.insert(id);
+                        }
+                    }
                 }
                 (None, None)
             }
@@ -2181,12 +2201,15 @@ impl Nomd {
         }
     }
 
-    /// Ends the session this server started itself, once its client is
-    /// gone (#317): with no hooks, no SessionEnd will, and its claims would
-    /// keep the items it left in progress from every later conversation.
-    /// As SessionEnd does: at the commit the server's worktree is on, its
-    /// claims released, and its draft made its handoff if it left none. A
-    /// session it joined, a hook's, is left to its hooks. A failure goes to
+    /// Ends the sessions this server started itself, once its client is
+    /// gone (#317): with no hooks, no SessionEnd will, and their claims
+    /// would keep the items they left in progress from every later
+    /// conversation. Every one: its own without `_meta`, and those it opened
+    /// or reopened under the id a call's `_meta` named, one per
+    /// conversation (#644). As SessionEnd does: at the commit the server's
+    /// worktree is on, its claims released, and its draft made its handoff
+    /// if it left none. A session it joined, a hook's, is left to its
+    /// hooks, and so is one a hook ended meanwhile. A failure goes to
     /// stderr: the session stays open, for `verify --fix`.
     fn end_own_session(&self) {
         let mut guard = self.state.lock().unwrap_or_else(|poisoned| {
@@ -2194,20 +2217,24 @@ impl Nomd {
             poisoned.into_inner()
         });
         let state = &mut *guard;
-        let Some(id) = state.own.take() else {
+        let own = std::mem::take(&mut state.own);
+        if own.is_empty() {
             return;
-        };
+        }
         let cwd = state.cwd.clone();
         state.go_to(&cwd, true, &mut false);
+        let head = nomd_core::git::head_commit(&cwd);
         let store = &mut state.store;
         store.set_interrupt(None);
-        store.set_session(Some(id));
         store.set_agent(None);
-        let ended = store
-            .check_version()
-            .and_then(|()| store.close_session(id, nomd_core::git::head_commit(&cwd).as_deref()));
-        if let Err(e) = ended {
-            eprintln!("nomd: ending session {id}, which this server started: {e}");
+        for id in own {
+            store.set_session(Some(id));
+            let ended = store
+                .check_version()
+                .and_then(|()| store.close_session(id, head.as_deref()));
+            if let Err(e) = ended {
+                eprintln!("nomd: ending session {id}, which this server started: {e}");
+            }
         }
     }
 }

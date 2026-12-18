@@ -348,9 +348,11 @@ nomd init --harness codex     # o banco, e o que falta fazer no Codex
 Lá o nomd funciona só pelo servidor MCP: o agente começa pelo `todo` e
 termina com o `record_session`, como o guia pede, mas não recebe contexto a
 cada mensagem, nem o pedido de handoff no fim do turno, nem as regras antes
-dos comandos de shell. O servidor trabalha na sessão mais nova que os hooks
-do nomd abriram na worktree, ou numa própria, encerrada quando o harness o
-fecha.
+dos comandos de shell. Onde o harness nomeia a conversa em cada chamada de
+ferramenta (OpenCode), cada conversa ganha uma sessão própria, aberta com
+esse nome; nos outros, o servidor trabalha na sessão mais nova que os hooks
+do nomd abriram na worktree, ou numa própria. As sessões que o servidor
+abriu terminam quando o harness o fecha.
 
 | Harness | Servidor MCP | Hooks do nomd | Sessão do `nomd` do agente |
 |---|---|---|---|
@@ -366,7 +368,8 @@ definida entre `NOMD_SESSION_ID` (a do nomd, para adaptadores),
 `CLAUDE_CODE_SESSION_ID`, `KIMI_CODE_SESSION_ID` e `OPENCODE_SESSION_ID`; a
 chamada de ferramenta que nomeia a sessão no `_meta` (o
 `ai.opencode/sessionID` do OpenCode, o `openai/session` do ChatGPT)
-trabalha nela quando hooks a abriram. Os hooks em si recebem a entrada de
+trabalha nela, antes de qualquer variável, e o servidor a abre com esse id
+quando nenhum hook a tem aberta. Os hooks em si recebem a entrada de
 cada harness no formato que Codex, Kimi Code e ZCode copiaram do Claude
 Code, como `nomd hook --harness <h> <evento>`: o harness vem antes do
 evento, para um nomd mais antigo que isso falhar sem bloquear. DeepSeek e
@@ -404,8 +407,9 @@ partes o agente vai lê-lo, o começo do SHA-256 e o que vai acontecer com ele.
 Só a configuração dos próprios harnesses de agente fica: a do Claude Code
 (`.claude/skills`, `commands`, `agents`, `output-styles`, `plugins`), as
 skills e os agentes em `.agents` (Codex, Kimi Code, OpenCode) e em
-`.kimi-code`, e os agentes, comandos, skills e plugins do OpenCode em
-`.opencode`. Uma pasta dessas fica em qualquer nível, então a de um pacote
+`.kimi-code`, e os agentes, modos, comandos, skills e plugins do OpenCode em
+`.opencode` (também nas pastas no singular, `skill/`, `agent/`, que ele
+ainda lê). Uma pasta dessas fica em qualquer nível, então a de um pacote
 (`packages/web/.claude/skills`) fica também. `AGENTS.override.md` (Codex) e
 `AGENTS.local.md` são convertidos primeiro, como o `AGENTS.md` e o
 `CLAUDE.md`. Para manter

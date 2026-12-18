@@ -702,12 +702,13 @@ fn claude_code_configuration_stays_at_any_depth() {
 
 /// #644: the configuration other agent harnesses read as such stays, as
 /// Claude Code's does (#350): the skills and agents of `.agents` (Codex,
-/// Kimi Code, OpenCode) and of `.kimi-code`, and OpenCode's agents,
-/// commands, skills and plugins, the older singular folders included, at
-/// any depth. Their instruction files (`.kimi-code/AGENTS.md`, Codex's
-/// `AGENTS.override.md`) are memory: archived, and converted first, as
-/// `AGENTS.md` is; so is what lies in those folders outside the
-/// configuration, and a folder only ending in their names.
+/// Kimi Code, OpenCode) and of `.kimi-code`, and OpenCode's agents, modes,
+/// commands, skills and plugins in every folder its version 2 discovers,
+/// singular and plural, at any depth. Their instruction files
+/// (`.kimi-code/AGENTS.md`, Codex's `AGENTS.override.md`) are memory:
+/// archived, and converted first, as `AGENTS.md` is; so is what lies in
+/// those folders outside the configuration, a folder only ending in their
+/// names, and one no harness documents (`.agents/skill/`).
 #[test]
 fn other_harnesses_configuration_stays_at_any_depth() {
     let dir = tempfile::tempdir().unwrap();
@@ -725,10 +726,13 @@ fn other_harnesses_configuration_stays_at_any_depth() {
         ("apps/cli/.kimi-code/agents/coder.md", kimi),
         (".opencode/agents/review.md", opencode),
         (".opencode/agent/old.md", opencode),
+        (".opencode/modes/build.md", opencode),
         (".opencode/mode/plan.md", opencode),
         (".opencode/commands/ship.md", opencode),
         (".opencode/command/test.md", opencode),
         (".opencode/skills/x/SKILL.md", opencode),
+        (".opencode/skill/y/SKILL.md", opencode),
+        ("packages/web/.OpenCode/Skill/z/SKILL.md", opencode),
         ("tools/.opencode/plugins/p/README.md", opencode),
         (".opencode/plugin/q/README.md", opencode),
     ];
@@ -736,6 +740,8 @@ fn other_harnesses_configuration_stays_at_any_depth() {
         ".kimi-code/AGENTS.md",
         ".agents/AGENTS.md",
         ".agents/notes.md",
+        ".agents/skill/x/SKILL.md",
+        ".kimi-code/skill/x/SKILL.md",
         ".opencode/notes.md",
         ".codex/notes.md",
         "AGENTS.override.md",

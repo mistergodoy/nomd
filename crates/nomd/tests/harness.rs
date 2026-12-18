@@ -479,9 +479,10 @@ impl Server {
 
 /// #648: one server serves every conversation of its folder in OpenCode,
 /// each call naming its session in `_meta` (`ai.opencode/sessionID`; also
-/// ChatGPT's `openai/session`): it works in that session while open, before
-/// the session of its environment. The record of nomd's PreToolUse hook
-/// still comes first (#254, #454).
+/// ChatGPT's `openai/session`): it works in that session, before the
+/// session of its environment; one no hook opened is opened under its id
+/// (#644). The record of nomd's PreToolUse hook still comes first (#254,
+/// #454).
 #[test]
 fn an_mcp_call_works_in_the_session_its_meta_names() {
     let dir = tempfile::tempdir().unwrap();
@@ -510,10 +511,11 @@ fn an_mcp_call_works_in_the_session_its_meta_names() {
         (1, json!({"ai.opencode/sessionID": "ses_b"}), "session-2"),
         (2, json!({"ai.opencode/sessionID": "ses_a"}), "session-1"),
         (3, json!({"openai/session": "ses_b"}), "session-2"),
-        // The environment's, without one in `_meta`, or with one no hook
-        // opened.
+        // The environment's, without one in `_meta`.
         (4, json!({}), "session-3"),
-        (5, json!({"ai.opencode/sessionID": "ses_none"}), "session-3"),
+        // One no hook opened is opened under its id (#644), not left for
+        // the environment's.
+        (5, json!({"ai.opencode/sessionID": "ses_none"}), "session-4"),
         // The hook's record of the call first.
         (
             6,
@@ -528,6 +530,106 @@ fn an_mcp_call_works_in_the_session_its_meta_names() {
         );
     }
     server.close();
+}
+
+/// #644 (review of #648): with no hook, each conversation one server
+/// serves has its own session, however their calls interleave. A session
+/// the call's `_meta` names that is not open is opened under that id, as
+/// SessionStart would, before the environment's session (which an OpenCode
+/// started from Claude Code's shell inherits, #655), and the server ends it
+/// when its client goes (#317): its claims released, its handoff its own.
+/// A conversation resumed by another server gets its session back,
+/// reopened; one a hook keeps open is joined and left to its hooks.
+#[test]
+fn each_conversation_of_one_server_has_its_own_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = project(d, &["A", "B", "C", "D", "E", "F", "G"]);
+    let cwd = d.to_str().unwrap();
+    // Claude Code's session, open (session-1), whose variable OpenCode
+    // inherited.
+    let start = json!({"session_id": "cc-x", "cwd": cwd, "source": "startup"});
+    hook(d, &db, None, "session-start", &start);
+    let env = [("CLAUDE_CODE_SESSION_ID", "cc-x")];
+    let oc = |s: &str| json!({"ai.opencode/sessionID": s});
+    let claim = |server: &mut Server, item: i64, session: &str, holder: &str| {
+        let text = server.call("claim", json!({"id": item}), oc(session));
+        assert!(
+            text.starts_with(&format!("#{item} claimed by {holder}")),
+            "{session}: {text}"
+        );
+    };
+
+    let (mut server, _) = Server::start(d, &db, &["--harness", "opencode"], &env);
+    claim(&mut server, 1, "ses_a", "session-2");
+    claim(&mut server, 2, "ses_b", "session-3");
+    claim(&mut server, 3, "ses_a", "session-2");
+    claim(&mut server, 4, "ses_b", "session-3");
+    claim(&mut server, 5, "cc-x", "session-1");
+    for (session, said) in [("ses_b", "B"), ("ses_a", "A")] {
+        let args = json!({"summary": format!("{said} did"), "next_step": format!("{said} next")});
+        server.call("record_session", args, oc(session));
+    }
+    server.close();
+
+    let s = Store::open(&db, Actor::default()).unwrap();
+    let sessions = || -> Vec<(i64, String, bool, Option<String>)> {
+        let mut stmt = s
+            .connection()
+            .prepare(
+                "SELECT id, external_id, ended_at IS NOT NULL, summary FROM sessions ORDER BY id",
+            )
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    let held = || -> Vec<(i64, Option<String>)> {
+        let mut stmt = s
+            .connection()
+            .prepare("SELECT id, claimed_by FROM items ORDER BY id")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert_eq!(
+        sessions(),
+        [
+            (1, "cc-x".into(), false, None),
+            (2, "ses_a".into(), true, Some("A did".into())),
+            (3, "ses_b".into(), true, Some("B did".into())),
+        ]
+    );
+    let cc = Some("session-1".to_owned());
+    assert_eq!(
+        held(),
+        [
+            (1, None),
+            (2, None),
+            (3, None),
+            (4, None),
+            (5, cc.clone()),
+            (6, None),
+            (7, None),
+        ]
+    );
+
+    // OpenCode again, a new process: the conversation it resumes has its
+    // session back; a new one gets one of its own.
+    let (mut server, _) = Server::start(d, &db, &["--harness", "opencode"], &env);
+    claim(&mut server, 6, "ses_b", "session-3");
+    claim(&mut server, 7, "ses_c", "session-4");
+    server.close();
+    let ended: Vec<(i64, bool)> = sessions().iter().map(|r| (r.0, r.2)).collect();
+    assert_eq!(ended, [(1, false), (2, true), (3, true), (4, true)]);
+    assert!(
+        held()
+            .iter()
+            .all(|(id, by)| *by == if *id == 5 { cc.clone() } else { None })
+    );
 }
 
 /// #648: the server's instructions point to the guide only where the start

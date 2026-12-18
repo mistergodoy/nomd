@@ -403,9 +403,11 @@ nomd init --harness codex     # the database, and what is left to do in Codex
 There nomd works through the MCP server alone: the agent starts from
 `todo` and ends with `record_session`, as the guide asks, but gets no
 context per message, no handoff asked for at the end of a turn and no rules
-before shell commands. The server works in the newest session nomd's
-hooks opened in the worktree, or in one of its own, ended when the harness
-closes it.
+before shell commands. Where the harness names the conversation in each
+tool call (OpenCode), each conversation gets a session of its own, opened
+under that name; elsewhere the server works in the newest session nomd's
+hooks opened in the worktree, or in one of its own. The sessions the server
+opened end when the harness closes it.
 
 | Harness | MCP server | nomd's hooks | Session of the agent's `nomd` |
 |---|---|---|---|
@@ -420,7 +422,8 @@ The agent's `nomd` commands take their session from the first of
 `NOMD_SESSION_ID` (nomd's own, for adapters), `CLAUDE_CODE_SESSION_ID`,
 `KIMI_CODE_SESSION_ID` and `OPENCODE_SESSION_ID` that is set; a tool call
 that names its session in `_meta` (OpenCode's `ai.opencode/sessionID`,
-ChatGPT's `openai/session`) works in it when hooks opened it. The hooks
+ChatGPT's `openai/session`) works in it, before any variable, and the
+server opens it under that id when no hook has it open. The hooks
 themselves take each harness's input in the format Codex, Kimi Code and
 ZCode copied from Claude Code, as `nomd hook --harness <h> <event>`: the
 harness goes before the event, so a nomd older than that fails without
@@ -458,7 +461,8 @@ read it in, the start of its SHA-256 and what happens to it. Only the agent
 harnesses' own configuration stays: Claude Code's (`.claude/skills`,
 `commands`, `agents`, `output-styles`, `plugins`), the skills and agents in
 `.agents` (Codex, Kimi Code, OpenCode) and `.kimi-code`, and OpenCode's
-agents, commands, skills and plugins in `.opencode`. Such a folder stays at
+agents, modes, commands, skills and plugins in `.opencode` (in the singular
+folders too, `skill/`, `agent/`, which it still reads). Such a folder stays at
 any depth, so a package's own (`packages/web/.claude/skills`) stays too.
 `AGENTS.override.md` (Codex) and `AGENTS.local.md` are converted first, as
 `AGENTS.md` and `CLAUDE.md` are. A file that would

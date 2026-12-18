@@ -735,7 +735,8 @@ enum MdCommand {
     /// Every one moves to the archive with --apply, README included, but
     /// the agent harnesses' own configuration (.claude/skills, commands,
     /// agents...; .agents/skills; .kimi-code and .opencode skills, agents,
-    /// commands; at any depth), what --exclude names, files
+    /// commands, .opencode/skill/ and the other singular folders OpenCode
+    /// still reads; at any depth), what --exclude names, files
     /// put back before, and a file that would not read whole as text (not
     /// UTF-8: save it as UTF-8 and scan again; UTF-16 with a byte order
     /// mark is read). The next session

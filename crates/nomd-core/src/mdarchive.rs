@@ -13,8 +13,9 @@
 //!    SHA-256. Every one is archived but the agent harnesses' own
 //!    configuration (`.claude/skills`, `commands`, `agents`,
 //!    `output-styles`, `plugins`; the skills and agents of `.agents`
-//!    and `.kimi-code`; the agents, commands, skills and plugins of
-//!    `.opencode`; in such a folder at any depth, a package's in a
+//!    and `.kimi-code`; the agents, modes, commands, skills and plugins
+//!    of `.opencode`, in its singular folders too (`skill/`, `mode/`);
+//!    in such a folder at any depth, a package's in a
 //!    monorepo included: `HARNESS_CONFIG`), what `--exclude` names, a
 //!    file put back before with the same content, at the path it was put
 //!    back to, and a file that does not read as text whole ([`decode`]:
@@ -343,12 +344,16 @@ fn is_markdown(path: &str) -> bool {
 /// - `.agents/`, which Codex, Kimi Code and OpenCode share: skills
 ///   (`<name>/SKILL.md`) in all three, agents in Kimi Code;
 /// - Kimi Code: `.kimi-code/`, its skills and agents;
-/// - OpenCode: `.opencode/`, its agents, commands, skills and plugins,
-///   the older singular folders (`agent/`, `mode/`, `command/`, `plugin/`)
-///   included, which version 2 still reads.
+/// - OpenCode: `.opencode/`, its agents, modes, commands, skills and
+///   plugins, in every folder version 2 discovers, singular and plural:
+///   `agent/` and `agents/`, `mode/` and `modes/` (primary agents),
+///   `command/` and `commands/`, `skill/` and `skills/`, `plugin/` and
+///   `plugins/` (its guide for moving from version 1, "migrate-v1").
 ///
-/// What an instruction file holds (`.kimi-code/AGENTS.md`, `.claude/rules/`)
-/// is memory, and is converted.
+/// Codex, Kimi Code and OpenCode document only the plural `skills/` and
+/// `agents/` in `.agents/` and `.kimi-code/`. What an instruction file
+/// holds (`.kimi-code/AGENTS.md`, `.claude/rules/`) is memory, and is
+/// converted.
 const HARNESS_CONFIG: [(&str, &[&str]); 4] = [
     (
         "Claude Code configuration",
@@ -373,10 +378,12 @@ const HARNESS_CONFIG: [(&str, &[&str]); 4] = [
         &[
             ".opencode/agents/",
             ".opencode/agent/",
+            ".opencode/modes/",
             ".opencode/mode/",
             ".opencode/commands/",
             ".opencode/command/",
             ".opencode/skills/",
+            ".opencode/skill/",
             ".opencode/plugins/",
             ".opencode/plugin/",
         ],

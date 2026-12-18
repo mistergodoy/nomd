@@ -55,7 +55,9 @@
 //! one. The processes nomd starts (the judges' `claude -p`, the summary)
 //! go without any of them ([`without_session`]): they are no session's.
 //! A tool call can also name its session in `_meta` ([`META_SESSION`]),
-//! which the MCP server joins per call when it is open (`mcp.rs`).
+//! which the MCP server works in per call, before the environment's: it
+//! joins it while open, and otherwise opens it under that id, or reopens
+//! it, as its own (`mcp.rs`, #644).
 
 use std::path::Path;
 use std::process::Command;
