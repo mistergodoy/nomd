@@ -87,7 +87,7 @@
 //! (`draft.rs`, #261). In a repository nested in the project (a
 //! submodule, a clone in vendor/), the session keeps the database that
 //! knows it, found above, and git is read in that database's worktree
-//! ([`locate`]).
+//! ([`locate`]); the nomd its agent runs finds them the same way (#455).
 //!
 //! Context goes out as `hookSpecificOutput.additionalContext`, which
 //! Claude Code passes on whole up to 10,000 characters: the start, the
@@ -505,7 +505,7 @@ fn warn(event: Event, e: &anyhow::Error, text: &str) -> ExitCode {
 
 /// No database where the hook looked (not given with --db/NOMD_DB).
 #[derive(Debug)]
-struct NoDatabase(PathBuf);
+pub(crate) struct NoDatabase(PathBuf);
 
 impl std::fmt::Display for NoDatabase {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -560,7 +560,7 @@ fn handle(event: Event, db: Option<PathBuf>, input: Input) -> Result<Option<Stri
     if matches!(event, Event::SubagentStart | Event::SubagentStop) && input.agent_id.is_none() {
         return Ok(None);
     }
-    let place = locate(&cwd, db, session, true)?;
+    let place = locate(&cwd, db, Some(session), true)?;
     // A compaction is marked before anything can fail on the database: if
     // this hook goes no further, the next one opens the context window it
     // did not (#449).
@@ -1023,14 +1023,15 @@ fn maintenance(store: &mut Store, db: &Path, cwd: &Path) -> Vec<String> {
     notes
 }
 
-/// Where a hook of Claude Code session `session` works (#261).
-struct Place {
+/// Where a hook of Claude Code session `session` works (#261), and a
+/// command its agent runs (#455).
+pub(crate) struct Place {
     /// The database.
-    db: PathBuf,
+    pub(crate) db: PathBuf,
     /// The folder git is read in: HEAD, the changed files, the branch.
-    dir: PathBuf,
+    pub(crate) dir: PathBuf,
     /// Given with --db/NOMD_DB.
-    explicit: bool,
+    pub(crate) explicit: bool,
 }
 
 /// Where a hook of Claude Code session `session`, run in `cwd`, works: the
@@ -1042,10 +1043,18 @@ struct Place {
 /// from, whose HEAD is the one its handoff names, not the nested
 /// repository's. A session no database knows yet (its start) or that
 /// started inside the nested repository keeps the nearest database, or
-/// has none (#196). `git`: the database is found with git
-/// ([`location::find`]); otherwise from the `.git` entries, with git only
-/// when nothing else finds one (the hooks before every tool call, #202).
-fn locate(cwd: &Path, db: Option<PathBuf>, session: &str, git: bool) -> Result<Place> {
+/// has none (#196). The command its agent runs (`CLAUDE_CODE_SESSION_ID`,
+/// #61) finds it the same way (#455); one with no session (`None`: a
+/// person at a terminal) the nearest. `git`: the database is found with
+/// git ([`location::find`]); otherwise from the `.git` entries, with git
+/// only when nothing else finds one (the hooks before every tool call,
+/// #202).
+pub(crate) fn locate(
+    cwd: &Path,
+    db: Option<PathBuf>,
+    session: Option<&str>,
+    git: bool,
+) -> Result<Place> {
     let here = |db: PathBuf, explicit: bool| Place {
         db,
         dir: cwd.to_owned(),
@@ -1062,20 +1071,22 @@ fn locate(cwd: &Path, db: Option<PathBuf>, session: &str, git: bool) -> Result<P
     } else {
         location::find_without_git(cwd)
     };
-    if let Some(p) = &nearest
-        && db::knows_session(p, session)
-    {
-        return Ok(here(p.clone(), false));
-    }
-    let above = location::all_without_git(cwd)
-        .into_iter()
-        .find(|(p, _)| Some(p) != nearest.as_ref() && db::knows_session(p, session));
-    if let Some((db, dir)) = above {
-        return Ok(Place {
-            db,
-            dir,
-            explicit: false,
-        });
+    if let Some(session) = session {
+        if let Some(p) = &nearest
+            && db::knows_session(p, session)
+        {
+            return Ok(here(p.clone(), false));
+        }
+        let above = location::all_without_git(cwd)
+            .into_iter()
+            .find(|(p, _)| Some(p) != nearest.as_ref() && db::knows_session(p, session));
+        if let Some((db, dir)) = above {
+            return Ok(Place {
+                db,
+                dir,
+                explicit: false,
+            });
+        }
     }
     match nearest.or_else(|| if git { None } else { location::find(cwd) }) {
         Some(p) => Ok(here(p, false)),
@@ -1344,7 +1355,7 @@ fn record_call(
 /// rest of a turn compacted in the middle goes by the new window, and the
 /// MCP call after this hook too. With the folder git would be read in.
 fn open_without_git(cwd: &Path, db: Option<PathBuf>, session: &str) -> Result<(Store, PathBuf)> {
-    let place = locate(cwd, db, session, false)?;
+    let place = locate(cwd, db, Some(session), false)?;
     crate::guard_migration(&place.db, place.explicit)?;
     let mut store = Store::open(&place.db, Actor::default())
         .with_context(|| format!("opening {}", place.db.display()))?;

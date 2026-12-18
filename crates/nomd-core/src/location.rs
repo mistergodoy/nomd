@@ -14,7 +14,9 @@
 //! `nomd init` and the hooks do nothing. That is for a session that
 //! starts inside it: one that started in the superproject and went into
 //! the nested repository (`cd`) stays in the database that knows it, and
-//! its hooks look for it above ([`all_without_git`], #261).
+//! its hooks look for it above ([`all_without_git`], #261), as does the
+//! nomd its agent runs, which has the session in `CLAUDE_CODE_SESSION_ID`
+//! (#455).
 
 use std::path::{Component, Path, PathBuf};
 
@@ -62,7 +64,8 @@ pub fn find_without_git(cwd: &Path) -> Option<PathBuf> {
 /// Past the repository `cwd` is in, unlike [`find_without_git`]: a hook
 /// whose session went into a repository nested in its project (a
 /// submodule, a clone in vendor/) looks for the database that knows it
-/// above that one (#261). The same database may come more than once,
+/// above that one (#261), and so does the nomd its agent runs (#455).
+/// The same database may come more than once,
 /// from a worktree and from the main one.
 pub fn all_without_git(cwd: &Path) -> Vec<(PathBuf, PathBuf)> {
     cwd.ancestors()

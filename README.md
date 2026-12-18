@@ -68,8 +68,11 @@ the selection is mechanical only.
   one). `--db` / `NOMD_DB` override it (an empty `NOMD_DB`
   counts as unset). A session that moves into another worktree, or into a
   repository nested in the project (a submodule, a clone in `vendor/`),
-  keeps its database: the hooks follow it, and what it writes through the
-  MCP server takes the branch of the worktree it is in.
+  keeps its database: the hooks follow it, so does the `nomd` its agent
+  runs (it has the session in `CLAUDE_CODE_SESSION_ID`), and what it writes
+  through the MCP server takes the branch of the worktree it is in. A
+  person at a terminal inside the nested repository gets that one's
+  database, or is asked for `nomd init`.
 - **One write path.** The agent never runs SQL. The MCP tools and the CLI call
   the same core operations; each is one `BEGIN IMMEDIATE` transaction that
   validates, writes and appends an event (who, which session, which branch).

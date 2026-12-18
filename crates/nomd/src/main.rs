@@ -19,7 +19,7 @@ mod web;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use nomd_core::session_log::{CallVia, NewCall};
 use nomd_core::{
@@ -1301,15 +1301,19 @@ pub(crate) fn location_of(cwd: &Path) -> (Option<String>, Option<String>) {
     )
 }
 
-fn run(cli: Cli, name: &str) -> Result<()> {
-    let cwd = std::env::current_dir().context("reading the current directory")?;
-    let (branch, worktree) = location_of(&cwd);
-    let actor = Actor {
+/// Who writes from `dir`: no session yet, the branch and worktree of `dir`.
+fn actor_in(dir: &Path) -> Actor {
+    let (branch, worktree) = location_of(dir);
+    Actor {
         session_id: None,
         agent: None,
         branch,
         worktree,
-    };
+    }
+}
+
+fn run(cli: Cli, name: &str) -> Result<()> {
+    let cwd = std::env::current_dir().context("reading the current directory")?;
 
     if let Command::Init {
         hooks,
@@ -1325,7 +1329,7 @@ fn run(cli: Cli, name: &str) -> Result<()> {
         // Read before anything is made: settings the hooks cannot go into
         // stop `init --hooks` with no database and no skill made (#375).
         let settings = hooks.then(|| LocalSettings::read(&cwd)).transpose()?;
-        init(&path, &cwd, actor)?;
+        init(&path, &cwd, actor_in(&cwd))?;
         if let Some(settings) = settings {
             // The hook before every shell command only when a rule needs
             // it (#202).
@@ -1346,12 +1350,24 @@ fn run(cli: Cli, name: &str) -> Result<()> {
         return run_eval(judge.as_deref(), record.as_deref(), all, out.as_deref());
     }
 
-    let explicit = cli.db.is_some();
-    let path = match cli.db {
-        Some(p) if p.is_file() => p,
-        Some(p) => bail!("{} does not exist; run `nomd init`", p.display()),
-        None => location::find(&cwd).context("no nomd database found here; run `nomd init`")?,
-    };
+    // The agent of a Claude Code session (#61) works in the database that
+    // knows its session, as its hooks do: gone into a repository nested in
+    // the project (a submodule, a clone in vendor/), it would find there
+    // that one's database, or none (#455). Git is read in `dir`, the
+    // worktree that database was found from. Anyone else: the nearest
+    // database (#196).
+    let hook::Place {
+        db: path,
+        dir,
+        explicit,
+    } = hook::locate(&cwd, cli.db, claude_session().as_deref(), true).map_err(|e| {
+        if e.is::<hook::NoDatabase>() {
+            anyhow!("no nomd database found here; run `nomd init`")
+        } else {
+            e
+        }
+    })?;
+    let actor = actor_in(&dir);
     // Read-only: no migration, no session, nothing recorded.
     if let Command::Web { port } = cli.command {
         let store = Store::open_read_only(&path)
@@ -1375,7 +1391,7 @@ fn run(cli: Cli, name: &str) -> Result<()> {
     }
 
     if let Command::Mcp = cli.command {
-        return mcp::serve(store, cwd);
+        return mcp::serve(store, dir);
     }
     // In a session, the command goes into its log (#499), with what it
     // failed with; the time and the last event before it, so it comes
@@ -1384,7 +1400,7 @@ fn run(cli: Cli, name: &str) -> Result<()> {
         Some(_) => Some(store.call_mark()?),
         None => None,
     };
-    let result = dispatch(cli.command, &mut store, &path, &cwd);
+    let result = dispatch(cli.command, &mut store, &path, &dir, &cwd);
     if let Some(mark) = mark {
         let error = result.as_ref().err().map(|e| format!("{e:#}"));
         let args = command_line();
@@ -1456,8 +1472,17 @@ fn command_line() -> String {
         .join(" ")
 }
 
-/// Runs a command other than init, hook, web, mcp and eval.
-fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Result<()> {
+/// Runs a command other than init, hook, web, mcp and eval, on the
+/// database at `path`. Git and the project's files are read in `dir`, the
+/// worktree the database was found from ([`hook::locate`], #455); the
+/// paths the command line gives are from `cwd`.
+fn dispatch(
+    command: Command,
+    store: &mut Store,
+    path: &Path,
+    dir: &Path,
+    cwd: &Path,
+) -> Result<()> {
     match command {
         Command::Init { .. }
         | Command::Hook { .. }
@@ -1519,13 +1544,13 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
             }
             let ctx = match prompt {
                 Some(p) if judge.as_deref() == Some("compare") => {
-                    return compare_judges(store, &p, cwd, budget.unwrap_or(PROMPT_BUDGET));
+                    return compare_judges(store, &p, dir, budget.unwrap_or(PROMPT_BUDGET));
                 }
                 Some(p) => {
                     let judge = pick(judge.as_deref())?;
                     let ctx = store.context_prompt_with(
                         &p,
-                        &git::changed_files(cwd),
+                        &git::changed_files(dir),
                         budget.unwrap_or(PROMPT_BUDGET),
                         &DEFAULT_COUNTER,
                         judge.as_deref(),
@@ -2025,7 +2050,7 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
             }
         }
         Command::Md { command } => {
-            let root = git::info(cwd).map_or_else(|| cwd.to_path_buf(), |g| g.toplevel);
+            let root = git::info(dir).map_or_else(|| dir.to_path_buf(), |g| g.toplevel);
             let archive = store.md_archive_dir()?;
             match command {
                 MdCommand::Scan { apply, exclude } => {
@@ -2070,7 +2095,7 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
                 let triggers = rule_triggers(&when, &when_cmd);
                 let id = store.create_rule_with(&scope, &text, always, &triggers)?;
                 outln!("created rule R{id}");
-                shell_hook_note(cwd, &triggers);
+                shell_hook_note(dir, &triggers);
             }
             RuleCommand::When {
                 id,
@@ -2085,7 +2110,7 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
                     let list: Vec<String> = triggers.iter().map(ToString::to_string).collect();
                     outln!("R{id} comes with: {}", list.join(", "));
                 }
-                shell_hook_note(cwd, &triggers);
+                shell_hook_note(dir, &triggers);
             }
             RuleCommand::Ls { all } => out!("{}", render::rule_list(&store.list_rules(all)?)),
             RuleCommand::Off { id } => {
@@ -2166,15 +2191,15 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
             let alt = file.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
             outln!("in the body: ![{alt}]({name})");
         }
-        Command::Verify { fix, quick } => admin::verify(store, cwd, fix, quick)?,
+        Command::Verify { fix, quick } => admin::verify(store, dir, fix, quick)?,
         Command::Branch { command } => match command {
-            BranchCommand::Ls => admin::branches(store, cwd)?,
+            BranchCommand::Ls => admin::branches(store, dir)?,
             BranchCommand::Merged { name } => {
                 store.merge_branch(&name)?;
                 outln!("{name}: merged; its writes are definitive");
             }
             BranchCommand::Discard { name, yes } => admin::discard(store, &name, yes)?,
-            BranchCommand::Base { name } => admin::base(store, cwd, name.as_deref())?,
+            BranchCommand::Base { name } => admin::base(store, dir, name.as_deref())?,
         },
         Command::Backup { list, keep } => admin::backup(store, list, keep)?,
         Command::Export { out } => {
@@ -2189,7 +2214,7 @@ fn dispatch(command: Command, store: &mut Store, path: &Path, cwd: &Path) -> Res
             }
         }
         Command::Stats { limit, baseline } => admin::stats(store, limit, &baseline)?,
-        Command::ImportMd { paths, apply } => admin::import_md(store, cwd, &paths, apply)?,
+        Command::ImportMd { paths, apply } => admin::import_md(store, dir, cwd, &paths, apply)?,
         Command::Handoff {
             summary: Some(summary),
             next: Some(next),

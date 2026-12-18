@@ -70,8 +70,11 @@ chave, a seleção é só mecânica.
   `NOMD_DB` trocam o caminho (`NOMD_DB` vazio
   conta como não definido). A sessão que passa para outra worktree, ou para
   um repositório aninhado no projeto (um submódulo, um clone em `vendor/`),
-  segue no banco dela: os hooks a acompanham, e o que ela grava pelo
-  servidor MCP leva a branch da worktree em que ela está.
+  segue no banco dela: os hooks a acompanham, o `nomd` que o agente dela
+  roda também (ele tem a sessão em `CLAUDE_CODE_SESSION_ID`), e o que ela
+  grava pelo servidor MCP leva a branch da worktree em que ela está. Uma
+  pessoa no terminal dentro do aninhado fica com o banco dele, ou recebe o
+  pedido de `nomd init`.
 - **Um único caminho de escrita.** O agente nunca roda SQL. As ferramentas MCP
   e a CLI chamam as mesmas operações do núcleo; cada uma é uma transação
   `BEGIN IMMEDIATE` que valida, grava e acrescenta um evento (quem, qual

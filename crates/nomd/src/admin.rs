@@ -367,9 +367,16 @@ pub fn md_scan(
 }
 
 /// `nomd import-md`. Each file is recorded by its path from the root of
-/// the worktree, however it was given (#352).
-pub fn import_md(store: &mut Store, cwd: &Path, paths: &[PathBuf], apply: bool) -> Result<()> {
-    let root = git::info(cwd).map_or_else(|| cwd.to_path_buf(), |g| g.toplevel);
+/// the worktree of `dir` (the database's, #455), however it was given
+/// from `cwd` (#352).
+pub fn import_md(
+    store: &mut Store,
+    dir: &Path,
+    cwd: &Path,
+    paths: &[PathBuf],
+    apply: bool,
+) -> Result<()> {
+    let root = git::info(dir).map_or_else(|| dir.to_path_buf(), |g| g.toplevel);
     let files = md_files(paths)?;
     if files.is_empty() {
         outln!("(no markdown files)");

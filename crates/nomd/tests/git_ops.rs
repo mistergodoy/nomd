@@ -1731,6 +1731,135 @@ fn a_session_inside_a_nested_repository_keeps_its_database() {
     );
 }
 
+/// #455: the nomd the agent of a session runs (`CLAUDE_CODE_SESSION_ID`)
+/// inside a repository nested in the project, a clone in vendor/ or a
+/// submodule, finds the database that knows its session, as its hooks do
+/// (#261): with no database there it does not ask for `nomd init`, with
+/// one of its own it does not write in it; what it writes takes the
+/// project's branch, and its handoff is its session's. A person (no
+/// variable), and a session no database above knows (one that started
+/// inside), get the nested repository's database or are asked for `nomd
+/// init` (#196). `--db` wins over the session.
+#[test]
+fn the_agents_nomd_inside_a_nested_repository_finds_its_sessions_database() {
+    let tmp = repo();
+    let d = tmp.path();
+    // On a branch of its own: a write that took it would show.
+    let nested_repo = |dir: &Path| {
+        std::fs::create_dir_all(dir).unwrap();
+        git(dir, &["init", "-q", "-b", "trunk"]);
+        git(dir, &["config", "user.name", "t"]);
+        git(dir, &["config", "user.email", "t@example.invalid"]);
+        commit(dir, "l.txt");
+    };
+    // A clone in vendor/, out of the project's commits.
+    let clone = d.join("vendor").join("lib");
+    nested_repo(&clone);
+    std::fs::write(d.join(".git").join("info").join("exclude"), "vendor/\n").unwrap();
+    // A submodule.
+    let side = tempfile::tempdir().unwrap();
+    let origin = side.path().join("lib");
+    nested_repo(&origin);
+    git(
+        d,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            origin.to_str().unwrap(),
+            "sub",
+        ],
+    );
+    git(d, &["commit", "-qm", "add sub"]);
+    let sub = d.join("sub");
+
+    hook(d, "session-start", "cc-a");
+    hook(d, "prompt", "cc-a");
+    let db = d.join(".git").join("nomd").join("state.db");
+    let titles = |dir: &Path| ok(dir, &["ls"]);
+    let asks_init = |out: Output| {
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(!out.status.success() && err.contains("nomd init"), "{err}");
+    };
+    for (name, nested, own) in [
+        (
+            "clone",
+            &clone,
+            clone.join(".git").join("nomd").join("state.db"),
+        ),
+        ("submodule", &sub, d.join(".git/modules/sub/nomd/state.db")),
+    ] {
+        // No database of its own.
+        asks_init(run(nested, &["ls"]));
+        asks_init(run_as(
+            nested,
+            &["ls"],
+            Some(format!("cc-new-{name}").as_str()),
+        ));
+        let title = format!("cc-a in the {name}, no database there");
+        ok_as(nested, &["add", &title], Some("cc-a"));
+        assert!(titles(d).contains(&title), "{name}");
+
+        // With one of its own.
+        ok(nested, &["init"]);
+        assert!(own.is_file(), "{name}");
+        let title = format!("cc-a in the {name}, with a database of its own");
+        ok_as(nested, &["add", &title], Some("cc-a"));
+        assert!(titles(d).contains(&title), "{name}");
+        assert!(!titles(nested).contains(&title), "{name}");
+        let person = format!("A person in the {name}");
+        ok(nested, &["add", &person]);
+        assert!(titles(nested).contains(&person), "{name}");
+        assert!(!titles(d).contains(&person), "{name}");
+        // A session that started inside it: its database knows it.
+        let inside = format!("cc-in-{name}");
+        hook(nested, "session-start", &inside);
+        let title = format!("{inside} in the {name}");
+        ok_as(nested, &["add", &title], Some(&inside));
+        assert!(titles(nested).contains(&title), "{name}");
+        assert!(!titles(d).contains(&title), "{name}");
+        // --db over the session.
+        let given = format!("cc-a in the {name}, given --db");
+        let own_arg = own.to_str().unwrap();
+        ok_as(nested, &["--db", own_arg, "add", &given], Some("cc-a"));
+        assert!(titles(nested).contains(&given), "{name}");
+        assert!(!titles(d).contains(&given), "{name}");
+    }
+
+    // Its handoff, from inside, is its session's.
+    ok_as(
+        &clone,
+        &["handoff", "--summary", "from vendor/lib", "--next", "go on"],
+        Some("cc-a"),
+    );
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let query = |sql: &str| -> String { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+    assert_eq!(
+        query("SELECT summary FROM sessions WHERE external_id = 'cc-a'"),
+        "from vendor/lib"
+    );
+    // Its writes are its session's, on the project's branch.
+    assert_eq!(
+        query(
+            "SELECT group_concat(DISTINCT coalesce(e.branch, '-')) FROM events e
+               JOIN sessions s ON s.id = e.session_id
+              WHERE s.external_id = 'cc-a' AND e.target_type = 'item'"
+        ),
+        "main"
+    );
+    assert_eq!(
+        query(
+            "SELECT CAST(count(*) AS TEXT) FROM events e
+               JOIN sessions s ON s.id = e.session_id
+              WHERE s.external_id = 'cc-a' AND e.target_type = 'item'
+                AND e.action = 'create'"
+        ),
+        "4"
+    );
+}
+
 /// #290: a repository never initialized, below a folder with a database
 /// of its own (`nomd init` run outside git, in a folder of projects): its
 /// commands ask for `nomd init` instead of writing in the folder's
