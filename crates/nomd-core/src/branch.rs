@@ -97,14 +97,21 @@
 //!   claim only on a task, bug or debt in progress or blocked. The kind is
 //!   content, so a task the branch released and made a note stays a note,
 //!   and its status and claim do not go back: a conflict, shown by the
-//!   plan already, and the item stays as it is.
+//!   plan already, and the item stays as it is. Nor is a task, bug or debt
+//!   put back open under a closed parent (#469): a child the branch closed,
+//!   whose parent was closed elsewhere since, or one it moved, whose old
+//!   parent was. A parent the same discard reopens is no conflict: the
+//!   child waits for it (see the order below). The plan shows it when the
+//!   branch did not touch the parent; otherwise only applying it can tell.
 //! - Items are discarded in decreasing id order (children before parents,
 //!   as they usually come), then fields are put back, then links. A step
 //!   may wait on one after it (#339): a parent created after its child,
 //!   one that took an existing task as its child (the child leaves when
-//!   its parent goes back), a `blocks` link the branch turned around. So
-//!   the steps that failed run again while a pass gets any through; only
-//!   what still fails is a conflict.
+//!   its parent goes back), a `blocks` link the branch turned around, a
+//!   child reopened under a parent of greater id that the discard reopens
+//!   too (fields go back in increasing id order, #469). So the steps that
+//!   failed run again while a pass gets any through; only what still fails
+//!   is a conflict.
 //! - Handoffs (#345): the start of a session reads the brief and the
 //!   pending handoffs whole, and every write is held to its budget
 //!   (#172), so the handoffs the discard puts back as pending must fit.
@@ -700,9 +707,19 @@ fn plan(conn: &Connection, branch: &str) -> Result<DiscardPlan> {
             continue;
         }
         // An item the write path would not leave so (#271) is a conflict
-        // the plan already shows, as applying it would find.
-        match put_back(&item, &changes) {
-            Ok(_) => {
+        // the plan already shows, as applying it would find. Open under a
+        // closed parent too (#469), when the branch did not touch the
+        // parent: nothing in this discard changes it then. One it touched
+        // may be reopened by it, and `apply` checks the child once that
+        // ran.
+        let fits = put_back(&item, &changes).and_then(|next| match next.parent_id {
+            Some(parent) if !by_item.contains_key(&parent) => {
+                under_closed_parent(conn, &next, &changes)
+            }
+            _ => Ok(()),
+        });
+        match fits {
+            Ok(()) => {
                 p.restore.extend(changes);
                 p.item_events.entry(id).or_default().extend(reverts);
             }
@@ -844,7 +861,8 @@ fn over_budget(conn: &Connection, branch: &str, back: &[i64]) -> Result<Option<O
 /// claim: the kind is content, kept on what is knowledge now. Checked, as
 /// the triggers do, when the changes touch the fields of the rule, so a
 /// claim left on an open item before v18 (#295) does not stop a title from
-/// going back.
+/// going back. The rule that reads another item, the parent, is
+/// [`under_closed_parent`] (#469).
 fn put_back<C: std::borrow::Borrow<FieldChange>>(cur: &Item, changes: &[C]) -> Result<Item> {
     let id = cur.id;
     let mut next = cur.clone();
@@ -873,13 +891,8 @@ fn put_back<C: std::borrow::Borrow<FieldChange>>(cur: &Item, changes: &[C]) -> R
             _ => return Err(bad()),
         }
     }
-    let touches = |rule: &[&str]| {
-        changes
-            .iter()
-            .any(|c| rule.contains(&c.borrow().field.as_str()))
-    };
     let (kind, status) = (next.kind, next.status);
-    if touches(&["status", "kind"])
+    if touches(changes, &["status", "kind"])
         && !kind.is_work()
         && !matches!(status, Status::Open | Status::Discarded)
     {
@@ -889,7 +902,7 @@ fn put_back<C: std::borrow::Borrow<FieldChange>>(cur: &Item, changes: &[C]) -> R
         )));
     }
     if let Some(holder) = &next.claimed_by
-        && touches(&["claimed_by", "status", "kind"])
+        && touches(changes, &["claimed_by", "status", "kind"])
         && !(kind.is_work() && status.holds_claim())
     {
         return Err(Error::invalid(format!(
@@ -898,6 +911,57 @@ fn put_back<C: std::borrow::Borrow<FieldChange>>(cur: &Item, changes: &[C]) -> R
         )));
     }
     Ok(next)
+}
+
+/// Do `changes` touch any of the fields of `rule`? The rules on the state
+/// put back are checked only then, as the triggers that hold them fire on
+/// an `UPDATE OF` those fields.
+fn touches<C: std::borrow::Borrow<FieldChange>>(changes: &[C], rule: &[&str]) -> bool {
+    changes
+        .iter()
+        .any(|c| rule.contains(&c.borrow().field.as_str()))
+}
+
+/// `next`, the item [`put_back`] makes, must not be work still open under
+/// a closed parent (#469). The write path never leaves it so (the trigger
+/// `items_open_under_closed_parent`, rule of #230), but the trigger steps
+/// aside under the `restoring` mark of migration 0018, which is published
+/// and stays as it is: the rule is held here. The change that closed the
+/// parent is on another item, so the field's own history shows no
+/// conflict: a child the branch closed goes back to open under a parent
+/// closed elsewhere in the meantime, or one the branch moved goes back
+/// under its old parent, closed since. Checked, as the trigger is, when
+/// the changes touch its fields (status, parent, kind), against the
+/// parent as it stands: one that the same discard reopens, with a greater
+/// id and so put back after, lets the child through on the next pass of
+/// [`apply`].
+fn under_closed_parent<C: std::borrow::Borrow<FieldChange>>(
+    conn: &Connection,
+    next: &Item,
+    changes: &[C],
+) -> Result<()> {
+    let Some(parent) = next.parent_id else {
+        return Ok(());
+    };
+    if !touches(changes, &["status", "parent_id", "kind"])
+        || !next.kind.is_work()
+        || next.status.is_closed()
+    {
+        return Ok(());
+    }
+    let status: Option<Status> = conn
+        .query_row("SELECT status FROM items WHERE id = ?1", [parent], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    match status {
+        Some(s) if s.is_closed() => Err(Error::invalid(format!(
+            "it would be a {} {} under #{parent}, which is {s}: a task, bug or debt is not \
+             left open under a closed parent",
+            next.kind, next.status
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// Writes the restored fields of one item in a single UPDATE, keeping
@@ -912,6 +976,7 @@ fn restore_item(w: &Writer<'_>, id: i64, changes: &[&FieldChange]) -> Result<()>
     {
         check_reparent(w.conn, id, parent)?;
     }
+    under_closed_parent(w.conn, &next, changes)?;
     let closed_at = match (cur.status.is_closed(), next.status.is_closed()) {
         (true, true) => "closed_at",
         (false, true) => NOW,
@@ -1102,8 +1167,10 @@ impl Step<'_> {
 /// decreasing id order; one that took an existing task as its child keeps
 /// it until the child's parent goes back, a restore; a `blocks` link put
 /// back closes a cycle until the one the branch made the other way round
-/// is undone. So the steps that failed run again, as long as a pass gets
-/// one through; what still fails is returned, one conflict each.
+/// is undone; a child reopened under a parent of greater id waits for the
+/// parent to be reopened too (#469). So the steps that failed run again,
+/// as long as a pass gets one through; what still fails is returned, one
+/// conflict each.
 fn apply(w: &Writer<'_>, mut pending: Vec<(Step<'_>, &[i64])>) -> Result<Vec<String>> {
     loop {
         let before = pending.len();

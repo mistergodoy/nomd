@@ -530,6 +530,120 @@ fn a_parent_reopened_on_the_branch_closes_after_its_new_child() {
     assert_eq!(s.get_item(parent).unwrap().status, Status::Done);
 }
 
+/// #469: a child the branch closed goes back to open, but its parent was
+/// closed on main meanwhile (it could be: the child was closed). The change
+/// that closed the parent is on another item, and the trigger steps aside
+/// under the `restoring` mark: a conflict. The plan shows it when the
+/// branch did not touch the parent; when it did (renamed it), only applying
+/// it can tell, and the parent's own fields still go back.
+#[test]
+fn a_child_is_not_put_back_open_under_a_parent_closed_elsewhere() {
+    for touched in [false, true] {
+        let mut s = store();
+        let parent = task(&mut s, Kind::Task, "Parent");
+        let mut c = NewItem::new(Kind::Task, "Child");
+        c.parent_id = Some(parent);
+        let child = s.create_item(c).unwrap();
+
+        on(&mut s, "feat");
+        done(&mut s, child).unwrap();
+        if touched {
+            s.update_item(
+                parent,
+                ItemPatch {
+                    title: Some("Renamed on the branch".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+
+        on(&mut s, "main");
+        done(&mut s, parent).unwrap();
+
+        let plan = s.discard_plan("feat").unwrap();
+        let d = s.discard_branch("feat").unwrap();
+        if touched {
+            assert!(plan.conflicts.is_empty(), "{:?}", plan.conflicts);
+        } else {
+            assert!(plan.restore.is_empty(), "{:?}", plan.restore);
+            assert_eq!(d.conflicts, plan.conflicts);
+        }
+        assert_eq!(d.conflicts.len(), 1, "{touched}: {:?}", d.conflicts);
+        assert!(
+            d.conflicts[0].contains(&format!("#{child}: not restored"))
+                && d.conflicts[0].contains(&format!("task open under #{parent}, which is done")),
+            "{touched}: {:?}",
+            d.conflicts
+        );
+        let (c, p) = (s.get_item(child).unwrap(), s.get_item(parent).unwrap());
+        assert_eq!(
+            (c.status, p.status),
+            (Status::Done, Status::Done),
+            "{touched}"
+        );
+        assert_eq!(p.title, "Parent", "{touched}");
+    }
+}
+
+/// #469: a parent the same discard reopens is no conflict. With a greater
+/// id its fields go back after the child's, which has to wait for it.
+#[test]
+fn a_child_goes_back_open_under_a_parent_the_discard_reopens() {
+    let mut s = store();
+    let child = task(&mut s, Kind::Task, "Older, the child");
+    let parent = task(&mut s, Kind::Task, "Newer, the parent");
+    reparent(&mut s, child, Some(parent));
+
+    on(&mut s, "feat");
+    done(&mut s, child).unwrap();
+    done(&mut s, parent).unwrap();
+
+    on(&mut s, "main");
+    assert!(s.discard_plan("feat").unwrap().conflicts.is_empty());
+    let d = s.discard_branch("feat").unwrap();
+    assert!(d.conflicts.is_empty(), "{:?}", d.conflicts);
+    for id in [child, parent] {
+        assert_eq!(s.get_item(id).unwrap().status, Status::Open, "#{id}");
+    }
+    assert_eq!(s.get_item(child).unwrap().parent_id, Some(parent));
+    assert_eq!(unreverted(&s, "feat"), 0);
+}
+
+/// #469: the branch moved a child to another parent, and the old one was
+/// closed on main since (it could be: the child was no longer under it).
+/// Putting the old parent back would leave the child open under it.
+#[test]
+fn a_child_is_not_moved_back_under_a_parent_closed_since() {
+    let mut s = store();
+    let old = task(&mut s, Kind::Task, "Old parent");
+    let new = task(&mut s, Kind::Task, "New parent");
+    let mut c = NewItem::new(Kind::Task, "Child");
+    c.parent_id = Some(old);
+    let child = s.create_item(c).unwrap();
+
+    on(&mut s, "feat");
+    reparent(&mut s, child, Some(new));
+
+    on(&mut s, "main");
+    done(&mut s, old).unwrap();
+
+    let plan = s.discard_plan("feat").unwrap();
+    assert!(plan.restore.is_empty(), "{:?}", plan.restore);
+    assert_eq!(plan.conflicts.len(), 1, "{:?}", plan.conflicts);
+    assert!(
+        plan.conflicts[0].contains(&format!("#{child}: not restored"))
+            && plan.conflicts[0].contains(&format!("task open under #{old}, which is done")),
+        "{:?}",
+        plan.conflicts
+    );
+    let d = s.discard_branch("feat").unwrap();
+    assert_eq!(d.conflicts, plan.conflicts);
+    let c = s.get_item(child).unwrap();
+    assert_eq!((c.parent_id, c.status), (Some(new), Status::Open));
+    assert_eq!(s.get_item(old).unwrap().status, Status::Done);
+}
+
 /// Links wait on each other too: the branch turned `a blocks b` around.
 /// Putting `a blocks b` back first would close a cycle with `b blocks a`,
 /// which goes in the same discard.
