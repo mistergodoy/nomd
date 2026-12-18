@@ -427,8 +427,9 @@ server opens it under that id when no hook has it open. The hooks
 themselves take each harness's input in the format Codex, Kimi Code and
 ZCode copied from Claude Code, as `nomd hook --harness <h> <event>`: the
 harness goes before the event, so a nomd older than that fails without
-blocking. DeepSeek and GLM are models: used through Claude Code, Codex or
-OpenCode, nomd works as that harness allows.
+blocking (written after the event, the hook is refused: an older nomd would
+block the message on it). DeepSeek and GLM are models: used through Claude
+Code, Codex or OpenCode, nomd works as that harness allows.
 
 ## Migrating from markdown to the database
 

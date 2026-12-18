@@ -293,7 +293,8 @@ fn kimi_code_records_a_call_by_its_tool_call_id() {
 
 /// #648: a hook for a harness this nomd does not know, or with no harness
 /// after `--harness`, fails without blocking, the message's included:
-/// hooks a newer nomd installed must not bar the message or the stop.
+/// hooks a newer nomd installed must not bar the message or the stop. So
+/// does one with the harness after the event (the review of e0625a2).
 #[test]
 fn a_hook_for_a_harness_this_nomd_does_not_know_never_blocks() {
     let dir = tempfile::tempdir().unwrap();
@@ -313,6 +314,30 @@ fn a_hook_for_a_harness_this_nomd_does_not_know_never_blocks() {
             assert!(err.contains("has no harness `cursor`"), "{args:?}: {err}");
         }
     }
+    // A harness it knows after the event, which clap takes: refused
+    // without blocking, the message's hook included, with nothing run. A
+    // nomd from before `--harness` would block the message on it.
+    for args in [
+        &["hook", "prompt", "--harness", "kimi"][..],
+        &["hook", "prompt", "--harness=opencode"],
+        &["hook", "session-start", "--harness", "codex"],
+        &["hook", "--harness", "kimi", "prompt", "--harness", "codex"],
+    ] {
+        let out = run(d, &db, args, &input, &[]);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("write --harness before the event"),
+            "{args:?}: {err}"
+        );
+    }
+    let sessions: i64 = Store::open(&db, Actor::default())
+        .unwrap()
+        .connection()
+        .query_row("SELECT count(*) FROM sessions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(sessions, 0, "no hook ran");
     // A harness it knows, with an event it does not: as without one.
     let out = run(d, &db, &["hook", "--harness", "kimi", "later"], &input, &[]);
     assert_eq!(out.status.code(), Some(1));
@@ -630,6 +655,82 @@ fn each_conversation_of_one_server_has_its_own_session() {
             .iter()
             .all(|(id, by)| *by == if *id == 5 { cc.clone() } else { None })
     );
+}
+
+/// #648 (its review's blocker): the case with nothing to fall back on. No
+/// SessionStart of any harness, no session open in the database, no
+/// session variable in the environment (`nomd_cmd` takes them all away):
+/// two OpenCode conversations whose calls interleave in one server each
+/// work in the session their `_meta` names, opened under that id, and the
+/// handoff each records is its own, not the other's written over it. With
+/// the server of e0625a2, the first call started a session with no id and
+/// the second, not finding its own, took that one.
+#[test]
+fn two_conversations_with_no_hook_and_no_session_keep_their_handoffs_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = project(d, &["A", "B", "C", "D"]);
+    let oc = |s: &str| json!({"ai.opencode/sessionID": s});
+    let (mut server, _) = Server::start(d, &db, &["--harness", "opencode"], &[]);
+    for (item, session, holder) in [
+        (1, "ses_a", "session-1"),
+        (2, "ses_b", "session-2"),
+        (3, "ses_a", "session-1"),
+    ] {
+        let text = server.call("claim", json!({"id": item}), oc(session));
+        assert!(
+            text.starts_with(&format!("#{item} claimed by {holder}")),
+            "{session}: {text}"
+        );
+    }
+    let handoff = |server: &mut Server, session: &str, said: &str| {
+        let args = json!({"summary": format!("{said} did"), "next_step": format!("{said} next")});
+        server.call("record_session", args, oc(session));
+    };
+    handoff(&mut server, "ses_a", "A");
+    let text = server.call("claim", json!({"id": 4}), oc("ses_b"));
+    assert!(text.starts_with("#4 claimed by session-2"), "{text}");
+    handoff(&mut server, "ses_b", "B");
+    // A again, after B's handoff: still its own session.
+    let text = server.call("claim", json!({"id": 1}), oc("ses_a"));
+    assert!(text.contains("session-1"), "{text}");
+    server.close();
+
+    let s = Store::open(&db, Actor::default()).unwrap();
+    let mut stmt = s
+        .connection()
+        .prepare(
+            "SELECT id, external_id, ended_at IS NOT NULL, summary, next_step
+               FROM sessions ORDER BY id",
+        )
+        .unwrap();
+    type Row = (i64, Option<String>, bool, Option<String>, Option<String>);
+    let sessions: Vec<Row> = stmt
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let row = |id: i64, ext: &str, said: &str| -> Row {
+        (
+            id,
+            Some(ext.into()),
+            true,
+            Some(format!("{said} did")),
+            Some(format!("{said} next")),
+        )
+    };
+    assert_eq!(sessions, [row(1, "ses_a", "A"), row(2, "ses_b", "B")]);
+    let claimed: i64 = s
+        .connection()
+        .query_row(
+            "SELECT count(*) FROM items WHERE claimed_by IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(claimed, 0, "the server ended both, their claims released");
 }
 
 /// #648: the server's instructions point to the guide only where the start

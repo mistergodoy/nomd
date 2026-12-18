@@ -629,7 +629,8 @@ enum Command {
     #[command(hide = true)]
     Hook {
         /// The harness that runs the hook (default: Claude Code), written
-        /// before the event (`harness.rs`).
+        /// before the event (`harness.rs`); after it, the hook is refused
+        /// without blocking (`hook::misplaced_harness`).
         #[arg(long, value_enum, default_value_t)]
         harness: Harness,
         event: hook::Event,
@@ -1080,6 +1081,11 @@ fn main_on_big_stack() -> ExitCode {
         render::set_time_format(admin::local_time);
     }
     if let Command::Hook { event, harness } = cli.command {
+        // Clap takes `--harness` after the event too; it is refused, for
+        // the nomd from before it, which would block the message (#648).
+        if hook::invoked_harness(std::env::args_os()).is_some_and(|h| h.after_event) {
+            return hook::misplaced_harness();
+        }
         return hook::run(event, harness, cli.db);
     }
     match run(cli, &name) {
@@ -1120,14 +1126,15 @@ fn parse() -> Result<(Cli, String), clap::Error> {
 /// and 2 would stop the Stop hook from letting the agent stop and refuse
 /// every nomd tool in PreToolUse: `nomd hook` exits as its other failures
 /// do instead ([`hook::refused`], #289), and one for a harness this nomd
-/// does not know fails without blocking (#648). `nomd` alone, run as a hook by a
+/// does not know, or with the harness after the event, fails without
+/// blocking (#648). `nomd` alone, run as a hook by a
 /// Claude Code that does not know the exec form `init --hooks` writes, is
 /// the hook its input names ([`hook::bare`], #519).
 fn refused(e: &clap::Error) -> ExitCode {
     match hook::invoked(std::env::args_os()) {
         Some(event) if e.use_stderr() => {
             let harness = hook::invoked_harness(std::env::args_os());
-            hook::refused(e, event.as_deref(), harness.as_ref().map(Option::as_deref))
+            hook::refused(e, event.as_deref(), harness.as_ref())
         }
         Some(_) => e.exit(),
         None => {

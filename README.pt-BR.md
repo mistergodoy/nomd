@@ -372,7 +372,9 @@ trabalha nela, antes de qualquer variável, e o servidor a abre com esse id
 quando nenhum hook a tem aberta. Os hooks em si recebem a entrada de
 cada harness no formato que Codex, Kimi Code e ZCode copiaram do Claude
 Code, como `nomd hook --harness <h> <evento>`: o harness vem antes do
-evento, para um nomd mais antigo que isso falhar sem bloquear. DeepSeek e
+evento, para um nomd mais antigo que isso falhar sem bloquear (escrito
+depois do evento, o hook é recusado: um nomd mais antigo bloquearia a
+mensagem com ele). DeepSeek e
 GLM são modelos: usados pelo Claude Code, pelo Codex ou pelo OpenCode, o
 nomd funciona como aquele harness permite.
 

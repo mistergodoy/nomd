@@ -13,7 +13,10 @@
 //! `--harness` goes before the event: a nomd from before it reads the
 //! harness as the event, which it does not know, and fails without blocking
 //! (`hook::refused`, #289), the message's hook included. One that names a
-//! harness this nomd does not know fails the same way.
+//! harness this nomd does not know fails the same way. After the event
+//! (`hook <event> --harness <h>`), which clap would take, the hook is
+//! refused without blocking (`hook::misplaced_harness`): a nomd from before
+//! `--harness` would read it as that event's hook and block the message.
 //!
 //! What a harness changes ([`Harness`]):
 //! - the tools that run a shell command, for the rules with a command
@@ -192,7 +195,7 @@ impl Harness {
     /// The arguments of the hook of `event`: `hook <event>` for Claude Code,
     /// `hook --harness <h> <event>` for the others, the harness before the
     /// event, so that a nomd from before `--harness` fails without blocking
-    /// (module doc).
+    /// (module doc); after it, the hook is refused.
     pub fn hook_args(self, event: Event) -> Vec<&'static str> {
         match self {
             Harness::ClaudeCode => vec!["hook", event.arg()],
