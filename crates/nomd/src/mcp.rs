@@ -63,8 +63,13 @@
 //! database, by its own path), and only the last of them to stop ends it:
 //! the one that opened it does not end it, nor release its claims, under
 //! another that works in it, and the one that resumed it after the first
-//! died does end it (#644). A server that cannot note itself among them is
-//! refused the call. A session a hook opened, or took over, is left to its
+//! died does end it (#644). A server reads such a session under the
+//! owners' lock, where no server ends one, before it notes itself and
+//! works in it: one its last server ended as this one came to it, it
+//! reopens, its owner. No claim is taken for a session that has ended
+//! (`Store::claim`). A server that cannot note itself among the owners is
+//! refused the call, and a session it would open or reopen stays as it
+//! was. A session a hook opened, or took over, is left to its
 //! hooks, also one taken over in the instant its last server ends it: who
 //! opened it is read by the update that ends it, in one transaction
 //! (`Store::close_session_opened_by`). A server killed instead, or
@@ -141,8 +146,8 @@ use nomd_core::context::Piece;
 use nomd_core::session_log::{CallVia, NewCall};
 use nomd_core::topics::{NewTopic, TopicPatch};
 use nomd_core::{
-    Interrupt, ItemFilter, ItemPatch, Kept, Kind, LinkKind, NewItem, OpenedBy, RefKind, Status,
-    Store, render,
+    Interrupt, ItemFilter, ItemPatch, Kept, Kind, LinkKind, NewItem, OpenedBy, RefKind, SessionKey,
+    SessionSeen, Status, Store, render,
 };
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::{ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router};
@@ -281,30 +286,59 @@ impl State {
     /// their calls interleave in one process or go from one process to
     /// another.
     ///
+    /// The order is what keeps a session from ending under a server that
+    /// comes to it (review of 0b253b4). A server ends a session only under
+    /// the owners' lock, the last of its owners (`end_own_session`). So this
+    /// one goes by a read without the lock only where no server's end can
+    /// change what it found: a session it owns already (no other server
+    /// ends one while this one holds its file), a hook's that is open (a
+    /// server ends only one a server opened, and an open one does not
+    /// become a server's), the environment's that is not open (over, as
+    /// after a `/clear`: left for the guess), the record's or the guess's
+    /// that its hooks ended (used as it is; no claim is taken for it,
+    /// `Store::claim`). Whether the session is open and who opened it come
+    /// from that one read, together. Anything else this server reads again
+    /// under the lock, and that read decides: open, it enters, one of the
+    /// owners if a server opened it; ended, one a server opened is reopened,
+    /// this server its owner, as the `_meta`'s is when it ended. So is the
+    /// environment's, found open by the first read and ended since by its
+    /// last server (the owner's choice, #647): what would have come of this
+    /// server noting itself a moment before, when the other would have left
+    /// the session open. It never works unnoted in a session a server
+    /// opened, nor in one that ended under it.
+    ///
     /// The call is refused if this server cannot note itself among the
     /// session's owners (`owners`): working in it unnoted, it could find
     /// the session ended, and its claims released, by another server that
-    /// stopped meanwhile. Nothing is done; the next call tries again.
+    /// stopped meanwhile. Nothing is done: a session it opens or reopens is
+    /// noted in the transaction that opens it (`Store::open_session_then`),
+    /// and stays as it was when the note fails. The next call tries again.
     fn enter(&mut self, way: Way<'_>, harness: Harness) -> Result<Option<i64>, String> {
         let err = |e: nomd_core::Error| e.to_string();
-        let shared = |store: &Store, id| store.is_open_by(id, OpenedBy::Mcp).map_err(err);
-        // First without the owners' lock: a session this server already
-        // owns, a hook's, one that ended, the common cases.
-        let found = match way {
-            Way::Meta(ext) | Way::Env(ext) => self.store.join_open_session(ext).map_err(err)?,
-            Way::Found(id) => Some(id),
+        let State {
+            store, own, owners, ..
+        } = self;
+        let see = |store: &Store| match way {
+            Way::Meta(ext) | Way::Env(ext) => store.see_session(SessionKey::External(ext)),
+            Way::Found(id) => store.see_session(SessionKey::Id(id)),
         };
-        match found {
-            Some(id) if self.own.contains_key(&id) || !shared(&self.store, id)? => {
-                self.store.set_session(Some(id));
-                return Ok(Some(id));
+        let go_in = |store: &mut Store, id| -> Result<Option<i64>, String> {
+            store.set_session(Some(id));
+            Ok(Some(id))
+        };
+        let by_server = |s: &SessionSeen| s.opened_by == Some(OpenedBy::Mcp);
+        // Without the owners' lock: what no server's end changes.
+        let seen = see(store).map_err(err)?;
+        match (way, &seen) {
+            (_, Some(s)) if s.open && (own.contains_key(&s.id) || !by_server(s)) => {
+                return go_in(store, s.id);
             }
-            None if matches!(way, Way::Env(_)) => return Ok(None),
+            (Way::Env(_), s) if !s.as_ref().is_some_and(|s| s.open) => return Ok(None),
+            (Way::Found(_), Some(s)) if !s.open && !by_server(s) => return go_in(store, s.id),
             _ => {}
         }
-        // Under the owners' lock: a server that gives up the session cannot
-        // end it between this one finding it open and noting itself; ended
-        // first, the `_meta`'s is reopened here, and another is left.
+        meanwhile("seen");
+        // Under the owners' lock: no server ends the session from here on.
         let refused = |e: &dyn std::fmt::Display| {
             format!(
                 "nomd could not note this MCP server as one that works in this conversation's \
@@ -312,34 +346,72 @@ impl State {
                  while this one works in it. Nothing was done; the next call tries again"
             )
         };
-        let owners = self
-            .owners
+        let owners = owners
             .as_ref()
             .ok_or_else(|| refused(&"the database's path has no folder"))?;
         let refused = |e: std::io::Error| refused(&format!("in {}: {e}", owners.dir().display()));
         let held = owners.lock().map_err(refused)?;
-        let id = match way {
-            Way::Meta(ext) => match self.store.join_open_session(ext).map_err(err)? {
-                Some(id) => id,
-                None => self
-                    .store
-                    .open_session(Some(ext), harness.mcp_opener())
-                    .map_err(err)?,
-            },
-            Way::Env(ext) => match self.store.join_open_session(ext).map_err(err)? {
-                Some(id) => id,
-                None => return Ok(None),
-            },
-            Way::Found(id) => id,
+        let ext = match (way, see(store).map_err(err)?) {
+            (_, Some(s)) if s.open => {
+                if by_server(&s) && !own.contains_key(&s.id) {
+                    let owner = owners.take(&held, s.id).map_err(refused)?;
+                    own.insert(s.id, Own::Shared(owner));
+                }
+                return go_in(store, s.id);
+            }
+            // The `_meta`'s, not open: opened under its id, or reopened.
+            (Way::Meta(ext), _) => ext.to_owned(),
+            // One a server opened, ended (the environment's, since the
+            // first read found it open: the owner's choice, #647):
+            // reopened, this server its owner.
+            (
+                _,
+                Some(SessionSeen {
+                    opened_by: Some(OpenedBy::Mcp),
+                    external_id: Some(ext),
+                    ..
+                }),
+            ) => ext,
+            // Ended by its hooks: the environment's is left for the guess,
+            // the record's is used as it is.
+            (Way::Env(_), _) => return Ok(None),
+            (Way::Found(id), _) => return go_in(store, id),
         };
-        self.store.set_session(Some(id));
-        if !self.own.contains_key(&id) && shared(&self.store, id)? {
-            let owner = owners.take(&held, id).map_err(refused)?;
-            self.own.insert(id, Own::Shared(owner));
+        let note = |id| {
+            if own.contains_key(&id) {
+                Ok(None)
+            } else {
+                owners
+                    .take(&held, id)
+                    .map(Some)
+                    .map_err(nomd_core::Error::from)
+            }
+        };
+        let (id, owner) = store
+            .open_session_then(Some(&ext), harness.mcp_opener(), note)
+            .map_err(|e| match e {
+                nomd_core::Error::Io(e) => refused(e),
+                e => e.to_string(),
+            })?;
+        if let Some(owner) = owner {
+            own.insert(id, Own::Shared(owner));
         }
         Ok(Some(id))
     }
 }
+
+/// A unit test's hook at a step of [`State::enter`] (#644): what the test
+/// put for `step` runs there, once, on the thread of the call.
+#[cfg(test)]
+fn meanwhile(step: &str) {
+    let hook = tests::MEANWHILE.with(|m| m.borrow_mut().remove(step));
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(not(test))]
+fn meanwhile(_: &str) {}
 
 /// Gives up this server's ownership of session `id` (`owners`) and, when
 /// no other server works in it, the owners' lock to end it under.
@@ -2488,6 +2560,44 @@ pub fn serve(store: Store, db: PathBuf, cwd: PathBuf, harness: Harness) -> anyho
 mod tests {
     use super::*;
     use nomd_core::Actor;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    type Hook = Box<dyn FnOnce()>;
+
+    thread_local! {
+        /// What the test runs at each step of [`State::enter`]
+        /// ([`meanwhile`]), once.
+        pub(super) static MEANWHILE: RefCell<HashMap<&'static str, Hook>> =
+            RefCell::new(HashMap::new());
+    }
+
+    /// Runs `hook` at `step` of the next [`State::enter`] of this thread.
+    fn on(step: &'static str, hook: impl FnOnce() + 'static) {
+        MEANWHILE.with(|m| m.borrow_mut().insert(step, Box::new(hook)));
+    }
+
+    /// The server B of these tests, run by OpenCode, on the database `db`.
+    fn server(db: &Path) -> Nomd {
+        let store = Store::open(db, Actor::default()).unwrap();
+        let dir = db.parent().unwrap().to_owned();
+        Nomd::new(store, db.to_owned(), dir, Harness::OpenCode)
+    }
+
+    /// Session `id` of `db`: whether it is open, and what opened it.
+    fn seen(db: &Path, id: i64) -> (bool, Option<OpenedBy>) {
+        let s = Store::open(db, Actor::default()).unwrap();
+        let seen = s.see_session(SessionKey::Id(id)).unwrap().unwrap();
+        (seen.open, seen.opened_by)
+    }
+
+    /// Who holds each of the items `ids` of `db`.
+    fn holders(db: &Path, ids: &[i64]) -> Vec<Option<String>> {
+        let s = Store::open(db, Actor::default()).unwrap();
+        ids.iter()
+            .map(|id| s.get_item(*id).unwrap().claimed_by)
+            .collect()
+    }
 
     /// A tool whose work panics inside the store, as `md_read` did on a cut
     /// in the middle of a multibyte space (#272).
@@ -2570,5 +2680,140 @@ mod tests {
         assert_eq!(kept["files"][0], "token=[secret: a GitHub token]");
         assert_eq!(kept["title"], format!("{}…", "z".repeat(ARG_CHARS)));
         assert_eq!(kept["id"], 7);
+    }
+
+    /// #644 (review of 0b253b4): server B comes to session `ses_a`, which
+    /// server A opened under the id of a call's `_meta`, by the environment
+    /// (`NOMD_SESSION_ID`), by the `_meta` of its call, and by the record of
+    /// the PreToolUse hook (or the guess); A, the last of its owners, ends
+    /// it between B's read finding it open and B noting itself (the test's
+    /// hook, there: as A's end does it, under the owners' lock, finding no
+    /// other owner, its claim released). B reads the session again under
+    /// the lock, finds it ended and reopens it, its owner (#647): its claim
+    /// goes into the open session, and B's end ends it, the claim released.
+    /// With 0b253b4, B took the session it no longer found open as a
+    /// server's for a hook's, and worked in it ended and unnoted, its claim
+    /// held for a session that was over. A server that comes by the
+    /// environment after the end finds it over, as after a `/clear`: it
+    /// goes to the guess, and does not reopen it; by the record, it reopens
+    /// it, its owner.
+    #[test]
+    fn a_server_reopens_the_session_its_last_owner_ends_as_it_comes_in() {
+        for by in ["env", "meta", "record"] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("state.db");
+            let mut a = Store::open(&db, Actor::default()).unwrap();
+            let first = a.create_item(NewItem::new(Kind::Task, "A's")).unwrap();
+            let second = a.create_item(NewItem::new(Kind::Task, "B's")).unwrap();
+            let id = a
+                .open_session(Some("ses_a"), Harness::OpenCode.mcp_opener())
+                .unwrap();
+            let holder = nomd_core::session_holder(id);
+            a.claim(first, &holder).unwrap();
+            let path = db.clone();
+            on("seen", move || {
+                let owners = Owners::of(&path).unwrap();
+                let held = owners.lock().unwrap();
+                assert!(!owners.give_up(&held, id, None).unwrap());
+                assert!(a.close_session_opened_by(id, None, OpenedBy::Mcp).unwrap());
+            });
+            let way = match by {
+                "env" => Way::Env("ses_a"),
+                "meta" => Way::Meta("ses_a"),
+                _ => Way::Found(id),
+            };
+            let b = server(&db);
+            {
+                let mut state = b.state.lock().unwrap();
+                let entered = state.enter(way, Harness::OpenCode);
+                assert!(
+                    MEANWHILE.with(|m| m.borrow().is_empty()),
+                    "A ended it (by {by})"
+                );
+                assert_eq!(entered, Ok(Some(id)), "by {by}");
+                assert!(
+                    matches!(state.own.get(&id), Some(Own::Shared(_))),
+                    "by {by}"
+                );
+                state.store.claim(second, &holder).unwrap();
+            }
+            assert_eq!(seen(&db, id), (true, Some(OpenedBy::Mcp)), "by {by}");
+            assert_eq!(
+                holders(&db, &[first, second]),
+                [None, Some(holder.clone())],
+                "by {by}"
+            );
+            b.end_own_session();
+            assert_eq!(seen(&db, id), (false, Some(OpenedBy::Mcp)), "by {by}");
+            assert_eq!(holders(&db, &[first, second]), [None, None], "by {by}");
+
+            let late = server(&db);
+            let mut state = late.state.lock().unwrap();
+            assert_eq!(state.enter(Way::Env("ses_a"), Harness::OpenCode), Ok(None));
+            assert!(state.own.is_empty());
+            assert_eq!(seen(&db, id), (false, Some(OpenedBy::Mcp)), "by {by}");
+            assert_eq!(state.enter(Way::Found(id), Harness::OpenCode), Ok(Some(id)));
+            assert!(
+                matches!(state.own.get(&id), Some(Own::Shared(_))),
+                "by {by}"
+            );
+            assert_eq!(seen(&db, id), (true, Some(OpenedBy::Mcp)), "by {by}");
+        }
+    }
+
+    /// #644 (review of 0b253b4): the first call that names a session in
+    /// its `_meta`, which the server opens (none under that id) or reopens
+    /// (ended), is refused when the server cannot note itself among the
+    /// session's owners (here a folder where its file would go), and leaves
+    /// nothing opened nor reopened: the note is made in the transaction that
+    /// opens the session. The next call, once it can, opens it, the server
+    /// its owner. With 0b253b4, the session was opened before the note: the
+    /// call said nothing was done, and left a session open that no server
+    /// would end.
+    #[test]
+    fn a_session_is_not_opened_for_a_server_that_cannot_note_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        let mut s = Store::open(&db, Actor::default()).unwrap();
+        let old = s
+            .open_session(Some("ses_old"), Harness::OpenCode.mcp_opener())
+            .unwrap();
+        s.close_session(old, None).unwrap();
+        let owners = Owners::of(&db).unwrap();
+        // The session `ses_new` would be opened as: the next id.
+        let new = old + 1;
+        let blocked = |id: i64| {
+            owners
+                .dir()
+                .join(id.to_string())
+                .join(std::process::id().to_string())
+        };
+        for id in [old, new] {
+            std::fs::create_dir_all(blocked(id)).unwrap();
+        }
+        let b = server(&db);
+        let mut state = b.state.lock().unwrap();
+        for ext in ["ses_new", "ses_old"] {
+            let refused = state.enter(Way::Meta(ext), Harness::OpenCode).unwrap_err();
+            assert!(
+                refused.contains("could not note this MCP server"),
+                "{refused}"
+            );
+        }
+        assert_eq!(
+            s.see_session(SessionKey::External("ses_new")).unwrap(),
+            None
+        );
+        assert_eq!(seen(&db, old), (false, Some(OpenedBy::Mcp)));
+        assert!(state.own.is_empty());
+
+        for id in [old, new] {
+            std::fs::remove_dir(blocked(id)).unwrap();
+        }
+        for (ext, id) in [("ses_new", new), ("ses_old", old)] {
+            assert_eq!(state.enter(Way::Meta(ext), Harness::OpenCode), Ok(Some(id)));
+            assert_eq!(seen(&db, id), (true, Some(OpenedBy::Mcp)), "{ext}");
+            assert!(matches!(state.own.get(&id), Some(Own::Shared(_))), "{ext}");
+        }
     }
 }

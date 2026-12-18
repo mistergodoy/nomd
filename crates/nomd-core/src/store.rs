@@ -165,6 +165,25 @@ impl OpenedBy {
     }
 }
 
+/// A session as one read finds it ([`Store::see_session`]): whether it is
+/// open and what opened it, read together (#644). Two reads, one for each,
+/// let a session end between them: the MCP server took one its last server
+/// ended meanwhile for a hook's, and worked in it ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSeen {
+    pub id: i64,
+    pub external_id: Option<String>,
+    pub open: bool,
+    pub opened_by: Option<OpenedBy>,
+}
+
+/// Which session [`Store::see_session`] reads.
+#[derive(Debug, Clone, Copy)]
+pub enum SessionKey<'a> {
+    Id(i64),
+    External(&'a str),
+}
+
 /// The session with an external id, as [`Store::open_session`] finds it.
 struct Found {
     id: i64,
@@ -1116,6 +1135,9 @@ impl Store {
                 ClaimTo::To(h) if cur.claimed_by.as_deref() == Some(h.as_str()) => (false, None),
                 ClaimTo::To(h) => (cur.claimed_by.is_some(), Some(h.clone())),
             };
+            if let Some(h) = &take {
+                refuse_ended_holder(w.conn, id, h)?;
+            }
             let claimed_by = match (&take, release) {
                 (Some(h), _) => Some(h.clone()),
                 (None, true) => None,
@@ -1315,7 +1337,8 @@ impl Store {
     /// Atomically reserves a task, bug or debt for `by` (an agent/session
     /// name). A claim is held on started work only, so claiming an open
     /// item moves it to in_progress (refused while it waits on another).
-    /// Claiming again by the same holder is a no-op.
+    /// Claiming again by the same holder is a no-op. Refused for a
+    /// conversation of a session that has ended, as every claim is (#644).
     pub fn claim(&mut self, id: i64, by: &str) -> Result<()> {
         let by = holder_given(by)?;
         self.write(|w| w.claim(id, by))
@@ -3242,6 +3265,45 @@ fn holder_given(by: &str) -> Result<&str> {
     Ok(by)
 }
 
+/// The session whose conversation the claim holder `holder` is
+/// (`session-N`, `session-N/<agent>`: [`conversation_holder`]); `None` for
+/// another holder (`cli`, a name given).
+fn holder_session(holder: &str) -> Option<i64> {
+    holder
+        .strip_prefix("session-")?
+        .split('/')
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// Refuses the claim of item `id` for `holder` when it is a conversation of
+/// a session that has ended (#644): its end released its claims, and none
+/// would release this one, which would keep the item from every later
+/// conversation until `verify --fix`. Read in the transaction that writes
+/// the claim, after the one that ends the session or before it, which then
+/// releases the claim: an MCP server that comes to a session as its last
+/// server ends it never holds an item for it.
+fn refuse_ended_holder(conn: &Connection, id: i64, holder: &str) -> Result<()> {
+    let Some(session) = holder_session(holder) else {
+        return Ok(());
+    };
+    let ended: Option<Option<String>> = conn
+        .query_row(
+            "SELECT ended_at FROM sessions WHERE id = ?1",
+            [session],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match ended {
+        Some(Some(_)) => Err(Error::invalid(format!(
+            "item {id} is not claimed for {holder}: session {session} has ended, and its end \
+             released its claims; none would release this one. Nothing was written"
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// Why [`Store::start_next`] found nothing to start in `view`, the list
 /// read with `tags` (every one with `all_tags`). The refusal names the
 /// filter: an empty list in it is not an empty to-do list.
@@ -3297,6 +3359,7 @@ impl Writer<'_> {
         if before.status == Status::Open && before.claimed_by.is_none() {
             waiting_error(self.conn, id)?;
         }
+        refuse_ended_holder(self.conn, id, by)?;
         let n = self.conn.execute(
             &format!(
                 "UPDATE items SET claimed_by = ?1, claimed_at = {NOW}, updated_at = {NOW},
@@ -3369,6 +3432,7 @@ impl Writer<'_> {
                  reviews it (a reviewer subagent, or another session), or the owner"
             )));
         }
+        refuse_ended_holder(self.conn, id, by)?;
         let n = self.conn.execute(
             &format!(
                 "UPDATE items SET claimed_by = ?1, claimed_at = {NOW}, updated_at = {NOW}
@@ -3970,6 +4034,40 @@ fn handoff_texts<'a>(summary: &'a str, next_step: &'a str) -> Result<(&'a str, &
 }
 
 impl Writer<'_> {
+    /// [`Store::open_session`] in the write's transaction, what it finds
+    /// read again under the write lock; the session is not made the
+    /// actor's.
+    fn open_session(&self, external_id: Option<&str>, opener: Opener<'_>) -> Result<i64> {
+        let Some(ext) = external_id else {
+            return self.insert_session(None, Some(opener));
+        };
+        let Some(found) = Found::read(self.conn, ext)? else {
+            return self.insert_session(Some(ext), Some(opener));
+        };
+        let id = found.id;
+        if !found.taken_by(opener) {
+            return Ok(id);
+        }
+        if let Some(ended) = &found.ended {
+            self.conn
+                .execute("UPDATE sessions SET ended_at = NULL WHERE id = ?1", [id])?;
+            self.event(
+                "session",
+                &id.to_string(),
+                "update",
+                Some("ended_at"),
+                Some(ended),
+                None,
+            )?;
+        }
+        // Bookkeeping of who ends it, as `turn_open`: no event.
+        self.conn.execute(
+            "UPDATE sessions SET harness = ?1, opened_by = ?2 WHERE id = ?3",
+            params![opener.harness, opener.by.as_str(), id],
+        )?;
+        Ok(id)
+    }
+
     /// Inserts a session in the actor's branch and worktree, opened by
     /// `opener` (`None`: a handoff recorded apart), and returns its id. It
     /// is not made the actor's.
@@ -4177,46 +4275,38 @@ impl Store {
     /// this opener's), the case of every hook after the first, needs no
     /// write.
     pub fn open_session(&mut self, external_id: Option<&str>, opener: Opener<'_>) -> Result<i64> {
+        self.open_session_then(external_id, opener, |_| Ok(()))
+            .map(|(id, ())| id)
+    }
+
+    /// [`Store::open_session`], with `then` run on the session in the
+    /// transaction that opens or reopens it, before it commits: what `then`
+    /// refuses leaves nothing opened nor reopened (#644). The MCP server
+    /// notes itself so among the owners of a session it opens: noted after,
+    /// a failure left the session open with no server to end it. On a
+    /// session that goes on as it is, which needs no write, `then` runs with
+    /// no transaction; refused, the session is not made the actor's.
+    pub fn open_session_then<T>(
+        &mut self,
+        external_id: Option<&str>,
+        opener: Opener<'_>,
+        then: impl FnOnce(i64) -> Result<T>,
+    ) -> Result<(i64, T)> {
         let external_id = clean_opt(external_id);
         if let Some(ext) = external_id
             && let Some(found) = Found::read(&self.conn, ext)?
             && !found.taken_by(opener)
         {
+            let out = then(found.id)?;
             self.actor.session_id = Some(found.id);
-            return Ok(found.id);
+            return Ok((found.id, out));
         }
-        let id = self.write(|w| {
-            let Some(ext) = external_id else {
-                return w.insert_session(None, Some(opener));
-            };
-            let Some(found) = Found::read(w.conn, ext)? else {
-                return w.insert_session(Some(ext), Some(opener));
-            };
-            let id = found.id;
-            if !found.taken_by(opener) {
-                return Ok(id);
-            }
-            if let Some(ended) = &found.ended {
-                w.conn
-                    .execute("UPDATE sessions SET ended_at = NULL WHERE id = ?1", [id])?;
-                w.event(
-                    "session",
-                    &id.to_string(),
-                    "update",
-                    Some("ended_at"),
-                    Some(ended),
-                    None,
-                )?;
-            }
-            // Bookkeeping of who ends it, as `turn_open`: no event.
-            w.conn.execute(
-                "UPDATE sessions SET harness = ?1, opened_by = ?2 WHERE id = ?3",
-                params![opener.harness, opener.by.as_str(), id],
-            )?;
-            Ok(id)
+        let (id, out) = self.write(|w| {
+            let id = w.open_session(external_id, opener)?;
+            Ok((id, then(id)?))
         })?;
         self.actor.session_id = Some(id);
-        Ok(id)
+        Ok((id, out))
     }
 
     /// What opened session `id` ([`Opener`]); `None` when nothing did (a
@@ -4366,14 +4456,31 @@ impl Store {
         self.write(|w| w.close_session(id, commit, Some(by)))
     }
 
-    /// Whether session `id` is open and `by` opened it.
-    pub fn is_open_by(&self, id: i64, by: OpenedBy) -> Result<bool> {
-        Ok(self.conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM sessions
-                             WHERE id = ?1 AND ended_at IS NULL AND opened_by = ?2)",
-            params![id, by.as_str()],
-            |r| r.get(0),
-        )?)
+    /// The session `key` names, as one read finds it ([`SessionSeen`]);
+    /// `None` when there is none. Not made the actor's.
+    pub fn see_session(&self, key: SessionKey<'_>) -> Result<Option<SessionSeen>> {
+        let row = |r: &Row<'_>| {
+            Ok(SessionSeen {
+                id: r.get(0)?,
+                external_id: r.get(1)?,
+                open: r.get(2)?,
+                opened_by: r
+                    .get::<_, Option<String>>(3)?
+                    .as_deref()
+                    .and_then(OpenedBy::from_db),
+            })
+        };
+        const SEEN: &str = "SELECT id, external_id, ended_at IS NULL, opened_by FROM sessions";
+        Ok(match key {
+            SessionKey::Id(id) => self
+                .conn
+                .query_row(&format!("{SEEN} WHERE id = ?1"), [id], row),
+            SessionKey::External(ext) => {
+                self.conn
+                    .query_row(&format!("{SEEN} WHERE external_id = ?1"), [ext.trim()], row)
+            }
+        }
+        .optional()?)
     }
 
     /// Whether the actor's session wrote something, or committed, after its

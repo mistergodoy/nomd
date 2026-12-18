@@ -136,10 +136,14 @@ fn stale_work_sessions_and_claims() {
     s.claim(c, "someone").unwrap();
 
     // A session that ended still holding a claim (written before
-    // SessionEnd released claims), and one never ended.
+    // SessionEnd released claims: no claim is taken for an ended one now,
+    // #644), and one never ended.
     let ended = s.start_session(Some("x")).unwrap();
-    s.close_session(ended, None).unwrap();
     s.claim(b, &nomd_core::session_holder(ended)).unwrap();
+    sql(
+        &s,
+        &format!("UPDATE sessions SET ended_at = '2020-01-02T00:00:00Z' WHERE id = {ended}"),
+    );
     let never = s.start_session(Some("y")).unwrap();
     let current = s.start_session(Some("z")).unwrap();
     sql(

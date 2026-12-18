@@ -36,5 +36,6 @@ pub use model::{
 };
 pub use store::{
     Actor, Answered, BRIEF_MAX_CHARS, CallOrigin, Compaction, Interrupt, Kept, OpenedBy, Opener,
-    Store, TodoView, WAIT_MARK, choice_line, conversation_holder, session_holder,
+    SessionKey, SessionSeen, Store, TodoView, WAIT_MARK, choice_line, conversation_holder,
+    session_holder,
 };

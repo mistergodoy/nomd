@@ -18,10 +18,12 @@
 //! the one that opened it died.
 //!
 //! Becoming an owner and giving up, with the end that follows, are done
-//! under the lock of the database's folder of owners (`lock` in it): a
-//! server that gives up and finds no other owner cannot end the session
-//! between another finding it open and noting itself, which then finds it
-//! ended and reopens it. A process id is the name: a live server's is its
+//! under the lock of the database's folder of owners (`lock` in it), and a
+//! server reads the session it comes to under that lock before it notes
+//! itself (review of 0b253b4): one that gives up and finds no other owner
+//! ends the session before that read, which finds it ended and reopens it,
+//! or after the note, and then finds an owner and does not end it; never
+//! in between. A process id is the name: a live server's is its
 //! own, and the file of a dead one with the same id, which no one holds,
 //! is taken over.
 //!

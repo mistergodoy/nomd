@@ -22,18 +22,25 @@
 -- id of the call's `_meta` (`ai.opencode/sessionID`), and a hook given
 -- `--harness opencode` by hand. OpenCode names its sessions `ses_…`, as
 -- Claude Code never does (a UUID): such a session is OpenCode's, its hooks'
--- if one of them ran in it (its log, `calls`, has the hook's entry: #499),
--- its server's otherwise. Not told apart, and left as Claude Code's: one
--- such a nomd opened under ChatGPT's `openai/session` (no id format known,
--- and ChatGPT reaches no local server, #654), and one of Codex, Kimi Code or
--- ZCode whose hooks were given `--harness` by hand (a UUID, as Claude
--- Code's). The next hook of such a session takes it over as its harness's.
+-- if one of the hooks that open a session ran in it (its log, `calls`, has
+-- the entry of a SessionStart or a UserPromptSubmit: #499), its server's
+-- otherwise. Not any hook's entry: the others (Stop, PreCompact,
+-- SubagentStart, SubagentStop, SessionEnd) only go into the session open
+-- under their id, and that nomd's Stop went so into one its server had
+-- opened, without taking it over. Not told apart, and left as Claude
+-- Code's: one such a nomd opened under ChatGPT's `openai/session` (no id
+-- format known, and ChatGPT reaches no local server, #654), and one of
+-- Codex, Kimi Code or ZCode whose hooks were given `--harness` by hand (a
+-- UUID, as Claude Code's). The next hook of such a session takes it over as
+-- its harness's.
 ALTER TABLE sessions ADD COLUMN harness TEXT;
 ALTER TABLE sessions ADD COLUMN opened_by TEXT CHECK (opened_by IN ('hook', 'mcp'));
 UPDATE sessions SET harness = 'claude', opened_by = 'hook' WHERE external_id IS NOT NULL;
 UPDATE sessions
    SET harness = 'opencode',
        opened_by = CASE
-         WHEN EXISTS (SELECT 1 FROM calls c WHERE c.session_id = sessions.id AND c.via = 'hook')
+         WHEN EXISTS (SELECT 1 FROM calls c
+                       WHERE c.session_id = sessions.id AND c.via = 'hook'
+                         AND (c.name = 'UserPromptSubmit' OR c.name LIKE 'SessionStart%'))
          THEN 'hook' ELSE 'mcp' END
  WHERE external_id LIKE 'ses\_%' ESCAPE '\';

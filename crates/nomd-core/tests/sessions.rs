@@ -393,7 +393,7 @@ fn a_session_keeps_who_opened_it_and_the_guess_goes_by_it() {
 /// its claims released. Each says whether it ended it.
 #[test]
 fn a_server_ends_only_a_session_a_server_opened() {
-    use nomd_core::{OpenedBy, Opener};
+    use nomd_core::{OpenedBy, Opener, SessionKey};
     let mut s = store();
     let mcp = Opener {
         harness: "opencode",
@@ -404,6 +404,10 @@ fn a_server_ends_only_a_session_a_server_opened() {
         ..mcp
     };
     let held = |s: &Store, id| s.get_item(id).unwrap().claimed_by;
+    let seen = |s: &Store, id| {
+        let seen = s.see_session(SessionKey::Id(id)).unwrap().unwrap();
+        (seen.open, seen.opened_by)
+    };
     let taken = s.open_session(Some("ses_a"), mcp).unwrap();
     let a = s.create_item(NewItem::new(Kind::Task, "a")).unwrap();
     s.claim(a, &nomd_core::session_holder(taken)).unwrap();
@@ -412,18 +416,105 @@ fn a_server_ends_only_a_session_a_server_opened() {
         !s.close_session_opened_by(taken, None, OpenedBy::Mcp)
             .unwrap()
     );
-    assert!(s.is_open_by(taken, OpenedBy::Hook).unwrap());
+    assert_eq!(seen(&s, taken), (true, Some(OpenedBy::Hook)));
     assert_eq!(held(&s, a), Some(nomd_core::session_holder(taken)));
 
     let own = s.open_session(Some("ses_b"), mcp).unwrap();
     let b = s.create_item(NewItem::new(Kind::Task, "b")).unwrap();
     s.claim(b, &nomd_core::session_holder(own)).unwrap();
-    assert!(s.is_open_by(own, OpenedBy::Mcp).unwrap());
+    assert_eq!(seen(&s, own), (true, Some(OpenedBy::Mcp)));
     assert!(s.close_session_opened_by(own, None, OpenedBy::Mcp).unwrap());
-    assert!(!s.is_open_by(own, OpenedBy::Mcp).unwrap());
+    assert_eq!(seen(&s, own), (false, Some(OpenedBy::Mcp)));
     assert_eq!(held(&s, b), None);
     // Ended already: nothing to end.
     assert!(!s.close_session_opened_by(own, None, OpenedBy::Mcp).unwrap());
+}
+
+/// #644 (review of 0b253b4): no claim is written for a conversation of a
+/// session that has ended, whichever way it would be taken: `claim`,
+/// `start`, `start` to review, `set_status in_progress` (the actor's), a
+/// subagent's. Its end released its claims, and none would release this
+/// one. The session reopened, the claim goes in; another holder (a person,
+/// a name given) is not a session's.
+#[test]
+fn a_claim_for_a_session_that_ended_is_refused() {
+    use nomd_core::Status;
+    let mut s = store();
+    let task = |s: &mut Store, t: &str| s.create_item(NewItem::new(Kind::Task, t)).unwrap();
+    let (a, b, c, d, e) = (
+        task(&mut s, "a"),
+        task(&mut s, "b"),
+        task(&mut s, "c"),
+        task(&mut s, "d"),
+        task(&mut s, "e"),
+    );
+    let reviewed = task(&mut s, "reviewed");
+    s.start_item(Some(reviewed), "cli").unwrap();
+    let kept = nomd_core::Kept::Nothing("nothing to keep in a test".into());
+    s.submit_review(reviewed, Some("written"), Some(&kept))
+        .unwrap();
+    let id = s.start_session(Some("cc-a")).unwrap();
+    let holder = nomd_core::session_holder(id);
+    s.end_session(None).unwrap();
+    let refused = |r: nomd_core::Result<()>| {
+        let e = r.unwrap_err().to_string();
+        assert!(e.contains(&format!("session {id} has ended")), "{e}");
+    };
+    refused(s.claim(a, &holder));
+    refused(s.claim(b, &format!("{holder}/agent-1")));
+    refused(s.start_item(Some(c), &holder).map(drop));
+    refused(s.start_review(Some(reviewed), &holder).map(drop));
+    // The actor's own session, ended: whoever moves work to in progress
+    // takes it.
+    refused(s.set_status(d, Status::InProgress, None).map(drop));
+    for id in [a, b, c, d] {
+        let i = s.get_item(id).unwrap();
+        assert_eq!((i.status, i.claimed_by), (Status::Open, None), "#{id}");
+    }
+    let r = s.get_item(reviewed).unwrap();
+    assert_eq!((r.status, r.claimed_by), (Status::Review, None));
+
+    s.claim(e, "a person").unwrap();
+    s.start_session(Some("cc-a")).unwrap();
+    s.claim(a, &holder).unwrap();
+    assert_eq!(s.get_item(a).unwrap().claimed_by, Some(holder));
+}
+
+/// #644 (review of 0b253b4): what `open_session_then` runs on the session
+/// it opens, in the transaction that opens it, refused, leaves nothing
+/// opened nor reopened: no session made under the id, an ended one still
+/// ended, and the actor's session as it was. The MCP server notes itself so
+/// among the owners: noted after, a failure left a session open that no
+/// server would end.
+#[test]
+fn a_session_whose_opening_is_refused_is_not_opened() {
+    use nomd_core::{OpenedBy, Opener, SessionKey};
+    let mut s = store();
+    let mcp = Opener {
+        harness: "opencode",
+        by: OpenedBy::Mcp,
+    };
+    let no = |_| -> nomd_core::Result<()> { Err(Error::Io(std::io::Error::other("no owner"))) };
+    let e = s.open_session_then(Some("ses_new"), mcp, no).unwrap_err();
+    assert!(e.to_string().contains("no owner"), "{e}");
+    assert_eq!(
+        s.see_session(SessionKey::External("ses_new")).unwrap(),
+        None
+    );
+    assert_eq!(s.actor().session_id, None);
+
+    let ended = s.open_session(Some("ses_old"), mcp).unwrap();
+    s.close_session(ended, None).unwrap();
+    s.set_session(None);
+    s.open_session_then(Some("ses_old"), mcp, no).unwrap_err();
+    assert!(s.get_session(ended).unwrap().unwrap().ended_at.is_some());
+    assert_eq!(s.actor().session_id, None);
+
+    // Let through, it is opened, and given the session's id.
+    let (id, seen) = s.open_session_then(Some("ses_old"), mcp, Ok).unwrap();
+    assert_eq!((id, seen), (ended, ended));
+    assert!(s.get_session(ended).unwrap().unwrap().ended_at.is_none());
+    assert_eq!(s.actor().session_id, Some(ended));
 }
 
 /// Start of a session as the SessionStart hook does it: the handoffs shown
@@ -1301,12 +1392,19 @@ fn the_upkeep_at_a_start_is_not_the_new_sessions_work() {
             [dead],
         )
         .unwrap();
-    // A claim held by a session that already ended.
+    // A claim held by a session that already ended: left by an older nomd,
+    // which ended a session without releasing them (no claim is taken for
+    // an ended one, #644).
     let gone = s.start_session(Some("claude-gone")).unwrap();
-    s.end_session(None).unwrap();
-    s.set_session(None);
     let left = s.create_item(NewItem::new(Kind::Task, "left")).unwrap();
     s.claim(left, &nomd_core::session_holder(gone)).unwrap();
+    s.connection()
+        .execute(
+            "UPDATE sessions SET ended_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id = ?1",
+            [gone],
+        )
+        .unwrap();
+    s.set_session(None);
 
     let new = s.start_session(Some("claude-new")).unwrap();
     s.note_activity(&Activity {

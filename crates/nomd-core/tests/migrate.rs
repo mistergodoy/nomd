@@ -575,8 +575,11 @@ fn a_markdown_file_archived_before_0028_goes_back_into_the_worktree_asking() {
 /// taken as theirs, and the guess of a process that does not know its
 /// session still finds them. A handoff recorded apart, with no id, was
 /// opened by neither. OpenCode's (`ses_…`), which a nomd built during
-/// #644 opened, are OpenCode's: its server's, or its hooks' when one ran
-/// in it (the session's log has its entry); Claude Code's server does
+/// #644 opened, are OpenCode's: its server's, or its hooks' when one of
+/// the hooks that open a session ran in it (the session's log has the
+/// entry of a SessionStart or a UserPromptSubmit); not when only a hook
+/// that goes into an open session did (review of 0b253b4: that nomd's
+/// Stop went into one its server had opened). Claude Code's server does
 /// not guess them.
 #[test]
 fn a_session_with_an_id_before_0030_was_opened_by_claude_codes_hooks() {
@@ -586,10 +589,16 @@ fn a_session_with_an_id_before_0030_was_opened_by_claude_codes_hooks() {
     conn.execute_batch(
         "INSERT INTO sessions(id, external_id, ended_at)
          VALUES (1, 'cc-old', NULL), (2, NULL, '2026-12-01T00:00:00Z'),
-                (3, 'ses_server', NULL), (4, 'ses_plugin', NULL);
+                (3, 'ses_server', NULL), (4, 'ses_plugin', NULL),
+                (5, 'ses_stopped', NULL), (6, 'ses_started', NULL);
          INSERT INTO calls(session_id, via, name, seen_event, seen_injection, at)
          VALUES (3, 'mcp', 'claim', 0, 0, '2026-12-18T00:00:00Z'),
-                (4, 'hook', 'UserPromptSubmit', 0, 0, '2026-12-18T00:00:00Z');",
+                (4, 'hook', 'UserPromptSubmit', 0, 0, '2026-12-18T00:00:00Z'),
+                (5, 'mcp', 'claim', 0, 0, '2026-12-18T00:00:00Z'),
+                (5, 'hook', 'Stop', 0, 0, '2026-12-18T00:00:00Z'),
+                (5, 'hook', 'PreCompact', 0, 0, '2026-12-18T00:00:00Z'),
+                (5, 'hook', 'SessionEnd', 0, 0, '2026-12-18T00:00:00Z'),
+                (6, 'hook', 'SessionStart startup', 0, 0, '2026-12-18T00:00:00Z');",
     )
     .unwrap();
     drop(conn);
@@ -613,9 +622,11 @@ fn a_session_with_an_id_before_0030_was_opened_by_claude_codes_hooks() {
             (2, None, None),
             (3, Some("opencode".into()), Some("mcp".into())),
             (4, Some("opencode".into()), Some("hook".into())),
+            (5, Some("opencode".into()), Some("mcp".into())),
+            (6, Some("opencode".into()), Some("hook".into())),
         ]
     );
     assert_eq!(s.opened_by(1).unwrap(), Some(OpenedBy::Hook));
     assert_eq!(s.ensure_session().unwrap(), 1);
-    assert_eq!(s.newest_open_session(Some("opencode")).unwrap(), Some(4));
+    assert_eq!(s.newest_open_session(Some("opencode")).unwrap(), Some(6));
 }
