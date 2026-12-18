@@ -36,6 +36,44 @@ fn external_id_resumes_the_same_session() {
     assert_ne!(a, c);
 }
 
+/// #455: whether a database on the way up knows a session
+/// (`db::knows_session`). `false` only as its answer: no such session, or
+/// no schema (a file nomd never opened: version 0, no `sessions` table).
+/// One whose version was zeroed with its tables there is asked all the
+/// same: the version alone would pass over the session's database. One
+/// that is no database is an error.
+#[test]
+fn a_database_says_whether_it_knows_a_session() {
+    use nomd_core::db;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("state.db");
+    let mut s = Store::open(&path, Actor::default()).unwrap();
+    s.start_session(Some("claude-abc")).unwrap();
+    drop(s);
+    assert!(db::knows_session(&path, " claude-abc\n").unwrap());
+    assert!(!db::knows_session(&path, "claude-xyz").unwrap());
+
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .pragma_update(None, "user_version", 0)
+        .unwrap();
+    assert!(db::knows_session(&path, "claude-abc").unwrap(), "zeroed");
+    assert!(!db::knows_session(&path, "claude-xyz").unwrap());
+
+    let empty = tmp.path().join("empty.db");
+    std::fs::write(&empty, b"").unwrap();
+    assert!(!db::knows_session(&empty, "claude-abc").unwrap());
+    let other = tmp.path().join("other.db");
+    rusqlite::Connection::open(&other)
+        .unwrap()
+        .execute_batch("CREATE TABLE t (x)")
+        .unwrap();
+    assert!(!db::knows_session(&other, "claude-abc").unwrap());
+    let junk = tmp.path().join("junk.db");
+    std::fs::write(&junk, vec![b'x'; 4096]).unwrap();
+    assert!(db::knows_session(&junk, "claude-abc").is_err());
+}
+
 /// #449: a compaction opens its session's new context window once,
 /// whoever takes it and however many times: its token is recorded with
 /// the window. One of a session the database does not know opens nothing

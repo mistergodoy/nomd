@@ -421,14 +421,13 @@ fn hold_whole(db: &Path) -> rusqlite::Connection {
     lock
 }
 
-/// `out` is a failure whose message names the database at `db`: the one
+/// `out` is a failure with exit code `code` (1; 2 for the message's hook,
+/// which blocks it) whose message names the database at `db`: the one
 /// that could not be read.
-fn fails_naming(out: &Output, db: &Path) {
+fn fails_naming(out: &Output, db: &Path, code: i32) {
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        !out.status.success() && err.contains(&db.display().to_string()),
-        "{err}"
-    );
+    assert_eq!(out.status.code(), Some(code), "{err}");
+    assert!(err.contains(&db.display().to_string()), "{err}");
     assert!(!err.contains("nomd init"), "{err}");
 }
 
@@ -1810,7 +1809,7 @@ fn a_compaction_is_marked_in_every_database_before_any_is_read() {
     let lock = hold_whole(&db);
     let out = hook_run(&lib, "session-start", "cc-a", compact.clone());
     drop(lock);
-    fails_naming(&out, &db);
+    fails_naming(&out, &db, 1);
     assert_eq!((epoch(), marks()), (0, 1));
     hook(&lib, "prompt", "cc-a");
     assert_eq!((epoch(), marks()), (1, 0));
@@ -1831,7 +1830,7 @@ fn a_compaction_is_marked_in_every_database_before_any_is_read() {
     };
     let lock = hold_whole(&db);
     let out = hook_run(&lib, "session-start", "cc-a", compact);
-    fails_naming(&out, &db);
+    fails_naming(&out, &db, 1);
     assert!(!knows("cc-a"));
     // A new session, and its next message: the nested one's, the
     // project's never read.
@@ -2003,19 +2002,92 @@ fn the_agents_nomd_inside_a_nested_repository_finds_its_sessions_database() {
     let fresh = d.join("vendor").join("fresh");
     nested_repo(&fresh);
     let lock = hold_whole(&db);
-    fails_naming(&run_as(&clone, &["add", "while held"], Some("cc-a")), &db);
+    fails_naming(
+        &run_as(&clone, &["add", "while held"], Some("cc-a")),
+        &db,
+        1,
+    );
     drop(lock);
     std::fs::rename(&db, db.with_extension("saved")).unwrap();
     std::fs::write(&db, vec![b'x'; 4096]).unwrap();
     for dir in [&clone, &sub, &fresh] {
-        fails_naming(&run_as(dir, &["add", "unreadable"], Some("cc-a")), &db);
+        fails_naming(&run_as(dir, &["add", "unreadable"], Some("cc-a")), &db, 1);
     }
+    // Its hooks too: the message is blocked, the call to a tool is not.
+    let message = serde_json::json!({"prompt": "go on"});
+    fails_naming(&hook_run(&clone, "prompt", "cc-a", message), &db, 2);
+    let call = serde_json::json!({"tool_name": "mcp__nomd__show", "tool_use_id": "tu-9"});
+    fails_naming(&hook_run(&clone, "pre-tool-use", "cc-a", call), &db, 1);
     for dir in [&clone, &sub] {
         let titles = titles(dir);
         assert!(!titles.contains("while held") && !titles.contains("unreadable"));
     }
     asks_init(run(&fresh, &["ls"]));
     ok_as(&clone, &["ls"], Some("cc-in-clone"));
+}
+
+/// #455: the folder of the project's database cannot be read, so nothing
+/// can tell whether the database is there: it may be the session's. The
+/// nomd the agent runs inside a repository nested in the project fails,
+/// naming it, instead of asking for `nomd init` (no database in the nested
+/// one) or writing in the nested one's own; so do the hooks (the message
+/// blocked with 2, the call to a tool not, 1). A person there, and a
+/// session that started inside, which the nested one's database knows,
+/// never get that far. Readable again, the session is back in the
+/// project's database. Unix only, and not as root, whom no permission
+/// stops.
+#[cfg(unix)]
+#[test]
+fn a_folder_on_the_way_that_cannot_be_read_stops_the_search() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = repo();
+    let d = tmp.path();
+    let lib = d.join("vendor").join("lib");
+    std::fs::create_dir_all(&lib).unwrap();
+    std::fs::write(d.join(".git").join("info").join("exclude"), "vendor/\n").unwrap();
+    git(&lib, &["init", "-q", "-b", "trunk"]);
+    hook(d, "session-start", "cc-a");
+    hook(d, "prompt", "cc-a");
+    let folder = d.join(".git").join("nomd");
+    let db = folder.join("state.db");
+    let mode = |m| std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o000);
+    if std::fs::metadata(&db).is_ok() {
+        mode(0o755);
+        return;
+    }
+    let asks_init = |out: Output| {
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(!out.status.success() && err.contains("nomd init"), "{err}");
+    };
+    let message = serde_json::json!({"prompt": "go on"});
+    let call = serde_json::json!({"tool_name": "mcp__nomd__show", "tool_use_id": "tu-1"});
+    let all_fail = || {
+        fails_naming(&run_as(&lib, &["add", "hidden"], Some("cc-a")), &db, 1);
+        fails_naming(&hook_run(&lib, "prompt", "cc-a", message.clone()), &db, 2);
+        fails_naming(
+            &hook_run(&lib, "pre-tool-use", "cc-a", call.clone()),
+            &db,
+            1,
+        );
+    };
+
+    // No database in the nested repository.
+    all_fail();
+    asks_init(run(&lib, &["ls"]));
+
+    // One of its own.
+    ok(&lib, &["init"]);
+    all_fail();
+    assert!(!ok(&lib, &["ls"]).contains("hidden"));
+    let startup = serde_json::json!({"source": "startup"});
+    hook_with(&lib, "session-start", "cc-in", startup);
+    ok_as(&lib, &["add", "Started inside"], Some("cc-in"));
+    assert!(ok(&lib, &["ls"]).contains("Started inside"));
+
+    mode(0o755);
+    ok_as(&lib, &["add", "Back in the project"], Some("cc-a"));
+    assert!(ok(d, &["ls"]).contains("Back in the project"));
 }
 
 /// #290: a repository never initialized, below a folder with a database

@@ -75,7 +75,8 @@ the selection is mechanical only.
   database, or is asked for `nomd init`. A database on the way up that
   cannot be read, or stays busy, may be the session's: the hook or the
   command fails and names it, instead of working in the nested one or
-  asking for `nomd init`.
+  asking for `nomd init`. So does a folder on the way up that cannot be
+  read, where nomd cannot tell whether a database is there.
 - **One write path.** The agent never runs SQL. The MCP tools and the CLI call
   the same core operations; each is one `BEGIN IMMEDIATE` transaction that
   validates, writes and appends an event (who, which session, which branch).

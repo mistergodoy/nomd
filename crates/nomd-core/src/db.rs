@@ -156,10 +156,12 @@ pub fn pending_migration(path: &Path) -> Result<Option<i64>> {
 /// `external_id`, read without opening it for writing (no migration):
 /// which of the databases on the way up a hook's session belongs to
 /// (#261). `false` only as the database's answer: it has no such session,
-/// or no schema yet (version 0, a file nomd never opened). One that cannot
-/// be opened or read, busy past the timeout included, is an error (#455):
-/// it may have the session, and whoever asks must not take another
-/// database for the session's.
+/// or no schema yet (a file nomd never opened: version 0 and no `sessions`
+/// table). One that cannot be opened or read, busy past the timeout
+/// included, is an error (#455): it may have the session, and whoever asks
+/// must not take another database for the session's. One whose version is
+/// 0 with the table there (zeroed by hand, or by a tool) is asked like any
+/// other: the version alone does not say the session is not there.
 pub fn knows_session(path: &Path, external_id: &str) -> Result<bool> {
     use rusqlite::OpenFlags;
     let conn = Connection::open_with_flags(
@@ -167,12 +169,21 @@ pub fn knows_session(path: &Path, external_id: &str) -> Result<bool> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     conn.busy_timeout(Duration::from_secs(5))?;
-    if user_version(&conn)? == 0 {
+    if user_version(&conn)? == 0 && !has_table(&conn, "sessions")? {
         return Ok(false);
     }
     Ok(conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM sessions WHERE external_id = ?1)",
         [external_id.trim()],
+        |r| r.get(0),
+    )?)
+}
+
+/// Whether the database of `conn` has a table named `name`.
+fn has_table(conn: &Connection, name: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [name],
         |r| r.get(0),
     )?)
 }

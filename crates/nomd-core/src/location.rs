@@ -18,8 +18,10 @@
 //! nomd its agent runs, which has the session in `CLAUDE_CODE_SESSION_ID`
 //! (#455). A database on the way that cannot be read, which may be the
 //! session's, stops the search with an error instead of passing it on to
-//! another (`db::knows_session`).
+//! another (`db::knows_session`); so does a folder on the way that cannot
+//! be read, where nomd cannot tell whether there is one (`unreadable`).
 
+use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use crate::git;
@@ -48,16 +50,19 @@ pub fn default_path(cwd: &Path) -> PathBuf {
 /// (a project copied into it, a folder initialized before it went in) is
 /// the database only when the repository has none in git, as in [`find`]
 /// (#299). `None` when that does not lead to a database: the caller falls
-/// back to [`find`].
-pub fn find_without_git(cwd: &Path) -> Option<PathBuf> {
+/// back to [`find`]. A folder on the way that cannot be read is an error
+/// (`unreadable`).
+pub fn find_without_git(cwd: &Path) -> io::Result<Option<PathBuf>> {
     let mut nearest = None;
     for dir in cwd.ancestors() {
-        if let Some(common) = common_dir_in(dir) {
+        if let Some(common) = common_dir_in(dir)? {
             return repository_database(dir, common.as_deref(), nearest);
         }
-        nearest = nearest.or_else(|| local_in(dir));
+        if nearest.is_none() {
+            nearest = local_in(dir)?;
+        }
     }
-    nearest
+    Ok(nearest)
 }
 
 /// Every database on the way up from `cwd`, nearest first, each with the
@@ -69,43 +74,68 @@ pub fn find_without_git(cwd: &Path) -> Option<PathBuf> {
 /// above that one (#261), and so does the nomd its agent runs (#455).
 /// The same database may come more than once, from a worktree and from
 /// the main one: whoever asks each one about the session asks it once.
-pub fn all_without_git(cwd: &Path) -> Vec<(PathBuf, PathBuf)> {
+/// A folder that cannot be read comes in its place as an error
+/// (`unreadable`), and the search goes on above it: it matters only to
+/// whoever gets that far without finding the session's database.
+pub fn all_without_git(cwd: &Path) -> Vec<io::Result<(PathBuf, PathBuf)>> {
     cwd.ancestors()
-        .filter_map(|dir| database_in(dir).flatten().map(|p| (p, dir.to_owned())))
+        .filter_map(|dir| match database_in(dir) {
+            Ok(found) => found.flatten().map(|p| Ok((p, dir.to_owned()))),
+            Err(e) => Some(Err(e)),
+        })
         .collect()
 }
 
 /// What folder `dir` says about the database: `None` when it has no
 /// `.git` entry and no `.nomd` database; `Some(None)` when it is the root
-/// of a repository without a database (or with a `.git` file that cannot
-/// be read). At the root of a worktree whose repository has none in git,
-/// the `.nomd` made before `git init` (at that root or at the main
+/// of a repository without a database (or with a `.git` file that names
+/// no git dir). At the root of a worktree whose repository has none in
+/// git, the `.nomd` made before `git init` (at that root or at the main
 /// worktree's) is its database, as in [`find`] (#194).
-fn database_in(dir: &Path) -> Option<Option<PathBuf>> {
-    match common_dir_in(dir) {
-        Some(common) => Some(repository_database(dir, common.as_deref(), None)),
-        None => local_in(dir).map(Some),
-    }
+fn database_in(dir: &Path) -> io::Result<Option<Option<PathBuf>>> {
+    Ok(match common_dir_in(dir)? {
+        Some(common) => Some(repository_database(dir, common.as_deref(), None)?),
+        None => local_in(dir)?.map(Some),
+    })
 }
 
 /// The git common dir of the repository whose worktree root is `dir`,
 /// read from its `.git` entry: `None` when `dir` has none; `Some(None)`
-/// when its `.git` file cannot be read.
-fn common_dir_in(dir: &Path) -> Option<Option<PathBuf>> {
+/// when its `.git` file names no git dir (it is no `gitdir:` line).
+fn common_dir_in(dir: &Path) -> io::Result<Option<Option<PathBuf>>> {
     let dot_git = dir.join(".git");
-    if dot_git.is_dir() {
-        return Some(Some(dot_git));
+    let meta = match std::fs::metadata(&dot_git) {
+        Ok(meta) => meta,
+        Err(e) if absent(&e) => return Ok(None),
+        Err(e) => return Err(unreadable(&dot_git, e)),
+    };
+    if meta.is_dir() {
+        return Ok(Some(Some(dot_git)));
     }
-    if !dot_git.is_file() {
-        return None;
+    if !meta.is_file() {
+        return Ok(None);
     }
-    Some(std::fs::read_to_string(&dot_git).ok().and_then(|text| {
-        let git_dir = dir.join(text.trim().strip_prefix("gitdir:")?.trim());
-        Some(match std::fs::read_to_string(git_dir.join("commondir")) {
-            Ok(c) => lexical(&git_dir.join(c.trim())),
-            Err(_) => git_dir,
-        })
-    }))
+    let text = match std::fs::read_to_string(&dot_git) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => return Ok(Some(None)),
+        Err(e) if absent(&e) => return Ok(None),
+        Err(e) => return Err(unreadable(&dot_git, e)),
+    };
+    let Some(git_dir) = text
+        .trim()
+        .strip_prefix("gitdir:")
+        .map(|g| dir.join(g.trim()))
+    else {
+        return Ok(Some(None));
+    };
+    // A worktree's git dir says where the common one is; a submodule's,
+    // or a main worktree's, is it.
+    let commondir = git_dir.join("commondir");
+    Ok(Some(Some(match std::fs::read_to_string(&commondir) {
+        Ok(c) => lexical(&git_dir.join(c.trim())),
+        Err(e) if absent(&e) || e.kind() == io::ErrorKind::InvalidData => git_dir,
+        Err(e) => return Err(unreadable(&commondir, e)),
+    })))
 }
 
 /// The database of the repository whose worktree root is `root` and whose
@@ -113,17 +143,28 @@ fn common_dir_in(dir: &Path) -> Option<Option<PathBuf>> {
 /// without it, `below` (the nearest `.nomd` on the way up from the
 /// command's folder to `root`, #299), the one at `root`, then the one at
 /// the root of the main worktree, which every worktree shares (#194).
+/// Where one of them cannot be told, an error ([`unreadable`]): the ones
+/// after it are not looked at.
 fn repository_database(
     root: &Path,
     common: Option<&Path>,
     below: Option<PathBuf>,
-) -> Option<PathBuf> {
+) -> io::Result<Option<PathBuf>> {
+    if let Some(c) = common {
+        let p = c.join(GIT_SUBDIR).join(FILE_NAME);
+        if is_file(&p)? {
+            return Ok(Some(p));
+        }
+    }
+    if below.is_some() {
+        return Ok(below);
+    }
+    if let Some(p) = local_in(root)? {
+        return Ok(Some(p));
+    }
     common
-        .map(|c| c.join(GIT_SUBDIR).join(FILE_NAME))
-        .filter(|p| p.is_file())
-        .or(below)
-        .or_else(|| local_in(root))
-        .or_else(|| common.and_then(main_worktree_root).and_then(local_in))
+        .and_then(main_worktree_root)
+        .map_or(Ok(None), local_in)
 }
 
 /// The root of the main worktree, from the git common dir: the folder
@@ -154,10 +195,49 @@ pub(crate) fn lexical(path: &Path) -> PathBuf {
     out
 }
 
-/// `dir`'s `.nomd/state.db`, if it is there.
-fn local_in(dir: &Path) -> Option<PathBuf> {
+/// `dir`'s `.nomd/state.db`, if it is there ([`is_file`]).
+fn local_in(dir: &Path) -> io::Result<Option<PathBuf>> {
     let p = dir.join(LOCAL_DIR).join(FILE_NAME);
-    p.is_file().then_some(p)
+    Ok(is_file(&p)?.then_some(p))
+}
+
+/// Whether `path` is a file: `false` when it is not there, or a folder on
+/// the way to it is not ([`absent`]). Not [`Path::is_file`], which says
+/// `false` also when the system cannot tell (a folder on the way that
+/// cannot be read): a database there would be passed over for another,
+/// or for none (#455). That is an error ([`unreadable`]).
+fn is_file(path: &Path) -> io::Result<bool> {
+    match std::fs::metadata(path) {
+        Ok(meta) => Ok(meta.is_file()),
+        Err(e) if absent(&e) => Ok(false),
+        Err(e) => Err(unreadable(path, e)),
+    }
+}
+
+/// Whether `e`, from reading a path, says it is not there: neither it, nor
+/// a folder on the way to it (or what is on the way is no folder).
+fn absent(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
+
+/// The error of `path`, which could not be read while looking for the
+/// database (#455): the database may be there or behind it, the one to
+/// work in (the session's, or the one every command in the folder finds),
+/// so whoever looks for one must not take another for it, or say there is
+/// none. It names the path and says what to do.
+fn unreadable(path: &Path, e: io::Error) -> io::Error {
+    io::Error::new(
+        e.kind(),
+        format!(
+            "could not read {} ({e}) to find the nomd database: it may be there, so \
+             nomd does not take another one for it; make it, and the folders on the \
+             way to it, readable",
+            path.display()
+        ),
+    )
 }
 
 /// Existing database for a command run in `cwd`, if any. Outside git:
@@ -168,21 +248,33 @@ fn local_in(dir: &Path) -> Option<PathBuf> {
 /// worktree, which every worktree shares (#12). Never one above the
 /// repository (#290): a repository with no database of its own, below a
 /// folder that has one (the home, a folder of projects), would write in
-/// that folder's memory and get its context; it asks for `nomd init`.
-pub fn find(cwd: &Path) -> Option<PathBuf> {
+/// that folder's memory and get its context; it asks for `nomd init`. A
+/// folder on the way that cannot be read is an error (`unreadable`).
+pub fn find(cwd: &Path) -> io::Result<Option<PathBuf>> {
     let Some(g) = git::info(cwd) else {
-        return cwd.ancestors().find_map(local_in);
+        return nearest_local(cwd.ancestors());
     };
     let p = g.common_dir.join(GIT_SUBDIR).join(FILE_NAME);
-    if p.is_file() {
-        return Some(p);
+    if is_file(&p)? {
+        return Ok(Some(p));
     }
     // Canonical: on Windows `cwd` may come with a short 8.3 name (RUNNER~1
     // on GitHub's runners) and git's toplevel with the long one (#210).
     let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
     let top = canonical(&g.toplevel);
-    cwd.ancestors()
-        .take_while(|d| canonical(d).starts_with(&top))
-        .find_map(local_in)
-        .or_else(|| main_worktree_root(&g.common_dir).and_then(local_in))
+    let in_worktree = cwd
+        .ancestors()
+        .take_while(|d| canonical(d).starts_with(&top));
+    if let Some(p) = nearest_local(in_worktree)? {
+        return Ok(Some(p));
+    }
+    main_worktree_root(&g.common_dir).map_or(Ok(None), local_in)
+}
+
+/// The `.nomd` database of the first of `dirs` that has one ([`local_in`]),
+/// or the error of the first that cannot be read before it.
+fn nearest_local<'a>(dirs: impl IntoIterator<Item = &'a Path>) -> io::Result<Option<PathBuf>> {
+    dirs.into_iter()
+        .find_map(|d| local_in(d).transpose())
+        .transpose()
 }

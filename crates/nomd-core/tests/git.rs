@@ -828,8 +828,10 @@ fn finding_without_git_gives_what_find_gives() {
     }
     let canonical = |p: &Path| std::fs::canonicalize(p).unwrap();
     let both = |cwd: &Path| {
-        let found = location::find(cwd).map(|p| canonical(&p));
-        let without = location::find_without_git(cwd).map(|p| canonical(&p));
+        let found = location::find(cwd).unwrap().map(|p| canonical(&p));
+        let without = location::find_without_git(cwd)
+            .unwrap()
+            .map(|p| canonical(&p));
         assert_eq!(without, found, "from {cwd:?}");
         found
     };

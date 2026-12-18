@@ -95,7 +95,8 @@
 //! A database on the way that cannot be read, or stays busy past its
 //! timeout, may be the session's: the hook (the message's blocks) and
 //! the command fail, naming it, instead of working in another one or
-//! saying there is none.
+//! saying there is none. So does a folder on the way that cannot be read,
+//! where nothing can tell whether the session's database is there.
 //!
 //! Context goes out as `hookSpecificOutput.additionalContext`, which
 //! Claude Code passes on whole up to 10,000 characters: the start, the
@@ -1086,8 +1087,11 @@ pub(crate) struct Place {
 /// session: it fails the search, naming it, instead of letting the
 /// session work in another (the nested repository's, which would get its
 /// writes and its compactions) or be told there is no database (#455).
-/// The first such failure ends it, so the search waits at most one
-/// timeout.
+/// So does a folder on the way that cannot be read, where the search
+/// cannot tell whether there is a database (`location`'s errors), when
+/// the search gets to it: one above the session's database does not
+/// matter. The first such failure ends it, so the search waits at most
+/// one timeout.
 pub(crate) fn locate(
     cwd: &Path,
     db: Option<PathBuf>,
@@ -1106,17 +1110,24 @@ pub(crate) fn locate(
         return Ok(here(p, true));
     }
     let nearest = if git {
-        location::find(cwd)
+        location::find(cwd)?
     } else {
-        location::find_without_git(cwd)
+        location::find_without_git(cwd)?
     };
     if let Some(session) = session {
-        let mut above: Vec<(PathBuf, PathBuf)> = Vec::new();
-        for (p, dir) in location::all_without_git(cwd) {
-            let mut seen = nearest.iter().chain(above.iter().map(|(q, _)| q));
-            if !seen.any(|q| same_file(q, &p)) {
-                above.push((p, dir));
+        // In the order they are asked; a folder that cannot be read, in
+        // its place.
+        let mut above: Vec<std::io::Result<(PathBuf, PathBuf)>> = Vec::new();
+        for found in location::all_without_git(cwd) {
+            if let Ok((p, _)) = &found {
+                let mut seen = nearest
+                    .iter()
+                    .chain(above.iter().filter_map(|f| f.as_ref().ok().map(|(q, _)| q)));
+                if seen.any(|q| same_file(q, p)) {
+                    continue;
+                }
             }
+            above.push(found);
         }
         let knows = |p: &Path| {
             db::knows_session(p, session)
@@ -1128,7 +1139,8 @@ pub(crate) fn locate(
             {
                 return Ok(here(p.clone(), false));
             }
-            for (db, dir) in above {
+            for found in above {
+                let (db, dir) = found?;
                 if knows(&db)? {
                     return Ok(Place {
                         db,
@@ -1139,7 +1151,11 @@ pub(crate) fn locate(
             }
         }
     }
-    match nearest.or_else(|| if git { None } else { location::find(cwd) }) {
+    let nearest = match nearest {
+        None if !git => location::find(cwd)?,
+        nearest => nearest,
+    };
+    match nearest {
         Some(p) => Ok(here(p, false)),
         None => Err(NoDatabase(cwd.to_owned()).into()),
     }
@@ -1167,7 +1183,9 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// stopped while it waits. A database that does not know the session
 /// has nothing to reopen, and its mark goes with the next start on it
 /// ([`take_compactions`]); one that does, the session's or another that
-/// gave the conversation something too, opens its window.
+/// gave the conversation something too, opens its window. A folder on
+/// the way that cannot be read leaves out only what it hides: [`locate`]
+/// fails on it if it matters.
 fn candidates(cwd: &Path, db: Option<&Path>) -> Vec<PathBuf> {
     if let Some(p) = db {
         return if p.is_file() {
@@ -1178,8 +1196,14 @@ fn candidates(cwd: &Path, db: Option<&Path>) -> Vec<PathBuf> {
     }
     let mut all: Vec<PathBuf> = Vec::new();
     let found = location::find_without_git(cwd)
+        .ok()
+        .flatten()
         .into_iter()
-        .chain(location::all_without_git(cwd).into_iter().map(|(p, _)| p));
+        .chain(
+            location::all_without_git(cwd)
+                .into_iter()
+                .filter_map(|f| f.ok().map(|(p, _)| p)),
+        );
     for p in found {
         if !all.contains(&p) {
             all.push(p);

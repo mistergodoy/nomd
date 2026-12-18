@@ -1356,7 +1356,9 @@ fn run(cli: Cli, name: &str) -> Result<()> {
     // that one's database, or none (#455). Git is read in `dir`, the
     // worktree that database was found from. A database on the way that
     // cannot be read fails the command, naming it: it may be the
-    // session's. Anyone else: the nearest database (#196).
+    // session's; so does a folder on the way that cannot be read, where it
+    // may be. Anyone else: the nearest database (#196), or the error of
+    // the folder that hides it.
     let hook::Place {
         db: path,
         dir,
@@ -2327,7 +2329,7 @@ fn refuse_second_database(cwd: &Path, path: &Path) -> Result<()> {
     if path.is_file() {
         return Ok(());
     }
-    let Some(found) = location::find(cwd) else {
+    let Some(found) = location::find(cwd)? else {
         return Ok(());
     };
     let folder = |p: &Path| {
