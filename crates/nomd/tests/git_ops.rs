@@ -1731,6 +1731,80 @@ fn a_session_inside_a_nested_repository_keeps_its_database() {
     );
 }
 
+/// #449: the start after a compaction marks it in every database it may
+/// work in before it opens any. Here a session of the project that went
+/// into a repository nested in it (a clone in vendor/) is compacted while
+/// another process holds the project's database whole, past the busy
+/// timeout, so that its start cannot even ask it whether it knows the
+/// session: it finds no database, or the nested one's own, and works
+/// there. The project's database has the mark all the same, and the
+/// session's next hook there opens its window, once.
+#[test]
+fn a_compaction_is_marked_in_every_database_before_any_is_read() {
+    let tmp = repo();
+    let d = tmp.path();
+    let lib = d.join("vendor").join("lib");
+    std::fs::create_dir_all(&lib).unwrap();
+    std::fs::write(d.join(".git").join("info").join("exclude"), "vendor/\n").unwrap();
+    git(&lib, &["init", "-q", "-b", "main"]);
+    let db = d.join(".git").join("nomd").join("state.db");
+    let epoch = || -> i64 {
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .query_row(
+                "SELECT context_epoch FROM sessions WHERE external_id = 'cc-a'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    let marks = || -> usize {
+        let dir = db.parent().unwrap().join("compactions").join("state.db");
+        std::fs::read_dir(dir).map_or(0, Iterator::count)
+    };
+    // The project's database held whole: no other connection reads it.
+    let held = || {
+        let lock = rusqlite::Connection::open(&db).unwrap();
+        lock.execute_batch(
+            "PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; \
+             UPDATE sessions SET ended_at = ended_at;",
+        )
+        .unwrap();
+        let reader =
+            rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        reader.busy_timeout(std::time::Duration::ZERO).unwrap();
+        assert!(
+            reader
+                .query_row("SELECT count(*) FROM sessions", [], |r| r.get::<_, i64>(0))
+                .is_err(),
+            "held whole"
+        );
+        lock
+    };
+    let compact = serde_json::json!({"source": "compact"});
+    hook(d, "session-start", "cc-a");
+
+    // vendor/lib has no database: the start finds none.
+    let lock = held();
+    let out = hook_with(&lib, "session-start", "cc-a", compact.clone());
+    drop(lock);
+    assert!(out.contains("no nomd database yet"), "{out}");
+    assert_eq!((epoch(), marks()), (0, 1));
+    hook(&lib, "prompt", "cc-a");
+    assert_eq!((epoch(), marks()), (1, 0));
+
+    // With a database of its own, the start works in that one.
+    ok(&lib, &["init"]);
+    let lock = held();
+    let out = hook_with(&lib, "session-start", "cc-a", compact);
+    drop(lock);
+    assert!(!out.contains("no nomd database yet"), "{out}");
+    assert_eq!((epoch(), marks()), (1, 1), "the project's waits");
+    hook(d, "prompt", "cc-a");
+    assert_eq!((epoch(), marks()), (2, 0));
+}
+
 /// #455: the nomd the agent of a session runs (`CLAUDE_CODE_SESSION_ID`)
 /// inside a repository nested in the project, a clone in vendor/ or a
 /// submodule, finds the database that knows its session, as its hooks do

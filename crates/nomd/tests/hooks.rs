@@ -2307,12 +2307,48 @@ fn a_compaction_whose_start_failed_still_opens_a_new_context_window() {
 /// compaction's mark, all of them waiting for the database together: its
 /// window opens once, and none of them goes by the window the
 /// conversation lost, because the mark goes only after the epoch
-/// advanced. Also with the compaction's own start among them, which opens
-/// its window once whoever takes its mark.
+/// advanced. Each one shows it: what it brings (an item the message
+/// cites, a rule the command triggers) was given in the lost window, and
+/// comes again. Also with the compaction's own start among them, which
+/// opens its window once whoever takes its mark.
 #[test]
 fn hooks_at_the_same_time_open_a_compactions_window_once() {
     let p = Compacting::new();
+    let rules = [
+        ("Write the release notes by hand", "git tag*", "git tag v1"),
+        (
+            "Publish only after CI",
+            "gh release*",
+            "gh release create v1",
+        ),
+    ];
+    for (text, trigger, _) in rules {
+        ok(
+            p.path(),
+            &p.db,
+            &["rule", "add", text, "--when-cmd", trigger],
+        );
+    }
+    let items: Vec<String> = (0..6).map(|n| format!("Write part {n}")).collect();
+    for title in &items {
+        ok(p.path(), &p.db, &["add", title]);
+    }
+    let prompt = |n: usize| json!({"prompt": format!("look at #{}", n + 1)});
+    let shell = |command: &str| json!({"tool_name": "Bash", "tool_input": {"command": command}});
     context_of(&p.run("session-start", json!({"source": "startup"})));
+    // All of it given in the window the compaction loses.
+    for (n, title) in items.iter().enumerate() {
+        let given = context_of(&p.run("prompt", prompt(n)));
+        assert!(given.contains(title.as_str()), "{given}");
+        let again = context_of(&p.run("prompt", prompt(n)));
+        assert!(!again.contains(title.as_str()), "once a window: {again}");
+    }
+    for (text, _, command) in rules {
+        let given = context_of(&p.run("pre-tool-use", shell(command)));
+        assert!(given.contains(text), "{given}");
+        let again = context_of(&p.run("pre-tool-use", shell(command)));
+        assert!(!again.contains(text), "once a window: {again}");
+    }
     p.failed_compaction();
     let given_before = |epoch: i64| -> i64 {
         rusqlite::Connection::open(&p.db)
@@ -2328,8 +2364,8 @@ fn hooks_at_the_same_time_open_a_compactions_window_once() {
     let lost = given_before(1);
     // They all start with the database busy, so that they find the mark
     // and wait for the lock together; it is let go well within their busy
-    // timeout.
-    let all = |events: &[(&str, Value)]| {
+    // timeout. What each one gave.
+    let all = |events: &[(&str, Value)]| -> Vec<String> {
         let p = &p;
         let lock = rusqlite::Connection::open(&p.db).unwrap();
         lock.execute_batch("BEGIN IMMEDIATE").unwrap();
@@ -2340,33 +2376,49 @@ fn hooks_at_the_same_time_open_a_compactions_window_once() {
                 .collect();
             std::thread::sleep(std::time::Duration::from_millis(1500));
             lock.execute_batch("ROLLBACK").unwrap();
-            for (run, (event, _)) in runs.into_iter().zip(events) {
-                let out = run.join().unwrap();
-                assert!(
-                    out.status.success(),
-                    "{event}: {}",
-                    String::from_utf8_lossy(&out.stderr)
-                );
-            }
-        });
+            runs.into_iter()
+                .zip(events)
+                .map(|(run, (event, _))| {
+                    let out = run.join().unwrap();
+                    assert!(
+                        out.status.success(),
+                        "{event}: {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    context_of(&out)
+                })
+                .collect()
+        })
     };
 
-    let shell = json!({"tool_name": "Bash", "tool_input": {"command": "ls"}});
-    let mut events = vec![("pre-tool-use", shell.clone()), ("pre-tool-use", shell)];
-    for n in 0..6 {
-        events.push(("prompt", json!({"prompt": format!("message {n}")})));
-    }
-    all(&events);
+    let mut events: Vec<(&str, Value)> = rules
+        .iter()
+        .map(|(_, _, command)| ("pre-tool-use", shell(command)))
+        .collect();
+    events.extend((0..items.len()).map(|n| ("prompt", prompt(n))));
+    let gave = all(&events);
     assert_eq!(p.epoch(), 1, "once");
     assert!(p.marks().is_empty());
     assert_eq!(given_before(1), lost, "nothing given in the lost window");
+    // Each one went by the new window: what it brings came again.
+    let wanted: Vec<&str> = rules
+        .iter()
+        .map(|(text, ..)| *text)
+        .chain(items.iter().map(String::as_str))
+        .collect();
+    for ((gave, wanted), (event, extra)) in gave.iter().zip(&wanted).zip(&events) {
+        assert!(gave.contains(wanted), "{event} {extra}: {gave}");
+    }
 
-    // The compaction's start among the hooks: one window more.
+    // The compaction's start among the hooks: one window more. A message
+    // may have read the marks before the start made its own: it goes by
+    // the window before, rightly, so only the start is looked at.
     let mut events = vec![("session-start", json!({"source": "compact"}))];
     for n in 0..5 {
         events.push(("prompt", json!({"prompt": format!("next {n}")})));
     }
-    all(&events);
+    let gave = all(&events);
+    assert!(gave[0].contains(BRIEF), "{}", gave[0]);
     assert_eq!(p.epoch(), 2, "once");
     assert!(p.marks().is_empty());
 }
@@ -2463,6 +2515,59 @@ fn a_compaction_mark_left_behind_opens_its_window_once() {
     assert!(p.marks().is_empty());
 }
 
+/// #449: compactions that cannot be read hold the conversation instead of
+/// letting it go by a context window it may have lost. The folder where
+/// they wait cannot be listed (no read permission; it still takes the new
+/// mark): the compaction's start fails, the next message is blocked
+/// (exit 2) saying why, and the nomd the agent runs fails too (as the MCP
+/// server's call does); the hook before a tool call fails without
+/// blocking it. Once the folder can be read, the message opens the
+/// window. Unix only, and not as root, whom no permission stops.
+#[cfg(unix)]
+#[test]
+fn compactions_that_cannot_be_read_hold_the_conversation() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = Compacting::new();
+    ok(p.path(), &p.db, &["add", "Write the parser"]);
+    context_of(&p.run("session-start", json!({"source": "startup"})));
+    let dir = p.marks_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let mode = |m| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+    // Search and write, no read.
+    mode(0o333);
+    if std::fs::read_dir(&dir).is_ok() {
+        mode(0o755);
+        return;
+    }
+    let start = p.run("session-start", json!({"source": "compact"}));
+    let err = String::from_utf8_lossy(&start.stderr);
+    assert_eq!(start.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("could not read the compactions waiting"),
+        "{err}"
+    );
+    let message = p.run("prompt", json!({"prompt": "go on"}));
+    let err = String::from_utf8_lossy(&message.stderr);
+    assert_eq!(message.status.code(), Some(2), "blocked: {err}");
+    assert!(err.contains("make the folder readable"), "{err}");
+    let show = nomd_as(p.path(), &p.db, &["show", "1"], "", Some("s"));
+    let err = String::from_utf8_lossy(&show.stderr);
+    assert!(!show.status.success(), "{err}");
+    assert!(
+        err.contains("could not read the compactions waiting"),
+        "{err}"
+    );
+    let call = json!({"tool_name": "mcp__nomd__show", "tool_use_id": "tu-1"});
+    assert_eq!(p.run("pre-tool-use", call).status.code(), Some(1));
+    assert_eq!(p.epoch(), 0);
+
+    mode(0o755);
+    let next = context_of(&p.run("prompt", json!({"prompt": "go on"})));
+    assert!(next.contains(MISSED) && next.contains(ALWAYS), "{next}");
+    assert_eq!(p.epoch(), 1);
+    assert!(p.marks().is_empty());
+}
+
 /// #449: a compaction waits for its own database: the session's hooks on
 /// another one in the same folder, which does not know the session or
 /// does, neither take its mark nor remove it.
@@ -2505,6 +2610,28 @@ fn a_compaction_whose_mark_cannot_be_made_opens_its_window_at_its_start() {
     let next = context_of(&p.run("prompt", json!({"prompt": "go on"})));
     assert!(!next.contains(MISSED) && !next.contains(ALWAYS), "{next}");
     assert_eq!(p.epoch(), 1);
+}
+
+/// #449: the nomd the agent runs (`CLAUDE_CODE_SESSION_ID`) takes its
+/// conversation's compactions too: after one no hook took, an item the
+/// conversation got before comes whole again, not as unchanged.
+#[test]
+fn the_nomd_the_agent_runs_takes_its_conversations_compactions() {
+    let p = Compacting::new();
+    ok(p.path(), &p.db, &["add", "Write the parser"]);
+    context_of(&p.run("session-start", json!({"source": "startup"})));
+    let show = || ok_as(p.path(), &p.db, &["show", "1"], "s");
+    let unchanged = "unchanged since you got it";
+    assert!(!show().contains(unchanged));
+    assert!(show().contains(unchanged));
+    p.failed_compaction();
+    let after = show();
+    assert!(
+        after.contains("Write the parser") && !after.contains(unchanged),
+        "{after}"
+    );
+    assert_eq!(p.epoch(), 1);
+    assert!(p.marks().is_empty());
 }
 
 /// #449: the start of a session takes the compactions other sessions left

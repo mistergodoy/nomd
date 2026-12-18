@@ -1,7 +1,7 @@
 -- The compactions that opened a new context window (#449, decision #637).
--- The SessionStart hook after a compaction marks it next to the database,
--- in a file named with a token of its own, before it opens the database:
--- if it fails there, the compaction is not lost. Whichever process takes
+-- The SessionStart hook after a compaction marks it next to every database
+-- it may work in, in a file named with a token of its own, before it opens
+-- any: if it fails there, the compaction is not lost. Whichever process takes
 -- the mark, records its token here and advances the session's context
 -- epoch in the same transaction, unless the token is already here: each
 -- compaction advances the epoch once, however many hooks see its mark,

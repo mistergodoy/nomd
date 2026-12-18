@@ -1388,10 +1388,14 @@ fn run(cli: Cli, name: &str) -> Result<()> {
     ) && let Some(ext) = claude_session()
     {
         store.join_open_session(&ext)?;
+        // Its conversation's compactions first (#449): what it reads and
+        // gives goes by the conversation's current context window, even
+        // when no hook of the session took them.
+        hook::take_compactions(&path, &mut store, Some(&ext))?;
     }
 
     if let Command::Mcp = cli.command {
-        return mcp::serve(store, dir);
+        return mcp::serve(store, path, dir);
     }
     // In a session, the command goes into its log (#499), with what it
     // failed with; the time and the last event before it, so it comes

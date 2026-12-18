@@ -147,6 +147,8 @@ pub struct Nomd {
 
 struct State {
     store: Store,
+    /// The database's file, next to which compactions wait (#449).
+    db: PathBuf,
     /// The folder the server started in.
     cwd: PathBuf,
     /// The folder the store's branch and worktree were last read from.
@@ -188,7 +190,7 @@ fn parse_all<T: FromStr<Err = nomd_core::Error>>(items: &[String]) -> Result<Vec
 }
 
 impl Nomd {
-    pub fn new(store: Store, cwd: PathBuf) -> Self {
+    pub fn new(store: Store, db: PathBuf, cwd: PathBuf) -> Self {
         let root = nomd_core::git::info(&cwd).map_or_else(|| cwd.clone(), |g| g.toplevel);
         let instructions = if crate::hook::start_hook_installed(&root) {
             nomd_core::context::GUIDE_POINTER
@@ -198,6 +200,7 @@ impl Nomd {
         Self {
             state: Arc::new(Mutex::new(State {
                 store,
+                db,
                 // The store's location was read in `cwd` when it opened.
                 at: cwd.clone(),
                 cwd,
@@ -270,6 +273,22 @@ impl Nomd {
             }
         };
         state.store.set_agent(agent);
+        // The compactions of the session waiting next to the database
+        // (#449): taken here too, not left to nomd's PreToolUse hook
+        // before the call, which may have failed (its failure blocks no
+        // call), not run, or not be installed. What the call reads and
+        // gives goes by the conversation's current context window, or the
+        // call fails, saying why.
+        if let Some(id) = state.store.actor().session_id
+            && let Some(ext) = state
+                .store
+                .get_session(id)
+                .map_err(err)?
+                .and_then(|s| s.external_id)
+        {
+            crate::hook::take_compactions(&state.db, &mut state.store, Some(&ext))
+                .map_err(|e| format!("{e:#}"))?;
+        }
         // Where the call works (#454): this server stays in the folder it
         // started in, while the session goes to another worktree (`cd`,
         // EnterWorktree) or a subagent works in its own. The folder the
@@ -2202,11 +2221,11 @@ impl ServerHandler for Nomd {
 /// Serves MCP on stdin/stdout until the client disconnects (closes stdin),
 /// then ends the session the server started itself, if it did (#317).
 /// Nothing else may write to stdout while it runs.
-pub fn serve(store: Store, cwd: PathBuf) -> anyhow::Result<()> {
+pub fn serve(store: Store, db: PathBuf, cwd: PathBuf) -> anyhow::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let nomd = Nomd::new(store, cwd);
+    let nomd = Nomd::new(store, db, cwd);
     let served = runtime.block_on({
         let nomd = nomd.clone();
         async move {
@@ -2242,7 +2261,7 @@ mod tests {
     async fn a_panicking_tool_answers_with_an_error_and_the_next_call_works() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open_in_memory(Actor::default()).unwrap();
-        let nomd = Nomd::new(store, dir.path().to_owned());
+        let nomd = Nomd::new(store, dir.path().join("state.db"), dir.path().to_owned());
 
         let answer = unpanicked("md_read", async { panicking_tool(&nomd) }).await;
         let Ok(rmcp::model::CallToolResponse::Complete(result)) = answer else {

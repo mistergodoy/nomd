@@ -258,11 +258,13 @@
 //!
 //! `sessions.context_epoch` starts at 0 and advances when the conversation
 //! loses what was injected (a compaction: the SessionStart hook after it
-//! marks it next to the database, and whichever hook of the session opens
-//! the database first, that one or the next if it fails before, takes the
-//! mark and advances the epoch, once per compaction, which `compactions`
-//! records, #449; not the PreCompact hook, which may come long before the
-//! compaction or with none after it).
+//! marks it next to every database it may work in, before it opens any,
+//! and whichever process of the session opens the database first (that
+//! hook, or if it fails before, another hook, the MCP server, the nomd
+//! the agent runs) takes the mark and advances the epoch, once per
+//! compaction, which `compactions` records, #449; not the PreCompact
+//! hook, which may come long before the compaction or with none after
+//! it).
 //! Nothing already in `injections` for this session and epoch is injected
 //! again, unless the item or rule changed since (`updated_at`) by another
 //! session or outside any: a change this session made itself (an update,

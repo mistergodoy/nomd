@@ -1214,6 +1214,48 @@ fn pre_tool_use(db: &Path, session: &str, call: &str, agent: Option<&str>) {
     );
 }
 
+/// #449: a compaction no hook took (its start failed after marking it,
+/// and nomd's PreToolUse hook before the call failed too, which blocks no
+/// call, or did not run) is taken by the call itself: `todo` goes by the
+/// conversation's new context window and brings the brief again, instead
+/// of saying the conversation has it. Whether the hook recorded the call
+/// or not.
+#[test]
+fn a_call_takes_the_compaction_no_hook_took() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let mut s = Store::open(&db, Actor::default()).unwrap();
+    s.set_brief("A parser for config files. Rust.").unwrap();
+    s.start_session(Some("cc-a")).unwrap();
+    drop(s);
+    // Where the SessionStart hook marks them; "cc-a" in hex.
+    let marks = dir.path().join("compactions").join("state.db");
+    let compacted = |token: &str| {
+        std::fs::create_dir_all(&marks).unwrap();
+        std::fs::write(marks.join(format!("63632d61.{token}")), "").unwrap();
+    };
+    let brief = "A parser for config files";
+    let has = "project: the brief, already in this conversation";
+
+    let mut c = Client::spawn_as(&db, Some("cc-a"));
+    c.initialize();
+    assert!(c.ok("todo", json!({})).contains(brief));
+    assert!(c.ok("todo", json!({})).contains(has));
+    compacted("0123abcd");
+    let todo = c.ok("todo", json!({}));
+    assert!(todo.contains(brief) && !todo.contains(has), "{todo}");
+    assert_eq!(std::fs::read_dir(&marks).unwrap().count(), 0);
+    assert!(c.ok("todo", json!({})).contains(has), "once");
+
+    // The hook recorded the call before the compaction was marked.
+    pre_tool_use(&db, "cc-a", "tu-1", None);
+    compacted("4567cdef");
+    let todo = c.ok_call("todo", json!({}), "tu-1");
+    assert!(todo.contains(brief) && !todo.contains(has), "{todo}");
+    assert_eq!(std::fs::read_dir(&marks).unwrap().count(), 0);
+    c.close();
+}
+
 #[test]
 fn server_started_by_claude_code_joins_that_session() {
     let dir = tempfile::tempdir().unwrap();
