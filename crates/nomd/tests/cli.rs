@@ -1364,9 +1364,12 @@ fn start_in_a_session_brings_only_what_changed_since_a_show() {
     let mut s = nomd_core::Store::open(&db, nomd_core::Actor::default()).unwrap();
     s.start_session(Some("cc-493")).unwrap();
     drop(s);
+    // Where the session notes its databases (#449): not the user's own.
+    let state = d.join("nomd-state");
     let in_session = |args: &[&str]| {
         let out = Command::new(env!("CARGO_BIN_EXE_nomd"))
             .env("CLAUDE_CODE_SESSION_ID", "cc-493")
+            .env("NOMD_STATE_DIR", &state)
             .env("NOMD_KIND_JUDGE", "off")
             .env("NOMD_RELEVANCE", "off")
             .env("NOMD_DB", &db)

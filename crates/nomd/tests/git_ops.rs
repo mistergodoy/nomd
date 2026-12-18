@@ -14,7 +14,20 @@ use std::process::{Command, Output};
 fn nomd_cmd() -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_nomd"));
     without_callers_git_env(&mut cmd);
+    cmd.env("NOMD_STATE_DIR", state_dir());
     cmd
+}
+
+/// nomd's folder of the user (`NOMD_STATE_DIR`, #449), one per test (its
+/// thread, gone with it): the databases each session works in are noted
+/// there, and tests running at the same time with the same session ids
+/// would mark each other's databases at a compaction. Nor do the tests
+/// write in the user's own.
+fn state_dir() -> std::path::PathBuf {
+    thread_local! {
+        static DIR: tempfile::TempDir = tempfile::tempdir().unwrap();
+    }
+    DIR.with(|d| d.path().to_owned())
 }
 
 /// A git command for a test's own use, its fixture and its checks, out of
@@ -1842,6 +1855,89 @@ fn a_compaction_is_marked_in_every_database_before_any_is_read() {
     assert_eq!((epoch(), marks()), (1, 1), "the project's waits");
     hook(d, "prompt", "cc-a");
     assert_eq!((epoch(), marks()), (2, 0));
+}
+
+/// #449: a session that started in a repository nested in the project,
+/// with a database of its own (a clone in vendor/lib), went up to the
+/// project (`cd ../..`) and was compacted there. From there its start
+/// finds the project's database and those above, not the nested one's,
+/// where the MCP server Claude Code started for it goes on working, and
+/// its hooks if it goes back. The nested one's database was noted for the
+/// session when its processes opened it, so the start marks it too: the
+/// server's next call, which its PreToolUse hook recorded in the project's
+/// database and not in the server's, opens the window there, and `todo`
+/// brings the brief again instead of saying the conversation has it.
+/// Once: the hooks back in vendor/lib open no other. After the next
+/// compaction, the hooks back there are the first to get to it.
+#[test]
+fn a_compaction_after_leaving_a_nested_repository_reaches_its_database() {
+    let tmp = repo();
+    let d = tmp.path();
+    let lib = d.join("vendor").join("lib");
+    std::fs::create_dir_all(&lib).unwrap();
+    std::fs::write(d.join(".git").join("info").join("exclude"), "vendor/\n").unwrap();
+    git(&lib, &["init", "-q", "-b", "main"]);
+    ok(&lib, &["init"]);
+    ok(
+        &lib,
+        &["brief", "--set", "A vendored parser for config files."],
+    );
+    let db = d.join(".git").join("nomd").join("state.db");
+    let lib_db = lib.join(".git").join("nomd").join("state.db");
+    let epoch = |db: &Path| -> i64 {
+        rusqlite::Connection::open(db)
+            .unwrap()
+            .query_row(
+                "SELECT context_epoch FROM sessions WHERE external_id = 'cc-v'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    let marks = |db: &Path| -> usize {
+        let dir = db.parent().unwrap().join("compactions").join("state.db");
+        std::fs::read_dir(dir).map_or(0, Iterator::count)
+    };
+    let brief = "A vendored parser";
+    let has = "project: the brief, already in this conversation";
+    let compact = serde_json::json!({"source": "compact"});
+
+    // It starts in vendor/lib, and so does its MCP server.
+    hook_with(
+        &lib,
+        "session-start",
+        "cc-v",
+        serde_json::json!({"source": "startup"}),
+    );
+    let mut mcp = Mcp::start(&lib, "cc-v");
+    let todo = mcp.call_from(&lib, "cc-v", "tu-1", "todo", serde_json::json!({}));
+    assert!(todo.contains(has), "given by the start: {todo}");
+
+    // cd ../..: its hooks work in the project's database now.
+    hook(d, "prompt", "cc-v");
+    hook_with(d, "session-start", "cc-v", compact.clone());
+    assert_eq!((epoch(&db), marks(&db)), (1, 0));
+    assert_eq!((epoch(&lib_db), marks(&lib_db)), (0, 1), "marked there too");
+    let todo = mcp.call_from(d, "cc-v", "tu-2", "todo", serde_json::json!({}));
+    assert!(todo.contains(brief) && !todo.contains(has), "{todo}");
+    assert_eq!((epoch(&lib_db), marks(&lib_db)), (1, 0));
+    let todo = mcp.call_from(d, "cc-v", "tu-3", "todo", serde_json::json!({}));
+    assert!(todo.contains(has), "once: {todo}");
+    // cd vendor/lib: the window is open already.
+    hook(&lib, "prompt", "cc-v");
+    assert_eq!(epoch(&lib_db), 1);
+
+    // Up again and compacted: back in vendor/lib, its hooks take it
+    // first, and the server's call finds the window open.
+    hook(d, "prompt", "cc-v");
+    hook_with(d, "session-start", "cc-v", compact);
+    assert_eq!((epoch(&db), epoch(&lib_db), marks(&lib_db)), (2, 1, 1));
+    hook(&lib, "prompt", "cc-v");
+    assert_eq!((epoch(&lib_db), marks(&lib_db)), (2, 0));
+    let todo = mcp.call_from(&lib, "cc-v", "tu-4", "todo", serde_json::json!({}));
+    assert!(todo.contains(brief) && !todo.contains(has), "{todo}");
+    assert_eq!(epoch(&lib_db), 2);
+    mcp.close();
 }
 
 /// #455: the nomd the agent of a session runs (`CLAUDE_CODE_SESSION_ID`)

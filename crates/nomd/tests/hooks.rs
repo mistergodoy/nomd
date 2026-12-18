@@ -22,7 +22,20 @@ fn nomd(dir: &Path, db: &Path, args: &[&str], stdin: &str) -> Output {
 fn nomd_cmd() -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_nomd"));
     without_callers_git_env(&mut cmd);
+    cmd.env("NOMD_STATE_DIR", state_dir());
     cmd
+}
+
+/// nomd's folder of the user (`NOMD_STATE_DIR`, #449), one per test (its
+/// thread, gone with it): the databases each session works in are noted
+/// there, and tests running at the same time with the same session ids
+/// would mark each other's databases at a compaction. Nor do the tests
+/// write in the user's own.
+fn state_dir() -> std::path::PathBuf {
+    thread_local! {
+        static DIR: tempfile::TempDir = tempfile::tempdir().unwrap();
+    }
+    DIR.with(|d| d.path().to_owned())
 }
 
 /// Runs nomd as Claude Code runs the agent's commands: with its session id

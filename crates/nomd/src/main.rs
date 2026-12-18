@@ -11,6 +11,7 @@ mod kind_judge;
 mod mcp;
 mod output;
 mod relevance;
+mod session_dbs;
 mod similar;
 mod summary;
 mod usage;

@@ -4,14 +4,15 @@
 //!   `session_id` and injects the start context; after a compaction the
 //!   deduplication starts over (a new context epoch). The compaction is
 //!   marked next to every database the hook may work in before any is
-//!   opened ([`candidates`]), and whichever process of the session opens
-//!   the database first takes the mark and advances the epoch, once: this
-//!   hook, or the next one, the MCP server or the nomd the agent runs if
-//!   this one fails before (#449, [`mark_compaction`],
-//!   [`take_compactions`]). A
-//!   resume of a session whose conversation still has its start (the
-//!   guide in its current epoch) gets only what is new
-//!   (`Store::context_resume`).
+//!   opened ([`candidates`]) and next to every one the session worked in,
+//!   found from where it is now or not (`session_dbs`: a nested
+//!   repository it left, where its MCP server stays). Whichever process
+//!   of the session opens a database first takes the mark there and
+//!   advances the epoch, once: this hook, or the next one, the MCP server
+//!   or the nomd the agent runs if this one fails before (#449,
+//!   [`mark_compaction`], [`take_compactions`]). A resume of a session
+//!   whose conversation still has its start (the guide in its current
+//!   epoch) gets only what is new (`Store::context_resume`).
 //! - `prompt` (UserPromptSubmit): injects what the message points at. A
 //!   broken database blocks the message (exit 2) instead of letting the
 //!   agent work without its memory; input the hook cannot read does not
@@ -74,7 +75,9 @@
 //! nomd the agent runs: nothing they read or deliver goes by a context
 //! window the conversation lost. Marks that cannot be read or taken fail
 //! the hook (the message's blocks) and the call, instead of letting it go
-//! by the old window.
+//! by the old window. Each also notes the database as one its session
+//! works in, outside any database (`session_dbs`), for the start after a
+//! later compaction to mark it wherever the session is then.
 //!
 //! Every event but `pre-tool-use` also updates the session's draft (last message, changed
 //! files, HEAD, transcript): what is left if it never records a handoff.
@@ -572,13 +575,20 @@ fn handle(event: Event, db: Option<PathBuf>, input: Input) -> Result<Option<Stri
     // A compaction is marked before anything can fail or wait on a
     // database, finding the session's one included (`locate` opens each
     // database it asks about the session): next to every one this hook
-    // may work in, found without SQLite or git ([`candidates`]). If this
+    // may work in, found without SQLite or git ([`candidates`]), and every
+    // one the session worked in, wherever it is now (`session_dbs`: that
+    // of a nested repository it left, where its MCP server stays). If this
     // hook goes no further, the next process of the session that opens
     // the database opens the context window this one did not (#449).
     let compact = event == Event::SessionStart && input.source.as_deref() == Some("compact");
     let compaction = compact.then(|| {
         let token = compaction_token();
-        let marked = candidates(&cwd, db.as_deref());
+        let mut marked = candidates(&cwd, db.as_deref());
+        for worked in crate::session_dbs::of(session) {
+            if !marked.contains(&worked) {
+                marked.push(worked);
+            }
+        }
         for db in &marked {
             mark_compaction(db, session, &token);
         }
@@ -1185,7 +1195,9 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// ([`take_compactions`]); one that does, the session's or another that
 /// gave the conversation something too, opens its window. A folder on
 /// the way that cannot be read leaves out only what it hides: [`locate`]
-/// fails on it if it matters.
+/// fails on it if it matters. Found from `cwd`, they leave out a database
+/// the session worked in elsewhere (one below, in a nested repository it
+/// left, or beside): the hook adds the ones it noted (`session_dbs`).
 fn candidates(cwd: &Path, db: Option<&Path>) -> Vec<PathBuf> {
     if let Some(p) = db {
         return if p.is_file() {
@@ -1254,10 +1266,11 @@ struct Mark {
     token: String,
 }
 
-/// The id of Claude Code session `session` in a mark's name: trimmed, as
-/// the database keeps it, in hex, so that any id makes a file name and no
-/// two ids the same.
-fn session_hex(session: &str) -> String {
+/// The id of Claude Code session `session` in a mark's name (and in the
+/// folder of the databases it worked in, `session_dbs`): trimmed, as the
+/// database keeps it, in hex, so that any id makes a file name and no two
+/// ids the same.
+pub(crate) fn session_hex(session: &str) -> String {
     session.trim().bytes().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -1396,7 +1409,15 @@ fn waiting_marks(db: &Path, session: Option<&str>) -> Result<Vec<Mark>> {
 /// session was unknown when it was marked, so nothing had been given to
 /// its conversation here. Marks that cannot be read, or taken, fail: the
 /// caller does not go on by a window the conversation may have lost.
+///
+/// With a session, the database is first noted as one it works in
+/// (`session_dbs::note`), before anything is read or given from it: the
+/// start after a later compaction marks it there too, wherever the session
+/// is then.
 pub(crate) fn take_compactions(db: &Path, store: &mut Store, session: Option<&str>) -> Result<()> {
+    if let Some(session) = session {
+        crate::session_dbs::note(session, db);
+    }
     for mark in waiting_marks(db, session)? {
         store.take_compaction(&mark.session, &mark.token)?;
         match std::fs::remove_file(&mark.path) {

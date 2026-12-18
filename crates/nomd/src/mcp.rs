@@ -159,6 +159,10 @@ struct State {
     /// The session this server started itself, with no hook to open one:
     /// it ends it when it stops (#317).
     own: Option<i64>,
+    /// The Claude Code id of the session of the last call, by the session
+    /// it is: its compactions are looked for at each call (#449), without
+    /// reading it again from the database.
+    external: Option<(i64, String)>,
 }
 
 impl State {
@@ -206,6 +210,7 @@ impl Nomd {
                 cwd,
                 told: None,
                 own: None,
+                external: None,
             })),
             instructions,
             root,
@@ -278,16 +283,25 @@ impl Nomd {
         // before the call, which may have failed (its failure blocks no
         // call), not run, or not be installed. What the call reads and
         // gives goes by the conversation's current context window, or the
-        // call fails, saying why.
-        if let Some(id) = state.store.actor().session_id
-            && let Some(ext) = state
-                .store
-                .get_session(id)
-                .map_err(err)?
-                .and_then(|s| s.external_id)
-        {
-            crate::hook::take_compactions(&state.db, &mut state.store, Some(&ext))
-                .map_err(|e| format!("{e:#}"))?;
+        // call fails, saying why. This server's database is noted as one
+        // the session works in (`session_dbs`): when the session has gone
+        // where its hooks do not find it (up out of a nested repository
+        // with a database of its own), the start after a compaction still
+        // marks it here.
+        if let Some(id) = state.store.actor().session_id {
+            let ext = match &state.external {
+                Some((known, ext)) if *known == id => Some(ext.clone()),
+                _ => state
+                    .store
+                    .get_session(id)
+                    .map_err(err)?
+                    .and_then(|s| s.external_id),
+            };
+            if let Some(ext) = ext {
+                crate::hook::take_compactions(&state.db, &mut state.store, Some(&ext))
+                    .map_err(|e| format!("{e:#}"))?;
+                state.external = Some((id, ext));
+            }
         }
         // Where the call works (#454): this server stays in the folder it
         // started in, while the session goes to another worktree (`cd`,

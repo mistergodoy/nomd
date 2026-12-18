@@ -10,6 +10,18 @@ use nomd_core::context::GUIDE;
 use nomd_core::{Actor, Store};
 use serde_json::{Value, json};
 
+/// nomd's folder of the user (`NOMD_STATE_DIR`, #449), one per test (its
+/// thread, gone with it): the databases each session works in are noted
+/// there, and tests running at the same time with the same session ids
+/// would mark each other's databases at a compaction. Nor do the tests
+/// write in the user's own.
+fn state_dir() -> std::path::PathBuf {
+    thread_local! {
+        static DIR: tempfile::TempDir = tempfile::tempdir().unwrap();
+    }
+    DIR.with(|d| d.path().to_owned())
+}
+
 struct Client {
     child: Child,
     stdin: ChildStdin,
@@ -39,7 +51,8 @@ impl Client {
             .env("NOMD_JUDGE", "off")
             .env("NOMD_RELEVANCE", "off")
             .env("USERPROFILE", home)
-            .env("HOME", home);
+            .env("HOME", home)
+            .env("NOMD_STATE_DIR", state_dir());
         if let Some(s) = session {
             cmd.env("CLAUDE_CODE_SESSION_ID", s);
         }
@@ -1194,6 +1207,7 @@ fn pre_tool_use(db: &Path, session: &str, call: &str, agent: Option<&str>) {
         .env_remove("CLAUDE_CODE_SESSION_ID")
         .env("NOMD_KIND_JUDGE", "off")
         .env("NOMD_DB", db)
+        .env("NOMD_STATE_DIR", state_dir())
         .current_dir(db.parent().unwrap())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
