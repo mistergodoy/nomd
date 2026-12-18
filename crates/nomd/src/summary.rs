@@ -64,7 +64,7 @@ pub fn spawn(db: &Path, sessions: &[i64]) {
 /// stdio, in the database's folder, and in no session of the one that
 /// starts it (`harness::without_session`): it would join that session.
 fn summary_command(exe: &Path, db: &Path, id: i64) -> Command {
-    let mut cmd = Command::new(exe);
+    let mut cmd = nomd_core::process::command(exe);
     cmd.arg("--db")
         .arg(db)
         .args(["summarize-session", &id.to_string()])
@@ -87,7 +87,10 @@ fn detach(cmd: &mut Command) {
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
     // Out of the hook's job object when allowed, so closing it does not
-    // kill the summary; otherwise inside it.
+    // kill the summary; otherwise inside it. These flags replace the
+    // `CREATE_NO_WINDOW` `process::command` may have set (#657): with
+    // `DETACHED_PROCESS` the summary has no console, so no window, and the
+    // `claude -p` it starts gets that flag from its own `process::command`.
     cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB);
     if cmd.spawn().is_err() {
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);

@@ -27,7 +27,7 @@ use std::process::Command;
 /// none runs here: [`renamed_to`] reads with `git diff-index`, which
 /// never writes it.
 fn git() -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::process::command("git");
     cmd.env("GIT_OPTIONAL_LOCKS", "0");
     cmd
 }

@@ -3057,8 +3057,8 @@ fn outline(text: &str) -> Vec<(usize, String)> {
 mod tests {
     use super::*;
     use crate::Actor;
+    use crate::process::command;
     use std::cell::RefCell;
-    use std::process::Command;
 
     /// What a test runs at a step of [`write_back`] or of the archive, by
     /// the step's name.
@@ -3074,11 +3074,7 @@ mod tests {
     }
 
     fn git(dir: &Path, args: &[&str]) {
-        let out = Command::new("git")
-            .args(args)
-            .current_dir(dir)
-            .output()
-            .unwrap();
+        let out = command("git").args(args).current_dir(dir).output().unwrap();
         assert!(
             out.status.success(),
             "git {args:?}: {}",
@@ -3093,7 +3089,7 @@ mod tests {
         std::os::unix::fs::symlink(target, link).unwrap();
         #[cfg(windows)]
         {
-            let out = Command::new("cmd")
+            let out = command("cmd")
                 .arg("/C")
                 .arg("mklink")
                 .arg("/J")
@@ -3812,7 +3808,7 @@ mod tests {
         #[cfg(unix)]
         {
             let fifo = dir.path().join("fifo");
-            let out = Command::new("mkfifo").arg(&fifo).output().unwrap();
+            let out = command("mkfifo").arg(&fifo).output().unwrap();
             assert!(out.status.success(), "mkfifo: {out:?}");
             std::os::unix::fs::symlink(&fifo, &dotgit).unwrap();
             assert!(!checked_out(&held(&bee), &common, false), "a FIFO");

@@ -1,9 +1,8 @@
 use std::path::Path;
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use nomd_core::mdarchive::{self, Action, PART_CHARS, split_parts};
-use nomd_core::{Actor, Store};
+use nomd_core::{Actor, Store, process};
 
 /// A long document: sections with paragraphs of numbered sentences, a
 /// list, a code block with blank lines inside.
@@ -632,7 +631,7 @@ fn an_empty_file_is_archived_as_converted_and_reads_as_empty() {
 }
 
 fn git(dir: &Path, args: &[&str]) {
-    let ok = Command::new("git")
+    let ok = process::command("git")
         .args(args)
         .current_dir(dir)
         .output()
@@ -2643,7 +2642,7 @@ fn folder_link(target: &Path, link: &Path) {
     std::os::unix::fs::symlink(target, link).unwrap();
     #[cfg(windows)]
     {
-        let out = Command::new("cmd")
+        let out = process::command("cmd")
             .arg("/C")
             .arg("mklink")
             .arg("/J")
@@ -3140,7 +3139,7 @@ fn a_worktree_whose_name_is_not_utf8_is_read_as_it_is() {
     let main = dir.path().join("repo");
     repo_with_rules(&main);
     let feat = dir.path().join(std::ffi::OsStr::from_bytes(b"fe\xffat"));
-    let ok = Command::new("git")
+    let ok = process::command("git")
         .args(["worktree", "add", "-q", "-b", "feat"])
         .arg(&feat)
         .current_dir(&main)

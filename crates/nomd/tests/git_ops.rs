@@ -5,6 +5,8 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
+use nomd_core::process;
+
 /// The nomd binary, out of the git environment of whoever runs the tests
 /// (`without_callers_git_env`). Every nomd of these tests comes from here
 /// (#420, from its fourth review): given no database (`NOMD_DB`), it finds
@@ -12,7 +14,7 @@ use std::process::{Command, Output};
 /// reached it would lead them to another repository, whose database it
 /// would write in.
 fn nomd_cmd() -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_nomd"));
+    let mut cmd = process::command(env!("CARGO_BIN_EXE_nomd"));
     without_callers_git_env(&mut cmd);
     cmd.env("NOMD_STATE_DIR", state_dir());
     cmd
@@ -34,7 +36,7 @@ fn state_dir() -> std::path::PathBuf {
 /// the git environment of whoever runs the tests. The machine's git
 /// configuration still reaches it (#340).
 fn git_cmd() -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = process::command("git");
     without_callers_git_env(&mut cmd);
     cmd
 }
@@ -480,7 +482,7 @@ impl Denied {
             } else {
                 &["/deny", "*S-1-1-0:(OI)(CI)(F)"]
             };
-            Command::new("icacls")
+            process::command("icacls")
                 .arg(&self.0)
                 .args(change)
                 .output()
@@ -3111,23 +3113,25 @@ fn tags_notes_and_read_only_commands() {
 
 /// #420, from its fourth review: this file makes its nomd only in
 /// `nomd_cmd` and its git only in `git_cmd`, both out of the git
-/// environment of whoever runs the tests. Every `Command` made and every
-/// binary of the package named counts, not only the two literals; the
-/// strings sought are split, so their own do not count. The one other
-/// command, Windows' `icacls` in `Denied` (#455), reads no git.
+/// environment of whoever runs the tests. Every command made (by
+/// `process::command`, the one way, #657: any call of a `command` counts,
+/// and std's `Command` made directly or either by another name is
+/// refused) and every binary of the package named counts, not only the two
+/// literals; the strings sought are split, so their own do not count. The
+/// one other command, Windows' `icacls` in `Denied` (#455), reads no git.
 #[test]
 fn every_nomd_and_git_of_these_tests_is_made_out_of_the_callers_git_environment() {
     let source = include_str!("git_ops.rs");
     let count = |s: &str| source.matches(s).count();
     let made = [
-        concat!("Command", "::new(env!(\"CARGO_BIN_", "EXE_nomd\"))"),
-        concat!("Command", "::new(\"git\")"),
-        concat!("Command", "::new(\"icacls\")"),
+        concat!("process::comm", "and(env!(\"CARGO_BIN_", "EXE_nomd\"))"),
+        concat!("process::comm", "and(\"git\")"),
+        concat!("process::comm", "and(\"icacls\")"),
     ];
     for one in made {
         assert_eq!(count(one), 1, "{one}");
     }
-    let new = concat!("Command", "::new");
+    let new = concat!("command", "(");
     assert_eq!(
         count(new),
         made.len(),
@@ -3135,7 +3139,13 @@ fn every_nomd_and_git_of_these_tests_is_made_out_of_the_callers_git_environment(
     );
     let binary = concat!("CARGO_BIN_", "EXE_");
     assert_eq!(count(binary), 1, "a {binary} out of nomd_cmd");
-    for other in [concat!("Command", " as "), concat!("Command", ">::")] {
-        assert_eq!(count(other), 0, "{other}: a Command by another name");
+    for other in [
+        concat!("Command", "::new"),
+        concat!("Command", " as "),
+        concat!("Command", ">::"),
+        concat!("command", " as "),
+        concat!("process", " as "),
+    ] {
+        assert_eq!(count(other), 0, "{other}: a command made another way");
     }
 }

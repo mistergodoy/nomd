@@ -370,7 +370,7 @@ pub(crate) mod tests {
     /// list, not only Claude Code's.
     #[test]
     fn a_child_goes_without_every_session_variable() {
-        let mut cmd = Command::new("x");
+        let mut cmd = nomd_core::process::command("x");
         cmd.env("CLAUDE_CODE_SESSION_ID", "cc");
         without_session(&mut cmd);
         assert_removed(&cmd);

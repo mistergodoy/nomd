@@ -5,7 +5,7 @@ use std::io::Write as _;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
-use nomd_core::{Actor, Kind, NewItem, Store, session_holder};
+use nomd_core::{Actor, Kind, NewItem, Store, process, session_holder};
 use serde_json::{Value, json};
 
 fn nomd(dir: &Path, db: &Path, args: &[&str], stdin: &str) -> Output {
@@ -20,7 +20,7 @@ fn nomd(dir: &Path, db: &Path, args: &[&str], stdin: &str) -> Output {
 /// another repository, and a hook given no database (`NOMD_DB`) would find
 /// the one of that repository and write in it.
 fn nomd_cmd() -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_nomd"));
+    let mut cmd = process::command(env!("CARGO_BIN_EXE_nomd"));
     without_callers_git_env(&mut cmd);
     cmd.env("NOMD_STATE_DIR", state_dir());
     cmd
@@ -874,7 +874,7 @@ fn without_callers_git_env(cmd: &mut Command) -> &mut Command {
 /// the git environment of whoever runs the tests and of the machine's git
 /// configuration.
 fn git_cmd() -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = process::command("git");
     without_callers_git_env(&mut cmd).envs(NO_GIT_CONFIG);
     cmd
 }
@@ -1302,7 +1302,7 @@ fn the_callers_git_environment_reaches_no_git_of_these_tests() {
     let children: Vec<_> = callers_git_environments(o)
         .into_iter()
         .map(|probe| {
-            let child = Command::new(std::env::current_exe().unwrap())
+            let child = process::command(std::env::current_exe().unwrap())
                 .args(probe.tests)
                 .args(["--exact", "--test-threads=1", "--nocapture"])
                 .envs(probe.env.iter().map(|(k, v)| (k, v)))
@@ -1351,7 +1351,9 @@ fn the_callers_git_environment_reaches_no_git_of_these_tests() {
 /// tests make theirs in those two. A command made elsewhere, as the test
 /// with no database and the judges' tests made theirs, would get it, and
 /// so would one made from a name or a path kept elsewhere, or by the
-/// whole path of the type: every `Command` made and every binary of the
+/// whole path of the type or another name: every command made (by
+/// `process::command`, the one way, #657: any call of a `command` counts,
+/// and std's `Command` made directly is refused) and every binary of the
 /// package named counts, not only the two literals. The strings sought
 /// are split, so their own do not count.
 #[test]
@@ -1359,14 +1361,14 @@ fn every_nomd_and_git_of_these_tests_is_made_out_of_the_callers_git_environment(
     let source = include_str!("hooks.rs");
     let count = |s: &str| source.matches(s).count();
     let made = [
-        concat!("Command", "::new(env!(\"CARGO_BIN_", "EXE_nomd\"))"),
-        concat!("Command", "::new(\"git\")"),
-        concat!("Command", "::new(std::env::current_exe().unwrap())"),
+        concat!("process::comm", "and(env!(\"CARGO_BIN_", "EXE_nomd\"))"),
+        concat!("process::comm", "and(\"git\")"),
+        concat!("process::comm", "and(std::env::current_exe().unwrap())"),
     ];
     for one in made {
         assert_eq!(count(one), 1, "{one}");
     }
-    let new = concat!("Command", "::new");
+    let new = concat!("command", "(");
     assert_eq!(
         count(new),
         made.len(),
@@ -1374,8 +1376,14 @@ fn every_nomd_and_git_of_these_tests_is_made_out_of_the_callers_git_environment(
     );
     let binary = concat!("CARGO_BIN_", "EXE_");
     assert_eq!(count(binary), 1, "a {binary} out of nomd_cmd");
-    for other in [concat!("Command", " as "), concat!("Command", ">::")] {
-        assert_eq!(count(other), 0, "{other}: a Command by another name");
+    for other in [
+        concat!("Command", "::new"),
+        concat!("Command", " as "),
+        concat!("Command", ">::"),
+        concat!("command", " as "),
+        concat!("process", " as "),
+    ] {
+        assert_eq!(count(other), 0, "{other}: a command made another way");
     }
 }
 

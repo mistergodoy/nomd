@@ -217,7 +217,7 @@ pub(crate) fn run_claude(program: &Path, model: &str, prompt: &str) -> Result<St
 /// project (the temporary folder), and in no session of the one that runs
 /// it (`harness::without_session`): a nomd it ran would join it.
 fn claude_command(program: &Path, model: &str) -> Command {
-    let mut cmd = Command::new(program);
+    let mut cmd = nomd_core::process::command(program);
     cmd.args([
         "-p",
         "--model",

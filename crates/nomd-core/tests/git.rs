@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use nomd_core::{git, location};
+use nomd_core::{git, location, process};
 
 /// The git commands of a test's own (its fixture and its checks) run out
 /// of the machine's configuration (#420, from its review): the system's
@@ -43,7 +43,7 @@ fn without_git_env(cmd: &mut Command) -> &mut Command {
 
 /// A git command for a test's own use: its fixture and its checks.
 fn git_cmd() -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = process::command("git");
     without_git_env(&mut cmd);
     cmd
 }
@@ -67,7 +67,7 @@ fn runs_without_git_config(name: &str) -> bool {
     if std::env::var_os(CHILD_WITHOUT_GIT_CONFIG).is_some() {
         return true;
     }
-    let child = without_git_env(&mut Command::new(std::env::current_exe().unwrap()))
+    let child = without_git_env(&mut process::command(std::env::current_exe().unwrap()))
         .args([name, "--exact", "--nocapture"])
         .env(CHILD_WITHOUT_GIT_CONFIG, "1")
         .output()
@@ -709,7 +709,7 @@ const READS_THE_WORKTREE: [&str; 3] = [
 #[test]
 fn the_callers_git_environment_reaches_no_git_of_these_tests() {
     const THIS: &str = "the_callers_git_environment_reaches_no_git_of_these_tests";
-    let this = || Command::new(std::env::current_exe().unwrap());
+    let this = || process::command(std::env::current_exe().unwrap());
     let listed = this().arg("--list").output().unwrap();
     assert!(listed.status.success());
     let every_test: Vec<String> = String::from_utf8_lossy(&listed.stdout)

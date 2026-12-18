@@ -1840,10 +1840,10 @@ fn what_was_recorded_is_read_whole_whatever_the_budget() {
 /// commit is not pushed: its files count as changed for rules.
 #[test]
 fn a_path_rule_comes_for_files_committed_but_not_pushed() {
-    use std::process::Command;
+    use nomd_core::process;
     let dir = tempfile::tempdir().unwrap();
     let git = |cwd: &std::path::Path, args: &[&str]| {
-        let ok = Command::new("git")
+        let ok = process::command("git")
             .args([
                 "-c",
                 "user.name=t",

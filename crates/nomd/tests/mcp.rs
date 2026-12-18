@@ -3,11 +3,11 @@
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::sync::{Arc, Mutex};
 
 use nomd_core::context::GUIDE;
-use nomd_core::{Actor, Store};
+use nomd_core::{Actor, Store, process};
 use serde_json::{Value, json};
 
 /// nomd's folder of the user (`NOMD_STATE_DIR`, #449), one per test (its
@@ -43,7 +43,7 @@ impl Client {
 
     /// With `env` on top of the test's own (a judge turned on).
     fn spawn_with(db: &Path, session: Option<&str>, env: &[(&str, &str)]) -> Self {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_nomd"));
+        let mut cmd = process::command(env!("CARGO_BIN_EXE_nomd"));
         // The user's own ~/.claude settings stay out of the test.
         let home = db.parent().unwrap();
         cmd.env_remove("CLAUDE_CODE_SESSION_ID")
@@ -610,7 +610,7 @@ fn full_agent_flow_over_stdio() {
 #[test]
 fn missing_database_fails_loudly_before_serving() {
     let dir = tempfile::tempdir().unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_nomd"))
+    let out = process::command(env!("CARGO_BIN_EXE_nomd"))
         .env_remove("CLAUDE_CODE_SESSION_ID")
         .env("NOMD_KIND_JUDGE", "off")
         .arg("mcp")
@@ -882,7 +882,7 @@ fn a_session_without_hooks_is_alive_while_it_calls() {
         )
         .unwrap();
     let verify = || {
-        let out = Command::new(env!("CARGO_BIN_EXE_nomd"))
+        let out = process::command(env!("CARGO_BIN_EXE_nomd"))
             .args(["verify", "--fix"])
             .env_remove("CLAUDE_CODE_SESSION_ID")
             .env("NOMD_DB", &db)
@@ -1202,7 +1202,7 @@ fn pre_tool_use(db: &Path, session: &str, call: &str, agent: Option<&str>) {
         input["agent_id"] = json!(a);
         input["agent_type"] = json!("general-purpose");
     }
-    let mut child = Command::new(env!("CARGO_BIN_EXE_nomd"))
+    let mut child = process::command(env!("CARGO_BIN_EXE_nomd"))
         .args(["hook", "pre-tool-use"])
         .env_remove("CLAUDE_CODE_SESSION_ID")
         .env("NOMD_KIND_JUDGE", "off")
@@ -3115,7 +3115,7 @@ fn work_returned_out_of_a_worktrees_focus_says_so() {
     drop(s);
     // This worktree works on the cli, as `nomd focus` run here sets it;
     // another one, on the parser.
-    let out = Command::new(env!("CARGO_BIN_EXE_nomd"))
+    let out = process::command(env!("CARGO_BIN_EXE_nomd"))
         .args(["focus", "cli"])
         .env_remove("CLAUDE_CODE_SESSION_ID")
         .env("NOMD_KIND_JUDGE", "off")
@@ -3313,7 +3313,7 @@ fn start_by_topic_over_mcp() {
     s.start_session(Some("cc-b")).unwrap();
     drop(s);
     // This worktree works on the cli, as `nomd focus` run here sets it.
-    let out = Command::new(env!("CARGO_BIN_EXE_nomd"))
+    let out = process::command(env!("CARGO_BIN_EXE_nomd"))
         .args(["focus", "cli"])
         .env_remove("CLAUDE_CODE_SESSION_ID")
         .env("NOMD_KIND_JUDGE", "off")

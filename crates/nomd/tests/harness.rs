@@ -8,7 +8,7 @@ use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
 
-use nomd_core::{Actor, Kind, NewItem, Store};
+use nomd_core::{Actor, Kind, NewItem, Store, process};
 use serde_json::{Value, json};
 
 /// Every variable a harness puts its session in: the ones nomd reads
@@ -37,7 +37,7 @@ fn state_dir() -> std::path::PathBuf {
 /// `~/.claude` settings (the home is `dir`), and with no judge or summary.
 /// Every nomd of these tests comes from here.
 fn nomd_cmd(dir: &Path, db: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_nomd"));
+    let mut cmd = process::command(env!("CARGO_BIN_EXE_nomd"));
     for (key, _) in std::env::vars_os() {
         if key
             .to_string_lossy()
@@ -1146,11 +1146,20 @@ fn init_sets_up_each_harness_given() {
 }
 
 /// Every nomd of these tests comes from [`nomd_cmd`], out of the caller's
-/// git environment and sessions, as in the other tests.
+/// git environment and sessions, as in the other tests: any call of a
+/// `command` (`process::command`, the one way to make one, #657) counts.
 #[test]
 fn every_nomd_of_these_tests_comes_from_nomd_cmd() {
     let source = include_str!("harness.rs");
     let count = |s: &str| source.matches(s).count();
-    assert_eq!(count(concat!("Command", "::new(")), 1);
+    assert_eq!(count(concat!("command", "(")), 1);
+    assert_eq!(count(concat!("process::comm", "and(env!(")), 1);
     assert_eq!(count(concat!("CARGO_BIN_", "EXE_")), 1);
+    for other in [
+        concat!("Command", "::new"),
+        concat!("command", " as "),
+        concat!("process", " as "),
+    ] {
+        assert_eq!(count(other), 0, "{other}");
+    }
 }

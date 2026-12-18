@@ -3,10 +3,12 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
+
+use nomd_core::process;
 
 fn nomd(dir: &Path, db: &Path, args: &[&str]) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_nomd"))
+    let out = process::command(env!("CARGO_BIN_EXE_nomd"))
         .env_remove("CLAUDE_CODE_SESSION_ID")
         .env("NOMD_KIND_JUDGE", "off")
         .args(args)
@@ -54,7 +56,7 @@ fn get(port: u16, target: &str) -> String {
 
 /// Starts `nomd web` on a free port; returns the server and the port.
 fn serve(d: &Path, db: &Path) -> (Server, u16) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_nomd"))
+    let mut child = process::command(env!("CARGO_BIN_EXE_nomd"))
         // Inside a Claude Code session the page still joins none.
         .env("CLAUDE_CODE_SESSION_ID", "web-test")
         .args(["web", "--port", "0"])
@@ -146,7 +148,7 @@ fn attached_images_show_on_the_item_page() {
     nomd(d, &db, &["attach", "1", "Tela de Login.png"]);
     assert_eq!(std::fs::read_dir(d.join("files")).unwrap().count(), 1);
     // An SVG (or anything not PNG, JPEG, GIF, WebP) is refused.
-    let svg = Command::new(env!("CARGO_BIN_EXE_nomd"))
+    let svg = process::command(env!("CARGO_BIN_EXE_nomd"))
         .env_remove("CLAUDE_CODE_SESSION_ID")
         .env("NOMD_KIND_JUDGE", "off")
         .args(["attach", "1", "x.svg"])

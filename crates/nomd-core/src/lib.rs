@@ -20,6 +20,7 @@ pub mod markdown;
 pub mod mdarchive;
 pub mod metrics;
 mod model;
+pub mod process;
 pub mod render;
 pub mod search;
 pub mod secrets;

@@ -1,10 +1,12 @@
 //! Phase 5 commands through the binary, in a real git repository.
 
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
+
+use nomd_core::process;
 
 fn run(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_nomd"))
+    process::command(env!("CARGO_BIN_EXE_nomd"))
         .env_remove("CLAUDE_CODE_SESSION_ID")
         .env("NOMD_KIND_JUDGE", "off")
         .args(args)
@@ -26,7 +28,7 @@ fn ok(dir: &Path, args: &[&str]) -> String {
 }
 
 fn git(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
+    let out = process::command("git")
         .args(args)
         .current_dir(dir)
         .output()

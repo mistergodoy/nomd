@@ -1,8 +1,7 @@
 use std::path::Path;
-use std::process::Command;
 
 use nomd_core::branch::Verdict;
-use nomd_core::{Actor, ItemPatch, Kind, LinkKind, NewItem, Status, Store};
+use nomd_core::{Actor, ItemPatch, Kind, LinkKind, NewItem, Status, Store, process};
 
 /// Closes work as the rules ask (#229): through in_progress, with a
 /// summary.
@@ -688,7 +687,7 @@ fn merge_keeps_everything() {
 }
 
 fn git(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
+    let out = process::command("git")
         .args(args)
         .current_dir(dir)
         .output()
@@ -976,7 +975,7 @@ fn an_old_departure_does_not_merge_a_branch() {
 /// `git` with its clock at `date`: the reflog's entries and the commits
 /// are dated then.
 fn git_at(dir: &Path, date: &str, args: &[&str]) {
-    let out = Command::new("git")
+    let out = process::command("git")
         .args(args)
         .env("GIT_COMMITTER_DATE", date)
         .env("GIT_AUTHOR_DATE", date)
