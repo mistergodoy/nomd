@@ -234,8 +234,19 @@ impl Patience {
 
     /// When a wait that starts now ends: a window later, or at `until`.
     fn deadline(self) -> Instant {
+        self.wait().0
+    }
+
+    /// When a wait that starts now ends ([`Patience::deadline`]), and
+    /// whether `until` cuts it short of a whole window: a wait that ran
+    /// its window out was not cut, even when `until` came right after it,
+    /// by the time the caller looks at the answer.
+    fn wait(self) -> (Instant, bool) {
         let end = Instant::now() + self.window;
-        self.until.map_or(end, |until| end.min(until))
+        match self.until {
+            Some(until) if until < end => (until, true),
+            _ => (end, false),
+        }
     }
 
     /// Whether `until` has passed: no more waiting.
@@ -319,8 +330,9 @@ fn busy(e: &rusqlite::Error) -> bool {
 
 /// What a unit test does at a step of an open (`step`): when it met
 /// another connection's lock, before it decides whether to wait again
-/// (the other connection lets go, moves the version, or holds on); or,
-/// `"opened"`, once a store opened with a deadline
+/// (the other connection lets go, moves the version, or holds on) or,
+/// `"copy busy"`, what to take the newest pre-v<N> copy it could not read
+/// for (time passes); or, `"opened"`, once a store opened with a deadline
 /// ([`crate::Store::open_within`], and so `open_until`) has the
 /// connection, before it reads the base branch (another connection takes
 /// the lock).
@@ -703,6 +715,12 @@ fn pre_migration_backup(conn: &Connection, found: i64, patience: Patience) -> Re
 /// wait short (a hook's) is an error instead: a moment more might have
 /// read it, and if it is the midway copy a new one could push it out of
 /// the rotation; the migration waits for an open that can read it.
+///
+/// Whether the deadline cut the wait short is settled when the wait
+/// starts ([`Patience::wait`]), not by the clock when the answer comes: a
+/// deadline that comes right after a whole window, by the time the busy
+/// answer is looked at, did not cut it, and the open goes on as without
+/// one.
 fn copied_version(copy: &Path, patience: Patience) -> Result<Option<i64>> {
     use rusqlite::OpenFlags;
     let Ok(mut conn) = Connection::open_with_flags(
@@ -711,13 +729,20 @@ fn copied_version(copy: &Path, patience: Patience) -> Result<Option<i64>> {
     ) else {
         return Ok(None);
     };
-    wait_until(&mut conn, patience.deadline())?;
-    match user_version(&conn) {
+    let (deadline, cut) = patience.wait();
+    wait_until(&mut conn, deadline)?;
+    let read = user_version(&conn);
+    if read.is_err() {
+        meanwhile("copy busy");
+    }
+    match read {
         Ok(copied) => Ok(Some(copied)),
-        Err(Error::Sqlite(e)) if busy(&e) && patience.over() => Err(Error::invalid(format!(
-            "reading the schema version of the backup {}: {e}",
-            copy.display()
-        ))),
+        Err(Error::Sqlite(e)) if busy(&e) && cut && patience.over() => {
+            Err(Error::invalid(format!(
+                "reading the schema version of the backup {}: {e}",
+                copy.display()
+            )))
+        }
         Err(_) => Ok(None),
     }
 }
@@ -1106,8 +1131,11 @@ mod tests {
     /// no midway copy, as before the hook's deadline: it migrates and
     /// takes another copy. Since f2ba95b it failed, and a command could
     /// not migrate while another process held that copy. So does an open
-    /// with a deadline later than the window. One whose deadline cut the
-    /// wait short (a hook's) fails without migrating or copying
+    /// with a deadline later than the window, also one that comes right
+    /// after it, by the time the open looks at the busy answer ("copy
+    /// busy"): the window ended the wait, not the deadline; it failed when
+    /// the deadline was looked at by the clock then. One whose deadline
+    /// cut the wait short (a hook's) fails without migrating or copying
     /// (`the_read_of_the_last_backup_waits_no_longer_than_the_deadline`,
     /// tests/migrate.rs).
     #[test]
@@ -1141,6 +1169,26 @@ mod tests {
             assert_eq!(user_version(&conn).unwrap(), schema_version(), "{name}");
             assert_eq!(backups(&dir, &prefix).unwrap().len(), 2, "{name}: a copy");
         }
+        // A deadline 400 ms after the window, come by the time the open
+        // looks at the busy answer: the window ended the wait.
+        let (path, dir, _whole) = held("right after");
+        let until = Instant::now() + Duration::from_millis(100 + 400);
+        let met = Rc::new(Cell::new(0));
+        let steps = {
+            let met = met.clone();
+            at_each_step(move |step| {
+                assert_eq!(step, "copy busy");
+                met.set(met.get() + 1);
+                std::thread::sleep(until.saturating_duration_since(Instant::now()));
+            })
+        };
+        let conn = prepare(Connection::open(&path).unwrap(), patience(100, Some(until)))
+            .unwrap_or_else(|e| panic!("right after: {e}"));
+        assert_eq!(met.get(), 1, "the copy was busy");
+        assert!(Instant::now() >= until);
+        assert_eq!(user_version(&conn).unwrap(), schema_version());
+        assert_eq!(backups(&dir, &prefix).unwrap().len(), 2, "a copy");
+        drop(steps);
         // A deadline before the window ends: it cut the wait.
         let (path, dir, _whole) = held("hook");
         let until = Instant::now() + Duration::from_millis(100);
