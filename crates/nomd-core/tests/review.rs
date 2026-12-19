@@ -3,8 +3,8 @@
 //! decision #591 chose them.
 
 use nomd_core::{
-    Actor, Choice, Error, ItemPatch, Kept, Kind, LinkKind, NewItem, OwnerAnswer, Status, Store,
-    session_holder,
+    Actor, Choice, Error, ItemPatch, Kept, Kind, LinkKind, NewItem, OwnerAnswer, ReturnedPriority,
+    Status, Store, session_holder,
 };
 
 fn store() -> Store {
@@ -328,12 +328,13 @@ fn a_subagents_returned_work_goes_to_the_to_do_list() {
 
 /// The priority of what is left goes with the return from review (#659):
 /// written in the same write as what is missing, its change recorded by
-/// the reviewer right after the reason; the to-do list reads it (the item
+/// the reviewer right after the status; the to-do list reads it (the item
 /// returned behind work it was ahead of). Refused for a status other than
 /// a return, out of range, without a reason and for an item not in
 /// review, each leaving the items as they were. The current priority
-/// keeps it, with no change recorded. `priority_before_return` says what
-/// it was when the work last came back, only while it differs.
+/// keeps it, with no change recorded. The return answers with the
+/// priority it found and the one it left, and `returned_priority` says
+/// both afterwards, whatever the priority became since.
 #[test]
 fn a_return_from_review_reassesses_the_priority() {
     let mut s = store();
@@ -367,14 +368,20 @@ fn a_return_from_review_reassesses_the_priority() {
     assert_eq!((i.status, i.priority), (Status::Open, 2));
     assert!(changes(&s, a, "priority").is_empty());
     assert!(changes(&s, b, "priority").is_empty());
-    assert_eq!(s.priority_before_return(a).unwrap(), None);
+    assert_eq!(s.returned_priority(a).unwrap(), None);
     assert_eq!(
         s.todo().unwrap().iter().map(|i| i.id).collect::<Vec<_>>(),
         [b]
     );
 
-    s.return_review(a, Status::Open, Some("no test for empty input"), Some(3))
+    let given = s
+        .return_review(a, Status::Open, Some("no test for empty input"), Some(3))
         .unwrap();
+    let three_from_one = ReturnedPriority {
+        before: 1,
+        given: 3,
+    };
+    assert_eq!(given, three_from_one);
     let i = s.get_item(a).unwrap();
     assert_eq!((i.status, i.priority), (Status::Open, 3));
     assert_eq!(i.review_note.as_deref(), Some("no test for empty input"));
@@ -382,7 +389,7 @@ fn a_return_from_review_reassesses_the_priority() {
         changes(&s, a, "priority"),
         [("1 -> 3".to_owned(), Some(two), None)]
     );
-    // Right after the reason, in the same write.
+    // Right after the status, in the same write.
     let fields: Vec<String> = s
         .connection()
         .prepare(
@@ -390,7 +397,7 @@ fn a_return_from_review_reassesses_the_priority() {
               WHERE target_type = 'item' AND target_id = ?1
                 AND id >= (SELECT max(id) FROM events
                             WHERE target_type = 'item' AND target_id = ?1
-                              AND field = 'review_note')
+                              AND field = 'status')
               ORDER BY id",
         )
         .unwrap()
@@ -398,32 +405,16 @@ fn a_return_from_review_reassesses_the_priority() {
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    assert_eq!(fields, ["review_note", "priority"]);
-    assert_eq!(s.priority_before_return(a).unwrap(), Some(1));
+    assert_eq!(fields[..2], ["status", "priority"], "{fields:?}");
+    assert!(fields.contains(&"review_note".to_owned()), "{fields:?}");
+    assert_eq!(s.returned_priority(a).unwrap(), Some(three_from_one));
     // The list reads it: the parser, P2, comes first now.
     assert_eq!(
         s.todo().unwrap().iter().map(|i| i.id).collect::<Vec<_>>(),
         [b, a]
     );
-
-    // Submitted again and returned with the priority it has: kept, and
-    // nothing recorded; it no longer differs from the last return's.
-    let three = s.start_session(Some("three")).unwrap();
-    s.start_item(Some(a), &session_holder(three)).unwrap();
-    s.submit_review(a, Some("empty input tested"), Some(&nothing()))
-        .unwrap();
-    s.end_session(None).unwrap();
-    s.set_session(Some(two));
-    s.start_review(Some(a), &session_holder(two)).unwrap();
-    s.return_review(a, Status::Open, Some("still no docs"), Some(3))
-        .unwrap();
-    let i = s.get_item(a).unwrap();
-    assert_eq!((i.status, i.priority), (Status::Open, 3));
-    assert_eq!(i.review_note.as_deref(), Some("still no docs"));
-    assert_eq!(changes(&s, a, "priority").len(), 1);
-    assert_eq!(s.priority_before_return(a).unwrap(), None);
-    // Changed after the return, what it was then; put back, nothing.
-    let mut set = |p| {
+    // Changed after the return: not what the return gave.
+    let set = |s: &mut Store, p| {
         s.update_item(
             a,
             ItemPatch {
@@ -432,10 +423,163 @@ fn a_return_from_review_reassesses_the_priority() {
             },
         )
         .unwrap();
-        s.priority_before_return(a).unwrap()
     };
-    assert_eq!(set(4), Some(3));
-    assert_eq!(set(3), None);
+    set(&mut s, 2);
+    assert_eq!(s.returned_priority(a).unwrap(), Some(three_from_one));
+
+    // Submitted again and returned with the priority it has: kept, and
+    // nothing recorded.
+    let three = s.start_session(Some("three")).unwrap();
+    s.start_item(Some(a), &session_holder(three)).unwrap();
+    s.submit_review(a, Some("empty input tested"), Some(&nothing()))
+        .unwrap();
+    s.end_session(None).unwrap();
+    s.set_session(Some(two));
+    s.start_review(Some(a), &session_holder(two)).unwrap();
+    let kept = ReturnedPriority {
+        before: 2,
+        given: 2,
+    };
+    assert_eq!(
+        s.return_review(a, Status::Open, Some("still no docs"), Some(2))
+            .unwrap(),
+        kept
+    );
+    let i = s.get_item(a).unwrap();
+    assert_eq!((i.status, i.priority), (Status::Open, 2));
+    assert_eq!(i.review_note.as_deref(), Some("still no docs"));
+    assert_eq!(changes(&s, a, "priority").len(), 2);
+    assert_eq!(s.returned_priority(a).unwrap(), Some(kept));
+    // Changed after the return, and put back: what the return left.
+    set(&mut s, 4);
+    assert_eq!(s.returned_priority(a).unwrap(), Some(kept));
+    set(&mut s, 2);
+    assert_eq!(s.returned_priority(a).unwrap(), Some(kept));
+}
+
+/// A branch discarded after a return does not make up the priority the
+/// work had then (#659): returned keeping P2, made P4 on another branch,
+/// that branch discarded. The discard puts P2 back, its change P2 -> P4
+/// undone and its own P4 -> P2 recorded: the return found P2, and left
+/// P2. The same when the return gave a priority, and when the branch
+/// undone held the return itself, which leaves it in review: the return
+/// before it counts. Nor is a submission undone a return: the discard
+/// puts the work back in progress, from review.
+#[test]
+fn a_discarded_branch_does_not_change_the_priority_of_a_return() {
+    let mut s = store();
+    let on = |s: &mut Store, branch: &str| {
+        s.set_location(Some(branch.into()), Some(format!("/wt/{branch}")));
+    };
+    let set = |s: &mut Store, id, p| {
+        s.update_item(
+            id,
+            ItemPatch {
+                priority: Some(p),
+                ..ItemPatch::default()
+            },
+        )
+        .unwrap();
+    };
+    on(&mut s, "main");
+    let a = task(&mut s, "Lexer");
+    let b = task(&mut s, "Parser");
+    let one = s.start_session(Some("one")).unwrap();
+    for id in [a, b] {
+        s.start_item(Some(id), &session_holder(one)).unwrap();
+        s.submit_review(id, Some("written"), Some(&nothing()))
+            .unwrap();
+    }
+    s.end_session(None).unwrap();
+    let two = s.start_session(Some("two")).unwrap();
+    let reviewer = session_holder(two);
+    s.start_review(Some(a), &reviewer).unwrap();
+    s.return_review(a, Status::Open, Some("no docs"), Some(2))
+        .unwrap();
+    s.start_review(Some(b), &reviewer).unwrap();
+    s.return_review(b, Status::Open, Some("no docs"), Some(3))
+        .unwrap();
+    let kept = ReturnedPriority {
+        before: 2,
+        given: 2,
+    };
+    let three_from_two = ReturnedPriority {
+        before: 2,
+        given: 3,
+    };
+    assert_eq!(s.returned_priority(a).unwrap(), Some(kept));
+    assert_eq!(s.returned_priority(b).unwrap(), Some(three_from_two));
+
+    on(&mut s, "feat");
+    set(&mut s, a, 4);
+    set(&mut s, b, 4);
+    assert_eq!(s.returned_priority(a).unwrap(), Some(kept));
+    on(&mut s, "main");
+    let plan = s.discard_branch("feat").unwrap();
+    assert!(plan.conflicts.is_empty(), "{:?}", plan.conflicts);
+    assert_eq!(s.get_item(a).unwrap().priority, 2);
+    assert_eq!(s.get_item(b).unwrap().priority, 3);
+    assert_eq!(
+        changes(&s, a, "priority")
+            .into_iter()
+            .map(|c| c.0)
+            .collect::<Vec<_>>(),
+        ["2 -> 4", "4 -> 2"]
+    );
+    assert_eq!(s.returned_priority(a).unwrap(), Some(kept));
+    assert_eq!(s.returned_priority(b).unwrap(), Some(three_from_two));
+
+    // The return itself on a branch discarded: back in review, P3 again.
+    let three = s.start_session(Some("three")).unwrap();
+    s.start_item(Some(b), &session_holder(three)).unwrap();
+    s.submit_review(b, Some("docs written"), Some(&nothing()))
+        .unwrap();
+    s.end_session(None).unwrap();
+    s.set_session(Some(two));
+    on(&mut s, "review");
+    s.start_review(Some(b), &reviewer).unwrap();
+    s.return_review(b, Status::Open, Some("docs wrong"), Some(1))
+        .unwrap();
+    assert_eq!(
+        s.returned_priority(b).unwrap(),
+        Some(ReturnedPriority {
+            before: 3,
+            given: 1,
+        })
+    );
+    on(&mut s, "main");
+    let plan = s.discard_branch("review").unwrap();
+    assert!(plan.conflicts.is_empty(), "{:?}", plan.conflicts);
+    let i = s.get_item(b).unwrap();
+    assert_eq!((i.status, i.priority), (Status::Review, 3));
+    assert_eq!(s.returned_priority(b).unwrap(), Some(three_from_two));
+
+    // A submission on a branch discarded: the discard puts back the work
+    // in progress (review -> in_progress), which is not a return.
+    s.return_review(b, Status::Open, Some("docs wrong"), Some(1))
+        .unwrap();
+    let one_from_three = ReturnedPriority {
+        before: 3,
+        given: 1,
+    };
+    let four = s.start_session(Some("four")).unwrap();
+    s.start_item(Some(b), &session_holder(four)).unwrap();
+    on(&mut s, "again");
+    s.submit_review(b, Some("docs fixed"), Some(&nothing()))
+        .unwrap();
+    on(&mut s, "main");
+    let plan = s.discard_branch("again").unwrap();
+    assert!(plan.conflicts.is_empty(), "{:?}", plan.conflicts);
+    let i = s.get_item(b).unwrap();
+    assert_eq!(
+        (i.status, i.review_note.as_deref()),
+        (Status::InProgress, Some("docs wrong"))
+    );
+    assert_eq!(
+        changes(&s, b, "status").last().map(|c| c.0.as_str()),
+        Some("review -> in_progress")
+    );
+    assert_eq!(s.returned_priority(b).unwrap(), Some(one_from_three));
 }
 
 /// Returned work that waits on other items (#625, from review): open

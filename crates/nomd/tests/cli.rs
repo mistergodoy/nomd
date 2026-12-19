@@ -1901,11 +1901,12 @@ fn work_leaving_review_from_the_cli_says_where_it_went() {
 
 /// #659 from the command line: returning work from review, --priority
 /// gives that of what is left, said in the answer and recorded in the
-/// history right after the reason, and the to-do list reads it; the
+/// history right after the status, and the to-do list reads it; the
 /// current one keeps it, with nothing recorded. Refused by name with
 /// another status, and for an item not in review, each leaving the item
-/// as it was. start of returned work says its priority and to reassess
-/// it, changed by the review or not; of other work, nothing.
+/// as it was. start of returned work says the priority the return left
+/// and to reassess it, changed by the review or not, and the one now when
+/// it changed since; of other work, nothing.
 #[test]
 fn a_return_from_review_takes_the_priority_from_the_cli() {
     let dir = tempfile::tempdir().unwrap();
@@ -1914,8 +1915,9 @@ fn a_return_from_review_takes_the_priority_from_the_cli() {
     ok(d, &db, &["add", "Write the lexer", "-p", "1"]); // #1
     ok(d, &db, &["add", "Write the parser"]); // #2
     ok(d, &db, &["add", "Write the docs"]); // #3
+    ok(d, &db, &["add", "Write the tests", "-p", "1"]); // #4
     ok(d, &db, &["review", "on", "task"]);
-    for id in ["1", "2"] {
+    for id in ["1", "2", "4"] {
         ok(d, &db, &["start", id]);
         let submit = [
             "status",
@@ -1974,11 +1976,15 @@ fn a_return_from_review_takes_the_priority_from_the_cli() {
     );
     let history = ok(d, &db, &["show", "1", "--history"]);
     let lines: Vec<&str> = history.lines().collect();
-    let note = lines
+    let status = lines
         .iter()
-        .position(|l| l.ends_with("review_note: - -> no test for empty input"))
+        .position(|l| l.ends_with("status: review -> open"))
         .unwrap_or_else(|| panic!("{history}"));
-    assert!(lines[note + 1].ends_with("priority: 1 -> 3"), "{history}");
+    assert!(lines[status + 1].ends_with("priority: 1 -> 3"), "{history}");
+    assert!(
+        history.contains("review_note: - -> no test for empty input"),
+        "{history}"
+    );
     let r = ok(
         d,
         &db,
@@ -2033,4 +2039,19 @@ fn a_return_from_review_takes_the_priority_from_the_cli() {
     );
     let r = ok(d, &db, &["start", "3"]);
     assert!(!r.contains("returned from review"), "{r}");
+    // Changed after the return: the one the return left, and the one now.
+    ok(
+        d,
+        &db,
+        &["status", "4", "open", "--reason", "no fuzzing", "-p", "3"],
+    );
+    ok(d, &db, &["update", "4", "--priority", "2"]);
+    let r = ok(d, &db, &["start", "4"]);
+    assert!(
+        r.contains(
+            "\nreturned from review at P3, P1 before the review, P2 now: reassess it if what is \
+             left calls for another (nomd update 4 --priority N)\n\n#4 Write the tests\n"
+        ),
+        "{r}"
+    );
 }

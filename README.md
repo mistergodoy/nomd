@@ -703,8 +703,9 @@ Two statuses keep work from ending, or stalling, out of sight:
   what was fixed, and what the review found missing may be worth less, so
   work returned for ever narrower cases stops jumping the to-do list. The
   reviewer is asked for it when the review starts; the current one keeps
-  it, and the change goes into the history next to the reason. `start` on
-  returned work says its priority, and whether the review changed it, to
+  it, and the change goes into the history with the return. `start` on
+  returned work says the priority the return left, the one before it when
+  the review changed it, and the one now when it changed since, to
   reassess it again. When what is left is a piece apart, approve the item
   and record the rest as a debt with its own priority.
 

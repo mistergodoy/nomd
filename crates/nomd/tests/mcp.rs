@@ -2716,11 +2716,12 @@ fn a_subagents_work_returned_from_review_goes_to_the_to_do_list() {
 /// #659 over MCP: the reviewer is asked, when the review starts, for the
 /// priority of what is left with what is missing; given with the return,
 /// it is said in the answer (changed, or kept when it is the item's) and
-/// recorded in the history right after the reason. Refused by name with
+/// recorded in the history right after the status. Refused by name with
 /// another status or with the owner's answer, and for an item not in
 /// review, each leaving the item as it was. start of returned work says
-/// its priority and to reassess it, changed by the review or not; of
-/// other work, nothing.
+/// the priority the return left and to reassess it, changed by the review
+/// or not, and the one now when it changed since; of other work,
+/// nothing.
 #[test]
 fn a_return_from_review_takes_the_priority_over_mcp() {
     let dir = tempfile::tempdir().unwrap();
@@ -2730,6 +2731,7 @@ fn a_return_from_review_takes_the_priority_over_mcp() {
         ("Write the parser", 1),
         ("Write the lexer", 2),
         ("Write the docs", 2),
+        ("Write the tests", 2),
     ] {
         s.create_item(nomd_core::NewItem {
             priority,
@@ -2745,7 +2747,7 @@ fn a_return_from_review_takes_the_priority_over_mcp() {
 
     let mut a = Client::spawn_as(&db, Some("cc-main"));
     a.initialize();
-    for id in [1, 2] {
+    for id in [1, 2, 4] {
         a.ok("start", json!({"id": id}));
         a.ok("set_status", submit(id));
     }
@@ -2804,11 +2806,15 @@ fn a_return_from_review_takes_the_priority_over_mcp() {
     );
     let history = b.ok("show", json!({"id": 1, "history": true, "full": true}));
     let lines: Vec<&str> = history.lines().collect();
-    let note = lines
+    let status = lines
         .iter()
-        .position(|l| l.ends_with("review_note: - -> no test for empty input"))
+        .position(|l| l.ends_with("status: review -> in_progress"))
         .unwrap_or_else(|| panic!("{history}"));
-    assert!(lines[note + 1].ends_with("priority: 1 -> 3"), "{history}");
+    assert!(lines[status + 1].ends_with("priority: 1 -> 3"), "{history}");
+    assert!(
+        history.contains("review_note: - -> no test for empty input"),
+        "{history}"
+    );
     b.ok("start", json!({"id": 2, "review": true}));
     let r = b.ok(
         "set_status",
@@ -2818,6 +2824,14 @@ fn a_return_from_review_takes_the_priority_over_mcp() {
         r,
         "#2 returned from review -> open: in the to-do list\npriority P2 kept for what is left"
     );
+    // Kept, then changed after the return.
+    b.ok("start", json!({"id": 4, "review": true}));
+    let r = b.ok(
+        "set_status",
+        json!({"id": 4, "status": "open", "reason": "no fuzzing", "priority": 2}),
+    );
+    assert!(r.ends_with("\npriority P2 kept for what is left"), "{r}");
+    b.ok("update_item", json!({"id": 4, "priority": 4}));
     b.close();
 
     let mut a = Client::spawn_as(&db, Some("cc-main"));
@@ -2844,6 +2858,15 @@ fn a_return_from_review_takes_the_priority_over_mcp() {
     assert!(
         r.starts_with(&format!(
             "#3 -> in_progress, claimed by session-{main}\n\n#3 Write the docs\n"
+        )),
+        "{r}"
+    );
+    let r = a.ok("start", json!({"id": 4}));
+    assert!(
+        r.starts_with(&format!(
+            "#4 -> in_progress, claimed by session-{main}\nreturned from review at P2, its \
+             priority before the review, P4 now: reassess it if what is left calls for another \
+             (update_item with priority)\n\n"
         )),
         "{r}"
     );

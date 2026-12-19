@@ -637,11 +637,12 @@ Dois status evitam que trabalho termine, ou pare, fora de vista:
   a que foi corrigida, e o que a revisão achou faltando pode valer menos,
   então o trabalho devolvido por casos cada vez mais estreitos para de
   furar a fila A Fazer. O revisor é lembrado disso quando a revisão começa;
-  a prioridade atual a mantém, e a mudança fica no histórico junto do
-  motivo. O `start` de um trabalho devolvido diz a prioridade, e se a
-  revisão a mudou, para ser reavaliada de novo. Quando o que sobrou é um
-  pedaço independente, aprove o item e registre o resto como um débito com
-  prioridade própria.
+  a prioridade atual a mantém, e a mudança fica no histórico com a
+  devolução. O `start` de um trabalho devolvido diz a prioridade que a
+  devolução deixou, a de antes quando a revisão a mudou, e a de agora
+  quando ela mudou depois, para ser reavaliada de novo. Quando o que
+  sobrou é um pedaço independente, aprove o item e registre o resto como
+  um débito com prioridade própria.
 
   ```sh
   nomd status 12 open --reason "falta teste de entrada vazia" --priority 3

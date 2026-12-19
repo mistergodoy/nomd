@@ -2103,9 +2103,9 @@ fn dispatch(
             } else if priority.is_some() {
                 // Only out of review (#659): the store refuses it for an
                 // item that is not there.
-                store.return_review(id, status, reason.as_deref(), priority)?;
+                let given = store.return_review(id, status, reason.as_deref(), priority)?;
                 done = mcp::returned_line(store, id, status)?;
-                done.push_str(&mcp::priority_given_line(store, id)?);
+                done.push_str(&mcp::priority_given_line(given));
             } else {
                 store.set_status(id, status, reason.as_deref())?;
                 if before.status == Status::Review {

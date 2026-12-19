@@ -1004,16 +1004,19 @@ impl Store {
     /// left (#659): the urgent part is often what was fixed, and what the
     /// review found missing may be worth less (or more). Given, it is
     /// written in the same write as the return, its change recorded in the
-    /// history next to the reason; the current one keeps it, and none
-    /// leaves it as it was. Refused for an item not in review: the
-    /// priority otherwise changes with [`Store::update_item`].
+    /// history right after the status; the current one keeps it, and none
+    /// leaves it as it was. Returns the priority the item had and the one
+    /// the return left it with, as this write found and wrote them, not
+    /// read again after it: another write may have changed it since.
+    /// Refused for an item not in review: the priority otherwise changes
+    /// with [`Store::update_item`].
     pub fn return_review(
         &mut self,
         id: i64,
         status: Status,
         reason: Option<&str>,
         priority: Option<u8>,
-    ) -> Result<()> {
+    ) -> Result<ReturnedPriority> {
         if !matches!(status, Status::InProgress | Status::Open) {
             return Err(Error::invalid(format!(
                 "work returns from review to in_progress or open, not {status}"
@@ -1022,7 +1025,7 @@ impl Store {
         if let Some(p) = priority {
             check_priority(p)?;
         }
-        self.apply_status(
+        let (_, before) = self.change_status(
             id,
             status,
             StatusChange {
@@ -1030,34 +1033,63 @@ impl Store {
                 priority,
                 ..StatusChange::default()
             },
-        )
-        .map(drop)
+        )?;
+        Ok(ReturnedPriority {
+            before,
+            given: priority.unwrap_or(before),
+        })
     }
 
-    /// The priority item `id` had when it last came back from review, if
-    /// it has changed since (#659): by the review, with the return
-    /// ([`Store::return_review`]), or after it. `None` when it has not,
-    /// and for work never returned.
-    pub fn priority_before_return(&self, id: i64) -> Result<Option<u8>> {
-        let was: Option<String> = self
+    /// The priority of item `id` around its last return from review
+    /// (#659): the one it had then and the one the return left it with
+    /// ([`Store::return_review`]), whatever it is now. `None` for work never
+    /// returned.
+    ///
+    /// Read from the history as the values in force at the return, not
+    /// inferred from what came after it: the one it had is the
+    /// `old_value` of the first change to the priority after the return,
+    /// undone or not (a discarded branch's change was in force until the
+    /// discard, whose own change puts it back: the `old_value` of neither
+    /// is what the priority was at the return), and the current one when
+    /// nothing changed it since. The one given is the change the return
+    /// wrote right after its status ([`Store::return_review`]), none when
+    /// it kept the priority: the event right after a return's status is
+    /// always one of its own, since a return writes more than its status
+    /// (what is missing becomes the item's `review_note`, none in review).
+    /// A return undone, or the status a discard puts back
+    /// ([`crate::branch::DISCARD`]), is not a return.
+    pub fn returned_priority(&self, id: i64) -> Result<Option<ReturnedPriority>> {
+        let row: Option<(Option<String>, Option<String>)> = self
             .conn
             .query_row(
-                "SELECT e.old_value FROM events e
-                  WHERE e.target_type = 'item' AND e.target_id = ?1
-                    AND e.field = 'priority' AND e.reverted_at IS NULL
-                    AND e.id > (SELECT max(r.id) FROM events r
-                                 WHERE r.target_type = 'item' AND r.target_id = ?1
-                                   AND r.field = 'status' AND r.old_value = 'review'
-                                   AND r.new_value IN ('open', 'in_progress')
-                                   AND r.reverted_at IS NULL)
-                  ORDER BY e.id LIMIT 1",
-                [id.to_string()],
-                |r| r.get(0),
+                "SELECT (SELECT e.old_value FROM events e
+                          WHERE e.target_type = 'item' AND e.target_id = r.target_id
+                            AND e.field = 'priority' AND e.id > r.id
+                          ORDER BY e.id LIMIT 1),
+                        (SELECT g.new_value FROM events g
+                          WHERE g.id = r.id + 1 AND g.target_type = 'item'
+                            AND g.target_id = r.target_id AND g.field = 'priority')
+                   FROM events r
+                  WHERE r.target_type = 'item' AND r.target_id = ?1 AND r.field = 'status'
+                    AND r.old_value = 'review' AND r.new_value IN ('open', 'in_progress')
+                    AND r.reverted_at IS NULL AND coalesce(r.branch, '') NOT GLOB ?2
+                  ORDER BY r.id DESC LIMIT 1",
+                params![id.to_string(), format!("{}*", crate::branch::DISCARD)],
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .optional()?
-            .flatten();
-        let now = get_item(&self.conn, id)?.priority;
-        Ok(was.and_then(|p| p.parse::<u8>().ok()).filter(|p| *p != now))
+            .optional()?;
+        let Some((was, given)) = row else {
+            return Ok(None);
+        };
+        let parse = |v: Option<String>| v.and_then(|p| p.parse::<u8>().ok());
+        let before = match parse(was) {
+            Some(p) => p,
+            None => get_item(&self.conn, id)?.priority,
+        };
+        Ok(Some(ReturnedPriority {
+            before,
+            given: parse(given).unwrap_or(before),
+        }))
     }
 
     /// Changes the status with what goes with it, in one write: see
@@ -1070,6 +1102,17 @@ impl Store {
         status: Status,
         ch: StatusChange<'_>,
     ) -> Result<Status> {
+        self.change_status(id, status, ch).map(|(s, _)| s)
+    }
+
+    /// [`Store::apply_status`], with the priority the item had before
+    /// the write too, as the write found it.
+    fn change_status(
+        &mut self,
+        id: i64,
+        status: Status,
+        ch: StatusChange<'_>,
+    ) -> Result<(Status, u8)> {
         let reason = clean_opt(ch.reason);
         secrets::refuse_opt("the reason", reason)?;
         self.write(|w| {
@@ -1314,6 +1357,14 @@ impl Store {
                 Ok(())
             };
             field("status", Some(cur.status.as_str()), Some(status.as_str()))?;
+            // The priority a return gives (#659) right after its status,
+            // in the same write: `returned_priority` finds it there, and
+            // nowhere else, since a change made later is not the return's.
+            field(
+                "priority",
+                Some(&cur.priority.to_string()),
+                Some(&priority.to_string()),
+            )?;
             field("blocked_reason", cur.blocked_reason.as_deref(), wait)?;
             field("choices", stored_choices.as_deref(), choices.as_deref())?;
             field(
@@ -1326,14 +1377,8 @@ impl Store {
             }
             field("resolution", cur.resolution.as_deref(), resolution)?;
             field("review_note", cur.review_note.as_deref(), review_note)?;
-            // Next to the reason the review gave (#659).
-            field(
-                "priority",
-                Some(&cur.priority.to_string()),
-                Some(&priority.to_string()),
-            )?;
             field("body", cur.body.as_deref(), body)?;
-            Ok(status)
+            Ok((status, cur.priority))
         })
     }
 
@@ -3817,6 +3862,17 @@ pub struct Answered {
     pub status: Status,
     /// Open work the item blocks: it starts when the item is done.
     pub waiting: Vec<i64>,
+}
+
+/// The priority of work around its return from review (#659):
+/// [`Store::return_review`] and [`Store::returned_priority`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReturnedPriority {
+    /// The one the item had when the work came back, before the return.
+    pub before: u8,
+    /// The one the return left it with, that of what is left: `before`
+    /// when the review kept it.
+    pub given: u8,
 }
 
 /// `a) label: text`, as an alternative is shown and recorded; one that

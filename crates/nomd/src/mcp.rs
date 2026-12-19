@@ -150,8 +150,8 @@ use nomd_core::context::Piece;
 use nomd_core::session_log::{CallVia, NewCall};
 use nomd_core::topics::{NewTopic, TopicPatch};
 use nomd_core::{
-    Interrupt, ItemFilter, ItemPatch, Kept, Kind, LinkKind, NewItem, OpenedBy, RefKind, SessionKey,
-    SessionSeen, Status, Store, render,
+    Interrupt, ItemFilter, ItemPatch, Kept, Kind, LinkKind, NewItem, OpenedBy, RefKind,
+    ReturnedPriority, SessionKey, SessionSeen, Status, Store, render,
 };
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::{ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router};
@@ -1025,19 +1025,24 @@ pub fn returned_line(s: &Store, id: i64, to: Status) -> nomd_core::Result<String
 /// The priority work just returned from review with one has (#659), said
 /// after [`returned_line`]: `\npriority P1 -> P3, that of what is left`,
 /// or `\npriority P2 kept for what is left` when the one given was the
-/// item's.
-pub fn priority_given_line(s: &Store, id: i64) -> nomd_core::Result<String> {
-    let now = s.get_item(id)?.priority;
-    Ok(match s.priority_before_return(id)? {
-        Some(was) => format!("\npriority P{was} -> P{now}, that of what is left"),
-        None => format!("\npriority P{now} kept for what is left"),
-    })
+/// item's. From the values the return wrote, `p`: read again, the item may
+/// have a priority another write gave it since.
+pub fn priority_given_line(p: ReturnedPriority) -> String {
+    if p.before == p.given {
+        format!("\npriority P{} kept for what is left", p.given)
+    } else {
+        format!(
+            "\npriority P{} -> P{}, that of what is left",
+            p.before, p.given
+        )
+    }
 }
 
 /// What `start` says of work returned from review (#659), after its first
-/// line: the priority it has, whether it changed since the return (by the
-/// review or after), and to reassess it, since what was urgent is often
-/// what was fixed. Empty for work not returned (no `review_note`).
+/// line: the priority the return left, the one before it when the review
+/// changed it, the one now when it changed since, and to reassess it,
+/// since what was urgent is often what was fixed. Empty for work not
+/// returned (no `review_note`).
 pub fn returned_start_line(s: &Store, id: i64, via: Via) -> nomd_core::Result<String> {
     let i = s.get_item(id)?;
     if i.review_note.is_none() {
@@ -1048,16 +1053,31 @@ pub fn returned_start_line(s: &Store, id: i64, via: Via) -> nomd_core::Result<St
         Via::Cli => format!("nomd update {id} --priority N"),
     };
     let now = i.priority;
-    Ok(match s.priority_before_return(id)? {
-        Some(was) => format!(
-            "returned from review at P{now}, P{was} before the review: reassess it if what is \
-             left calls for another ({set})\n"
-        ),
-        None => format!(
-            "returned from review at P{now}, its priority before the review: what was urgent \
+    let p = s.returned_priority(id)?.unwrap_or(ReturnedPriority {
+        before: now,
+        given: now,
+    });
+    let given = p.given;
+    if p.before == given && now == given {
+        return Ok(format!(
+            "returned from review at P{given}, its priority before the review: what was urgent \
              may be what was fixed, and what is left worth less. Reassess it ({set})\n"
-        ),
-    })
+        ));
+    }
+    let before = if p.before == given {
+        "its priority before the review".to_owned()
+    } else {
+        format!("P{} before the review", p.before)
+    };
+    let since = if now == given {
+        String::new()
+    } else {
+        format!(", P{now} now")
+    };
+    Ok(format!(
+        "returned from review at P{given}, {before}{since}: reassess it if what is left calls \
+         for another ({set})\n"
+    ))
 }
 
 /// Where the to-do list leaves item `id` out (#625): `, but outside the
@@ -1778,9 +1798,9 @@ impl Nomd {
                 // Only out of review (#659): the store refuses it for an
                 // item that is not there, under its write lock.
                 _ if p.priority.is_some() => {
-                    s.return_review(p.id, status, reason.as_deref(), p.priority)?;
+                    let given = s.return_review(p.id, status, reason.as_deref(), p.priority)?;
                     done = returned_line(s, p.id, status)?;
-                    done.push_str(&priority_given_line(s, p.id)?);
+                    done.push_str(&priority_given_line(given));
                 }
                 _ if before.status == Status::AwaitingOwner
                     && (choice.is_some() || answer.is_some()) =>
