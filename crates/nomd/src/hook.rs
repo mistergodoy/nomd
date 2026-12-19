@@ -227,21 +227,25 @@ impl Event {
         }
     }
 
-    /// The tools `harness` runs the hook for, one settings group each (the
-    /// `matcher`); `[None]`: the event has no matcher. `shell`: the hook
-    /// also runs before every shell command (rules with a command trigger,
-    /// #202), one group per tool that runs one ([`Harness::shell_tools`]):
-    /// an install from before #264, with only `Bash`, gets the others.
-    /// Codex reads `mcp__nomd__.*` as a pattern and `Bash` as a name, as
-    /// Claude Code does. Codex's SessionStart names the sources it runs
-    /// for (`codex::START_MATCHER`); Claude Code's runs for every one.
-    pub(crate) fn matchers(self, harness: Harness, shell: bool) -> Vec<Option<&'static str>> {
-        match (self, harness) {
-            (Event::PreToolUse, _) => std::iter::once(NOMD_TOOLS)
-                .chain(harness.shell_tools().iter().copied().filter(|_| shell))
+    /// The tools Claude Code runs the hook for, one settings group each
+    /// (the `matcher`); `[None]`: the event has no matcher. `shell`: the
+    /// hook also runs before every shell command (rules with a command
+    /// trigger, #202), one group per tool that runs one
+    /// ([`Harness::shell_tools`]): an install from before #264, with only
+    /// `Bash`, gets the others. Codex's are what its hooks run for, read
+    /// as it reads a matcher (`codex::install_hooks`).
+    pub(crate) fn matchers(self, shell: bool) -> Vec<Option<&'static str>> {
+        match self {
+            Event::PreToolUse => std::iter::once(NOMD_TOOLS)
+                .chain(
+                    Harness::ClaudeCode
+                        .shell_tools()
+                        .iter()
+                        .copied()
+                        .filter(|_| shell),
+                )
                 .map(Some)
                 .collect(),
-            (Event::SessionStart, Harness::Codex) => vec![Some(crate::codex::START_MATCHER)],
             _ => vec![None],
         }
     }
@@ -259,8 +263,8 @@ impl Event {
 }
 
 /// The PreToolUse matcher: the tools of the MCP server registered as
-/// `nomd` (what `init` registers).
-const NOMD_TOOLS: &str = "mcp__nomd__.*";
+/// `nomd` (what `init` registers), for Claude Code and Codex.
+pub(crate) const NOMD_TOOLS: &str = "mcp__nomd__.*";
 
 /// The time limit `init --hooks` gives each hook. Claude Code kills a hook
 /// that passes it and takes nothing from it: what a hook waits for (the
@@ -2025,7 +2029,7 @@ pub fn install(settings: &mut serde_json::Value, shell: bool) -> Result<Installe
                 done.converted += 1;
             }
         }
-        for matcher in event.matchers(Harness::ClaudeCode, shell) {
+        for matcher in event.matchers(shell) {
             if has_command(groups, event, matcher) {
                 continue;
             }

@@ -29,6 +29,8 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock", "s
 ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 # Codex's config.toml, merged keeping its comments and order (#649).
 toml_edit = "0.25.22"
+# Codex's hook matchers, read as Codex reads them: with this crate (#649).
+regex = "1.13"
 
 [dev-dependencies]
 rusqlite.workspace = true

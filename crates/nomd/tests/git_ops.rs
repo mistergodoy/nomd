@@ -3197,7 +3197,7 @@ fn codexs_folder_is_kept_out_of_git() {
         let status = git_out(d, &["status", "--porcelain", "--untracked-files=all"]);
         assert_eq!(
             status.contains(".codex/"),
-            out.contains("note: .codex/ was added"),
+            out.contains("note: .codex/ was added") || out.contains("note: .codex/ is already in"),
             "{status}\n{out}"
         );
         out
@@ -3227,6 +3227,14 @@ fn codexs_folder_is_kept_out_of_git() {
         "{out}"
     );
     assert!(!out.contains("git has files of .codex/"), "{out}");
+    assert_eq!(std::fs::read_to_string(&exclude).unwrap(), ".codex/\n");
+    // Review of 5ccdc59: run again, the line already there is not added
+    // once more, and init says it does not hold.
+    let out = init(d);
+    assert!(
+        out.contains("note: .codex/ is already in ") && !out.contains(".codex/ added"),
+        "{out}"
+    );
     assert_eq!(std::fs::read_to_string(&exclude).unwrap(), ".codex/\n");
 
     // Files of .codex/ in git: said.

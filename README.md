@@ -423,10 +423,13 @@ worktree's `.codex/`:
   own.
 
 Both are merged into what is there: other hooks and servers, the settings
-and the TOML's comments are kept, and a second run changes nothing. What is
-there of nomd's is put right: its hook under another matcher (a SessionStart
-of `startup` alone) moves to nomd's, and its server, already running `nomd
-mcp --harness codex`, gets the variables its `env_vars` lacks, yours kept.
+and the TOML's comments are kept, and a second run changes nothing. A hook
+of nomd's already there is read by what Codex runs it for: under a matcher of
+yours that covers nomd's (`*`, `Bash|mcp__nomd__.*`) it stays as it is, with
+its options, and only what no hook of nomd's runs for is added (a SessionStart
+of `startup` alone gets a group of `resume|clear|compact|fork`). nomd's
+server, already running `nomd mcp --harness codex`, gets the variables its
+`env_vars` lacks, yours kept.
 `.codex/` goes into the repository's `.git/info/exclude`, unless git already
 leaves it out (git is asked, so its negations and order count); `init` says
 when a `.gitignore` takes it back in. Codex reads a project's

@@ -2079,12 +2079,13 @@ fn init_writes_codexs_files_keeping_what_is_there() {
 }
 
 /// Review of f1a6e3e (#649): what is there of nomd's in Codex's files is
-/// put right, not taken as installed. Its start hook under `startup` alone
-/// (Codex would not run it on resume nor after a compaction) goes under
-/// every source nomd needs; its server, written by hand without
-/// `env_vars`, gets nomd's: in a project whose database only `NOMD_DB`
-/// names, the hooks find it and the server, without the variable, would
-/// not. The user's hook beside nomd's stays as it was. Then a run changes
+/// completed, not taken as installed. Its start hook under `startup` alone
+/// (Codex would not run it on resume nor after a compaction) gets a group
+/// for the other sources nomd needs, the user's group, with nomd's hook and
+/// its own beside it, staying as it was (review of 5ccdc59: nomd's hook
+/// with its options); its server, written by hand without `env_vars`, gets
+/// nomd's: in a project whose database only `NOMD_DB` names, the hooks find
+/// it and the server, without the variable, would not. Then a run changes
 /// nothing.
 #[test]
 fn init_puts_right_what_is_there_of_nomds_in_codexs_files() {
@@ -2095,13 +2096,13 @@ fn init_puts_right_what_is_there_of_nomds_in_codexs_files() {
     std::fs::create_dir_all(&folder).unwrap();
     let hooks_path = folder.join("hooks.json");
     let config_path = folder.join("config.toml");
+    let theirs = json!({"matcher": "startup", "hooks": [
+        {"type": "command", "command": "echo hi"},
+        {"type": "command", "command": "nomd hook --harness codex session-start", "timeout": 9},
+    ]});
     std::fs::write(
         &hooks_path,
-        json!({"hooks": {"SessionStart": [{"matcher": "startup", "hooks": [
-            {"type": "command", "command": "echo hi"},
-            {"type": "command", "command": "nomd hook --harness codex session-start", "timeout": 30},
-        ]}]}})
-        .to_string(),
+        json!({"hooks": {"SessionStart": [theirs.clone()]}}).to_string(),
     )
     .unwrap();
     std::fs::write(
@@ -2112,17 +2113,15 @@ fn init_puts_right_what_is_there_of_nomds_in_codexs_files() {
     .unwrap();
 
     let out = ok(d, &db, &["init", "--harness", "codex"], &[]);
-    assert!(out.contains("Codex hooks corrected: 1 of nomd's"), "{out}");
+    assert!(out.contains("Codex hooks installed"), "{out}");
+    assert!(!out.contains("Codex hooks corrected"), "{out}");
     assert!(out.contains("added to its env_vars (NOMD_DB, "), "{out}");
     let hooks: Value =
         serde_json::from_str(&std::fs::read_to_string(&hooks_path).unwrap()).unwrap();
     let start = hooks["hooks"]["SessionStart"].as_array().unwrap();
-    assert_eq!(
-        start[0],
-        json!({"matcher": "startup", "hooks": [{"type": "command", "command": "echo hi"}]})
-    );
     assert_eq!(start.len(), 2, "{start:?}");
-    assert_eq!(start[1]["matcher"], "startup|resume|clear|compact|fork");
+    assert_eq!(start[0], theirs);
+    assert_eq!(start[1]["matcher"], "resume|clear|compact|fork");
     assert_eq!(
         start[1]["hooks"][0]["command"],
         "nomd hook --harness codex session-start"
@@ -2144,14 +2143,68 @@ fn init_puts_right_what_is_there_of_nomds_in_codexs_files() {
     assert_eq!(std::fs::read_to_string(&hooks_path).unwrap(), raw);
     assert_eq!(std::fs::read_to_string(&config_path).unwrap(), toml);
 
-    // nomd's own group narrowed by hand, nothing else missing: put right,
-    // where it is, and written.
-    let mut narrowed: Value = serde_json::from_str(&raw).unwrap();
-    narrowed["hooks"]["SessionStart"][1]["matcher"] = json!("startup|resume");
-    std::fs::write(&hooks_path, narrowed.to_string()).unwrap();
+    // Its start hook for every source: Codex's server points to the guide.
+    // Under `startup` alone, as before init, it is not installed as init
+    // installs it, and the server gives the whole guide.
+    let instructions = || {
+        let (server, info) = Server::start(d, &db, &["--harness", "codex"], &[]);
+        let text = info["instructions"].as_str().unwrap().to_owned();
+        server.close();
+        text
+    };
+    assert!(instructions().contains("opens every session"));
+    std::fs::write(
+        &hooks_path,
+        json!({"hooks": {"SessionStart": [theirs]}}).to_string(),
+    )
+    .unwrap();
+    assert!(instructions().contains("not in markdown files"));
+}
+
+/// Review of 5ccdc59 (#649): nomd's hook before tools under the user's
+/// matcher `Bash|mcp__nomd__.*`, with an option of theirs, and no rule with
+/// a command trigger: `init` kept only a group of nomd's tools, and a rule
+/// made later did not reach Bash until `init` ran again. Now it is kept as
+/// it is, with nothing added; a rule with a command trigger finds its hook
+/// before Bash installed (no note), and `init` still changes nothing.
+#[test]
+fn init_keeps_a_codex_hook_the_user_gave_more_than_nomds() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    let folder = d.join(".codex");
+    std::fs::create_dir_all(&folder).unwrap();
+    let hooks_path = folder.join("hooks.json");
+    let theirs = json!({"matcher": "Bash|mcp__nomd__.*", "hooks": [
+        {"type": "command", "command": "nomd hook --harness codex pre-tool-use", "timeout": 9},
+    ]});
+    std::fs::write(
+        &hooks_path,
+        json!({"hooks": {"PreToolUse": [theirs.clone()]}}).to_string(),
+    )
+    .unwrap();
+
     let out = ok(d, &db, &["init", "--harness", "codex"], &[]);
-    assert!(out.contains("Codex hooks corrected: 1 of nomd's"), "{out}");
-    assert!(!out.contains("Codex hooks installed"), "{out}");
+    assert!(out.contains("Codex hooks installed"), "{out}");
+    let raw = std::fs::read_to_string(&hooks_path).unwrap();
+    let hooks: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(hooks["hooks"]["PreToolUse"], json!([theirs]), "{raw}");
+
+    let note = ok(
+        d,
+        &db,
+        &[
+            "rule",
+            "add",
+            "Tag only from main",
+            "--when-cmd",
+            "git tag*",
+        ],
+        &[],
+    );
+    assert!(!note.contains("note:"), "{note}");
+    let out = ok(d, &db, &["init", "--harness", "codex"], &[]);
+    assert!(out.contains("Codex hooks already installed"), "{out}");
     assert_eq!(std::fs::read_to_string(&hooks_path).unwrap(), raw);
 }
 

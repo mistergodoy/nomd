@@ -369,10 +369,13 @@ no `.codex/` da worktree:
 
 Os dois são mesclados com o que já existe: outros hooks e servidores, as
 configurações e os comentários do TOML ficam, e rodar de novo não muda nada.
-O que já há do nomd é corrigido: o hook dele sob outro matcher (um
-SessionStart só de `startup`) passa para o do nomd, e o servidor dele, que
-já roda `nomd mcp --harness codex`, ganha as variáveis que faltam no
-`env_vars`, mantidas as suas. O `.codex/` entra no `.git/info/exclude` do
+Um hook do nomd que já está lá é lido pelo que o Codex o roda: sob um
+matcher seu que cobre o do nomd (`*`, `Bash|mcp__nomd__.*`) ele fica como
+está, com as opções dele, e só se acrescenta o que nenhum hook do nomd cobre
+(um SessionStart só de `startup` ganha um grupo de
+`resume|clear|compact|fork`). O servidor do nomd, que já roda `nomd mcp
+--harness codex`, ganha as variáveis que faltam no `env_vars`, mantidas as
+suas. O `.codex/` entra no `.git/info/exclude` do
 repositório, a menos que o git já o deixe de fora (o git é consultado, então
 as negações e a ordem dele contam); o `init` avisa quando um `.gitignore` o
 traz de volta. O Codex só lê o

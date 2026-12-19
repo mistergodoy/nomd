@@ -10,9 +10,12 @@
 //!   ([`START_MATCHER`]), `compact` (a new context window, as in Claude
 //!   Code) and `fork` included; and PreToolUse on nomd's tools
 //!   (`mcp__nomd__.*`), and on `Bash` once a rule has a command trigger
-//!   (#202). SessionEnd asks for the most Codex gives
-//!   it, [`SESSION_END_TIMEOUT`] seconds (its default is 1); the others for
-//!   `hook::TIMEOUT`. A hook that brings context asks for no
+//!   (#202): before that, it would put a shell of Codex's and a nomd
+//!   before each command of the agent's for nothing (`cmd /C` on Windows,
+//!   a login shell elsewhere, which reads the user's profile), and the
+//!   note of a new command trigger names `init` (`hook::shell_hook_note`).
+//!   SessionEnd asks for the most Codex gives it, [`SESSION_END_TIMEOUT`]
+//!   seconds (its default is 1); the others for `hook::TIMEOUT`. A hook that brings context asks for no
 //!   `additionalContextLimit` (0): Codex would otherwise put what passes
 //!   about 2,500 tokens in a file and give the agent its head and tail,
 //!   which the start never reaches in Codex's measure
@@ -32,10 +35,12 @@
 //! Both files are merged, never overwritten: every other hook, server and
 //! setting is kept, with the TOML's comments and order (`toml_edit`), and
 //! what is already there is not added again, so a second run changes
-//! nothing. What is there of nomd's is put right: its hook in a group of a
-//! matcher it does not write (a SessionStart of `startup` alone, written by
-//! hand or by the install of f1a6e3e, which wrote none) moves to nomd's
-//! matcher ([`install_hooks`]); its server, already running `nomd mcp
+//! nothing. nomd's hooks already there are read by what Codex runs them
+//! for, their matchers read as Codex reads them ([`install_hooks`]): one
+//! that runs where nomd needs it is kept as it is, under any matcher
+//! (`Bash|mcp__nomd__.*`, `*`, none) and with its options, and only what
+//! none runs for is added (a SessionStart of `startup` alone gets
+//! `resume|clear|compact|fork`). nomd's server, already running `nomd mcp
 //! --harness codex`, gets the variables of [`FORWARDED_ENV`] its `env_vars`
 //! lacks, the user's kept ([`add_server`]). Each file is read and tried
 //! before anything is made ([`Setup::read`]): one nomd cannot merge into
@@ -215,15 +220,211 @@ fn runs(handler: &serde_json::Value, event: Event) -> bool {
     })
 }
 
-/// Whether a group of `groups` (`hooks.<Event>`) runs nomd's Codex hook for
-/// `event`; with `matcher`, a group of that matcher.
-fn has_handler(groups: &[serde_json::Value], event: Event, matcher: Option<&str>) -> bool {
-    groups.iter().any(|g| {
-        (matcher.is_none() || g["matcher"].as_str() == matcher)
-            && g["hooks"]
-                .as_array()
-                .is_some_and(|hs| hs.iter().any(|h| runs(h, event)))
-    })
+/// Whether the group `group` (of `hooks.<Event>`) has a handler that runs
+/// nomd's Codex hook for `event`.
+fn has_nomds(group: &serde_json::Value, event: Event) -> bool {
+    group["hooks"]
+        .as_array()
+        .is_some_and(|hs| hs.iter().any(|h| runs(h, event)))
+}
+
+/// A group's `matcher` as Codex reads it (`HookMatcher::new`,
+/// `hooks/src/engine/matcher.rs` of rust-v0.178.0): none, empty or `*`
+/// matches everything; one of letters, digits, `_` and `|` alone is a list
+/// of names, each matched whole; any other is a regular expression, of the
+/// `regex` crate as in Codex, found anywhere in what it is matched against
+/// (`mcp__nomd__.*`, `Bash|mcp__nomd__.*`). One that is not a valid
+/// expression, or not text, matches nothing: Codex skips its group.
+enum Matcher {
+    All,
+    Names(String),
+    Pattern(regex::Regex),
+    Invalid,
+}
+
+impl Matcher {
+    fn of(group: &serde_json::Value) -> Matcher {
+        match group.get("matcher") {
+            None | Some(serde_json::Value::Null) => Matcher::All,
+            Some(serde_json::Value::String(m)) if m.is_empty() || m == "*" => Matcher::All,
+            Some(serde_json::Value::String(m)) if m.chars().all(|c| word(c) || c == '|') => {
+                Matcher::Names(m.clone())
+            }
+            Some(serde_json::Value::String(m)) => {
+                regex::Regex::new(m).map_or(Matcher::Invalid, Matcher::Pattern)
+            }
+            Some(_) => Matcher::Invalid,
+        }
+    }
+
+    /// Whether Codex runs the group for `input` (a source, a tool's name).
+    fn matches(&self, input: &str) -> bool {
+        match self {
+            Matcher::All => true,
+            Matcher::Names(names) => names.split('|').any(|n| n == input),
+            Matcher::Pattern(re) => re.is_match(input),
+            Matcher::Invalid => false,
+        }
+    }
+}
+
+/// A character of the names Codex matches whole ([`Matcher::Names`]).
+fn word(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// The matcher that Codex reads as `names`, each matched whole: the names
+/// joined by `|` when each is of letters, digits and `_` alone (as Codex
+/// reads such a matcher); otherwise an expression that matches each from
+/// its start to its end.
+fn names_matcher(names: &[&str]) -> String {
+    if names.iter().all(|n| !n.is_empty() && n.chars().all(word)) {
+        names.join("|")
+    } else {
+        let names: Vec<String> = names.iter().map(|n| regex::escape(n)).collect();
+        format!("^(?:{})$", names.join("|"))
+    }
+}
+
+/// SessionEnd's reason, the one Codex gives (`SESSION_END_REASON`,
+/// `hooks/src/events/session_end.rs` of rust-v0.178.0): what its matcher
+/// is matched against.
+const SESSION_END_REASON: &str = "other";
+
+/// What a matcher of SubagentStart or SubagentStop has to match to run for
+/// every subagent: the type (`agent_type`) is Codex's (`default`,
+/// `explorer`, `worker`, `role.rs` of rust-v0.178.0) or the name of any
+/// agent the user defines, a set nomd cannot list. A matcher that matches
+/// all of these, a name of the user's among them, is taken to match every
+/// one (`.*`, `^`, `.+`, none); one of names never is.
+const EVERY_AGENT: [&str; 4] = ["default", "explorer", "worker", "my-agent 2.é"];
+
+/// What Codex matches a group's matcher against, for one thing nomd's hook
+/// of an event runs for ([`Need`]).
+enum Inputs {
+    /// Nothing: Codex runs each group of the event whatever its matcher
+    /// (UserPromptSubmit, Stop: `matcher_pattern_for_event`,
+    /// `hooks/src/events/common.rs` of rust-v0.178.0).
+    Ignored,
+    /// Each of these names: SessionStart's sources, the tools'.
+    Names(Vec<String>),
+    /// Every value of a set nomd cannot list: a subagent's type
+    /// ([`EVERY_AGENT`]).
+    Every,
+}
+
+/// One thing nomd's hook of an event runs for in Codex: what Codex matches
+/// a matcher against for it, and the matcher nomd writes for it.
+struct Need {
+    inputs: Inputs,
+    /// The matcher nomd writes for all of it: none, a pattern
+    /// (`mcp__nomd__.*`, which also takes nomd's tools to come), or names.
+    matcher: Option<&'static str>,
+}
+
+/// What [`Need::left`] found.
+#[derive(Debug, PartialEq, Eq)]
+enum Left<'a> {
+    /// Nothing: nomd's hooks run for all of it.
+    Nothing,
+    /// All of it: no group with nomd's hook runs for any of it, or none
+    /// has nomd's hook.
+    All,
+    /// These names of it (of [`EVERY_AGENT`], for [`Inputs::Every`]).
+    Some(Vec<&'a str>),
+}
+
+impl Need {
+    fn names(inputs: Vec<String>, matcher: Option<&'static str>) -> Need {
+        Need {
+            inputs: Inputs::Names(inputs),
+            matcher,
+        }
+    }
+
+    /// What of it the groups of `groups` with nomd's hook for `event` do
+    /// not run for, as Codex matches their matchers ([`Matcher`]): between
+    /// them, so that two groups of nomd's hook, each for some sources, run
+    /// it for those.
+    fn left(&self, groups: &[serde_json::Value], event: Event) -> Left<'_> {
+        let nomds: Vec<Matcher> = groups
+            .iter()
+            .filter(|g| has_nomds(g, event))
+            .map(Matcher::of)
+            .collect();
+        let inputs: Vec<&str> = match &self.inputs {
+            Inputs::Ignored => {
+                return if nomds.is_empty() {
+                    Left::All
+                } else {
+                    Left::Nothing
+                };
+            }
+            Inputs::Names(names) => names.iter().map(String::as_str).collect(),
+            Inputs::Every if nomds.is_empty() => return Left::All,
+            Inputs::Every => EVERY_AGENT.to_vec(),
+        };
+        let left: Vec<&str> = inputs
+            .iter()
+            .copied()
+            .filter(|i| !nomds.iter().any(|m| m.matches(i)))
+            .collect();
+        if left.is_empty() {
+            Left::Nothing
+        } else if left.len() == inputs.len() && matches!(self.inputs, Inputs::Names(_)) {
+            Left::All
+        } else {
+            Left::Some(left)
+        }
+    }
+}
+
+/// nomd's MCP tools as Codex names them to its hooks (`mcp__nomd__<tool>`),
+/// what PreToolUse's `mcp__nomd__.*` is for.
+fn nomd_tools() -> Vec<String> {
+    crate::mcp::tools()
+        .iter()
+        .map(|t| format!("mcp__{SERVER}__{}", t.name))
+        .collect()
+}
+
+/// The hook before each shell command (#202): one need per tool of Codex's
+/// that runs one, by its name.
+fn shell_needs() -> impl Iterator<Item = Need> {
+    Harness::Codex
+        .shell_tools()
+        .iter()
+        .map(|&tool| Need::names(vec![tool.to_owned()], Some(tool)))
+}
+
+/// SessionStart's need: each of Codex's sources ([`START_MATCHER`]).
+fn start_need() -> Need {
+    Need::names(
+        START_MATCHER.split('|').map(str::to_owned).collect(),
+        Some(START_MATCHER),
+    )
+}
+
+/// What nomd's hook of `event` runs for in Codex: the sources of
+/// SessionStart; PreToolUse's nomd's tools and, with `shell`, the shell
+/// (#202); SessionEnd's reason; every subagent; and the events whose
+/// matcher Codex does not read.
+fn needs(event: Event, shell: bool) -> Vec<Need> {
+    match event {
+        Event::SessionStart => vec![start_need()],
+        Event::PreToolUse => std::iter::once(Need::names(nomd_tools(), Some(hook::NOMD_TOOLS)))
+            .chain(shell_needs().filter(|_| shell))
+            .collect(),
+        Event::SessionEnd => vec![Need::names(vec![SESSION_END_REASON.to_owned()], None)],
+        Event::SubagentStart | Event::SubagentStop => vec![Need {
+            inputs: Inputs::Every,
+            matcher: None,
+        }],
+        _ => vec![Need {
+            inputs: Inputs::Ignored,
+            matcher: None,
+        }],
+    }
 }
 
 /// Whether nomd's hook for `event` brings context, where Codex takes
@@ -255,11 +456,11 @@ fn handler(event: Event) -> serde_json::Value {
 /// What [`install_hooks`] changed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Installed {
-    /// Groups added: one for each event, and each PreToolUse matcher, that
-    /// had no nomd hook.
+    /// Groups added: one for each event, and each PreToolUse need, that
+    /// no hook of nomd's ran for; one for what of it they left out.
     pub added: usize,
-    /// Groups whose nomd hook was under a matcher nomd does not write for
-    /// its event, put right.
+    /// Events whose nomd hook ran for some subagents only, made to run for
+    /// every one.
     pub corrected: usize,
 }
 
@@ -267,16 +468,19 @@ pub struct Installed {
 /// `hooks.json`); every other group and field kept. `shell`: also the hook
 /// before every shell command (#202).
 ///
-/// First, a nomd hook under a matcher nomd does not write for its event
-/// ([`Event::matchers`], with every shell tool: a `Bash` group stays) is
-/// put right: as SessionStart's `startup` alone, it would leave out the
-/// sources nomd needs (resume, compact); on an event without a matcher,
-/// Codex would never run it. A group that has only nomd's hooks gets
-/// nomd's matcher, where the event has one matcher (none, or SessionStart's
-/// [`START_MATCHER`]); from any other group nomd's hooks are taken out, the
-/// group's own staying as they were (and the group going, if it is left
-/// with none). Then a group is added for each event, and each PreToolUse
-/// matcher, that has no nomd hook.
+/// What nomd's hooks already there run for is read as Codex reads their
+/// matchers ([`Need::left`]), all the groups of an event with a hook of
+/// nomd's together. A group that runs nomd's hook where nomd needs it is
+/// kept as it is, whatever its matcher: the user's `Bash|mcp__nomd__.*`
+/// keeps its hook before `Bash` with no rule asking for it, `*` keeps
+/// nomd's hook before every tool, and the handler keeps its options
+/// (`timeout` and the rest). Only what none covers is added: a group of
+/// nomd's matcher where none runs for any of it, and one of the names left
+/// out where some do (a SessionStart of `startup` alone gets
+/// `resume|clear|compact|fork`): never a second hook where one runs, since
+/// Codex would run both. A SubagentStart or SubagentStop of nomd's under a
+/// matcher of a few agent types cannot be completed so (no matcher matches
+/// all but some names): it is made to run for every one ([`widen`]).
 pub fn install_hooks(file: &mut serde_json::Value, shell: bool) -> Result<Installed> {
     let Some(root) = file.as_object_mut() else {
         bail!("it is not a JSON object");
@@ -293,11 +497,17 @@ pub fn install_hooks(file: &mut serde_json::Value, shell: bool) -> Result<Instal
             .or_insert_with(|| json!([]))
             .as_array_mut()
             .with_context(|| format!("its hooks.{} is not a JSON array", event.name()))?;
-        done.corrected += correct(groups, event);
-        for matcher in event.matchers(Harness::Codex, shell) {
-            if has_handler(groups, event, matcher) {
-                continue;
-            }
+        for need in needs(event, shell) {
+            let matcher = match need.left(groups, event) {
+                Left::Nothing => continue,
+                Left::All => need.matcher.map(str::to_owned),
+                Left::Some(_) if matches!(need.inputs, Inputs::Every) => {
+                    widen(groups, event);
+                    done.corrected += 1;
+                    continue;
+                }
+                Left::Some(names) => Some(names_matcher(&names)),
+            };
             let mut group = serde_json::Map::new();
             if let Some(m) = matcher {
                 group.insert("matcher".into(), json!(m));
@@ -310,48 +520,57 @@ pub fn install_hooks(file: &mut serde_json::Value, shell: bool) -> Result<Instal
     Ok(done)
 }
 
-/// nomd's hooks of `event` in `groups` put under the matchers nomd writes
-/// for it ([`install_hooks`]). How many groups it changed.
-fn correct(groups: &mut Vec<serde_json::Value>, event: Event) -> usize {
-    let ours = event.matchers(Harness::Codex, true);
-    let mut corrected = 0;
-    // The groups nomd's hooks were taken from that are left with none.
+/// nomd's hook of `event` in `groups`, which runs for some subagents only,
+/// made to run for every one, as it is: the first group with it loses its
+/// matcher, if it has only nomd's hooks; otherwise nomd's hook leaves it,
+/// with its options, for a group of its own with no matcher, the group's
+/// own hooks staying where they were. nomd's hook of `event` in any other
+/// group goes, since Codex would run it a second time for the subagents
+/// that group's matcher matches, and a group it leaves with no hooks goes
+/// with it.
+fn widen(groups: &mut Vec<serde_json::Value>, event: Event) {
+    let Some(first) = groups.iter().position(|g| has_nomds(g, event)) else {
+        return;
+    };
+    let Some(handlers) = groups[first]
+        .get_mut("hooks")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return;
+    };
+    let kept = if handlers.iter().all(|h| runs(h, event)) {
+        if let Some(group) = groups[first].as_object_mut() {
+            group.remove("matcher");
+        }
+        first
+    } else {
+        let Some(at) = handlers.iter().position(|h| runs(h, event)) else {
+            return;
+        };
+        let nomds = handlers.remove(at);
+        groups.push(json!({ "hooks": [nomds] }));
+        groups.len() - 1
+    };
     let mut emptied = Vec::new();
     for (i, group) in groups.iter_mut().enumerate() {
-        let matcher = group.get("matcher").and_then(serde_json::Value::as_str);
-        if ours.contains(&matcher) {
+        if i == kept {
             continue;
         }
-        let Some(handlers) = group.get_mut("hooks").and_then(|h| h.as_array_mut()) else {
+        let Some(handlers) = group
+            .get_mut("hooks")
+            .and_then(serde_json::Value::as_array_mut)
+        else {
             continue;
         };
-        let nomds = handlers.iter().filter(|h| runs(h, event)).count();
-        if nomds == 0 {
-            continue;
-        }
-        corrected += 1;
-        let only_nomds = nomds == handlers.len();
-        match ours.as_slice() {
-            [only] if only_nomds => {
-                if let Some(group) = group.as_object_mut() {
-                    match only {
-                        Some(m) => group.insert("matcher".into(), json!(m)),
-                        None => group.remove("matcher"),
-                    };
-                }
-            }
-            _ => {
-                handlers.retain(|h| !runs(h, event));
-                if handlers.is_empty() {
-                    emptied.push(i);
-                }
-            }
+        let before = handlers.len();
+        handlers.retain(|h| !runs(h, event));
+        if handlers.is_empty() && before > 0 {
+            emptied.push(i);
         }
     }
     for i in emptied.into_iter().rev() {
         groups.remove(i);
     }
-    corrected
 }
 
 /// What [`add_server`] found.
@@ -571,8 +790,8 @@ impl Setup {
         }
         if done.corrected > 0 {
             outln!(
-                "Codex hooks corrected: {} of nomd's ran under a matcher nomd does not give them \
-                 and now run under nomd's (SessionStart: {START_MATCHER}): {}",
+                "Codex hooks corrected: {} of nomd's ran for some subagents only, under a matcher \
+                 of their types, and now run, as they were, for every one: {}",
                 done.corrected,
                 hooks_path.display()
             );
@@ -623,15 +842,19 @@ impl Setup {
         let excluded = exclude(&root)?;
         match &excluded {
             Excluded::Added(file) => outln!(".codex/ added to {}", file.display()),
-            Excluded::Overridden(file) => outln!(
-                "note: .codex/ was added to {}, but a line git reads before that file (a \
-                 .gitignore's, such as !/.codex/) takes it back in: git shows what nomd wrote \
-                 there",
+            Excluded::Overridden { file, added } => outln!(
+                "note: .codex/ {} {}, but a line git reads before that file (a .gitignore's, \
+                 such as !/.codex/) takes it back in: git shows what nomd wrote there",
+                if *added {
+                    "was added to"
+                } else {
+                    "is already in"
+                },
                 file.display()
             ),
             Excluded::Present | Excluded::NoGit => {}
         }
-        if !matches!(excluded, Excluded::Overridden(_))
+        if !matches!(excluded, Excluded::Overridden { .. })
             && nomd_core::git::ls_files(&root)
                 .is_some_and(|files| files.iter().any(|f| f.starts_with(".codex/")))
         {
@@ -658,10 +881,13 @@ fn read_or_empty(path: &Path) -> Result<String> {
 pub enum Excluded {
     /// The line went into this file.
     Added(PathBuf),
-    /// The line went into this file, and git still does not leave `.codex/`
-    /// out: a line it reads first takes it back in (a `.gitignore`'s
-    /// `!/.codex/`, which comes before `info/exclude`).
-    Overridden(PathBuf),
+    /// git still does not leave `.codex/` out of the worktree, with the
+    /// line in `file`: a line it reads first takes it back in (a
+    /// `.gitignore`'s `!/.codex/`, which comes before `info/exclude`).
+    /// `added`: the line went in now; otherwise it was already the file's
+    /// last word on `.codex/` ([`excludes`]), and another would change
+    /// nothing.
+    Overridden { file: PathBuf, added: bool },
     /// git already left `.codex/` out.
     Present,
     /// Not in a git repository.
@@ -678,9 +904,12 @@ const EXCLUDED: &str = ".codex/";
 /// each deciding, `!` taking back in what a line before it left out (a
 /// `.codex/` followed by `!/.codex/` leaves nothing out), and patterns
 /// other than the name (`.c*`). The line goes at the end of the file,
-/// after any line there that takes `.codex/` back in. Then git is asked
-/// again: a `.gitignore` comes before `info/exclude`, and its `!/.codex/`
-/// still takes it back in ([`Excluded::Overridden`]).
+/// after any line there that takes `.codex/` back in; not when the file's
+/// last word on `.codex/` is already that line ([`excludes`]): a
+/// `.gitignore` that takes it back in would otherwise get the file one more
+/// line at each run (review of 5ccdc59). Then git is asked again: a
+/// `.gitignore` comes before `info/exclude`, and its `!/.codex/` still
+/// takes it back in ([`Excluded::Overridden`]).
 pub fn exclude(root: &Path) -> Result<Excluded> {
     let Some(common) = nomd_core::git::common_dir(root) else {
         return Ok(Excluded::NoGit);
@@ -690,21 +919,46 @@ pub fn exclude(root: &Path) -> Result<Excluded> {
     }
     let file = common.join("info").join("exclude");
     let text = read_or_empty(&file)?;
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    }
-    let mut out = text;
-    if !out.is_empty() && !out.ends_with('\n') {
+    let added = !excludes(&text);
+    if added {
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        }
+        let mut out = text;
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(EXCLUDED);
         out.push('\n');
+        std::fs::write(&file, out).with_context(|| format!("writing {}", file.display()))?;
     }
-    out.push_str(EXCLUDED);
-    out.push('\n');
-    std::fs::write(&file, out).with_context(|| format!("writing {}", file.display()))?;
-    Ok(if nomd_core::git::ignored(root, EXCLUDED) == Some(false) {
-        Excluded::Overridden(file)
-    } else {
-        Excluded::Added(file)
-    })
+    Ok(
+        match (
+            nomd_core::git::ignored(root, EXCLUDED) == Some(false),
+            added,
+        ) {
+            (true, added) => Excluded::Overridden { file, added },
+            (false, true) => Excluded::Added(file),
+            (false, false) => Excluded::Present,
+        },
+    )
+}
+
+/// Whether the exclude file's text `text` has the line [`exclude`] writes
+/// with no line after it that takes something back in (`!`): a line there
+/// after it of another pattern could only leave `.codex/` out as well, so
+/// the file's last word on `.codex/` is that line, and the same line at the
+/// end would change nothing. git ignores the spaces that end a line.
+fn excludes(text: &str) -> bool {
+    let mut excludes = false;
+    for line in text.lines() {
+        if line.trim_end_matches(' ') == EXCLUDED {
+            excludes = true;
+        } else if line.starts_with('!') {
+            excludes = false;
+        }
+    }
+    excludes
 }
 
 /// Codex's home: `$CODEX_HOME`, or `~/.codex`.
@@ -717,34 +971,34 @@ fn codex_home() -> Option<PathBuf> {
         .map(|h| PathBuf::from(h).join(DIR))
 }
 
-/// Whether Codex runs nomd's SessionStart hook for the worktree at `root`:
-/// in its `.codex/hooks.json`, or in Codex's home's. The MCP server then
+/// Whether Codex runs nomd's SessionStart hook for the worktree at `root`,
+/// for each of its sources ([`START_MATCHER`]), by its `.codex/hooks.json`
+/// and Codex's home's together, their matchers read as Codex reads them
+/// ([`Need::left`]): what `init` would leave as it is. The MCP server then
 /// leaves the guide to the start context (#82).
 pub fn start_hook_installed(root: &Path) -> bool {
-    hook_installed(root, Event::SessionStart, None)
+    hook_installed(root, Event::SessionStart, &start_need())
 }
 
 /// Whether Codex runs nomd's hook before its `Bash` tool for the worktree
-/// at `root`, where [`start_hook_installed`] looks: `init --harness codex`
-/// adds it once a rule has a command trigger (#202).
+/// at `root`, where [`start_hook_installed`] looks and as it reads them: a
+/// group of the user's whose matcher covers `Bash` too
+/// (`Bash|mcp__nomd__.*`, `*`) counts. `init --harness codex` adds it once
+/// a rule has a command trigger (#202).
 pub fn shell_hook_installed(root: &Path) -> bool {
-    Harness::Codex
-        .shell_tools()
-        .iter()
-        .all(|&tool| hook_installed(root, Event::PreToolUse, Some(tool)))
+    shell_needs().all(|need| hook_installed(root, Event::PreToolUse, &need))
 }
 
-fn hook_installed(root: &Path, event: Event, matcher: Option<&str>) -> bool {
-    [Some(root.join(DIR)), codex_home()]
+fn hook_installed(root: &Path, event: Event, need: &Need) -> bool {
+    let groups: Vec<serde_json::Value> = [Some(root.join(DIR)), codex_home()]
         .into_iter()
         .flatten()
-        .any(|dir| {
-            std::fs::read_to_string(dir.join(HOOKS_FILE))
-                .ok()
-                .and_then(|raw| hook::parse_settings(&raw).ok())
-                .and_then(|v| v["hooks"][event.name()].as_array().cloned())
-                .is_some_and(|groups| has_handler(&groups, event, matcher))
-        })
+        .filter_map(|dir| std::fs::read_to_string(dir.join(HOOKS_FILE)).ok())
+        .filter_map(|raw| hook::parse_settings(&raw).ok())
+        .filter_map(|v| v["hooks"][event.name()].as_array().cloned())
+        .flatten()
+        .collect();
+    need.left(&groups, event) == Left::Nothing
 }
 
 #[cfg(test)]
@@ -825,76 +1079,217 @@ mod tests {
         assert_eq!(file, with_bash);
     }
 
-    /// Review of f1a6e3e (#649): a nomd hook under a matcher nomd does not
-    /// give it is put right, not taken as installed. Its own group gets
-    /// nomd's matcher, where it was (SessionStart of `startup` alone, or
-    /// of none, as f1a6e3e wrote it; Stop under one, which Codex never
-    /// runs); from a group with the user's hooks it moves to a group of
-    /// its own, the user's staying under their matcher; from a group of
-    /// two of nomd's matchers it goes to one each. What nomd does not run
-    /// stays: a user's group with nothing in it, the user's hooks, nomd's
-    /// Bash group.
+    /// nomd's handler of `event` as a user may write it: with spacing of
+    /// their own and options nomd does not write.
+    fn mine(event: &str) -> serde_json::Value {
+        json!({"type": "command", "command": format!(" nomd  hook --harness codex {event}"),
+               "timeout": 9, "statusMessage": "nomd"})
+    }
+
+    /// Review of 5ccdc59 (#649): nomd's hook already there is read by what
+    /// Codex runs it for, its matcher read as Codex reads one, and kept as
+    /// it is where it runs for what nomd needs: under a matcher wider than
+    /// nomd's, the same, or one that takes nomd's in (`Bash|mcp__nomd__.*`,
+    /// with no rule asking for Bash: its hook before Bash stays), with its
+    /// options. Only what it leaves out is added, never where it runs: a
+    /// group of nomd's matcher where it runs for none of it, one of the
+    /// names left out where it runs for some. UserPromptSubmit and Stop
+    /// run whatever their matcher, even one that is no expression.
     #[test]
-    fn a_nomd_hook_under_another_matcher_is_put_right() {
-        let nomd = |event: &str| json!({"type": "command", "command": format!("nomd hook --harness codex {event}"), "timeout": 9});
+    fn nomds_hook_is_kept_where_it_runs_and_completed_where_not() {
+        let mut base = json!({});
+        install_hooks(&mut base, true).unwrap();
+        let tools = nomd_tools();
+        assert!(tools.len() > 20 && tools.iter().all(|t| t.starts_with("mcp__nomd__")));
+        let others: Vec<&str> = tools
+            .iter()
+            .map(String::as_str)
+            .filter(|t| !matches!(*t, "mcp__nomd__show" | "mcp__nomd__todo"))
+            .collect();
+        let others = others.join("|");
+        let none: Option<&str> = None;
+        // The event, the user's matcher of nomd's hook, whether a rule has
+        // a command trigger, and the matchers of the groups added.
+        type Case<'a> = (&'a str, Option<&'a str>, bool, &'a [Option<&'a str>]);
+        let cases: &[Case] = &[
+            // The review's: with no command trigger, and with one.
+            ("PreToolUse", Some("Bash|mcp__nomd__.*"), false, &[]),
+            ("PreToolUse", Some("Bash|mcp__nomd__.*"), true, &[]),
+            ("PreToolUse", Some("*"), true, &[]),
+            ("PreToolUse", Some(""), true, &[]),
+            ("PreToolUse", none, true, &[]),
+            ("PreToolUse", Some(".*"), true, &[]),
+            ("PreToolUse", Some("^(Bash|mcp__nomd__.+)$"), true, &[]),
+            ("PreToolUse", Some("mcp__.*"), false, &[]),
+            ("PreToolUse", Some("mcp__.*"), true, &[Some("Bash")]),
+            ("PreToolUse", Some("Bash"), false, &[Some("mcp__nomd__.*")]),
+            (
+                "PreToolUse",
+                Some("bash|BASH"),
+                true,
+                &[Some("mcp__nomd__.*"), Some("Bash")],
+            ),
+            (
+                "PreToolUse",
+                Some("mcp__nomd__show|mcp__nomd__todo"),
+                false,
+                &[Some(others.as_str())],
+            ),
+            ("SessionStart", none, false, &[]),
+            ("SessionStart", Some("*"), false, &[]),
+            (
+                "SessionStart",
+                Some("startup|resume|clear|compact|fork|new"),
+                false,
+                &[],
+            ),
+            (
+                "SessionStart",
+                Some("^(?:startup|resume|clear|compact|fork)$"),
+                false,
+                &[],
+            ),
+            (
+                "SessionStart",
+                Some("startup"),
+                false,
+                &[Some("resume|clear|compact|fork")],
+            ),
+            (
+                "SessionStart",
+                Some("^(startup|resume)$"),
+                false,
+                &[Some("clear|compact|fork")],
+            ),
+            ("SessionStart", Some("start"), false, &[Some(START_MATCHER)]),
+            (
+                "SessionStart",
+                Some("(startup"),
+                false,
+                &[Some(START_MATCHER)],
+            ),
+            ("Stop", Some("anything"), false, &[]),
+            ("UserPromptSubmit", Some("(no expression"), false, &[]),
+            ("SessionEnd", Some("other"), false, &[]),
+            ("SessionEnd", Some("o.*"), false, &[]),
+            ("SessionEnd", Some("logout"), false, &[none]),
+            ("SubagentStart", Some(".*"), false, &[]),
+            ("SubagentStart", Some(".+"), false, &[]),
+            ("SubagentStop", Some("^"), false, &[]),
+        ];
+        for &(event, matcher, shell, more) in cases {
+            let at = Harness::Codex
+                .events()
+                .into_iter()
+                .find(|e| e.name() == event)
+                .unwrap();
+            let mut group = json!({"hooks": [mine(at.arg())]});
+            if let Some(m) = matcher {
+                group["matcher"] = json!(m);
+            }
+            let mut file = base.clone();
+            file["hooks"][event] = json!([group.clone()]);
+            let done = install_hooks(&mut file, shell).unwrap();
+            let case = format!("{event} {matcher:?} {shell}");
+            assert_eq!(done, added(more.len()), "{case}: {file:#}");
+            let groups = file["hooks"][event].as_array().unwrap();
+            assert_eq!(groups[0], group, "{case}");
+            assert_eq!(groups.len(), 1 + more.len(), "{case}: {groups:?}");
+            for (g, m) in groups[1..].iter().zip(more) {
+                assert_eq!(g.get("matcher").and_then(|m| m.as_str()), *m, "{case}");
+                assert_eq!(g["hooks"], json!([handler(at)]), "{case}");
+            }
+            for other in Harness::Codex.events() {
+                if other != at {
+                    assert_eq!(file["hooks"][other.name()], base["hooks"][other.name()]);
+                }
+            }
+            let right = file.clone();
+            assert_eq!(install_hooks(&mut file, shell).unwrap(), added(0), "{case}");
+            assert_eq!(file, right, "{case}");
+        }
+
+        // A matcher of names that are not all words: an expression, each
+        // name matched whole.
+        let m = names_matcher(&["a-b", "c"]);
+        assert_eq!(m, "^(?:a\\-b|c)$");
+        let m = Matcher::of(&json!({ "matcher": m }));
+        assert!(m.matches("a-b") && m.matches("c"));
+        assert!(!m.matches("xa-b") && !m.matches("cc"));
+        assert!(!Matcher::of(&json!({"matcher": 1})).matches("Bash"));
+        assert!(Matcher::of(&json!({"matcher": null})).matches("Bash"));
+    }
+
+    /// Review of 5ccdc59 (#649): a SubagentStart or SubagentStop of nomd's
+    /// under a matcher of a few agent types (Codex's own, all three, leave
+    /// out the user's), which no group can complete (no matcher matches all
+    /// names but some), runs for every one, as it
+    /// is, with its options: its own group loses its matcher; from a group
+    /// with the user's hooks it moves to one of its own, theirs staying.
+    /// nomd's hook in another such group goes, the group with it when it
+    /// had nothing else; a group with nothing to begin with stays.
+    #[test]
+    fn a_subagent_hook_of_a_few_types_runs_for_every_one() {
         let mut file = json!({"hooks": {
-            "SessionStart": [
-                {"matcher": "startup", "hooks": [nomd("session-start")]},
-                {"matcher": "startup", "hooks": []},
+            "SubagentStart": [
+                {"matcher": "worker", "hooks": [{"type": "command", "command": "theirs"}, mine("subagent-start")]},
             ],
-            "Stop": [{"matcher": "*", "hooks": [nomd("stop")]}],
-            "SubagentStart": [{"matcher": "worker", "hooks": [{"type": "command", "command": "mine"}, nomd("subagent-start")]}],
-            "PreToolUse": [
-                {"matcher": "Bash|mcp__nomd__.*", "hooks": [nomd("pre-tool-use")]},
-                {"matcher": "Bash", "hooks": [nomd("pre-tool-use")]},
+            "SubagentStop": [
+                {"matcher": "default|explorer|worker", "hooks": [mine("subagent-stop")]},
+                {"matcher": "explorer", "hooks": [{"type": "command", "command": "nomd hook --harness codex subagent-stop"}]},
+                {"matcher": "explorer", "hooks": []},
             ],
         }});
         let done = install_hooks(&mut file, false).unwrap();
-        // Added: the three events missing, SubagentStart's own group and
-        // the PreToolUse of nomd's tools.
         assert_eq!(
             done,
             Installed {
                 added: 5,
-                corrected: 4
+                corrected: 2
             },
             "{file:#}"
         );
-        let hooks = &file["hooks"];
         assert_eq!(
-            hooks["SessionStart"],
+            file["hooks"]["SubagentStart"],
             json!([
-                {"matcher": START_MATCHER, "hooks": [nomd("session-start")]},
-                {"matcher": "startup", "hooks": []},
+                {"matcher": "worker", "hooks": [{"type": "command", "command": "theirs"}]},
+                {"hooks": [mine("subagent-start")]},
             ])
         );
-        assert_eq!(hooks["Stop"], json!([{"hooks": [nomd("stop")]}]));
         assert_eq!(
-            hooks["SubagentStart"][0],
-            json!({"matcher": "worker", "hooks": [{"type": "command", "command": "mine"}]})
+            file["hooks"]["SubagentStop"],
+            json!([
+                {"hooks": [mine("subagent-stop")]},
+                {"matcher": "explorer", "hooks": []},
+            ])
         );
-        assert_eq!(
-            hooks["SubagentStart"][1]["hooks"][0],
-            handler(Event::SubagentStart)
-        );
-        assert!(hooks["SubagentStart"][1].get("matcher").is_none());
-        let pre = hooks["PreToolUse"].as_array().unwrap();
-        assert_eq!(pre.len(), 2, "{pre:?}");
-        assert_eq!(
-            pre[0],
-            json!({"matcher": "Bash", "hooks": [nomd("pre-tool-use")]})
-        );
-        assert_eq!(pre[1]["matcher"], "mcp__nomd__.*");
-        // Once right, it stays.
         let right = file.clone();
-        assert_eq!(install_hooks(&mut file, true).unwrap(), added(0));
-        assert_eq!(file, right);
+        assert_eq!(install_hooks(&mut file, true).unwrap(), added(1));
+        assert_eq!(
+            file["hooks"]["SubagentStop"],
+            right["hooks"]["SubagentStop"]
+        );
+    }
 
-        // f1a6e3e's start, with no matcher.
-        let mut old = json!({"hooks": {"SessionStart": [{"hooks": [nomd("session-start")]}]}});
-        assert_eq!(install_hooks(&mut old, false).unwrap().corrected, 1);
-        assert_eq!(old["hooks"]["SessionStart"][0]["matcher"], START_MATCHER);
-        assert_eq!(old["hooks"]["SessionStart"].as_array().unwrap().len(), 1);
+    /// Review of 5ccdc59 (#649): the line of the exclude is there when the
+    /// file's last word on `.codex/` is that line: a pattern after it does
+    /// not change that, a line that takes something back in does.
+    #[test]
+    fn the_exclude_line_is_found_where_it_holds() {
+        for (text, there) in [
+            ("", false),
+            (".codex/\n", true),
+            ("*.log\n.codex/", true),
+            (".codex/  \r\n*.log\r\n", true),
+            (".codex/\n!/.codex/\n", false),
+            (".codex/\n!/.codex/\n.codex/\n", true),
+            (".codex/\n!keep.log\n", false),
+            ("/.codex/\n", false),
+            ("# .codex/\n", false),
+            (" .codex/\n", false),
+        ] {
+            assert_eq!(excludes(text), there, "{text:?}");
+        }
     }
 
     /// Another's hooks and fields stay; a nomd hook written with other
