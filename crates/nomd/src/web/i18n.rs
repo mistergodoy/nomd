@@ -632,6 +632,9 @@ pub fn pt(en: &str) -> Option<&'static str> {
         "Item" => "Item",
         "lead" => "pista",
         "Review round {}: {}" => "Rodada de revisão {}: {}",
+        "review round {}" => "rodada de revisão {}",
+        "batch B{}" => "lote B{}",
+        "candidate C{}" => "candidato C{}",
         _ => return None,
     })
 }

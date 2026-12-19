@@ -849,3 +849,79 @@ fn what_the_owner_told_to_wait_before_0033_waits_for_their_go_ahead() {
         .unwrap_err();
     assert!(e.to_string().contains("CHECK"), "{e}");
 }
+
+/// 0034 rebuilds `events` to take the targets of a review round's writes
+/// (#431, review of ea568ec): every row kept as it was (its id, its
+/// conversation, its mark of a reverted write), the indexes there, and
+/// still append-only: only `reverted_at` set, once, and nothing deleted.
+#[test]
+fn events_rebuilt_by_0034_keep_their_rows_and_take_a_rounds_writes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("state.db");
+    let conn = old_database(&path, 33);
+    conn.execute_batch(
+        "INSERT INTO events(id, target_type, target_id, action, field, old_value, new_value,
+                            branch, at, agent)
+         VALUES (7, 'item', '1', 'create', NULL, NULL, 'kept', 'main',
+                 '2026-12-01T00:00:00Z', NULL),
+                (9, 'item', '1', 'update', 'status', 'open', 'done', 'feat',
+                 '2026-12-02T00:00:00Z', 'agent-1');
+         UPDATE events SET reverted_at = '2026-12-03T00:00:00Z' WHERE id = 9;",
+    )
+    .unwrap();
+    let refused = conn.execute(
+        "INSERT INTO events(target_type, target_id, action) VALUES ('round', '1', 'create')",
+        [],
+    );
+    assert!(refused.is_err(), "33 knows no round");
+    let rows = |conn: &Connection| -> Vec<Vec<Option<String>>> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT CAST(id AS TEXT), target_type, target_id, action, field, old_value,
+                        new_value, branch, at, reverted_at, agent
+                   FROM events ORDER BY id",
+            )
+            .unwrap();
+        stmt.query_map([], |r| (0..11).map(|i| r.get(i)).collect())
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    let before = rows(&conn);
+    drop(conn);
+
+    let s = Store::open(&path, Actor::default()).unwrap();
+    assert_eq!(version(&path), db::schema_version());
+    let conn = s.connection();
+    assert_eq!(rows(conn), before);
+    for target in ["round", "round_batch", "round_candidate"] {
+        conn.execute(
+            "INSERT INTO events(target_type, target_id, action) VALUES (?1, '1', 'create')",
+            [target],
+        )
+        .unwrap();
+    }
+    assert!(conn.execute("DELETE FROM events WHERE id = 7", []).is_err());
+    assert!(
+        conn.execute("UPDATE events SET new_value = 'x' WHERE id = 7", [])
+            .is_err()
+    );
+    assert!(
+        conn.execute("UPDATE events SET reverted_at = 'now' WHERE id = 9", [])
+            .is_err(),
+        "reverted once"
+    );
+    conn.execute("UPDATE events SET reverted_at = 'now' WHERE id = 7", [])
+        .unwrap();
+    let indexes: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'events' ORDER BY name")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        indexes,
+        ["events_branch", "events_session", "events_target"]
+    );
+}

@@ -3635,6 +3635,15 @@ fn change_row(ch: &Change, miss: bool) -> String {
             None => esc(&e.target_id),
         },
         "rule" => tf("rule R{}", &[&esc(&e.target_id)]),
+        // A review round's writes (#431): the round has a page; a batch and
+        // a candidate are named as the round's commands name them.
+        "round" => format!(
+            "<a href=\"/round/{0}\">{1}</a>",
+            esc(&e.target_id),
+            tf("review round {}", &[&esc(&e.target_id)])
+        ),
+        "round_batch" => tf("batch B{}", &[&esc(&e.target_id)]),
+        "round_candidate" => tf("candidate C{}", &[&esc(&e.target_id)]),
         "session" => format!(
             "<a href=\"/session/{0}\">{1}</a>",
             esc(&e.target_id),
@@ -5095,7 +5104,7 @@ mod tests {
         s.give_verdict(ids[2], &v).unwrap();
         let c = s.candidate(ids[0]).unwrap();
         let item = s.promotion_item(&c).unwrap();
-        s.promote_candidate(ids[0], item).unwrap();
+        s.promote_candidate(&c, item).unwrap();
         let owner_pages = [
             format!("/pt/round/{round}"),
             format!("/pt/item/{}", submitted[0]),
@@ -6273,7 +6282,7 @@ mod tests {
 
         let c = s.candidate(ids[0]).unwrap();
         let item = s.promotion_item(&c).unwrap();
-        let made = s.promote_candidate(ids[0], item).unwrap().item;
+        let made = s.promote_candidate(&c, item).unwrap().item;
         let body = get(&s, "/round/1").body;
         assert!(
             body.contains(&format!("<a href=\"/item/{made}\">#{made}</a>")),

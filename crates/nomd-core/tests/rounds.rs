@@ -35,7 +35,7 @@ fn verdict(s: &mut Store, id: i64, v: Verdict) {
 fn promote(s: &mut Store, id: i64) -> nomd_core::Result<nomd_core::rounds::Promoted> {
     let c = s.candidate(id)?;
     let item = s.promotion_item(&c)?;
-    s.promote_candidate(id, item)
+    s.promote_candidate(&c, item)
 }
 
 fn items(s: &Store) -> i64 {
@@ -177,6 +177,23 @@ fn the_entry_refuses_what_an_item_would_and_a_list_goes_whole() {
         "f",
     ));
     assert!(m.starts_with("candidate 2 of 2 (Not fine): "), "{m}");
+    assert!(s.candidates(round, None).unwrap().is_empty(), "none added");
+    // Named by its title, the one refused for a secret in it: masked, never
+    // echoed (review of ea568ec).
+    let m = invalid(s.add_candidates(
+        round,
+        &[
+            found("Fine"),
+            found("Token ghp_1234567890abcdefghijklmnopqrstuvwxyzAB in the logs"),
+        ],
+        "f",
+    ));
+    assert!(
+        m.starts_with("candidate 2 of 2 (Token [secret: ") && m.contains("] in the logs): "),
+        "{m}"
+    );
+    assert!(m.contains("the title looks like it holds a secret"), "{m}");
+    assert!(!m.contains("ghp_"), "never echoed: {m}");
     assert!(s.candidates(round, None).unwrap().is_empty(), "none added");
 
     // A list's candidates may bear on each other by the ids they get.
@@ -498,10 +515,10 @@ fn a_promotion_makes_its_item_once_with_its_links() {
     );
 
     let before = items(&s);
-    let first = s.promote_candidate(ids[0], item.clone()).unwrap();
+    let first = s.promote_candidate(&c, item.clone()).unwrap();
     assert_eq!(first.linked, vec![old]);
     // Again: refused, nothing made.
-    assert!(invalid(s.promote_candidate(ids[0], item)).contains("already promoted"));
+    assert!(invalid(s.promote_candidate(&c, item)).contains("already promoted"));
     assert_eq!(items(&s), before + 1);
     // The third bears on the first (promoted: linked) and the second (not
     // yet); the second, promoted after, links back to it.
@@ -553,7 +570,7 @@ fn a_promotion_refused_under_the_lock_makes_nothing() {
     let item = s.promotion_item(&c).unwrap();
     verdict(&mut s, ids[0], Verdict::Refuted);
     let before = items(&s);
-    assert!(invalid(s.promote_candidate(ids[0], item)).contains("not confirmed"));
+    assert!(invalid(s.promote_candidate(&c, item)).contains("not confirmed"));
     assert_eq!(items(&s), before);
 
     // Closing waits for the confirmed ones, unless forced.
@@ -561,7 +578,7 @@ fn a_promotion_refused_under_the_lock_makes_nothing() {
     let c = s.candidate(ids[1]).unwrap();
     let item = s.promotion_item(&c).unwrap();
     s.close_round(round, true).unwrap();
-    assert!(invalid(s.promote_candidate(ids[1], item)).contains("closed"));
+    assert!(invalid(s.promote_candidate(&c, item)).contains("closed"));
     assert_eq!(items(&s), before);
 }
 
@@ -602,4 +619,296 @@ fn similar_candidates_find_the_same_finding_written_twice() {
         assert!(!backup.alike, "shares the code's words only");
     }
     assert!(s.similar_candidates(ids[3], 5).unwrap().is_empty());
+}
+
+/// A promotion makes its item from the candidate as it was read, and the
+/// judge was asked about that one: changed under it (another reviewer
+/// corrects the severity and keeps it confirmed), the write refuses it and
+/// makes nothing, and the next promotion makes it as it is then. A
+/// candidate added since that bears on it changes no item: only its links.
+#[test]
+fn a_promotion_refuses_a_candidate_changed_since_it_was_read() {
+    let mut s = store();
+    let review = s.create_item(NewItem::new(Kind::Task, "Review")).unwrap();
+    let round = s.open_round(review, None, "o").unwrap();
+    let id = s.add_candidates(round, &[found("One")], "f").unwrap()[0];
+    verdict(&mut s, id, Verdict::Confirmed);
+    let read = s.candidate(id).unwrap();
+    let item = s.promotion_item(&read).unwrap();
+    assert_eq!(item.priority, 2, "medium");
+
+    let mut v = VerdictGiven::new(Verdict::Confirmed, "other-checker");
+    v.severity = Some(Severity::Critical);
+    s.give_verdict(id, &v).unwrap();
+    let before = items(&s);
+    let m = invalid(s.promote_candidate(&read, item));
+    assert!(
+        m.contains(&format!("C{id} changed since it was read")),
+        "{m}"
+    );
+    assert_eq!(items(&s), before);
+    assert_eq!(s.candidate(id).unwrap().item_id, None);
+
+    let read = s.candidate(id).unwrap();
+    let item = s.promotion_item(&read).unwrap();
+    let later = s
+        .add_candidates(
+            round,
+            &[NewCandidate {
+                related: vec![id],
+                ..found("Two")
+            }],
+            "f",
+        )
+        .unwrap()[0];
+    let made = s.promote_candidate(&read, item).unwrap().item;
+    assert_eq!(
+        s.get_item(made).unwrap().priority,
+        0,
+        "critical, as it is now"
+    );
+    assert_eq!(s.candidate(later).unwrap().related, vec![id]);
+}
+
+/// Every write of a round is an event, as any write (decision #13, review
+/// of ea568ec): opening and closing it, a candidate added, a batch made
+/// and each candidate put in it, a batch reserved and taken over, each
+/// field a verdict changes (the verdict always, even the same again), the
+/// item a promotion made. With the branch it was written on, and none of
+/// it a branch's pending work: a round's write registers no branch.
+#[test]
+fn every_write_of_a_round_is_an_event() {
+    let mut s = Store::open_in_memory(Actor {
+        branch: Some("main".into()),
+        worktree: Some("/repo".into()),
+        ..Actor::default()
+    })
+    .unwrap();
+    s.set_base_branch("main").unwrap();
+    let review = s.create_item(NewItem::new(Kind::Task, "Review")).unwrap();
+    let start: i64 = s
+        .connection()
+        .query_row("SELECT max(id) FROM events", [], |r| r.get(0))
+        .unwrap();
+
+    s.set_location(Some("feat".into()), Some("/wt/feat".into()));
+    let round = s.open_round(review, None, "o").unwrap();
+    let ids = s
+        .add_candidates(round, &[found("One"), found("Two")], "f")
+        .unwrap();
+    assert!(
+        s.list_branches().unwrap().is_empty(),
+        "no branch registered by a round's writes"
+    );
+    s.set_location(Some("main".into()), Some("/repo".into()));
+    let batch = s.make_batches(round, 5, false).unwrap()[0].id;
+    s.next_batch(round, "checker", None).unwrap();
+    s.next_batch(round, "checker", None).unwrap();
+    s.next_batch(round, "other", Some(batch)).unwrap();
+    let mut v = VerdictGiven::new(Verdict::Confirmed, "checker");
+    v.severity = Some(Severity::High);
+    v.not_same_as = vec![review];
+    s.give_verdict(ids[0], &v).unwrap();
+    s.give_verdict(ids[0], &v).unwrap();
+    verdict(&mut s, ids[1], Verdict::Refuted);
+    let made = promote(&mut s, ids[0]).unwrap().item;
+    s.close_round(round, false).unwrap();
+    let closed = s.round(round).unwrap().closed_at.unwrap();
+
+    type Row = (
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let mut stmt = s
+        .connection()
+        .prepare(
+            "SELECT target_type, target_id, action, field, old_value, new_value, branch
+               FROM events WHERE id > ?1 AND target_type LIKE 'round%' ORDER BY id",
+        )
+        .unwrap();
+    let got: Vec<Row> = stmt
+        .query_map([start], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    drop(stmt);
+    let ev = |target: &str,
+              id: i64,
+              action: &str,
+              field: Option<&str>,
+              old: Option<&str>,
+              new: Option<&str>,
+              branch: &str|
+     -> Row {
+        (
+            target.into(),
+            id.to_string(),
+            action.into(),
+            field.map(Into::into),
+            old.map(Into::into),
+            new.map(Into::into),
+            Some(branch.into()),
+        )
+    };
+    let (c0, c1) = (ids[0], ids[1]);
+    let (b, item, made_s) = (batch.to_string(), review.to_string(), made.to_string());
+    let label = format!("C{c0} to C{c1}");
+    let cand = "round_candidate";
+    let upd = "update";
+    assert_eq!(
+        got,
+        vec![
+            ev("round", round, "create", None, None, Some("Review"), "feat"),
+            ev(cand, c0, "create", None, None, Some("One"), "feat"),
+            ev(cand, c1, "create", None, None, Some("Two"), "feat"),
+            ev(
+                "round_batch",
+                batch,
+                "create",
+                None,
+                None,
+                Some(&label),
+                "main"
+            ),
+            ev(cand, c0, upd, Some("batch_id"), None, Some(&b), "main"),
+            ev(cand, c1, upd, Some("batch_id"), None, Some(&b), "main"),
+            ev(
+                "round_batch",
+                batch,
+                upd,
+                Some("holder"),
+                None,
+                Some("checker"),
+                "main"
+            ),
+            ev(
+                "round_batch",
+                batch,
+                upd,
+                Some("holder"),
+                Some("checker"),
+                Some("other"),
+                "main"
+            ),
+            ev(
+                cand,
+                c0,
+                upd,
+                Some("verdict"),
+                None,
+                Some("confirmed"),
+                "main"
+            ),
+            ev(
+                cand,
+                c0,
+                upd,
+                Some("verdict_by"),
+                None,
+                Some("checker"),
+                "main"
+            ),
+            ev(
+                cand,
+                c0,
+                upd,
+                Some("severity"),
+                Some("medium"),
+                Some("high"),
+                "main"
+            ),
+            ev(
+                cand,
+                c0,
+                upd,
+                Some("not_same_as"),
+                None,
+                Some(&item),
+                "main"
+            ),
+            ev(
+                cand,
+                c0,
+                upd,
+                Some("verdict"),
+                Some("confirmed"),
+                Some("confirmed"),
+                "main"
+            ),
+            ev(
+                cand,
+                c1,
+                upd,
+                Some("verdict"),
+                None,
+                Some("refuted"),
+                "main"
+            ),
+            ev(
+                cand,
+                c1,
+                upd,
+                Some("verdict_by"),
+                None,
+                Some("checker"),
+                "main"
+            ),
+            ev(cand, c0, upd, Some("item_id"), None, Some(&made_s), "main"),
+            ev(
+                "round",
+                round,
+                upd,
+                Some("closed_at"),
+                None,
+                Some(&closed),
+                "main"
+            ),
+        ]
+    );
+    assert!(
+        s.list_branches().unwrap().is_empty(),
+        "nothing of feat is pending"
+    );
+
+    // On a branch merged long ago, a round's write leaves it merged, and
+    // verify does not read it as a late write of that branch.
+    s.connection()
+        .execute(
+            "INSERT INTO branches(name, state, resolved_at)
+             VALUES ('old', 'merged', '2000-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+    s.set_location(Some("old".into()), Some("/wt/old".into()));
+    s.open_round(review, Some("Late look"), "o").unwrap();
+    let states: Vec<String> = s
+        .list_branches()
+        .unwrap()
+        .into_iter()
+        .map(|b| b.state)
+        .collect();
+    assert_eq!(states, ["merged"]);
+    let late: Vec<String> = s
+        .verify(None, nomd_core::verify::VerifyOptions::default())
+        .unwrap()
+        .into_iter()
+        .map(|f| f.message)
+        .filter(|m| m.contains("after it was resolved"))
+        .collect();
+    assert!(late.is_empty(), "{late:?}");
 }

@@ -36,11 +36,20 @@
 //! it never refuses: the judge of what is already recorded runs only at
 //! the promotion, against the items that existed (`nomd round promote`).
 //!
-//! The writes of a round record no event: they are not the project's
-//! memory, and the round keeps who wrote what itself (`added_by`,
-//! `verdict_by`, a batch's holder). The items promoted have their events as
-//! any other. A closed round is kept, as the record of what was looked at,
-//! refuted and promoted.
+//! Every write of a round records its events, as any write (decision #13,
+//! schema v34): opening and closing it (target `round`), making a batch
+//! and reserving it (`round_batch`), adding a candidate, putting it in a
+//! batch, each field its verdict changes and the item its promotion made
+//! (`round_candidate`), with the session, the conversation and the branch
+//! that wrote them. The names the round keeps (`added_by`, `verdict_by`, a
+//! batch's holder) are the reviewers' own, given to the command: a
+//! subagent's CLI command is its session's in the events (#525). None of
+//! it is a branch's pending work: a round is not put back by a branch
+//! discard, and its writes neither register a branch nor make a resolved
+//! one active again (`write_with(false)`), so `verify` does not read them
+//! as a resolved branch's late writes. The items promoted have their
+//! events as any other. A closed round is kept, as the record of what was
+//! looked at, refuted and promoted.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
@@ -412,12 +421,12 @@ fn fill_refs(conn: &Connection, c: &mut Candidate) -> Result<()> {
     Ok(())
 }
 
-fn add_ref(conn: &Connection, candidate: i64, kind: &str, value: &str) -> Result<()> {
-    conn.execute(
+/// Records what `candidate` points at; whether it did not already.
+fn add_ref(conn: &Connection, candidate: i64, kind: &str, value: &str) -> Result<bool> {
+    Ok(conn.execute(
         "INSERT OR IGNORE INTO round_refs(candidate, kind, value) VALUES (?1, ?2, ?3)",
         params![candidate, kind, value],
-    )?;
-    Ok(())
+    )? > 0)
 }
 
 /// One line of text, refused with a line break (a title, a unit, a
@@ -491,7 +500,9 @@ impl Store {
                 "INSERT INTO rounds(item_id, title, opened_by) VALUES (?1, ?2, ?3)",
                 params![item_id, title, by],
             )?;
-            Ok(w.conn.last_insert_rowid())
+            let id = w.conn.last_insert_rowid();
+            w.event("round", &id.to_string(), "create", None, None, Some(&title))?;
+            Ok(id)
         })
     }
 
@@ -528,11 +539,19 @@ impl Store {
                      of the items"
                 )));
             }
-            w.conn.execute(
-                &format!("UPDATE rounds SET closed_at = {NOW} WHERE id = ?1"),
+            let at: String = w.conn.query_row(
+                &format!("UPDATE rounds SET closed_at = {NOW} WHERE id = ?1 RETURNING closed_at"),
                 [id],
+                |r| r.get(0),
             )?;
-            Ok(())
+            w.event(
+                "round",
+                &id.to_string(),
+                "update",
+                Some("closed_at"),
+                None,
+                Some(&at),
+            )
         })
     }
 
@@ -649,10 +668,20 @@ impl Store {
                     params![round, label],
                 )?;
                 let batch = w.conn.last_insert_rowid();
+                let batch_id = batch.to_string();
+                w.event("round_batch", &batch_id, "create", None, None, Some(&label))?;
                 for id in &ids {
                     w.conn.execute(
                         "UPDATE round_candidates SET batch_id = ?1 WHERE id = ?2",
                         params![batch, id],
+                    )?;
+                    w.event(
+                        "round_candidate",
+                        &id.to_string(),
+                        "update",
+                        Some("batch_id"),
+                        None,
+                        Some(&batch_id),
                     )?;
                 }
                 made.push(batch);
@@ -700,6 +729,14 @@ impl Store {
                         "UPDATE round_batches SET holder = ?1, taken_at = {NOW} WHERE id = ?2"
                     ),
                     params![holder, pick.id],
+                )?;
+                w.event(
+                    "round_batch",
+                    &pick.id.to_string(),
+                    "update",
+                    Some("holder"),
+                    pick.holder.as_deref(),
+                    Some(&holder),
                 )?;
             }
             let from = pick.holder.clone().filter(|h| *h != holder);
@@ -798,8 +835,62 @@ impl Store {
                     id
                 ],
             )?;
+            // The verdict always, even the same again (it is this check's);
+            // the rest only where it changed.
+            let target = id.to_string();
+            w.event(
+                "round_candidate",
+                &target,
+                "update",
+                Some("verdict"),
+                c.verdict.map(Verdict::as_str),
+                Some(v.verdict.as_str()),
+            )?;
+            let severity = v.severity.unwrap_or(c.severity);
+            let kind = v.kind.unwrap_or(c.kind);
+            for (field, old, new) in [
+                ("verdict_note", c.verdict_note.clone(), note.clone()),
+                ("verdict_by", c.verdict_by.clone(), Some(by.clone())),
+                (
+                    "duplicate_of",
+                    c.duplicate_of.map(|i| i.to_string()),
+                    v.duplicate_of.map(|i| i.to_string()),
+                ),
+                (
+                    "duplicate_item",
+                    c.duplicate_item.map(|i| i.to_string()),
+                    v.duplicate_item.map(|i| i.to_string()),
+                ),
+                (
+                    "severity",
+                    Some(c.severity.to_string()),
+                    Some(severity.to_string()),
+                ),
+                ("kind", Some(c.kind.to_string()), Some(kind.to_string())),
+            ] {
+                if old != new {
+                    w.event(
+                        "round_candidate",
+                        &target,
+                        "update",
+                        Some(field),
+                        old.as_deref(),
+                        new.as_deref(),
+                    )?;
+                }
+            }
             for item in &v.not_same_as {
-                add_ref(w.conn, id, "not_same_as", &item.to_string())?;
+                let item = item.to_string();
+                if add_ref(w.conn, id, "not_same_as", &item)? {
+                    w.event(
+                        "round_candidate",
+                        &target,
+                        "update",
+                        Some("not_same_as"),
+                        None,
+                        Some(&item),
+                    )?;
+                }
             }
             Ok(())
         })
@@ -922,23 +1013,43 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Promotes candidate `id` as `item` ([`Store::promotion_item`], which
-    /// the caller may have checked with a judge): the item created, the
-    /// candidate given its id and the links made, in one write. Links: to
-    /// the items it cites, and to the items of the promoted candidates it
-    /// bears on (those promoted later link back to it). Refused unless
-    /// confirmed, not yet promoted, in an open round.
-    pub fn promote_candidate(&mut self, id: i64, item: NewItem) -> Result<Promoted> {
-        let c = self.candidate(id)?;
-        check_promotable(self.connection(), &c)?;
+    /// Promotes candidate `read`, as it was read, as `item`
+    /// ([`Store::promotion_item`] of it, which the caller may have checked
+    /// with a judge): the item created, the candidate given its id and the
+    /// links made, in one write. Links: to the items it cites, and to the
+    /// items of the promoted candidates it bears on (those promoted later
+    /// link back to it). Refused unless confirmed, not yet promoted, in an
+    /// open round; and when it changed since it was read (another verdict,
+    /// a severity or a kind corrected while the judge was asked): the item
+    /// would be made from what it no longer is. Read again, it is promoted
+    /// as it is now.
+    pub fn promote_candidate(&mut self, read: &Candidate, item: NewItem) -> Result<Promoted> {
+        let id = read.id;
+        check_promotable(self.connection(), read)?;
         let mut linked = Vec::new();
         let made = self.create_item_with(item, |w, made| {
-            // Again under the lock: another promotion may have run since.
+            // Again under the lock: another promotion, or another verdict,
+            // may have come since.
             let c = get_candidate(w.conn, id)?;
             check_promotable(w.conn, &c)?;
+            if !same_for_item(&c, read) {
+                return Err(Error::invalid(format!(
+                    "C{id} changed since it was read for this promotion (a verdict given \
+                     again, its severity or kind corrected): promote again, to make its item \
+                     from what it is now"
+                )));
+            }
             w.conn.execute(
                 "UPDATE round_candidates SET item_id = ?1 WHERE id = ?2",
                 params![made, id],
+            )?;
+            w.event(
+                "round_candidate",
+                &id.to_string(),
+                "update",
+                Some("item_id"),
+                None,
+                Some(&made.to_string()),
             )?;
             let mut to: BTreeSet<i64> = BTreeSet::new();
             for cited in &c.cites {
@@ -1061,14 +1172,16 @@ impl Store {
 }
 
 /// A refusal of candidate `n` of `all`, named when there are more than
-/// one: which of them it was.
+/// one: which of them it was, by its title masked. The refusal may be of a
+/// secret in the title itself, and the message goes to the output, which
+/// keeps no more secrets than the database does.
 fn named(e: Error, n: usize, all: &[NewCandidate]) -> Error {
     match e {
         Error::Invalid(m) if all.len() > 1 => Error::Invalid(format!(
             "candidate {} of {} ({}): {m}",
             n + 1,
             all.len(),
-            crate::render::one_line(all[n].title.trim())
+            crate::render::one_line(&secrets::mask(all[n].title.trim()))
         )),
         e => e,
     }
@@ -1161,6 +1274,14 @@ fn insert_candidate(
         ],
     )?;
     let id = w.conn.last_insert_rowid();
+    w.event(
+        "round_candidate",
+        &id.to_string(),
+        "create",
+        None,
+        None,
+        Some(c.title.trim()),
+    )?;
     for f in &c.files {
         add_ref(w.conn, id, "file", f.trim())?;
     }
@@ -1198,6 +1319,18 @@ fn batches(conn: &Connection, round: i64) -> Result<Vec<Batch>> {
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Whether `a` and `b` are the same candidate as far as its item goes:
+/// what it is made from and what the judge was asked about. All but the
+/// candidates that bear on it, which one added since adds to, and which
+/// only link (read under the lock when the item is made).
+fn same_for_item(a: &Candidate, b: &Candidate) -> bool {
+    let strip = |c: &Candidate| Candidate {
+        related: Vec::new(),
+        ..c.clone()
+    };
+    strip(a) == strip(b)
 }
 
 fn check_promotable(conn: &Connection, c: &Candidate) -> Result<()> {

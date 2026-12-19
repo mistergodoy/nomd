@@ -830,12 +830,16 @@ impl Store {
                 }
             }
         }
+        // A review round's writes are no branch's work (`nomd_core::rounds`):
+        // they leave a resolved branch resolved, and are not late.
         let late: Vec<String> = self
             .connection()
             .prepare(
                 "SELECT DISTINCT b.name FROM branches b JOIN events e ON e.branch = b.name
                   WHERE b.state <> 'active' AND e.at > b.resolved_at
-                    AND e.reverted_at IS NULL AND e.target_type NOT IN ('branch', 'session')
+                    AND e.reverted_at IS NULL
+                    AND e.target_type NOT IN ('branch', 'session', 'round', 'round_batch',
+                                              'round_candidate')
                   ORDER BY b.name",
             )?
             .query_map([], |r| r.get(0))?

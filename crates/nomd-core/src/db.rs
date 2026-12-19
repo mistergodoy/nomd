@@ -71,6 +71,7 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0031_review_returns.sql"),
     include_str!("../migrations/0032_rounds.sql"),
     include_str!("../migrations/0033_owner_wait.sql"),
+    include_str!("../migrations/0034_round_events.sql"),
 ];
 
 /// The versions whose migration rebuilds a table other tables refer to by

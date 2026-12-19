@@ -154,9 +154,11 @@ pub enum RoundCommand {
     /// Each is checked as its creation would check it, then Jev is asked
     /// whether an item already recorded is the same thing (the items
     /// promoted from the round are not counted); one it reads so is left
-    /// out, with what to do. With --dry-run, nothing is written and no one
-    /// is asked: what each would become, what its creation would refuse,
-    /// and the candidates close to it in words.
+    /// out, with what to do. One whose verdict was given again while it
+    /// was promoted is left out too, and the next promote makes it as it
+    /// is then. With --dry-run, nothing is written and no one is asked:
+    /// what each would become, what its creation would refuse, and the
+    /// candidates close to it in words.
     Promote {
         round: i64,
         #[arg(long)]
@@ -805,7 +807,10 @@ fn promote(store: &mut Store, round: i64, dry_run: bool) -> Result<()> {
             None => {}
         }
         let (kind, priority, title) = (item.kind, item.priority, item.title.clone());
-        match store.promote_candidate(c.id, item) {
+        // The candidate as read when its item was made and judged: changed
+        // since (a verdict given again meanwhile), it is refused, and the
+        // next promote makes it from what it is then.
+        match store.promote_candidate(c, item) {
             Ok(p) => {
                 let linked = if p.linked.is_empty() {
                     String::new()
