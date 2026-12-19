@@ -396,9 +396,16 @@ conversa que a faz, pelo id da chamada e pela sessão que o Codex manda no
 `_meta` (`callId`, `sessionId`); os comandos `nomd` do agente tomam a sessão
 do `CODEX_SESSION_ID`. Um subagente trabalha na sessão de quem o abriu, com
 um id próprio. No sandbox do Codex (`workspace-write`, o padrão) os comandos
-do agente não escrevem em `.git/`, onde fica o banco do nomd por padrão: lá
-os comandos `nomd` do agente só leem, e escrevem as ferramentas MCP do nomd,
-que o Codex roda fora do sandbox.
+do agente não escrevem em `.git/`, onde fica o banco do nomd por padrão, nem
+fora do workspace: lá os comandos `nomd` do agente só leem, deixando de
+fora o que uma leitura grava de lado (o log da sessão, a leitura que o
+`show` conta), e uma escrita falha dizendo para usar as ferramentas MCP do
+nomd, que o Codex roda fora do sandbox e que escrevem. Abrir a pasta do
+banco para o sandbox (`writable_roots = ["<repo>/.git/nomd"]` em
+`[sandbox_workspace_write]`) não funciona no Windows: o Codex (0.178.0, com
+o sandbox elevado ou não) passa a recusar todos os comandos do agente, por
+ser uma pasta gravável dentro de uma só de leitura o que ele "cannot
+reopen". O `init` não a escreve.
 
 ### Kimi Code, OpenCode, ZCode
 

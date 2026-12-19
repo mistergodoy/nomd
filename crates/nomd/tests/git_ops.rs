@@ -3240,6 +3240,141 @@ fn codexs_folder_is_kept_out_of_git() {
     assert!(out.contains("git has files of .codex/"), "{out}");
 }
 
+/// The file at `path` read-only while it lives, as Codex's sandbox leaves
+/// the database in `.git/` (#663); writable again when it goes, also when
+/// the test fails. `None` when that does not stop this user (root, on
+/// Unix).
+struct ReadOnly(std::path::PathBuf);
+
+impl ReadOnly {
+    fn new(path: &Path) -> Option<Self> {
+        let held = Self(path.to_owned());
+        held.set(true);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .is_err()
+            .then_some(held)
+    }
+
+    // Only the file's own write bit comes back, on Unix: no one else's.
+    #[allow(clippy::permissions_set_readonly_false)]
+    fn set(&self, read_only: bool) {
+        let mut permissions = std::fs::metadata(&self.0).unwrap().permissions();
+        permissions.set_readonly(read_only);
+        std::fs::set_permissions(&self.0, permissions).unwrap();
+    }
+}
+
+impl Drop for ReadOnly {
+    fn drop(&mut self) {
+        self.set(false);
+    }
+}
+
+/// #663: the agent's nomd in Codex's sandbox (`workspace-write`, its
+/// default), which leaves `.git/` read-only, the database in it, and
+/// nomd's state folder, outside the workspace: here the database file
+/// read-only and the state folder denied. In the shell of Codex's agent
+/// (`CODEX_SESSION_ID`) its reads read: `ls` and `show` succeed and say
+/// nothing of what they write on the side and cannot, the session's log,
+/// the pull `show` counts and the note of the session's database. A write
+/// fails saying to write with nomd's MCP tools; another error says
+/// nothing of them, and a note that fails for another reason than the
+/// sandbox's is said. In Claude Code's shell all of it is said, as before.
+/// The sessions are opened by hooks, outside the sandbox, as Codex's are.
+#[test]
+fn the_agents_nomd_in_codexs_sandbox_reads_and_says_where_to_write() {
+    let tmp = repo();
+    let d = tmp.path();
+    ok(d, &["add", "A"]);
+    hook(d, "session-start", "019b-cx");
+    hook(d, "session-start", "cc-1");
+    let states = tempfile::tempdir().unwrap();
+    let state = states.path().join("denied");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::write(state.join("probe"), "").unwrap();
+    // A folder the note cannot go in for another reason: `sessions` is a
+    // file there.
+    let odd = states.path().join("odd");
+    std::fs::create_dir(&odd).unwrap();
+    std::fs::write(odd.join("sessions"), "").unwrap();
+    let db = d.join(".git").join("nomd").join("state.db");
+    let (Some(_denied), Some(_read_only)) = (
+        Denied::new(&state, &state.join("probe")),
+        ReadOnly::new(&db),
+    ) else {
+        return;
+    };
+    let agent = |shell: &str, args: &[&str], state: &Path| {
+        let (var, session) = match shell {
+            "codex" => ("CODEX_SESSION_ID", "019b-cx"),
+            _ => ("CLAUDE_CODE_SESSION_ID", "cc-1"),
+        };
+        let out = nomd_cmd()
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("CODEX_SESSION_ID")
+            .env("NOMD_KIND_JUDGE", "off")
+            .env_remove("NOMD_DB")
+            .env("NOMD_RELEVANCE", "off")
+            .env("NOMD_STATE_DIR", state)
+            .env(var, session)
+            .args(args)
+            .current_dir(d)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        (
+            out.status.success(),
+            String::from_utf8(out.stdout).unwrap(),
+            stderr,
+        )
+    };
+    let refused = "attempt to write a readonly database";
+    let mcp = "nomd's MCP tools";
+
+    let (read, out, err) = agent("codex", &["ls"], &state);
+    assert!(read && out.contains("A") && err.is_empty(), "{out}{err}");
+    let (read, out, err) = agent("codex", &["show", "1"], &state);
+    assert!(
+        read && out.starts_with("#1 A\n") && err.is_empty(),
+        "{out}{err}"
+    );
+    let (wrote, _, err) = agent("codex", &["add", "B"], &state);
+    assert!(
+        !wrote && err.contains(refused) && err.contains(mcp),
+        "{err}"
+    );
+    let (read, _, err) = agent("codex", &["show", "9"], &state);
+    assert!(
+        !read && err.contains("9 not found") && !err.contains(mcp),
+        "{err}"
+    );
+    let (read, _, err) = agent("codex", &["ls"], &odd);
+    assert!(read && err.contains("could not note"), "{err}");
+
+    let (read, _, err) = agent("claude", &["ls"], &state);
+    assert!(read, "{err}");
+    assert!(
+        err.contains("recording the command in the session's log"),
+        "{err}"
+    );
+    assert!(
+        err.contains("could not note") && !err.contains(mcp),
+        "{err}"
+    );
+    let (read, out, err) = agent("claude", &["show", "1"], &state);
+    assert!(
+        !read && out.starts_with("#1 A\n") && err.contains(refused),
+        "{err}"
+    );
+    let (wrote, _, err) = agent("claude", &["add", "B"], &state);
+    assert!(
+        !wrote && err.contains(refused) && !err.contains(mcp),
+        "{err}"
+    );
+}
+
 /// #420, from its fourth review: this file makes its nomd only in
 /// `nomd_cmd` and its git only in `git_cmd`, both out of the git
 /// environment of whoever runs the tests. Every command made (by

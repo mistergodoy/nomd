@@ -404,7 +404,7 @@ pub const SESSION_ENV: [&str; 5] = [
     "CLAUDE_CODE_SESSION_ID",
     "KIMI_CODE_SESSION_ID",
     "OPENCODE_SESSION_ID",
-    "CODEX_SESSION_ID",
+    crate::codex::SESSION_ENV,
 ];
 
 /// The session this process runs in, from its environment ([`SESSION_ENV`]).

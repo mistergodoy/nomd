@@ -53,6 +53,25 @@
 //! `~/.codex`): [`start_hook_installed`]. Hooks written inline in a
 //! `config.toml` (`[hooks]`) are not looked for: the MCP server then gives
 //! the whole guide, which costs only tokens.
+//!
+//! Codex's sandbox (#663). The commands Codex's agent runs go in a sandbox,
+//! `workspace-write` by default in a project the user trusts, which leaves
+//! read-only `.git/` (where nomd's database is by default) and every folder
+//! outside the workspace (nomd's state folder, `session_dbs`): there the
+//! agent's `nomd` reads the database and cannot write it. Codex runs its
+//! hooks and its MCP servers outside the sandbox: nomd's MCP tools write.
+//! A writable root for the database's folder (`writable_roots` of
+//! `[sandbox_workspace_write]`) does not open it on Windows: Codex refuses
+//! to run any command in a sandbox with a writable folder inside a
+//! read-only one (`.git/nomd` inside `.git`), elevated or not
+//! ("cannot reopen writable descendants under read-only carveouts",
+//! `sandboxing/src/windows.rs` of rust-v0.178.0; a real Codex 0.178.0 on
+//! Windows refused every command so). `init` does not write it. So in the
+//! agent's shell ([`in_shell`]) a write the database refuses as read-only
+//! says to write with nomd's MCP tools ([`read_only_note`]), and what a
+//! read writes on the side (the session's log, the pull `show` counts, the
+//! note of the session's database) is left out without a word
+//! ([`sandboxed`]).
 
 use std::path::{Path, PathBuf};
 
@@ -132,6 +151,54 @@ pub const TRUST: &str = "Codex reads a project's .codex/ only once you trust the
                          approve them (default_tools_approval_mode = \"approve\" under \
                          [mcp_servers.nomd]). Codex reads hooks and MCP servers when a session \
                          starts: open a new one to get them.";
+
+/// Codex's variable of the session in its agent's shell (`harness`'s
+/// `SESSION_ENV`): Codex sets it in every command its agent runs, and in
+/// nothing else of nomd's (not its hooks, not its MCP server).
+pub const SESSION_ENV: &str = "CODEX_SESSION_ID";
+
+/// Whether this process runs in the shell of Codex's agent, in Codex's
+/// sandbox when the session has one: [`SESSION_ENV`] set with text,
+/// whichever variable of another harness comes before it.
+pub fn in_shell() -> bool {
+    std::env::var(SESSION_ENV).is_ok_and(|v| !v.trim().is_empty())
+}
+
+/// What nomd adds, in the shell of Codex's agent, to the error of a write
+/// the database refused as read-only ([`read_only_note`]).
+pub const READ_ONLY: &str = "this is a shell of Codex's agent, and Codex's sandbox (workspace-write, \
+                             its default) leaves .git/, where nomd's database is by default, and \
+                             every folder outside the workspace read-only: here nomd's commands \
+                             read the database but cannot write it. Write with nomd's MCP tools \
+                             instead (create_item, update_item, start, set_status, \
+                             record_session...), which Codex runs outside its sandbox. `nomd init \
+                             --harness codex` registers them in .codex/config.toml; Codex asks \
+                             before each of their calls unless default_tools_approval_mode = \
+                             \"approve\" is under [mcp_servers.nomd].";
+
+/// Whether `e` is a write the database refused as read-only
+/// (`nomd_core::Error::is_read_only`) in the shell of Codex's agent: its
+/// sandbox's doing, which nothing in that shell can change.
+pub fn sandboxed(e: &nomd_core::Error) -> bool {
+    e.is_read_only() && in_shell()
+}
+
+/// [`READ_ONLY`] when `e`, a command's error, is a write the database
+/// refused as read-only, at any level of its chain, in the shell of
+/// Codex's agent; none elsewhere.
+pub fn read_only_note(e: &anyhow::Error) -> Option<&'static str> {
+    (in_shell() && read_only(e)).then_some(READ_ONLY)
+}
+
+/// Whether the database refused `e` as read-only, at any level of its
+/// chain (`nomd_core::Error::is_read_only`): under the context nomd puts
+/// on it (`opening <db>`) too.
+fn read_only(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<nomd_core::Error>()
+            .is_some_and(nomd_core::Error::is_read_only)
+    })
+}
 
 /// The command of nomd's hook for `event` in Codex: shell form, the only
 /// one Codex has.
@@ -1017,5 +1084,25 @@ mod tests {
                 .parse()
                 .unwrap();
         assert!(add_server(&mut odd).is_err());
+    }
+
+    /// #663: a write the database refused as read-only is found in a
+    /// command's error, under the context nomd puts on it (`opening <db>`)
+    /// too; another error is not one, even one that says the same.
+    #[test]
+    fn a_write_refused_as_read_only_is_found_in_the_error() {
+        let refused = || {
+            anyhow::Error::from(nomd_core::Error::from(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_READONLY),
+                None,
+            )))
+        };
+        assert!(read_only(&refused()));
+        assert!(read_only(&refused().context("opening state.db")));
+        let other = anyhow::Error::from(nomd_core::Error::NotFound(9)).context("opening state.db");
+        assert!(!read_only(&other));
+        assert!(!read_only(&anyhow::anyhow!(
+            "database error: attempt to write a readonly database"
+        )));
     }
 }

@@ -28,8 +28,10 @@
 //! be made, or a folder that cannot be read, is said on stderr and leaves
 //! that database out, without failing anything: what the process gives
 //! now goes by the right window, and only a later compaction from where
-//! that database is not found would miss it. Nothing is removed: one
-//! small file per session and database.
+//! that database is not found would miss it. In the shell of Codex's
+//! agent a note the system refuses is left out without a word: Codex's
+//! sandbox keeps the folder read-only there (#663). Nothing is removed:
+//! one small file per session and database.
 
 use std::path::{Path, PathBuf};
 
@@ -87,12 +89,25 @@ fn name_of(path: &str) -> String {
 /// be made is said on stderr.
 pub(crate) fn note(session: &str, db: &Path) {
     if let Err(e) = try_note(session, db) {
+        if sandboxed(&e) {
+            return;
+        }
         eprintln!(
             "nomd: could not note {} as a database of this session, for the starts after its \
              compactions: {e}",
             db.display()
         );
     }
+}
+
+/// Whether the note could not be made in the shell of Codex's agent,
+/// refused by the system (#663): Codex's sandbox leaves nomd's state folder,
+/// outside the workspace, read-only. Expected there, and nothing the agent
+/// can change: said, it would come with each command of the session. Its
+/// hooks, outside the sandbox, note the database they work in.
+fn sandboxed(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem};
+    matches!(e.kind(), PermissionDenied | ReadOnlyFilesystem) && crate::codex::in_shell()
 }
 
 fn try_note(session: &str, db: &Path) -> std::io::Result<()> {

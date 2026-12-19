@@ -1106,6 +1106,10 @@ fn main_on_big_stack() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("nomd: {e:#}");
+            // In Codex's sandbox, where only nomd's MCP tools write (#663).
+            if let Some(note) = codex::read_only_note(&e) {
+                eprintln!("nomd: {note}");
+            }
             ExitCode::FAILURE
         }
     }
@@ -1503,7 +1507,11 @@ fn run(cli: Cli, name: &str) -> Result<()> {
         let mut call = NewCall::new(CallVia::Cli, name);
         call.args = Some(&args);
         call.error = error.as_deref();
-        if let Err(e) = store.log_call(&mark, &call) {
+        // Not in Codex's sandbox, where the database is read-only (#663):
+        // a read goes on without its log, and a write's error says why.
+        if let Err(e) = store.log_call(&mark, &call)
+            && !codex::sandboxed(&e)
+        {
             eprintln!("nomd: recording the command in the session's log: {e}");
         }
     }
@@ -1999,8 +2007,14 @@ fn dispatch(
             let text =
                 store.show_text(id, render::History::from_flags(history, full_history), full)?;
             out!("{text}");
-            // Counts as a pull for the metrics, inside a session.
-            store.record_pull_seen(id, "nomd show", &text, mark)?;
+            // Counts as a pull for the metrics, inside a session; not in
+            // Codex's sandbox, where the database is read-only (#663): what
+            // was shown stays shown.
+            if let Err(e) = store.record_pull_seen(id, "nomd show", &text, mark)
+                && !codex::sandboxed(&e)
+            {
+                return Err(e.into());
+            }
         }
         Command::Update(args) => update(store, args)?,
         Command::Tag { id, add, remove } => {

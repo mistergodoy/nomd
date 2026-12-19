@@ -45,4 +45,46 @@ impl Error {
     pub(crate) fn invalid(msg: impl Into<String>) -> Self {
         Error::Invalid(msg.into())
     }
+
+    /// Whether it is SQLite's `SQLITE_READONLY` ("attempt to write a
+    /// readonly database"), any of its extended codes: a write the file, or
+    /// what holds it, does not allow, as in the sandbox of Codex's agent
+    /// (#663).
+    pub fn is_read_only(&self) -> bool {
+        matches!(self, Error::Sqlite(e) if e.sqlite_error_code() == Some(ErrorCode::ReadOnly))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Actor, Kind, NewItem, Store};
+
+    /// #663: a write the database refuses as read-only is told apart, with
+    /// SQLite's extended codes; another failure of SQLite's, or of nomd's,
+    /// is not.
+    #[test]
+    fn a_write_refused_as_read_only_is_told_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        Store::open(&db, Actor::default())
+            .unwrap()
+            .create_item(NewItem::new(Kind::Task, "A"))
+            .unwrap();
+        let mut read_only = Store::open_read_only(&db).unwrap();
+        let refused = read_only
+            .create_item(NewItem::new(Kind::Task, "B"))
+            .unwrap_err();
+        assert!(refused.is_read_only(), "{refused}");
+        let sqlite = |code| {
+            Error::from(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(code),
+                None,
+            ))
+        };
+        assert!(sqlite(rusqlite::ffi::SQLITE_READONLY_DBMOVED).is_read_only());
+        assert!(!sqlite(rusqlite::ffi::SQLITE_BUSY).is_read_only());
+        assert!(!read_only.get_item(9).unwrap_err().is_read_only());
+        assert!(!Error::NotFound(9).is_read_only());
+    }
 }
