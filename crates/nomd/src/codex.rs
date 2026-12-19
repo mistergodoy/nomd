@@ -6,10 +6,11 @@
 //!   with no `args`: Codex runs each `command` through a shell, `cmd /C` on
 //!   Windows with no window, `$SHELL -lc` elsewhere), each as
 //!   `nomd hook --harness codex <event>` ([`command`]), for the events of
-//!   [`Harness::events`]: SessionStart with no matcher, so also on Codex's
-//!   `compact` (a new context window, as in Claude Code) and `fork`; and
-//!   PreToolUse on nomd's tools (`mcp__nomd__.*`), and on `Bash` once a rule
-//!   has a command trigger (#202). SessionEnd asks for the most Codex gives
+//!   [`Harness::events`]: SessionStart for each source Codex has
+//!   ([`START_MATCHER`]), `compact` (a new context window, as in Claude
+//!   Code) and `fork` included; and PreToolUse on nomd's tools
+//!   (`mcp__nomd__.*`), and on `Bash` once a rule has a command trigger
+//!   (#202). SessionEnd asks for the most Codex gives
 //!   it, [`SESSION_END_TIMEOUT`] seconds (its default is 1); the others for
 //!   `hook::TIMEOUT`. A hook that brings context asks for no
 //!   `additionalContextLimit` (0): Codex would otherwise put what passes
@@ -20,17 +21,27 @@
 //! - `.codex/config.toml`: the MCP server, `[mcp_servers.nomd]`, as
 //!   `nomd mcp --harness codex`, with the environment nomd reads passed on
 //!   ([`FORWARDED_ENV`]): Codex gives a server only a few variables of its
-//!   own (PATH, the home and temporary folders), not the user's.
+//!   own (PATH, the home and temporary folders), not the user's. Without
+//!   `NOMD_DB` there, a project whose database only that variable names
+//!   has hooks that find it and a server that does not.
 //! - `.codex/` in the repository's `info/exclude`, as `.claude/` is kept out
 //!   by the user: the files name this machine's setup, not the project's.
+//!   Unless git already leaves it out, as git reads its exclude sources
+//!   ([`exclude`]).
 //!
 //! Both files are merged, never overwritten: every other hook, server and
 //! setting is kept, with the TOML's comments and order (`toml_edit`), and
 //! what is already there is not added again, so a second run changes
-//! nothing. Each is read and tried before anything is made ([`Setup::read`]):
-//! one nomd cannot merge into stops `init` with nothing changed. A
-//! `hooks.json` that begins with a byte order mark is written back without
-//! it: Codex does not read it with one.
+//! nothing. What is there of nomd's is put right: its hook in a group of a
+//! matcher it does not write (a SessionStart of `startup` alone, written by
+//! hand or by the install of f1a6e3e, which wrote none) moves to nomd's
+//! matcher ([`install_hooks`]); its server, already running `nomd mcp
+//! --harness codex`, gets the variables of [`FORWARDED_ENV`] its `env_vars`
+//! lacks, the user's kept ([`add_server`]). Each file is read and tried
+//! before anything is made ([`Setup::read`]): one nomd cannot merge into
+//! stops `init` with nothing changed. A `hooks.json` that begins with a
+//! byte order mark is written back without it: Codex does not read it with
+//! one.
 //!
 //! Codex runs a project's hooks only once the user has reviewed them
 //! (`/hooks`), and again after one changes, since it trusts each by its
@@ -71,7 +82,21 @@ pub const SERVER_ARGS: [&str; 3] = ["mcp", "--harness", "codex"];
 
 /// The SessionEnd hook's time limit, in seconds: the most Codex gives it
 /// (`SESSION_END_MAX_TIMEOUT_SEC`, rust-v0.178.0; it clamps a larger one).
+/// It covers all the hook's work: there every wait for the database ends
+/// sooner (`harness::CODEX_SESSION_END_WAIT`).
 pub const SESSION_END_TIMEOUT: u64 = 3;
+
+/// The SessionStart hook's matcher: every source Codex runs it for
+/// (`SessionStartSource`, `hooks/src/events/session_start.rs` of
+/// rust-v0.178.0), each by its name. `startup` and `clear` open a session;
+/// `resume` takes one up; `compact` opens a new context window. `fork` is a
+/// thread forked by the user (`/fork`): a new id, so a new session of
+/// nomd's, whose conversation has its parent's start but not one of its
+/// own; without the hook its first message would open the session and say
+/// the start failed (`hook::MISSED_START`). A subagent's fork runs
+/// SubagentStart instead. Named one by one, not `*`: a source Codex adds
+/// later does not run nomd's start until nomd knows it.
+pub const START_MATCHER: &str = "startup|resume|clear|compact|fork";
 
 /// The variables Codex passes on to nomd's MCP server (`env_vars`), the
 /// ones set: where the database is, nomd's state folder and its judges'
@@ -160,11 +185,32 @@ fn handler(event: Event) -> serde_json::Value {
     h
 }
 
+/// What [`install_hooks`] changed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Installed {
+    /// Groups added: one for each event, and each PreToolUse matcher, that
+    /// had no nomd hook.
+    pub added: usize,
+    /// Groups whose nomd hook was under a matcher nomd does not write for
+    /// its event, put right.
+    pub corrected: usize,
+}
+
 /// nomd's hooks for Codex merged into the JSON object `file` (a
-/// `hooks.json`): a group for each event, and each PreToolUse matcher, that
-/// has no nomd hook; every other group and field kept. How many groups it
-/// added. `shell`: also the hook before every shell command (#202).
-pub fn install_hooks(file: &mut serde_json::Value, shell: bool) -> Result<usize> {
+/// `hooks.json`); every other group and field kept. `shell`: also the hook
+/// before every shell command (#202).
+///
+/// First, a nomd hook under a matcher nomd does not write for its event
+/// ([`Event::matchers`], with every shell tool: a `Bash` group stays) is
+/// put right: as SessionStart's `startup` alone, it would leave out the
+/// sources nomd needs (resume, compact); on an event without a matcher,
+/// Codex would never run it. A group that has only nomd's hooks gets
+/// nomd's matcher, where the event has one matcher (none, or SessionStart's
+/// [`START_MATCHER`]); from any other group nomd's hooks are taken out, the
+/// group's own staying as they were (and the group going, if it is left
+/// with none). Then a group is added for each event, and each PreToolUse
+/// matcher, that has no nomd hook.
+pub fn install_hooks(file: &mut serde_json::Value, shell: bool) -> Result<Installed> {
     let Some(root) = file.as_object_mut() else {
         bail!("it is not a JSON object");
     };
@@ -173,13 +219,14 @@ pub fn install_hooks(file: &mut serde_json::Value, shell: bool) -> Result<usize>
         .or_insert_with(|| json!({}))
         .as_object_mut()
         .context("its \"hooks\" is not a JSON object")?;
-    let mut added = 0;
+    let mut done = Installed::default();
     for event in Harness::Codex.events() {
         let groups = hooks
             .entry(event.name())
             .or_insert_with(|| json!([]))
             .as_array_mut()
             .with_context(|| format!("its hooks.{} is not a JSON array", event.name()))?;
+        done.corrected += correct(groups, event);
         for matcher in event.matchers(Harness::Codex, shell) {
             if has_handler(groups, event, matcher) {
                 continue;
@@ -190,10 +237,54 @@ pub fn install_hooks(file: &mut serde_json::Value, shell: bool) -> Result<usize>
             }
             group.insert("hooks".into(), json!([handler(event)]));
             groups.push(serde_json::Value::Object(group));
-            added += 1;
+            done.added += 1;
         }
     }
-    Ok(added)
+    Ok(done)
+}
+
+/// nomd's hooks of `event` in `groups` put under the matchers nomd writes
+/// for it ([`install_hooks`]). How many groups it changed.
+fn correct(groups: &mut Vec<serde_json::Value>, event: Event) -> usize {
+    let ours = event.matchers(Harness::Codex, true);
+    let mut corrected = 0;
+    // The groups nomd's hooks were taken from that are left with none.
+    let mut emptied = Vec::new();
+    for (i, group) in groups.iter_mut().enumerate() {
+        let matcher = group.get("matcher").and_then(serde_json::Value::as_str);
+        if ours.contains(&matcher) {
+            continue;
+        }
+        let Some(handlers) = group.get_mut("hooks").and_then(|h| h.as_array_mut()) else {
+            continue;
+        };
+        let nomds = handlers.iter().filter(|h| runs(h, event)).count();
+        if nomds == 0 {
+            continue;
+        }
+        corrected += 1;
+        let only_nomds = nomds == handlers.len();
+        match ours.as_slice() {
+            [only] if only_nomds => {
+                if let Some(group) = group.as_object_mut() {
+                    match only {
+                        Some(m) => group.insert("matcher".into(), json!(m)),
+                        None => group.remove("matcher"),
+                    };
+                }
+            }
+            _ => {
+                handlers.retain(|h| !runs(h, event));
+                if handlers.is_empty() {
+                    emptied.push(i);
+                }
+            }
+        }
+    }
+    for i in emptied.into_iter().rev() {
+        groups.remove(i);
+    }
+    corrected
 }
 
 /// What [`add_server`] found.
@@ -201,8 +292,13 @@ pub fn install_hooks(file: &mut serde_json::Value, shell: bool) -> Result<usize>
 pub enum Server {
     /// `[mcp_servers.nomd]` added.
     Added,
-    /// Already there, running `nomd mcp --harness codex`.
+    /// Already there, running `nomd mcp --harness codex`, with every
+    /// variable of [`FORWARDED_ENV`] in its `env_vars`.
     Present,
+    /// Already there, running `nomd mcp --harness codex`, without these
+    /// variables of [`FORWARDED_ENV`] in its `env_vars`: added, after the
+    /// ones it had.
+    Completed(Vec<&'static str>),
     /// A server named nomd that runs something else: left as it is.
     Other,
 }
@@ -233,9 +329,71 @@ fn server_table() -> Table {
     t
 }
 
+/// The variables of [`FORWARDED_ENV`] the server table `server` does not
+/// pass on, added to its `env_vars` (made if missing), after the ones
+/// there, which stay as they are; the ones added. Codex takes an entry as
+/// a name or as a table with a `name` (and a `source`): either counts. An
+/// `env_vars` that is not an array is refused.
+fn complete_env_vars(server: &mut Item) -> Result<Vec<&'static str>> {
+    let t = server
+        .as_table_like_mut()
+        .context("its mcp_servers.nomd is not a table")?;
+    let missing = |names: &[&str]| -> Vec<&'static str> {
+        FORWARDED_ENV
+            .into_iter()
+            .filter(|n| !names.contains(n))
+            .collect()
+    };
+    let added = match t.get_mut("env_vars") {
+        None => {
+            t.insert(
+                "env_vars",
+                toml_edit::value(Array::from_iter(FORWARDED_ENV)),
+            );
+            FORWARDED_ENV.to_vec()
+        }
+        Some(Item::Value(Value::Array(vars))) => {
+            let added = missing(
+                &vars
+                    .iter()
+                    .filter_map(|v| {
+                        v.as_str().or_else(|| {
+                            v.as_inline_table()
+                                .and_then(|t| t.get("name"))
+                                .and_then(Value::as_str)
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            for name in &added {
+                vars.push(*name);
+            }
+            added
+        }
+        Some(Item::ArrayOfTables(vars)) => {
+            let added = missing(
+                &vars
+                    .iter()
+                    .filter_map(|t| t.get("name").and_then(Item::as_str))
+                    .collect::<Vec<_>>(),
+            );
+            for name in &added {
+                let mut var = Table::new();
+                var.insert("name", toml_edit::value(*name));
+                vars.push(var);
+            }
+            added
+        }
+        Some(_) => bail!("its mcp_servers.nomd.env_vars is not an array"),
+    };
+    Ok(added)
+}
+
 /// nomd's MCP server added to the Codex configuration `doc`, unless one
 /// named nomd is there: in the `mcp_servers` table, made if missing, or
-/// in the inline table it may be.
+/// in the inline table it may be. One there that runs `nomd mcp --harness
+/// codex` gets the variables of [`FORWARDED_ENV`] its `env_vars` lacks
+/// ([`complete_env_vars`]); one that runs something else is left as it is.
 pub fn add_server(doc: &mut DocumentMut) -> Result<Server> {
     let root = doc.as_table_mut();
     if !root.contains_key("mcp_servers") {
@@ -246,11 +404,15 @@ pub fn add_server(doc: &mut DocumentMut) -> Result<Server> {
     let servers = root
         .get_mut("mcp_servers")
         .context("mcp_servers was just made")?;
-    if let Some(found) = servers.as_table_like().and_then(|t| t.get(SERVER)) {
-        return Ok(if runs_server(found) {
+    if let Some(found) = servers.as_table_like_mut().and_then(|t| t.get_mut(SERVER)) {
+        if !runs_server(found) {
+            return Ok(Server::Other);
+        }
+        let added = complete_env_vars(found)?;
+        return Ok(if added.is_empty() {
             Server::Present
         } else {
-            Server::Other
+            Server::Completed(added)
         });
     }
     match servers {
@@ -328,30 +490,40 @@ impl Setup {
         } = self;
         let dir = root.join(DIR);
         let hooks_path = dir.join(HOOKS_FILE);
-        let added = install_hooks(&mut hooks, shell)
+        let done = install_hooks(&mut hooks, shell)
             .with_context(|| format!("updating {}", hooks_path.display()))?;
-        if added > 0 || bom {
+        if done.added + done.corrected > 0 || bom {
             std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
             let mut text = serde_json::to_string_pretty(&hooks)?;
             text.push('\n');
             std::fs::write(&hooks_path, text)
                 .with_context(|| format!("writing {}", hooks_path.display()))?;
         }
-        if added > 0 {
+        if done.added > 0 {
             outln!("Codex hooks installed: {}", hooks_path.display());
-        } else {
+        }
+        if done.corrected > 0 {
+            outln!(
+                "Codex hooks corrected: {} of nomd's ran under a matcher nomd does not give them \
+                 and now run under nomd's (SessionStart: {START_MATCHER}): {}",
+                done.corrected,
+                hooks_path.display()
+            );
+        }
+        if done.added + done.corrected == 0 {
             outln!("Codex hooks already installed: {}", hooks_path.display());
         }
 
         let config_path = dir.join(CONFIG_FILE);
-        match add_server(&mut config)
-            .with_context(|| format!("updating {}", config_path.display()))?
-        {
+        let server = add_server(&mut config)
+            .with_context(|| format!("updating {}", config_path.display()))?;
+        if matches!(server, Server::Added | Server::Completed(_)) {
+            std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+            std::fs::write(&config_path, config.to_string())
+                .with_context(|| format!("writing {}", config_path.display()))?;
+        }
+        match server {
             Server::Added => {
-                std::fs::create_dir_all(&dir)
-                    .with_context(|| format!("creating {}", dir.display()))?;
-                std::fs::write(&config_path, config.to_string())
-                    .with_context(|| format!("writing {}", config_path.display()))?;
                 outln!(
                     "Codex MCP server registered (nomd mcp --harness codex): {}",
                     config_path.display()
@@ -360,6 +532,14 @@ impl Setup {
             Server::Present => {
                 outln!(
                     "Codex MCP server already registered: {}",
+                    config_path.display()
+                );
+            }
+            Server::Completed(added) => {
+                outln!(
+                    "Codex MCP server already registered; nomd's variables it did not pass on \
+                     added to its env_vars ({}): {}",
+                    added.join(", "),
                     config_path.display()
                 );
             }
@@ -373,12 +553,20 @@ impl Setup {
             }
         }
 
-        match exclude(&root)? {
+        let excluded = exclude(&root)?;
+        match &excluded {
             Excluded::Added(file) => outln!(".codex/ added to {}", file.display()),
+            Excluded::Overridden(file) => outln!(
+                "note: .codex/ was added to {}, but a line git reads before that file (a \
+                 .gitignore's, such as !/.codex/) takes it back in: git shows what nomd wrote \
+                 there",
+                file.display()
+            ),
             Excluded::Present | Excluded::NoGit => {}
         }
-        if nomd_core::git::ls_files(&root)
-            .is_some_and(|files| files.iter().any(|f| f.starts_with(".codex/")))
+        if !matches!(excluded, Excluded::Overridden(_))
+            && nomd_core::git::ls_files(&root)
+                .is_some_and(|files| files.iter().any(|f| f.starts_with(".codex/")))
         {
             outln!(
                 "note: git has files of .codex/ in this repository: the exclude does not apply \
@@ -403,26 +591,38 @@ fn read_or_empty(path: &Path) -> Result<String> {
 pub enum Excluded {
     /// The line went into this file.
     Added(PathBuf),
-    /// A line that leaves `.codex/` out was there.
+    /// The line went into this file, and git still does not leave `.codex/`
+    /// out: a line it reads first takes it back in (a `.gitignore`'s
+    /// `!/.codex/`, which comes before `info/exclude`).
+    Overridden(PathBuf),
+    /// git already left `.codex/` out.
     Present,
     /// Not in a git repository.
     NoGit,
 }
 
-/// The lines of an exclude file that leave the root's `.codex/` out.
-const EXCLUDE_LINES: [&str; 4] = [".codex/", "/.codex/", ".codex", "/.codex"];
+/// The worktree root's `.codex/`, as git is asked about it.
+const EXCLUDED: &str = ".codex/";
 
 /// `.codex/` added to the repository's `info/exclude` (in its common dir,
-/// which every worktree reads), unless a line there leaves it out.
+/// which every worktree reads), unless git already leaves it out. git
+/// itself is asked (`git::ignored`), so that its exclude sources are read
+/// as it reads them: in its order of precedence, the last matching line of
+/// each deciding, `!` taking back in what a line before it left out (a
+/// `.codex/` followed by `!/.codex/` leaves nothing out), and patterns
+/// other than the name (`.c*`). The line goes at the end of the file,
+/// after any line there that takes `.codex/` back in. Then git is asked
+/// again: a `.gitignore` comes before `info/exclude`, and its `!/.codex/`
+/// still takes it back in ([`Excluded::Overridden`]).
 pub fn exclude(root: &Path) -> Result<Excluded> {
     let Some(common) = nomd_core::git::common_dir(root) else {
         return Ok(Excluded::NoGit);
     };
-    let file = common.join("info").join("exclude");
-    let text = read_or_empty(&file)?;
-    if text.lines().any(|l| EXCLUDE_LINES.contains(&l.trim())) {
+    if nomd_core::git::ignored(root, EXCLUDED) == Some(true) {
         return Ok(Excluded::Present);
     }
+    let file = common.join("info").join("exclude");
+    let text = read_or_empty(&file)?;
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
@@ -430,9 +630,14 @@ pub fn exclude(root: &Path) -> Result<Excluded> {
     if !out.is_empty() && !out.ends_with('\n') {
         out.push('\n');
     }
-    out.push_str(".codex/\n");
+    out.push_str(EXCLUDED);
+    out.push('\n');
     std::fs::write(&file, out).with_context(|| format!("writing {}", file.display()))?;
-    Ok(Excluded::Added(file))
+    Ok(if nomd_core::git::ignored(root, EXCLUDED) == Some(false) {
+        Excluded::Overridden(file)
+    } else {
+        Excluded::Added(file)
+    })
 }
 
 /// Codex's home: `$CODEX_HOME`, or `~/.codex`.
@@ -479,13 +684,21 @@ fn hook_installed(root: &Path, event: Event, matcher: Option<&str>) -> bool {
 mod tests {
     use super::*;
 
+    fn added(n: usize) -> Installed {
+        Installed {
+            added: n,
+            corrected: 0,
+        }
+    }
+
     /// #649: every event of Codex's, once, in shell form with the harness;
-    /// SessionEnd within Codex's 3 s; the context limit off where a hook
-    /// brings context, and only there.
+    /// SessionStart for each of Codex's sources (review of f1a6e3e: it had
+    /// no matcher); SessionEnd within Codex's 3 s; the context limit off
+    /// where a hook brings context, and only there.
     #[test]
     fn the_hooks_are_codexs_and_go_in_once() {
         let mut file = json!({});
-        assert_eq!(install_hooks(&mut file, false).unwrap(), 7);
+        assert_eq!(install_hooks(&mut file, false).unwrap(), added(7));
         let hooks = file["hooks"].as_object().unwrap();
         let names: Vec<&str> = hooks.keys().map(String::as_str).collect();
         assert_eq!(
@@ -506,7 +719,13 @@ mod tests {
             json!({"type": "command", "command": "nomd hook --harness codex session-start",
                    "timeout": 30, "additionalContextLimit": 0})
         );
-        assert!(hooks["SessionStart"][0].get("matcher").is_none());
+        assert_eq!(
+            hooks["SessionStart"][0]["matcher"],
+            "startup|resume|clear|compact|fork"
+        );
+        for event in ["UserPromptSubmit", "Stop", "SessionEnd", "SubagentStart"] {
+            assert!(hooks[event][0].get("matcher").is_none(), "{event}");
+        }
         assert_eq!(only("SessionEnd")["timeout"], 3);
         assert_eq!(only("Stop").get("additionalContextLimit"), None);
         assert_eq!(only("SubagentStop").get("additionalContextLimit"), None);
@@ -526,13 +745,89 @@ mod tests {
                 );
             }
         }
-        // Again: nothing; with a command trigger, only Bash's group.
+        // Again: nothing; with a command trigger, only Bash's group, which
+        // stays when the install runs without one.
         let before = file.clone();
-        assert_eq!(install_hooks(&mut file, false).unwrap(), 0);
+        assert_eq!(install_hooks(&mut file, false).unwrap(), added(0));
         assert_eq!(file, before);
-        assert_eq!(install_hooks(&mut file, true).unwrap(), 1);
+        assert_eq!(install_hooks(&mut file, true).unwrap(), added(1));
         assert_eq!(file["hooks"]["PreToolUse"][1]["matcher"], "Bash");
-        assert_eq!(install_hooks(&mut file, true).unwrap(), 0);
+        let with_bash = file.clone();
+        assert_eq!(install_hooks(&mut file, true).unwrap(), added(0));
+        assert_eq!(install_hooks(&mut file, false).unwrap(), added(0));
+        assert_eq!(file, with_bash);
+    }
+
+    /// Review of f1a6e3e (#649): a nomd hook under a matcher nomd does not
+    /// give it is put right, not taken as installed. Its own group gets
+    /// nomd's matcher, where it was (SessionStart of `startup` alone, or
+    /// of none, as f1a6e3e wrote it; Stop under one, which Codex never
+    /// runs); from a group with the user's hooks it moves to a group of
+    /// its own, the user's staying under their matcher; from a group of
+    /// two of nomd's matchers it goes to one each. What nomd does not run
+    /// stays: a user's group with nothing in it, the user's hooks, nomd's
+    /// Bash group.
+    #[test]
+    fn a_nomd_hook_under_another_matcher_is_put_right() {
+        let nomd = |event: &str| json!({"type": "command", "command": format!("nomd hook --harness codex {event}"), "timeout": 9});
+        let mut file = json!({"hooks": {
+            "SessionStart": [
+                {"matcher": "startup", "hooks": [nomd("session-start")]},
+                {"matcher": "startup", "hooks": []},
+            ],
+            "Stop": [{"matcher": "*", "hooks": [nomd("stop")]}],
+            "SubagentStart": [{"matcher": "worker", "hooks": [{"type": "command", "command": "mine"}, nomd("subagent-start")]}],
+            "PreToolUse": [
+                {"matcher": "Bash|mcp__nomd__.*", "hooks": [nomd("pre-tool-use")]},
+                {"matcher": "Bash", "hooks": [nomd("pre-tool-use")]},
+            ],
+        }});
+        let done = install_hooks(&mut file, false).unwrap();
+        // Added: the three events missing, SubagentStart's own group and
+        // the PreToolUse of nomd's tools.
+        assert_eq!(
+            done,
+            Installed {
+                added: 5,
+                corrected: 4
+            },
+            "{file:#}"
+        );
+        let hooks = &file["hooks"];
+        assert_eq!(
+            hooks["SessionStart"],
+            json!([
+                {"matcher": START_MATCHER, "hooks": [nomd("session-start")]},
+                {"matcher": "startup", "hooks": []},
+            ])
+        );
+        assert_eq!(hooks["Stop"], json!([{"hooks": [nomd("stop")]}]));
+        assert_eq!(
+            hooks["SubagentStart"][0],
+            json!({"matcher": "worker", "hooks": [{"type": "command", "command": "mine"}]})
+        );
+        assert_eq!(
+            hooks["SubagentStart"][1]["hooks"][0],
+            handler(Event::SubagentStart)
+        );
+        assert!(hooks["SubagentStart"][1].get("matcher").is_none());
+        let pre = hooks["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre.len(), 2, "{pre:?}");
+        assert_eq!(
+            pre[0],
+            json!({"matcher": "Bash", "hooks": [nomd("pre-tool-use")]})
+        );
+        assert_eq!(pre[1]["matcher"], "mcp__nomd__.*");
+        // Once right, it stays.
+        let right = file.clone();
+        assert_eq!(install_hooks(&mut file, true).unwrap(), added(0));
+        assert_eq!(file, right);
+
+        // f1a6e3e's start, with no matcher.
+        let mut old = json!({"hooks": {"SessionStart": [{"hooks": [nomd("session-start")]}]}});
+        assert_eq!(install_hooks(&mut old, false).unwrap().corrected, 1);
+        assert_eq!(old["hooks"]["SessionStart"][0]["matcher"], START_MATCHER);
+        assert_eq!(old["hooks"]["SessionStart"].as_array().unwrap().len(), 1);
     }
 
     /// Another's hooks and fields stay; a nomd hook written with other
@@ -548,7 +843,7 @@ mod tests {
                 "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "nomd hook pre-tool-use"}]}]
             }
         });
-        assert_eq!(install_hooks(&mut file, true).unwrap(), 7);
+        assert_eq!(install_hooks(&mut file, true).unwrap(), added(7));
         assert_eq!(file["description"], "the team's");
         assert_eq!(file["hooks"]["Stop"].as_array().unwrap().len(), 1);
         assert_eq!(
@@ -558,6 +853,8 @@ mod tests {
         let start = file["hooks"]["SessionStart"].as_array().unwrap();
         assert_eq!(start.len(), 2);
         assert_eq!(start[0]["hooks"][0]["command"], "echo hi");
+        assert_eq!(start[0]["matcher"], "startup");
+        assert_eq!(start[1]["matcher"], START_MATCHER);
         let pre = file["hooks"]["PreToolUse"].as_array().unwrap();
         assert_eq!(pre.len(), 3);
         assert_eq!(pre[0]["hooks"][0]["command"], "nomd hook pre-tool-use");
@@ -619,5 +916,106 @@ mod tests {
 
         let mut bad: DocumentMut = "mcp_servers = 1\n".parse().unwrap();
         assert!(add_server(&mut bad).is_err());
+    }
+
+    /// Review of f1a6e3e (#649): a server that runs `nomd mcp --harness
+    /// codex` and does not pass on nomd's variables is not taken as
+    /// registered: its `env_vars` get the ones missing, after its own,
+    /// which stay, by name or as a table; written by hand without
+    /// `env_vars`, inline, or as an array of tables. Then it is.
+    #[test]
+    fn a_servers_env_vars_get_nomds() {
+        let all = |doc: &DocumentMut| -> Vec<String> {
+            let reread: DocumentMut = doc.to_string().parse().unwrap();
+            let vars = &reread["mcp_servers"]["nomd"]["env_vars"];
+            match vars {
+                Item::ArrayOfTables(t) => t
+                    .iter()
+                    .map(|t| t["name"].as_str().unwrap().to_owned())
+                    .collect(),
+                _ => vars
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| {
+                        v.as_str()
+                            .or_else(|| v.as_inline_table()?.get("name")?.as_str())
+                            .unwrap()
+                            .to_owned()
+                    })
+                    .collect(),
+            }
+        };
+        let args = "args = [\"mcp\", \"--harness\", \"codex\"]";
+
+        // By hand, none: all of them.
+        let mut none: DocumentMut = format!(
+            "# mine\n[mcp_servers.nomd]\ncommand = \"nomd\"\n{args}\nenv = {{ A = \"1\" }}\n"
+        )
+        .parse()
+        .unwrap();
+        assert_eq!(
+            add_server(&mut none).unwrap(),
+            Server::Completed(FORWARDED_ENV.to_vec())
+        );
+        assert_eq!(all(&none), FORWARDED_ENV);
+        assert!(none.to_string().starts_with("# mine\n"), "{none}");
+        assert_eq!(none["mcp_servers"]["nomd"]["env"]["A"].as_str(), Some("1"));
+        assert_eq!(add_server(&mut none).unwrap(), Server::Present);
+
+        // Some, the user's own among them, one as a table.
+        let mut some: DocumentMut = format!(
+            "[mcp_servers.nomd]\ncommand = \"nomd\"\n{args}\n\
+             env_vars = [\"MINE\", {{ name = \"NOMD_DB\", source = \"local\" }}, \"NOMD_JUDGE\"]\n"
+        )
+        .parse()
+        .unwrap();
+        let Server::Completed(added) = add_server(&mut some).unwrap() else {
+            panic!("{some}");
+        };
+        assert_eq!(added.len(), FORWARDED_ENV.len() - 2);
+        assert!(!added.contains(&"NOMD_DB") && !added.contains(&"NOMD_JUDGE"));
+        let names = all(&some);
+        assert_eq!(names[..3], ["MINE", "NOMD_DB", "NOMD_JUDGE"]);
+        for name in FORWARDED_ENV {
+            assert_eq!(names.iter().filter(|n| *n == name).count(), 1, "{name}");
+        }
+        assert!(
+            some.to_string()
+                .contains("{ name = \"NOMD_DB\", source = \"local\" }"),
+            "{some}"
+        );
+        assert_eq!(add_server(&mut some).unwrap(), Server::Present);
+
+        // Inline, and as an array of tables.
+        let mut inline: DocumentMut =
+            "mcp_servers = { nomd = { command = \"nomd\", args = [\"mcp\", \"--harness\", \"codex\"] } }\n"
+                .parse()
+                .unwrap();
+        assert!(matches!(
+            add_server(&mut inline).unwrap(),
+            Server::Completed(_)
+        ));
+        assert_eq!(all(&inline), FORWARDED_ENV);
+        let mut tables: DocumentMut = format!(
+            "[mcp_servers.nomd]\ncommand = \"nomd\"\n{args}\n\n\
+             [[mcp_servers.nomd.env_vars]]\nname = \"MINE\"\n"
+        )
+        .parse()
+        .unwrap();
+        assert!(matches!(
+            add_server(&mut tables).unwrap(),
+            Server::Completed(_)
+        ));
+        let names = all(&tables);
+        assert_eq!(names[0], "MINE");
+        assert_eq!(names[1..], FORWARDED_ENV);
+
+        // Not an array: refused.
+        let mut odd: DocumentMut =
+            format!("[mcp_servers.nomd]\ncommand = \"nomd\"\n{args}\nenv_vars = \"NOMD_DB\"\n")
+                .parse()
+                .unwrap();
+        assert!(add_server(&mut odd).is_err());
     }
 }

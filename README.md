@@ -409,16 +409,27 @@ worktree's `.codex/`:
 
 - `hooks.json`: nomd's hooks in Codex's format, each as `nomd hook
   --harness codex <event>`. Codex runs a hook's command through a shell
-  (`cmd /C`, with no window, on Windows). SessionEnd gets the 3 seconds Codex
-  allows it at most, the others 30.
+  (`cmd /C`, with no window, on Windows). SessionStart runs for each of
+  Codex's sources (`startup|resume|clear|compact|fork`: a forked thread is
+  a new session). SessionEnd gets the 3 seconds Codex allows it at most, the
+  others 30; there every wait for the database, to the hook's end, gives up
+  within 2 seconds, so that a database another session keeps busy fails the
+  hook, saying why, instead of Codex killing it (the session then stays
+  open, as one whose process died, until a start's `verify` ends it a day
+  later).
 - `config.toml`: the MCP server, `[mcp_servers.nomd]`, running `nomd mcp
   --harness codex`, with nomd's variables passed on (`env_vars`: `NOMD_DB`
   and the judges'). Codex gives an MCP server only a few variables of its
   own.
 
 Both are merged into what is there: other hooks and servers, the settings
-and the TOML's comments are kept, and a second run changes nothing. `.codex/`
-goes into the repository's `.git/info/exclude`. Codex reads a project's
+and the TOML's comments are kept, and a second run changes nothing. What is
+there of nomd's is put right: its hook under another matcher (a SessionStart
+of `startup` alone) moves to nomd's, and its server, already running `nomd
+mcp --harness codex`, gets the variables its `env_vars` lacks, yours kept.
+`.codex/` goes into the repository's `.git/info/exclude`, unless git already
+leaves it out (git is asked, so its negations and order count); `init` says
+when a `.gitignore` takes it back in. Codex reads a project's
 `.codex/` only once you trust the project, and runs its hooks only once you
 have reviewed them: open Codex in the project, trust it, and run `/hooks` to
 trust nomd's (a hook that changes asks again). Codex also asks before each
@@ -436,7 +447,11 @@ Windows Codex runs shell commands with PowerShell, and the rules read them
 so. Each MCP call works in the conversation that makes it, by the call's id
 and the session Codex sends in `_meta` (`callId`, `sessionId`); the agent's
 `nomd` commands take their session from `CODEX_SESSION_ID`. A subagent works
-in its parent's session, under its own id.
+in its parent's session, under its own id. In Codex's sandbox
+(`workspace-write`, the default) the agent's commands cannot write in
+`.git/`, where nomd's database is by default: there the agent's `nomd`
+commands only read, and nomd's MCP tools, which Codex runs outside the
+sandbox, write.
 
 ### Kimi Code, OpenCode, ZCode
 

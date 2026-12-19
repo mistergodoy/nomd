@@ -20,7 +20,9 @@
 //! up to `BUSY_TIMEOUT`, and while another connection migrates, for as
 //! long as the version moves ([`migrate`]). A hook, which Claude Code
 //! stops at its time limit, opens with a deadline instead ([`open_until`]):
-//! no wait goes past it, however the version moves.
+//! no wait goes past it, however the version moves. One whose time limit
+//! covers all its work keeps the deadline for every statement after the
+//! open too ([`open_within`]).
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -99,6 +101,18 @@ pub fn open(path: &Path) -> Result<Connection> {
 /// statement as one from [`open`] does (`BUSY_TIMEOUT`).
 pub fn open_until(path: &Path, until: Instant) -> Result<Connection> {
     prepare(Connection::open(path)?, Patience::until(Some(until)))
+}
+
+/// [`open_until`] whose connection keeps the deadline once open: every
+/// later wait for another connection's lock, each statement's, ends by
+/// `until` too, instead of lasting up to `BUSY_TIMEOUT` each. For a hook the
+/// harness kills at a time limit that covers all its work (Codex's
+/// SessionEnd, 3 s at most, #649): past `until` a statement that meets a
+/// lock fails at once with "database is locked"; one that meets none runs.
+pub fn open_within(path: &Path, until: Instant) -> Result<Connection> {
+    let mut conn = open_until(path, until)?;
+    wait_until(&mut conn, until)?;
+    Ok(conn)
 }
 
 /// Opens an existing database read-only (`SQLITE_OPEN_READ_ONLY`): no
@@ -1000,5 +1014,36 @@ mod tests {
         assert!(is_busy(&err), "{err}");
         assert!(met.get() < 6, "it waited until the other let go");
         assert!(Instant::now() >= until);
+    }
+
+    /// #649: opened with [`open_within`], a connection's statements wait
+    /// for a lock no longer than its deadline either; opened with
+    /// [`open_until`], each one waited the whole busy timeout (5 s). Here
+    /// another connection takes the write lock once it is open, and holds
+    /// it.
+    #[test]
+    fn a_connection_opened_within_a_deadline_keeps_it_for_every_statement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("state.db");
+        drop(open(&path).unwrap());
+        let until = Instant::now() + Duration::from_millis(300);
+        let within = open_within(&path, until).unwrap();
+        let holder = Connection::open(&path).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let write = |conn: &Connection| {
+            let started = Instant::now();
+            let err = conn
+                .execute("UPDATE meta SET value = value", [])
+                .unwrap_err();
+            assert!(busy(&err), "{err}");
+            started.elapsed()
+        };
+        let waited = write(&within);
+        assert!(waited < Duration::from_secs(2), "{waited:?}");
+        assert!(Instant::now() >= until);
+        // Past the deadline, at once.
+        assert!(write(&within) < Duration::from_secs(1));
+        holder.execute_batch("ROLLBACK").unwrap();
+        within.execute("UPDATE meta SET value = value", []).unwrap();
     }
 }

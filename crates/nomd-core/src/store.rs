@@ -334,6 +334,13 @@ impl Store {
         Self::from_connection(db::open_until(path, until)?, actor)
     }
 
+    /// [`Store::open_until`] whose every later wait for a lock, each
+    /// statement's, ends by `until` too ([`db::open_within`]): a hook whose
+    /// time limit covers all its work (Codex's SessionEnd).
+    pub fn open_within(path: &Path, actor: Actor, until: std::time::Instant) -> Result<Self> {
+        Self::from_connection(db::open_within(path, until)?, actor)
+    }
+
     /// Opens an existing database for reading only (see
     /// [`db::open_read_only`]): every write method fails.
     pub fn open_read_only(path: &Path) -> Result<Self> {

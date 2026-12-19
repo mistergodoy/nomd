@@ -171,6 +171,30 @@ pub fn ls_files(dir: &Path) -> Option<Vec<String>> {
     Some(files)
 }
 
+/// Whether git leaves `path` (relative to `dir`; a folder ends in `/`) out
+/// of what it would add, as `git status` reads its exclude sources: the
+/// `.gitignore` files, `info/exclude` and `core.excludesFile`, each in
+/// git's order of precedence, its negations (`!`) and its last matching
+/// line deciding; a path in a folder left out is left out. Whether git
+/// already tracks it does not count (`--no-index`), and the path need not
+/// exist. `None` when git does not answer (outside a repository, or no
+/// git).
+pub fn ignored(dir: &Path, path: &str) -> Option<bool> {
+    let status = git()
+        .args(["check-ignore", "-q", "--no-index", "--", path])
+        .current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .ok()?;
+    match status.code() {
+        Some(0) => Some(true),
+        Some(1) => Some(false),
+        _ => None,
+    }
+}
+
 /// Where the file `path` (relative to the root) went by `git mv` (#197):
 /// a rename against HEAD (staged or not), else the latest committed rename
 /// of it, followed while the new name is gone too. `None` when git knows

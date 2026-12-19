@@ -129,7 +129,8 @@
 //! measured as the harness measures ([`Harness::hook_limit`]: Codex counts
 //! bytes of UTF-8, #649). A hook waits for its database at most
 //! [`DB_WAIT`], or what the harness leaves it ([`Harness::db_wait`]: Codex
-//! kills its SessionEnd at 3 s).
+//! kills its SessionEnd at 3 s, so there that is all its waits, to the
+//! hook's end).
 //! Other failures exit 1: Claude Code shows them and carries on. A command
 //! line clap refuses, such as an event this nomd does not know (hooks a
 //! newer one installed), fails as its event does, not with clap's 2, which
@@ -232,13 +233,15 @@ impl Event {
     /// #202), one group per tool that runs one ([`Harness::shell_tools`]):
     /// an install from before #264, with only `Bash`, gets the others.
     /// Codex reads `mcp__nomd__.*` as a pattern and `Bash` as a name, as
-    /// Claude Code does.
+    /// Claude Code does. Codex's SessionStart names the sources it runs
+    /// for (`codex::START_MATCHER`); Claude Code's runs for every one.
     pub(crate) fn matchers(self, harness: Harness, shell: bool) -> Vec<Option<&'static str>> {
-        match self {
-            Event::PreToolUse => std::iter::once(NOMD_TOOLS)
+        match (self, harness) {
+            (Event::PreToolUse, _) => std::iter::once(NOMD_TOOLS)
                 .chain(harness.shell_tools().iter().copied().filter(|_| shell))
                 .map(Some)
                 .collect(),
+            (Event::SessionStart, Harness::Codex) => vec![Some(crate::codex::START_MATCHER)],
             _ => vec![None],
         }
     }
@@ -726,8 +729,10 @@ fn handle(
     input: Input,
 ) -> Result<Option<String>> {
     // No wait for the database goes past it: DB_WAIT, or less where the
-    // harness gives the hook less (Codex's SessionEnd, #649).
-    let until = Instant::now() + harness.db_wait(event);
+    // harness gives the hook less (Codex's SessionEnd, #649), and there no
+    // wait of the hook's statements either.
+    let wait = harness.db_wait(event);
+    let until = Instant::now() + wait.within;
     let Some(session) = input.session_id.as_deref().filter(|s| !s.trim().is_empty()) else {
         return Err(anyhow!("it has no session_id").context(BadInput));
     };
@@ -788,7 +793,7 @@ fn handle(
     let compaction = compaction.map(|(token, _)| token);
     // From here on, `cwd` is where git is read: the event's folder, or the
     // worktree whose database knows the session (#261).
-    let (path, mut store, cwd) = open(place, session, until)?;
+    let (path, mut store, cwd) = open(place, session, until, wait.whole)?;
     // When the hook started, for the session's log (#499).
     let mark = store.call_mark()?;
     // Only one the summarizer can read (`summary.rs`): another harness's
@@ -1462,8 +1467,15 @@ fn candidates(cwd: &Path, db: Option<&Path>) -> Vec<PathBuf> {
 /// The store of a hook of session `session` at `place` ([`locate`]), its
 /// compactions taken ([`take_compactions`]), and the folder its git
 /// readings come from. No wait for another connection's lock while it
-/// opens goes past `until` ([`DB_WAIT`]).
-fn open(place: Place, session: &str, until: Instant) -> Result<(PathBuf, Store, PathBuf)> {
+/// opens goes past `until` ([`DB_WAIT`]); with `whole`, none of its
+/// statements' either, to the hook's end (`Store::open_within`: Codex's
+/// SessionEnd, [`Harness::db_wait`]).
+fn open(
+    place: Place,
+    session: &str,
+    until: Instant,
+    whole: bool,
+) -> Result<(PathBuf, Store, PathBuf)> {
     crate::guard_migration(&place.db, place.explicit)?;
     let (branch, worktree) = crate::location_of(&place.dir);
     let actor = Actor {
@@ -1472,8 +1484,12 @@ fn open(place: Place, session: &str, until: Instant) -> Result<(PathBuf, Store, 
         branch,
         worktree,
     };
-    let mut store = Store::open_until(&place.db, actor, until)
-        .with_context(|| format!("opening {}", place.db.display()))?;
+    let opened = if whole {
+        Store::open_within(&place.db, actor, until)
+    } else {
+        Store::open_until(&place.db, actor, until)
+    };
+    let mut store = opened.with_context(|| format!("opening {}", place.db.display()))?;
     take_compactions(&place.db, &mut store, Some(session))?;
     Ok((place.db, store, place.dir))
 }
@@ -2134,7 +2150,7 @@ mod tests {
             explicit: true,
         };
         let started = Instant::now();
-        let Err(err) = open(place, "s", soon()) else {
+        let Err(err) = open(place, "s", soon(), false) else {
             panic!("opened");
         };
         quick("the hooks' open", started, err);

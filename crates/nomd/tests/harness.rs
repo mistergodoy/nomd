@@ -292,6 +292,97 @@ fn codexs_hooks_and_server_work_with_its_input() {
     assert_eq!(rows[0].3.as_deref(), Some("codex"));
 }
 
+/// Review of f1a6e3e (#649): Codex kills its SessionEnd hook at 3 s, a
+/// limit for all its work. With another connection holding the database's
+/// write lock the whole time, the hook gives up within it, saying why, and
+/// leaves the session open for the next start's `verify`: once open, its
+/// first write waited SQLite's busy timeout (5 s), and Codex would have
+/// killed it with nothing said. Once the lock is let go, the hook ends the
+/// session.
+#[test]
+fn codexs_session_end_gives_up_before_codex_kills_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = project(d, &["Retry the upload on 503"]);
+    let session = "019b2f3c-end";
+    let start = codex("SessionStart", session, d, json!({"source": "startup"}));
+    hook(d, &db, Some("codex"), "session-start", &start);
+    let end = codex("SessionEnd", session, d, json!({"reason": "other"}));
+    let holder = rusqlite::Connection::open(&db).unwrap();
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let started = std::time::Instant::now();
+    let out = run(
+        d,
+        &db,
+        &["hook", "--harness", "codex", "session-end"],
+        &end.to_string(),
+        &[],
+    );
+    let took = started.elapsed();
+    holder.execute_batch("ROLLBACK").unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("database is locked"), "{err}");
+    // Codex's limit (`codex::SESSION_END_TIMEOUT`).
+    assert!(took < std::time::Duration::from_secs(3), "{took:?}: {err}");
+    assert!(!session_rows(&db)[0].2, "left open");
+    hook(d, &db, Some("codex"), "session-end", &end);
+    assert!(session_rows(&db)[0].2, "ended");
+}
+
+/// #649: Codex's PreToolUse of `apply_patch`, its tool that edits files,
+/// with Codex's input (`turn_id`, `model`, `transcript_path` null) and the
+/// patch in `tool_input.command`, as Codex gives it: no shell command, so
+/// it brings no rule, even one whose trigger a line of the patch names
+/// (a context line, which begins with a space: read as a script, the
+/// command itself), and it neither blocks nor fails. nomd's hooks do not
+/// ask for it (their matchers are nomd's tools and `Bash`); a hook of the
+/// user's for every tool would send it. The same line run by Codex's
+/// `Bash` brings the rule.
+#[test]
+fn codexs_apply_patch_runs_no_rule_of_the_shell() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = project(d, &[]);
+    ok(
+        d,
+        &db,
+        &[
+            "rule",
+            "add",
+            "Tag only from main",
+            "--when-cmd",
+            "git tag*",
+        ],
+        &[],
+    );
+    let session = "019b2f3c-patch";
+    let cx = |event: &str, name: &str, more: Value| {
+        hook(d, &db, Some("codex"), event, &codex(name, session, d, more))
+    };
+    cx(
+        "session-start",
+        "SessionStart",
+        json!({"source": "startup"}),
+    );
+    let patch = "*** Begin Patch\n*** Update File: release.ps1\n@@\n git tag v1.2\n+git push \
+                 --tags\n*** End Patch\n";
+    let edit = cx(
+        "pre-tool-use",
+        "PreToolUse",
+        json!({"turn_id": "t1", "tool_name": "apply_patch",
+               "tool_input": {"command": patch}, "tool_use_id": "call_patch1"}),
+    );
+    assert_eq!(edit, Value::Null);
+    let shell = cx(
+        "pre-tool-use",
+        "PreToolUse",
+        json!({"turn_id": "t1", "tool_name": "Bash",
+               "tool_input": {"command": "git tag v1.2"}, "tool_use_id": "call_bash1"}),
+    );
+    assert!(context(&shell).contains("Tag only from main"), "{shell}");
+}
+
 /// #649: Codex's start stays under what Codex passes on whole, in its
 /// measure: bytes of UTF-8 (a quarter of them its tokens). Rules in
 /// accented Portuguese and Chinese fill Claude Code's start in characters
@@ -1883,6 +1974,10 @@ fn init_writes_codexs_files_keeping_what_is_there() {
         hooks["hooks"]["SessionStart"][0]["hooks"][0]["command"],
         "nomd hook --harness codex session-start"
     );
+    assert_eq!(
+        hooks["hooks"]["SessionStart"][0]["matcher"],
+        "startup|resume|clear|compact|fork"
+    );
     assert_eq!(hooks["hooks"]["SessionEnd"][0]["hooks"][0]["timeout"], 3);
     assert_eq!(hooks["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
     assert!(hooks["hooks"].get("PreCompact").is_none(), "{raw}");
@@ -1945,6 +2040,12 @@ fn init_writes_codexs_files_keeping_what_is_there() {
         ),
         ("config.toml", "model = \n", "is not valid TOML"),
         (
+            "config.toml",
+            "[mcp_servers.nomd]\ncommand = \"nomd\"\nargs = [\"mcp\", \"--harness\", \"codex\"]\n\
+             env_vars = \"NOMD_DB\"\n",
+            "env_vars is not an array",
+        ),
+        (
             "hooks.json",
             "{\"hooks\": []}",
             "\"hooks\" is not a JSON object",
@@ -1975,6 +2076,83 @@ fn init_writes_codexs_files_keeping_what_is_there() {
             bad
         );
     }
+}
+
+/// Review of f1a6e3e (#649): what is there of nomd's in Codex's files is
+/// put right, not taken as installed. Its start hook under `startup` alone
+/// (Codex would not run it on resume nor after a compaction) goes under
+/// every source nomd needs; its server, written by hand without
+/// `env_vars`, gets nomd's: in a project whose database only `NOMD_DB`
+/// names, the hooks find it and the server, without the variable, would
+/// not. The user's hook beside nomd's stays as it was. Then a run changes
+/// nothing.
+#[test]
+fn init_puts_right_what_is_there_of_nomds_in_codexs_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    let folder = d.join(".codex");
+    std::fs::create_dir_all(&folder).unwrap();
+    let hooks_path = folder.join("hooks.json");
+    let config_path = folder.join("config.toml");
+    std::fs::write(
+        &hooks_path,
+        json!({"hooks": {"SessionStart": [{"matcher": "startup", "hooks": [
+            {"type": "command", "command": "echo hi"},
+            {"type": "command", "command": "nomd hook --harness codex session-start", "timeout": 30},
+        ]}]}})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        &config_path,
+        "[mcp_servers.nomd]\ncommand = \"nomd\"\nargs = [\"mcp\", \"--harness\", \"codex\"]\n\
+         env_vars = [\"MY_TOKEN\"] # mine\n",
+    )
+    .unwrap();
+
+    let out = ok(d, &db, &["init", "--harness", "codex"], &[]);
+    assert!(out.contains("Codex hooks corrected: 1 of nomd's"), "{out}");
+    assert!(out.contains("added to its env_vars (NOMD_DB, "), "{out}");
+    let hooks: Value =
+        serde_json::from_str(&std::fs::read_to_string(&hooks_path).unwrap()).unwrap();
+    let start = hooks["hooks"]["SessionStart"].as_array().unwrap();
+    assert_eq!(
+        start[0],
+        json!({"matcher": "startup", "hooks": [{"type": "command", "command": "echo hi"}]})
+    );
+    assert_eq!(start.len(), 2, "{start:?}");
+    assert_eq!(start[1]["matcher"], "startup|resume|clear|compact|fork");
+    assert_eq!(
+        start[1]["hooks"][0]["command"],
+        "nomd hook --harness codex session-start"
+    );
+    let toml = std::fs::read_to_string(&config_path).unwrap();
+    assert!(
+        toml.contains("env_vars = [\"MY_TOKEN\", \"NOMD_DB\", "),
+        "{toml}"
+    );
+    assert!(toml.contains("# mine"), "{toml}");
+
+    let raw = std::fs::read_to_string(&hooks_path).unwrap();
+    let out = ok(d, &db, &["init", "--harness", "codex"], &[]);
+    assert!(out.contains("Codex hooks already installed"), "{out}");
+    assert!(
+        out.contains("Codex MCP server already registered:"),
+        "{out}"
+    );
+    assert_eq!(std::fs::read_to_string(&hooks_path).unwrap(), raw);
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), toml);
+
+    // nomd's own group narrowed by hand, nothing else missing: put right,
+    // where it is, and written.
+    let mut narrowed: Value = serde_json::from_str(&raw).unwrap();
+    narrowed["hooks"]["SessionStart"][1]["matcher"] = json!("startup|resume");
+    std::fs::write(&hooks_path, narrowed.to_string()).unwrap();
+    let out = ok(d, &db, &["init", "--harness", "codex"], &[]);
+    assert!(out.contains("Codex hooks corrected: 1 of nomd's"), "{out}");
+    assert!(!out.contains("Codex hooks installed"), "{out}");
+    assert_eq!(std::fs::read_to_string(&hooks_path).unwrap(), raw);
 }
 
 /// Every nomd of these tests comes from [`nomd_cmd`], out of the caller's

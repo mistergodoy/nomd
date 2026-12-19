@@ -3111,15 +3111,26 @@ fn tags_notes_and_read_only_commands() {
     assert_eq!(events(), before, "nothing changed in the database");
 }
 
+/// A repository of [`repo`] that reads no excludes file of the user's
+/// (`core.excludesFile`, by default `~/.config/git/ignore`): whether git
+/// leaves `.codex/` out is up to the test.
+fn repo_without_users_excludes() -> tempfile::TempDir {
+    let tmp = repo();
+    let d = tmp.path();
+    let none = d.join(".git").join("no-excludes");
+    std::fs::write(&none, "").unwrap();
+    git(d, &["config", "core.excludesFile", none.to_str().unwrap()]);
+    tmp
+}
+
 /// #649: `init --harness codex` writes in the worktree root's `.codex/`,
 /// from any folder of it, and keeps that folder out of git with one line
 /// in the repository's `info/exclude`, which every worktree reads: not
-/// added twice, nor beside a line that already leaves it out. Files of
-/// `.codex/` git already has are said, since the exclude does not hide
-/// them.
+/// added twice, nor where git already leaves it out. Files of `.codex/`
+/// git already has are said, since the exclude does not hide them.
 #[test]
 fn codexs_folder_is_kept_out_of_git() {
-    let tmp = repo();
+    let tmp = repo_without_users_excludes();
     let d = tmp.path();
     let sub = d.join("src");
     std::fs::create_dir_all(&sub).unwrap();
@@ -3161,7 +3172,7 @@ fn codexs_folder_is_kept_out_of_git() {
     );
 
     // A line that already leaves it out, with no line break at the end.
-    let tmp = repo();
+    let tmp = repo_without_users_excludes();
     let d = tmp.path();
     let exclude = d.join(".git").join("info").join("exclude");
     std::fs::write(&exclude, "*.log\n/.codex").unwrap();
@@ -3176,8 +3187,50 @@ fn codexs_folder_is_kept_out_of_git() {
         "*.log\n.codex/\n"
     );
 
+    // Review of f1a6e3e: the lines read as git reads them. One that takes
+    // it back in after the one that leaves it out: the line goes after
+    // both. A pattern other than its name, or a .gitignore's line, that
+    // leaves it out: nothing added.
+    // What git shows of .codex/ is said.
+    let init = |d: &Path| {
+        let out = ok(d, &["init", "--harness", "codex"]);
+        let status = git_out(d, &["status", "--porcelain", "--untracked-files=all"]);
+        assert_eq!(
+            status.contains(".codex/"),
+            out.contains("note: .codex/ was added"),
+            "{status}\n{out}"
+        );
+        out
+    };
+    std::fs::write(&exclude, ".codex/\n!/.codex/\n").unwrap();
+    let out = init(d);
+    assert!(out.contains(".codex/ added to "), "{out}");
+    assert_eq!(
+        std::fs::read_to_string(&exclude).unwrap(),
+        ".codex/\n!/.codex/\n.codex/\n"
+    );
+    for (excluded, gitignore) in [(".c*\n", None), ("", Some("/.codex/\n"))] {
+        std::fs::write(&exclude, excluded).unwrap();
+        if let Some(text) = gitignore {
+            std::fs::write(d.join(".gitignore"), text).unwrap();
+        }
+        let out = init(d);
+        assert!(!out.contains(".codex/ added"), "{out}");
+        assert_eq!(std::fs::read_to_string(&exclude).unwrap(), excluded);
+    }
+    // A .gitignore, read before info/exclude, that takes it back in: the
+    // line goes in, and init says it does not hold.
+    std::fs::write(d.join(".gitignore"), "!/.codex/\n").unwrap();
+    let out = init(d);
+    assert!(
+        out.contains("note: .codex/ was added to ") && out.contains("!/.codex/"),
+        "{out}"
+    );
+    assert!(!out.contains("git has files of .codex/"), "{out}");
+    assert_eq!(std::fs::read_to_string(&exclude).unwrap(), ".codex/\n");
+
     // Files of .codex/ in git: said.
-    let tmp = repo();
+    let tmp = repo_without_users_excludes();
     let d = tmp.path();
     std::fs::create_dir_all(d.join(".codex")).unwrap();
     std::fs::write(d.join(".codex").join("config.toml"), "model = \"o9\"\n").unwrap();

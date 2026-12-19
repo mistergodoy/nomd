@@ -49,8 +49,8 @@
 //!   message's and the command's contexts stay well under either by their
 //!   token budgets;
 //! - how long a hook may wait for its database ([`Harness::db_wait`]):
-//!   Codex gives SessionEnd 3 s at most, so there the hook gives up before
-//!   Codex kills it;
+//!   Codex gives SessionEnd 3 s at most for all its work, so there every
+//!   wait of the hook, to its end, gives up before Codex kills it;
 //! - whether nomd's start hook is installed for it, which decides between
 //!   the whole guide and a pointer to it in the MCP server's instructions
 //!   ([`Harness::start_hook_installed`]): Claude Code's in its settings,
@@ -90,7 +90,10 @@
 //! `CODEX_THREAD_ID` is a subagent's own, and so is the `threadId` of the
 //! `_meta`. The `_meta`'s `callId` is the PreToolUse hook's `tool_use_id`
 //! (both the tool call's `call_id`). A real Codex 0.178.0 on Windows sent
-//! them so, and ran the hooks `init --harness codex` writes (#646).
+//! them so, and ran the hooks `init --harness codex` writes (#646); its
+//! agent's shell had the hooks' `session_id` as `CODEX_SESSION_ID`, and a
+//! subagent's shell had it too, with its own `agent_id` as
+//! `CODEX_THREAD_ID` (review of f1a6e3e).
 //!
 //! A session keeps the harness whose hooks or MCP server opened it, and
 //! which of them ([`Harness::hook_opener`], [`Harness::mcp_opener`]): with
@@ -240,16 +243,26 @@ impl Harness {
     }
 
     /// How long the hook of `event` waits, from its start, for the locks
-    /// on its database (`hook::DB_WAIT`, #476). Codex gives SessionEnd 1 s
-    /// by default and 3 s at most, which its install asks for
-    /// (`codex::SESSION_END_TIMEOUT`): the hook gives up in
-    /// [`CODEX_SESSION_END_WAIT`], saying why, instead of being killed with
-    /// nothing said. The session stays open, as one whose process died,
-    /// for the next start's `verify` to end it.
-    pub fn db_wait(self, event: Event) -> Duration {
+    /// on its database, and which of its waits that covers (#476): finding
+    /// and opening it, `hook::DB_WAIT` (each statement after that waits up
+    /// to SQLite's busy timeout, 5 s). Codex gives SessionEnd 1 s by
+    /// default and 3 s at most, which its install asks for
+    /// (`codex::SESSION_END_TIMEOUT`), for all its work: there every wait of
+    /// the hook, each statement's to its end, ends by
+    /// [`CODEX_SESSION_END_WAIT`], and the hook gives up saying why instead
+    /// of being killed with nothing said. The session then stays open, as
+    /// one whose process died, until a start's `verify` ends it, once it
+    /// has been quiet for a day.
+    pub fn db_wait(self, event: Event) -> DbWait {
         match (self, event) {
-            (Harness::Codex, Event::SessionEnd) => CODEX_SESSION_END_WAIT,
-            _ => crate::hook::DB_WAIT,
+            (Harness::Codex, Event::SessionEnd) => DbWait {
+                within: CODEX_SESSION_END_WAIT,
+                whole: true,
+            },
+            _ => DbWait {
+                within: crate::hook::DB_WAIT,
+                whole: false,
+            },
         }
     }
 
@@ -356,9 +369,22 @@ impl Harness {
     }
 }
 
-/// How long Codex's SessionEnd hook waits for its database
-/// ([`Harness::db_wait`]): under the 3 s Codex gives it, with room for the
-/// process to start and to write.
+/// How long a hook waits for the locks on its database
+/// ([`Harness::db_wait`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DbWait {
+    /// From the hook's start.
+    pub within: Duration,
+    /// Whether every wait of the hook ends by then, each statement's once
+    /// the database is open too (`db::open_within`); otherwise only
+    /// finding and opening it.
+    pub whole: bool,
+}
+
+/// How long Codex's SessionEnd hook waits for its database, all its waits
+/// together ([`Harness::db_wait`]): under the 3 s Codex gives it, with room
+/// for the process to start, for git and for the statements that wait for
+/// nothing.
 pub const CODEX_SESSION_END_WAIT: Duration = Duration::from_secs(2);
 
 /// The environment variables that give the session of the agent that runs
@@ -368,9 +394,11 @@ pub const CODEX_SESSION_END_WAIT: Duration = Duration::from_secs(2);
 /// OpenCode's and Codex's. Each is the id the harness's hooks get as
 /// `session_id`: Codex's `CODEX_SESSION_ID` the root session's, which a
 /// subagent shares, as its hooks give it (module doc; its
-/// `CODEX_THREAD_ID` is a subagent's own). Codex gives it to the commands
-/// the agent runs, not to the MCP server, which takes the session from
-/// each call's `_meta`.
+/// `CODEX_THREAD_ID` is a subagent's own), seen so in a real Codex's
+/// shell, the root's and a subagent's. Codex gives it to the commands the
+/// agent runs, not to the MCP server, which takes the session from each
+/// call's `_meta`. A Codex started from a Claude Code session's shell
+/// passes that one's `CLAUDE_CODE_SESSION_ID` on too, which comes first.
 pub const SESSION_ENV: [&str; 5] = [
     "NOMD_SESSION_ID",
     "CLAUDE_CODE_SESSION_ID",
@@ -634,17 +662,30 @@ pub(crate) mod tests {
         ] {
             assert_eq!(h.hook_limit(), HookLimit::ClaudeCode, "{h:?}");
         }
-        assert!(Harness::Codex.db_wait(Event::SessionEnd) < Duration::from_secs(3));
+        // Codex's SessionEnd: all its waits, under Codex's limit.
+        let end = Harness::Codex.db_wait(Event::SessionEnd);
+        assert!(end.within < Duration::from_secs(crate::codex::SESSION_END_TIMEOUT));
         assert_eq!(
-            Harness::Codex.db_wait(Event::SessionEnd),
-            CODEX_SESSION_END_WAIT
+            end,
+            DbWait {
+                within: CODEX_SESSION_END_WAIT,
+                whole: true
+            }
         );
         for (h, e) in [
             (Harness::Codex, Event::Prompt),
+            (Harness::Codex, Event::SessionStart),
             (Harness::ClaudeCode, Event::SessionEnd),
             (Harness::Kimi, Event::SessionEnd),
         ] {
-            assert_eq!(h.db_wait(e), crate::hook::DB_WAIT, "{h:?} {e:?}");
+            assert_eq!(
+                h.db_wait(e),
+                DbWait {
+                    within: crate::hook::DB_WAIT,
+                    whole: false
+                },
+                "{h:?} {e:?}"
+            );
         }
     }
 

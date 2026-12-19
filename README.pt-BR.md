@@ -354,8 +354,14 @@ no `.codex/` da worktree:
 
 - `hooks.json`: os hooks do nomd no formato do Codex, cada um como `nomd
   hook --harness codex <evento>`. O Codex roda o comando de um hook por um
-  shell (`cmd /C`, sem janela, no Windows). O SessionEnd ganha os 3 segundos
-  que o Codex permite a ele no máximo, os outros 30.
+  shell (`cmd /C`, sem janela, no Windows). O SessionStart roda para cada
+  origem do Codex (`startup|resume|clear|compact|fork`: uma thread
+  bifurcada é uma sessão nova). O SessionEnd ganha os 3 segundos que o Codex
+  permite a ele no máximo, os outros 30; lá toda espera pelo banco, até o
+  fim do hook, desiste em 2 segundos, para que um banco que outra sessão
+  mantém ocupado faça o hook falhar dizendo por quê, em vez de o Codex
+  matá-lo (a sessão fica então aberta, como uma cujo processo morreu, até
+  que o `verify` de um início a encerre um dia depois).
 - `config.toml`: o servidor MCP, `[mcp_servers.nomd]`, rodando `nomd mcp
   --harness codex`, com as variáveis do nomd repassadas (`env_vars`: o
   `NOMD_DB` e as dos juízes). O Codex só dá a um servidor MCP poucas
@@ -363,7 +369,13 @@ no `.codex/` da worktree:
 
 Os dois são mesclados com o que já existe: outros hooks e servidores, as
 configurações e os comentários do TOML ficam, e rodar de novo não muda nada.
-O `.codex/` entra no `.git/info/exclude` do repositório. O Codex só lê o
+O que já há do nomd é corrigido: o hook dele sob outro matcher (um
+SessionStart só de `startup`) passa para o do nomd, e o servidor dele, que
+já roda `nomd mcp --harness codex`, ganha as variáveis que faltam no
+`env_vars`, mantidas as suas. O `.codex/` entra no `.git/info/exclude` do
+repositório, a menos que o git já o deixe de fora (o git é consultado, então
+as negações e a ordem dele contam); o `init` avisa quando um `.gitignore` o
+traz de volta. O Codex só lê o
 `.codex/` de um projeto em que você confia, e só roda os hooks dele depois
 que você os revisa: abra o Codex no projeto, confie nele e rode `/hooks`
 para confiar nos do nomd (um hook que muda pergunta de novo). O Codex também
@@ -383,7 +395,10 @@ com o PowerShell, e as regras os leem assim. Cada chamada MCP trabalha na
 conversa que a faz, pelo id da chamada e pela sessão que o Codex manda no
 `_meta` (`callId`, `sessionId`); os comandos `nomd` do agente tomam a sessão
 do `CODEX_SESSION_ID`. Um subagente trabalha na sessão de quem o abriu, com
-um id próprio.
+um id próprio. No sandbox do Codex (`workspace-write`, o padrão) os comandos
+do agente não escrevem em `.git/`, onde fica o banco do nomd por padrão: lá
+os comandos `nomd` do agente só leem, e escrevem as ferramentas MCP do nomd,
+que o Codex roda fora do sandbox.
 
 ### Kimi Code, OpenCode, ZCode
 
