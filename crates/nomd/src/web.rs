@@ -11,6 +11,7 @@
 //! | `/items` | the rest | every item, filtered |
 //! | `/todo` | TODO.md | the `todo` view (open items only), then the items in progress (#233), in review (#553) and waiting on the owner (#554), then what waits on another item (an open blocker or child) with what holds it (#120), and what waits on something outside (status blocked) with its reason (#199) |
 //! | `/items?kind=…` | decisions, debts, notes… | the list filtered by kind |
+//! | `/items?status=review` | — | the work in review (#553), of any kind: the list filtered by that status, with its tab right of TODO (#666) |
 //! | `/item/N` | — | the whole item and its event history (newest first; reverted ones struck through) |
 //! | `/topics` | — | topics with description, aliases and counts by status |
 //! | `/rounds` | — | the review rounds by agents (#431), each with its candidates by state; `/round/N`: its batches with who holds them, and its candidates with severity, verdict and the item each became. Candidates are no items: only these pages show them |
@@ -30,7 +31,7 @@
 //! [`i18n`].
 //!
 //! The menu has Start, Waiting on you (with how many), Rules, Handoff,
-//! Sessions, Items, Rounds, Topics and Docs; TODO and the
+//! Sessions, Items, Rounds, Topics and Docs; TODO, In review and the
 //! kinds show as tabs under it on the item pages. Filters of `/items`:
 //! text (the search, by relevance), kind, status, priority, topic (read
 //! as `ls` reads it: an alias or another spelling finds it), origin branch,
@@ -1686,20 +1687,27 @@ fn items(store: &Store, q: &Query) -> Res {
     );
     c.push_str(&item_table(&found.iter().collect::<Vec<_>>(), &tags, true));
 
-    let (title, nav, intro) = match f.kinds.as_slice() {
-        [Kind::Task] => ("Tasks", "task", "Work to do."),
-        [Kind::Bug] => ("Bugs", "bug", "Defects found."),
-        [Kind::Debt] => (
+    let (title, nav, intro) = match (f.kinds.as_slice(), f.statuses.as_slice()) {
+        // Its tab, right of TODO (#666): the work in review, of any kind.
+        ([], [Status::Review]) => (
+            "In review",
+            "review",
+            "Done and submitted: another conversation approves or returns each \
+             (start with review).",
+        ),
+        ([Kind::Task], _) => ("Tasks", "task", "Work to do."),
+        ([Kind::Bug], _) => ("Bugs", "bug", "Defects found."),
+        ([Kind::Debt], _) => (
             "Debts",
             "debt",
             "Technical debt: what a TECH_DEBT.md used to hold.",
         ),
-        [Kind::Decision] => (
+        ([Kind::Decision], _) => (
             "Decisions",
             "decision",
             "Decisions and their reasons: the decision log (ADRs).",
         ),
-        [Kind::Note] => (
+        ([Kind::Note], _) => (
             "Notes",
             "note",
             "Notes and lessons: what NOTES.md used to hold.",
@@ -3095,6 +3103,7 @@ fn layout(store: &Store, title: &str, nav: &str, intro: &str, content: &str) -> 
     const ITEM_TABS: &[(&str, &str, &str)] = &[
         ("items", "/items", "All"),
         ("todo", "/todo", "TODO"),
+        ("review", "/items?status=review", "In review"),
         ("task", "/items?kind=task", "Tasks"),
         ("bug", "/items?kind=bug", "Bugs"),
         ("debt", "/items?kind=debt", "Debts"),
@@ -4323,6 +4332,7 @@ mod tests {
             "/pt/todo",
             "/pt/items?closed=1&archived=1",
             "/pt/items?kind=task",
+            "/pt/items?status=review",
             "/pt/items?kind=bug",
             "/pt/items?kind=debt",
             "/pt/items?kind=decision",
@@ -5494,6 +5504,51 @@ mod tests {
             p.body
                 .contains("href=\"/items?kind=decision\" class=\"active\"")
         );
+    }
+
+    /// The work in review has its tab, right of TODO (#666): the list
+    /// filtered by that status, of any kind, with a title of its own.
+    #[test]
+    fn review_tab_lists_the_work_in_review() {
+        let mut s = store();
+        let holder = s.actor().holder();
+        let kept = Kept::Nothing("nothing to keep".into());
+        let mut submitted = Vec::new();
+        for (kind, title) in [(Kind::Task, "Submitted task"), (Kind::Bug, "Fixed bug")] {
+            let id = s.create_item(NewItem::new(kind, title)).unwrap();
+            s.start_item(Some(id), &holder).unwrap();
+            s.submit_review(id, Some("Fixed in abc123"), Some(&kept))
+                .unwrap();
+            submitted.push(id);
+        }
+        let p = get(&s, "/items?status=review");
+        assert_eq!(p.status, 200);
+        let mut listed = ids(&p);
+        listed.sort_unstable();
+        assert_eq!(listed, submitted);
+        assert!(p.body.contains("<h1>In review</h1>"));
+        assert!(
+            p.body
+                .contains("<a href=\"/items?status=review\" class=\"active\">In review</a>")
+        );
+        // Items stays active in the menu: a view of the items.
+        assert!(
+            p.body
+                .contains("<a href=\"/items\" class=\"active\">Items</a>")
+        );
+        // Right of TODO, on every item view.
+        let tabs = get(&s, "/items").body;
+        let at = |href: &str| tabs.find(&format!("href=\"{href}\"")).unwrap();
+        assert!(at("/todo") < at("/items?status=review"));
+        assert!(at("/items?status=review") < at("/items?kind=task"));
+        // Narrowed to a kind, it is that kind's tab.
+        let bugs = get(&s, "/items?status=review&kind=bug");
+        assert_eq!(ids(&bugs), vec![submitted[1]]);
+        assert!(bugs.body.contains("<h1>Bugs</h1>"));
+        // In Portuguese.
+        let pt = get(&s, "/pt/items?status=review").body;
+        assert!(pt.contains("<h1>Em revisão</h1>"));
+        assert!(pt.contains("<a href=\"/pt/items?status=review\" class=\"active\">Em revisão</a>"));
     }
 
     #[test]
