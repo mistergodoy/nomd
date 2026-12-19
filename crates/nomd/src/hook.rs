@@ -273,9 +273,11 @@ pub const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long a hook waits, from its start, for the locks other connections
 /// hold on its database (#476): asking the databases on the way up for its
-/// session ([`locate`]) and opening its own, another connection's
-/// migration included, which a command or the MCP server waits for as long
-/// as its version moves (`db::open_until`). Past it the hook fails with
+/// session ([`locate`]), a development build's look at the version of its
+/// own (`guard_migration`) and opening it, another connection's migration
+/// included, which a command or the MCP server waits for as long as its
+/// version moves (`db::open_until`), with the backup before it and the
+/// read of the base branch. Past it the hook fails with
 /// "database is locked", saying why, instead of being killed at
 /// [`TIMEOUT`] with nothing said; the message's relevance judge comes
 /// after it, within what it leaves (`relevance.rs`).
@@ -1491,7 +1493,7 @@ fn open(
     until: Instant,
     whole: bool,
 ) -> Result<(PathBuf, Store, PathBuf)> {
-    crate::guard_migration(&place.db, place.explicit)?;
+    crate::guard_migration(&place.db, place.explicit, Some(until))?;
     let (branch, worktree) = crate::location_of(&place.dir);
     let actor = Actor {
         session_id: None,
@@ -1790,7 +1792,7 @@ fn open_without_git(
     until: Instant,
 ) -> Result<(Store, PathBuf)> {
     let place = locate(cwd, db, Some(session), false, Some(until))?;
-    crate::guard_migration(&place.db, place.explicit)?;
+    crate::guard_migration(&place.db, place.explicit, Some(until))?;
     let mut store = Store::open_until(&place.db, Actor::default(), until)
         .with_context(|| format!("opening {}", place.db.display()))?;
     take_compactions(&place.db, &mut store, Some(session))?;
@@ -2199,6 +2201,70 @@ mod tests {
             panic!("found");
         };
         quick("the search for the session's database", started, err);
+    }
+
+    /// #476: before a hook opens a database it found by itself, the guard
+    /// of a development build (`guard_migration`, #165), which this test
+    /// binary is, looks at its version no longer than the hook's deadline
+    /// either: here another connection holds an old database whole, and
+    /// the look lasted a whole busy timeout (5 s). A database given with
+    /// --db, as the other tests give it, skips the guard. Let go, the
+    /// guard reads the version and refuses to migrate it.
+    #[test]
+    fn a_hooks_migration_guard_waits_no_longer_than_its_deadline() {
+        if std::env::var_os(crate::ALLOW_MIGRATE_ENV).is_some_and(|v| v == "1") {
+            eprintln!(
+                "a_hooks_migration_guard_waits_no_longer_than_its_deadline skipped: no guard"
+            );
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(".nomd").join("state.db");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let whole = rusqlite::Connection::open(&path).unwrap();
+        whole
+            .pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0))
+            .unwrap();
+        for sql in &db::MIGRATIONS[..10] {
+            whole.execute_batch(sql).unwrap();
+        }
+        whole.pragma_update(None, "user_version", 10).unwrap();
+        whole
+            .execute_batch(
+                "PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; \
+                 UPDATE meta SET value = value;",
+            )
+            .unwrap();
+        let found = || Place {
+            db: path.clone(),
+            dir: tmp.path().to_owned(),
+            explicit: false,
+        };
+        let soon = || Instant::now() + Duration::from_millis(300);
+        let quick = |what: &str, started: Instant, err: anyhow::Error| {
+            let took = started.elapsed();
+            let said = format!("{err:#}");
+            assert!(
+                said.contains("reading the schema version") && said.contains("database is locked"),
+                "{what}: {said}"
+            );
+            assert!(took < Duration::from_secs(2), "{what}: {took:?}");
+        };
+        let started = Instant::now();
+        let Err(err) = open(found(), "s", soon(), false) else {
+            panic!("opened");
+        };
+        quick("the hooks' open", started, err);
+        let started = Instant::now();
+        let Err(err) = open_without_git(tmp.path(), None, "s", soon()) else {
+            panic!("opened");
+        };
+        quick("the open before a tool call", started, err);
+        drop(whole);
+        let Err(err) = open(found(), "s", Instant::now() + DB_WAIT, false) else {
+            panic!("opened");
+        };
+        assert!(format!("{err:#}").contains("development build"), "{err:#}");
     }
 
     #[test]

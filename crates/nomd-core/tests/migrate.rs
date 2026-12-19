@@ -253,6 +253,50 @@ fn an_open_with_a_deadline_waits_no_longer_than_it() {
     assert_eq!(version(&old), db::schema_version());
 }
 
+/// #476: before it migrates, an open reads the version of the newest
+/// pre-v<N> copy (one a migration stopped midway left is not taken
+/// again), holding the database's write lock. With a deadline (a hook's)
+/// that read waits for another connection's lock no longer than it
+/// either: here another connection holds the copy whole, and the read
+/// waited SQLite's busy timeout (5 s). Busy past the deadline, the copy
+/// is not taken for one that is not midway: the open fails, migrating
+/// nothing and copying nothing. Let go, it migrates.
+#[test]
+fn the_read_of_the_last_backup_waits_no_longer_than_the_deadline() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("state.db");
+    drop(old_database(&path, 10));
+    let dir = tmp.path().join(db::BACKUP_DIR);
+    std::fs::create_dir_all(&dir).unwrap();
+    let copy = dir.join(format!("pre-v{}-20261201-000000.db", db::schema_version()));
+    drop(old_database(&copy, 10));
+    let whole = Connection::open(&copy).unwrap();
+    whole
+        .execute_batch(
+            "PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; \
+             UPDATE items SET title = title;",
+        )
+        .unwrap();
+    let started = Instant::now();
+    let err = db::open_until(&path, started + Duration::from_millis(300))
+        .map(drop)
+        .unwrap_err()
+        .to_string();
+    let took = started.elapsed();
+    drop(whole);
+    assert!(
+        err.contains("database is locked") && err.contains("backup"),
+        "{err}"
+    );
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    assert_eq!(version(&path), 10);
+    assert_eq!(pre_migration_backups(&path), std::slice::from_ref(&copy));
+    drop(db::open_until(&path, Instant::now() + Duration::from_secs(5)).unwrap());
+    assert_eq!(version(&path), db::schema_version());
+    let copies = pre_migration_backups(&path);
+    assert_eq!(copies.len(), 2, "a copy at the version it migrated from");
+}
+
 /// Until v17 a decision or note could be in progress or blocked, with a
 /// task, bug or debt open under it, and superseded by another item (#246).
 /// 0018 discards what is superseded, after recreating the trigger that

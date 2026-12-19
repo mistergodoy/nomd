@@ -1300,16 +1300,27 @@ pub(crate) const ALLOW_MIGRATE_ENV: &str = "NOMD_ALLOW_MIGRATE";
 /// A development build does not migrate the database it found by itself
 /// (#165): the installed nomd, which the hooks and the MCP server run,
 /// would stop opening it. A database given with `--db`/`NOMD_DB`
-/// (`explicit`), or `NOMD_ALLOW_MIGRATE=1`, lets it through.
-pub(crate) fn guard_migration(path: &Path, explicit: bool) -> Result<()> {
+/// (`explicit`), or `NOMD_ALLOW_MIGRATE=1`, lets it through. A hook's
+/// look at the version waits for the locks of other connections never
+/// past its deadline (`until`, `hook::DB_WAIT`, #476); a command's, up to
+/// the busy timeout of an open.
+pub(crate) fn guard_migration(
+    path: &Path,
+    explicit: bool,
+    until: Option<std::time::Instant>,
+) -> Result<()> {
     if explicit || std::env::var_os(ALLOW_MIGRATE_ENV).is_some_and(|v| v == "1") {
         return Ok(());
     }
     let Some(exe) = dev_build() else {
         return Ok(());
     };
-    let Some(found) = nomd_core::db::pending_migration(path)
-        .with_context(|| format!("reading the schema version of {}", path.display()))?
+    let pending = match until {
+        Some(until) => nomd_core::db::pending_migration_until(path, until),
+        None => nomd_core::db::pending_migration(path),
+    };
+    let Some(found) =
+        pending.with_context(|| format!("reading the schema version of {}", path.display()))?
     else {
         return Ok(());
     };
@@ -1397,7 +1408,7 @@ fn run(cli: Cli, name: &str) -> Result<()> {
         if !explicit {
             refuse_second_database(&cwd, &path)?;
         }
-        guard_migration(&path, explicit)?;
+        guard_migration(&path, explicit, None)?;
         // Read before anything is made: settings the hooks cannot go into
         // stop `init --hooks` with no database and no skill made (#375);
         // Codex's files too (#649).
@@ -1472,7 +1483,7 @@ fn run(cli: Cli, name: &str) -> Result<()> {
         // store, as this terminal, with no session.
         return web::serve(store, port, web::Answers { db: path, actor });
     }
-    guard_migration(&path, explicit)?;
+    guard_migration(&path, explicit, None)?;
     let mut store =
         Store::open(&path, actor).with_context(|| format!("opening {}", path.display()))?;
     // Run by the agent of a Claude Code session: what it writes and reads
