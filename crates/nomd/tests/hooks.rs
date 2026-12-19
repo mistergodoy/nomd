@@ -3760,6 +3760,62 @@ fn a_secret_in_the_message_is_masked_and_in_an_item_refused() {
     assert!(err.contains("secret") && !err.contains("ghp_"), "{err}");
 }
 
+/// #483: an Anthropic key in its documented shape whose hyphens leave only
+/// runs shorter than 16 (built at run time), in a URL, is masked in the
+/// user's message and refused in `nomd add`; the slug of scikit-learn in
+/// the same message is kept.
+#[test]
+fn an_sk_key_with_short_runs_is_masked_and_a_slug_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    ok(d, &db, &["init"]);
+    let body = "Fake_0nly-".repeat(10);
+    let key = format!("sk-ant-api03-{}AA", &body[..93]);
+    let tail = &key[key.len() - 20..];
+    let url = format!("https://console.example.com/keys/{key}/edit");
+    let slug = "https://example.com/blog/sk-learn-tutorial-2024-intro";
+    hook(
+        d,
+        &db,
+        "prompt",
+        json!({"session_id": "cc-1", "cwd": d, "prompt": format!("{url} and {slug}")}),
+    );
+    let s = Store::open(&db, Actor::default()).unwrap();
+    let last: String = s
+        .connection()
+        .query_row("SELECT last_prompt FROM sessions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        last,
+        format!("https://console.example.com/keys/[secret: an Anthropic API key]/edit and {slug}")
+    );
+    let stored: i64 = s
+        .connection()
+        .query_row(
+            "SELECT count(*) FROM injections WHERE instr(message, ?1) > 0",
+            [tail],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, 0);
+    drop(s);
+
+    let out = nomd(d, &db, &["add", "Key", "--body", &url], "");
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("an Anthropic API key") && !err.contains(tail),
+        "{err}"
+    );
+    let out = nomd(d, &db, &["add", "Article", "--body", slug], "");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// The hook `event` of a nomd given no database (no `NOMD_DB`), in `dir`,
 /// with `env` on top of `nomd_cmd`'s: given none, it looks for one with
 /// git, from `dir`.

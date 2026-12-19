@@ -433,6 +433,83 @@ fn verify_finds_what_an_older_nomd_stored() {
     );
 }
 
+/// An Anthropic key in its documented shape (`sk-ant-api03-`, 93 characters
+/// of base64url and `AA`) whose hyphens leave only runs shorter than 16,
+/// built at run time so that the source holds nothing shaped like one.
+fn short_runs_key() -> String {
+    let body = "Fake_0nly-".repeat(10);
+    format!("sk-ant-api03-{}AA", &body[..93])
+}
+
+/// #483: the key whose hyphens leave only short runs, in a URL (where the
+/// path's dots keep it from being a random-looking string), is refused in a
+/// body, masked in the user's message, and found and masked in the history
+/// by `verify`; the slug of scikit-learn beside it is none of that.
+#[test]
+fn an_sk_key_with_short_runs_is_caught_everywhere_and_a_slug_is_not() {
+    let key = short_runs_key();
+    let tail = &key[key.len() - 20..];
+    let url = format!("https://console.example.com/keys/{key}/edit");
+    let slug = "https://example.com/blog/sk-learn-tutorial-2024-intro";
+    let masked = "https://console.example.com/keys/[secret: an Anthropic API key]/edit";
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let mut new = NewItem::new(Kind::Note, "Key");
+    new.body = Some(format!("see {url}"));
+    let err = s.create_item(new).unwrap_err().to_string();
+    assert!(
+        err.contains("an Anthropic API key") && !err.contains(tail),
+        "{err}"
+    );
+    let mut new = NewItem::new(Kind::Note, "Article");
+    new.body = Some(format!("read {slug}"));
+    let id = s.create_item(new).unwrap();
+
+    s.start_session(Some("cc-1")).unwrap();
+    s.note_activity(&Activity {
+        prompt: Some(&format!("{url} and {slug}")),
+        files: &[],
+        head: None,
+        branch: None,
+        transcript: None,
+    })
+    .unwrap();
+    let last: String = s
+        .connection()
+        .query_row("SELECT last_prompt FROM sessions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(last, format!("{masked} and {slug}"));
+
+    // As an older nomd recorded them: the key and the slug, each whole.
+    for value in [format!("see {url}"), format!("read {slug}")] {
+        s.connection()
+            .execute(
+                "INSERT INTO events (target_type, target_id, action, field, old_value, new_value)
+                 VALUES ('item', ?1, 'update', 'body', ?2, 'new')",
+                rusqlite::params![id.to_string(), value],
+            )
+            .unwrap();
+    }
+    let opts = |fix| VerifyOptions { full: true, fix };
+    let seen = s.verify(None, opts(false)).unwrap();
+    let f = seen
+        .iter()
+        .find(|f| f.check == "secrets" && f.message.contains("history"))
+        .expect("reported");
+    assert!(f.message.contains("1 value(s)"), "{}", f.message);
+    s.verify(None, opts(true)).unwrap();
+    let old: Vec<String> = s
+        .connection()
+        .prepare("SELECT old_value FROM events WHERE old_value IS NOT NULL ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(old.contains(&format!("see {masked}")), "{old:?}");
+    assert!(old.contains(&format!("read {slug}")), "{old:?}");
+    assert!(!old.iter().any(|v| v.contains(tail)), "{old:?}");
+}
+
 /// #177: a secret an older nomd left in the history is masked by the full
 /// run with --fix; the history stays append-only for everything else.
 #[test]
