@@ -258,9 +258,12 @@ fn an_open_with_a_deadline_waits_no_longer_than_it() {
 /// again), holding the database's write lock. With a deadline (a hook's)
 /// that read waits for another connection's lock no longer than it
 /// either: here another connection holds the copy whole, and the read
-/// waited SQLite's busy timeout (5 s). Busy past the deadline, the copy
-/// is not taken for one that is not midway: the open fails, migrating
-/// nothing and copying nothing. Let go, it migrates.
+/// waited SQLite's busy timeout (5 s). Busy when the deadline cut the
+/// wait short, the copy is not taken for one that is not midway: the open
+/// fails, migrating nothing and copying nothing (a command's, which waits
+/// a whole window, goes on and takes a copy, as before: the unit test
+/// `a_copy_busy_a_whole_window_is_no_midway_copy` in db.rs). Let go, it
+/// migrates.
 #[test]
 fn the_read_of_the_last_backup_waits_no_longer_than_the_deadline() {
     let tmp = tempfile::tempdir().unwrap();

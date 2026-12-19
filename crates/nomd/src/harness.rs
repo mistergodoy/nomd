@@ -244,9 +244,9 @@ impl Harness {
 
     /// How long the hook of `event` waits, from its start, for the locks
     /// on its database, and which of its waits that covers (#476): finding
-    /// and opening it, `hook::DB_WAIT` (each statement after that waits up
-    /// to SQLite's busy timeout, 5 s). Codex gives SessionEnd 1 s by
-    /// default and 3 s at most, which its install asks for
+    /// and opening it, `hook::DB_WAIT`, and its statements after that what
+    /// is left, all together (`Store::open_until`). Codex gives SessionEnd
+    /// 1 s by default and 3 s at most, which its install asks for
     /// (`codex::SESSION_END_TIMEOUT`), for all its work: there every wait of
     /// the hook, each statement's to its end, ends by
     /// [`CODEX_SESSION_END_WAIT`], and the hook gives up saying why instead
@@ -376,8 +376,9 @@ pub struct DbWait {
     /// From the hook's start.
     pub within: Duration,
     /// Whether every wait of the hook ends by then, each statement's once
-    /// the database is open too (`db::open_within`); otherwise only
-    /// finding and opening it.
+    /// the database is open too (`db::open_within`); otherwise finding and
+    /// opening it end by then, and its statements' waits add up to what is
+    /// left (`Store::open_until`), whatever the hook does between them.
     pub whole: bool,
 }
 

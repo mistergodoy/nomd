@@ -330,11 +330,17 @@ impl Store {
 
     /// [`Store::open`] that waits for the locks of other connections never
     /// past `until` ([`db::open_until`]): a hook's. Its own read after the
-    /// database opens, the base branch, too (#476); after it, each
-    /// statement waits as one of [`Store::open`]'s does.
+    /// database opens, the base branch, too (#476). After it, the waits of
+    /// all its statements together, the hook's writes, last no more than
+    /// what was left of `until` then, by the clock (`db::wait_in_all`);
+    /// time spent between them (git, the relevance judge) takes nothing
+    /// from it. Before, each statement waited up to 5 s, as one of
+    /// [`Store::open`]'s does: a hook whose writes met a lock held long
+    /// waited that many times over, past its time limit.
     pub fn open_until(path: &Path, actor: Actor, until: std::time::Instant) -> Result<Self> {
-        let store = Self::open_within(path, actor, until)?;
-        db::each_statement_waits(&store.conn)?;
+        let mut store = Self::open_within(path, actor, until)?;
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        db::wait_in_all(&mut store.conn, left)?;
         Ok(store)
     }
 

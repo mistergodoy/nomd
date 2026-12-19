@@ -118,18 +118,19 @@
 //! where nothing can tell whether the session's database is there, when
 //! it comes before the database that knows the session in the order the
 //! places take precedence (`location::places`), the same with git and
-//! without it. A hook waits for the locks on its database, finding it and
-//! opening it, at most [`DB_WAIT`] from its start, another connection's
-//! migration included (#476): the message's hook still has the relevance
-//! judge to wait for within Claude Code's limit.
+//! without it. A hook waits for the locks on its database [`DB_WAIT`] in
+//! all (#476): finding it and opening it, another connection's migration
+//! included, by the clock from its start; then its statements, its
+//! writes, what that left, all together. The message's hook still has the
+//! relevance judge to wait for within Claude Code's limit.
 //!
 //! Context goes out as `hookSpecificOutput.additionalContext`, which
 //! Claude Code passes on whole up to 10,000 characters: the start, the
 //! longest, stays under `START_CHARS` with its `nomd verify` notes (#244),
 //! measured as the harness measures ([`Harness::hook_limit`]: Codex counts
-//! bytes of UTF-8, #649). A hook waits for its database at most
-//! [`DB_WAIT`], or what the harness leaves it ([`Harness::db_wait`]: Codex
-//! kills its SessionEnd at 3 s, so there that is all its waits, to the
+//! bytes of UTF-8, #649). A hook waits for its database [`DB_WAIT`] in
+//! all, or what the harness leaves it ([`Harness::db_wait`]: Codex kills
+//! its SessionEnd at 3 s, so there no wait goes past that deadline, to the
 //! hook's end).
 //! Other failures exit 1: Claude Code shows them and carries on. A command
 //! line clap refuses, such as an event this nomd does not know (hooks a
@@ -271,16 +272,19 @@ pub(crate) const NOMD_TOOLS: &str = "mcp__nomd__.*";
 /// relevance judge, `relevance.rs`) stays well under it (#265).
 pub const TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How long a hook waits, from its start, for the locks other connections
-/// hold on its database (#476): asking the databases on the way up for its
-/// session ([`locate`]), a development build's look at the version of its
-/// own (`guard_migration`) and opening it, another connection's migration
-/// included, which a command or the MCP server waits for as long as its
-/// version moves (`db::open_until`), with the backup before it and the
-/// read of the base branch. Past it the hook fails with
-/// "database is locked", saying why, instead of being killed at
-/// [`TIMEOUT`] with nothing said; the message's relevance judge comes
-/// after it, within what it leaves (`relevance.rs`).
+/// How long a hook waits for the locks other connections hold on its
+/// database, in all (#476). By the clock from its start: asking the
+/// databases on the way up for its session ([`locate`]), a development
+/// build's look at the version of its own (`guard_migration`) and opening
+/// it, another connection's migration included, which a command or the
+/// MCP server waits for as long as its version moves (`db::open_until`),
+/// with the backup before it and the read of the base branch. Then what
+/// that left, for the waits of all its statements together, its writes
+/// (`Store::open_until`): what it does between them, git or the relevance
+/// judge, takes nothing from it. Before, each of those statements waited
+/// up to 5 s. Past it the hook fails with "database is locked", saying
+/// why, instead of being killed at [`TIMEOUT`] with nothing said; the
+/// message's relevance judge has what the rest leaves (`relevance.rs`).
 pub const DB_WAIT: Duration = Duration::from_secs(5);
 
 /// The fields nomd reads; Claude Code sends more. Each one is read on its
@@ -1484,9 +1488,10 @@ fn candidates(cwd: &Path, db: Option<&Path>) -> Vec<PathBuf> {
 /// The store of a hook of session `session` at `place` ([`locate`]), its
 /// compactions taken ([`take_compactions`]), and the folder its git
 /// readings come from. No wait for another connection's lock while it
-/// opens goes past `until` ([`DB_WAIT`]); with `whole`, none of its
-/// statements' either, to the hook's end (`Store::open_within`: Codex's
-/// SessionEnd, [`Harness::db_wait`]).
+/// opens goes past `until` ([`DB_WAIT`]), and its statements' waits add up
+/// to what is left then (`Store::open_until`); with `whole`, none of them
+/// goes past `until` either, to the hook's end (`Store::open_within`:
+/// Codex's SessionEnd, [`Harness::db_wait`]).
 fn open(
     place: Place,
     session: &str,
@@ -1784,7 +1789,8 @@ fn record_call(
 /// failure does not block the call (exit 1); the MCP server and the nomd
 /// the agent runs take them themselves. With the folder git would be
 /// read in. No wait for another connection's lock, finding the database
-/// or opening it, goes past `until` ([`DB_WAIT`]).
+/// or opening it, goes past `until` ([`DB_WAIT`]), and its statements'
+/// waits add up to what is left then (`Store::open_until`).
 fn open_without_git(
     cwd: &Path,
     db: Option<PathBuf>,
@@ -2265,6 +2271,81 @@ mod tests {
             panic!("opened");
         };
         assert!(format!("{err:#}").contains("development build"), "{err:#}");
+    }
+
+    /// #476: a hook's writes wait for another connection's lock what its
+    /// deadline left once its database was open, all together: each one
+    /// waited a whole busy timeout (5 s) before, past [`DB_WAIT`], and a
+    /// hook with several writes went on towards Claude Code's limit. Here
+    /// another connection holds the write lock of a current database the
+    /// whole time: the hook opens it (in WAL a read waits for no writer),
+    /// and the session's creation, the first write of the start and of the
+    /// message's hook, gives up by the deadline; the next write, at once.
+    /// So does the record of a tool call, the hook before it runs. How the
+    /// time between the writes is not taken from it is in nomd-core
+    /// (`a_store_opened_with_a_deadline_waits_what_it_left_in_all`).
+    #[test]
+    fn a_hooks_writes_wait_for_a_lock_no_longer_than_its_deadline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("state.db");
+        let mut store = Store::open(&path, Actor::default()).unwrap();
+        let opener = Harness::ClaudeCode.hook_opener();
+        store.open_session(Some("s"), opener).unwrap();
+        drop(store);
+        let holder = rusqlite::Connection::open(&path).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let soon = || Instant::now() + Duration::from_millis(300);
+        let quick = |what: &str, started: Instant, err: anyhow::Error, within: Duration| {
+            let took = started.elapsed();
+            assert!(
+                format!("{err:#}").contains("database is locked"),
+                "{what}: {err:#}"
+            );
+            assert!(took < within, "{what}: {took:?}");
+        };
+
+        let place = Place {
+            db: path.clone(),
+            dir: tmp.path().to_owned(),
+            explicit: true,
+        };
+        let started = Instant::now();
+        let (_, mut store, _) = open(place, "new", soon(), false).unwrap();
+        let err = store.open_session(Some("new"), opener).unwrap_err();
+        quick(
+            "the session's creation",
+            started,
+            err.into(),
+            Duration::from_secs(2),
+        );
+        assert!(store.attach_session("s").unwrap().is_some());
+        let started = Instant::now();
+        let err = store.set_turn_open(true).unwrap_err();
+        quick(
+            "the next write",
+            started,
+            err.into(),
+            Duration::from_secs(1),
+        );
+
+        let started = Instant::now();
+        let Err(err) = record_call(
+            tmp.path(),
+            Some(path.clone()),
+            "s",
+            Some("toolu_476"),
+            &Input::default(),
+            soon(),
+        ) else {
+            panic!("recorded");
+        };
+        quick(
+            "the record of a tool call",
+            started,
+            err,
+            Duration::from_secs(2),
+        );
+        holder.execute_batch("ROLLBACK").unwrap();
     }
 
     #[test]

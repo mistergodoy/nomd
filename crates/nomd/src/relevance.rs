@@ -49,8 +49,8 @@ const CLAUDE_MODEL: &str = "haiku";
 const JEV_TIMEOUT: Duration = Duration::from_secs(15);
 const CLAUDE_TIMEOUT: Duration = Duration::from_secs(20);
 /// What the hook keeps of its limit for its own work: the database (its
-/// locks waited for up to [`hook::DB_WAIT`], #476), git, the selection and
-/// the answer.
+/// locks waited for [`hook::DB_WAIT`] in all, its writes' included, #476),
+/// git, the selection and the answer.
 const HOOK_MARGIN: Duration = Duration::from_secs(10);
 const _: () = assert!(
     JEV_TIMEOUT.as_secs() + HOOK_MARGIN.as_secs() <= hook::TIMEOUT.as_secs()
