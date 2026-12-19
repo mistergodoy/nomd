@@ -1030,7 +1030,10 @@ fn handle(
                 if let Some(id) = store.attach_session(session)? {
                     commits = note(&mut store, None, true)?.0;
                     store.set_turn_open(false)?;
-                    store.end_session(git::head_commit(&cwd).as_deref())?;
+                    // Kept as the hooks' end: an MCP server that found the
+                    // session open an instant before does not reopen it
+                    // (review of 650dd97, #644).
+                    store.end_session_by_hook(git::head_commit(&cwd).as_deref())?;
                     if store.sessions_to_summarize()?.contains(&id) {
                         crate::summary::spawn(&path, &[id]);
                     }

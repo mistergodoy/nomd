@@ -430,6 +430,62 @@ fn a_server_ends_only_a_session_a_server_opened() {
     assert!(!s.close_session_opened_by(own, None, OpenedBy::Mcp).unwrap());
 }
 
+/// #644 (review of 650dd97): a session keeps who ended it, read with
+/// whether it is open (`SessionSeen::ended_by`): the harness's SessionEnd
+/// hook, whatever opened it, kept as the hook's; its last MCP server,
+/// kept as the server's; anything else (`verify --fix`, a handoff recorded
+/// apart), as no one's. A server's end of a session the hook ended ends
+/// nothing and keeps the hook's end, and a reopening clears it. An MCP
+/// server reopens only a session its last server ended (`nomd mcp`).
+#[test]
+fn a_session_keeps_who_ended_it() {
+    use nomd_core::{OpenedBy, Opener, SessionKey};
+    let mut s = store();
+    let mcp = Opener {
+        harness: "opencode",
+        by: OpenedBy::Mcp,
+    };
+    let ended_by = |s: &Store, id| {
+        let seen = s.see_session(SessionKey::Id(id)).unwrap().unwrap();
+        (seen.open, seen.ended_by)
+    };
+    let by_hook = s.open_session(Some("ses_a"), mcp).unwrap();
+    let held = s.create_item(NewItem::new(Kind::Task, "a")).unwrap();
+    s.claim(held, &nomd_core::session_holder(by_hook)).unwrap();
+    assert_eq!(ended_by(&s, by_hook), (true, None));
+    s.end_session_by_hook(None).unwrap();
+    assert_eq!(ended_by(&s, by_hook), (false, Some(OpenedBy::Hook)));
+    assert_eq!(s.get_item(held).unwrap().claimed_by, None);
+    assert!(
+        !s.close_session_opened_by(by_hook, None, OpenedBy::Mcp)
+            .unwrap()
+    );
+    assert_eq!(ended_by(&s, by_hook), (false, Some(OpenedBy::Hook)));
+
+    let by_server = s.open_session(Some("ses_b"), mcp).unwrap();
+    assert!(
+        s.close_session_opened_by(by_server, None, OpenedBy::Mcp)
+            .unwrap()
+    );
+    assert_eq!(ended_by(&s, by_server), (false, Some(OpenedBy::Mcp)));
+    // A hook's end of an ended session ends nothing.
+    s.end_session_by_hook(None).unwrap();
+    assert_eq!(ended_by(&s, by_server), (false, Some(OpenedBy::Mcp)));
+    s.open_session(Some("ses_b"), mcp).unwrap();
+    assert_eq!(ended_by(&s, by_server), (true, None));
+
+    let quiet = s.open_session(Some("ses_c"), mcp).unwrap();
+    s.close_session(quiet, None).unwrap();
+    assert_eq!(ended_by(&s, quiet), (false, None));
+    s.start_session(Some("ses_c")).unwrap();
+    assert_eq!(ended_by(&s, quiet), (true, None));
+    s.end_session_by_hook(None).unwrap();
+    assert_eq!(ended_by(&s, quiet), (false, Some(OpenedBy::Hook)));
+
+    let apart = s.record_handoff_apart(None, "did", "next").unwrap();
+    assert_eq!(ended_by(&s, apart), (false, None));
+}
+
 /// #644 (review of 0b253b4): no claim is written for a conversation of a
 /// session that has ended, whichever way it would be taken: `claim`,
 /// `start`, `start` to review, `set_status in_progress` (the actor's), a

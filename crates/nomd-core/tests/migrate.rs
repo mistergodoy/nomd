@@ -626,6 +626,15 @@ fn a_session_with_an_id_before_0030_was_opened_by_claude_codes_hooks() {
             (6, Some("opencode".into()), Some("hook".into())),
         ]
     );
+    // Who ended one before 0030 is not known (review of 650dd97): no
+    // server reopens it as one its last server ended.
+    let ended_by: Option<String> = s
+        .connection()
+        .query_row("SELECT ended_by FROM sessions WHERE id = 2", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(ended_by, None);
     assert_eq!(s.opened_by(1).unwrap(), Some(OpenedBy::Hook));
     assert_eq!(s.ensure_session().unwrap(), 1);
     assert_eq!(s.newest_open_session(Some("opencode")).unwrap(), Some(6));

@@ -118,7 +118,8 @@ pub struct CallOrigin {
 }
 
 /// Who opens a session, and so who ends it (#644): kept with it
-/// (`sessions.harness`, `sessions.opened_by`, schema v30).
+/// (`sessions.harness`, `sessions.opened_by`, schema v30). Who ended it is
+/// kept too (`sessions.ended_by`, [`SessionSeen::ended_by`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Opener<'a> {
     /// The harness, as `nomd hook --harness` and `nomd mcp --harness` name
@@ -135,7 +136,8 @@ impl Opener<'static> {
     };
 }
 
-/// What opened a session ([`Opener`]).
+/// What opened a session ([`Opener`]), or ended it
+/// ([`SessionSeen::ended_by`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenedBy {
     /// The harness's hooks, which end it (SessionEnd), or `verify --fix`
@@ -166,15 +168,23 @@ impl OpenedBy {
 }
 
 /// A session as one read finds it ([`Store::see_session`]): whether it is
-/// open and what opened it, read together (#644). Two reads, one for each,
-/// let a session end between them: the MCP server took one its last server
-/// ended meanwhile for a hook's, and worked in it ended.
+/// open, what opened it and what ended it, read together (#644). Two reads,
+/// one for each, let a session end between them: the MCP server took one
+/// its last server ended meanwhile for a hook's, and worked in it ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSeen {
     pub id: i64,
     pub external_id: Option<String>,
     pub open: bool,
     pub opened_by: Option<OpenedBy>,
+    /// What ended it (`sessions.ended_by`, schema v30, review of 650dd97):
+    /// [`OpenedBy::Hook`], its harness's SessionEnd hook
+    /// ([`Store::end_session_by_hook`]), whatever opened it;
+    /// [`OpenedBy::Mcp`], the last MCP server that worked in it
+    /// ([`Store::close_session_opened_by`]). `None` while it is open, and
+    /// when anything else ended it: `verify --fix`, a handoff recorded
+    /// apart, a session ended before v30.
+    pub ended_by: Option<OpenedBy>,
 }
 
 /// Which session [`Store::see_session`] reads.
@@ -4049,8 +4059,11 @@ impl Writer<'_> {
             return Ok(id);
         }
         if let Some(ended) = &found.ended {
-            self.conn
-                .execute("UPDATE sessions SET ended_at = NULL WHERE id = ?1", [id])?;
+            // Who ended it goes with the end (`SessionSeen::ended_by`).
+            self.conn.execute(
+                "UPDATE sessions SET ended_at = NULL, ended_by = NULL WHERE id = ?1",
+                [id],
+            )?;
             self.event(
                 "session",
                 &id.to_string(),
@@ -4095,18 +4108,31 @@ impl Writer<'_> {
         Ok(id)
     }
 
-    /// Ends session `id` (see [`Store::end_session`]), only if `by` opened
-    /// it when given; says whether it ended it. Who opened it is read by
-    /// the update itself, in the transaction that ends it: nothing else
-    /// that it does (its claims released, its draft made a handoff) happens
-    /// to a session another opener took over (#644).
-    fn close_session(&self, id: i64, commit: Option<&str>, by: Option<OpenedBy>) -> Result<bool> {
+    /// Ends session `id` (see [`Store::end_session`]), only if `opener`
+    /// opened it when given; says whether it ended it. Who opened it is
+    /// read by the update itself, in the transaction that ends it: nothing
+    /// else that it does (its claims released, its draft made a handoff)
+    /// happens to a session another opener took over (#644). Who ends it,
+    /// `by`, is kept with the end (`SessionSeen::ended_by`).
+    fn close_session(
+        &self,
+        id: i64,
+        commit: Option<&str>,
+        opener: Option<OpenedBy>,
+        by: Option<OpenedBy>,
+    ) -> Result<bool> {
         let n = self.conn.execute(
             &format!(
-                "UPDATE sessions SET ended_at = {NOW}, commit_hash = coalesce(?1, commit_hash)
-                 WHERE id = ?2 AND ended_at IS NULL AND (?3 IS NULL OR opened_by = ?3)"
+                "UPDATE sessions
+                    SET ended_at = {NOW}, ended_by = ?4, commit_hash = coalesce(?1, commit_hash)
+                  WHERE id = ?2 AND ended_at IS NULL AND (?3 IS NULL OR opened_by = ?3)"
             ),
-            params![commit, id, by.map(OpenedBy::as_str)],
+            params![
+                commit,
+                id,
+                opener.map(OpenedBy::as_str),
+                by.map(OpenedBy::as_str)
+            ],
         )?;
         if n == 0 {
             return Ok(false);
@@ -4434,26 +4460,41 @@ impl Store {
         }
     }
 
+    /// Ends the actor's session as [`Store::end_session`] does, as its
+    /// harness's SessionEnd hook: whatever opened it, and kept as the
+    /// hooks' end (`SessionSeen::ended_by`). An MCP server that found the
+    /// session open an instant before does not reopen it, as it does one
+    /// its last server ended (`nomd mcp`, review of 650dd97).
+    pub fn end_session_by_hook(&mut self, commit: Option<&str>) -> Result<()> {
+        let Some(id) = self.actor.session_id else {
+            return Ok(());
+        };
+        self.write(|w| w.close_session(id, commit, None, Some(OpenedBy::Hook)))
+            .map(drop)
+    }
+
     /// Ends session `id` (see [`Store::end_session`]).
     pub fn close_session(&mut self, id: i64, commit: Option<&str>) -> Result<()> {
-        self.write(|w| w.close_session(id, commit, None)).map(drop)
+        self.write(|w| w.close_session(id, commit, None, None))
+            .map(drop)
     }
 
     /// Ends session `id` as [`Store::close_session`] does, only if it is
-    /// open and `by` opened it; says whether it ended it. The MCP server
-    /// ends so the sessions it works in (#317, #644): a hook that took one
-    /// over is its opener by the time the server's transaction reads it, or
-    /// takes it over after it ended, reopening it. Nothing in between: who
-    /// opened it is read by the update that ends it, in the one `BEGIN
-    /// IMMEDIATE` transaction, and its claims are released only if that
-    /// update ended it.
+    /// open and `by` opened it; says whether it ended it, kept as `by`'s
+    /// end (`SessionSeen::ended_by`). The MCP server ends so the sessions
+    /// it works in (#317, #644), the last of their servers: a hook that
+    /// took one over is its opener by the time the server's transaction
+    /// reads it, or takes it over after it ended, reopening it. Nothing in
+    /// between: who opened it is read by the update that ends it, in the
+    /// one `BEGIN IMMEDIATE` transaction, and its claims are released only
+    /// if that update ended it.
     pub fn close_session_opened_by(
         &mut self,
         id: i64,
         commit: Option<&str>,
         by: OpenedBy,
     ) -> Result<bool> {
-        self.write(|w| w.close_session(id, commit, Some(by)))
+        self.write(|w| w.close_session(id, commit, Some(by), Some(by)))
     }
 
     /// The session `key` names, as one read finds it ([`SessionSeen`]);
@@ -4468,9 +4509,14 @@ impl Store {
                     .get::<_, Option<String>>(3)?
                     .as_deref()
                     .and_then(OpenedBy::from_db),
+                ended_by: r
+                    .get::<_, Option<String>>(4)?
+                    .as_deref()
+                    .and_then(OpenedBy::from_db),
             })
         };
-        const SEEN: &str = "SELECT id, external_id, ended_at IS NULL, opened_by FROM sessions";
+        const SEEN: &str =
+            "SELECT id, external_id, ended_at IS NULL, opened_by, ended_by FROM sessions";
         Ok(match key {
             SessionKey::Id(id) => self
                 .conn
@@ -4650,7 +4696,7 @@ impl Store {
                 actor: &actor,
             };
             w.write_handoff(id, summary, next_step, head.as_deref())?;
-            w.close_session(id, None, None)?;
+            w.close_session(id, None, None, None)?;
             *over = w.start_budget_used(None)? > START_BUDGET;
             w.within_start_budget("this handoff", Some(id))?;
             Ok(id)

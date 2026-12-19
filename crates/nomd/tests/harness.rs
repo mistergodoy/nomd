@@ -706,6 +706,20 @@ fn ended(db: &Path) -> Vec<(i64, bool)> {
     session_rows(db).iter().map(|r| (r.0, r.2)).collect()
 }
 
+/// Whether each session of `db` ended, and what ended it (`ended_by`), by
+/// id.
+fn ended_by(db: &Path) -> Vec<(i64, bool, Option<String>)> {
+    let s = Store::open(db, Actor::default()).unwrap();
+    let mut stmt = s
+        .connection()
+        .prepare("SELECT id, ended_at IS NOT NULL, ended_by FROM sessions ORDER BY id")
+        .unwrap();
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
 /// Who holds each item of `db`, by id.
 fn holders(db: &Path) -> Vec<(i64, Option<String>)> {
     let s = Store::open(db, Actor::default()).unwrap();
@@ -1227,6 +1241,36 @@ fn a_session_outlives_its_opener_under_a_server_that_came_by_the_environment() {
 #[test]
 fn a_server_that_came_by_the_environment_ends_the_session_of_a_dead_opener() {
     a_server_that_came_by_the_environment_is_an_owner(true);
+}
+
+/// #644 (review of 650dd97): the harness's SessionEnd hook ends the
+/// session its MCP server opened under the id of the call's `_meta`, with
+/// the server still running: the claim is released, and the end is kept as
+/// the hook's (`ended_by`). The server, stopping, ends nothing, and the
+/// hook's end stays. A server that comes to the session by the environment
+/// (`NOMD_SESSION_ID`) finds it over and goes to a session of its own,
+/// which it ends as the last of its servers.
+#[test]
+fn a_session_its_hooks_end_is_kept_as_their_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = project(d, &["A", "B"]);
+    let args = ["--harness", "opencode"];
+    let (mut a, _) = Server::start(d, &db, &args, &[]);
+    claim_in(&mut a, 1, "ses_a", "session-1");
+    let end = json!({"session_id": "ses_a", "cwd": d.to_str().unwrap(), "reason": "exit"});
+    hook(d, &db, Some("opencode"), "session-end", &end);
+    let hooks = (1, true, Some("hook".to_owned()));
+    assert_eq!(ended_by(&db), std::slice::from_ref(&hooks));
+    assert_eq!(holders(&db)[0], (1, None));
+    a.close();
+    assert_eq!(ended_by(&db), std::slice::from_ref(&hooks));
+
+    let (mut b, _) = Server::start(d, &db, &args, &[("NOMD_SESSION_ID", "ses_a")]);
+    let text = b.call("claim", json!({"id": 2}), json!({}));
+    assert!(text.starts_with("#2 claimed by session-2"), "{text}");
+    b.close();
+    assert_eq!(ended_by(&db), [hooks, (2, true, Some("mcp".to_owned()))]);
 }
 
 /// #644 (review of 053de1e): a server that cannot note itself among the

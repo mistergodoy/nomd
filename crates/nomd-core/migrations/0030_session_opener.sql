@@ -9,6 +9,15 @@
 -- a handoff recorded apart (a person at a terminal, an import), already
 -- ended, opened by neither.
 --
+-- And who ended it (`ended_by`, review of 650dd97): its harness's
+-- SessionEnd hook ('hook'), whatever opened it, or the last MCP server
+-- that worked in it ('mcp'), in one an MCP server opened. NULL while it is
+-- open (a reopening clears it), and when anything else ended it:
+-- `verify --fix`, a handoff recorded apart, a session ended before this
+-- version (who is not known). Only one its last server ended is reopened
+-- by a server that found it open an instant before (`nomd mcp`, by the
+-- environment or the hook's record): the other ends stand.
+--
 -- With no session to work in, the MCP server of a harness joins the newest
 -- open session that harness's hooks opened in its worktree (#61, #254):
 -- not another harness's, nor one an MCP server opened for another
@@ -35,6 +44,7 @@
 -- its harness's.
 ALTER TABLE sessions ADD COLUMN harness TEXT;
 ALTER TABLE sessions ADD COLUMN opened_by TEXT CHECK (opened_by IN ('hook', 'mcp'));
+ALTER TABLE sessions ADD COLUMN ended_by TEXT CHECK (ended_by IN ('hook', 'mcp'));
 UPDATE sessions SET harness = 'claude', opened_by = 'hook' WHERE external_id IS NOT NULL;
 UPDATE sessions
    SET harness = 'opencode',

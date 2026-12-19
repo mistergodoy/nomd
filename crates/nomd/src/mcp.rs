@@ -66,7 +66,9 @@
 //! died does end it (#644). A server reads such a session under the
 //! owners' lock, where no server ends one, before it notes itself and
 //! works in it: one its last server ended as this one came to it, it
-//! reopens, its owner. No claim is taken for a session that has ended
+//! reopens, its owner; not one ended otherwise (its harness's SessionEnd
+//! hook, `verify --fix`), which the session keeps as who ended it
+//! (`sessions.ended_by`). No claim is taken for a session that has ended
 //! (`Store::claim`). A server that cannot note itself among the owners is
 //! refused the call, and a session it would open or reopen stays as it
 //! was. A session a hook opened, or took over, is left to its
@@ -299,13 +301,21 @@ impl State {
     /// `Store::claim`). Whether the session is open and who opened it come
     /// from that one read, together. Anything else this server reads again
     /// under the lock, and that read decides: open, it enters, one of the
-    /// owners if a server opened it; ended, one a server opened is reopened,
-    /// this server its owner, as the `_meta`'s is when it ended. So is the
-    /// environment's, found open by the first read and ended since by its
-    /// last server (the owner's choice, #647): what would have come of this
-    /// server noting itself a moment before, when the other would have left
-    /// the session open. It never works unnoted in a session a server
-    /// opened, nor in one that ended under it.
+    /// owners if a server opened it. The `_meta`'s, not open, is opened or
+    /// reopened, whoever ended it: the call says its conversation goes on,
+    /// as the SessionStart of a resume would. Another that ended is reopened
+    /// only if its last server ended it (who ended it comes with the same
+    /// read, `SessionSeen::ended_by`), this server its owner, also the
+    /// environment's, found open by the first read (the owner's choice,
+    /// #647): what would have come of this server noting itself a moment
+    /// before, when the other would have left the session open. Ended
+    /// otherwise, by its harness's SessionEnd hook (whatever opened it) or
+    /// by `verify --fix`, the end stands, as with 0b253b4: the environment's
+    /// is left for the guess, the record's or the guess's is used as it is
+    /// (review of 650dd97: the server took the end a SessionEnd hook made
+    /// of a session a server had opened for its last server's, and reopened
+    /// it). It never works unnoted in a session a server opened, nor in one
+    /// that ended under it.
     ///
     /// The call is refused if this server cannot note itself among the
     /// session's owners (`owners`): working in it unnoted, it could find
@@ -359,21 +369,23 @@ impl State {
                 }
                 return go_in(store, s.id);
             }
-            // The `_meta`'s, not open: opened under its id, or reopened.
+            // The `_meta`'s, not open: opened under its id, or reopened,
+            // whoever ended it.
             (Way::Meta(ext), _) => ext.to_owned(),
-            // One a server opened, ended (the environment's, since the
-            // first read found it open: the owner's choice, #647):
-            // reopened, this server its owner.
+            // One its last server ended (the environment's, since the first
+            // read found it open: the owner's choice, #647): reopened, this
+            // server its owner.
             (
                 _,
                 Some(SessionSeen {
-                    opened_by: Some(OpenedBy::Mcp),
+                    ended_by: Some(OpenedBy::Mcp),
                     external_id: Some(ext),
                     ..
                 }),
             ) => ext,
-            // Ended by its hooks: the environment's is left for the guess,
-            // the record's is used as it is.
+            // Ended otherwise (its hooks, `verify --fix`), the end stands:
+            // the environment's is left for the guess, the record's is used
+            // as it is.
             (Way::Env(_), _) => return Ok(None),
             (Way::Found(id), _) => return go_in(store, id),
         };
@@ -2584,12 +2596,15 @@ mod tests {
         Nomd::new(store, db.to_owned(), dir, Harness::OpenCode)
     }
 
-    /// Session `id` of `db`: whether it is open, and what opened it.
-    fn seen(db: &Path, id: i64) -> (bool, Option<OpenedBy>) {
+    /// Session `id` of `db`: whether it is open, what opened it and what
+    /// ended it.
+    fn seen(db: &Path, id: i64) -> (bool, Option<OpenedBy>, Option<OpenedBy>) {
         let s = Store::open(db, Actor::default()).unwrap();
         let seen = s.see_session(SessionKey::Id(id)).unwrap().unwrap();
-        (seen.open, seen.opened_by)
+        (seen.open, seen.opened_by, seen.ended_by)
     }
+
+    const MCP: Option<OpenedBy> = Some(OpenedBy::Mcp);
 
     /// Who holds each of the items `ids` of `db`.
     fn holders(db: &Path, ids: &[i64]) -> Vec<Option<String>> {
@@ -2737,27 +2752,103 @@ mod tests {
                 );
                 state.store.claim(second, &holder).unwrap();
             }
-            assert_eq!(seen(&db, id), (true, Some(OpenedBy::Mcp)), "by {by}");
+            assert_eq!(seen(&db, id), (true, MCP, None), "by {by}");
             assert_eq!(
                 holders(&db, &[first, second]),
                 [None, Some(holder.clone())],
                 "by {by}"
             );
             b.end_own_session();
-            assert_eq!(seen(&db, id), (false, Some(OpenedBy::Mcp)), "by {by}");
+            assert_eq!(seen(&db, id), (false, MCP, MCP), "by {by}");
             assert_eq!(holders(&db, &[first, second]), [None, None], "by {by}");
 
             let late = server(&db);
             let mut state = late.state.lock().unwrap();
             assert_eq!(state.enter(Way::Env("ses_a"), Harness::OpenCode), Ok(None));
             assert!(state.own.is_empty());
-            assert_eq!(seen(&db, id), (false, Some(OpenedBy::Mcp)), "by {by}");
+            assert_eq!(seen(&db, id), (false, MCP, MCP), "by {by}");
             assert_eq!(state.enter(Way::Found(id), Harness::OpenCode), Ok(Some(id)));
             assert!(
                 matches!(state.own.get(&id), Some(Own::Shared(_))),
                 "by {by}"
             );
-            assert_eq!(seen(&db, id), (true, Some(OpenedBy::Mcp)), "by {by}");
+            assert_eq!(seen(&db, id), (true, MCP, None), "by {by}");
+        }
+    }
+
+    /// #644 (review of 650dd97): server B comes to session `ses_a`, which
+    /// server A opened under the id of a call's `_meta`, by the environment
+    /// (`NOMD_SESSION_ID`), by the `_meta` of its call and by the record of
+    /// the PreToolUse hook (or the guess); between B's read finding it open
+    /// and B's read under the owners' lock, the session ends otherwise than
+    /// by its last server (the test's hook, there): by the harness's
+    /// SessionEnd hook, as the hook ends it (without the owners' lock, its
+    /// opener still a server's), or by `verify --fix`. A's claim goes with
+    /// the end. The end stands, kept as the hook's or as no server's: by the
+    /// environment, B goes to the guess; by the record, it works in the
+    /// session as it is, ended, and owns nothing; neither takes a claim for
+    /// it. By the `_meta`, B reopens it, its owner, whoever ended it (the
+    /// rule since 0b253b4: the call says its conversation goes on, as the
+    /// SessionStart of a resume), and its claim goes into the open session.
+    /// With 650dd97, B took the hook's end of a session a server had opened
+    /// for its last server's, and reopened it, its owner, by the environment
+    /// and by the record: a session its harness had ended on purpose.
+    #[test]
+    fn a_server_does_not_reopen_a_session_ended_otherwise_as_it_comes_in() {
+        for end in ["hook", "verify"] {
+            for by in ["env", "meta", "record"] {
+                let dir = tempfile::tempdir().unwrap();
+                let db = dir.path().join("state.db");
+                let mut a = Store::open(&db, Actor::default()).unwrap();
+                let first = a.create_item(NewItem::new(Kind::Task, "A's")).unwrap();
+                let second = a.create_item(NewItem::new(Kind::Task, "B's")).unwrap();
+                let id = a
+                    .open_session(Some("ses_a"), Harness::OpenCode.mcp_opener())
+                    .unwrap();
+                let holder = nomd_core::session_holder(id);
+                a.claim(first, &holder).unwrap();
+                on("seen", move || {
+                    if end == "hook" {
+                        // As the SessionEnd hook does (`hook.rs`).
+                        assert_eq!(a.attach_session("ses_a").unwrap(), Some(id));
+                        a.set_turn_open(false).unwrap();
+                        a.end_session_by_hook(None).unwrap();
+                    } else {
+                        // As `verify --fix` does a quiet one.
+                        a.close_session(id, None).unwrap();
+                    }
+                });
+                let way = match by {
+                    "env" => Way::Env("ses_a"),
+                    "meta" => Way::Meta("ses_a"),
+                    _ => Way::Found(id),
+                };
+                let ended_by = (end == "hook").then_some(OpenedBy::Hook);
+                let case = format!("ended by {end}, by {by}");
+                let b = server(&db);
+                let mut state = b.state.lock().unwrap();
+                let entered = state.enter(way, Harness::OpenCode);
+                assert!(MEANWHILE.with(|m| m.borrow().is_empty()), "{case}");
+                assert_eq!(holders(&db, &[first]), [None], "{case}");
+                let claimed = state.store.claim(second, &holder);
+                if by == "meta" {
+                    assert_eq!(entered, Ok(Some(id)), "{case}");
+                    assert!(matches!(state.own.get(&id), Some(Own::Shared(_))), "{case}");
+                    assert_eq!(seen(&db, id), (true, MCP, None), "{case}");
+                    claimed.unwrap();
+                    drop(state);
+                    b.end_own_session();
+                    assert_eq!(seen(&db, id), (false, MCP, MCP), "{case}");
+                    assert_eq!(holders(&db, &[second]), [None], "{case}");
+                    continue;
+                }
+                let into = if by == "env" { None } else { Some(id) };
+                assert_eq!(entered, Ok(into), "{case}");
+                assert!(state.own.is_empty(), "{case}");
+                assert_eq!(seen(&db, id), (false, MCP, ended_by), "{case}");
+                assert!(claimed.is_err(), "{case}");
+                assert_eq!(holders(&db, &[second]), [None], "{case}");
+            }
         }
     }
 
@@ -2804,7 +2895,7 @@ mod tests {
             s.see_session(SessionKey::External("ses_new")).unwrap(),
             None
         );
-        assert_eq!(seen(&db, old), (false, Some(OpenedBy::Mcp)));
+        assert_eq!(seen(&db, old), (false, MCP, None));
         assert!(state.own.is_empty());
 
         for id in [old, new] {
@@ -2812,7 +2903,7 @@ mod tests {
         }
         for (ext, id) in [("ses_new", new), ("ses_old", old)] {
             assert_eq!(state.enter(Way::Meta(ext), Harness::OpenCode), Ok(Some(id)));
-            assert_eq!(seen(&db, id), (true, Some(OpenedBy::Mcp)), "{ext}");
+            assert_eq!(seen(&db, id), (true, MCP, None), "{ext}");
             assert!(matches!(state.own.get(&id), Some(Own::Shared(_))), "{ext}");
         }
     }
