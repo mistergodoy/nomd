@@ -295,7 +295,9 @@ pub struct Item {
     /// Blocked by the owner's choice to wait (#664): the mark the answer
     /// that picked an alternative deferring it ([`Choice::wait`], #595)
     /// writes with the wait, and any other change of its status or reason
-    /// takes off. See [`Item::waits_for_owner_release`].
+    /// takes off. A branch discard puts it back only with the wait it
+    /// marked, never onto one changed elsewhere in the meantime. See
+    /// [`Item::waits_for_owner_release`].
     pub owner_wait: bool,
     /// Active branches (not the base, not yet merged or discarded) that
     /// wrote to the item: what it shows from them may still be reverted

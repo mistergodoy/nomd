@@ -754,51 +754,94 @@ fn a_session_with_an_id_before_0030_was_opened_by_claude_codes_hooks() {
 }
 
 /// #664: 0033 marks what the owner told to wait before the mark existed,
-/// when the reason was the mark: blocked with the reason their answer
-/// wrote, after an answer to a question (`awaiting_owner -> blocked`, not
-/// undone). Not one blocked by hand with a reason that reads the same, nor
-/// one whose answer a branch discard undid. The marked one is released.
+/// when the reason was the mark and the wait the item has is the one their
+/// answer left: its last change of status an answer to a question
+/// (`awaiting_owner -> blocked`, not undone), and its reason the one that
+/// answer wrote. Not one blocked by hand with a reason that reads the same,
+/// nor one whose answer a branch discard undid, nor (review of ace351b) one
+/// whose reason changed since to a wait from outside that starts with the
+/// same words, nor one blocked again by hand with the owner's words after
+/// it moved on. One a branch discard put back as the answer left it is.
+/// The marked ones are released.
 #[test]
 fn what_the_owner_told_to_wait_before_0033_waits_for_their_go_ahead() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("state.db");
     let conn = old_database(&path, 32);
     let why = "the owner chose to wait (2026-12-14): wait: until you release it";
+    let outside = "the owner chose to wait (2026-12-14): supplier approval";
     conn.execute(
         "INSERT INTO items(id, kind, title, search_title, status, blocked_reason)
          VALUES (2, 'task', 'told', 'told', 'blocked', ?1),
                 (3, 'task', 'by hand', 'by hand', 'blocked', ?1),
                 (4, 'task', 'undone', 'undone', 'blocked', ?1),
-                (5, 'task', 'outside', 'outside', 'blocked', 'the lawyer')",
-        [why],
+                (5, 'task', 'outside', 'outside', 'blocked', 'the lawyer'),
+                (6, 'task', 'reason changed', 'reason changed', 'blocked', ?2),
+                (7, 'task', 'put back', 'put back', 'blocked', ?1),
+                (8, 'task', 'again by hand', 'again by hand', 'blocked', ?1)",
+        [why, outside],
     )
     .unwrap();
-    conn.execute_batch(
-        "INSERT INTO events(target_type, target_id, action, field, old_value, new_value)
-         VALUES ('item', '2', 'update', 'status', 'awaiting_owner', 'blocked'),
-                ('item', '3', 'update', 'status', 'in_progress', 'blocked'),
-                ('item', '5', 'update', 'status', 'awaiting_owner', 'blocked');
-         INSERT INTO events(target_type, target_id, action, field, old_value, new_value,
-                            reverted_at)
-         VALUES ('item', '4', 'update', 'status', 'awaiting_owner', 'blocked',
-                 '2026-12-15T00:00:00Z');",
+    // As an answer writes them: the status, then the reason.
+    conn.execute(
+        "INSERT INTO events(target_type, target_id, action, field, old_value, new_value,
+                            branch, reverted_at)
+         VALUES ('item', '2', 'update', 'status', 'awaiting_owner', 'blocked', 'main', NULL),
+                ('item', '2', 'update', 'blocked_reason', 'Now?', ?1, 'main', NULL),
+                ('item', '3', 'update', 'status', 'in_progress', 'blocked', 'main', NULL),
+                ('item', '3', 'update', 'blocked_reason', NULL, ?1, 'main', NULL),
+                ('item', '4', 'update', 'status', 'awaiting_owner', 'blocked', 'main',
+                 '2026-12-15T00:00:00Z'),
+                ('item', '4', 'update', 'blocked_reason', 'Now?', ?1, 'main',
+                 '2026-12-15T00:00:00Z'),
+                ('item', '5', 'update', 'status', 'awaiting_owner', 'blocked', 'main', NULL),
+                ('item', '5', 'update', 'blocked_reason', 'Now?', 'the lawyer', 'main', NULL),
+                ('item', '6', 'update', 'status', 'awaiting_owner', 'blocked', 'main', NULL),
+                ('item', '6', 'update', 'blocked_reason', 'Now?', ?1, 'main', NULL),
+                ('item', '6', 'update', 'blocked_reason', ?1, ?2, 'main', NULL),
+                ('item', '7', 'update', 'status', 'awaiting_owner', 'blocked', 'main', NULL),
+                ('item', '7', 'update', 'blocked_reason', 'Now?', ?1, 'main', NULL),
+                ('item', '7', 'update', 'status', 'blocked', 'open', 'feat',
+                 '2026-12-15T00:00:00Z'),
+                ('item', '7', 'update', 'blocked_reason', ?1, NULL, 'feat',
+                 '2026-12-15T00:00:00Z'),
+                ('item', '7', 'update', 'status', 'open', 'blocked', 'discard:feat', NULL),
+                ('item', '7', 'update', 'blocked_reason', NULL, ?1, 'discard:feat', NULL),
+                ('item', '8', 'update', 'status', 'awaiting_owner', 'blocked', 'main', NULL),
+                ('item', '8', 'update', 'blocked_reason', 'Now?', ?1, 'main', NULL),
+                ('item', '8', 'update', 'status', 'blocked', 'open', 'main', NULL),
+                ('item', '8', 'update', 'blocked_reason', ?1, NULL, 'main', NULL),
+                ('item', '8', 'update', 'status', 'open', 'blocked', 'main', NULL),
+                ('item', '8', 'update', 'blocked_reason', NULL, ?1, 'main', NULL)",
+        [why, outside],
     )
     .unwrap();
     drop(conn);
 
     let mut s = Store::open(&path, Actor::default()).unwrap();
     assert_eq!(version(&path), db::schema_version());
-    let told: Vec<i64> = s.owner_waits().unwrap().iter().map(|i| i.id).collect();
-    assert_eq!(told, [2]);
-    let marked: Vec<i64> = (1..=5)
+    let mut told: Vec<i64> = s.owner_waits().unwrap().iter().map(|i| i.id).collect();
+    told.sort_unstable();
+    assert_eq!(told, [2, 7]);
+    let marked: Vec<i64> = (1..=8)
         .filter(|&id| s.get_item(id).unwrap().owner_wait)
         .collect();
-    assert_eq!(marked, [2]);
-    let r = s
-        .answer_owner(2, &nomd_core::OwnerAnswer::Release(None), "cli", false)
-        .unwrap();
-    assert_eq!(r.status, Status::Open);
-    assert!(!s.get_item(2).unwrap().owner_wait);
+    assert_eq!(marked, [2, 7]);
+    for id in [2, 7] {
+        let r = s
+            .answer_owner(id, &nomd_core::OwnerAnswer::Release(None), "cli", false)
+            .unwrap();
+        assert_eq!(r.status, Status::Open);
+        assert!(!s.get_item(id).unwrap().owner_wait);
+    }
+    let e = s
+        .answer_owner(6, &nomd_core::OwnerAnswer::Release(None), "cli", false)
+        .unwrap_err();
+    assert!(
+        e.to_string()
+            .contains("only an item the owner told to wait"),
+        "{e}"
+    );
     // The schema holds the mark to the wait.
     let e = s
         .connection()

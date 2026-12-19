@@ -236,6 +236,75 @@ fn the_owners_wait_goes_back_with_its_mark() {
     assert_eq!(s.get_item(b).unwrap().status, Status::Open);
 }
 
+/// Review of ace351b (#664): the mark goes back only with the wait it
+/// marked. The owner released the item on a branch, and main blocked it
+/// on a supplier since: discarding the branch keeps main's wait, as a
+/// conflict, and the mark off with it. Put back alone, it would let the
+/// owner release the supplier's wait. Nor when main only changed the
+/// reason, with the status as the branch left it.
+#[test]
+fn the_owners_mark_does_not_go_back_onto_a_wait_from_outside() {
+    use nomd_core::{Choice, OwnerAnswer};
+    let mut s = store();
+    let wait = [
+        Choice::new("publish", None),
+        Choice::new("wait", None).waiting(),
+    ];
+    let a = task(&mut s, Kind::Task, "Publish");
+    let b = task(&mut s, Kind::Task, "Announce");
+    for id in [a, b] {
+        s.ask_owner(id, "Now?", &wait).unwrap();
+        s.answer_owner(id, &OwnerAnswer::Choice(1, None), "web", false)
+            .unwrap();
+    }
+
+    on(&mut s, "feat");
+    s.answer_owner(a, &OwnerAnswer::Release(None), "web", false)
+        .unwrap();
+    // b waits on something else now: the branch's change of the reason
+    // takes the mark off.
+    s.set_status(b, Status::Blocked, Some("the lawyer"))
+        .unwrap();
+    assert!(!s.get_item(b).unwrap().owner_wait);
+
+    on(&mut s, "main");
+    s.set_status(a, Status::Blocked, Some("supplier approval"))
+        .unwrap();
+    s.set_status(b, Status::Blocked, Some("supplier approval"))
+        .unwrap();
+    let plan = s.discard_plan("feat").unwrap();
+    assert!(
+        plan.restore.iter().all(|c| c.field != "owner_wait"),
+        "{:?}",
+        plan.restore
+    );
+    let done = s.discard_branch("feat").unwrap();
+    for id in [a, b] {
+        assert!(
+            done.conflicts
+                .iter()
+                .any(|c| c.starts_with(&format!("#{id} owner_wait:"))),
+            "#{id}: {:?}",
+            done.conflicts
+        );
+        let i = s.get_item(id).unwrap();
+        assert_eq!(
+            (i.status, i.blocked_reason.as_deref(), i.owner_wait),
+            (Status::Blocked, Some("supplier approval"), false),
+            "#{id}"
+        );
+        let e = s
+            .answer_owner(id, &OwnerAnswer::Release(None), "web", false)
+            .unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("only an item the owner told to wait"),
+            "#{id}: {e}"
+        );
+    }
+    assert!(s.owner_waits().unwrap().is_empty());
+}
+
 /// #344: the history holds values masked (#176). A body from before #169
 /// with a password in it is in the branch's first event only masked: put
 /// back, the item would hold a text it never had, with no word of it. A

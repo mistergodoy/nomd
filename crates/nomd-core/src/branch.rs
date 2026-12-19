@@ -656,6 +656,10 @@ fn plan(conn: &Connection, branch: &str) -> Result<DiscardPlan> {
         }
         let mut changes: Vec<FieldChange> = Vec::new();
         let mut reverts: Vec<i64> = Vec::new();
+        // The fields kept as changed elsewhere, and the events of the mark
+        // of the owner's wait put back (#664), checked once all are read.
+        let mut held: Vec<&str> = Vec::new();
+        let mut marked: Option<(i64, Vec<i64>)> = None;
         for (field, fevs) in fields {
             if !is_workflow(field) && !is_work(&item) {
                 continue; // knowledge: kept
@@ -680,6 +684,7 @@ fn plan(conn: &Connection, branch: &str) -> Result<DiscardPlan> {
                     "#{id} {field}: changed elsewhere after {branch} (now {}); kept",
                     masked.as_deref().unwrap_or("-")
                 ));
+                held.push(field);
                 continue;
             }
             if first.old == current {
@@ -700,7 +705,11 @@ fn plan(conn: &Connection, branch: &str) -> Result<DiscardPlan> {
                      secret masked, not as it was; kept (to put it back by hand: show \
                      --full-history)"
                 ));
+                held.push(field);
                 continue;
+            }
+            if field == "owner_wait" && first.old.as_deref() == Some("1") {
+                marked = Some((first.id, ids.clone()));
             }
             changes.push(FieldChange {
                 item: id,
@@ -709,6 +718,28 @@ fn plan(conn: &Connection, branch: &str) -> Result<DiscardPlan> {
                 to: first.old.clone(),
             });
             reverts.extend(ids);
+        }
+        // The mark of the owner's wait goes back only with the wait it
+        // marked (#664): the status and its reason as the branch found
+        // them. One changed elsewhere since the branch took the mark off
+        // (main blocked the item on a supplier after the branch's release)
+        // keeps it off: put back alone, it would let the owner release a
+        // wait from outside.
+        if let Some((since, ids)) = marked {
+            let sid = id.to_string();
+            let changed = held
+                .iter()
+                .any(|f| matches!(*f, "status" | "blocked_reason"))
+                || touched_elsewhere(conn, branch, "item", &sid, Some("status"), since)?
+                || touched_elsewhere(conn, branch, "item", &sid, Some("blocked_reason"), since)?;
+            if changed {
+                changes.retain(|c| c.field != "owner_wait");
+                reverts.retain(|e| !ids.contains(e));
+                p.conflicts.push(format!(
+                    "#{id} owner_wait: the wait it marked was changed elsewhere after \
+                     {branch}; kept off (the mark goes back only with the owner's wait)"
+                ));
+            }
         }
         if changes.is_empty() {
             continue;
