@@ -369,11 +369,14 @@ no `.codex/` da worktree:
 
 Os dois são mesclados com o que já existe: outros hooks e servidores, as
 configurações e os comentários do TOML ficam, e rodar de novo não muda nada.
-Um hook do nomd que já está lá é lido pelo que o Codex o roda: sob um
-matcher seu que cobre o do nomd (`*`, `Bash|mcp__nomd__.*`) ele fica como
-está, com as opções dele, e só se acrescenta o que nenhum hook do nomd cobre
-(um SessionStart só de `startup` ganha um grupo de
-`resume|clear|compact|fork`). O servidor do nomd, que já roda `nomd mcp
+Um hook do nomd que já está lá é lido pelo que o Codex o roda (no Windows,
+o `commandWindows` dele, quando há): sob um matcher seu que cobre o do nomd
+(`*`, `Bash|mcp__nomd__.*`) ele fica como está, com as opções dele, e só se
+acrescenta o que nenhum hook do nomd cobre (um SessionStart só de `startup`
+ganha um grupo de `resume|clear|compact|fork`; um SubagentStart só de
+`worker`, um de todos os outros tipos de agente), em grupos no fim: nenhum
+grupo ou hook que já está lá sai, muda de lugar ou é alterado, porque o
+Codex guarda a confiança de cada hook pelo lugar dele. O servidor do nomd, que já roda `nomd mcp
 --harness codex`, ganha as variáveis que faltam no `env_vars`, mantidas as
 suas. O `.codex/` entra no `.git/info/exclude` do
 repositório, a menos que o git já o deixe de fora (o git é consultado, então

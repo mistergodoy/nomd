@@ -707,6 +707,7 @@ dependencies = [
  "chrono",
  "clap",
  "futures",
+ "globset",
  "nomd-core",
  "nomd-win",
  "regex",

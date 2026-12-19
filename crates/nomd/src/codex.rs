@@ -36,11 +36,14 @@
 //! setting is kept, with the TOML's comments and order (`toml_edit`), and
 //! what is already there is not added again, so a second run changes
 //! nothing. nomd's hooks already there are read by what Codex runs them
-//! for, their matchers read as Codex reads them ([`install_hooks`]): one
-//! that runs where nomd needs it is kept as it is, under any matcher
-//! (`Bash|mcp__nomd__.*`, `*`, none) and with its options, and only what
-//! none runs for is added (a SessionStart of `startup` alone gets
-//! `resume|clear|compact|fork`). nomd's server, already running `nomd mcp
+//! for, their matchers read as Codex reads them, and their commands as it
+//! runs them on this system (`commandWindows` on Windows), in
+//! [`install_hooks`]: one that runs where nomd needs it is kept as it is,
+//! under any matcher (`Bash|mcp__nomd__.*`, `*`, none) and with its
+//! options, and only what none runs for is added (a SessionStart of
+//! `startup` alone gets `resume|clear|compact|fork`), in groups at the end
+//! of their event's: none already there is taken out, moved or changed, as
+//! Codex keys each hook's trust by its place. nomd's server, already running `nomd mcp
 //! --harness codex`, gets the variables of [`FORWARDED_ENV`] its `env_vars`
 //! lacks, the user's kept ([`add_server`]). Each file is read and tried
 //! before anything is made ([`Setup::read`]): one nomd cannot merge into
@@ -229,13 +232,33 @@ pub fn command(event: Event) -> String {
     format!("{PROGRAM} {}", Harness::Codex.hook_args(event).join(" "))
 }
 
-/// Whether the hook handler `handler` runs nomd's Codex hook for `event`:
-/// its command, the words of [`command`] with any spacing.
+/// Whether the hook handler `handler` runs nomd's Codex hook for `event`
+/// here: the command Codex runs for it on this system ([`command_on`]) is
+/// the words of [`command`], with any spacing.
 fn runs(handler: &serde_json::Value, event: Event) -> bool {
-    handler["command"].as_str().is_some_and(|c| {
+    command_on(handler, cfg!(windows)).is_some_and(|c| {
         c.split_whitespace()
             .eq(std::iter::once(PROGRAM).chain(Harness::Codex.hook_args(event)))
     })
+}
+
+/// The command Codex runs for the hook handler `handler`, on Windows
+/// (`windows`) or elsewhere: on Windows its `commandWindows` (or
+/// `command_windows`, the other name Codex reads it by) when it has one, in
+/// place of its `command` (`append_matcher_groups`,
+/// `hooks/src/engine/discovery.rs` of rust-v0.178.0). Review of 8739e19: a
+/// `command` of nomd's under a `commandWindows` of something else does not
+/// run nomd on Windows, and a `commandWindows` of nomd's under a `command`
+/// of a Unix script does.
+fn command_on(handler: &serde_json::Value, windows: bool) -> Option<&str> {
+    let own = windows
+        .then(|| {
+            ["commandWindows", "command_windows"]
+                .into_iter()
+                .find_map(|k| handler.get(k).filter(|c| !c.is_null()))
+        })
+        .flatten();
+    own.unwrap_or(&handler["command"]).as_str()
 }
 
 /// Whether the group `group` (of `hooks.<Event>`) has a handler that runs
@@ -472,14 +495,14 @@ fn handler(event: Event) -> serde_json::Value {
 }
 
 /// What [`install_hooks`] changed.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Installed {
     /// Groups added: one for each event, and each PreToolUse need, that
     /// no hook of nomd's ran for; one for what of it they left out.
     pub added: usize,
-    /// Events whose nomd hook ran for some subagents only, made to run for
-    /// every one.
-    pub corrected: usize,
+    /// Events whose nomd hook runs for some subagents only, under a
+    /// regular expression of the user's, left as they are ([`others`]).
+    pub partial: Vec<&'static str>,
 }
 
 /// nomd's hooks for Codex merged into the JSON object `file` (a
@@ -495,10 +518,19 @@ pub struct Installed {
 /// (`timeout` and the rest). Only what none covers is added: a group of
 /// nomd's matcher where none runs for any of it, and one of the names left
 /// out where some do (a SessionStart of `startup` alone gets
-/// `resume|clear|compact|fork`): never a second hook where one runs, since
-/// Codex would run both. A SubagentStart or SubagentStop of nomd's under a
-/// matcher of a few agent types cannot be completed so (no matcher matches
-/// all but some names): it is made to run for every one ([`widen`]).
+/// `resume|clear|compact|fork`; a SubagentStart of `worker` alone, one of
+/// every type but `worker`, [`others`]): never a second hook where one
+/// runs, since Codex would run both.
+///
+/// Groups are only added, at the end of their event's: none already there
+/// is removed, moved or changed, nor any handler in one (review of
+/// 8739e19). Codex keys a hook's trust and its being turned off by its
+/// place, the event and the indexes of its group and of the handler in it
+/// (`hook_key`, `hooks/src/engine/discovery.rs` of rust-v0.178.0), and
+/// trusts it by a hash of its matcher and its handler: a group taken out
+/// would move each one after it, and a matcher changed would change the
+/// hash of every hook of its group, each then asking to be reviewed again
+/// (`/hooks`), and a hook turned off would hand that on to another.
 pub fn install_hooks(file: &mut serde_json::Value, shell: bool) -> Result<Installed> {
     let Some(root) = file.as_object_mut() else {
         bail!("it is not a JSON object");
@@ -520,9 +552,13 @@ pub fn install_hooks(file: &mut serde_json::Value, shell: bool) -> Result<Instal
                 Left::Nothing => continue,
                 Left::All => need.matcher.map(str::to_owned),
                 Left::Some(_) if matches!(need.inputs, Inputs::Every) => {
-                    widen(groups, event);
-                    done.corrected += 1;
-                    continue;
+                    match others(groups, event) {
+                        Some(matcher) => matcher,
+                        None => {
+                            done.partial.push(event.name());
+                            continue;
+                        }
+                    }
                 }
                 Left::Some(names) => Some(names_matcher(&names)),
             };
@@ -538,56 +574,77 @@ pub fn install_hooks(file: &mut serde_json::Value, shell: bool) -> Result<Instal
     Ok(done)
 }
 
-/// nomd's hook of `event` in `groups`, which runs for some subagents only,
-/// made to run for every one, as it is: the first group with it loses its
-/// matcher, if it has only nomd's hooks; otherwise nomd's hook leaves it,
-/// with its options, for a group of its own with no matcher, the group's
-/// own hooks staying where they were. nomd's hook of `event` in any other
-/// group goes, since Codex would run it a second time for the subagents
-/// that group's matcher matches, and a group it leaves with no hooks goes
-/// with it.
-fn widen(groups: &mut Vec<serde_json::Value>, event: Event) {
-    let Some(first) = groups.iter().position(|g| has_nomds(g, event)) else {
-        return;
-    };
-    let Some(handlers) = groups[first]
-        .get_mut("hooks")
-        .and_then(serde_json::Value::as_array_mut)
-    else {
-        return;
-    };
-    let kept = if handlers.iter().all(|h| runs(h, event)) {
-        if let Some(group) = groups[first].as_object_mut() {
-            group.remove("matcher");
-        }
-        first
-    } else {
-        let Some(at) = handlers.iter().position(|h| runs(h, event)) else {
-            return;
-        };
-        let nomds = handlers.remove(at);
-        groups.push(json!({ "hooks": [nomds] }));
-        groups.len() - 1
-    };
-    let mut emptied = Vec::new();
-    for (i, group) in groups.iter_mut().enumerate() {
-        if i == kept {
-            continue;
-        }
-        let Some(handlers) = group
-            .get_mut("hooks")
-            .and_then(serde_json::Value::as_array_mut)
-        else {
-            continue;
-        };
-        let before = handlers.len();
-        handlers.retain(|h| !runs(h, event));
-        if handlers.is_empty() && before > 0 {
-            emptied.push(i);
+/// The matcher of a group for the subagents nomd's hook of `event` in
+/// `groups` does not run for, the ones of its groups being lists of names
+/// (`worker`, `default|explorer`): every type but those ([`all_but`]); no
+/// matcher if none is loaded (a matcher Codex does not read is not, nor its
+/// group). Added at the end, it runs nomd's hook once for each subagent,
+/// the groups there each with its own options for its types (review of
+/// 8739e19: the earlier fix gave every subagent the options of one group
+/// and took out the others). None when one is a regular expression that
+/// does not match every type (`work.*`, `code-reviewer`): what it matches
+/// cannot be listed, so a group for the others would run nomd's hook a
+/// second time for some, and its group is left as it is, which `init`
+/// says. A matcher that matches every type ([`EVERY_AGENT`]) never comes
+/// here.
+fn others(groups: &[serde_json::Value], event: Event) -> Option<Option<String>> {
+    let mut names: Vec<String> = Vec::new();
+    for group in groups.iter().filter(|g| has_nomds(g, event)) {
+        match Matcher::of(group) {
+            Matcher::Names(list) => names.extend(list.split('|').map(str::to_owned)),
+            Matcher::Invalid => {}
+            Matcher::All | Matcher::Pattern(_) => return None,
         }
     }
-    for i in emptied.into_iter().rev() {
-        groups.remove(i);
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    Some((!names.is_empty()).then(|| all_but(&names)))
+}
+
+/// A matcher Codex reads as every name but `names`: a regular expression
+/// matched from the start of the name to its end (`^...$`). The `regex`
+/// crate, Codex's, has no lookaround to say "not these", so it spells out,
+/// one character after another, where a name leaves each of `names`: at a
+/// character none of them has there, ending sooner, or going on after one
+/// ends. `(?s:.)` takes any character, a line break too.
+fn all_but(names: &[&str]) -> String {
+    let mut names: Vec<Vec<char>> = names.iter().map(|n| n.chars().collect()).collect();
+    names.sort();
+    names.dedup();
+    let names: Vec<&[char]> = names.iter().map(Vec::as_slice).collect();
+    format!("^{}$", rest_but(&names, 0))
+}
+
+/// What may follow, from the character `at` on, a beginning that each of
+/// `names` (sorted) has until `at`, for the whole not to be one of them.
+fn rest_but(names: &[&[char]], at: usize) -> String {
+    let next: Vec<char> = {
+        let mut next: Vec<char> = names.iter().filter_map(|n| n.get(at).copied()).collect();
+        next.dedup();
+        next
+    };
+    let one = |c: &char| regex::escape(c.encode_utf8(&mut [0; 4]));
+    let mut ways: Vec<String> = next
+        .iter()
+        .map(|c| {
+            let on: Vec<&[char]> = names
+                .iter()
+                .copied()
+                .filter(|n| n.get(at) == Some(c))
+                .collect();
+            format!("{}{}", one(c), rest_but(&on, at + 1))
+        })
+        .collect();
+    ways.push(if next.is_empty() {
+        "(?s:.)+".to_owned()
+    } else {
+        format!("[^{}](?s:.)*", next.iter().map(one).collect::<String>())
+    });
+    // Ending here is a name other than these when none of them ends here.
+    let may_end = names.iter().all(|n| n.len() > at);
+    if ways.len() == 1 && !may_end {
+        ways.remove(0)
+    } else {
+        format!("(?:{}){}", ways.join("|"), if may_end { "?" } else { "" })
     }
 }
 
@@ -796,7 +853,7 @@ impl Setup {
         let hooks_path = dir.join(HOOKS_FILE);
         let done = install_hooks(&mut hooks, shell)
             .with_context(|| format!("updating {}", hooks_path.display()))?;
-        if done.added + done.corrected > 0 || bom {
+        if done.added > 0 || bom {
             std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
             let mut text = serde_json::to_string_pretty(&hooks)?;
             text.push('\n');
@@ -805,17 +862,18 @@ impl Setup {
         }
         if done.added > 0 {
             outln!("Codex hooks installed: {}", hooks_path.display());
+        } else {
+            outln!("Codex hooks already installed: {}", hooks_path.display());
         }
-        if done.corrected > 0 {
+        for event in &done.partial {
             outln!(
-                "Codex hooks corrected: {} of nomd's ran for some subagents only, under a matcher \
-                 of their types, and now run, as they were, for every one: {}",
-                done.corrected,
+                "note: nomd's {event} hook in {} runs only for the subagents its matcher, a \
+                 regular expression, matches; nomd cannot add a group for the others without \
+                 running it twice for some, and left it as it is. For nomd in every subagent, \
+                 give that group a matcher of names (worker|explorer), which nomd completes, or \
+                 none",
                 hooks_path.display()
             );
-        }
-        if done.added + done.corrected == 0 {
-            outln!("Codex hooks already installed: {}", hooks_path.display());
         }
 
         let config_path = dir.join(CONFIG_FILE);
@@ -963,20 +1021,46 @@ pub fn exclude(root: &Path) -> Result<Excluded> {
 }
 
 /// Whether the exclude file's text `text` has the line [`exclude`] writes
-/// with no line after it that takes something back in (`!`): a line there
-/// after it of another pattern could only leave `.codex/` out as well, so
-/// the file's last word on `.codex/` is that line, and the same line at the
-/// end would change nothing. git ignores the spaces that end a line.
+/// with no line after it that may take `.codex/` back in ([`takes_back`]):
+/// a line there after it of another pattern could only leave `.codex/` out
+/// as well, and a `!` of something else (`!keep.log`, review of 8739e19)
+/// leaves it as it is, so the file's last word on `.codex/` is that line,
+/// and the same line at the end would change nothing. git ignores the
+/// spaces that end a line.
 fn excludes(text: &str) -> bool {
     let mut excludes = false;
     for line in text.lines() {
         if line.trim_end_matches(' ') == EXCLUDED {
             excludes = true;
-        } else if line.starts_with('!') {
+        } else if takes_back(line) {
             excludes = false;
         }
     }
     excludes
+}
+
+/// Whether the line `line` of an exclude file is a negation (`!`) whose
+/// pattern may match the worktree root's `.codex` folder, as git matches a
+/// pattern of `info/exclude` (gitignore(5)): a `/` at its end (folders
+/// only) or at its start (from the root) changes nothing for it, `*` and
+/// `?` take no `/`, `**/` takes any folders or none, and a pattern of a
+/// path under `.codex/` (`!.codex/hooks.json`) cannot take back what is in
+/// a folder left out. Without a case (`core.ignoreCase`, the default on
+/// Windows), and one that is no pattern nomd can read may: then the line
+/// goes in again, at worst one more.
+fn takes_back(line: &str) -> bool {
+    let Some(pattern) = line.strip_prefix('!') else {
+        return false;
+    };
+    let pattern = pattern.trim_end_matches(' ');
+    let pattern = pattern.strip_suffix('/').unwrap_or(pattern);
+    let pattern = pattern.strip_prefix('/').unwrap_or(pattern);
+    globset::GlobBuilder::new(pattern)
+        .literal_separator(true)
+        .backslash_escape(true)
+        .case_insensitive(true)
+        .build()
+        .map_or(true, |g| g.compile_matcher().is_match(".codex"))
 }
 
 /// Codex's home: `$CODEX_HOME`, or `~/.codex`.
@@ -1026,7 +1110,7 @@ mod tests {
     fn added(n: usize) -> Installed {
         Installed {
             added: n,
-            corrected: 0,
+            partial: Vec::new(),
         }
     }
 
@@ -1238,60 +1322,174 @@ mod tests {
         assert!(Matcher::of(&json!({"matcher": null})).matches("Bash"));
     }
 
-    /// Review of 5ccdc59 (#649): a SubagentStart or SubagentStop of nomd's
-    /// under a matcher of a few agent types (Codex's own, all three, leave
-    /// out the user's), which no group can complete (no matcher matches all
-    /// names but some), runs for every one, as it
-    /// is, with its options: its own group loses its matcher; from a group
-    /// with the user's hooks it moves to one of its own, theirs staying.
-    /// nomd's hook in another such group goes, the group with it when it
-    /// had nothing else; a group with nothing to begin with stays.
+    /// Review of 8739e19 (#649): a SubagentStart or SubagentStop of nomd's
+    /// under matchers of a few agent types, in groups of its own or with
+    /// the user's hooks, each with options of its own: every group stays
+    /// where it is, as it is (Codex keys a hook's trust by the indexes of
+    /// its group and handler), and one group is added at the end, for every
+    /// type but those ([`all_but`]), with nomd's options: each subagent runs
+    /// nomd's hook once, the types of the user's groups with theirs. A
+    /// matcher Codex does not load covers nothing. Under a regular
+    /// expression of the user's that does not match every type, nothing is
+    /// added and the event is said. Then a run changes nothing.
     #[test]
-    fn a_subagent_hook_of_a_few_types_runs_for_every_one() {
-        let mut file = json!({"hooks": {
-            "SubagentStart": [
-                {"matcher": "worker", "hooks": [{"type": "command", "command": "theirs"}, mine("subagent-start")]},
-            ],
-            "SubagentStop": [
-                {"matcher": "default|explorer|worker", "hooks": [mine("subagent-stop")]},
-                {"matcher": "explorer", "hooks": [{"type": "command", "command": "nomd hook --harness codex subagent-stop"}]},
-                {"matcher": "explorer", "hooks": []},
-            ],
-        }});
+    fn a_subagent_hook_of_a_few_types_gets_a_group_for_the_others() {
+        let theirs = json!({"type": "command", "command": "theirs"});
+        let mut nomds_30 = mine("subagent-start");
+        nomds_30["timeout"] = json!(30);
+        let start = json!([
+            {"matcher": "worker", "hooks": [mine("subagent-start")]},
+            {"matcher": "explorer", "hooks": [theirs.clone(), nomds_30]},
+            {"matcher": "default", "hooks": [theirs.clone()]},
+            {"matcher": "(bad", "hooks": [mine("subagent-start")]},
+        ]);
+        let stop = json!([
+            {"matcher": "work.*", "hooks": [mine("subagent-stop")]},
+            {"matcher": "explorer", "hooks": [theirs]},
+        ]);
+        let mut file = json!({"hooks": {"SubagentStart": start, "SubagentStop": stop}});
         let done = install_hooks(&mut file, false).unwrap();
         assert_eq!(
             done,
             Installed {
-                added: 5,
-                corrected: 2
+                added: 6,
+                partial: vec!["SubagentStop"]
             },
             "{file:#}"
         );
+        let groups = file["hooks"]["SubagentStart"].as_array().unwrap();
+        assert_eq!(groups.len(), 5, "{groups:#?}");
+        assert_eq!(groups[..4], start.as_array().unwrap()[..]);
+        assert_eq!(groups[4]["hooks"], json!([handler(Event::SubagentStart)]));
+        let m = groups[4]["matcher"].as_str().unwrap();
+        assert_eq!(m, all_but(&["worker", "explorer"]));
+        let m = Matcher::of(&groups[4]);
+        for t in ["default", "my-agent 2.é", "workers", "explore", ""] {
+            assert!(m.matches(t), "{t}");
+        }
+        assert!(!m.matches("worker") && !m.matches("explorer"));
+        assert_eq!(file["hooks"]["SubagentStop"], stop);
+
+        let right = file.clone();
+        assert_eq!(
+            install_hooks(&mut file, true).unwrap(),
+            Installed {
+                added: 1,
+                partial: vec!["SubagentStop"]
+            }
+        );
         assert_eq!(
             file["hooks"]["SubagentStart"],
-            json!([
-                {"matcher": "worker", "hooks": [{"type": "command", "command": "theirs"}]},
-                {"hooks": [mine("subagent-start")]},
-            ])
+            right["hooks"]["SubagentStart"]
         );
+        assert_eq!(file["hooks"]["SubagentStop"], stop);
+
+        // Only under a matcher Codex does not load: a group for all.
+        let mut file = json!({"hooks": {"SubagentStop": [
+            {"matcher": "(bad", "hooks": [mine("subagent-stop")]},
+        ]}});
+        install_hooks(&mut file, false).unwrap();
+        let groups = file["hooks"]["SubagentStop"].as_array().unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[1], json!({"hooks": [handler(Event::SubagentStop)]}));
+    }
+
+    /// Review of 8739e19 (#649): the matcher of every name but some, as
+    /// Codex reads it (a regular expression, its `is_match`), matches each
+    /// name that is not one of them, the empty one, their beginnings, more
+    /// after them, line breaks and characters of any script included, and
+    /// none of them.
+    #[test]
+    fn the_matcher_of_all_but_some_names_matches_every_other() {
+        let sets: &[&[&str]] = &[
+            &["worker"],
+            &["worker", "explorer", "default"],
+            &["a", "ab", "abc", "b"],
+            &["a_b", "ab", "a_b"],
+            &["é-1", "x y"],
+        ];
+        for &names in sets {
+            let m = Matcher::of(&json!({ "matcher": all_but(names) }));
+            assert!(matches!(m, Matcher::Pattern(_)), "{names:?}");
+            let mut tried: Vec<String> = vec![
+                String::new(),
+                "\n".into(),
+                "default".into(),
+                "my-agent 2.é".into(),
+            ];
+            for n in names {
+                let chars: Vec<char> = n.chars().collect();
+                for i in 0..chars.len() {
+                    tried.push(chars[..i].iter().collect());
+                    tried.push(chars[i + 1..].iter().collect());
+                }
+                for more in ["x", "\n", "é", "_"] {
+                    tried.push(format!("{n}{more}"));
+                    tried.push(format!("{more}{n}"));
+                }
+            }
+            for t in &tried {
+                assert_eq!(
+                    m.matches(t),
+                    !names.contains(&t.as_str()),
+                    "{names:?} {t:?}"
+                );
+            }
+            for n in names {
+                assert!(!m.matches(n), "{names:?} {n}");
+            }
+        }
         assert_eq!(
-            file["hooks"]["SubagentStop"],
-            json!([
-                {"hooks": [mine("subagent-stop")]},
-                {"matcher": "explorer", "hooks": []},
-            ])
+            all_but(&["ab", "a"]),
+            "^(?:a(?:b(?s:.)+|[^b](?s:.)*)|[^a](?s:.)*)?$"
         );
-        let right = file.clone();
-        assert_eq!(install_hooks(&mut file, true).unwrap(), added(1));
-        assert_eq!(
-            file["hooks"]["SubagentStop"],
-            right["hooks"]["SubagentStop"]
-        );
+    }
+
+    /// Review of 8739e19 (#649): a handler's command is the one Codex runs
+    /// on this system: on Windows its `commandWindows` (or
+    /// `command_windows`) when it has one, elsewhere its `command`. So on
+    /// Windows a `commandWindows` of nomd's under a `command` of a Unix
+    /// script runs nomd's hook before `Bash`, and nothing is added for it
+    /// (Codex would run both); a `command` of nomd's under a
+    /// `commandWindows` of another does not, and nomd's goes in.
+    #[test]
+    fn the_command_is_the_one_codex_runs_here() {
+        let nomds = "nomd hook --harness codex pre-tool-use";
+        let both = |command: &str, windows: serde_json::Value| json!({"type": "command", "command": command, "commandWindows": windows});
+        let unix = both("./hook.sh", json!(nomds));
+        assert_eq!(command_on(&unix, true), Some(nomds));
+        assert_eq!(command_on(&unix, false), Some("./hook.sh"));
+        let other = both(nomds, json!("other.cmd"));
+        assert_eq!(command_on(&other, true), Some("other.cmd"));
+        assert_eq!(command_on(&other, false), Some(nomds));
+        let null = both(nomds, serde_json::Value::Null);
+        assert_eq!(command_on(&null, true), Some(nomds));
+        let alias = json!({"type": "command", "command": "x", "command_windows": nomds});
+        assert_eq!(command_on(&alias, true), Some(nomds));
+        assert_eq!(command_on(&alias, false), Some("x"));
+
+        for (handler, runs_here) in [(unix, cfg!(windows)), (other, !cfg!(windows))] {
+            let bash = json!({"matcher": "^Bash$", "hooks": [handler]});
+            let mut file = json!({"hooks": {"PreToolUse": [bash.clone()]}});
+            install_hooks(&mut file, true).unwrap();
+            let groups = file["hooks"]["PreToolUse"].as_array().unwrap();
+            assert_eq!(groups[0], bash);
+            let matchers: Vec<&str> = groups[1..]
+                .iter()
+                .map(|g| g["matcher"].as_str().unwrap())
+                .collect();
+            if runs_here {
+                assert_eq!(matchers, ["mcp__nomd__.*"], "{bash}");
+            } else {
+                assert_eq!(matchers, ["mcp__nomd__.*", "Bash"], "{bash}");
+            }
+        }
     }
 
     /// Review of 5ccdc59 (#649): the line of the exclude is there when the
     /// file's last word on `.codex/` is that line: a pattern after it does
-    /// not change that, a line that takes something back in does.
+    /// not change that, a line that may take `.codex/` back in does. Review
+    /// of 8739e19: a `!` of something else does not.
     #[test]
     fn the_exclude_line_is_found_where_it_holds() {
         for (text, there) in [
@@ -1301,10 +1499,27 @@ mod tests {
             (".codex/  \r\n*.log\r\n", true),
             (".codex/\n!/.codex/\n", false),
             (".codex/\n!/.codex/\n.codex/\n", true),
-            (".codex/\n!keep.log\n", false),
             ("/.codex/\n", false),
             ("# .codex/\n", false),
             (" .codex/\n", false),
+            // Negations of something else.
+            (".codex/\n!keep.log\n", true),
+            (".codex/\n!*.log\n", true),
+            (".codex/\n!.codex/hooks.json\n", true),
+            (".codex/\n!sub/.codex/\n", true),
+            (".codex/\n!.codexx\n", true),
+            (".codex/\n\\!.codex\n", true),
+            // Negations that may take it back in.
+            (".codex/\n!.codex\n", false),
+            (".codex/\n!.codex/ \n", false),
+            (".codex/\n!.c*\n", false),
+            (".codex/\n!*\n", false),
+            (".codex/\n!*/\n", false),
+            (".codex/\n!**/.codex\n", false),
+            (".codex/\n![.]codex\n", false),
+            (".codex/\n!.?odex\n", false),
+            (".codex/\n!.CODEX\n", false),
+            (".codex/\n![\n", false),
         ] {
             assert_eq!(excludes(text), there, "{text:?}");
         }

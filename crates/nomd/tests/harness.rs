@@ -2208,6 +2208,70 @@ fn init_keeps_a_codex_hook_the_user_gave_more_than_nomds() {
     assert_eq!(std::fs::read_to_string(&hooks_path).unwrap(), raw);
 }
 
+/// Review of 8739e19 (#649): nomd's SubagentStart hook under the user's
+/// matchers of a few agent types, each with options of its own (`worker`
+/// with timeout 9, `explorer` with 30), and a group of the user's after
+/// them. `init` made one hook for every type of them, took out the other
+/// and moved the user's group, whose hook Codex then took for a new one
+/// (it keys a hook's trust by the indexes of its group and handler). Now
+/// every group stays where it is, as it is, and one is added at the end
+/// for every other type. Under a regular expression nomd cannot complete
+/// (`work.*`), the SubagentStop is left as it is and `init` says so. Then
+/// a run changes nothing.
+#[test]
+fn init_completes_codexs_subagent_hooks_without_moving_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    let folder = d.join(".codex");
+    std::fs::create_dir_all(&folder).unwrap();
+    let hooks_path = folder.join("hooks.json");
+    let nomds = |event: &str, timeout: u64| {
+        json!({"type": "command", "command": format!("nomd hook --harness codex {event}"),
+               "timeout": timeout})
+    };
+    let start = json!([
+        {"matcher": "worker", "hooks": [nomds("subagent-start", 9)]},
+        {"matcher": "explorer", "hooks": [nomds("subagent-start", 30)]},
+        {"matcher": "default", "hooks": [{"type": "command", "command": "echo mine"}]},
+    ]);
+    let stop = json!([{"matcher": "work.*", "hooks": [nomds("subagent-stop", 9)]}]);
+    std::fs::write(
+        &hooks_path,
+        json!({"hooks": {"SubagentStart": start, "SubagentStop": stop}}).to_string(),
+    )
+    .unwrap();
+
+    let out = ok(d, &db, &["init", "--harness", "codex"], &[]);
+    assert!(out.contains("Codex hooks installed"), "{out}");
+    assert!(
+        out.contains("note: nomd's SubagentStop hook in ")
+            && !out.contains("nomd's SubagentStart hook in"),
+        "{out}"
+    );
+    let raw = std::fs::read_to_string(&hooks_path).unwrap();
+    let hooks: Value = serde_json::from_str(&raw).unwrap();
+    let groups = hooks["hooks"]["SubagentStart"].as_array().unwrap();
+    assert_eq!(groups[..3], start.as_array().unwrap()[..], "{raw}");
+    assert_eq!(groups.len(), 4, "{raw}");
+    // Codex's reading of a matcher that is not a list of names.
+    let others = regex::Regex::new(groups[3]["matcher"].as_str().unwrap()).unwrap();
+    for t in ["default", "my-agent", "workers", "explore"] {
+        assert!(others.is_match(t), "{t}");
+    }
+    assert!(!others.is_match("worker") && !others.is_match("explorer"));
+    assert_eq!(
+        groups[3]["hooks"][0]["command"],
+        "nomd hook --harness codex subagent-start"
+    );
+    assert_eq!(hooks["hooks"]["SubagentStop"], stop, "{raw}");
+
+    let out = ok(d, &db, &["init", "--harness", "codex"], &[]);
+    assert!(out.contains("Codex hooks already installed"), "{out}");
+    assert!(out.contains("note: nomd's SubagentStop hook in "), "{out}");
+    assert_eq!(std::fs::read_to_string(&hooks_path).unwrap(), raw);
+}
+
 /// Every nomd of these tests comes from [`nomd_cmd`], out of the caller's
 /// git environment and sessions, as in the other tests: any call of a
 /// `command` (`process::command`, the one way to make one, #657) counts.
