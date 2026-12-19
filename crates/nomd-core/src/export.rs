@@ -5,8 +5,10 @@
 //! due dates, links, references, tags and resolution, the handoffs and the
 //! branches. The same database always gives the same text: ordered by id
 //! (topics by name), and without what changes on its own (`updated_at`,
-//! claims, telemetry), the change history (`show --history`) and the
-//! archive of imported markdown files. It is never read back.
+//! claims, telemetry), the change history (`show --history`), the
+//! archive of imported markdown files and the review rounds (`rounds`):
+//! their candidates are not the project's memory until promoted, and what
+//! was promoted is here as the items it became. It is never read back.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;

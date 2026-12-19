@@ -451,6 +451,22 @@ fn a_subagent_gets_its_guide_and_its_claims_end_with_it() {
     let out = hook(d, &db, "subagent-start", sub.clone());
     assert_eq!(out["hookSpecificOutput"]["hookEventName"], "SubagentStart");
     assert!(context(&out).contains("You are a subagent"), "{out}");
+    // No review round open: no word of rounds (#431).
+    assert!(!context(&out).contains("round"), "{out}");
+    // With one open, where its findings go; closed, nothing again.
+    ok(d, &db, &["round", "open", "--for", "1"]);
+    let other = json!({"session_id": "claude-1", "cwd": cwd, "agent_id": "agent-2",
+                       "agent_type": "general-purpose"});
+    let out = hook(d, &db, "subagent-start", other.clone());
+    assert!(
+        context(&out).contains(
+            "- Review round 1 (for #1) is open: if you review for it, each finding goes to \
+             `nomd round add 1`"
+        ),
+        "{out}"
+    );
+    ok(d, &db, &["round", "close", "1"]);
+    assert!(!context(&hook(d, &db, "subagent-start", other)).contains("round"));
     // Without an agent id (never sent so): nothing.
     assert_eq!(
         hook(

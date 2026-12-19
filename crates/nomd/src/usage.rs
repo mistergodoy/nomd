@@ -551,6 +551,167 @@ pub const CLI: &[Entry] = &[
         )],
     },
     Entry {
+        name: "round",
+        pt: "Rodadas de revisão por agentes: o que os revisores acham fica na rodada, fora dos \
+             itens, e só os achados confirmados viram itens, na promoção",
+        examples: &[],
+    },
+    Entry {
+        name: "round open",
+        pt: "Abre uma rodada de revisão para o trabalho de que ela faz parte (a task da revisão)",
+        examples: &[ex(
+            "nomd round open --for 112",
+            "A round for task #112; its title is the task's.",
+            "Uma rodada para a task #112; o título é o da task.",
+        )],
+    },
+    Entry {
+        name: "round ls",
+        pt: "As rodadas; com uma rodada, os candidatos dela, um por linha",
+        examples: &[
+            ex(
+                "nomd round ls",
+                "Every round, with how many candidates are left to check.",
+                "Todas as rodadas, com quantos candidatos faltam conferir.",
+            ),
+            ex(
+                "nomd round ls 3 --verdict pending",
+                "The candidates of round 3 with no verdict yet.",
+                "Os candidatos da rodada 3 ainda sem veredito.",
+            ),
+        ],
+    },
+    Entry {
+        name: "round add",
+        pt: "Acrescenta candidatos (achados ou pistas) a uma rodada, em JSON: um objeto ou uma \
+             lista, todos ou nenhum",
+        examples: &[
+            ex(
+                "nomd round add 3 --as finder-2",
+                "The JSON from the standard input: {\"title\": ..., \"severity\": \"high\", \
+                 \"files\": [...]}.",
+                "O JSON pela entrada padrão: {\"title\": ..., \"severity\": \"high\", \
+                 \"files\": [...]}.",
+            ),
+            ex(
+                "nomd round add 3 --input found.json",
+                "From a file, UTF-8 or UTF-16 (what Windows PowerShell 5.1 writes).",
+                "De um arquivo, UTF-8 ou UTF-16 (o que o Windows PowerShell 5.1 grava).",
+            ),
+        ],
+    },
+    Entry {
+        name: "round show",
+        pt: "Um candidato inteiro: o texto, o que ele cita e o veredito",
+        examples: &[ex(
+            "nomd round show C12",
+            "Candidate 12, whole.",
+            "O candidato 12, inteiro.",
+        )],
+    },
+    Entry {
+        name: "round batch",
+        pt: "Agrupa em lotes os candidatos sem veredito e sem lote, cada lote para um revisor",
+        examples: &[ex(
+            "nomd round batch 3 --size 10",
+            "Batches of up to 10, a unit's candidates together.",
+            "Lotes de até 10, os candidatos de uma unidade juntos.",
+        )],
+    },
+    Entry {
+        name: "round next",
+        pt: "Reserva um lote para conferir: o que o revisor já tem com candidatos sem veredito, \
+             ou o primeiro livre",
+        examples: &[
+            ex(
+                "nomd round next 3 --as checker-1",
+                "A batch for checker-1; after a cut, the same name takes it back.",
+                "Um lote para o checker-1; depois de um corte, o mesmo nome o pega de volta.",
+            ),
+            ex(
+                "nomd round next 3 --as checker-4 --batch B2",
+                "Batch 2, taken over from whoever held it.",
+                "O lote 2, tomado de quem o tinha.",
+            ),
+        ],
+    },
+    Entry {
+        name: "round verdict",
+        pt: "Grava o veredito de um candidato: confirmed, refuted, uncertain ou duplicate",
+        examples: &[
+            ex(
+                "nomd round verdict C12 confirmed --note \"reproduced with an empty file\" --as checker-1",
+                "Confirmed, with what the check found.",
+                "Confirmado, com o que a conferência achou.",
+            ),
+            ex(
+                "nomd round verdict C14 duplicate --of C9",
+                "The same finding as candidate 9: only that one is promoted.",
+                "O mesmo achado do candidato 9: só aquele é promovido.",
+            ),
+            ex(
+                "nomd round verdict C15 duplicate --item 210",
+                "Already recorded as #210: not promoted.",
+                "Já registrado como #210: não é promovido.",
+            ),
+        ],
+    },
+    Entry {
+        name: "round similar",
+        pt: "Os candidatos da mesma rodada mais próximos em palavras deste",
+        examples: &[ex(
+            "nomd round similar C12",
+            "Is it the same finding as another of the round?",
+            "É o mesmo achado que outro da rodada?",
+        )],
+    },
+    Entry {
+        name: "round status",
+        pt: "Onde a rodada está: candidatos por veredito, o que foi promovido, os lotes e quem os \
+             tem",
+        examples: &[ex(
+            "nomd round status 3",
+            "Where round 3 stands, to pick it up after a cut.",
+            "Onde a rodada 3 está, para retomá-la depois de um corte.",
+        )],
+    },
+    Entry {
+        name: "round promote",
+        pt: "Faz itens dos candidatos confirmados ainda não promovidos; rodar de novo não duplica",
+        examples: &[
+            ex(
+                "nomd round promote 3 --dry-run",
+                "What each would become, what its creation would refuse and the candidates close \
+                 to it; nothing written, no judge asked.",
+                "O que cada um viraria, o que a criação recusaria e os candidatos próximos; nada \
+                 gravado, nenhum juiz consultado.",
+            ),
+            ex(
+                "nomd round promote 3",
+                "The items made, each checked by the judge against what was already recorded.",
+                "Os itens criados, cada um conferido pelo juiz contra o que já estava registrado.",
+            ),
+        ],
+    },
+    Entry {
+        name: "round summary",
+        pt: "O texto de uma nota que resume a rodada, para registrar como nota",
+        examples: &[ex(
+            "nomd round summary 3",
+            "Verdicts, items made by severity, what stayed uncertain.",
+            "Vereditos, itens criados por gravidade, o que ficou incerto.",
+        )],
+    },
+    Entry {
+        name: "round close",
+        pt: "Fecha a rodada: nada mais é gravado nela, e ela fica guardada",
+        examples: &[ex(
+            "nomd round close 3",
+            "Refused while confirmed candidates wait to be promoted (unless --force).",
+            "Recusado enquanto houver confirmados esperando a promoção (a não ser com --force).",
+        )],
+    },
+    Entry {
         name: "rule",
         pt: "Regras para o agente (o que o CLAUDE.md guardava)",
         examples: &[],

@@ -1,0 +1,375 @@
+//! `nomd round` (#431) as the agents of a round run it: the candidates as
+//! JSON on the standard input or in a file, a batch per reviewer, one
+//! verdict per command, and the promotion, the only step that asks the
+//! judge of what is already recorded.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::Path;
+use std::process::{Child, Output, Stdio};
+use std::sync::{Arc, Mutex};
+
+use nomd_core::process;
+
+fn command(dir: &Path, db: &Path, args: &[&str], env: &[(&str, &str)]) -> std::process::Command {
+    let mut cmd = process::command(env!("CARGO_BIN_EXE_nomd"));
+    cmd.env_remove("CLAUDE_CODE_SESSION_ID")
+        .env("NOMD_KIND_JUDGE", "off")
+        .env("NOMD_RELEVANCE", "off")
+        .envs(env.iter().copied())
+        .args(args)
+        .current_dir(dir)
+        .env("NOMD_DB", db);
+    cmd
+}
+
+fn run(dir: &Path, db: &Path, args: &[&str], stdin: &str, env: &[(&str, &str)]) -> Output {
+    let mut child = command(dir, db, args, env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn ok_with(dir: &Path, db: &Path, args: &[&str], stdin: &str, env: &[(&str, &str)]) -> String {
+    let out = run(dir, db, args, stdin, env);
+    assert!(
+        out.status.success(),
+        "nomd {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn ok(dir: &Path, db: &Path, args: &[&str]) -> String {
+    ok_with(dir, db, args, "", &[])
+}
+
+fn failed(dir: &Path, db: &Path, args: &[&str], stdin: &str) -> String {
+    let out = run(dir, db, args, stdin, &[]);
+    assert!(!out.status.success(), "nomd {args:?} did not fail");
+    String::from_utf8(out.stderr).unwrap()
+}
+
+/// A Jev that answers every request with `body`, keeping each request.
+fn judge(body: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1/systemone", listener.local_addr().unwrap());
+    let got = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&got);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = v.trim().parse().unwrap();
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut req = vec![0; length];
+            reader.read_exact(&mut req).unwrap();
+            kept.lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&req).into_owned());
+            let mut stream = stream;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    (url, got)
+}
+
+/// A whole round from the command line, with a judge turned on: nothing
+/// before `promote` asks it (the dry run included), and nothing of the
+/// round shows where the items are read until it is promoted. The judge
+/// leaves out a candidate it reads as an item already recorded; looked
+/// at and not the same, it is promoted. Promoted again: nothing twice.
+#[test]
+fn a_round_from_the_command_line_asks_the_judge_only_at_the_promotion() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let d = dir.path();
+    ok(d, &db, &["init"]);
+    ok(
+        d,
+        &db,
+        &[
+            "add",
+            "Lexer drops the final token on files without a newline",
+            "-k",
+            "bug",
+        ],
+    );
+    ok(d, &db, &["add", "Review the parser"]);
+    let (url, asked) = judge(
+        r##"{"answers": {"same": {"type": "choice", "choice": "#1",
+            "probabilities": {"#1": 0.93, "none": 0.07}}}}"##,
+    );
+    let jev: [(&str, &str); 3] = [
+        ("NOMD_KIND_JUDGE", "jev"),
+        ("NOMD_KIND_JUDGE_URL", &url),
+        ("TYPESAFE_API_KEY", "test-key"),
+    ];
+    let ok = |args: &[&str]| ok_with(d, &db, args, "", &jev);
+    let add = |args: &[&str], json: &str| ok_with(d, &db, args, json, &jev);
+
+    assert!(ok(&["round", "open", "--for", "2"]).starts_with("opened review round 1 for #2"));
+    let out = add(
+        &["round", "add", "1", "--as", "finder-1"],
+        r##"[
+          {"title": "Lexer drops the final token without a newline at the end of a file",
+           "severity": "high", "files": ["src/lexer.rs"], "cites": ["#1"],
+           "evidence": "lexer.rs:40 returns before pushing qwxzylo", "scenario": "echo -n a"},
+          {"title": "Qwxzylo buffer grows without bound", "kind": "debt", "lead": true,
+           "severity": "low", "unit": "src/buffer.rs", "related": ["C1"]},
+          {"title": "Final token lost by the lexer when the file has no newline at the end",
+           "files": ["src/lexer.rs"]}
+        ]"##,
+    );
+    assert!(out.starts_with("added C1, C2, C3 to round 1"), "{out}");
+    // The same finding twice: the second writer is told at once.
+    assert!(out.contains("C3 is close in words to"), "{out}");
+    // A secret is refused at the entry, never echoed, and nothing added.
+    let err = failed(
+        d,
+        &db,
+        &["round", "add", "1"],
+        r#"{"title": "Token in the config", "evidence": "token = ghp_1234567890abcdefghijklmnopqrstuvwxyzAB"}"#,
+    );
+    assert!(
+        err.contains("the evidence looks like it holds a secret"),
+        "{err}"
+    );
+    assert!(!err.contains("ghp_"), "{err}");
+    let err = failed(
+        d,
+        &db,
+        &["round", "add", "1"],
+        r#"{"title": "x", "sevrity": "high"}"#,
+    );
+    assert!(err.contains("unknown field `sevrity`"), "{err}");
+
+    let made = ok(&["round", "batch", "1", "--size", "2"]);
+    assert!(made.contains("made 2 batch(es)"), "{made}");
+    let next = ok(&["round", "next", "1", "--as", "checker-1"]);
+    assert!(
+        next.starts_with("B1 for checker-1: src/buffer.rs"),
+        "{next}"
+    );
+    assert!(
+        next.contains("C2 low debt lead: Qwxzylo buffer grows"),
+        "{next}"
+    );
+    let next = ok(&["round", "next", "1", "--as", "checker-2"]);
+    assert!(
+        next.starts_with("B2 for checker-2: src/lexer.rs, 2 of 2"),
+        "{next}"
+    );
+    let shown = ok(&["round", "show", "C1"]);
+    assert!(shown.contains("cites: #1"), "{shown}");
+    assert!(shown.contains("Evidence:\nlexer.rs:40"), "{shown}");
+    let close = ok(&["round", "similar", "C3"]);
+    assert!(close.starts_with("C1 high bug: Lexer drops"), "{close}");
+    ok(&[
+        "round",
+        "verdict",
+        "C1",
+        "confirmed",
+        "--note",
+        "reproduced",
+        "--as",
+        "checker-2",
+    ]);
+    ok(&[
+        "round",
+        "verdict",
+        "C3",
+        "duplicate",
+        "--of",
+        "C1",
+        "--as",
+        "checker-2",
+    ]);
+    ok(&["round", "verdict", "2", "confirmed", "--as", "checker-1"]);
+    let pending = ok(&["round", "ls", "1", "--verdict", "pending"]);
+    assert_eq!(pending, "(no candidate)\n");
+    let status = ok(&["round", "status", "1"]);
+    assert!(
+        status.contains("candidates: 3 (1 lead(s)): 2 confirmed, 1 duplicate"),
+        "{status}"
+    );
+    assert!(status.contains("confirmed to promote: 2"), "{status}");
+
+    // Nothing of the round where the items are read.
+    for args in [
+        &["todo"][..],
+        &["ls", "--all"],
+        &["search", "qwxzylo"],
+        &["export"],
+        &["context"],
+    ] {
+        let out = ok(args);
+        assert!(!out.to_lowercase().contains("qwxzylo"), "{args:?}: {out}");
+    }
+    let dry = ok(&["round", "promote", "1", "--dry-run"]);
+    assert!(
+        dry.contains("C1 -> bug P1 [no topic]: Lexer drops the final token"),
+        "{dry}"
+    );
+    assert!(dry.contains("C2 -> debt P3"), "{dry}");
+    assert!(
+        dry.contains("nothing was written and no judge was asked"),
+        "{dry}"
+    );
+    assert!(
+        asked.lock().unwrap().is_empty(),
+        "no request before the promotion"
+    );
+
+    let out = ok(&["round", "promote", "1"]);
+    assert!(
+        out.contains("C1 not promoted: Jev reads it as the same thing"),
+        "{out}"
+    );
+    assert!(
+        out.contains("nomd round verdict 1 duplicate --item 1"),
+        "{out}"
+    );
+    assert!(
+        out.contains("nomd round verdict 1 confirmed --not-same-as 1"),
+        "{out}"
+    );
+    // #1 is no debt: the debt is promoted.
+    assert!(out.contains("C2 -> #3 debt P3"), "{out}");
+    assert!(!asked.lock().unwrap().is_empty());
+    ok(&[
+        "round",
+        "verdict",
+        "C1",
+        "confirmed",
+        "--not-same-as",
+        "1",
+        "--note",
+        "reproduced",
+    ]);
+    let out = ok(&["round", "promote", "1"]);
+    assert!(
+        out.contains("C1 -> #4 bug P1 [no topic]: Lexer drops the final token without a newline at the end of a file, related to #1, #3"),
+        "{out}"
+    );
+    assert!(
+        ok(&["round", "promote", "1"]).starts_with("nothing to promote in round 1: 2 promoted")
+    );
+    assert!(ok(&["ls"]).contains("#4"));
+    assert!(!ok(&["ls"]).contains("#5"));
+    let item = ok(&["show", "4"]);
+    assert!(
+        item.contains("From review round 1 (#2), candidate C1"),
+        "{item}"
+    );
+    assert!(item.contains("file: src/lexer.rs"), "{item}");
+    assert!(ok(&["search", "qwxzylo"]).contains("#4"));
+
+    let summary = ok(&["round", "summary", "1"]);
+    assert!(
+        summary.contains("Promoted: 2 item(s) (1 high, 1 low)."),
+        "{summary}"
+    );
+    ok(&["round", "close", "1"]);
+    let err = failed(d, &db, &["round", "next", "1", "--as", "late"], "");
+    assert!(err.contains("closed"), "{err}");
+    assert!(ok(&["round", "ls"]).starts_with("round 1 for #2 (closed "));
+}
+
+/// Two reviewers, each its own process, asking at once: never the same
+/// batch.
+#[test]
+fn two_processes_asking_at_once_get_two_batches() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let d = dir.path();
+    ok(d, &db, &["init"]);
+    ok(d, &db, &["add", "Review"]);
+    ok(d, &db, &["round", "open", "--for", "1"]);
+    let list: Vec<String> = (0..6)
+        .map(|n| format!(r#"{{"title": "Finding {n}"}}"#))
+        .collect();
+    ok_with(
+        d,
+        &db,
+        &["round", "add", "1"],
+        &format!("[{}]", list.join(",")),
+        &[],
+    );
+    ok(
+        d,
+        &db,
+        &["round", "batch", "1", "--size", "3", "--by", "none"],
+    );
+    let spawn = |name: &str| -> Child {
+        command(d, &db, &["round", "next", "1", "--as", name], &[])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let (a, b) = (spawn("checker-a"), spawn("checker-b"));
+    let first = |c: Child| {
+        let out = c.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()[..3].to_owned()
+    };
+    let mut got = [first(a), first(b)];
+    got.sort();
+    assert_eq!(got, ["B1 ".to_owned(), "B2 ".to_owned()]);
+}
+
+/// The JSON from a file in UTF-16, as Windows PowerShell 5.1 writes it
+/// with `>`: read whole, accents and all.
+#[test]
+fn candidates_come_from_a_utf16_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let d = dir.path();
+    ok(d, &db, &["init"]);
+    ok(d, &db, &["add", "Revisão"]);
+    ok(d, &db, &["round", "open", "--for", "1"]);
+    let json = r#"{"title": "Migração deixa o índice desatualizado", "severity": "critical"}"#;
+    let mut raw = vec![0xFF, 0xFE];
+    for unit in json.encode_utf16() {
+        raw.extend(unit.to_le_bytes());
+    }
+    let file = d.join("found.json");
+    std::fs::write(&file, raw).unwrap();
+    let out = ok(
+        d,
+        &db,
+        &["round", "add", "1", "--input", file.to_str().unwrap()],
+    );
+    assert!(out.starts_with("added C1"), "{out}");
+    assert!(
+        ok(d, &db, &["round", "ls", "1"])
+            .contains("C1 critical bug: Migração deixa o índice desatualizado — to check")
+    );
+}

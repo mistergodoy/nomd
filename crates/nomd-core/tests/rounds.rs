@@ -1,0 +1,605 @@
+//! Review rounds by agents (#431, decision #434): candidates out of the
+//! items until promoted, batches two reviewers never share, one write per
+//! verdict, and a promotion that never makes an item twice.
+
+use nomd_core::context::DEFAULT_COUNTER;
+use nomd_core::rounds::{NewCandidate, Next, Severity, Verdict, VerdictGiven};
+use nomd_core::topics::{NewTopic, NoJudge};
+use nomd_core::{Actor, Error, Kind, LinkKind, NewItem, RefKind, Store};
+
+fn store() -> Store {
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    s.set_base_branch("main").unwrap();
+    s
+}
+
+fn invalid(r: Result<impl std::fmt::Debug, Error>) -> String {
+    match r {
+        Err(Error::Invalid(m)) => m,
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+fn found(title: &str) -> NewCandidate {
+    NewCandidate {
+        title: title.into(),
+        ..NewCandidate::default()
+    }
+}
+
+fn verdict(s: &mut Store, id: i64, v: Verdict) {
+    s.give_verdict(id, &VerdictGiven::new(v, "checker"))
+        .unwrap();
+}
+
+fn promote(s: &mut Store, id: i64) -> nomd_core::Result<nomd_core::rounds::Promoted> {
+    let c = s.candidate(id)?;
+    let item = s.promotion_item(&c)?;
+    s.promote_candidate(id, item)
+}
+
+fn items(s: &Store) -> i64 {
+    s.connection()
+        .query_row("SELECT count(*) FROM items", [], |r| r.get(0))
+        .unwrap()
+}
+
+/// Decision #434's point: nothing of a round reaches what reads the items
+/// (the to-do list, the search, the start of a session, a message's
+/// context, the export, what the judge of a new item is shown) until it is
+/// promoted; then its item does, as any other.
+#[test]
+fn candidates_stay_out_of_everything_that_reads_the_items() {
+    let mut s = store();
+    let review = s
+        .create_item(NewItem::new(Kind::Task, "Review the parser"))
+        .unwrap();
+    let round = s.open_round(review, None, "orchestrator").unwrap();
+    let word = "zanzibarquux";
+    let ids = s
+        .add_candidates(
+            round,
+            &[NewCandidate {
+                body: Some(format!("The {word} buffer overflows on long lines.")),
+                evidence: Some(format!("{word}.rs:12")),
+                ..found(&format!("Overflow in the {word} buffer"))
+            }],
+            "finder",
+        )
+        .unwrap();
+    s.start_session(Some("cc-1")).unwrap();
+    let hidden = |s: &Store| {
+        let todo = s.todo().unwrap();
+        assert!(todo.iter().all(|i| !i.title.contains(word)));
+        assert!(s.search(word, 20).unwrap().is_empty());
+        assert!(
+            s.similar_items(
+                Kind::Bug,
+                &format!("Overflow in the {word} buffer"),
+                None,
+                None,
+                5
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert!(
+            s.related_items(&format!("{word} buffer"), None, None, 5)
+                .unwrap()
+                .is_empty()
+        );
+        let start = s.context_start(4000, &DEFAULT_COUNTER).unwrap().text;
+        assert!(!start.contains(word), "{start}");
+        let prompt = s
+            .context_prompt(
+                &format!("fix the {word} overflow"),
+                &[],
+                4000,
+                &DEFAULT_COUNTER,
+            )
+            .unwrap()
+            .text;
+        assert!(!prompt.contains(word), "{prompt}");
+        assert!(!nomd_core::export::export(s).unwrap().contains(word));
+    };
+    hidden(&s);
+    verdict(&mut s, ids[0], Verdict::Confirmed);
+    hidden(&s);
+
+    let made = promote(&mut s, ids[0]).unwrap().item;
+    assert_eq!(s.search(word, 20).unwrap()[0].item.id, made);
+    assert!(nomd_core::export::export(&s).unwrap().contains(word));
+    assert!(s.todo().unwrap().iter().any(|i| i.id == made));
+}
+
+/// The entry refuses what an item's creation would, so the writer fixes
+/// it there: a secret in any text, a topic the project lacks, a cited
+/// item that does not exist, a candidate of another round. A list is
+/// added whole or not at all, the refusal naming which one.
+#[test]
+fn the_entry_refuses_what_an_item_would_and_a_list_goes_whole() {
+    let mut s = store();
+    let review = s.create_item(NewItem::new(Kind::Task, "Review")).unwrap();
+    let round = s.open_round(review, None, "o").unwrap();
+    let other = s.open_round(review, Some("Second look"), "o").unwrap();
+    let elsewhere = s.add_candidates(other, &[found("Elsewhere")], "f").unwrap()[0];
+
+    let secret = NewCandidate {
+        evidence: Some(
+            "curl -H 'Authorization: token ghp_1234567890abcdefghijklmnopqrstuvwxyzAB'".into(),
+        ),
+        ..found("Token in the logs")
+    };
+    let m = invalid(s.add_candidates(round, &[secret], "f"));
+    assert!(
+        m.contains("the evidence looks like it holds a secret"),
+        "{m}"
+    );
+    assert!(!m.contains("ghp_"), "never echoed: {m}");
+    let m = invalid(s.add_candidates(
+        round,
+        &[NewCandidate {
+            tags: vec!["nowhere".into()],
+            ..found("Tagged")
+        }],
+        "f",
+    ));
+    assert!(m.contains("not a topic"), "{m}");
+    let m = invalid(s.add_candidates(
+        round,
+        &[NewCandidate {
+            cites: vec![99],
+            ..found("Cites")
+        }],
+        "f",
+    ));
+    assert!(m.contains("#99, which does not exist"), "{m}");
+    let m = invalid(s.add_candidates(
+        round,
+        &[NewCandidate {
+            related: vec![elsewhere],
+            ..found("Related")
+        }],
+        "f",
+    ));
+    assert!(m.contains("not a candidate of round"), "{m}");
+    assert!(invalid(s.add_candidates(round, &[found("Two\nlines")], "f")).contains("line break"));
+
+    let m = invalid(s.add_candidates(
+        round,
+        &[
+            found("Fine"),
+            NewCandidate {
+                cites: vec![99],
+                ..found("Not fine")
+            },
+        ],
+        "f",
+    ));
+    assert!(m.starts_with("candidate 2 of 2 (Not fine): "), "{m}");
+    assert!(s.candidates(round, None).unwrap().is_empty(), "none added");
+
+    // A list's candidates may bear on each other by the ids they get.
+    let ids = s
+        .add_candidates(round, &[found("First"), found("Second")], "f")
+        .unwrap();
+    let third = s
+        .add_candidates(
+            round,
+            &[NewCandidate {
+                related: vec![ids[0]],
+                ..found("Third")
+            }],
+            "f",
+        )
+        .unwrap()[0];
+    assert_eq!(s.candidate(ids[0]).unwrap().related, vec![third]);
+    assert_eq!(s.candidate(third).unwrap().related, vec![ids[0]]);
+
+    s.close_round(round, false).unwrap();
+    assert!(invalid(s.add_candidates(round, &[found("Late")], "f")).contains("closed"));
+}
+
+/// Batches by unit (a unit's candidates together, one too big split),
+/// then `next`: the holder's own batch while it has candidates to check
+/// (taken back after a cut), else the first free one; a batch taken over
+/// by name.
+#[test]
+fn batches_go_by_unit_and_next_takes_one_back_after_a_cut() {
+    let mut s = store();
+    let review = s.create_item(NewItem::new(Kind::Task, "Review")).unwrap();
+    let round = s.open_round(review, None, "o").unwrap();
+    let in_unit = |unit: &str, title: &str| NewCandidate {
+        unit: Some(unit.into()),
+        ..found(title)
+    };
+    let ids = s
+        .add_candidates(
+            round,
+            &[
+                in_unit("b.rs", "b1"),
+                in_unit("a.rs", "a1"),
+                in_unit("b.rs", "b2"),
+                in_unit("c.rs", "c1"),
+                in_unit("b.rs", "b3"),
+                NewCandidate {
+                    files: vec!["a.rs".into()],
+                    ..found("a2 by its file")
+                },
+            ],
+            "f",
+        )
+        .unwrap();
+    let made = s.make_batches(round, 2, true).unwrap();
+    let units: Vec<(&str, usize)> = made
+        .iter()
+        .map(|b| (b.label.as_str(), b.candidates))
+        .collect();
+    assert_eq!(
+        units,
+        vec![("a.rs", 2), ("b.rs", 2), ("b.rs, c.rs", 2)],
+        "a unit's together, b.rs split"
+    );
+    assert!(
+        s.make_batches(round, 2, true).unwrap().is_empty(),
+        "all in one"
+    );
+
+    let Next::Taken { batch, pending, .. } = s.next_batch(round, "checker-1", None).unwrap() else {
+        panic!("a batch is free");
+    };
+    assert_eq!(batch.id, made[0].id);
+    assert_eq!(
+        pending.iter().map(|c| c.id).collect::<Vec<_>>(),
+        vec![ids[1], ids[5]]
+    );
+    verdict(&mut s, ids[1], Verdict::Refuted);
+    // Cut off, the same name gets its batch back, with what is left.
+    let Next::Taken {
+        batch,
+        again,
+        pending,
+        ..
+    } = s.next_batch(round, "checker-1", None).unwrap()
+    else {
+        panic!("its batch");
+    };
+    assert!(again);
+    assert_eq!(batch.id, made[0].id);
+    assert_eq!(
+        pending.iter().map(|c| c.id).collect::<Vec<_>>(),
+        vec![ids[5]]
+    );
+    // Another takes the next free one.
+    let Next::Taken { batch, .. } = s.next_batch(round, "checker-2", None).unwrap() else {
+        panic!("a batch is free");
+    };
+    assert_eq!(batch.id, made[1].id);
+    // Taken over by name.
+    let Next::Taken { batch, from, .. } =
+        s.next_batch(round, "checker-3", Some(made[1].id)).unwrap()
+    else {
+        panic!("taken over");
+    };
+    assert_eq!((batch.id, from.as_deref()), (made[1].id, Some("checker-2")));
+    let Next::Taken { batch, .. } = s.next_batch(round, "checker-2", None).unwrap() else {
+        panic!("the last free one");
+    };
+    assert_eq!(batch.id, made[2].id);
+    let Next::Nothing { held } = s.next_batch(round, "checker-4", None).unwrap() else {
+        panic!("none free");
+    };
+    assert_eq!(held.len(), 3);
+
+    // Status reads it all back after the cut.
+    let st = s.round_status(round).unwrap();
+    assert_eq!((st.candidates, st.pending, st.unbatched), (6, 5, 0));
+    assert_eq!(st.verdicts.get(&Verdict::Refuted), Some(&1));
+    assert_eq!(st.batches[0].holder.as_deref(), Some("checker-1"));
+}
+
+/// Two reviewers asking at once, each from its own connection (its own
+/// process, in a round): every batch goes to one of them.
+#[test]
+fn two_reviewers_asking_at_once_never_get_the_same_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let mut s = Store::open(&path, Actor::default()).unwrap();
+    let review = s.create_item(NewItem::new(Kind::Task, "Review")).unwrap();
+    let round = s.open_round(review, None, "o").unwrap();
+    let all: Vec<NewCandidate> = (0..24).map(|n| found(&format!("Finding {n}"))).collect();
+    s.add_candidates(round, &all, "f").unwrap();
+    assert_eq!(s.make_batches(round, 2, false).unwrap().len(), 12);
+    drop(s);
+
+    let reviewers: Vec<_> = (0..4)
+        .map(|n| {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let mut s = Store::open(&path, Actor::default()).unwrap();
+                let mut got = Vec::new();
+                for _ in 0..3 {
+                    let Next::Taken { batch, pending, .. } =
+                        s.next_batch(round, &format!("checker-{n}"), None).unwrap()
+                    else {
+                        break;
+                    };
+                    got.push(batch.id);
+                    // Checked, so the next call takes another.
+                    for c in pending {
+                        s.give_verdict(c.id, &VerdictGiven::new(Verdict::Refuted, "x"))
+                            .unwrap();
+                    }
+                }
+                got
+            })
+        })
+        .collect();
+    let mut taken: Vec<i64> = reviewers
+        .into_iter()
+        .flat_map(|r| r.join().unwrap())
+        .collect();
+    taken.sort_unstable();
+    let before = taken.len();
+    taken.dedup();
+    assert_eq!(before, 12, "every batch taken");
+    assert_eq!(taken.len(), 12, "none twice");
+}
+
+/// A verdict is one write; what it may say is checked: a duplicate names
+/// one candidate of the round or one item; a promoted candidate is not
+/// judged again.
+#[test]
+fn verdicts_say_what_they_may() {
+    let mut s = store();
+    let review = s.create_item(NewItem::new(Kind::Task, "Review")).unwrap();
+    let round = s.open_round(review, None, "o").unwrap();
+    let ids = s
+        .add_candidates(round, &[found("One"), found("Two"), found("Three")], "f")
+        .unwrap();
+    let dup = |of: Option<i64>, item: Option<i64>| {
+        let mut v = VerdictGiven::new(Verdict::Duplicate, "c");
+        v.duplicate_of = of;
+        v.duplicate_item = item;
+        v
+    };
+    assert!(invalid(s.give_verdict(ids[1], &dup(None, None))).contains("names what it repeats"));
+    assert!(invalid(s.give_verdict(ids[1], &dup(Some(ids[0]), Some(review)))).contains("one"));
+    assert!(invalid(s.give_verdict(ids[1], &dup(Some(ids[1]), None))).contains("itself"));
+    let mut v = VerdictGiven::new(Verdict::Refuted, "c");
+    v.duplicate_of = Some(ids[0]);
+    assert!(invalid(s.give_verdict(ids[1], &v)).contains("only a duplicate"));
+    assert!(matches!(
+        s.give_verdict(ids[1], &dup(None, Some(77))),
+        Err(Error::NotFound(77))
+    ));
+    s.give_verdict(ids[1], &dup(Some(ids[0]), None)).unwrap();
+    s.give_verdict(ids[2], &dup(None, Some(review))).unwrap();
+    // The last verdict counts, with its corrections.
+    let mut v = VerdictGiven::new(Verdict::Uncertain, "c");
+    v.note = Some("could not reproduce".into());
+    s.give_verdict(ids[0], &v).unwrap();
+    let mut v = VerdictGiven::new(Verdict::Confirmed, "checker-2");
+    v.severity = Some(Severity::Critical);
+    v.kind = Some(Kind::Debt);
+    v.not_same_as = vec![review];
+    s.give_verdict(ids[0], &v).unwrap();
+    let c = s.candidate(ids[0]).unwrap();
+    assert_eq!(
+        (
+            c.verdict,
+            c.severity,
+            c.kind,
+            c.verdict_note,
+            c.verdict_by.as_deref()
+        ),
+        (
+            Some(Verdict::Confirmed),
+            Severity::Critical,
+            Kind::Debt,
+            None,
+            Some("checker-2")
+        )
+    );
+    assert_eq!(c.not_same_as, vec![review]);
+    promote(&mut s, ids[0]).unwrap();
+    assert!(
+        invalid(s.give_verdict(ids[0], &VerdictGiven::new(Verdict::Refuted, "c")))
+            .contains("already promoted")
+    );
+    // Only a confirmed one is promoted.
+    assert!(invalid(promote(&mut s, ids[1])).contains("not confirmed (duplicate)"));
+}
+
+/// The item a candidate becomes, and a promotion that never makes one
+/// twice: the priority from the severity, the text, the files, the topics
+/// of the items citing its files, links to what it cites and between
+/// promoted candidates, either way.
+#[test]
+fn a_promotion_makes_its_item_once_with_its_links() {
+    let mut s = store();
+    let (v, _) = s.list_topics().unwrap();
+    s.create_topic(
+        NewTopic {
+            name: "parser".into(),
+            description: "Reading source files into a tree.".into(),
+            seen_version: Some(v),
+            ..NewTopic::default()
+        },
+        &NoJudge,
+    )
+    .unwrap();
+    let mut old = NewItem::new(Kind::Bug, "Lexer breaks on tabs");
+    old.refs = vec![(RefKind::File, "src/lexer.rs".into())];
+    old.tags = vec!["parser".into()];
+    let old = s.create_item(old).unwrap();
+    let review = s.create_item(NewItem::new(Kind::Task, "Review")).unwrap();
+    let round = s.open_round(review, None, "orchestrator").unwrap();
+    let ids = s
+        .add_candidates(
+            round,
+            &[
+                NewCandidate {
+                    severity: Some(Severity::High),
+                    body: Some("The last token is lost.".into()),
+                    evidence: Some("lexer.rs:40 returns before the push".into()),
+                    scenario: Some("a file without a final newline".into()),
+                    category: Some("correctness".into()),
+                    confidence: Some(nomd_core::rounds::Confidence::High),
+                    files: vec!["src/lexer.rs".into()],
+                    cites: vec![old],
+                    ..found("Lexer drops the last token")
+                },
+                NewCandidate {
+                    lead: true,
+                    kind: Some(Kind::Debt),
+                    severity: Some(Severity::Low),
+                    ..found("Look at the lexer's buffering")
+                },
+            ],
+            "finder-1",
+        )
+        .unwrap();
+    let third = s
+        .add_candidates(
+            round,
+            &[NewCandidate {
+                related: vec![ids[0], ids[1]],
+                ..found("Token loss also in the preprocessor")
+            }],
+            "finder-2",
+        )
+        .unwrap()[0];
+    for id in [ids[0], ids[1], third] {
+        let mut v = VerdictGiven::new(Verdict::Confirmed, "checker");
+        v.note = Some("reproduced".into());
+        s.give_verdict(id, &v).unwrap();
+    }
+
+    let c = s.candidate(ids[0]).unwrap();
+    let item = s.promotion_item(&c).unwrap();
+    assert_eq!((item.kind, item.priority), (Kind::Bug, 1));
+    assert_eq!(
+        item.tags,
+        vec!["parser".to_owned()],
+        "from the item citing its file"
+    );
+    assert_eq!(item.refs, vec![(RefKind::File, "src/lexer.rs".to_owned())]);
+    let body = item.body.clone().unwrap();
+    assert_eq!(
+        body,
+        format!(
+            "The last token is lost.\n\nEvidence: lexer.rs:40 returns before the push\n\n\
+             Scenario: a file without a final newline\n\nFrom review round {round} \
+             (#{review}), candidate C{}: severity high, category correctness, confidence \
+             high; found by finder-1, confirmed by checker: reproduced",
+            ids[0]
+        )
+    );
+
+    let before = items(&s);
+    let first = s.promote_candidate(ids[0], item.clone()).unwrap();
+    assert_eq!(first.linked, vec![old]);
+    // Again: refused, nothing made.
+    assert!(invalid(s.promote_candidate(ids[0], item)).contains("already promoted"));
+    assert_eq!(items(&s), before + 1);
+    // The third bears on the first (promoted: linked) and the second (not
+    // yet); the second, promoted after, links back to it.
+    let third_made = promote(&mut s, third).unwrap();
+    assert_eq!(third_made.linked, vec![first.item]);
+    let second = promote(&mut s, ids[1]).unwrap();
+    assert_eq!(second.linked, vec![third_made.item]);
+    let lead = s.get_item(second.item).unwrap();
+    assert_eq!((lead.kind, lead.priority), (Kind::Debt, 3));
+    assert!(lead.body.unwrap().contains(", a lead: severity low"));
+    let shown = s.show(first.item).unwrap();
+    let mut linked: Vec<i64> = shown.links.iter().map(|l| l.other_id).collect();
+    linked.sort_unstable();
+    assert_eq!(linked, vec![old, third_made.item]);
+    assert!(shown.links.iter().all(|l| l.kind == LinkKind::Related));
+
+    let st = s.round_status(round).unwrap();
+    assert_eq!((st.promoted, st.to_promote), (3, 0));
+    let summary = s.round_summary(round).unwrap();
+    assert!(
+        summary.contains("3 candidate(s) (1 lead(s)): 3 confirmed"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains(&format!(
+            "- #{} P1 bug: Lexer drops the last token",
+            first.item
+        )),
+        "{summary}"
+    );
+    s.close_round(round, false).unwrap();
+    assert!(invalid(s.close_round(round, false)).contains("closed"));
+}
+
+/// The promotion's own write refuses what changed under it, and then
+/// makes nothing: a candidate no longer confirmed, one promoted since, a
+/// round closed since.
+#[test]
+fn a_promotion_refused_under_the_lock_makes_nothing() {
+    let mut s = store();
+    let review = s.create_item(NewItem::new(Kind::Task, "Review")).unwrap();
+    let round = s.open_round(review, None, "o").unwrap();
+    let ids = s
+        .add_candidates(round, &[found("One"), found("Two")], "f")
+        .unwrap();
+    verdict(&mut s, ids[0], Verdict::Confirmed);
+    verdict(&mut s, ids[1], Verdict::Confirmed);
+    let c = s.candidate(ids[0]).unwrap();
+    let item = s.promotion_item(&c).unwrap();
+    verdict(&mut s, ids[0], Verdict::Refuted);
+    let before = items(&s);
+    assert!(invalid(s.promote_candidate(ids[0], item)).contains("not confirmed"));
+    assert_eq!(items(&s), before);
+
+    // Closing waits for the confirmed ones, unless forced.
+    assert!(invalid(s.close_round(round, false)).contains("1 confirmed candidate(s)"));
+    let c = s.candidate(ids[1]).unwrap();
+    let item = s.promotion_item(&c).unwrap();
+    s.close_round(round, true).unwrap();
+    assert!(invalid(s.promote_candidate(ids[1], item)).contains("closed"));
+    assert_eq!(items(&s), before);
+}
+
+/// Closeness among a round's candidates, read when asked: the same
+/// finding written twice is close; candidates that only share the code's
+/// words are listed, not read as alike.
+#[test]
+fn similar_candidates_find_the_same_finding_written_twice() {
+    let mut s = store();
+    let review = s.create_item(NewItem::new(Kind::Task, "Review")).unwrap();
+    let round = s.open_round(review, None, "o").unwrap();
+    let ids = s
+        .add_candidates(
+            round,
+            &[
+                NewCandidate {
+                    body: Some("The migration leaves the search index stale after a crash.".into()),
+                    ..found("Search index stale after a crash during migration")
+                },
+                NewCandidate {
+                    body: Some("Killed while migrating, the search index is stale.".into()),
+                    ..found("Migration crash leaves the search index stale")
+                },
+                NewCandidate {
+                    body: Some("The migration's backup is not removed after a crash.".into()),
+                    ..found("Backup kept forever")
+                },
+                found("Typo in the README"),
+            ],
+            "f",
+        )
+        .unwrap();
+    let close = s.similar_candidates(ids[0], 5).unwrap();
+    assert_eq!(close[0].candidate.id, ids[1]);
+    assert!(close[0].alike);
+    assert!(close.iter().all(|c| c.candidate.id != ids[3]));
+    if let Some(backup) = close.iter().find(|c| c.candidate.id == ids[2]) {
+        assert!(!backup.alike, "shares the code's words only");
+    }
+    assert!(s.similar_candidates(ids[3], 5).unwrap().is_empty());
+}

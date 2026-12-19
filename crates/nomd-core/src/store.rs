@@ -754,6 +754,19 @@ impl Store {
     }
 
     pub fn create_item(&mut self, new: NewItem) -> Result<i64> {
+        self.create_item_with(new, |_, _| Ok(()))
+    }
+
+    /// [`Store::create_item`], with `also` written in the same transaction
+    /// once the item exists (its id given): a refusal there creates
+    /// nothing. The promotion of a review round's candidate keeps the
+    /// item's id on it this way (`rounds`), so a promotion cut midway
+    /// never leaves an item its candidate does not know.
+    pub(crate) fn create_item_with(
+        &mut self,
+        new: NewItem,
+        also: impl FnOnce(&Writer<'_>, i64) -> Result<()>,
+    ) -> Result<i64> {
         let (title, body, due) = self.checked_new(&new)?;
         self.write(|w| {
             // Again under the lock: the parent may have closed since.
@@ -786,6 +799,7 @@ impl Store {
             for tag in &new.tags {
                 w.add_tag(id, tag)?;
             }
+            also(w, id)?;
             Ok(id)
         })
     }
@@ -3830,7 +3844,7 @@ pub(crate) fn link_id(src: i64, kind: LinkKind, dst: i64) -> String {
 /// one line per item (`ls`, `todo`, the children in `show`, the start's
 /// lists and index), where what follows a break would read as another
 /// entry or a section of nomd's own.
-fn clean_title(title: &str) -> Result<&str> {
+pub(crate) fn clean_title(title: &str) -> Result<&str> {
     let t = title.trim();
     if t.is_empty() {
         Err(Error::invalid("title is empty"))
@@ -3856,7 +3870,7 @@ fn check_reason(reason: &str) -> Result<()> {
     Ok(())
 }
 
-fn clean_opt(text: Option<&str>) -> Option<&str> {
+pub(crate) fn clean_opt(text: Option<&str>) -> Option<&str> {
     text.map(str::trim).filter(|t| !t.is_empty())
 }
 

@@ -1043,14 +1043,15 @@ fn handle(
                 }
                 store.set_agent(input.agent_id.clone());
                 args.clone_from(&input.agent_type);
+                let guide = subagent_guide(&store)?;
                 store.record_text(
                     "start",
                     Piece::Guide,
                     Some("SubagentStart"),
-                    SUBAGENT_GUIDE,
+                    &guide,
                     &DEFAULT_COUNTER,
                 )?;
-                Ok(context_output(event, SUBAGENT_GUIDE))
+                Ok(context_output(event, &guide))
             }
             Event::SubagentStop => {
                 if store.attach_session(session)?.is_none() {
@@ -1176,6 +1177,29 @@ done, with what it checked) or returns it (in_progress, what is missing in `reas
 project's topics (`list_topics`).
 - Do not call `record_session`: the agent that started you records the session's handoff. \
 Never write TODO.md, NOTES.md or similar files.";
+
+/// [`SUBAGENT_GUIDE`], with a line for each review round open (#431):
+/// what a subagent reviewing for one finds goes into the round, not into
+/// the items, which only the promotion makes. Without an open round, the
+/// guide alone: it weighs nothing more on every other subagent.
+pub fn subagent_guide(store: &Store) -> nomd_core::Result<String> {
+    let mut guide = SUBAGENT_GUIDE.to_owned();
+    for r in store.open_rounds()? {
+        guide.push_str(&round_line(&r));
+    }
+    Ok(guide)
+}
+
+/// The line of [`subagent_guide`] for round `r`.
+pub fn round_line(r: &nomd_core::rounds::Round) -> String {
+    format!(
+        "\n- Review round {id} (for #{item}) is open: if you review for it, each finding goes to \
+         `nomd round add {id}` (JSON on the standard input; `nomd round add --help`), not to \
+         items: the confirmed ones become items when the round is promoted.",
+        id = r.id,
+        item = r.item_id
+    )
+}
 
 /// What the Stop hook shows the owner when the turn left items waiting on
 /// them (#554, decision #591): each with its question and alternatives,

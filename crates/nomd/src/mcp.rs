@@ -1650,10 +1650,33 @@ impl Nomd {
             None => {}
         }
         let text = format!("{title}\n{}", body.as_deref().unwrap_or(""));
-        let (id, tags, cited) = self.with(true, |s| {
+        let (id, tags, cited, rounds) = self.with(true, |s| {
             let id = s.create_item(new)?;
-            Ok((id, s.show(id)?.tags, s.unlinked_citations(id, &text, "")?))
+            // A subagent while a review round is open (#431): if this is a
+            // finding of the round, it belongs there.
+            let rounds = if s.actor().agent.is_some() {
+                s.open_rounds()?
+            } else {
+                Vec::new()
+            };
+            Ok((
+                id,
+                s.show(id)?.tags,
+                s.unlinked_citations(id, &text, "")?,
+                rounds,
+            ))
         })?;
+        let rounds: String = rounds
+            .iter()
+            .map(|r| {
+                format!(
+                    "\nReview round {} (for #{}) is open: if #{id} is a finding of that round, \
+                     discard it (set_status discarded) and add it to the round instead: `nomd \
+                     round add {}`. The round's findings become items only when promoted.",
+                    r.id, r.item_id, r.id
+                )
+            })
+            .collect();
         // What a decision contradicts first (#494), then what it bears on.
         let links = format!(
             "{}{}{}",
@@ -1662,7 +1685,7 @@ impl Nomd {
             crate::similar::citation_note(id, &cited, &found.suggested(), Via::Mcp)
         );
         let note = crate::kind_judge::second_opinion(&reading, id, kind, &tags, Via::Mcp);
-        Ok(format!("created #{id}\n{warn}{links}{note}")
+        Ok(format!("created #{id}\n{warn}{links}{note}{rounds}")
             .trim_end()
             .to_owned())
     }
@@ -2034,12 +2057,12 @@ impl Nomd {
             // subagent's conversation gets the subagent's.
             if pointer && !s.guide_given()? {
                 let guide = if s.actor().agent.is_some() {
-                    crate::hook::SUBAGENT_GUIDE
+                    crate::hook::subagent_guide(s)?
                 } else {
-                    nomd_core::context::GUIDE
+                    nomd_core::context::GUIDE.to_owned()
                 };
-                s.record_text("pulled", Piece::Guide, Some("MCP todo"), guide, counter)?;
-                out.push_str(guide);
+                s.record_text("pulled", Piece::Guide, Some("MCP todo"), &guide, counter)?;
+                out.push_str(&guide);
                 out.push_str("\n\n");
             }
             // What the start context already put in this conversation is

@@ -1493,6 +1493,61 @@ fn a_subagent_gets_the_whole_item_the_main_conversation_already_has() {
 /// #165: a newer nomd migrates the database while this server runs. The
 /// server refuses every call instead of reading or writing a schema it
 /// does not know, and says to restart it.
+/// #431: while a review round is open, an item a subagent creates is
+/// created, with a word on where a finding of the round goes; the main
+/// conversation's, or any once the round is closed, comes as before.
+#[test]
+fn a_subagent_creating_an_item_during_a_round_is_told_where_findings_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let mut s = Store::open(&db, Actor::default()).unwrap();
+    let review = s
+        .create_item(nomd_core::NewItem::new(
+            nomd_core::Kind::Task,
+            "Review the parser",
+        ))
+        .unwrap();
+    let round = s.open_round(review, None, "orchestrator").unwrap();
+    s.start_session(Some("cc-main")).unwrap();
+    drop(s);
+    let pre_tool_use = |call: &str, agent: Option<&str>| pre_tool_use(&db, "cc-main", call, agent);
+    let mut c = Client::spawn_as(&db, Some("cc-main"));
+    c.initialize();
+    let note = format!("Review round {round} (for #{review}) is open");
+
+    pre_tool_use("tu-1", Some("agent-a"));
+    let sub = c.ok_call(
+        "create_item",
+        json!({"title": "Lexer drops the last token", "kind": "bug"}),
+        "tu-1",
+    );
+    assert!(sub.starts_with("created #"), "{sub}");
+    assert!(sub.contains(&note), "{sub}");
+    assert!(sub.contains(&format!("nomd round add {round}")), "{sub}");
+    pre_tool_use("tu-2", None);
+    let main = c.ok_call(
+        "create_item",
+        json!({"title": "Release notes for 0.4", "kind": "task"}),
+        "tu-2",
+    );
+    assert!(!main.contains("round"), "{main}");
+    c.close();
+
+    let mut s = Store::open(&db, Actor::default()).unwrap();
+    s.close_round(round, false).unwrap();
+    drop(s);
+    let mut c = Client::spawn_as(&db, Some("cc-main"));
+    c.initialize();
+    pre_tool_use("tu-3", Some("agent-a"));
+    let sub = c.ok_call(
+        "create_item",
+        json!({"title": "Comment parsing is slow", "kind": "debt"}),
+        "tu-3",
+    );
+    assert!(!sub.contains("round"), "{sub}");
+    c.close();
+}
+
 #[test]
 fn a_database_migrated_under_the_server_is_refused() {
     let dir = tempfile::tempdir().unwrap();

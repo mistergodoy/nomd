@@ -788,6 +788,36 @@ needs, one title line each: the ones linked to it, plus those sharing a file
 or topic with it or matching its text that the relevance judge keeps.
 `nomd context --claim N` previews the list.
 
+### Review rounds by agents
+
+A review of the whole code by a team of subagents finds a lot, and much of
+it turns out wrong or said twice. `nomd round` keeps what they find out of
+the items until it is checked: candidates live in tables of their own, so
+the to-do list, the context, the search, the judges and the export never
+see them, and only the confirmed ones become items, at the promotion.
+
+```sh
+nomd round open --for 112                        # a round for the review task #112
+nomd round add 1 --as finder-3 < finding.json    # each finding as JSON: title, severity, files, evidence...
+nomd round batch 1 --size 10                     # batches to check, a unit's findings together
+nomd round next 1 --as checker-2                 # take a batch (after a cut, the same name takes it back)
+nomd round verdict C12 confirmed --note "reproduced" --as checker-2
+nomd round verdict C14 duplicate --of C12
+nomd round status 1                              # where it stands, who holds what
+nomd round promote 1 --dry-run                   # what each would become; nothing written, no judge asked
+nomd round promote 1                             # the items; run again, nothing is made twice
+nomd round summary 1                             # the text of the note that sums it up
+```
+
+Each step is one command per finding or verdict, so nothing is rewritten
+and a reviewer cut off by a usage limit loses nothing. A secret is refused
+when the finding comes in, not at the end. The same finding written twice
+is pointed out when it is added (`nomd round similar` lists the closest);
+the judge of what is already recorded runs only at the promotion, against
+the items that existed. A subagent started while a round is open is told
+where its findings go, and one that creates an item instead is reminded.
+The rounds and their candidates are on the **Rounds** page of `nomd web`.
+
 ## Compared with
 
 | | Markdown (Memory Bank, `CLAUDE.md`, `TODO.md`) | Beads (`bd`) | nomd |

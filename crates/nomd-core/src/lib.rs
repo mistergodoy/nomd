@@ -22,6 +22,7 @@ pub mod metrics;
 mod model;
 pub mod process;
 pub mod render;
+pub mod rounds;
 pub mod search;
 pub mod secrets;
 pub mod session_log;

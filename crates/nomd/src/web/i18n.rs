@@ -530,6 +530,39 @@ pub fn pt(en: &str) -> Option<&'static str> {
         "There is no item #{}." => "Não existe o item #{}.",
         "No page at {}." => "Não há página em {}.",
         "Error" => "Erro",
+        // Review rounds (#431).
+        "Rounds" => "Rodadas",
+        "Review rounds" => "Rodadas de revisão",
+        "No review round yet: an agent opens one with nomd round open." => {
+            "Nenhuma rodada de revisão ainda: um agente abre uma com nomd round open."
+        }
+        "What review rounds by agents found: candidates out of the items until promoted." => {
+            "O que as rodadas de revisão por agentes acharam: candidatos fora dos itens até a \
+             promoção."
+        }
+        "Round" => "Rodada",
+        "For" => "Para",
+        "State" => "Estado",
+        "Candidates" => "Candidatos",
+        "Candidate" => "Candidato",
+        "To check" => "A conferir",
+        "to check" => "a conferir",
+        "Confirmed" => "Confirmados",
+        "Promoted" => "Promovidos",
+        "For {}, opened {} by {}; {} candidate(s), {} to check, {} promoted, {} confirmed to promote." => {
+            "Para {}, aberta em {} por {}; {} candidato(s), {} a conferir, {} promovido(s), {} \
+             confirmado(s) a promover."
+        }
+        "Batches" => "Lotes",
+        "Batch" => "Lote",
+        "Units" => "Unidades",
+        "Held by" => "Com",
+        "Severity" => "Gravidade",
+        "Unit" => "Unidade",
+        "Verdict" => "Veredito",
+        "Item" => "Item",
+        "lead" => "pista",
+        "Review round {}: {}" => "Rodada de revisão {}: {}",
         _ => return None,
     })
 }

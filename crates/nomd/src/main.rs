@@ -14,6 +14,7 @@ mod mcp;
 mod output;
 mod owners;
 mod relevance;
+mod round;
 mod session_dbs;
 mod similar;
 mod summary;
@@ -434,6 +435,22 @@ enum Command {
         /// With --tag: only items with every topic given.
         #[arg(long, requires = "tags")]
         all_tags: bool,
+    },
+    /// Review rounds by agents (#431): what the reviewers find waits in
+    /// the round, out of the items (the to-do list, the context, the
+    /// search and the judges never see it), is checked in batches, one
+    /// verdict per command, and only the confirmed findings become items,
+    /// at the promotion.
+    ///
+    /// The orchestrator opens the round (`open --for`); each reviewer adds
+    /// what it finds (`add`, JSON on the standard input); the candidates
+    /// go in batches (`batch`), each checked by the reviewer that takes it
+    /// (`next --as`), a verdict per candidate (`verdict`); then `promote
+    /// --dry-run`, `promote`, `summary` (the text of the note) and
+    /// `close`. `status` and `next` pick a round up where a cut left it.
+    Round {
+        #[command(subcommand)]
+        command: round::RoundCommand,
     },
     /// Rules for the agent (what CLAUDE.md used to hold).
     Rule {
@@ -1303,7 +1320,7 @@ fn update(store: &mut Store, a: UpdateArgs) -> Result<()> {
 /// writes; the mark taken off and CRLF read as LF, as a body typed in
 /// would come. What does not read whole is refused, never recorded with
 /// letters lost (as `import-md` does, #351), and so is a file with no text.
-fn text_file(path: &Path) -> Result<String> {
+pub(crate) fn text_file(path: &Path) -> Result<String> {
     let raw = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let mdarchive::Text { text, lost } = mdarchive::decode(&raw);
     if let Some(why) = lost {
@@ -2176,6 +2193,7 @@ fn dispatch(
             start,
         } => answer_owner(store, id, choice, text, release, start)?,
         Command::Review { action } => review(store, action)?,
+        Command::Round { command } => round::run(store, command)?,
         Command::Link { src, kind, dst } => {
             store.link(src, kind, dst)?;
             outln!("#{src} {kind} #{dst}");
