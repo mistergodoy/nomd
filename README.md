@@ -390,14 +390,58 @@ agent is told to use the CLI, which does the same, handoff included
 
 ## Other harnesses
 
-`init --hooks` installs Claude Code's hooks; this nomd installs no other
-harness's yet. Its MCP server works in any harness that runs a stdio
-server: register `nomd mcp --harness <h>` there, and its instructions carry
-the whole usage guide (with Claude Code's hooks in the same worktree they
-would only point to the guide those hooks bring).
+`init --hooks` installs Claude Code's hooks, and `init --harness codex`
+Codex's. In any other harness that runs a stdio MCP server, nomd works
+through its MCP server: register `nomd mcp --harness <h>` there, and its
+instructions carry the whole usage guide (where nomd's start hook runs, they
+only point to the guide that hook brings).
+
+### Codex (CLI, IDE extension, ChatGPT desktop)
 
 ```sh
-nomd init --harness codex     # the database, and what is left to do in Codex
+cd your-repo
+nomd init --harness codex     # database + .codex/hooks.json + .codex/config.toml
+```
+
+Codex's CLI, its IDE extension and the ChatGPT desktop app, which runs
+Codex, read the same project files. `init --harness codex` writes, in the
+worktree's `.codex/`:
+
+- `hooks.json`: nomd's hooks in Codex's format, each as `nomd hook
+  --harness codex <event>`. Codex runs a hook's command through a shell
+  (`cmd /C`, with no window, on Windows). SessionEnd gets the 3 seconds Codex
+  allows it at most, the others 30.
+- `config.toml`: the MCP server, `[mcp_servers.nomd]`, running `nomd mcp
+  --harness codex`, with nomd's variables passed on (`env_vars`: `NOMD_DB`
+  and the judges'). Codex gives an MCP server only a few variables of its
+  own.
+
+Both are merged into what is there: other hooks and servers, the settings
+and the TOML's comments are kept, and a second run changes nothing. `.codex/`
+goes into the repository's `.git/info/exclude`. Codex reads a project's
+`.codex/` only once you trust the project, and runs its hooks only once you
+have reviewed them: open Codex in the project, trust it, and run `/hooks` to
+trust nomd's (a hook that changes asks again). Codex also asks before each
+call of nomd's tools, and `codex exec` refuses them, unless you approve them:
+`default_tools_approval_mode = "approve"` under `[mcp_servers.nomd]`, which
+`init` leaves to you. Then start a new session.
+
+With the hooks, Codex gets what Claude Code gets: the start, the context of
+each message, the rules before shell commands, the handoff asked for at the
+end of a turn, and the start again after a compaction (SessionStart
+`compact`). Codex passes on about 2,500 tokens of a hook's text whole,
+counting a token as 4 bytes of UTF-8, so there the start is cut in bytes,
+not in characters (accented or Chinese text takes 2 or 3 bytes a letter); on
+Windows Codex runs shell commands with PowerShell, and the rules read them
+so. Each MCP call works in the conversation that makes it, by the call's id
+and the session Codex sends in `_meta` (`callId`, `sessionId`); the agent's
+`nomd` commands take their session from `CODEX_SESSION_ID`. A subagent works
+in its parent's session, under its own id.
+
+### Kimi Code, OpenCode, ZCode
+
+```sh
+nomd init --harness kimi      # the database, and what is left to do in Kimi Code
 ```
 
 There nomd works through the MCP server alone: the agent starts from
@@ -414,7 +458,7 @@ died, keeps it open until then.
 | Harness | MCP server | nomd's hooks | Session of the agent's `nomd` |
 |---|---|---|---|
 | Claude Code | `claude mcp add nomd -- nomd mcp` | `nomd init --hooks` | `CLAUDE_CODE_SESSION_ID` |
-| Codex (CLI, IDE extension, ChatGPT desktop) | stdio, `--harness codex` | not yet | not read yet |
+| Codex (CLI, IDE extension, ChatGPT desktop) | `nomd init --harness codex` (`.codex/config.toml`) | `nomd init --harness codex` (`.codex/hooks.json`) | `CODEX_SESSION_ID` |
 | Kimi Code | stdio, `--harness kimi`; it does not read a server's instructions, so the guide does not reach the agent | not yet | `KIMI_CODE_SESSION_ID` |
 | OpenCode | stdio, `--harness opencode` | not yet (it takes a plugin) | `OPENCODE_SESSION_ID` |
 | ZCode (Z.ai) | stdio, `--harness zcode` | not yet | `CLAUDE_CODE_SESSION_ID`, which ZCode sets |
@@ -422,16 +466,17 @@ died, keeps it open until then.
 
 The agent's `nomd` commands take their session from the first of
 `NOMD_SESSION_ID` (nomd's own, for adapters), `CLAUDE_CODE_SESSION_ID`,
-`KIMI_CODE_SESSION_ID` and `OPENCODE_SESSION_ID` that is set; a tool call
-that names its session in `_meta` (OpenCode's `ai.opencode/sessionID`,
-ChatGPT's `openai/session`) works in it, before any variable, and the
-server opens it under that id when no hook has it open. The hooks
-themselves take each harness's input in the format Codex, Kimi Code and
-ZCode copied from Claude Code, as `nomd hook --harness <h> <event>`: the
-harness goes before the event, so a nomd older than that fails without
-blocking (written after the event, the hook is refused: an older nomd would
-block the message on it). DeepSeek and GLM are models: used through Claude
-Code, Codex or OpenCode, nomd works as that harness allows.
+`KIMI_CODE_SESSION_ID`, `OPENCODE_SESSION_ID` and `CODEX_SESSION_ID` that is
+set; a tool call that names its session in `_meta` (OpenCode's
+`ai.opencode/sessionID`, ChatGPT's `openai/session`, Codex's `sessionId` to
+`--harness codex`) works in it, before any variable, and the server opens it
+under that id when no hook has it open. The hooks themselves take each
+harness's input in the format Codex, Kimi Code and ZCode copied from Claude
+Code, as `nomd hook --harness <h> <event>`: the harness goes before the
+event, so a nomd older than that fails without blocking (written after the
+event, the hook is refused: an older nomd would block the message on it).
+DeepSeek and GLM are models: used through Claude Code, Codex or OpenCode,
+nomd works as that harness allows.
 
 ## Migrating from markdown to the database
 

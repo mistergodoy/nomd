@@ -64,6 +64,10 @@
 //! past that the agent gets a file path and the first 2,000 characters,
 //! and is not asked to read the file (#127). So the start stays under
 //! `START_CHARS` ([`utf16_len`]), the start hook's notes included (#244).
+//! Codex passes on about 2,500 tokens, which it counts as a quarter of the
+//! text's bytes of UTF-8, and past that gives a preview and the path of
+//! the whole: there the start stays under `START_CHARS` bytes (#649). The
+//! harness that runs the hook says which ([`HookLimit`]).
 //! The title lines come last and give way first. A recorded piece that
 //! still does not fit (a pending handoff, an `always` rule, even the
 //! brief) is left out whole, never cut: it is not recorded, so nothing
@@ -363,6 +367,42 @@ const LEFT_OUT_IDS: usize = 8;
 /// units (a character outside the BMP counts two).
 pub fn utf16_len(text: &str) -> usize {
     text.encode_utf16().count()
+}
+
+/// What the harness that runs the hooks passes on whole of a hook's text,
+/// and how it measures it (#244, #649): the start stays under
+/// [`START_CHARS`] of its measure ([`HookLimit::len`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HookLimit {
+    /// 10,000 characters as JavaScript counts them ([`utf16_len`]); past
+    /// that the agent gets a file path and the first 2,000 characters.
+    #[default]
+    ClaudeCode,
+    /// About 2,500 tokens by default (a hook's `additionalContextLimit`
+    /// changes it), each counted as 4 bytes of UTF-8: 10,000 bytes. Past
+    /// that the agent gets the head and tail of the text and the path of
+    /// the whole (Codex's `output_spill.rs`, rust-v0.178.0). Accented
+    /// Portuguese takes two bytes a letter, Chinese three: measured in
+    /// characters, the start would go past it.
+    Codex,
+}
+
+impl HookLimit {
+    /// `text`'s length in this harness's measure.
+    pub fn len(self, text: &str) -> usize {
+        match self {
+            HookLimit::ClaudeCode => utf16_len(text),
+            HookLimit::Codex => text.len(),
+        }
+    }
+
+    /// The limit, as the start's closing lines name it.
+    fn named(self) -> &'static str {
+        match self {
+            HookLimit::ClaudeCode => "the 10,000 characters Claude Code passes on in full",
+            HookLimit::Codex => "the 2,500 tokens Codex passes on in full",
+        }
+    }
 }
 
 // Scores (tuned in Phase 6 from the injection metrics).
@@ -695,10 +735,12 @@ struct Builder<'a> {
     interrupt: Option<crate::Interrupt>,
     budget: usize,
     used: usize,
-    /// The text's length cap, in [`utf16_len`] (the start's, #244; no cap
-    /// elsewhere), and its length so far, the preamble included.
+    /// The text's length cap, in `limit`'s measure (the start's, #244; no
+    /// cap elsewhere), and its length so far, the preamble included.
     chars_max: usize,
     chars: usize,
+    /// The harness's measure of the text ([`Builder::measured_for`]).
+    limit: HookLimit,
     /// Opens the text ([`Builder::finish`]); counted from the start (#154).
     preamble: &'static str,
     out: String,
@@ -776,6 +818,7 @@ impl<'a> Builder<'a> {
             } else {
                 utf16_len(preamble) + 1
             },
+            limit: HookLimit::ClaudeCode,
             preamble,
             out: String::new(),
             section: None,
@@ -783,6 +826,17 @@ impl<'a> Builder<'a> {
             index: Vec::new(),
             overflow: 0,
         })
+    }
+
+    /// The text measured as `limit`'s harness measures it from here on,
+    /// the preamble included (#649). Before anything goes in.
+    fn measured_for(&mut self, limit: HookLimit) {
+        self.limit = limit;
+        self.chars = if self.preamble.is_empty() {
+            0
+        } else {
+            limit.len(self.preamble) + 1
+        } + limit.len(&self.out);
     }
 
     /// Whether this session already got `target` in the current epoch and
@@ -923,7 +977,7 @@ impl<'a> Builder<'a> {
             text.push('\n');
         }
         let cost = self.counter.tokens(&header) + self.counter.tokens(&text);
-        let chars = utf16_len(&header) + utf16_len(&text);
+        let chars = self.limit.len(&header) + self.limit.len(&text);
         if self.used + cost > self.budget || self.chars + chars > self.chars_max {
             return false;
         }
@@ -961,7 +1015,7 @@ impl<'a> Builder<'a> {
         title_only: bool,
     ) {
         self.out.push_str(&text);
-        self.chars += utf16_len(&text);
+        self.chars += self.limit.len(&text);
         self.records.push(Record {
             target,
             piece,
@@ -1702,10 +1756,11 @@ fn titles_cut_note(cut: &[String]) -> String {
     out
 }
 
-/// What the start of a session left out, whole, to stay under Claude
-/// Code's limit (#244), for its closing lines.
+/// What the start of a session left out, whole, to stay under the limit of
+/// the harness's (#244, #649, `limit`), for its closing lines.
 #[derive(Default)]
 struct LeftOut {
+    limit: HookLimit,
     /// Lines of the start's own (the time, what is due, the markdown files).
     lines: Vec<&'static str>,
     brief: bool,
@@ -1747,9 +1802,10 @@ impl LeftOut {
         }
         let mut out = String::new();
         if !whole.is_empty() {
-            out.push_str(
-                "Left out whole, to keep this text under the 10,000 characters Claude Code \
-                 passes on in full:\n",
+            let _ = writeln!(
+                out,
+                "Left out whole, to keep this text under {}:",
+                self.limit.named()
             );
             for line in whole {
                 out.push_str(&line);
@@ -1764,7 +1820,7 @@ impl LeftOut {
     /// recorded has been placed: only which titles do not fit is not known
     /// yet, and `titles` is the most their closing lines can be.
     fn room(&self, titles: &[String]) -> usize {
-        utf16_len("## left out\n") + self.note(titles).map_or(0, |n| utf16_len(&n))
+        self.limit.len("## left out\n") + self.note(titles).map_or(0, |n| self.limit.len(&n))
     }
 }
 
@@ -2214,9 +2270,9 @@ impl Store {
     }
 
     /// Context for the start of a session (SessionStart hook), within
-    /// `START_CHARS`.
+    /// `START_CHARS` (Claude Code's measure).
     pub fn context_start(&self, budget: usize, counter: &dyn TokenCounter) -> Result<Context> {
-        self.start_context(true, budget, START_CHARS, counter)
+        self.start_context(true, budget, START_CHARS, HookLimit::ClaudeCode, counter)
     }
 
     /// Context for a session that starts again in the same epoch (a
@@ -2225,20 +2281,22 @@ impl Store {
     /// the guide, the brief, the open sessions or the to-do lines. Empty
     /// when nothing is new.
     pub fn context_resume(&self, budget: usize, counter: &dyn TokenCounter) -> Result<Context> {
-        self.start_context(false, budget, START_CHARS, counter)
+        self.start_context(false, budget, START_CHARS, HookLimit::ClaudeCode, counter)
     }
 
     /// [`Store::context_start`], or with `resume` [`Store::context_resume`],
-    /// within `chars` characters ([`utf16_len`]) instead of `START_CHARS`:
-    /// the start hook keeps room for its own notes (#244).
+    /// within `chars` of `limit`'s measure instead of `START_CHARS`
+    /// characters: the start hook keeps room for its own notes (#244), and
+    /// measures as the harness that runs it does (#649).
     pub fn context_start_within(
         &self,
         resume: bool,
         budget: usize,
         chars: usize,
+        limit: HookLimit,
         counter: &dyn TokenCounter,
     ) -> Result<Context> {
-        self.start_context(!resume, budget, chars, counter)
+        self.start_context(!resume, budget, chars, limit, counter)
     }
 
     fn start_context(
@@ -2246,6 +2304,7 @@ impl Store {
         full: bool,
         budget: usize,
         chars: usize,
+        limit: HookLimit,
         counter: &dyn TokenCounter,
     ) -> Result<Context> {
         let mark = self.event_mark()?;
@@ -2255,6 +2314,7 @@ impl Store {
             RESUME_PREAMBLE
         };
         let mut b = Builder::new(self, counter, "start", budget, mark, preamble)?;
+        b.measured_for(limit);
 
         // The title lines come last, with the room the budget has left and
         // at least `START_TITLES_MAX` percent of it (#98).
@@ -2267,15 +2327,18 @@ impl Store {
         let all_cut: Vec<String> = titles.iter().flat_map(|s| s.place(|_| false)).collect();
         // What comes before the titles was recorded, and what is recorded
         // is read whole (#172): the brief and the pending handoffs were held
-        // to the budget when written, the rest is short. Only Claude Code's
-        // limit holds it (#244): a piece past it is left out whole, never
+        // to the budget when written, the rest is short. Only the harness's
+        // limit holds it (#244, #649): a piece past it is left out whole, never
         // cut, and not recorded, so nothing counts it as given; the closing
         // lines name it and where it is. The title lines come after it all:
         // they give way first.
         b.budget = usize::MAX;
         b.chars_max =
-            chars.saturating_sub(START_TAIL_CHARS + utf16_len(&titles_cut_note(&all_cut)));
-        let mut left = LeftOut::default();
+            chars.saturating_sub(START_TAIL_CHARS + limit.len(&titles_cut_note(&all_cut)));
+        let mut left = LeftOut {
+            limit,
+            ..LeftOut::default()
+        };
 
         // The time, first: the handoffs and items below are dated in UTC.
         if full {
@@ -2352,7 +2415,7 @@ impl Store {
         // The agent calls show for an item it needs; a message about one
         // still brings its body. Recorded as `title_only`. Their room
         // is what the budget has left, and at least `START_TITLES_MAX`
-        // percent of it, under Claude Code's limit less the room the
+        // percent of it, under the harness's limit less the room the
         // closing lines take. What did not fit is counted per section, as
         // entries of its own kind, with where it is listed (#310).
         let mut cut = Vec::new();

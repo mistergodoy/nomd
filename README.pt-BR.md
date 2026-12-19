@@ -335,14 +335,60 @@ elas, o agente é orientado a usar a CLI, que faz o mesmo, handoff inclusive
 
 ## Outros harnesses
 
-O `init --hooks` instala os hooks do Claude Code; este nomd ainda não
-instala os de nenhum outro harness. O servidor MCP funciona em qualquer
-harness que rode um servidor stdio: registre lá `nomd mcp --harness <h>`, e
-as instruções dele levam o guia de uso inteiro (com os hooks do Claude Code
-na mesma worktree, elas só apontariam para o guia que esses hooks trazem).
+O `init --hooks` instala os hooks do Claude Code, e o `init --harness codex`
+os do Codex. Em qualquer outro harness que rode um servidor MCP stdio, o
+nomd funciona pelo servidor MCP: registre lá `nomd mcp --harness <h>`, e as
+instruções dele levam o guia de uso inteiro (onde o hook de início do nomd
+roda, elas só apontam para o guia que esse hook traz).
+
+### Codex (CLI, extensão de IDE, ChatGPT desktop)
 
 ```sh
-nomd init --harness codex     # o banco, e o que falta fazer no Codex
+cd seu-repo
+nomd init --harness codex     # banco + .codex/hooks.json + .codex/config.toml
+```
+
+A CLI do Codex, a extensão de IDE e o aplicativo ChatGPT desktop, que roda o
+Codex, leem os mesmos arquivos do projeto. O `init --harness codex` grava,
+no `.codex/` da worktree:
+
+- `hooks.json`: os hooks do nomd no formato do Codex, cada um como `nomd
+  hook --harness codex <evento>`. O Codex roda o comando de um hook por um
+  shell (`cmd /C`, sem janela, no Windows). O SessionEnd ganha os 3 segundos
+  que o Codex permite a ele no máximo, os outros 30.
+- `config.toml`: o servidor MCP, `[mcp_servers.nomd]`, rodando `nomd mcp
+  --harness codex`, com as variáveis do nomd repassadas (`env_vars`: o
+  `NOMD_DB` e as dos juízes). O Codex só dá a um servidor MCP poucas
+  variáveis próprias.
+
+Os dois são mesclados com o que já existe: outros hooks e servidores, as
+configurações e os comentários do TOML ficam, e rodar de novo não muda nada.
+O `.codex/` entra no `.git/info/exclude` do repositório. O Codex só lê o
+`.codex/` de um projeto em que você confia, e só roda os hooks dele depois
+que você os revisa: abra o Codex no projeto, confie nele e rode `/hooks`
+para confiar nos do nomd (um hook que muda pergunta de novo). O Codex também
+pergunta antes de cada chamada das ferramentas do nomd, e o `codex exec` as
+recusa, a menos que você as aprove: `default_tools_approval_mode =
+"approve"` em `[mcp_servers.nomd]`, que o `init` deixa para você. Depois
+abra uma sessão nova.
+
+Com os hooks, o Codex recebe o que o Claude Code recebe: o início, o
+contexto de cada mensagem, as regras antes dos comandos de shell, o pedido
+de handoff no fim do turno e o início de novo depois de uma compactação (o
+`compact` do SessionStart). O Codex passa inteiros cerca de 2.500 tokens do
+texto de um hook, contando um token como 4 bytes de UTF-8, então lá o
+início é cortado em bytes, não em caracteres (texto acentuado ou em chinês
+ocupa 2 ou 3 bytes por letra); no Windows o Codex roda os comandos de shell
+com o PowerShell, e as regras os leem assim. Cada chamada MCP trabalha na
+conversa que a faz, pelo id da chamada e pela sessão que o Codex manda no
+`_meta` (`callId`, `sessionId`); os comandos `nomd` do agente tomam a sessão
+do `CODEX_SESSION_ID`. Um subagente trabalha na sessão de quem o abriu, com
+um id próprio.
+
+### Kimi Code, OpenCode, ZCode
+
+```sh
+nomd init --harness kimi      # o banco, e o que falta fazer no Kimi Code
 ```
 
 Lá o nomd funciona só pelo servidor MCP: o agente começa pelo `todo` e
@@ -359,7 +405,7 @@ de ele cair, a mantém aberta até lá.
 | Harness | Servidor MCP | Hooks do nomd | Sessão do `nomd` do agente |
 |---|---|---|---|
 | Claude Code | `claude mcp add nomd -- nomd mcp` | `nomd init --hooks` | `CLAUDE_CODE_SESSION_ID` |
-| Codex (CLI, extensão de IDE, ChatGPT desktop) | stdio, `--harness codex` | ainda não | ainda não lida |
+| Codex (CLI, extensão de IDE, ChatGPT desktop) | `nomd init --harness codex` (`.codex/config.toml`) | `nomd init --harness codex` (`.codex/hooks.json`) | `CODEX_SESSION_ID` |
 | Kimi Code | stdio, `--harness kimi`; ele não lê as instruções do servidor, então o guia não chega ao agente | ainda não | `KIMI_CODE_SESSION_ID` |
 | OpenCode | stdio, `--harness opencode` | ainda não (pede um plugin) | `OPENCODE_SESSION_ID` |
 | ZCode (Z.ai) | stdio, `--harness zcode` | ainda não | `CLAUDE_CODE_SESSION_ID`, que o ZCode define |
@@ -367,18 +413,18 @@ de ele cair, a mantém aberta até lá.
 
 Os comandos `nomd` do agente tomam a sessão da primeira que estiver
 definida entre `NOMD_SESSION_ID` (a do nomd, para adaptadores),
-`CLAUDE_CODE_SESSION_ID`, `KIMI_CODE_SESSION_ID` e `OPENCODE_SESSION_ID`; a
-chamada de ferramenta que nomeia a sessão no `_meta` (o
-`ai.opencode/sessionID` do OpenCode, o `openai/session` do ChatGPT)
-trabalha nela, antes de qualquer variável, e o servidor a abre com esse id
-quando nenhum hook a tem aberta. Os hooks em si recebem a entrada de
-cada harness no formato que Codex, Kimi Code e ZCode copiaram do Claude
-Code, como `nomd hook --harness <h> <evento>`: o harness vem antes do
-evento, para um nomd mais antigo que isso falhar sem bloquear (escrito
-depois do evento, o hook é recusado: um nomd mais antigo bloquearia a
-mensagem com ele). DeepSeek e
-GLM são modelos: usados pelo Claude Code, pelo Codex ou pelo OpenCode, o
-nomd funciona como aquele harness permite.
+`CLAUDE_CODE_SESSION_ID`, `KIMI_CODE_SESSION_ID`, `OPENCODE_SESSION_ID` e
+`CODEX_SESSION_ID`; a chamada de ferramenta que nomeia a sessão no `_meta`
+(o `ai.opencode/sessionID` do OpenCode, o `openai/session` do ChatGPT, o
+`sessionId` do Codex para o `--harness codex`) trabalha nela, antes de
+qualquer variável, e o servidor a abre com esse id quando nenhum hook a tem
+aberta. Os hooks em si recebem a entrada de cada harness no formato que
+Codex, Kimi Code e ZCode copiaram do Claude Code, como `nomd hook --harness
+<h> <evento>`: o harness vem antes do evento, para um nomd mais antigo que
+isso falhar sem bloquear (escrito depois do evento, o hook é recusado: um
+nomd mais antigo bloquearia a mensagem com ele). DeepSeek e GLM são
+modelos: usados pelo Claude Code, pelo Codex ou pelo OpenCode, o nomd
+funciona como aquele harness permite.
 
 ## Migração do markdown para o banco
 

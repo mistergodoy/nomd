@@ -1,8 +1,9 @@
-//! The harnesses besides Claude Code (#647, #648): `nomd hook --harness
-//! <h> <event>` with each harness's input, the session of the agent's
-//! commands from each harness's variable, the session of an MCP call from
-//! its `_meta`, the MCP server's instructions by harness, and `nomd init
-//! --harness`.
+//! The harnesses besides Claude Code (#647, #648, #649): `nomd hook
+//! --harness <h> <event>` with each harness's input, the session of the
+//! agent's commands from each harness's variable, the session of an MCP
+//! call from its `_meta`, the MCP server's instructions by harness, and
+//! `nomd init --harness` (Codex's files; their exclude from git is in
+//! `git_ops.rs`, where git runs).
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::Path;
@@ -11,10 +12,9 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
 use nomd_core::{Actor, Kind, NewItem, Store, process};
 use serde_json::{Value, json};
 
-/// Every variable a harness puts its session in: the ones nomd reads
-/// (`harness::SESSION_ENV`) and Codex's, which it does not read yet. None
-/// reaches a nomd of these tests from whoever runs them: a test gives the
-/// ones it means.
+/// Every variable a harness puts its session in, the ones nomd reads
+/// (`harness::SESSION_ENV`). None reaches a nomd of these tests from
+/// whoever runs them: a test gives the ones it means.
 const SESSION_VARS: [&str; 5] = [
     "NOMD_SESSION_ID",
     "CLAUDE_CODE_SESSION_ID",
@@ -34,8 +34,8 @@ fn state_dir() -> std::path::PathBuf {
 
 /// The nomd binary in `dir` on the database `db`: out of the git
 /// environment and the sessions of whoever runs the tests, of their
-/// `~/.claude` settings (the home is `dir`), and with no judge or summary.
-/// Every nomd of these tests comes from here.
+/// `~/.claude` settings and Codex's home (the home is `dir`), and with no
+/// judge or summary. Every nomd of these tests comes from here.
 fn nomd_cmd(dir: &Path, db: &Path) -> Command {
     let mut cmd = process::command(env!("CARGO_BIN_EXE_nomd"));
     for (key, _) in std::env::vars_os() {
@@ -51,6 +51,8 @@ fn nomd_cmd(dir: &Path, db: &Path) -> Command {
         cmd.env_remove(var);
     }
     cmd.env_remove("CLAUDE_PROJECT_DIR")
+        .env_remove("CODEX_HOME")
+        .env_remove("CODEX_THREAD_ID")
         .env("NOMD_STATE_DIR", state_dir())
         .env("NOMD_SUMMARY", "off")
         .env("NOMD_RELEVANCE", "off")
@@ -145,6 +147,232 @@ fn kimi(event: &str, session: &str, dir: &Path, more: Value) -> Value {
         .unwrap()
         .extend(more.as_object().unwrap().clone());
     v
+}
+
+/// The base of every Codex hook's input, as its schemas give it
+/// (`codex-rs/hooks/schema/generated`, rust-v0.178.0), with `more`: no
+/// transcript (Codex's own format, and none while it is off).
+fn codex(event: &str, session: &str, dir: &Path, more: Value) -> Value {
+    let mut v = json!({
+        "hook_event_name": event,
+        "session_id": session,
+        "transcript_path": null,
+        "cwd": dir.to_str().unwrap(),
+        "model": "gpt-5.2-codex",
+        "permission_mode": "default",
+    });
+    v.as_object_mut()
+        .unwrap()
+        .extend(more.as_object().unwrap().clone());
+    v
+}
+
+/// #649: Codex's hooks with Codex's input. The start opens the context
+/// window and a resume does not; `compact` opens a new one, as Claude
+/// Code's does. A message brings its context; a subagent's, with its
+/// `agent_id`, too, but it is not the session's last request. The MCP call
+/// finds the record of the PreToolUse hook by Codex's `callId` in
+/// `_meta`, and otherwise works in the session its `sessionId` names; and
+/// SessionEnd ends the session.
+#[test]
+fn codexs_hooks_and_server_work_with_its_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = project(
+        d,
+        &[
+            "Retry the upload on 503",
+            "Split the parser module",
+            "Rename the config loader",
+            "Drop the old cache",
+        ],
+    );
+    let session = "019b2f3c-5d6e-7f80-cx01";
+    let cx = |event: &str, name: &str, more: Value| {
+        hook(d, &db, Some("codex"), event, &codex(name, session, d, more))
+    };
+    let guide = "memory lives in the nomd database";
+    let start = cx(
+        "session-start",
+        "SessionStart",
+        json!({"source": "startup"}),
+    );
+    assert!(context(&start).contains(guide), "{start}");
+    let resume = cx("session-start", "SessionStart", json!({"source": "resume"}));
+    assert!(!context(&resume).contains(guide), "{resume}");
+    let compact = cx(
+        "session-start",
+        "SessionStart",
+        json!({"source": "compact"}),
+    );
+    assert!(context(&compact).contains(guide), "{compact}");
+
+    let prompt = cx(
+        "prompt",
+        "UserPromptSubmit",
+        json!({"turn_id": "t1", "prompt": "what is left in #1?"}),
+    );
+    assert!(
+        context(&prompt).contains("Retry the upload on 503"),
+        "{prompt}"
+    );
+    let sub = json!({"agent_id": "019b2f3c-sub1", "agent_type": "worker"});
+    let started = cx("subagent-start", "SubagentStart", sub.clone());
+    assert!(context(&started).contains("nomd"), "{started}");
+    let mut asked = sub.clone();
+    asked["turn_id"] = json!("t2");
+    asked["prompt"] = json!("look at #2 only");
+    let sub_prompt = cx("prompt", "UserPromptSubmit", asked);
+    assert!(
+        context(&sub_prompt).contains("Split the parser module"),
+        "{sub_prompt}"
+    );
+    let store = Store::open(&db, Actor::default()).unwrap();
+    assert_eq!(
+        store.draft(1).unwrap().last_prompt.as_deref(),
+        Some("what is left in #1?")
+    );
+    drop(store);
+
+    let pre = json!({"turn_id": "t3", "tool_name": "mcp__nomd__claim",
+                     "tool_input": {"id": 3}, "tool_use_id": "call_Zx81"});
+    assert_eq!(cx("pre-tool-use", "PreToolUse", pre), Value::Null);
+    let mut by_sub = sub.clone();
+    by_sub["tool_name"] = json!("mcp__nomd__claim");
+    by_sub["tool_input"] = json!({"id": 4});
+    by_sub["tool_use_id"] = json!("call_Sub4");
+    cx("pre-tool-use", "PreToolUse", by_sub);
+
+    let (mut server, _) = Server::start(d, &db, &["--harness", "codex"], &[]);
+    let turn = json!({"session_id": session, "turn_id": "t3", "sandbox": "workspace-write"});
+    for (item, meta, holder) in [
+        // The hook's record, by Codex's call id.
+        (
+            3,
+            json!({"callId": "call_Zx81", "threadId": session, "x-codex-turn-metadata": turn}),
+            "session-1",
+        ),
+        (
+            4,
+            json!({"callId": "call_Sub4", "sessionId": session, "threadId": "019b2f3c-sub1"}),
+            "session-1/019b2f3c-sub1",
+        ),
+        // No record: the session `sessionId` names.
+        (
+            1,
+            json!({"callId": "call_none", "sessionId": session}),
+            "session-1",
+        ),
+        // Claude Code's key is not where Codex puts the call's id; the
+        // conversation `sessionId` names, which no hook opened, is opened.
+        (
+            2,
+            json!({"claudecode/toolUseId": "call_Zx81", "sessionId": "019b-other"}),
+            "session-2",
+        ),
+    ] {
+        let text = server.call("claim", json!({"id": item}), meta.clone());
+        assert!(
+            text.starts_with(&format!("#{item} claimed by {holder}")),
+            "{meta}: {text}"
+        );
+    }
+    server.close();
+
+    let stop = cx(
+        "stop",
+        "Stop",
+        json!({"turn_id": "t3", "stop_hook_active": false, "last_assistant_message": "done"}),
+    );
+    assert_eq!(stop["decision"], "block", "{stop}");
+    cx("session-end", "SessionEnd", json!({"reason": "other"}));
+    let rows = session_rows(&db);
+    assert_eq!(rows[0].1.as_deref(), Some(session));
+    assert!(rows[0].2, "ended: {rows:?}");
+    assert_eq!(rows[0].3.as_deref(), Some("codex"));
+}
+
+/// #649: Codex's start stays under what Codex passes on whole, in its
+/// measure: bytes of UTF-8 (a quarter of them its tokens). Rules in
+/// accented Portuguese and Chinese fill Claude Code's start in characters
+/// past Codex's 10,000 bytes; Codex's start leaves out more of them, and
+/// says so with Codex's limit.
+#[test]
+fn codexs_start_is_cut_to_codexs_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = project(d, &[]);
+    let mut store = Store::open(&db, Actor::default()).unwrap();
+    let long = "Regra em português: ação, atenção, código, não, você. 規則的文字很長。".repeat(12);
+    for n in 0..16 {
+        store
+            .create_rule("project", &format!("Rule {n}: {long}"), true)
+            .unwrap();
+    }
+    drop(store);
+    let start = |harness, session| {
+        let input = json!({"session_id": session, "cwd": d.to_str().unwrap(), "source": "startup"});
+        context(&hook(d, &db, harness, "session-start", &input)).to_owned()
+    };
+    let claude = start(None, "cc-big");
+    let codex = start(Some("codex"), "cx-big");
+    let limit = nomd_core::context::START_CHARS;
+    assert!(claude.encode_utf16().count() <= limit);
+    assert!(claude.len() > 10_000, "{} bytes", claude.len());
+    assert!(codex.len() <= limit, "{} bytes", codex.len());
+    assert!(
+        codex.contains("under the 2,500 tokens Codex passes on in full"),
+        "{codex}"
+    );
+    assert!(codex.contains("list_rules has them"), "{codex}");
+    assert!(
+        codex.matches("Rule ").count() < claude.matches("Rule ").count(),
+        "{codex}"
+    );
+}
+
+/// #649: on Windows Codex runs its `Bash` tool's commands with PowerShell,
+/// and the rules read them so: a here-document is Bash's, and in
+/// PowerShell the line in it is a command. Claude Code's Bash is Bash.
+#[test]
+fn codexs_bash_is_read_as_the_shell_that_runs_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = project(d, &[]);
+    ok(
+        d,
+        &db,
+        &[
+            "rule",
+            "add",
+            "Tag only from main",
+            "--when-cmd",
+            "git tag*",
+        ],
+        &[],
+    );
+    let command = "cat <<EOF\ngit tag v1.2\nEOF";
+    for (n, (harness, tool, brings)) in [
+        (None, "Bash", false),
+        (None, "PowerShell", true),
+        (Some("codex"), "Bash", cfg!(windows)),
+        (Some("kimi"), "Bash", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let input = json!({"session_id": format!("sh-{n}"), "cwd": d.to_str().unwrap()});
+        hook(d, &db, harness, "session-start", &input);
+        let mut call = input.clone();
+        call["tool_name"] = json!(tool);
+        call["tool_input"] = json!({"command": command});
+        let out = hook(d, &db, harness, "pre-tool-use", &call);
+        assert_eq!(
+            context(&out).contains("Tag only from main"),
+            brings,
+            "{harness:?} {tool}: {out}"
+        );
+    }
 }
 
 /// #648: Kimi Code's input, the message as a list of parts, brings what
@@ -515,18 +743,20 @@ fn a_hook_given_a_database_that_is_not_there_fails_as_claude_codes_does() {
 
 /// #648: the agent's commands work in the session its harness names in the
 /// environment, read in the list's order (`harness::SESSION_ENV`): nomd's
-/// own variable first, then Claude Code's, Kimi Code's and OpenCode's; one
-/// set but blank is passed over; Codex's is not read yet.
+/// own variable first, then Claude Code's, Kimi Code's, OpenCode's and
+/// Codex's (#649: `CODEX_SESSION_ID`, its hooks' `session_id`, not a
+/// subagent's `CODEX_THREAD_ID`); one set but blank is passed over.
 #[test]
 fn the_agents_commands_join_the_session_their_harness_names() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
-    let db = project(d, &["A", "B", "C", "D", "E", "F", "G"]);
+    let db = project(d, &["A", "B", "C", "D", "E", "F", "G", "H"]);
     for (harness, session) in [
         (None, "cc-a"),
         (Some("kimi"), "kimi-b"),
         (Some("opencode"), "oc-c"),
         (Some("opencode"), "nd-d"),
+        (Some("codex"), "019b-cx-e"),
     ] {
         let input = json!({"session_id": session, "cwd": d.to_str().unwrap(), "source": "startup"});
         hook(d, &db, harness, "session-start", &input);
@@ -564,7 +794,22 @@ fn the_agents_commands_join_the_session_their_harness_names() {
             &[("NOMD_SESSION_ID", "  "), ("OPENCODE_SESSION_ID", "oc-c")],
             "session-3",
         ),
-        (7, &[("CODEX_SESSION_ID", "cc-a")], "cli"),
+        (
+            7,
+            &[
+                ("CODEX_THREAD_ID", "019b-sub"),
+                ("CODEX_SESSION_ID", "019b-cx-e"),
+            ],
+            "session-5",
+        ),
+        (
+            8,
+            &[
+                ("CODEX_SESSION_ID", "019b-cx-e"),
+                ("OPENCODE_SESSION_ID", "oc-c"),
+            ],
+            "session-3",
+        ),
     ] {
         let out = ok(d, &db, &["start", &item.to_string()], env);
         assert!(
@@ -1488,9 +1733,10 @@ fn only_claude_codes_transcript_is_noted() {
 }
 
 /// #648: `init --harness` is repeatable; `claude` installs what `--hooks`
-/// does, and a harness whose hooks this nomd does not install gets the
-/// database and what is left to do, with nothing of Claude Code's written.
-/// `--keep-auto-memory` is Claude Code's.
+/// does, `codex` Codex's hooks and server (#649), and a harness whose hooks
+/// this nomd does not install gets the database and what is left to do,
+/// with nothing of Claude Code's written. `--keep-auto-memory` is Claude
+/// Code's.
 #[test]
 fn init_sets_up_each_harness_given() {
     let fresh = || tempfile::tempdir().unwrap();
@@ -1513,12 +1759,9 @@ fn init_sets_up_each_harness_given() {
         &[],
     );
     assert!(out.starts_with("initialized: "), "{out}");
-    assert_eq!(
-        out.matches("Codex: this nomd does not install").count(),
-        1,
-        "{out}"
-    );
-    assert!(out.contains("`nomd mcp --harness codex`"), "{out}");
+    assert_eq!(out.matches("Codex hooks installed").count(), 1, "{out}");
+    assert!(!out.contains("Codex: this nomd does not install"), "{out}");
+    assert!(d.join(".codex").join("hooks.json").is_file(), "{out}");
     assert!(
         out.contains("Kimi Code: this nomd does not install"),
         "{out}"
@@ -1590,6 +1833,148 @@ fn init_sets_up_each_harness_given() {
     let out = run(d, &db, &["init", "--harness", "cursor"], "", &[]);
     assert_eq!(out.status.code(), Some(2));
     assert!(!db.exists(), "nothing made");
+}
+
+/// #649: `init --harness codex` writes Codex's hooks in `.codex/hooks.json`
+/// and its MCP server in `.codex/config.toml`, merged into what is there:
+/// the other hooks and fields, the TOML's comments, settings and servers
+/// kept; a byte order mark, which Codex does not read, dropped. Run again,
+/// it changes nothing; once a rule has a command trigger, it adds the hook
+/// before `Bash`. With its hook there, Codex's server points to the guide.
+/// A file it cannot merge into stops it with nothing made.
+#[test]
+fn init_writes_codexs_files_keeping_what_is_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    let folder = d.join(".codex");
+    std::fs::create_dir_all(&folder).unwrap();
+    let hooks_path = folder.join("hooks.json");
+    let config_path = folder.join("config.toml");
+    std::fs::write(
+        &hooks_path,
+        "\u{feff}{\"description\": \"the team's\", \"hooks\": {\"Stop\": [{\"hooks\": \
+         [{\"type\": \"command\", \"command\": \"notify-send done\"}]}]}}",
+    )
+    .unwrap();
+    let config = "# my settings\nmodel = \"gpt-5.2-codex\" # the fast one\n\n\
+                  [mcp_servers.docs]\ncommand = \"docs-mcp\"\n";
+    std::fs::write(&config_path, config).unwrap();
+
+    let out = ok(d, &db, &["init", "--harness", "codex"], &[]);
+    assert!(out.contains("Codex hooks installed"), "{out}");
+    assert!(
+        out.contains("Codex MCP server registered (nomd mcp --harness codex)"),
+        "{out}"
+    );
+    assert!(out.contains("/hooks"), "{out}");
+    let raw = std::fs::read_to_string(&hooks_path).unwrap();
+    assert!(!raw.starts_with('\u{feff}'), "{raw}");
+    let hooks: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(hooks["description"], "the team's");
+    let stop = hooks["hooks"]["Stop"].as_array().unwrap();
+    assert_eq!(stop.len(), 2, "{raw}");
+    assert_eq!(stop[0]["hooks"][0]["command"], "notify-send done");
+    assert_eq!(
+        stop[1]["hooks"][0]["command"],
+        "nomd hook --harness codex stop"
+    );
+    assert_eq!(
+        hooks["hooks"]["SessionStart"][0]["hooks"][0]["command"],
+        "nomd hook --harness codex session-start"
+    );
+    assert_eq!(hooks["hooks"]["SessionEnd"][0]["hooks"][0]["timeout"], 3);
+    assert_eq!(hooks["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
+    assert!(hooks["hooks"].get("PreCompact").is_none(), "{raw}");
+    let toml = std::fs::read_to_string(&config_path).unwrap();
+    assert!(toml.starts_with(config), "{toml}");
+    assert!(
+        toml.contains(
+            "[mcp_servers.nomd]\ncommand = \"nomd\"\nargs = [\"mcp\", \"--harness\", \"codex\"]\n"
+        ),
+        "{toml}"
+    );
+    assert!(toml.contains("\"NOMD_DB\""), "{toml}");
+
+    // Again: nothing changes.
+    let out = ok(d, &db, &["init", "--harness", "codex"], &[]);
+    assert!(out.contains("Codex hooks already installed"), "{out}");
+    assert!(out.contains("Codex MCP server already registered"), "{out}");
+    assert_eq!(std::fs::read_to_string(&hooks_path).unwrap(), raw);
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), toml);
+
+    // A rule with a command trigger: the note names Codex's init, which
+    // adds the hook before Bash.
+    let rule = |text: &str| {
+        ok(
+            d,
+            &db,
+            &["rule", "add", text, "--when-cmd", "git tag*"],
+            &[],
+        )
+    };
+    let note = rule("Tag only from main");
+    assert!(
+        note.contains("run `nomd init --harness codex` to add it"),
+        "{note}"
+    );
+    assert!(!note.contains("--hooks"), "{note}");
+    let out = ok(d, &db, &["init", "--harness", "codex"], &[]);
+    assert!(out.contains("Codex hooks installed"), "{out}");
+    let hooks: Value =
+        serde_json::from_str(&std::fs::read_to_string(&hooks_path).unwrap()).unwrap();
+    let pre = hooks["hooks"]["PreToolUse"].as_array().unwrap();
+    assert_eq!(pre.len(), 2);
+    assert_eq!(pre[1]["matcher"], "Bash");
+    let note = rule("Tag only after the tests");
+    assert!(!note.contains("note:"), "{note}");
+
+    // Its start hook there: the guide comes with the start, and Codex's
+    // server points to it.
+    let (server, info) = Server::start(d, &db, &["--harness", "codex"], &[]);
+    let text = info["instructions"].as_str().unwrap();
+    assert!(text.contains("opens every session"), "{text}");
+    server.close();
+
+    // Nothing made from files it cannot merge into.
+    for (file, bad, why) in [
+        (
+            "config.toml",
+            "mcp_servers = 1\n",
+            "mcp_servers is not a table",
+        ),
+        ("config.toml", "model = \n", "is not valid TOML"),
+        (
+            "hooks.json",
+            "{\"hooks\": []}",
+            "\"hooks\" is not a JSON object",
+        ),
+        ("hooks.json", "{\"hooks\":", "is not valid JSON"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let db = d.join("state.db");
+        std::fs::create_dir_all(d.join(".codex")).unwrap();
+        std::fs::write(d.join(".codex").join(file), bad).unwrap();
+        let out = run(d, &db, &["init", "--harness", "codex"], "", &[]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{file}: {bad}");
+        assert!(
+            err.contains("nothing was changed") && err.contains(why),
+            "{err}"
+        );
+        assert!(!db.exists(), "{err}");
+        let other = if file == "hooks.json" {
+            "config.toml"
+        } else {
+            "hooks.json"
+        };
+        assert!(!d.join(".codex").join(other).exists(), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(d.join(".codex").join(file)).unwrap(),
+            bad
+        );
+    }
 }
 
 /// Every nomd of these tests comes from [`nomd_cmd`], out of the caller's

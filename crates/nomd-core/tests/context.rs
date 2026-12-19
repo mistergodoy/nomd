@@ -1,6 +1,6 @@
 use nomd_core::context::{
-    CharRatio, DEFAULT_COUNTER, GUIDE, PROMPT_BUDGET, RelevanceAsk, RelevanceJudge, START_BUDGET,
-    START_CHARS, Shell, TokenCounter, utf16_len,
+    CharRatio, DEFAULT_COUNTER, GUIDE, HookLimit, PROMPT_BUDGET, RelevanceAsk, RelevanceJudge,
+    START_BUDGET, START_CHARS, Shell, TokenCounter, utf16_len,
 };
 use nomd_core::{Actor, ItemPatch, Kind, LinkKind, NewItem, RefKind, Status, Store};
 
@@ -1808,7 +1808,13 @@ fn a_brief_the_start_left_out_is_not_given() {
     s.start_session(Some("a")).unwrap();
     let chars = utf16_len(GUIDE) + 2000;
     let t = s
-        .context_start_within(false, START_BUDGET, chars, &DEFAULT_COUNTER)
+        .context_start_within(
+            false,
+            START_BUDGET,
+            chars,
+            HookLimit::ClaudeCode,
+            &DEFAULT_COUNTER,
+        )
         .unwrap()
         .text;
     assert!(utf16_len(&t) <= chars, "{t}");
@@ -1819,6 +1825,48 @@ fn a_brief_the_start_left_out_is_not_given() {
     s.reset_context().unwrap();
     s.context_start(START_BUDGET, &DEFAULT_COUNTER).unwrap();
     assert!(s.brief_given().unwrap());
+}
+
+/// #649: the start measures itself as the harness that runs the hook
+/// does. Codex counts bytes of UTF-8 (its tokens are a quarter of them):
+/// rules in accented Portuguese and in Chinese, which take two and three
+/// bytes a character, fill Claude Code's room in characters and go past
+/// Codex's in bytes; in Codex's measure they stay under it, and what was
+/// left out is named with Codex's limit.
+#[test]
+fn the_start_measures_as_its_harness_does() {
+    let mut s = store();
+    let long = "Regra em português: ação, atenção, código, não, você. 規則的文字很長。".repeat(12);
+    for n in 0..16 {
+        s.create_rule("project", &format!("Rule {n}: {long}"), true)
+            .unwrap();
+    }
+    s.start_session(Some("a")).unwrap();
+    let start = |s: &Store, limit| {
+        s.context_start_within(false, START_BUDGET, START_CHARS, limit, &DEFAULT_COUNTER)
+            .unwrap()
+            .text
+    };
+    let claude = start(&s, HookLimit::ClaudeCode);
+    assert!(utf16_len(&claude) <= START_CHARS, "{claude}");
+    assert!(claude.len() > 10_000, "{} bytes", claude.len());
+    assert!(
+        claude.contains("under the 10,000 characters Claude Code passes on in full"),
+        "{claude}"
+    );
+    // Another conversation, given nothing yet.
+    s.start_session(Some("b")).unwrap();
+    let codex = start(&s, HookLimit::Codex);
+    assert!(codex.len() <= START_CHARS, "{} bytes", codex.len());
+    assert!(
+        codex.contains("under the 2,500 tokens Codex passes on in full"),
+        "{codex}"
+    );
+    let rules = |t: &str| t.matches("Rule ").count();
+    assert!(rules(&codex) < rules(&claude), "{codex}");
+    assert_eq!(HookLimit::Codex.len("ação"), 6);
+    assert_eq!(HookLimit::ClaudeCode.len("ação"), 4);
+    assert_eq!(HookLimit::default(), HookLimit::ClaudeCode);
 }
 
 #[test]

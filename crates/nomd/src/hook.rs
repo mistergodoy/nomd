@@ -28,7 +28,10 @@
 //!   (a subagent's report, a background task's notification: see
 //!   [`automatic`]) gets nothing and does not become the session's last
 //!   request (#147); another harness's are not known
-//!   ([`Harness::automatic`]). When the start never reached the
+//!   ([`Harness::automatic`]). Codex also runs it in a subagent's thread,
+//!   on what the agent that started it wrote, with the subagent's
+//!   `agent_id`: the context goes to that subagent's conversation, and the
+//!   message is not the session's last request (#649). When the start never reached the
 //!   conversation (the SessionStart hook failed or timed out), it says so
 //!   once and sends the agent to `todo` ([`missed_start`], #257). When the relevance
 //!   judge fails, the mechanical selection goes, and the conversation is
@@ -54,8 +57,10 @@
 //!   triggers, as context, once per conversation (#202, [`command_rules`]).
 //!   For every tool of the harness's that runs one
 //!   ([`Harness::shell_tools`]): in Claude Code, Bash, PowerShell (the main
-//!   shell on Windows, #264) and Monitor. It runs before every shell
-//!   command, so it opens no git and the database only.
+//!   shell on Windows, #264) and Monitor; the command read as the shell
+//!   that runs it writes it ([`Harness::command_shell`]: Codex's Bash is
+//!   PowerShell on Windows). It runs before every shell command, so it
+//!   opens no git and the database only.
 //! - `pre-tool-use` (PreToolUse) on nomd's MCP tools: records which
 //!   conversation makes the call (`tool_calls`, by Claude Code's
 //!   `tool_use_id`, or the field the harness puts it in,
@@ -120,7 +125,11 @@
 //!
 //! Context goes out as `hookSpecificOutput.additionalContext`, which
 //! Claude Code passes on whole up to 10,000 characters: the start, the
-//! longest, stays under `START_CHARS` with its `nomd verify` notes (#244).
+//! longest, stays under `START_CHARS` with its `nomd verify` notes (#244),
+//! measured as the harness measures ([`Harness::hook_limit`]: Codex counts
+//! bytes of UTF-8, #649). A hook waits for its database at most
+//! [`DB_WAIT`], or what the harness leaves it ([`Harness::db_wait`]: Codex
+//! kills its SessionEnd at 3 s).
 //! Other failures exit 1: Claude Code shows them and carries on. A command
 //! line clap refuses, such as an event this nomd does not know (hooks a
 //! newer one installed), fails as its event does, not with clap's 2, which
@@ -165,8 +174,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, anyhow, bail};
 use clap::ValueEnum;
 use nomd_core::context::{
-    COMMAND_BUDGET, DEFAULT_COUNTER, PROMPT_BUDGET, Piece, START_BUDGET, START_CHARS, Shell,
-    utf16_len,
+    COMMAND_BUDGET, DEFAULT_COUNTER, PROMPT_BUDGET, Piece, START_BUDGET, START_CHARS, utf16_len,
 };
 use nomd_core::draft::Activity;
 use nomd_core::session_log::{COMMITS_MAX, CallVia, NewCall};
@@ -190,7 +198,8 @@ pub enum Event {
 }
 
 impl Event {
-    fn name(self) -> &'static str {
+    /// As the hook settings name it: Claude Code's, which Codex copied.
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Event::SessionStart => "SessionStart",
             Event::Prompt => "UserPromptSubmit",
@@ -217,22 +226,17 @@ impl Event {
         }
     }
 
-    /// The tools Claude Code runs the hook for, one settings group each
-    /// (the `matcher`); `[None]`: the event has no matcher. `shell`: the
-    /// hook also runs before every shell command (rules with a command
-    /// trigger, #202), one group per tool that runs one
-    /// ([`Harness::shell_tools`]): an install from before #264, with only
-    /// `Bash`, gets the others.
-    fn matchers(self, shell: bool) -> Vec<Option<&'static str>> {
+    /// The tools `harness` runs the hook for, one settings group each (the
+    /// `matcher`); `[None]`: the event has no matcher. `shell`: the hook
+    /// also runs before every shell command (rules with a command trigger,
+    /// #202), one group per tool that runs one ([`Harness::shell_tools`]):
+    /// an install from before #264, with only `Bash`, gets the others.
+    /// Codex reads `mcp__nomd__.*` as a pattern and `Bash` as a name, as
+    /// Claude Code does.
+    pub(crate) fn matchers(self, harness: Harness, shell: bool) -> Vec<Option<&'static str>> {
         match self {
             Event::PreToolUse => std::iter::once(NOMD_TOOLS)
-                .chain(
-                    Harness::ClaudeCode
-                        .shell_tools()
-                        .iter()
-                        .copied()
-                        .filter(|_| shell),
-                )
+                .chain(harness.shell_tools().iter().copied().filter(|_| shell))
                 .map(Some)
                 .collect(),
             _ => vec![None],
@@ -721,8 +725,9 @@ fn handle(
     db: Option<PathBuf>,
     input: Input,
 ) -> Result<Option<String>> {
-    // No wait for the database goes past it.
-    let until = Instant::now() + DB_WAIT;
+    // No wait for the database goes past it: DB_WAIT, or less where the
+    // harness gives the hook less (Codex's SessionEnd, #649).
+    let until = Instant::now() + harness.db_wait(event);
     let Some(session) = input.session_id.as_deref().filter(|s| !s.trim().is_empty()) else {
         return Err(anyhow!("it has no session_id").context(BadInput));
     };
@@ -737,7 +742,7 @@ fn handle(
             .as_deref()
             .is_some_and(|t| harness.shell_tools().contains(&t));
         return if shell {
-            command_rules(&cwd, db, session, &input, until)
+            command_rules(&cwd, db, session, &input, harness, until)
         } else {
             record_call(&cwd, db, session, input.call_id(harness), &input, until)
         };
@@ -869,12 +874,13 @@ fn handle(
                 // not this one's work (#285).
                 let notes = maintenance(&mut store, &path, &cwd);
                 // The notes go after the context, in the same text, which
-                // must stay under Claude Code's limit (#244): the context gets
-                // what they leave.
+                // must stay under the harness's limit, in its measure
+                // (#244, #649): the context gets what they leave.
                 let attention = attention(&notes);
-                let chars = START_CHARS.saturating_sub(utf16_len(&attention) + "nomd:\n".len());
+                let limit = harness.hook_limit();
+                let chars = START_CHARS.saturating_sub(limit.len(&attention) + "nomd:\n".len());
                 let mut text = store
-                    .context_start_within(again, START_BUDGET, chars, &DEFAULT_COUNTER)?
+                    .context_start_within(again, START_BUDGET, chars, limit, &DEFAULT_COUNTER)?
                     .text;
                 if !attention.is_empty() {
                     let mut more = String::new();
@@ -900,19 +906,35 @@ fn handle(
                 // masks again for callers that give it raw, #389).
                 let prompt =
                     nomd_core::secrets::mask(&input.prompt.unwrap_or_default()).into_owned();
+                // Codex runs this hook in a subagent's thread too, on what
+                // the agent that started it wrote, with the subagent's id
+                // (#649): its context goes to the subagent's conversation,
+                // which SubagentStart opened, and it is not the session's
+                // last request. Kimi Code's `agent_id` is "main" for the
+                // main agent: not read here.
+                let subagent = input.agent_id.clone().filter(|_| harness == Harness::Codex);
+                if subagent.is_some() {
+                    store.set_agent(subagent.clone());
+                }
                 // A turn starts, or goes on if the last one never reached the
                 // Stop hook (#263): what moved before it, with none open, is
                 // not the session's (#222).
                 let auto = harness.automatic(&prompt);
-                let (moved, changed) = note(&mut store, (!auto).then_some(prompt.as_str()), true)?;
+                let request = !auto && subagent.is_none();
+                let (moved, changed) = note(&mut store, request.then_some(prompt.as_str()), true)?;
                 commits = moved;
                 args = Some(prompt.clone());
                 store.set_turn_open(true)?;
                 if auto {
                     break 'hook Ok(None);
                 }
-                // Recorded before the message's context, as it goes before it.
-                let missed = missed_start(&store, &cwd, harness)?;
+                // Recorded before the message's context, as it goes before
+                // it. A subagent's conversation starts with SubagentStart's
+                // guide, not the session's start.
+                let missed = match subagent {
+                    Some(_) => None,
+                    None => missed_start(&store, &cwd, harness)?,
+                };
                 if let Some(line) = missed {
                     store.record_text(
                         "prompt",
@@ -1660,6 +1682,7 @@ fn command_rules(
     db: Option<PathBuf>,
     session: &str,
     input: &Input,
+    harness: Harness,
     until: Instant,
 ) -> Result<Option<String>> {
     let Some(command) = input
@@ -1678,11 +1701,9 @@ fn command_rules(
     store.set_context_via(Some(Event::PreToolUse.name().to_owned()));
     // The command is read as its tool's shell writes it (#458): the
     // Monitor's runs "in the same shell environment as Bash" (its
-    // description in Claude Code).
-    let shell = match input.tool_name.as_deref() {
-        Some("PowerShell") => Shell::PowerShell,
-        _ => Shell::Bash,
-    };
+    // description in Claude Code); Codex's Bash, PowerShell on Windows
+    // (#649).
+    let shell = harness.command_shell(input.tool_name.as_deref().unwrap_or_default());
     let ctx = store.context_command(command, shell, COMMAND_BUDGET, &DEFAULT_COUNTER)?;
     Ok(context_output(Event::PreToolUse, &ctx.text))
 }
@@ -1783,7 +1804,7 @@ conversation (/clear) or stop, and what is not recorded is lost.
 ";
 
 /// The program a nomd hook runs.
-const PROGRAM: &str = "nomd";
+pub(crate) const PROGRAM: &str = "nomd";
 
 /// How a hook entry (one of a group's `hooks`) runs nomd's hook for an
 /// event.
@@ -1881,15 +1902,32 @@ pub fn shell_hook_installed(root: &Path) -> bool {
 /// hook only once a rule has a command trigger (#202), so in the usual
 /// order (hooks first, rule later) the trigger would never fire. The CLI
 /// prints it and the MCP tools add it to their answer, in the same words
-/// (#256, #62).
-pub fn shell_hook_note(root: &Path, triggers: &[nomd_core::RuleTrigger]) -> Option<&'static str> {
+/// (#256, #62). Where Codex's hooks are installed, its own hook before
+/// `Bash` is looked for too, and the note names `init --harness codex`
+/// for it (#649); Claude Code's is then asked for only if its hooks are
+/// there as well.
+pub fn shell_hook_note(root: &Path, triggers: &[nomd_core::RuleTrigger]) -> Option<String> {
     let command = triggers
         .iter()
         .any(|t| matches!(t, nomd_core::RuleTrigger::Command(_)));
-    (command && !shell_hook_installed(root)).then_some(
-        "note: the hook that runs before shell commands is not installed here; \
-         run `nomd init --hooks` to add it",
-    )
+    if !command {
+        return None;
+    }
+    let codex = crate::codex::start_hook_installed(root);
+    let mut run = Vec::new();
+    if (!codex || start_hook_installed(root)) && !shell_hook_installed(root) {
+        run.push("`nomd init --hooks`");
+    }
+    if codex && !crate::codex::shell_hook_installed(root) {
+        run.push("`nomd init --harness codex`");
+    }
+    (!run.is_empty()).then(|| {
+        format!(
+            "note: the hook that runs before shell commands is not installed here; run {} to \
+             add it",
+            run.join(" and ")
+        )
+    })
 }
 
 fn hook_installed(root: &Path, event: Event, matcher: Option<&str>) -> bool {
@@ -1971,7 +2009,7 @@ pub fn install(settings: &mut serde_json::Value, shell: bool) -> Result<Installe
                 done.converted += 1;
             }
         }
-        for matcher in event.matchers(shell) {
+        for matcher in event.matchers(Harness::ClaudeCode, shell) {
             if has_command(groups, event, matcher) {
                 continue;
             }

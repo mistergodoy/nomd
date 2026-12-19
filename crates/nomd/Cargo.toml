@@ -27,6 +27,8 @@ schemars = "1.2.3"
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 ureq = { version = "3.6", default-features = false, features = ["rustls"] }
+# Codex's config.toml, merged keeping its comments and order (#649).
+toml_edit = "0.25.22"
 
 [dev-dependencies]
 rusqlite.workspace = true

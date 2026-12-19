@@ -24,10 +24,17 @@
 //!   in Claude Code; Bash in Codex, Kimi Code (Git Bash on Windows) and
 //!   ZCode; `shell` in OpenCode 2, whose plugin gives the command as
 //!   `tool_input.command`;
+//! - which shell writes that command ([`Harness::command_shell`]): Codex's
+//!   `Bash` runs PowerShell on Windows, as Claude Code's `PowerShell` does;
 //! - where the PreToolUse input has the call's id ([`Harness::call_id`]):
-//!   `tool_use_id`, or `tool_call_id` in Kimi Code;
+//!   `tool_use_id`, or `tool_call_id` in Kimi Code; and where the MCP
+//!   server gets it back, in the call's `_meta` ([`Harness::meta_call_id`]):
+//!   `claudecode/toolUseId`, or Codex's `callId`;
 //! - which messages the harness writes itself ([`Harness::automatic`]):
-//!   only Claude Code's are known;
+//!   only Claude Code's are known. Codex runs UserPromptSubmit on what the
+//!   user (or, in a subagent's thread, the agent that started it) writes,
+//!   never on a message between agents (`inspect_pending_input`, Codex
+//!   rust-v0.178.0), so it has none to tell apart;
 //! - whether its transcript is in Claude Code's format, which the
 //!   summarizer reads ([`Harness::claude_transcript`]): elsewhere the
 //!   session's draft stays its handoff;
@@ -35,20 +42,33 @@
 //!   where its output instructs the compaction's summary (Claude Code), and
 //!   SubagentStart, SubagentStop and SessionEnd only where the harness has
 //!   them;
+//! - how much of a hook's text it passes on whole, and how it measures it
+//!   ([`Harness::hook_limit`]): Claude Code, 10,000 characters; Codex,
+//!   about 2,500 tokens, counted as bytes of UTF-8 over 4. The start is cut
+//!   to the harness's measure (`nomd_core::context::HookLimit`); the
+//!   message's and the command's contexts stay well under either by their
+//!   token budgets;
+//! - how long a hook may wait for its database ([`Harness::db_wait`]):
+//!   Codex gives SessionEnd 3 s at most, so there the hook gives up before
+//!   Codex kills it;
 //! - whether nomd's start hook is installed for it, which decides between
 //!   the whole guide and a pointer to it in the MCP server's instructions
-//!   ([`Harness::start_hook_installed`]): only Claude Code's is looked for,
-//!   since this nomd installs no other's, so `nomd mcp --harness <h>` gives
-//!   the whole guide to every other one.
+//!   ([`Harness::start_hook_installed`]): Claude Code's in its settings,
+//!   Codex's in its `hooks.json` (`codex.rs`); `nomd mcp --harness <h>`
+//!   gives the whole guide to every other one.
 //!
-//! Left to each harness's integration, with the code that reads them:
-//! where SessionStart does not come after a compaction (Kimi Code), an
-//! event that marks it (PostCompact, #650); the `additionalContext` limit
-//! and the SessionEnd deadline Codex puts on a hook, which its install
-//! writes (`additionalContextLimit`, 3 s, #649); where each harness keeps
-//! its hooks, and what `nomd init --harness <h>` writes there (#649 to
-//! #652). Until then `init --harness <h>` makes the database and says what
-//! is left ([`Harness::left_to_do`]).
+//! Codex's hooks and MCP server are what `nomd init --harness codex`
+//! writes, in the project's `.codex/` (`codex.rs`, #649): its CLI, its IDE
+//! extension and the ChatGPT desktop app, which runs it, read them. Left to
+//! each other harness's integration, with the code that reads them: where
+//! SessionStart does not come after a compaction (Kimi Code), an event
+//! that marks it (PostCompact, #650); where each harness keeps its hooks,
+//! and what `nomd init --harness <h>` writes there (#650 to #652). Until
+//! then `init --harness <h>` makes the database and says what is left
+//! ([`Harness::left_to_do`]). Codex compacts under SessionStart's
+//! `compact`, which it runs before the next request to the model, even in
+//! the middle of a turn: the start hook opens the new context window there
+//! as in Claude Code.
 //!
 //! The session a command or the MCP server runs in comes from the first of
 //! [`SESSION_ENV`] set ([`session_from_env`]), in that order: a variable
@@ -57,11 +77,20 @@
 //! variable: the first in the list wins, so an adapter sets the neutral
 //! one. The processes nomd starts (the judges' `claude -p`, the summary)
 //! go without any of them ([`without_session`]): they are no session's.
-//! A tool call can also name its session in `_meta` ([`META_SESSION`]),
-//! which the MCP server works in per call, before the environment's: it
-//! joins it while open, and otherwise opens it under that id, or reopens
-//! it; one an MCP server opened, the servers that work in it end, the last
-//! of them to stop (`mcp.rs`, `owners.rs`, #644).
+//! A tool call can also name its session in `_meta` ([`session_from_meta`]:
+//! [`META_SESSION`] for any harness, Codex's `sessionId` for Codex's
+//! server), which the MCP server works in per call, before the
+//! environment's: it joins it while open, and otherwise opens it under
+//! that id, or reopens it; one an MCP server opened, the servers that work
+//! in it end, the last of them to stop (`mcp.rs`, `owners.rs`, #644).
+//! Codex's `CODEX_SESSION_ID` (the agent's shell), its `_meta` `sessionId`
+//! and its hooks' `session_id` are one id, the root session's, which a
+//! subagent shares (`exec_env.rs`, `mcp_tool_call.rs` and `hook_runtime.rs`
+//! of Codex rust-v0.178.0, where all three are `Session::session_id`); its
+//! `CODEX_THREAD_ID` is a subagent's own, and so is the `threadId` of the
+//! `_meta`. The `_meta`'s `callId` is the PreToolUse hook's `tool_use_id`
+//! (both the tool call's `call_id`). A real Codex 0.178.0 on Windows sent
+//! them so, and ran the hooks `init --harness codex` writes (#646).
 //!
 //! A session keeps the harness whose hooks or MCP server opened it, and
 //! which of them ([`Harness::hook_opener`], [`Harness::mcp_opener`]): with
@@ -70,8 +99,10 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 use clap::ValueEnum;
+use nomd_core::context::{HookLimit, Shell};
 use nomd_core::{OpenedBy, Opener};
 
 use crate::hook::Event;
@@ -150,11 +181,75 @@ impl Harness {
         }
     }
 
+    /// The shell that writes a command of `tool`, one of
+    /// [`Harness::shell_tools`], as the rules with a command trigger read
+    /// it (`hook::command_rules`, #458): Claude Code's PowerShell, and
+    /// Codex's `Bash` on Windows, where Codex runs every command with
+    /// PowerShell unless the model asks for another shell, which the hook
+    /// is not told (`shell_detect.rs` and `unified_exec.rs`, Codex
+    /// rust-v0.178.0). Bash everywhere else: Claude Code's Monitor runs in
+    /// Bash's environment, Kimi Code's Bash is Git Bash on Windows.
+    pub fn command_shell(self, tool: &str) -> Shell {
+        match (self, tool) {
+            (Harness::ClaudeCode, "PowerShell") => Shell::PowerShell,
+            (Harness::Codex, _) if cfg!(windows) => Shell::PowerShell,
+            _ => Shell::Bash,
+        }
+    }
+
     /// Where the PreToolUse input has the call's id.
     pub fn call_id(self) -> CallId {
         match self {
             Harness::Kimi => CallId::ToolCallId,
             _ => CallId::ToolUseId,
+        }
+    }
+
+    /// Where a tool call's `_meta` has the call's id, the PreToolUse hook's
+    /// (#254): Claude Code's `claudecode/toolUseId`, which the other
+    /// harnesses' servers read as before; Codex's `callId`, the call's
+    /// `call_id`, which its PreToolUse gives as `tool_use_id`
+    /// (`mcp_tool_call.rs` and `tools/registry.rs`, rust-v0.178.0).
+    pub fn meta_call_id(self) -> &'static str {
+        match self {
+            Harness::Codex => "callId",
+            _ => "claudecode/toolUseId",
+        }
+    }
+
+    /// The call's id in its `_meta` ([`Harness::meta_call_id`]), as the
+    /// hook recorded it; one that is not a string is none.
+    pub fn call_from_meta(
+        self,
+        meta: &serde_json::Map<String, serde_json::Value>,
+    ) -> Option<String> {
+        meta.get(self.meta_call_id())
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    }
+
+    /// What the harness passes on whole of a hook's text, as it measures
+    /// it: the room of the start (#244, #649). Codex's; Claude Code's
+    /// everywhere else (ZCode copies it; Kimi Code's and OpenCode's are not
+    /// known).
+    pub fn hook_limit(self) -> HookLimit {
+        match self {
+            Harness::Codex => HookLimit::Codex,
+            _ => HookLimit::ClaudeCode,
+        }
+    }
+
+    /// How long the hook of `event` waits, from its start, for the locks
+    /// on its database (`hook::DB_WAIT`, #476). Codex gives SessionEnd 1 s
+    /// by default and 3 s at most, which its install asks for
+    /// (`codex::SESSION_END_TIMEOUT`): the hook gives up in
+    /// [`CODEX_SESSION_END_WAIT`], saying why, instead of being killed with
+    /// nothing said. The session stays open, as one whose process died,
+    /// for the next start's `verify` to end it.
+    pub fn db_wait(self, event: Event) -> Duration {
+        match (self, event) {
+            (Harness::Codex, Event::SessionEnd) => CODEX_SESSION_END_WAIT,
+            _ => crate::hook::DB_WAIT,
         }
     }
 
@@ -232,21 +327,23 @@ impl Harness {
 
     /// Whether nomd's SessionStart hook runs in this harness for the
     /// worktree at `root`: then the MCP server's instructions only point to
-    /// the guide, which the start brings (#82). Only Claude Code's is looked
-    /// for (`hook::start_hook_installed`): this nomd installs no other's.
+    /// the guide, which the start brings (#82). Claude Code's in its
+    /// settings (`hook::start_hook_installed`), Codex's in its `hooks.json`
+    /// (`codex::start_hook_installed`): this nomd installs no other's.
     pub fn start_hook_installed(self, root: &Path) -> bool {
         match self {
             Harness::ClaudeCode => crate::hook::start_hook_installed(root),
-            Harness::Codex | Harness::Kimi | Harness::OpenCode | Harness::ZCode => false,
+            Harness::Codex => crate::codex::start_hook_installed(root),
+            Harness::Kimi | Harness::OpenCode | Harness::ZCode => false,
         }
     }
 
     /// What `nomd init --harness <h>` says of a harness whose hooks this
-    /// nomd does not install (every one but Claude Code): how nomd works
-    /// there meanwhile, and what the user does. `None` for Claude Code,
-    /// whose hooks it installs.
+    /// nomd does not install (Kimi Code, OpenCode, ZCode): how nomd works
+    /// there meanwhile, and what the user does. `None` for Claude Code and
+    /// Codex, whose hooks it installs.
     pub fn left_to_do(self) -> Option<String> {
-        if self == Harness::ClaudeCode {
+        if matches!(self, Harness::ClaudeCode | Harness::Codex) {
             return None;
         }
         let (label, name) = (self.label(), self.name());
@@ -259,18 +356,27 @@ impl Harness {
     }
 }
 
+/// How long Codex's SessionEnd hook waits for its database
+/// ([`Harness::db_wait`]): under the 3 s Codex gives it, with room for the
+/// process to start and to write.
+pub const CODEX_SESSION_END_WAIT: Duration = Duration::from_secs(2);
+
 /// The environment variables that give the session of the agent that runs
 /// a nomd command or the MCP server, in the order they are read
 /// ([`session_from_env`]): nomd's own, which its adapters set and which
-/// wins; then Claude Code's (which ZCode also sets), Kimi Code's and
-/// OpenCode's. Each is the id the harness's hooks get as `session_id`.
-/// Codex's `CODEX_SESSION_ID` joins the list once a real Codex shows it is
-/// that id (#649); its `CODEX_THREAD_ID` is a subagent's.
-pub const SESSION_ENV: [&str; 4] = [
+/// wins; then Claude Code's (which ZCode also sets), Kimi Code's,
+/// OpenCode's and Codex's. Each is the id the harness's hooks get as
+/// `session_id`: Codex's `CODEX_SESSION_ID` the root session's, which a
+/// subagent shares, as its hooks give it (module doc; its
+/// `CODEX_THREAD_ID` is a subagent's own). Codex gives it to the commands
+/// the agent runs, not to the MCP server, which takes the session from
+/// each call's `_meta`.
+pub const SESSION_ENV: [&str; 5] = [
     "NOMD_SESSION_ID",
     "CLAUDE_CODE_SESSION_ID",
     "KIMI_CODE_SESSION_ID",
     "OPENCODE_SESSION_ID",
+    "CODEX_SESSION_ID",
 ];
 
 /// The session this process runs in, from its environment ([`SESSION_ENV`]).
@@ -299,22 +405,38 @@ pub fn without_session(cmd: &mut Command) -> &mut Command {
 }
 
 /// Where a harness names, in a tool call's `_meta`, the session that makes
-/// it, in the order they are read ([`session_from_meta`]): OpenCode's
-/// (documented) and ChatGPT's (`openai/session`). Codex's, in
-/// `x-codex-turn-metadata`, once a real Codex shows it is its hooks'
-/// `session_id` (#649).
+/// it, in the order they are read for any harness
+/// ([`session_from_meta`]): OpenCode's (documented) and ChatGPT's
+/// (`openai/session`).
 pub const META_SESSION: [&str; 2] = ["ai.opencode/sessionID", "openai/session"];
 
-/// The session a tool call's `_meta` names ([`META_SESSION`]), trimmed; a
-/// key with no text, or with no string, names none.
-pub fn session_from_meta(meta: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
-    META_SESSION.iter().find_map(|key| {
-        meta.get(*key)
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    })
+/// Where Codex names the call's session in `_meta`: `sessionId`, its hooks'
+/// `session_id` (module doc). A name that general is read only for Codex's
+/// server (`nomd mcp --harness codex`), before [`META_SESSION`]. Codex also
+/// sends it inside `x-codex-turn-metadata`, which is not read.
+pub const CODEX_META_SESSION: &str = "sessionId";
+
+/// The session a tool call's `_meta` names, for the server of `harness`
+/// (Codex's [`CODEX_META_SESSION`] for Codex, then [`META_SESSION`]),
+/// trimmed; a key with no text, or with no string, names none.
+pub fn session_from_meta(
+    meta: &serde_json::Map<String, serde_json::Value>,
+    harness: Harness,
+) -> Option<String> {
+    let own = (harness == Harness::Codex).then_some(CODEX_META_SESSION);
+    own.into_iter()
+        .chain(META_SESSION)
+        .find_map(|key| text_at(meta, key))
+}
+
+/// The text at `key` of `meta`, trimmed: none when it is not a string or
+/// has no text.
+fn text_at(meta: &serde_json::Map<String, serde_json::Value>, key: &str) -> Option<String> {
+    meta.get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 #[cfg(test)]
@@ -339,15 +461,17 @@ pub(crate) mod tests {
             })
         };
         let all = [
+            ("CODEX_SESSION_ID", "cx"),
             ("OPENCODE_SESSION_ID", "oc"),
             ("KIMI_CODE_SESSION_ID", "kimi"),
             ("CLAUDE_CODE_SESSION_ID", "cc"),
             ("NOMD_SESSION_ID", "nomd"),
         ];
         assert_eq!(env(&all).as_deref(), Some("nomd"));
-        assert_eq!(env(&all[..3]).as_deref(), Some("cc"));
-        assert_eq!(env(&all[..2]).as_deref(), Some("kimi"));
-        assert_eq!(env(&all[..1]).as_deref(), Some("oc"));
+        assert_eq!(env(&all[..4]).as_deref(), Some("cc"));
+        assert_eq!(env(&all[..3]).as_deref(), Some("kimi"));
+        assert_eq!(env(&all[..2]).as_deref(), Some("oc"));
+        assert_eq!(env(&all[..1]).as_deref(), Some("cx"));
         assert_eq!(env(&[]), None);
         // Blank is not set; the id is trimmed, as the database keeps it.
         assert_eq!(
@@ -358,11 +482,12 @@ pub(crate) mod tests {
             .as_deref(),
             Some("k1")
         );
-        // Not in the list yet (#649), nor a subagent's.
+        // Codex's (#649), not a subagent's thread.
         assert_eq!(
-            env(&[("CODEX_SESSION_ID", "cx"), ("CODEX_THREAD_ID", "t")]),
-            None
+            env(&[("CODEX_THREAD_ID", "t"), ("CODEX_SESSION_ID", "cx")]).as_deref(),
+            Some("cx")
         );
+        assert_eq!(env(&[("CODEX_THREAD_ID", "t")]), None);
         assert_eq!(SESSION_ENV[0], "NOMD_SESSION_ID");
     }
 
@@ -391,10 +516,36 @@ pub(crate) mod tests {
     }
 
     /// #648: OpenCode's session in `_meta`, then ChatGPT's; Claude Code's
-    /// call id is no session, and a key without text names none.
+    /// call id is no session, and a key without text names none. #649:
+    /// Codex's `sessionId`, first, for Codex's server only.
     #[test]
     fn a_calls_meta_names_its_session() {
-        let meta = |v: serde_json::Value| session_from_meta(v.as_object().unwrap());
+        let codex =
+            |v: serde_json::Value| session_from_meta(v.as_object().unwrap(), Harness::Codex);
+        let codexs = json!({"sessionId": " 019b-cx ", "threadId": "t", "callId": "call_1",
+                            "x-codex-turn-metadata": {"session_id": "019b-cx", "turn_id": "1"}});
+        assert_eq!(codex(codexs.clone()).as_deref(), Some("019b-cx"));
+        assert_eq!(
+            codex(json!({"sessionId": "cx", "ai.opencode/sessionID": "ses_1"})).as_deref(),
+            Some("cx")
+        );
+        assert_eq!(
+            codex(json!({"sessionId": "", "openai/session": "chat"})).as_deref(),
+            Some("chat")
+        );
+        for h in [Harness::ClaudeCode, Harness::OpenCode, Harness::Kimi] {
+            assert_eq!(session_from_meta(codexs.as_object().unwrap(), h), None);
+        }
+        assert_eq!(
+            codex(json!({"threadId": "t", "x-codex-turn-metadata": {"session_id": "cx"}})),
+            None
+        );
+        let meta = |v: serde_json::Value| {
+            let m = v.as_object().unwrap().clone();
+            let seen = session_from_meta(&m, Harness::OpenCode);
+            assert_eq!(seen, session_from_meta(&m, Harness::ClaudeCode));
+            seen
+        };
         assert_eq!(
             meta(json!({"ai.opencode/sessionID": "ses_1", "progressToken": 1})).as_deref(),
             Some("ses_1")
@@ -416,9 +567,84 @@ pub(crate) mod tests {
             json!({"ai.opencode/sessionID": 7}),
             json!({"ai.opencode/sessionID": "  "}),
             json!({"x-codex-turn-metadata": {"session_id": "cx"}}),
+            json!({"sessionId": "cx"}),
             json!({}),
         ] {
             assert_eq!(meta(none.clone()), None, "{none}");
+        }
+    }
+
+    /// #649: the call's id in `_meta` is Claude Code's key for every server
+    /// but Codex's, which reads `callId`.
+    #[test]
+    fn a_calls_meta_has_its_id_where_its_harness_puts_it() {
+        let meta = json!({"claudecode/toolUseId": "toolu_1", "callId": "call_1"});
+        let meta = meta.as_object().unwrap();
+        assert_eq!(
+            Harness::Codex.call_from_meta(meta).as_deref(),
+            Some("call_1")
+        );
+        for h in [
+            Harness::ClaudeCode,
+            Harness::Kimi,
+            Harness::OpenCode,
+            Harness::ZCode,
+        ] {
+            assert_eq!(h.call_from_meta(meta).as_deref(), Some("toolu_1"), "{h:?}");
+        }
+        let odd = json!({"callId": 7});
+        assert_eq!(
+            Harness::Codex.call_from_meta(odd.as_object().unwrap()),
+            None
+        );
+    }
+
+    /// #649: Codex's `Bash` runs PowerShell on Windows; Claude Code's
+    /// `PowerShell` is PowerShell everywhere; every other tool is Bash. The
+    /// start goes by Codex's measure in Codex, and its SessionEnd waits
+    /// less than Codex gives it.
+    #[test]
+    fn each_harness_has_its_shell_its_measure_and_its_wait() {
+        let windows = if cfg!(windows) {
+            Shell::PowerShell
+        } else {
+            Shell::Bash
+        };
+        assert_eq!(Harness::Codex.command_shell("Bash"), windows);
+        assert_eq!(
+            Harness::ClaudeCode.command_shell("PowerShell"),
+            Shell::PowerShell
+        );
+        for (h, tool) in [
+            (Harness::ClaudeCode, "Bash"),
+            (Harness::ClaudeCode, "Monitor"),
+            (Harness::Kimi, "Bash"),
+            (Harness::ZCode, "Bash"),
+            (Harness::OpenCode, "shell"),
+            (Harness::Kimi, "PowerShell"),
+        ] {
+            assert_eq!(h.command_shell(tool), Shell::Bash, "{h:?} {tool}");
+        }
+        assert_eq!(Harness::Codex.hook_limit(), HookLimit::Codex);
+        for h in [
+            Harness::ClaudeCode,
+            Harness::Kimi,
+            Harness::OpenCode,
+            Harness::ZCode,
+        ] {
+            assert_eq!(h.hook_limit(), HookLimit::ClaudeCode, "{h:?}");
+        }
+        assert!(Harness::Codex.db_wait(Event::SessionEnd) < Duration::from_secs(3));
+        assert_eq!(
+            Harness::Codex.db_wait(Event::SessionEnd),
+            CODEX_SESSION_END_WAIT
+        );
+        for (h, e) in [
+            (Harness::Codex, Event::Prompt),
+            (Harness::ClaudeCode, Event::SessionEnd),
+            (Harness::Kimi, Event::SessionEnd),
+        ] {
+            assert_eq!(h.db_wait(e), crate::hook::DB_WAIT, "{h:?} {e:?}");
         }
     }
 
@@ -487,6 +713,8 @@ pub(crate) mod tests {
         ] {
             assert!(!h.automatic(report), "{h:?}");
             assert!(!h.claude_transcript(), "{h:?}");
+        }
+        for h in [Harness::Kimi, Harness::OpenCode, Harness::ZCode] {
             assert!(
                 h.left_to_do()
                     .unwrap()
@@ -494,6 +722,8 @@ pub(crate) mod tests {
             );
         }
         assert!(Harness::ClaudeCode.claude_transcript());
+        // Their hooks this nomd installs (#649).
         assert_eq!(Harness::ClaudeCode.left_to_do(), None);
+        assert_eq!(Harness::Codex.left_to_do(), None);
     }
 }

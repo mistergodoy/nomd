@@ -4,6 +4,7 @@
 #![warn(clippy::print_stdout)]
 
 mod admin;
+mod codex;
 mod eval;
 mod harness;
 mod hook;
@@ -64,9 +65,12 @@ enum Command {
         #[arg(long)]
         hooks: bool,
         /// Set nomd up for this agent harness too (repeatable): `claude`
-        /// installs the Claude Code hooks, as --hooks; for codex, kimi,
-        /// opencode and zcode, whose hooks this nomd does not install yet,
-        /// it says how to register the MCP server there.
+        /// installs the Claude Code hooks, as --hooks; `codex` the hooks and
+        /// the MCP server of Codex (its CLI, IDE extension and the ChatGPT
+        /// desktop app) in .codex/ of this worktree, which git is told to
+        /// leave out; for kimi, opencode and zcode, whose hooks this nomd
+        /// does not install yet, it says how to register the MCP server
+        /// there.
         #[arg(long = "harness", value_enum, value_name = "HARNESS")]
         harnesses: Vec<Harness>,
         /// With --hooks (or --harness claude): leave Claude Code's auto
@@ -1391,14 +1395,23 @@ fn run(cli: Cli, name: &str) -> Result<()> {
         }
         guard_migration(&path, explicit)?;
         // Read before anything is made: settings the hooks cannot go into
-        // stop `init --hooks` with no database and no skill made (#375).
+        // stop `init --hooks` with no database and no skill made (#375);
+        // Codex's files too (#649).
         let settings = claude.then(|| LocalSettings::read(&cwd)).transpose()?;
+        let codex = set
+            .contains(&Harness::Codex)
+            .then(|| codex::Setup::read(&cwd))
+            .transpose()?;
         init(&path, &cwd, actor_in(&cwd))?;
+        // The hook before every shell command only when a rule needs it
+        // (#202).
+        let shell =
+            || -> Result<bool> { Ok(Store::open_read_only(&path)?.has_command_triggers()?) };
         if let Some(settings) = settings {
-            // The hook before every shell command only when a rule needs
-            // it (#202).
-            let shell = Store::open_read_only(&path)?.has_command_triggers()?;
-            install_hooks(settings, !keep_auto_memory, shell)?;
+            install_hooks(settings, !keep_auto_memory, shell()?)?;
+        }
+        if let Some(codex) = codex {
+            codex.install(shell()?)?;
         }
         // The harnesses whose hooks this nomd does not install yet: what
         // is left to the user (#648).

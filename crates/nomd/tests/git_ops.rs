@@ -3111,6 +3111,82 @@ fn tags_notes_and_read_only_commands() {
     assert_eq!(events(), before, "nothing changed in the database");
 }
 
+/// #649: `init --harness codex` writes in the worktree root's `.codex/`,
+/// from any folder of it, and keeps that folder out of git with one line
+/// in the repository's `info/exclude`, which every worktree reads: not
+/// added twice, nor beside a line that already leaves it out. Files of
+/// `.codex/` git already has are said, since the exclude does not hide
+/// them.
+#[test]
+fn codexs_folder_is_kept_out_of_git() {
+    let tmp = repo();
+    let d = tmp.path();
+    let sub = d.join("src");
+    std::fs::create_dir_all(&sub).unwrap();
+    let exclude = d.join(".git").join("info").join("exclude");
+    let lines = || {
+        std::fs::read_to_string(&exclude)
+            .unwrap()
+            .lines()
+            .filter(|l| l.contains(".codex"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let out = ok(&sub, &["init", "--harness", "codex"]);
+    assert!(d.join(".codex").join("hooks.json").is_file(), "{out}");
+    assert!(d.join(".codex").join("config.toml").is_file(), "{out}");
+    assert!(!sub.join(".codex").exists(), "{out}");
+    assert!(out.contains(".codex/ added to "), "{out}");
+    assert!(!out.contains("git has files of .codex/"), "{out}");
+    assert_eq!(lines(), [".codex/"]);
+    assert!(git_out(d, &["status", "--porcelain"]).is_empty());
+
+    let out = ok(&sub, &["init", "--harness", "codex"]);
+    assert!(!out.contains(".codex/ added"), "{out}");
+    assert_eq!(lines(), [".codex/"]);
+
+    // Another worktree: its own .codex/, the same exclude.
+    let wt = d.join("wt");
+    git(
+        d,
+        &["worktree", "add", "-q", "-b", "feat", wt.to_str().unwrap()],
+    );
+    let out = ok(&wt, &["init", "--harness", "codex"]);
+    assert!(wt.join(".codex").join("hooks.json").is_file(), "{out}");
+    assert!(!out.contains(".codex/ added"), "{out}");
+    assert_eq!(lines(), [".codex/"]);
+    assert!(
+        !git_out(&wt, &["status", "--porcelain"]).contains(".codex"),
+        "{out}"
+    );
+
+    // A line that already leaves it out, with no line break at the end.
+    let tmp = repo();
+    let d = tmp.path();
+    let exclude = d.join(".git").join("info").join("exclude");
+    std::fs::write(&exclude, "*.log\n/.codex").unwrap();
+    let out = ok(d, &["init", "--harness", "codex"]);
+    assert!(!out.contains(".codex/ added"), "{out}");
+    assert_eq!(std::fs::read_to_string(&exclude).unwrap(), "*.log\n/.codex");
+    std::fs::write(&exclude, "*.log").unwrap();
+    std::fs::remove_dir_all(d.join(".codex")).unwrap();
+    ok(d, &["init", "--harness", "codex"]);
+    assert_eq!(
+        std::fs::read_to_string(&exclude).unwrap(),
+        "*.log\n.codex/\n"
+    );
+
+    // Files of .codex/ in git: said.
+    let tmp = repo();
+    let d = tmp.path();
+    std::fs::create_dir_all(d.join(".codex")).unwrap();
+    std::fs::write(d.join(".codex").join("config.toml"), "model = \"o9\"\n").unwrap();
+    git(d, &["add", "-A"]);
+    git(d, &["commit", "-qm", "codex"]);
+    let out = ok(d, &["init", "--harness", "codex"]);
+    assert!(out.contains("git has files of .codex/"), "{out}");
+}
+
 /// #420, from its fourth review: this file makes its nomd only in
 /// `nomd_cmd` and its git only in `git_cmd`, both out of the git
 /// environment of whoever runs the tests. Every command made (by

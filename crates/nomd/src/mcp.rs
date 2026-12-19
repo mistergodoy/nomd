@@ -6,7 +6,8 @@
 //! `item_id` for `id`) because models get them wrong in those ways.
 //!
 //! Each tool call works in the conversation that makes it. Claude Code
-//! sends the call's `tool_use_id` in `_meta` (`claudecode/toolUseId`), and
+//! sends the call's `tool_use_id` in `_meta` (`claudecode/toolUseId`;
+//! Codex's `callId`, `Harness::meta_call_id`, #649), and
 //! nomd's PreToolUse hook, which Claude Code gives the call's session,
 //! records which conversation made it (`hook.rs`): the session, and the
 //! subagent if one did. The server's process lives as long as Claude
@@ -19,7 +20,8 @@
 //! Without that record (no hook), the call works in the session its
 //! `_meta` names, where the harness sends one (OpenCode's
 //! `ai.opencode/sessionID`, ChatGPT's `openai/session`:
-//! `harness::META_SESSION`, #648), per call: one server serves every
+//! `harness::META_SESSION`, #648; Codex's `sessionId` for Codex's server,
+//! #649), per call: one server serves every
 //! conversation of its folder there. Open, it is joined; otherwise the
 //! server opens it under that id, or reopens it if it ended, as
 //! SessionStart would (#644, below): with no hook, each conversation still
@@ -183,9 +185,6 @@ struct Started {
     agent: Option<String>,
     mark: nomd_core::session_log::CallMark,
 }
-
-/// Where Claude Code puts the tool call's id in `_meta`.
-const TOOL_USE_ID: &str = "claudecode/toolUseId";
 
 #[derive(Clone)]
 pub struct Nomd {
@@ -2407,13 +2406,11 @@ impl Nomd {
         request: rmcp::model::CallToolRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
-        let call = context
-            .meta
-            .get(TOOL_USE_ID)
-            .and_then(|v| v.as_str())
-            .map(str::to_owned);
+        // Where the server's harness puts them (Codex's `callId` and
+        // `sessionId`, #649).
+        let call = self.harness.call_from_meta(&context.meta);
         let call_id = call.clone();
-        let session = crate::harness::session_from_meta(&context.meta);
+        let session = crate::harness::session_from_meta(&context.meta, self.harness);
         let tool = request.name.clone();
         let args = request.arguments.as_ref().map(call_args);
         let started = Arc::new(Mutex::new(None));
