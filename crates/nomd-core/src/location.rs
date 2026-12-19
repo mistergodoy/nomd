@@ -31,7 +31,12 @@
 //! one, read the same with git and without it: a `.git` git does not take
 //! (empty, a copy without its `HEAD`) is a plain folder, as it is for git,
 //! and one whose parts cannot be read is an error, since it may be a
-//! repository's (`common_dir_in`).
+//! repository's (`common_dir_in`). Git's environment counts as it does for
+//! git (`GitEnv`): `GIT_OBJECT_DIRECTORY` and `GIT_COMMON_DIR` in what a
+//! `.git` folder needs to be a repository's; and where the environment
+//! says the repository is with no `.git` entry to read it from
+//! (`GIT_DIR`, `GIT_WORK_TREE`, a relative `GIT_COMMON_DIR`), what reads
+//! the entries to spare a git process asks git ([`git_set_by_env`]).
 
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -83,9 +88,70 @@ pub fn find(cwd: &Path) -> io::Result<Option<PathBuf>> {
 /// in [`find`] (#299): one that cannot be read below the root does not
 /// matter when there is one in git (#455). `None` when that does not lead
 /// to a database: the caller falls back to [`find`]. A place before the
-/// database that cannot be read is an error (`unreadable`).
+/// database that cannot be read is an error (`unreadable`). Git's
+/// environment counts as it does in [`find`]: where it says the repository
+/// is with no `.git` entry to read it from, git is asked
+/// ([`git_set_by_env`]).
 pub fn find_without_git(cwd: &Path) -> io::Result<Option<PathBuf>> {
-    places(cwd, None, Reach::Own).nearest()
+    places(cwd, git_set_by_env(cwd).as_ref(), Reach::Own).nearest()
+}
+
+/// The variables of git's environment that set the repository git finds
+/// from a folder, or the common dir it gives, where its `.git` entries do
+/// not say: `GIT_DIR` (git looks for none, the repository is that one),
+/// `GIT_WORK_TREE` (the root of the worktree is that folder) and
+/// `GIT_COMMON_DIR` (the common dir of every repository; git looks for its
+/// parts from the folder it was run in, and gives a relative one from the
+/// root of the worktree). Set, even empty, they count.
+pub const SET_BY_ENV: [&str; 3] = ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"];
+
+/// What git says about `cwd` ([`git::info`]) when its environment sets the
+/// repository there ([`SET_BY_ENV`]), so that what reads the `.git`
+/// entries instead of starting git (the hooks before every tool call,
+/// #202) takes the repository [`find`] takes (#455); `None`, without
+/// starting git, when it does not, or when git does not answer.
+pub fn git_set_by_env(cwd: &Path) -> Option<GitInfo> {
+    SET_BY_ENV
+        .iter()
+        .any(|name| std::env::var_os(name).is_some())
+        .then(|| git::info(cwd))
+        .flatten()
+}
+
+/// What of git's environment changes the `.git` folders git takes for a
+/// repository's when it looks for the one a folder is in
+/// (`is_git_directory` and `get_common_dir` in git's `setup.c`), read
+/// once for a walk up from `cwd` ([`places`]). A relative path is `cwd`'s,
+/// where git run for it starts, and looks, from; an empty one leads
+/// nowhere (`Some` of an empty path).
+#[derive(Debug, Default)]
+struct GitEnv {
+    /// `GIT_OBJECT_DIRECTORY`: what git looks at in the place of the
+    /// `objects` of every `.git` folder (#455): a repository made with it
+    /// has none of its own.
+    objects: Option<PathBuf>,
+    /// `GIT_COMMON_DIR`: the common dir of every one, where git looks for
+    /// `objects` and `refs` and keeps what every worktree shares, the
+    /// nomd database included.
+    common: Option<PathBuf>,
+}
+
+impl GitEnv {
+    fn read(cwd: &Path) -> Self {
+        let given = |name: &str| {
+            std::env::var_os(name).map(|v| {
+                if v.is_empty() {
+                    PathBuf::new()
+                } else {
+                    lexical(&cwd.join(v))
+                }
+            })
+        };
+        Self {
+            objects: given("GIT_OBJECT_DIRECTORY"),
+            common: given("GIT_COMMON_DIR"),
+        }
+    }
 }
 
 /// A database found on the way up from a folder ([`places`]).
@@ -156,8 +222,12 @@ impl Places {
 /// repository's (an empty `.git`, a copy without its `HEAD` or its
 /// `objects`) is a plain folder, which git goes past (#455). A `.git`
 /// entry that cannot be read may be a repository's, whose database would
-/// come first: its error comes in the place of that database.
+/// come first: its error comes in the place of that database. Git's
+/// environment counts as it does for git run in `cwd` (`GitEnv`): with
+/// `GIT_OBJECT_DIRECTORY`, a `.git` folder with no `objects` of its own
+/// is a repository's when that one is there, and none is when it is not.
 pub fn places(cwd: &Path, git: Option<&GitInfo>, reach: Reach) -> Places {
+    let env = GitEnv::read(cwd);
     let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
     // The repository git found, and how far up `cwd` its root is.
     // Canonical: on Windows `cwd` may come with a short 8.3 name (RUNNER~1
@@ -186,7 +256,7 @@ pub fn places(cwd: &Path, git: Option<&GitInfo>, reach: Reach) -> Places {
         }
         // Read as git reads it, with git or without it: below the root
         // git found, an entry git went past is a plain folder here too.
-        match common_dir_in(dir) {
+        match common_dir_in(dir, &env) {
             Ok(None) => walk.folder(dir),
             Ok(Some(common)) => {
                 let head = common.as_deref().and_then(|c| walk.probe(in_git(c), dir));
@@ -279,7 +349,9 @@ impl Walk {
 /// cannot use (no `gitdir:` line, one that leads nowhere) makes git fail
 /// there instead of going past it: it is a repository's for nomd, with no
 /// database in git, with git or without it, since git gives no word there.
-fn common_dir_in(dir: &Path) -> io::Result<Option<Option<PathBuf>>> {
+/// With `GIT_COMMON_DIR` (`env`), that is the common dir of a `.git` file
+/// too, as for git; empty, it names none.
+fn common_dir_in(dir: &Path, env: &GitEnv) -> io::Result<Option<Option<PathBuf>>> {
     let dot_git = dir.join(".git");
     let meta = match std::fs::metadata(&dot_git) {
         Ok(meta) => meta,
@@ -287,7 +359,7 @@ fn common_dir_in(dir: &Path) -> io::Result<Option<Option<PathBuf>>> {
         Err(e) => return Err(unreadable(&dot_git, e)),
     };
     if meta.is_dir() {
-        return Ok(git_dir(&dot_git)?.map(Some));
+        return Ok(git_dir(&dot_git, env)?.map(Some));
     }
     if !meta.is_file() {
         return Ok(None);
@@ -305,6 +377,11 @@ fn common_dir_in(dir: &Path) -> io::Result<Option<Option<PathBuf>>> {
     else {
         return Ok(Some(None));
     };
+    if let Some(common) = &env.common {
+        return Ok(Some(
+            (!common.as_os_str().is_empty()).then(|| common.clone()),
+        ));
+    }
     match common_of(&git_dir) {
         Ok(common) => Ok(Some(Some(common))),
         Err((path, e)) => Err(unreadable(&path, e)),
@@ -333,7 +410,16 @@ fn common_of(git_dir: &Path) -> Result<PathBuf, (PathBuf, io::Error)> {
 /// looked at, a database in its `nomd` folder included: no repository's.
 /// A part of it that cannot be read is an error: git goes past that one
 /// too, but it may be a repository's, whose database would come first.
-fn git_dir(dot_git: &Path) -> io::Result<Option<PathBuf>> {
+///
+/// Git's environment (`env`) counts as it does there: the common dir is
+/// `GIT_COMMON_DIR`, when set, instead of the one the folder names, and
+/// `GIT_OBJECT_DIRECTORY`, when set, is looked at in the place of
+/// `objects`: a repository made with it (`git init` with it set) has no
+/// `objects` of its own, and is one for git, and for nomd, while it is
+/// set and there (#455); with it set to what is not there, or empty, no
+/// `.git` folder is, nor for git. An empty `GIT_COMMON_DIR` leads nowhere
+/// too.
+fn git_dir(dot_git: &Path, env: &GitEnv) -> io::Result<Option<PathBuf>> {
     let fail = |path: &Path, e: io::Error| {
         io::Error::new(
             e.kind(),
@@ -350,13 +436,25 @@ fn git_dir(dot_git: &Path) -> io::Result<Option<PathBuf>> {
     if !head(&at_head).map_err(|e| fail(&at_head, e))? {
         return Ok(None);
     }
-    let common = common_of(dot_git).map_err(|(path, e)| fail(&path, e))?;
-    for part in ["objects", "refs"] {
+    let common = match &env.common {
+        Some(common) => common.clone(),
+        None => common_of(dot_git).map_err(|(path, e)| fail(&path, e))?,
+    };
+    if common.as_os_str().is_empty() {
+        return Ok(None);
+    }
+    let objects = env
+        .objects
+        .clone()
+        .unwrap_or_else(|| common.join("objects"));
+    for path in [objects, common.join("refs")] {
+        if path.as_os_str().is_empty() {
+            return Ok(None);
+        }
         // Git asks that it can search it (`access` with `X_OK`), which a
         // look at its `.` needs; on Windows only that it is there. One
         // that is a file git may run, which git takes, is not taken here:
         // no repository has one.
-        let path = common.join(part);
         match std::fs::metadata(path.join(".")) {
             Ok(_) => {}
             Err(e) if absent(&e) => return Ok(None),

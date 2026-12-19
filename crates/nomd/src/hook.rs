@@ -1300,7 +1300,11 @@ pub(crate) struct Place {
 /// person at a terminal, or a session that has just started, which no
 /// database knows) the nearest. `git`: the database is found with git
 /// ([`location::find`]); otherwise from the `.git` entries, with git only
-/// when nothing else finds one (the hooks before every tool call, #202).
+/// when nothing else finds one (the hooks before every tool call, #202),
+/// or when git's environment sets the repository where the entries do not
+/// say (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR`:
+/// [`location::git_set_by_env`]), so that the command and every hook take
+/// the same one (#455).
 ///
 /// The places are taken in one list, nearest first, in the order
 /// [`location::find`] takes them ([`location::places`]): the same with
@@ -1341,7 +1345,11 @@ pub(crate) fn locate(
         }
         return Ok(here(p, true));
     }
-    let info = if git { git::info(cwd) } else { None };
+    let info = if git {
+        git::info(cwd)
+    } else {
+        location::git_set_by_env(cwd)
+    };
     // Past the folder's own places only for a session.
     let reach = if session.is_some() {
         location::Reach::All
@@ -1432,8 +1440,10 @@ pub(crate) fn real_path(db: &Path) -> PathBuf {
 }
 
 /// Every database a hook of a Claude Code session run in `cwd` may work
-/// in, found without opening any and without git (#449): the one given
-/// with --db/NOMD_DB; otherwise every one on the way up, the nearest
+/// in, found without opening any and without git (#449), unless git's
+/// environment sets the repository where the `.git` entries do not say
+/// ([`location::git_set_by_env`]): the one given with --db/NOMD_DB;
+/// otherwise every one on the way up, the nearest
 /// first ([`location::places`]), which [`locate`] picks from by asking
 /// each whether it knows the session. The SessionStart hook after a
 /// compaction marks it in all of them before [`locate`] opens any: a
@@ -1456,7 +1466,8 @@ fn candidates(cwd: &Path, db: Option<&Path>) -> Vec<PathBuf> {
         };
     }
     let mut all: Vec<PathBuf> = Vec::new();
-    let found = location::places(cwd, None, location::Reach::All)
+    let git = location::git_set_by_env(cwd);
+    let found = location::places(cwd, git.as_ref(), location::Reach::All)
         .list
         .into_iter()
         .filter_map(|f| f.ok().map(|f| f.db));
@@ -1764,7 +1775,8 @@ fn record_call(
 
 /// The database for a hook of session `session` that runs before every
 /// tool call it matches (#202, #254): found from the `.git` entries,
-/// without starting git ([`locate`]); the actor has no branch, so it
+/// without starting git unless git's environment sets the repository
+/// where they do not say ([`locate`]); the actor has no branch, so it
 /// writes no events. Its compactions taken ([`take_compactions`]): the
 /// rest of a turn compacted in the middle goes by the new window. Its
 /// failure does not block the call (exit 1); the MCP server and the nomd

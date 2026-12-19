@@ -82,7 +82,12 @@ chave, a seleção é só mecânica.
   sessão; para uma pessoa, o da própria pasta) na ordem de precedência:
   uma depois dele não importa; o `nomd init` ali falha do mesmo jeito. Um
   `.git` que o git não toma por repositório (vazio, uma cópia sem o `HEAD`)
-  é pasta comum também para o nomd, com o git e sem ele.
+  é pasta comum também para o nomd, com o git e sem ele. O ambiente do git
+  conta como conta para o git: com `GIT_OBJECT_DIRECTORY` definida, um
+  `.git` sem `objects` próprio (criado com ela) é de repositório enquanto
+  a pasta que ela nomeia existe; onde `GIT_DIR`, `GIT_WORK_TREE` ou
+  `GIT_COMMON_DIR` definem o repositório, o hook antes de cada ferramenta
+  pergunta ao git em vez de ler as entradas `.git`.
 - **Um único caminho de escrita.** O agente nunca roda SQL. As ferramentas MCP
   e a CLI chamam as mesmas operações do núcleo; cada uma é uma transação
   `BEGIN IMMEDIATE` que valida, grava e acrescenta um evento (quem, qual

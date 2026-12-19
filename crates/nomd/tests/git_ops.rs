@@ -69,11 +69,21 @@ fn run(dir: &Path, args: &[&str]) -> Output {
 /// `nomd <args>` run by the agent of Claude Code session `session` (its
 /// Bash has `CLAUDE_CODE_SESSION_ID`), or by a person (`None`).
 fn run_as(dir: &Path, args: &[&str], session: Option<&str>) -> Output {
+    run_env(dir, args, session, &[])
+}
+
+/// Variables of git's environment a test gives to one command, never to
+/// the process that runs the tests, which every other test would see.
+type GitEnv<'a> = &'a [(&'a str, &'a Path)];
+
+/// [`run_as`] with `env` given to that nomd.
+fn run_env(dir: &Path, args: &[&str], session: Option<&str>, env: GitEnv<'_>) -> Output {
     let mut cmd = nomd_cmd();
     cmd.env_remove("CLAUDE_CODE_SESSION_ID")
         .env("NOMD_KIND_JUDGE", "off")
         .env_remove("NOMD_DB")
         .env("NOMD_RELEVANCE", "off")
+        .envs(env.iter().copied())
         .args(args)
         .current_dir(dir);
     if let Some(s) = session {
@@ -87,7 +97,11 @@ fn ok(dir: &Path, args: &[&str]) -> String {
 }
 
 fn ok_as(dir: &Path, args: &[&str], session: Option<&str>) -> String {
-    let out = run_as(dir, args, session);
+    ok_env(dir, args, session, &[])
+}
+
+fn ok_env(dir: &Path, args: &[&str], session: Option<&str>, env: GitEnv<'_>) -> String {
+    let out = run_env(dir, args, session, env);
     assert!(
         out.status.success(),
         "nomd {args:?}: {}{}",
@@ -369,7 +383,18 @@ fn hook(dir: &Path, event: &str, session: &str) -> String {
 
 /// [`hook`] with more fields in the event's input.
 fn hook_with(dir: &Path, event: &str, session: &str, more: serde_json::Value) -> String {
-    let out = hook_run(dir, event, session, more);
+    hook_env(dir, event, session, more, &[])
+}
+
+/// [`hook_with`] with `env` given to that nomd ([`GitEnv`]).
+fn hook_env(
+    dir: &Path,
+    event: &str,
+    session: &str,
+    more: serde_json::Value,
+    env: GitEnv<'_>,
+) -> String {
+    let out = hook_run_env(dir, event, session, more, env);
     assert!(
         out.status.success(),
         "hook {event}: {}",
@@ -380,6 +405,17 @@ fn hook_with(dir: &Path, event: &str, session: &str, more: serde_json::Value) ->
 
 /// [`hook_with`], whether it succeeds or not.
 fn hook_run(dir: &Path, event: &str, session: &str, more: serde_json::Value) -> Output {
+    hook_run_env(dir, event, session, more, &[])
+}
+
+/// [`hook_run`] with `env` given to that nomd ([`GitEnv`]).
+fn hook_run_env(
+    dir: &Path,
+    event: &str,
+    session: &str,
+    more: serde_json::Value,
+    env: GitEnv<'_>,
+) -> Output {
     use std::io::Write;
     use std::process::Stdio;
     let mut input = serde_json::json!({
@@ -397,6 +433,7 @@ fn hook_run(dir: &Path, event: &str, session: &str, more: serde_json::Value) -> 
         .env_remove("NOMD_DB")
         .env("NOMD_RELEVANCE", "off")
         .env("NOMD_SUMMARY", "off")
+        .envs(env.iter().copied())
         .args(["hook", event])
         .current_dir(dir)
         .stdin(Stdio::piped())
@@ -2365,6 +2402,139 @@ fn a_git_entry_that_cannot_be_read_comes_before_the_databases_above() {
         assert!(nested.contains("A person in vendor/lib"), "{nested}");
         assert!(!nested.contains("Back in the project") && !nested.contains("hidden"));
     }
+}
+
+/// #455: a repository nested in the project whose objects git keeps
+/// elsewhere (made by `git init` with `GIT_OBJECT_DIRECTORY` set, which
+/// leaves its `.git` with no `objects` folder) is one for git while the
+/// variable is set and names a folder that is there: git looks at that
+/// one in the place of `objects` (`is_git_directory` in its `setup.c`).
+/// With the variable, the nomd run there and the hook before a call to a
+/// tool, which reads the `.git` entries instead of asking git (#202), take
+/// it for one alike: a session that started there, which its database
+/// knows, works in that database, its calls recorded there, and so does a
+/// person there; the project's session stays in the project's. Without
+/// it, git goes past that `.git`, to the project, and so do they. With
+/// `GIT_DIR` at it, from the project's root, git looks for no repository,
+/// and that hook asks git (`location::git_set_by_env`): it is the
+/// folder's for both. The variables go to each command of the test, never
+/// to the process that runs them.
+#[test]
+fn a_repository_with_its_objects_elsewhere_is_one_for_the_cli_and_the_hooks() {
+    let tmp = repo();
+    let d = tmp.path();
+    hook(d, "session-start", "cc-a");
+    hook(d, "prompt", "cc-a");
+    let objects = tempfile::tempdir().unwrap();
+    let env: GitEnv = &[("GIT_OBJECT_DIRECTORY", objects.path())];
+    let lib = d.join("vendor").join("lib");
+    std::fs::create_dir_all(&lib).unwrap();
+    std::fs::write(d.join(".git").join("info").join("exclude"), "vendor/\n").unwrap();
+    let git_in = |dir: &Path, env: GitEnv<'_>, args: &[&str]| {
+        let out = git_cmd()
+            .envs(env.iter().copied())
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    git_in(&lib, env, &["init", "-q", "-b", "trunk"]);
+    git_in(&lib, env, &["config", "user.name", "t"]);
+    git_in(&lib, env, &["config", "user.email", "t@example.invalid"]);
+    git_in(&lib, env, &["commit", "-q", "--allow-empty", "-m", "l"]);
+    assert!(lib.join(".git").join("HEAD").is_file());
+    assert!(!lib.join(".git").join("objects").exists());
+    // Git's word, with the variable and without it.
+    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap();
+    let top = |dir: &Path, env: GitEnv<'_>| {
+        canonical(Path::new(
+            git_in(dir, env, &["rev-parse", "--show-toplevel"]).trim(),
+        ))
+    };
+    assert_eq!(top(&lib, env), canonical(&lib));
+    assert_eq!(top(&lib, &[]), canonical(d));
+
+    ok_env(&lib, &["init"], None, env);
+    let lib_db = lib.join(".git").join("nomd").join("state.db");
+    let db = d.join(".git").join("nomd").join("state.db");
+    assert!(lib_db.is_file());
+    let startup = serde_json::json!({"source": "startup"});
+    hook_env(&lib, "session-start", "cc-in", startup, env);
+    ok_env(&lib, &["add", "cc-in, by its nomd"], Some("cc-in"), env);
+    ok_env(&lib, &["add", "A person in vendor/lib"], None, env);
+    ok_env(
+        &lib,
+        &["add", "cc-a, by its nomd in vendor/lib"],
+        Some("cc-a"),
+        env,
+    );
+    let call = |id: &str| {
+        serde_json::json!({"tool_name": "mcp__nomd__show", "tool_use_id": id,
+                           "tool_input": {"id": 1}})
+    };
+    hook_env(&lib, "pre-tool-use", "cc-in", call("tu-in"), env);
+    hook_env(&lib, "pre-tool-use", "cc-a", call("tu-a"), env);
+    let calls = |db: &Path, id: &str| -> i64 {
+        rusqlite::Connection::open(db)
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM tool_calls WHERE tool_use_id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!((calls(&lib_db, "tu-in"), calls(&db, "tu-in")), (1, 0));
+    assert_eq!((calls(&lib_db, "tu-a"), calls(&db, "tu-a")), (0, 1));
+    let nested = ok_env(&lib, &["ls"], None, env);
+    let project = ok(d, &["ls"]);
+    for title in ["cc-in, by its nomd", "A person in vendor/lib"] {
+        assert!(
+            nested.contains(title) && !project.contains(title),
+            "{title}"
+        );
+    }
+    let title = "cc-a, by its nomd in vendor/lib";
+    assert!(project.contains(title) && !nested.contains(title));
+
+    // Without it, a plain folder in the project, for git and for nomd.
+    let person = ok(&lib, &["ls"]);
+    assert!(
+        person.contains(title) && !person.contains("A person"),
+        "{person}"
+    );
+    hook_with(&lib, "pre-tool-use", "cc-a", call("tu-a, without"));
+    assert_eq!(
+        (calls(&lib_db, "tu-a, without"), calls(&db, "tu-a, without")),
+        (0, 1)
+    );
+
+    // `GIT_DIR` at its `.git`, from the project's root: git looks for no
+    // repository, that one is the folder's, which the `.git` entries do
+    // not say; the hook before a call to a tool asks git, as the nomd run
+    // there does, and both work in its database.
+    let lib_git = lib.join(".git");
+    let explicit: GitEnv = &[
+        ("GIT_DIR", &lib_git),
+        ("GIT_OBJECT_DIRECTORY", objects.path()),
+    ];
+    assert_eq!(top(d, explicit), canonical(d));
+    let person = ok_env(d, &["ls"], None, explicit);
+    assert!(person.contains("A person in vendor/lib"), "{person}");
+    hook_env(d, "pre-tool-use", "cc-in", call("tu-in, GIT_DIR"), explicit);
+    assert_eq!(
+        (
+            calls(&lib_db, "tu-in, GIT_DIR"),
+            calls(&db, "tu-in, GIT_DIR")
+        ),
+        (1, 0)
+    );
 }
 
 /// #290: a repository never initialized, below a folder with a database

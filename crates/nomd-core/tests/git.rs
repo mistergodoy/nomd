@@ -1060,3 +1060,269 @@ fn a_git_folder_git_does_not_take_for_a_repository_is_a_plain_folder() {
     }
     assert_eq!(taken, expected);
 }
+
+/// The case of `the_git_environment_counts_in_the_places_as_it_does_for_git`
+/// a child of this binary runs, and the folder it runs it in.
+const GIT_ENV_CASE: &str = "NOMD_TEST_GIT_ENV_CASE";
+const GIT_ENV_ROOT: &str = "NOMD_TEST_GIT_ENV_ROOT";
+
+/// A case of `the_git_environment_counts_in_the_places_as_it_does_for_git`.
+struct GitEnvCase {
+    name: &'static str,
+    /// Git's variables, `{root}` for the case's folder.
+    env: &'static [(&'static str, &'static str)],
+    /// The databases on the way up from `repo/tools/deep`, by where they
+    /// are (`git_env_case`).
+    expected: Vec<&'static str>,
+    /// Whether the `.git` entries, read without git, give them too: the
+    /// variables are ones they count as git does, none that sets the
+    /// repository where they do not say (`location::SET_BY_ENV`).
+    from_the_entries: bool,
+    /// `tools/.git` a file with this text instead of the folder.
+    git_file: Option<&'static str>,
+}
+
+fn git_env_cases() -> Vec<GitEnvCase> {
+    let case = |name, env, expected, from_the_entries| GitEnvCase {
+        name,
+        env,
+        expected,
+        from_the_entries,
+        git_file: None,
+    };
+    let git_file = |name, env, expected| GitEnvCase {
+        git_file: Some("gitdir: ../../other/.git\n"),
+        ..case(name, env, expected, true)
+    };
+    let nested = vec!["tools/.git", "tools/.nomd", "repo/.git"];
+    let project = vec!["repo/.git", "tools/.nomd"];
+    let none = vec!["tools/.nomd"];
+    // Git asks that what is there can be searched (`access` with `X_OK`):
+    // on Windows, only that it is there; elsewhere a file that is not
+    // executable is not.
+    let a_file = if cfg!(windows) {
+        nested.clone()
+    } else {
+        none.clone()
+    };
+    vec![
+        case("no variable", &[], project.clone(), true),
+        case(
+            "objects elsewhere",
+            &[("GIT_OBJECT_DIRECTORY", "{root}/ext")],
+            nested.clone(),
+            true,
+        ),
+        // Relative: from the folder git runs in.
+        case(
+            "objects elsewhere, relative",
+            &[("GIT_OBJECT_DIRECTORY", "../../../ext")],
+            nested.clone(),
+            true,
+        ),
+        case(
+            "objects relative, not there from the folder",
+            &[("GIT_OBJECT_DIRECTORY", "ext")],
+            none.clone(),
+            true,
+        ),
+        case(
+            "objects not there",
+            &[("GIT_OBJECT_DIRECTORY", "{root}/gone")],
+            none.clone(),
+            true,
+        ),
+        case(
+            "objects empty",
+            &[("GIT_OBJECT_DIRECTORY", "")],
+            none.clone(),
+            true,
+        ),
+        case(
+            "objects a file",
+            &[("GIT_OBJECT_DIRECTORY", "{root}/afile")],
+            a_file,
+            true,
+        ),
+        // The common dir of every repository, another one's: tools/.git,
+        // which has no `objects`, is one with it, and its database is that
+        // one's; so is the project's.
+        case(
+            "common dir elsewhere",
+            &[("GIT_COMMON_DIR", "{root}/other/.git")],
+            vec!["other/.git", "tools/.nomd"],
+            true,
+        ),
+        case(
+            "common dir not there",
+            &[("GIT_COMMON_DIR", "{root}/gone")],
+            none.clone(),
+            true,
+        ),
+        // Git looks for its parts from the folder it runs in, and gives it
+        // from the root of the worktree: `{root}/.git`, with no database.
+        case(
+            "common dir relative",
+            &[("GIT_COMMON_DIR", "../../.git")],
+            vec!["tools/.nomd", "repo/.git"],
+            false,
+        ),
+        // No repository looked for: that one, the folder its worktree.
+        case(
+            "another repository",
+            &[("GIT_DIR", "{root}/other/.git")],
+            vec!["other/.git", "repo/.git", "tools/.nomd"],
+            false,
+        ),
+        // A `.git` file: the git dir it names, whose common dir is that
+        // one, or the one the environment gives.
+        git_file(
+            "a .git file",
+            &[],
+            vec!["other/.git", "tools/.nomd", "repo/.git"],
+        ),
+        git_file(
+            "a .git file, common dir elsewhere",
+            &[("GIT_COMMON_DIR", "{root}/repo/.git")],
+            project.clone(),
+        ),
+    ]
+}
+
+/// #455: git's environment counts in which `.git` folders are a
+/// repository's, and in their common dir, as it does for git
+/// (`is_git_directory` and `get_common_dir` in its `setup.c`): with
+/// `GIT_OBJECT_DIRECTORY`, a `.git` folder with a `HEAD` and `refs` and
+/// no `objects` (a repository made with the variable set) is one while
+/// what it names is there, and none is when it is not, or empty; with
+/// `GIT_COMMON_DIR`, every one has that common dir. Where the environment
+/// sets the repository with no `.git` entry to read it from (`GIT_DIR`,
+/// a relative `GIT_COMMON_DIR`, which git gives from the root of the
+/// worktree), `find_without_git` asks git. Each case runs in a child of
+/// this binary given its variables, and no other test sees them; its
+/// places, read with what git says and from the `.git` entries, are
+/// checked against what git says.
+#[test]
+fn the_git_environment_counts_in_the_places_as_it_does_for_git() {
+    const THIS: &str = "the_git_environment_counts_in_the_places_as_it_does_for_git";
+    if let (Some(case), Some(root)) = (
+        std::env::var_os(GIT_ENV_CASE),
+        std::env::var_os(GIT_ENV_ROOT),
+    ) {
+        let case = git_env_cases()
+            .into_iter()
+            .find(|c| case == c.name)
+            .unwrap();
+        git_env_case(Path::new(&root), &case);
+        return;
+    }
+    let children: Vec<_> = git_env_cases()
+        .into_iter()
+        .map(|case| {
+            let root = tempfile::tempdir().unwrap();
+            let at = root.path().to_str().unwrap().to_owned();
+            let mut cmd = process::command(std::env::current_exe().unwrap());
+            without_git_env(&mut cmd)
+                .args([THIS, "--exact", "--nocapture"])
+                .env(CHILD_WITHOUT_GIT_CONFIG, "1")
+                .env(GIT_ENV_CASE, case.name)
+                .env(GIT_ENV_ROOT, root.path());
+            for (name, value) in case.env {
+                cmd.env(name, value.replace("{root}", &at));
+            }
+            let child = cmd
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            (case.name, root, child)
+        })
+        .collect();
+    let mut failed = String::new();
+    for (name, _root, child) in children {
+        let child = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        if !(child.status.success() && stdout.contains("test result: ok. 1 passed")) {
+            let stderr = String::from_utf8_lossy(&child.stderr);
+            failed += &format!("\n== {name}:\n{stdout}\n{stderr}");
+        }
+    }
+    assert!(failed.is_empty(), "{failed}");
+}
+
+/// A case of `the_git_environment_counts_in_the_places_as_it_does_for_git`,
+/// in the folder `root`, in a process given its variables: the project
+/// `repo`, with `tools/.git` a `HEAD` and `refs` and no `objects` in it
+/// (or the case's file), beside the repository `other`, the folder `ext`
+/// and the file `afile`; a database in each one's `.git` and in
+/// `tools/.nomd`. The fixture's git commands run without the variables
+/// (`git_cmd`); nomd's reads, here, with them.
+fn git_env_case(root: &Path, case: &GitEnvCase) {
+    let outer = root.join("repo");
+    let other = root.join("other");
+    let tools = outer.join("tools");
+    let cwd = tools.join("deep");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::create_dir_all(root.join("ext")).unwrap();
+    std::fs::write(root.join("afile"), "").unwrap();
+    for r in [&outer, &other] {
+        sh(r, &["init", "-q", "-b", "main"]);
+    }
+    let dot_git = tools.join(".git");
+    let mut dbs = vec!["tools/.nomd", "repo/.git", "other/.git"];
+    match case.git_file {
+        Some(text) => std::fs::write(&dot_git, text).unwrap(),
+        None => {
+            std::fs::create_dir_all(dot_git.join("refs")).unwrap();
+            std::fs::write(dot_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            dbs.push("tools/.git");
+        }
+    }
+    let db = |at: &str| match at {
+        "tools/.git" => dot_git.join("nomd").join("state.db"),
+        "tools/.nomd" => tools.join(".nomd").join("state.db"),
+        "repo/.git" => outer.join(".git").join("nomd").join("state.db"),
+        "other/.git" => other.join(".git").join("nomd").join("state.db"),
+        _ => unreachable!("{at}"),
+    };
+    for at in dbs {
+        std::fs::create_dir_all(db(at).parent().unwrap()).unwrap();
+        std::fs::write(db(at), "").unwrap();
+    }
+    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap();
+    // The databases on the way up, below `root` (what is above it is the
+    // machine's), each once: one found by git and from the `.git` entries
+    // may come again, spelled each one's way (`location::Places`).
+    let listed = |git: Option<&git::GitInfo>| -> Vec<std::path::PathBuf> {
+        let mut list = Vec::new();
+        for found in location::places(&cwd, git, location::Reach::All).list {
+            let Ok(found) = found else { break };
+            let db = canonical(&found.db);
+            if !db.starts_with(canonical(root)) {
+                break;
+            }
+            if !list.contains(&db) {
+                list.push(db);
+            }
+        }
+        list
+    };
+    let name = case.name;
+    let expected: Vec<_> = case.expected.iter().map(|at| canonical(&db(at))).collect();
+    let info = git::info(&cwd);
+    assert_eq!(
+        listed(info.as_ref()),
+        expected,
+        "{name}, with git: {info:?}"
+    );
+    if case.from_the_entries {
+        assert_eq!(listed(None), expected, "{name}, from the .git entries");
+    }
+    let with = location::find(&cwd).unwrap().map(|p| canonical(&p));
+    let without = location::find_without_git(&cwd)
+        .unwrap()
+        .map(|p| canonical(&p));
+    assert_eq!(with, expected.first().cloned(), "{name}");
+    assert_eq!(without, with, "{name}");
+}

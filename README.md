@@ -81,7 +81,12 @@ the selection is mechanical only.
   own) in the order they take precedence: one after it does not matter;
   `nomd init` there fails the same way. A `.git` that git does not take
   for a repository (empty, a copy without its `HEAD`) is a plain folder
-  for nomd too, with git and without it.
+  for nomd too, with git and without it. Git's environment counts as it
+  does for git: with `GIT_OBJECT_DIRECTORY` set, a `.git` with no
+  `objects` of its own (made with it) is a repository's while the folder
+  it names is there; where `GIT_DIR`, `GIT_WORK_TREE` or `GIT_COMMON_DIR`
+  set the repository, the hook before each tool call asks git instead of
+  reading the `.git` entries.
 - **One write path.** The agent never runs SQL. The MCP tools and the CLI call
   the same core operations; each is one `BEGIN IMMEDIATE` transaction that
   validates, writes and appends an event (who, which session, which branch).
