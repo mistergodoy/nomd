@@ -431,11 +431,16 @@ only what no hook of nomd's runs for is added (a SessionStart of `startup`
 alone gets a group of `resume|clear|compact|fork`; a SubagentStart of
 `worker` alone, one of every other agent type), in groups at the end: no
 group or hook already there is taken out, moved or changed, since Codex
-keys each hook's trust by its place. nomd's
+keys each hook's trust by its place. Under a regular expression of yours on
+SubagentStart or SubagentStop that nomd cannot tell, by its structure,
+matches every agent type (`.*` does; `^(?:worker|my-.*)$` leaves out an
+agent of yours named `reviewer`), nothing is added, since a group for the
+others would run nomd's hook twice for some, and `init` says so. nomd's
 server, already running `nomd mcp --harness codex`, gets the variables its
 `env_vars` lacks, yours kept.
 `.codex/` goes into the repository's `.git/info/exclude`, unless git already
-leaves it out (git is asked, so its negations and order count); `init` says
+leaves it out (git is asked, so its negations, its order and
+`core.ignoreCase` count); `init` says
 when a `.gitignore` takes it back in. Codex reads a project's
 `.codex/` only once you trust the project, and runs its hooks only once you
 have reviewed them: open Codex in the project, trust it, and run `/hooks` to

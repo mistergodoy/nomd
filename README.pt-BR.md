@@ -376,11 +376,16 @@ acrescenta o que nenhum hook do nomd cobre (um SessionStart só de `startup`
 ganha um grupo de `resume|clear|compact|fork`; um SubagentStart só de
 `worker`, um de todos os outros tipos de agente), em grupos no fim: nenhum
 grupo ou hook que já está lá sai, muda de lugar ou é alterado, porque o
-Codex guarda a confiança de cada hook pelo lugar dele. O servidor do nomd, que já roda `nomd mcp
+Codex guarda a confiança de cada hook pelo lugar dele. Sob uma expressão
+regular sua no SubagentStart ou no SubagentStop que o nomd não consegue
+dizer, pela estrutura dela, que casa todos os tipos de agente (`.*` casa;
+`^(?:worker|my-.*)$` deixa de fora um agente seu chamado `reviewer`), nada
+se acrescenta, porque um grupo para os outros rodaria o hook do nomd duas
+vezes para alguns, e o `init` avisa. O servidor do nomd, que já roda `nomd mcp
 --harness codex`, ganha as variáveis que faltam no `env_vars`, mantidas as
 suas. O `.codex/` entra no `.git/info/exclude` do
 repositório, a menos que o git já o deixe de fora (o git é consultado, então
-as negações e a ordem dele contam); o `init` avisa quando um `.gitignore` o
+as negações, a ordem e o `core.ignoreCase` dele contam); o `init` avisa quando um `.gitignore` o
 traz de volta. O Codex só lê o
 `.codex/` de um projeto em que você confia, e só roda os hooks dele depois
 que você os revisa: abra o Codex no projeto, confie nele e rode `/hooks`

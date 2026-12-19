@@ -3248,6 +3248,48 @@ fn codexs_folder_is_kept_out_of_git() {
     assert!(out.contains("git has files of .codex/"), "{out}");
 }
 
+/// Review of b6794c0 (#649): the lines of `info/exclude` are read with or
+/// without case as git reads them, by the repository's `core.ignoreCase`.
+/// `.codex/` then `!.CODEX/` in it, and a `.gitignore` that takes `.codex/`
+/// back in: under `core.ignoreCase=false` the negation takes nothing back,
+/// the file's last word on `.codex/` is nomd's line, and nothing is added
+/// (`init` wrote it again); under `true` it does, and the line goes after
+/// it. Without the `.gitignore`, git agrees.
+#[test]
+fn codexs_exclude_reads_case_as_git_does() {
+    let tmp = repo_without_users_excludes();
+    let d = tmp.path();
+    let exclude = d.join(".git").join("info").join("exclude");
+    let gitignore = d.join(".gitignore");
+    let text = ".codex/\n!.CODEX/\n";
+    let ignored = || {
+        git_cmd()
+            .args(["check-ignore", "-q", "--no-index", ".codex/"])
+            .current_dir(d)
+            .status()
+            .unwrap()
+            .success()
+    };
+    for (ignore_case, kept) in [("false", true), ("true", false)] {
+        git(d, &["config", "core.ignoreCase", ignore_case]);
+        std::fs::write(&exclude, text).unwrap();
+        if gitignore.exists() {
+            std::fs::remove_file(&gitignore).unwrap();
+        }
+        assert_eq!(ignored(), kept, "{ignore_case}");
+        std::fs::write(&gitignore, "!/.codex/\n").unwrap();
+        let out = ok(d, &["init", "--harness", "codex"]);
+        let now = std::fs::read_to_string(&exclude).unwrap();
+        if kept {
+            assert_eq!(now, text, "{out}");
+            assert!(out.contains("note: .codex/ is already in "), "{out}");
+        } else {
+            assert_eq!(now, format!("{text}.codex/\n"), "{out}");
+            assert!(out.contains("note: .codex/ was added to "), "{out}");
+        }
+    }
+}
+
 /// The file at `path` read-only while it lives, as Codex's sandbox leaves
 /// the database in `.git/` (#663); writable again when it goes, also when
 /// the test fails. `None` when that does not stop this user (root, on

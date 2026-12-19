@@ -195,6 +195,16 @@ pub fn ignored(dir: &Path, path: &str) -> Option<bool> {
     }
 }
 
+/// Whether git matches paths without case in the repository of `dir`, as
+/// it matches the patterns of its exclude sources: `core.ignoreCase`, read
+/// as git reads its configuration (the repository's, the worktree's, the
+/// user's, the system's). Unset, it is false, git's default; `git init` and
+/// `git clone` set it true where the file system has no case (Windows,
+/// macOS). False when git does not answer, or the value is not a boolean.
+pub fn ignore_case(dir: &Path) -> bool {
+    run(dir, &["config", "--type=bool", "core.ignoreCase"]).as_deref() == Some("true")
+}
+
 /// Where the file `path` (relative to the root) went by `git mv` (#197):
 /// a rename against HEAD (staged or not), else the latest committed rename
 /// of it, followed while the new name is gone too. `None` when git knows

@@ -43,7 +43,10 @@
 //! options, and only what none runs for is added (a SessionStart of
 //! `startup` alone gets `resume|clear|compact|fork`), in groups at the end
 //! of their event's: none already there is taken out, moved or changed, as
-//! Codex keys each hook's trust by its place. nomd's server, already running `nomd mcp
+//! Codex keys each hook's trust by its place. A matcher of SubagentStart or
+//! SubagentStop runs for every subagent type only by its structure, never
+//! by names tried ([`Matcher::every`]): under a regular expression nomd
+//! cannot tell does, nothing is added and `init` says so. nomd's server, already running `nomd mcp
 //! --harness codex`, gets the variables of [`FORWARDED_ENV`] its `env_vars`
 //! lacks, the user's kept ([`add_server`]). Each file is read and tried
 //! before anything is made ([`Setup::read`]): one nomd cannot merge into
@@ -87,6 +90,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
+use regex_syntax::hir::{Class, ClassUnicodeRange, Hir, HirKind, Look};
 use serde_json::json;
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value};
 
@@ -307,6 +311,92 @@ impl Matcher {
             Matcher::Invalid => false,
         }
     }
+
+    /// Whether Codex runs the group for every input, whatever it is: none,
+    /// empty or `*`, or a regular expression that matches every name by its
+    /// structure ([`matches_every`]). A list of names never does.
+    fn every(&self) -> bool {
+        match self {
+            Matcher::All => true,
+            Matcher::Pattern(re) => matches_every(re.as_str()),
+            Matcher::Names(_) | Matcher::Invalid => false,
+        }
+    }
+}
+
+/// Whether the regular expression `pattern` matches every name, whatever
+/// it is, as Codex matches one (`is_match`, anywhere in the name), told by
+/// its structure (`regex_syntax`, the parser of the `regex` crate), never by
+/// names tried: review of b6794c0, where four names taken as samples of
+/// every subagent type (`default`, `explorer`, `worker` and one of the
+/// user's) were matched by `^(?:default|explorer|worker|my-.*)$`, which
+/// was then taken to match every type, and a custom agent `reviewer` got
+/// no hook of nomd's and no word of it. It does when it matches the empty
+/// text at the start of any name, whatever follows (`.*`, `^`, `x?`,
+/// `(?:)`), at its end, whatever comes before (`$`), or the whole of any
+/// name (`(?s)^.*$`, `\A[\s\S]*\z`): each of these, for every name, is a
+/// match. One it cannot tell so is taken not to, even one that does
+/// (`^(?s:.+)?$`): that costs a note of `init`'s, the other way a subagent
+/// without nomd's hook. `.+` does not (the empty name), nor `^.*$` (a name
+/// with a line break).
+fn matches_every(pattern: &str) -> bool {
+    regex_syntax::Parser::new()
+        .parse(pattern)
+        .is_ok_and(|hir| empty_at(&hir, Edge::Start) || empty_at(&hir, Edge::End) || whole(&hir))
+}
+
+/// An end of a text, where [`empty_at`] looks.
+#[derive(Clone, Copy)]
+enum Edge {
+    Start,
+    End,
+}
+
+/// Whether `hir` matches the empty text at `edge` of any text, whatever
+/// the text is: with no assertion but the ones that hold there in any text
+/// (`^`, `\A`, `(?m)^` at the start; `$`, `\z`, `(?m)$` at the end), and
+/// none of a word's boundary, which hold by the characters around.
+fn empty_at(hir: &Hir, edge: Edge) -> bool {
+    match hir.kind() {
+        HirKind::Empty => true,
+        HirKind::Literal(l) => l.0.is_empty(),
+        HirKind::Class(_) => false,
+        HirKind::Look(look) => match edge {
+            Edge::Start => matches!(look, Look::Start | Look::StartLF | Look::StartCRLF),
+            Edge::End => matches!(look, Look::End | Look::EndLF | Look::EndCRLF),
+        },
+        HirKind::Repetition(r) => r.min == 0 || empty_at(&r.sub, edge),
+        HirKind::Capture(c) => empty_at(&c.sub, edge),
+        HirKind::Concat(hs) => hs.iter().all(|h| empty_at(h, edge)),
+        HirKind::Alternation(hs) => hs.iter().any(|h| empty_at(h, edge)),
+    }
+}
+
+/// Whether `hir` matches any text whole, from its start to its end: any
+/// character, any number of times (`(?s:.)*`, `[\s\S]*`), after what
+/// matches the empty text at the start of any text ([`empty_at`]) and
+/// before what does at its end.
+fn whole(hir: &Hir) -> bool {
+    match hir.kind() {
+        HirKind::Repetition(r) => {
+            (r.min == 0 && r.max.is_none() && any_char(&r.sub))
+                || (r.min <= 1 && r.max != Some(0) && whole(&r.sub))
+        }
+        HirKind::Capture(c) => whole(&c.sub),
+        HirKind::Alternation(hs) => hs.iter().any(whole),
+        HirKind::Concat(hs) => (0..hs.len()).any(|i| {
+            whole(&hs[i])
+                && hs[..i].iter().all(|h| empty_at(h, Edge::Start))
+                && hs[i + 1..].iter().all(|h| empty_at(h, Edge::End))
+        }),
+        _ => false,
+    }
+}
+
+/// Whether `hir` is a class of every character, a line break too.
+fn any_char(hir: &Hir) -> bool {
+    matches!(hir.kind(), HirKind::Class(Class::Unicode(c))
+        if c.ranges() == [ClassUnicodeRange::new('\0', char::MAX)])
 }
 
 /// A character of the names Codex matches whole ([`Matcher::Names`]).
@@ -332,14 +422,6 @@ fn names_matcher(names: &[&str]) -> String {
 /// is matched against.
 const SESSION_END_REASON: &str = "other";
 
-/// What a matcher of SubagentStart or SubagentStop has to match to run for
-/// every subagent: the type (`agent_type`) is Codex's (`default`,
-/// `explorer`, `worker`, `role.rs` of rust-v0.178.0) or the name of any
-/// agent the user defines, a set nomd cannot list. A matcher that matches
-/// all of these, a name of the user's among them, is taken to match every
-/// one (`.*`, `^`, `.+`, none); one of names never is.
-const EVERY_AGENT: [&str; 4] = ["default", "explorer", "worker", "my-agent 2.é"];
-
 /// What Codex matches a group's matcher against, for one thing nomd's hook
 /// of an event runs for ([`Need`]).
 enum Inputs {
@@ -347,10 +429,21 @@ enum Inputs {
     /// (UserPromptSubmit, Stop: `matcher_pattern_for_event`,
     /// `hooks/src/events/common.rs` of rust-v0.178.0).
     Ignored,
-    /// Each of these names: SessionStart's sources, the tools'.
+    /// Each of these names, the whole of what nomd's hook runs for, a set
+    /// nomd lists: Codex's sources of SessionStart (`SessionStartSource`;
+    /// one Codex adds later is left out on purpose, [`START_MATCHER`]), its
+    /// one reason of SessionEnd ([`SESSION_END_REASON`]), this nomd's
+    /// tools, `Bash`. A matcher is matched against each, so what it leaves
+    /// out is known by name, and a group of those names runs nomd's hook
+    /// once for each. A tool a later nomd adds is that nomd's to complete
+    /// (its `init` finds it left out), as nomd's own `mcp__nomd__.*` takes
+    /// it in already.
     Names(Vec<String>),
-    /// Every value of a set nomd cannot list: a subagent's type
-    /// ([`EVERY_AGENT`]).
+    /// Every name of a set nomd cannot list: a subagent's type
+    /// (`agent_type`), one of Codex's (`default`, `explorer`, `worker`,
+    /// `agent/role.rs` of rust-v0.178.0) or the name of any agent the user
+    /// defines (`reviewer`). No names tried show that a matcher covers it
+    /// (review of b6794c0): only its structure does ([`Matcher::every`]).
     Every,
 }
 
@@ -371,8 +464,15 @@ enum Left<'a> {
     /// All of it: no group with nomd's hook runs for any of it, or none
     /// has nomd's hook.
     All,
-    /// These names of it (of [`EVERY_AGENT`], for [`Inputs::Every`]).
+    /// These names of [`Inputs::Names`].
     Some(Vec<&'a str>),
+    /// For [`Inputs::Every`]: every name but these, the ones nomd's groups
+    /// of names (`worker`, `default|explorer`) run for.
+    AllBut(Vec<String>),
+    /// For [`Inputs::Every`]: some, which nomd can neither tell nor list,
+    /// under a regular expression it cannot tell matches every name
+    /// ([`Matcher::every`]).
+    Unknown,
 }
 
 impl Need {
@@ -386,37 +486,66 @@ impl Need {
     /// What of it the groups of `groups` with nomd's hook for `event` do
     /// not run for, as Codex matches their matchers ([`Matcher`]): between
     /// them, so that two groups of nomd's hook, each for some sources, run
-    /// it for those.
+    /// it for those. Of [`Inputs::Every`], by [`every_left`].
     fn left(&self, groups: &[serde_json::Value], event: Event) -> Left<'_> {
         let nomds: Vec<Matcher> = groups
             .iter()
             .filter(|g| has_nomds(g, event))
             .map(Matcher::of)
             .collect();
-        let inputs: Vec<&str> = match &self.inputs {
-            Inputs::Ignored => {
-                return if nomds.is_empty() {
+        match &self.inputs {
+            Inputs::Ignored if nomds.is_empty() => Left::All,
+            Inputs::Ignored => Left::Nothing,
+            Inputs::Names(inputs) => {
+                let left: Vec<&str> = inputs
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|i| !nomds.iter().any(|m| m.matches(i)))
+                    .collect();
+                if left.is_empty() {
+                    Left::Nothing
+                } else if left.len() == inputs.len() {
                     Left::All
                 } else {
-                    Left::Nothing
-                };
+                    Left::Some(left)
+                }
             }
-            Inputs::Names(names) => names.iter().map(String::as_str).collect(),
-            Inputs::Every if nomds.is_empty() => return Left::All,
-            Inputs::Every => EVERY_AGENT.to_vec(),
-        };
-        let left: Vec<&str> = inputs
-            .iter()
-            .copied()
-            .filter(|i| !nomds.iter().any(|m| m.matches(i)))
-            .collect();
-        if left.is_empty() {
-            Left::Nothing
-        } else if left.len() == inputs.len() && matches!(self.inputs, Inputs::Names(_)) {
-            Left::All
-        } else {
-            Left::Some(left)
+            Inputs::Every => every_left(&nomds),
         }
+    }
+}
+
+/// What of every subagent type nomd's hook leaves out, under the matchers
+/// `nomds` of its groups: nothing under one that matches every name
+/// ([`Matcher::every`]); all of it under none that Codex loads; every type
+/// but the names of its matchers of names, under those alone ([`all_but`]
+/// makes the group for them). Under a regular expression that nomd cannot
+/// tell matches every name, what it matches can be neither told nor
+/// listed ([`Left::Unknown`]): `^(?:default|explorer|worker|my-.*)$`
+/// leaves out a custom agent `reviewer`, and a group for the others would
+/// run nomd's hook twice for some. Save one: the group nomd adds for every
+/// type but the names of the others ([`all_but`] of them, the same names),
+/// with which they run nomd's hook for every type, once. With one of those
+/// names taken out of the others, it no longer does (the name's subagent
+/// has no hook of nomd's), and it is a regular expression like any.
+fn every_left(nomds: &[Matcher]) -> Left<'static> {
+    if nomds.iter().any(Matcher::every) {
+        return Left::Nothing;
+    }
+    let mut names: Vec<String> = Vec::new();
+    let mut patterns: Vec<&str> = Vec::new();
+    for m in nomds {
+        match m {
+            Matcher::Names(list) => names.extend(list.split('|').map(str::to_owned)),
+            Matcher::Pattern(re) => patterns.push(re.as_str()),
+            Matcher::All | Matcher::Invalid => {}
+        }
+    }
+    match patterns[..] {
+        [] if names.is_empty() => Left::All,
+        [] => Left::AllBut(names),
+        [p] if !names.is_empty() && p == all_but(&names) => Left::Nothing,
+        _ => Left::Unknown,
     }
 }
 
@@ -500,8 +629,9 @@ pub struct Installed {
     /// Groups added: one for each event, and each PreToolUse need, that
     /// no hook of nomd's ran for; one for what of it they left out.
     pub added: usize,
-    /// Events whose nomd hook runs for some subagents only, under a
-    /// regular expression of the user's, left as they are ([`others`]).
+    /// Events whose nomd hook runs under a regular expression that nomd
+    /// cannot tell matches every subagent type, left as they are
+    /// ([`Left::Unknown`], [`every_left`]).
     pub partial: Vec<&'static str>,
 }
 
@@ -519,8 +649,11 @@ pub struct Installed {
 /// nomd's matcher where none runs for any of it, and one of the names left
 /// out where some do (a SessionStart of `startup` alone gets
 /// `resume|clear|compact|fork`; a SubagentStart of `worker` alone, one of
-/// every type but `worker`, [`others`]): never a second hook where one
-/// runs, since Codex would run both.
+/// every type but `worker`, [`all_but`]): never a second hook where one
+/// runs, since Codex would run both. Where that cannot be told, under a
+/// regular expression of SubagentStart or SubagentStop that nomd cannot
+/// tell matches every type ([`every_left`]), nothing is added, and the
+/// event is in [`Installed::partial`], which `init` says.
 ///
 /// Groups are only added, at the end of their event's: none already there
 /// is removed, moved or changed, nor any handler in one (review of
@@ -551,16 +684,12 @@ pub fn install_hooks(file: &mut serde_json::Value, shell: bool) -> Result<Instal
             let matcher = match need.left(groups, event) {
                 Left::Nothing => continue,
                 Left::All => need.matcher.map(str::to_owned),
-                Left::Some(_) if matches!(need.inputs, Inputs::Every) => {
-                    match others(groups, event) {
-                        Some(matcher) => matcher,
-                        None => {
-                            done.partial.push(event.name());
-                            continue;
-                        }
-                    }
-                }
                 Left::Some(names) => Some(names_matcher(&names)),
+                Left::AllBut(names) => Some(all_but(&names)),
+                Left::Unknown => {
+                    done.partial.push(event.name());
+                    continue;
+                }
             };
             let mut group = serde_json::Map::new();
             if let Some(m) = matcher {
@@ -574,40 +703,20 @@ pub fn install_hooks(file: &mut serde_json::Value, shell: bool) -> Result<Instal
     Ok(done)
 }
 
-/// The matcher of a group for the subagents nomd's hook of `event` in
-/// `groups` does not run for, the ones of its groups being lists of names
-/// (`worker`, `default|explorer`): every type but those ([`all_but`]); no
-/// matcher if none is loaded (a matcher Codex does not read is not, nor its
-/// group). Added at the end, it runs nomd's hook once for each subagent,
-/// the groups there each with its own options for its types (review of
-/// 8739e19: the earlier fix gave every subagent the options of one group
-/// and took out the others). None when one is a regular expression that
-/// does not match every type (`work.*`, `code-reviewer`): what it matches
-/// cannot be listed, so a group for the others would run nomd's hook a
-/// second time for some, and its group is left as it is, which `init`
-/// says. A matcher that matches every type ([`EVERY_AGENT`]) never comes
-/// here.
-fn others(groups: &[serde_json::Value], event: Event) -> Option<Option<String>> {
-    let mut names: Vec<String> = Vec::new();
-    for group in groups.iter().filter(|g| has_nomds(g, event)) {
-        match Matcher::of(group) {
-            Matcher::Names(list) => names.extend(list.split('|').map(str::to_owned)),
-            Matcher::Invalid => {}
-            Matcher::All | Matcher::Pattern(_) => return None,
-        }
-    }
-    let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    Some((!names.is_empty()).then(|| all_but(&names)))
-}
-
 /// A matcher Codex reads as every name but `names`: a regular expression
 /// matched from the start of the name to its end (`^...$`). The `regex`
 /// crate, Codex's, has no lookaround to say "not these", so it spells out,
 /// one character after another, where a name leaves each of `names`: at a
 /// character none of them has there, ending sooner, or going on after one
-/// ends. `(?s:.)` takes any character, a line break too.
-fn all_but(names: &[&str]) -> String {
-    let mut names: Vec<Vec<char>> = names.iter().map(|n| n.chars().collect()).collect();
+/// ends. `(?s:.)` takes any character, a line break too. Added at the end
+/// of SubagentStart's or SubagentStop's groups for every type but the names
+/// of nomd's groups of names (`worker`, `default|explorer`), it runs nomd's
+/// hook once for each subagent, the groups there each with its own options
+/// for its types (review of 8739e19: the earlier fix gave every subagent
+/// the options of one group and took out the others). The same names give
+/// the same matcher, in any order and repeated: [`every_left`] knows it so.
+fn all_but<S: AsRef<str>>(names: &[S]) -> String {
+    let mut names: Vec<Vec<char>> = names.iter().map(|n| n.as_ref().chars().collect()).collect();
     names.sort();
     names.dedup();
     let names: Vec<&[char]> = names.iter().map(Vec::as_slice).collect();
@@ -867,11 +976,13 @@ impl Setup {
         }
         for event in &done.partial {
             outln!(
-                "note: nomd's {event} hook in {} runs only for the subagents its matcher, a \
-                 regular expression, matches; nomd cannot add a group for the others without \
-                 running it twice for some, and left it as it is. For nomd in every subagent, \
-                 give that group a matcher of names (worker|explorer), which nomd completes, or \
-                 none",
+                "note: nomd's {event} hook in {} runs under a regular expression that nomd \
+                 cannot tell matches every subagent type (Codex's and each agent of yours, by \
+                 its name), and it was left as it is: a group for the others would run nomd's \
+                 hook twice for some. For nomd in every subagent, give that group a matcher of \
+                 names (worker|explorer), which nomd completes, or none; a group nomd added for \
+                 the types such names leave out (a long ^...$) can be taken out, and init adds \
+                 what is missing",
                 hooks_path.display()
             );
         }
@@ -981,7 +1092,8 @@ const EXCLUDED: &str = ".codex/";
 /// `.codex/` followed by `!/.codex/` leaves nothing out), and patterns
 /// other than the name (`.c*`). The line goes at the end of the file,
 /// after any line there that takes `.codex/` back in; not when the file's
-/// last word on `.codex/` is already that line ([`excludes`]): a
+/// last word on `.codex/` is already that line ([`excludes`], its lines
+/// matched with or without case as git matches them, `core.ignoreCase`): a
 /// `.gitignore` that takes it back in would otherwise get the file one more
 /// line at each run (review of 5ccdc59). Then git is asked again: a
 /// `.gitignore` comes before `info/exclude`, and its `!/.codex/` still
@@ -995,7 +1107,7 @@ pub fn exclude(root: &Path) -> Result<Excluded> {
     }
     let file = common.join("info").join("exclude");
     let text = read_or_empty(&file)?;
-    let added = !excludes(&text);
+    let added = !excludes(&text, nomd_core::git::ignore_case(root));
     if added {
         if let Some(dir) = file.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -1026,13 +1138,14 @@ pub fn exclude(root: &Path) -> Result<Excluded> {
 /// as well, and a `!` of something else (`!keep.log`, review of 8739e19)
 /// leaves it as it is, so the file's last word on `.codex/` is that line,
 /// and the same line at the end would change nothing. git ignores the
-/// spaces that end a line.
-fn excludes(text: &str) -> bool {
+/// spaces that end a line. `ignore_case`: git matches without case
+/// ([`takes_back`]).
+fn excludes(text: &str, ignore_case: bool) -> bool {
     let mut excludes = false;
     for line in text.lines() {
         if line.trim_end_matches(' ') == EXCLUDED {
             excludes = true;
-        } else if takes_back(line) {
+        } else if takes_back(line, ignore_case) {
             excludes = false;
         }
     }
@@ -1045,10 +1158,13 @@ fn excludes(text: &str) -> bool {
 /// only) or at its start (from the root) changes nothing for it, `*` and
 /// `?` take no `/`, `**/` takes any folders or none, and a pattern of a
 /// path under `.codex/` (`!.codex/hooks.json`) cannot take back what is in
-/// a folder left out. Without a case (`core.ignoreCase`, the default on
-/// Windows), and one that is no pattern nomd can read may: then the line
-/// goes in again, at worst one more.
-fn takes_back(line: &str) -> bool {
+/// a folder left out. Without a case when `ignore_case`, the repository's
+/// `core.ignoreCase` (`git::ignore_case`), as git matches then; with it
+/// otherwise (review of b6794c0: under `core.ignoreCase=false` a
+/// `!.CODEX/` takes nothing back, and taken to, it got the line written
+/// again). One that is no pattern nomd can read may: then the line goes in
+/// again, at worst one more.
+fn takes_back(line: &str, ignore_case: bool) -> bool {
     let Some(pattern) = line.strip_prefix('!') else {
         return false;
     };
@@ -1058,7 +1174,7 @@ fn takes_back(line: &str) -> bool {
     globset::GlobBuilder::new(pattern)
         .literal_separator(true)
         .backslash_escape(true)
-        .case_insensitive(true)
+        .case_insensitive(ignore_case)
         .build()
         .map_or(true, |g| g.compile_matcher().is_match(".codex"))
 }
@@ -1276,7 +1392,8 @@ mod tests {
             ("SessionEnd", Some("o.*"), false, &[]),
             ("SessionEnd", Some("logout"), false, &[none]),
             ("SubagentStart", Some(".*"), false, &[]),
-            ("SubagentStart", Some(".+"), false, &[]),
+            ("SubagentStart", Some("$"), false, &[]),
+            ("SubagentStart", Some("(?s)^.*$"), false, &[]),
             ("SubagentStop", Some("^"), false, &[]),
         ];
         for &(event, matcher, shell, more) in cases {
@@ -1394,6 +1511,206 @@ mod tests {
         assert_eq!(groups[1], json!({"hooks": [handler(Event::SubagentStop)]}));
     }
 
+    /// Review of b6794c0 (#649): a SubagentStart or SubagentStop of nomd's
+    /// under a regular expression that matched four names taken as samples
+    /// of every type was taken to run for every subagent: under
+    /// `^(?:default|explorer|worker|my-.*)$` a custom agent `reviewer` got
+    /// no hook of nomd's and `init` said nothing. Now that is told by the
+    /// expression's structure: there nothing is added (a group for the
+    /// others would run nomd's hook twice for some) and the event is said.
+    /// The same when the group of names of a type is taken out after nomd
+    /// added the one for every other type, or one more is put beside them:
+    /// that group, the same names' alone, runs nomd's hook once for every
+    /// type, and is left as it is with no word.
+    #[test]
+    fn a_subagent_hook_under_an_expression_is_complete_only_by_its_structure() {
+        let partial = |event: &'static str| Installed {
+            added: 0,
+            partial: vec![event],
+        };
+        // The review's: the expression matches the four names, not reviewer.
+        let review = "^(?:default|explorer|worker|my-.*)$";
+        let re = regex::Regex::new(review).unwrap();
+        assert!(
+            ["default", "explorer", "worker", "my-agent 2.é"]
+                .iter()
+                .all(|t| re.is_match(t))
+        );
+        assert!(!re.is_match("reviewer"));
+        let group = json!({"matcher": review, "hooks": [mine("subagent-start")]});
+        let mut file = json!({"hooks": {"SubagentStart": [group.clone()]}});
+        assert_eq!(
+            install_hooks(&mut file, false).unwrap(),
+            Installed {
+                added: 6,
+                partial: vec!["SubagentStart"]
+            }
+        );
+        assert_eq!(file["hooks"]["SubagentStart"], json!([group]));
+        let right = file.clone();
+        assert_eq!(
+            install_hooks(&mut file, false).unwrap(),
+            partial("SubagentStart")
+        );
+        assert_eq!(file, right);
+
+        // A group of names, then the one nomd adds for every other type.
+        let reviewer = json!({"matcher": "reviewer", "hooks": [mine("subagent-stop")]});
+        let mut file = json!({"hooks": {"SubagentStop": [reviewer.clone()]}});
+        let done = install_hooks(&mut file, false).unwrap();
+        assert_eq!(done.partial, Vec::<&str>::new());
+        let groups = file["hooks"]["SubagentStop"].as_array().unwrap().clone();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[1]["matcher"], all_but(&["reviewer"]));
+        let once = file.clone();
+        let mut again = file.clone();
+        assert_eq!(install_hooks(&mut again, false).unwrap(), added(0));
+        assert_eq!(again, once);
+        // The group of reviewer taken out: reviewer has no hook of nomd's.
+        let mut taken = json!({"hooks": {"SubagentStop": [groups[1].clone()]}});
+        let before = taken.clone();
+        assert_eq!(
+            install_hooks(&mut taken, false).unwrap().partial,
+            ["SubagentStop"]
+        );
+        assert_eq!(
+            taken["hooks"]["SubagentStop"],
+            before["hooks"]["SubagentStop"]
+        );
+        // One more group of names beside them: tester runs it twice.
+        let mut more = once.clone();
+        more["hooks"]["SubagentStop"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"matcher": "tester", "hooks": [mine("subagent-stop")]}));
+        let before = more.clone();
+        assert_eq!(
+            install_hooks(&mut more, false).unwrap().partial,
+            ["SubagentStop"]
+        );
+        assert_eq!(
+            more["hooks"]["SubagentStop"],
+            before["hooks"]["SubagentStop"]
+        );
+        // The same names in two groups, in another order: the same one.
+        let mut split = json!({"hooks": {"SubagentStart": [
+            {"matcher": "worker|explorer", "hooks": [mine("subagent-start")]},
+        ]}});
+        install_hooks(&mut split, false).unwrap();
+        let mut split = json!({"hooks": {"SubagentStart": [
+            {"matcher": "explorer", "hooks": [mine("subagent-start")]},
+            {"matcher": "worker|explorer", "hooks": [mine("subagent-start")]},
+            split["hooks"]["SubagentStart"][1].clone(),
+        ]}});
+        let before = split.clone();
+        install_hooks(&mut split, false).unwrap();
+        assert_eq!(
+            split["hooks"]["SubagentStart"],
+            before["hooks"]["SubagentStart"]
+        );
+        // Two expressions of every type: nothing, as one.
+        let mut two = json!({"hooks": {"SubagentStart": [
+            {"matcher": "worker", "hooks": [mine("subagent-start")]},
+            {"matcher": ".*", "hooks": [mine("subagent-start")]},
+        ]}});
+        let before = two.clone();
+        install_hooks(&mut two, false).unwrap();
+        assert_eq!(
+            two["hooks"]["SubagentStart"],
+            before["hooks"]["SubagentStart"]
+        );
+    }
+
+    /// Review of b6794c0 (#649): a regular expression is taken to match
+    /// every name only by its structure ([`matches_every`]), and then it
+    /// does: Codex's reading of it (`is_match`) matches each name tried,
+    /// the empty one, line breaks and the review's `reviewer` among them.
+    /// One it cannot tell so is not taken to: each of these leaves a name
+    /// out, but the last two, which match every name and nomd does not tell
+    /// so (a note of `init`'s more, not a hook less).
+    #[test]
+    fn an_expression_matches_every_name_only_by_its_structure() {
+        let tried = [
+            "",
+            "\n",
+            "\r\n",
+            "a\nb",
+            "reviewer",
+            "default",
+            "my-agent 2.é",
+            " ",
+            "-",
+            "日本",
+        ];
+        for every in [
+            ".*",
+            ".*?",
+            "^",
+            "$",
+            "\\A",
+            "\\z",
+            "(?m)^",
+            "(?m)$",
+            "(?mR)$",
+            "(?:)",
+            "x?",
+            "(x|)",
+            "x*y*",
+            "^.*",
+            ".*$",
+            "[^\\n]*\\z",
+            "^|$",
+            "^(?:a|.*)",
+            "(?s)^.*$",
+            "^(?s:.*)$",
+            "\\A[\\s\\S]*\\z",
+            "^(?:(?s).*)$",
+            "^(?s:.)*$",
+            "(?s)^(.*)$",
+            "^(?:x|(?s:.*))$",
+        ] {
+            assert!(matches_every(every), "{every}");
+            let re = regex::Regex::new(every).unwrap();
+            for t in tried {
+                assert!(re.is_match(t), "{every} {t:?}");
+            }
+        }
+        let all_but_reviewer = all_but(&["reviewer"]);
+        for (some, out) in [
+            ("^(?:default|explorer|worker|my-.*)$", "reviewer"),
+            (".+", ""),
+            (".", ""),
+            ("^.*$", "a\nb"),
+            ("^$", "a"),
+            ("\\b", "-"),
+            ("\\B", "a"),
+            ("\\b{start-half}$", "a"),
+            ("work.*", "reviewer"),
+            ("(?i)WORK.*", "reviewer"),
+            ("^(?:x|.*)$", "a\nb"),
+            ("^(?s:.)+$", ""),
+            ("^(?s:.)*x$", ""),
+            ("^x(?s:.*)", ""),
+            ("(?s:.*)x", ""),
+            ("(?:^(?s:.*)x){1,2}", ""),
+            (all_but_reviewer.as_str(), "reviewer"),
+        ] {
+            assert!(!matches_every(some), "{some}");
+            assert!(
+                !regex::Regex::new(some).unwrap().is_match(out),
+                "{some} {out:?}"
+            );
+        }
+        for every_untold in ["^(?s:.+)?$", "(?m)^.*$"] {
+            assert!(!matches_every(every_untold), "{every_untold}");
+            let re = regex::Regex::new(every_untold).unwrap();
+            for t in tried {
+                assert!(re.is_match(t), "{every_untold} {t:?}");
+            }
+        }
+        assert!(!matches_every("(bad"));
+    }
+
     /// Review of 8739e19 (#649): the matcher of every name but some, as
     /// Codex reads it (a regular expression, its `is_match`), matches each
     /// name that is not one of them, the empty one, their beginnings, more
@@ -1489,7 +1806,10 @@ mod tests {
     /// Review of 5ccdc59 (#649): the line of the exclude is there when the
     /// file's last word on `.codex/` is that line: a pattern after it does
     /// not change that, a line that may take `.codex/` back in does. Review
-    /// of 8739e19: a `!` of something else does not.
+    /// of 8739e19: a `!` of something else does not. Review of b6794c0: a
+    /// negation of other case takes it back in only where git matches
+    /// without case (`core.ignoreCase`); every other line reads the same
+    /// either way.
     #[test]
     fn the_exclude_line_is_found_where_it_holds() {
         for (text, there) in [
@@ -1518,10 +1838,22 @@ mod tests {
             (".codex/\n!**/.codex\n", false),
             (".codex/\n![.]codex\n", false),
             (".codex/\n!.?odex\n", false),
-            (".codex/\n!.CODEX\n", false),
             (".codex/\n![\n", false),
         ] {
-            assert_eq!(excludes(text), there, "{text:?}");
+            for ignore_case in [false, true] {
+                assert_eq!(excludes(text, ignore_case), there, "{text:?} {ignore_case}");
+            }
+        }
+        // Of other case: by core.ignoreCase.
+        for text in [
+            ".codex/\n!.CODEX\n",
+            ".codex/\n!.CODEX/\n",
+            ".codex/\n!/.Codex/\n",
+            ".codex/\n!.C*\n",
+            ".codex/\n![.]CODEX\n",
+        ] {
+            assert!(excludes(text, false), "{text:?}");
+            assert!(!excludes(text, true), "{text:?}");
         }
     }
 

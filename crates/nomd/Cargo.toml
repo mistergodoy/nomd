@@ -31,6 +31,8 @@ ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 toml_edit = "0.25.22"
 # Codex's hook matchers, read as Codex reads them: with this crate (#649).
 regex = "1.13"
+# Whether one of them matches every name, by its structure: regex's parser.
+regex-syntax = "0.8.12"
 # The patterns of git's info/exclude that may take .codex/ back in (#649).
 globset = "0.4.22"
 

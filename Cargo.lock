@@ -711,6 +711,7 @@ dependencies = [
  "nomd-core",
  "nomd-win",
  "regex",
+ "regex-syntax",
  "rmcp",
  "rusqlite",
  "schemars",

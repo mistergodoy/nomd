@@ -2272,6 +2272,66 @@ fn init_completes_codexs_subagent_hooks_without_moving_one() {
     assert_eq!(std::fs::read_to_string(&hooks_path).unwrap(), raw);
 }
 
+/// Review of b6794c0 (#649): nomd's SubagentStart hook under the user's
+/// `^(?:default|explorer|worker|my-.*)$`, which matches Codex's types and
+/// the user's agents named `my-...`, not a custom agent `reviewer`: `init`
+/// took it to run for every subagent, by four names it tried, and said
+/// nothing. Now it says so, and leaves the group as it is: a group for the
+/// others would run nomd's hook twice for some. The same when the group of
+/// `reviewer` is taken out after `init` added the one for every other type.
+#[test]
+fn init_says_a_codex_subagent_hook_under_an_expression_it_cannot_tell() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    let folder = d.join(".codex");
+    std::fs::create_dir_all(&folder).unwrap();
+    let hooks_path = folder.join("hooks.json");
+    let nomds = |event: &str| json!({"type": "command", "command": format!("nomd hook --harness codex {event}")});
+    let review = "^(?:default|explorer|worker|my-.*)$";
+    let start = json!([{"matcher": review, "hooks": [nomds("subagent-start")]}]);
+    let stop = json!([{"matcher": "reviewer", "hooks": [nomds("subagent-stop")]}]);
+    std::fs::write(
+        &hooks_path,
+        json!({"hooks": {"SubagentStart": start, "SubagentStop": stop}}).to_string(),
+    )
+    .unwrap();
+    let said = |out: &str, event: &str| out.contains(&format!("note: nomd's {event} hook in "));
+
+    let out = ok(d, &db, &["init", "--harness", "codex"], &[]);
+    assert!(out.contains("Codex hooks installed"), "{out}");
+    assert!(said(&out, "SubagentStart"), "{out}");
+    assert!(!said(&out, "SubagentStop"), "{out}");
+    let raw = std::fs::read_to_string(&hooks_path).unwrap();
+    let mut hooks: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(hooks["hooks"]["SubagentStart"], start, "{raw}");
+    let groups = hooks["hooks"]["SubagentStop"].as_array().unwrap();
+    assert_eq!(groups.len(), 2, "{raw}");
+    assert_eq!(groups[0], stop[0]);
+    let others = regex::Regex::new(groups[1]["matcher"].as_str().unwrap()).unwrap();
+    assert!(!others.is_match("reviewer") && others.is_match("worker"));
+
+    let out = ok(d, &db, &["init", "--harness", "codex"], &[]);
+    assert!(out.contains("Codex hooks already installed"), "{out}");
+    assert!(
+        said(&out, "SubagentStart") && !said(&out, "SubagentStop"),
+        "{out}"
+    );
+    assert_eq!(std::fs::read_to_string(&hooks_path).unwrap(), raw);
+
+    // The group of reviewer taken out: the one for every other type alone.
+    hooks["hooks"]["SubagentStop"]
+        .as_array_mut()
+        .unwrap()
+        .remove(0);
+    let raw = serde_json::to_string_pretty(&hooks).unwrap();
+    std::fs::write(&hooks_path, &raw).unwrap();
+    let out = ok(d, &db, &["init", "--harness", "codex"], &[]);
+    assert!(out.contains("Codex hooks already installed"), "{out}");
+    assert!(said(&out, "SubagentStop"), "{out}");
+    assert_eq!(std::fs::read_to_string(&hooks_path).unwrap(), raw);
+}
+
 /// Every nomd of these tests comes from [`nomd_cmd`], out of the caller's
 /// git environment and sessions, as in the other tests: any call of a
 /// `command` (`process::command`, the one way to make one, #657) counts.
