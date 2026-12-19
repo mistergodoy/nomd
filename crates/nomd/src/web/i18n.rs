@@ -201,11 +201,11 @@ pub fn pt(en: &str) -> Option<&'static str> {
         "duplicated by" => "duplicado por",
 
         // Start.
-        "What an agent gets when a session starts: the usage guide, the project brief, the always-on rules and the pending handoffs in full; the work in progress, what waits on something outside and the first to-do items (at least 5, most urgent, then oldest) as one title line each." => {
-            "O que um agente recebe quando a sessão começa: o guia de uso, o brief do projeto, as \
-             regras sempre ativas e os handoffs pendentes, inteiros; o trabalho em andamento, o que \
-             espera algo de fora e os primeiros itens a fazer (pelo menos 5, os mais urgentes e, \
-             depois, os mais antigos), uma linha de título cada."
+        "What an agent gets when a session starts: the usage guide, the project brief and objective, the always-on rules and the pending handoffs in full; the work in progress, what waits on something outside and the first to-do items (at least 5, most urgent, then oldest) as one title line each." => {
+            "O que um agente recebe quando a sessão começa: o guia de uso, o brief e o objetivo do \
+             projeto, as regras sempre ativas e os handoffs pendentes, inteiros; o trabalho em \
+             andamento, o que espera algo de fora e os primeiros itens a fazer (pelo menos 5, os \
+             mais urgentes e, depois, os mais antigos), uma linha de título cada."
         }
         "Usage guide" => "Guia de uso",
         "Built into this nomd version, the same in every project: it opens every session and is the MCP server's instructions." => {
@@ -216,6 +216,16 @@ pub fn pt(en: &str) -> Option<&'static str> {
         "No project brief yet: <code>nomd brief --set \"…\"</code> or the MCP tool <code>set_brief</code>." => {
             "Ainda não há brief do projeto: <code>nomd brief --set \"…\"</code> ou a ferramenta \
              MCP <code>set_brief</code>."
+        }
+        "Objective" => "Objetivo",
+        "Where the project wants to go. Every new decision is checked against it; one that diverges goes to you as a question (Waiting on you)." => {
+            "Aonde o projeto quer chegar. Toda decisão nova é conferida com ele; a que diverge \
+             vai para você como pergunta (Esperando você)."
+        }
+        "No objective yet: <code>nomd objective --set \"…\"</code> or the MCP tool <code>set_objective</code>. Where the project wants to go: every new decision is checked against it." => {
+            "Ainda não há objetivo: <code>nomd objective --set \"…\"</code> ou a ferramenta MCP \
+             <code>set_objective</code>. Aonde o projeto quer chegar: toda decisão nova é conferida \
+             com ele."
         }
         "Always-on rules" => "Regras sempre ativas",
         "No always-on rule." => "Nenhuma regra sempre ativa.",

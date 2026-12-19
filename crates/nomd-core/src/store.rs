@@ -77,6 +77,31 @@ const ORDER: &str = "ORDER BY i.priority, \
 /// The brief is read at the start of every session (~700 tokens at most).
 pub const BRIEF_MAX_CHARS: usize = 2000;
 
+/// The objective is read at the start of every session too, below the
+/// brief (#668): where the project wants to go, in a few lines (~350
+/// tokens at most).
+pub const OBJECTIVE_MAX_CHARS: usize = 1000;
+
+/// What opens the objective below the brief, at the start of a session
+/// and in `todo` ([`Store::project_text`]): it says what the objective is
+/// for, so an agent with no judge to check a decision knows what to do.
+pub const OBJECTIVE_HEADING: &str = "Objective (where the project is going; a new decision that \
+diverges from it goes to the owner as a question):";
+
+/// A question put to the owner about an item being created, in the same
+/// write ([`Store::create_item_asking_owner`], #668).
+#[derive(Debug, Clone)]
+pub struct OwnerQuestion {
+    /// The title of the task that carries it, one line.
+    pub title: String,
+    /// Its body: what was found, and what to do after each answer.
+    pub body: String,
+    /// The question, one line: the task's reason.
+    pub question: String,
+    /// The alternatives, two to [`Choice::MAX`].
+    pub choices: Vec<Choice>,
+}
+
 /// The to-do list as `todo` shows it ([`Store::todo_view`]).
 #[derive(Debug, Clone, Default)]
 pub struct TodoView {
@@ -773,35 +798,60 @@ impl Store {
             if let Some(p) = new.parent_id {
                 check_parent(w.conn, new.kind, p)?;
             }
-            w.conn.execute(
-                "INSERT INTO items(kind, title, body, priority, parent_id, permanent,
-                                   origin_branch, search_title, search_body, due, every)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                params![
-                    new.kind,
-                    title,
-                    body,
-                    new.priority,
-                    new.parent_id,
-                    new.permanent,
-                    w.actor.branch,
-                    search_text(title),
-                    search_body(body, None),
-                    due,
-                    new.every,
-                ],
-            )?;
-            let id = w.conn.last_insert_rowid();
-            w.event("item", &id.to_string(), "create", None, None, Some(title))?;
-            for (kind, value) in &new.refs {
-                w.add_ref(id, *kind, value)?;
-            }
-            for tag in &new.tags {
-                w.add_tag(id, tag)?;
-            }
+            let id = w.insert_item(&new, title, body, due.as_deref())?;
             also(w, id)?;
             Ok(id)
         })
+    }
+
+    /// [`Store::create_item`], and in the same write the question `ask`
+    /// makes of it, given its id, put to the owner (#668): a task that
+    /// waits on them (`awaiting_owner`, its reason the question, its
+    /// alternatives the choices), with the item's priority and topics,
+    /// linked to it as related. A refusal of either creates neither.
+    /// Returns the item's id and the task's.
+    pub fn create_item_asking_owner(
+        &mut self,
+        new: NewItem,
+        ask: impl FnOnce(i64) -> OwnerQuestion,
+    ) -> Result<(i64, i64)> {
+        let mut task = 0;
+        let (priority, tags) = (new.priority, new.tags.clone());
+        let id = self.create_item_with(new, |w, id| {
+            let q = ask(id);
+            check_choices(&q.choices)?;
+            let title = clean_title(&q.title)?;
+            let body = clean_opt(Some(&q.body));
+            secrets::refuse("the title", title)?;
+            secrets::refuse_opt("the body", body)?;
+            let mut asking = NewItem::new(Kind::Task, title);
+            asking.priority = priority;
+            asking.tags = tags;
+            task = w.insert_item(&asking, title, body, None)?;
+            w.conn.execute(
+                "INSERT INTO links(src_id, dst_id, kind) VALUES (?1, ?2, ?3)",
+                params![task, id, LinkKind::Related],
+            )?;
+            w.event(
+                "link",
+                &link_id(task, LinkKind::Related, id),
+                "create",
+                None,
+                None,
+                None,
+            )?;
+            w.change_status(
+                task,
+                Status::AwaitingOwner,
+                StatusChange {
+                    reason: Some(&q.question),
+                    choices: Choice::stored(&q.choices),
+                    ..StatusChange::default()
+                },
+            )
+            .map(drop)
+        })?;
+        Ok((id, task))
     }
 
     /// Applies the fields set in `patch`, then its references and tags
@@ -2649,17 +2699,32 @@ impl Store {
     }
 }
 
+/// The value of `key` in `meta`, if any.
+fn meta_value(conn: &Connection, key: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+        .optional()?)
+}
+
+/// The brief and, below it, the objective under [`OBJECTIVE_HEADING`]
+/// (#668), as the start of a session and `todo` show them: one text, the
+/// `project` piece. `None` when there is neither.
+pub(crate) fn project_text(conn: &Connection) -> Result<Option<String>> {
+    let brief = meta_value(conn, "brief")?;
+    let Some(objective) = meta_value(conn, "objective")? else {
+        return Ok(brief);
+    };
+    let above = brief.map(|b| format!("{b}\n\n")).unwrap_or_default();
+    Ok(Some(format!("{above}{OBJECTIVE_HEADING}\n{objective}")))
+}
+
 /// Tokens the start of a session reads whole from what was recorded: the
-/// brief and the pending handoffs, as it shows them (#172), leaving out
-/// session `skip`'s handoff.
+/// brief with the objective and the pending handoffs, as it shows them
+/// (#172), leaving out session `skip`'s handoff.
 pub(crate) fn start_budget_used(conn: &Connection, skip: Option<i64>) -> Result<usize> {
     use crate::context::{DEFAULT_COUNTER, TokenCounter};
-    let brief: Option<String> = conn
-        .query_row("SELECT value FROM meta WHERE key = 'brief'", [], |r| {
-            r.get(0)
-        })
-        .optional()?;
-    let mut used = brief.map_or(0, |b| DEFAULT_COUNTER.tokens(&format!("{b}\n")));
+    let project = project_text(conn)?;
+    let mut used = project.map_or(0, |b| DEFAULT_COUNTER.tokens(&format!("{b}\n")));
     for s in pending_sessions(conn, skip)? {
         used += handoff_tokens(&s);
     }
@@ -2690,10 +2755,11 @@ impl Writer<'_> {
         start_budget_used(self.conn, skip)
     }
 
-    /// Refuses the write (its transaction rolls back) if the brief and the
-    /// pending handoffs now go past [`START_BUDGET`](crate::context::START_BUDGET):
-    /// the start of every session reads them whole (#172). `what` names
-    /// what is being written, `own` the session writing its handoff.
+    /// Refuses the write (its transaction rolls back) if the brief, the
+    /// objective and the pending handoffs now go past
+    /// [`START_BUDGET`](crate::context::START_BUDGET): the start of every
+    /// session reads them whole (#172). `what` names what is being
+    /// written, `own` the session writing its handoff.
     pub(crate) fn within_start_budget(&self, what: &str, own: Option<i64>) -> Result<()> {
         use crate::context::{DEFAULT_COUNTER, START_BUDGET};
         let used = self.start_budget_used(None)?;
@@ -2714,9 +2780,9 @@ impl Writer<'_> {
             )
         };
         Err(Error::invalid(format!(
-            "the brief and the pending handoffs would take {used} tokens, past the \
-             {START_BUDGET} the start of every session reads whole: shorten {what} by about \
-             {over} tokens (~{} characters){close}",
+            "the brief, the objective and the pending handoffs would take {used} tokens, past \
+             the {START_BUDGET} the start of every session reads whole: shorten {what} by \
+             about {over} tokens (~{} characters){close}",
             (over as f64 * DEFAULT_COUNTER.0).ceil() as usize
         )))
     }
@@ -2752,6 +2818,45 @@ impl Writer<'_> {
              it by its words (when) only: a message has more room",
             (over as f64 * DEFAULT_COUNTER.0).ceil() as usize
         )))
+    }
+
+    /// Inserts item `new` with its creation event, references and tags:
+    /// `title`, `body` and `due` as they are stored, already checked
+    /// ([`Store::check_new_item`]). Returns its id.
+    fn insert_item(
+        &self,
+        new: &NewItem,
+        title: &str,
+        body: Option<&str>,
+        due: Option<&str>,
+    ) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO items(kind, title, body, priority, parent_id, permanent,
+                               origin_branch, search_title, search_body, due, every)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                new.kind,
+                title,
+                body,
+                new.priority,
+                new.parent_id,
+                new.permanent,
+                self.actor.branch,
+                search_text(title),
+                search_body(body, None),
+                due,
+                new.every,
+            ],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        self.event("item", &id.to_string(), "create", None, None, Some(title))?;
+        for (kind, value) in &new.refs {
+            self.add_ref(id, *kind, value)?;
+        }
+        for tag in &new.tags {
+            self.add_tag(id, tag)?;
+        }
+        Ok(id)
     }
 
     pub(crate) fn event(
@@ -5044,12 +5149,75 @@ impl Store {
     /// The project brief: what the project is, shown first at the start of
     /// every session.
     pub fn brief(&self) -> Result<Option<String>> {
-        Ok(self
-            .conn
-            .query_row("SELECT value FROM meta WHERE key = 'brief'", [], |r| {
-                r.get(0)
-            })
-            .optional()?)
+        meta_value(&self.conn, "brief")
+    }
+
+    /// The project's objective (#668): where it wants to go, its mission.
+    /// Shown below the brief at the start of every session
+    /// ([`Store::project_text`]); every new decision is checked against it
+    /// (the judge of a creation, in the binary), and one read as diverging
+    /// goes to the owner as a question ([`Store::create_item_asking_owner`]).
+    pub fn objective(&self) -> Result<Option<String>> {
+        meta_value(&self.conn, "objective")
+    }
+
+    /// The brief and the objective as the start of a session shows them:
+    /// the brief, then the objective under [`OBJECTIVE_HEADING`]. `None`
+    /// when there is neither.
+    pub fn project_text(&self) -> Result<Option<String>> {
+        project_text(&self.conn)
+    }
+
+    /// Replaces the objective (an empty text clears it). Returns `false`
+    /// when nothing changed. Refused past [`OBJECTIVE_MAX_CHARS`], with a
+    /// secret, or if it, the brief and the pending handoffs would go past
+    /// [`START_BUDGET`](crate::context::START_BUDGET) (#172): the start of
+    /// every session reads it whole.
+    pub fn set_objective(&mut self, text: &str) -> Result<bool> {
+        let text = text.trim();
+        secrets::refuse("the objective", text)?;
+        let chars = text.chars().count();
+        if chars > OBJECTIVE_MAX_CHARS {
+            return Err(Error::invalid(format!(
+                "the objective has {chars} characters, more than {OBJECTIVE_MAX_CHARS}: it is \
+                 read at the start of every session. Keep where the project wants to go, its \
+                 mission; what the project is goes in the brief, the rest in decisions"
+            )));
+        }
+        let old = self.objective()?;
+        let new = (!text.is_empty()).then_some(text);
+        if old.as_deref() == new {
+            return Ok(false);
+        }
+        self.write(|w| {
+            match new {
+                Some(t) => w.conn.execute(
+                    "INSERT INTO meta(key, value) VALUES ('objective', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    [t],
+                )?,
+                None => w
+                    .conn
+                    .execute("DELETE FROM meta WHERE key = 'objective'", [])?,
+            };
+            if new.is_some() {
+                w.within_start_budget("the objective", None)?;
+            }
+            let action = match (&old, new) {
+                (None, _) => "create",
+                (Some(_), None) => "delete",
+                (Some(_), Some(_)) => "update",
+            };
+            w.event(
+                "project",
+                "objective",
+                action,
+                Some("objective"),
+                old.as_deref(),
+                new,
+            )
+        })?;
+        Ok(true)
     }
 
     /// Replaces the brief (an empty text clears it). Returns `false` when

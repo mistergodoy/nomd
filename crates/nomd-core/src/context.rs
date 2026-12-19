@@ -8,7 +8,8 @@
 //! UTC (`Store::now_line`, #119), one line of what is overdue or due
 //! within `DUE_WINDOW_DAYS` (`Store::due_soon`, #122), the markdown files
 //! archived and still to convert (`Store::md_pending_line`, #133), the
-//! project brief, the
+//! project brief with the objective below it (#668, `Store::project_text`:
+//! one piece, which `Store::brief_given` tells as given), the
 //! `always` rules, the pending handoffs (newest first, each with its age),
 //! one line per other
 //! open session without a handoff, then one title line per item in
@@ -31,9 +32,10 @@
 //!
 //! What was recorded is read whole (#172): the guide, the time, the brief,
 //! the `always` rules, the pending handoffs and the open sessions are
-//! never cut. `START_BUDGET` holds the brief and the pending handoffs
-//! together, and it is checked when they are written: `Store::set_brief`
-//! and `Store::record_session` refuse what would go past it, and the
+//! never cut. `START_BUDGET` holds the brief, the objective and the pending
+//! handoffs together, and it is checked when they are written:
+//! `Store::set_brief`, `Store::set_objective` and `Store::record_session`
+//! refuse what would go past it, and the
 //! automatic handoff is cut to fit when written (`Writer::auto_handoff`),
 //! or written closed when the room left cannot hold a useful one (#286).
 //! Only the title lines, a listing and not a record, have a room of their
@@ -342,8 +344,9 @@ impl TokenCounter for CharRatio {
 /// budget is worse than staying under, so the ratio sits just under the
 /// lowest sample. The old 3.0 counted about 20% fewer tokens than real.
 pub const DEFAULT_COUNTER: CharRatio = CharRatio(2.2);
-/// The brief and the pending handoffs together, as the start of a session
-/// shows them: checked when they are written, never cut when read (#172).
+/// The brief with the objective (#668) and the pending handoffs together,
+/// as the start of a session shows them: checked when they are written,
+/// never cut when read (#172).
 pub const START_BUDGET: usize = 3500;
 pub const PROMPT_BUDGET: usize = 2000;
 /// Claude Code passes a hook's `additionalContext` on whole up to 10,000
@@ -1312,8 +1315,9 @@ session handoffs. Use the nomd MCP tools; without them the `nomd` CLI does the s
 - Start from what this context gives (or `todo`). `search` before creating an item: an item \
 already about the subject is complemented (`update_item`), not recorded twice; `create_item` \
 refuses one a judge reads as the same thing.
-- The brief and the pending handoffs share a budget of 3500 tokens, checked when they are \
-written: what is recorded comes whole, so keep a handoff to what the next session needs.
+- The brief, the objective and the pending handoffs share a budget of 3500 tokens, checked \
+when they are written: what is recorded comes whole, so keep a handoff to what the next session \
+needs.
 - `show` an item for its body and dates (one this conversation already has comes as what \
 changed since; `full` for all of it); add `history` for each change: when, branch, session, \
 and the value before and after.
@@ -2358,10 +2362,11 @@ impl Store {
             }
         }
 
-        // Not recorded: it is the same every session (like the guide).
-        if full && let Some(brief) = self.brief()? {
+        // Not recorded: it is the same every session (like the guide). The
+        // objective comes below the brief, in the same piece (#668).
+        if full && let Some(project) = self.project_text()? {
             b.section("project");
-            left.brief = !b.push_text(&brief, Piece::Project);
+            left.brief = !b.push_text(&project, Piece::Project);
         }
 
         b.section("rules");

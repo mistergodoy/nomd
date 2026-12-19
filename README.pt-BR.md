@@ -103,7 +103,11 @@ chave, a seleção é só mecânica.
   uma sessão que o recebeu grave o seu, então sessões em paralelo não escondem
   os próximos passos umas das outras; uma sessão numa branch lateral só
   assume os handoffs dessa branch. Um **brief do projeto** curto (o que é o
-  projeto, a stack, onde fica cada coisa) abre toda sessão.
+  projeto, a stack, onde fica cada coisa) abre toda sessão, e abaixo dele o
+  **objetivo**: aonde o projeto quer chegar, nas suas palavras. Toda decisão
+  nova é conferida com ele, e a que diverge vai para você como pergunta (uma
+  tarefa esperando você, com três respostas: manter a decisão, descartá-la
+  ou mudar o objetivo).
 - **Busca** que funciona em português e em inglês: sem acentos, plurais
   reduzidos, radicais do Snowball, sobre o FTS5 do SQLite com BM25. Sem
   tokenizador próprio, então o arquivo abre em qualquer ferramenta de SQLite.
@@ -608,6 +612,7 @@ nomd focus upload retry              # esta worktree trabalha nesses assuntos
 nomd rule add "Rodar cargo test antes de todo commit" --always
 nomd handoff                         # handoffs pendentes: onde as sessões pararam
 nomd brief --set "..."               # o brief do projeto, lido por toda sessão
+nomd objective --set "..."           # aonde o projeto quer chegar: as decisões são conferidas com ele
 nomd handoff --summary "..." --next "..."   # grava o desta sessão (num terminal comum: numa sessão própria)
 ```
 
@@ -634,12 +639,13 @@ funciona do mesmo jeito para os itens abertos sobre aquele arquivo:
 nos 2.000 tokens da mensagem, o resto vem como linhas de título e o agente
 chama `show` para eles.
 
-O agente recebe 22 ferramentas MCP:
+O agente recebe 25 ferramentas MCP:
 
 - itens: `create_item`, `update_item`, `set_status`, `link`, `claim`,
-  `todo`, `list_items`, `search`, `show`;
-- sessões e o brief: `record_session`, `close_handoff`, `set_brief`;
-- regras: `list_rules`, `create_rule`, `set_rule_active`;
+  `start`, `todo`, `list_items`, `search`, `show`;
+- sessões, o brief e o objetivo: `record_session`, `close_handoff`,
+  `set_brief`, `set_objective`;
+- regras: `list_rules`, `create_rule`, `set_rule_active`, `set_rule_triggers`;
 - assuntos: `list_topics`, `create_topic`, `update_topic`, `merge_topic`;
 - a migração do markdown: `md_read`, `md_classify`, `md_done`.
 

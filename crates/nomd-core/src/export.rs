@@ -1,6 +1,7 @@
 //! `nomd export`: the whole database as deterministic text, for reading
 //! and for reviewing changes in git, since the database itself stays out of
-//! it: the brief, the rules with what brings them (triggers), the topics
+//! it: the brief, the objective (#668), the rules with what brings them
+//! (triggers), the topics
 //! with their descriptions, distinctions and aliases, the items with their
 //! due dates, links, references, tags and resolution, the handoffs and the
 //! branches. The same database always gives the same text: ordered by id
@@ -31,6 +32,11 @@ pub fn export(store: &Store) -> Result<String> {
     if let Some(brief) = store.brief()? {
         out.push_str("\n## Project brief\n\n");
         out.push_str(&brief);
+        out.push('\n');
+    }
+    if let Some(objective) = store.objective()? {
+        out.push_str("\n## Project objective\n\n");
+        out.push_str(&objective);
         out.push('\n');
     }
 

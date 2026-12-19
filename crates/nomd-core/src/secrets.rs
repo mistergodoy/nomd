@@ -6,7 +6,8 @@
 //! comes in, with one detector ([`scan`]) and two policies:
 //!
 //! - **refuse** ([`refuse`]): text an agent or a person writes on purpose
-//!   (item title, body and blocked reason, rules, the brief, topics,
+//!   (item title, body and blocked reason, rules, the brief, the objective,
+//!   topics,
 //!   handoffs, notes on archived markdown files). The error names the field,
 //!   the kind of secret and where it starts, never the value, so the agent
 //!   can write it again without it;

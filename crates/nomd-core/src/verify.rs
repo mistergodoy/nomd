@@ -966,6 +966,7 @@ impl Store {
             "SELECT 'item #' || id, 'choices', choices FROM items WHERE choices IS NOT NULL",
             "SELECT 'rule R' || id, 'text', text FROM rules",
             "SELECT 'the brief', '', value FROM meta WHERE key = 'brief'",
+            "SELECT 'the objective', '', value FROM meta WHERE key = 'objective'",
             "SELECT 'session ' || id, 'handoff', coalesce(summary, '') || char(10) ||
                     coalesce(next_step, '')
                FROM sessions WHERE summary IS NOT NULL OR next_step IS NOT NULL",

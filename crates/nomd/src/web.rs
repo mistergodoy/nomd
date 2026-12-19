@@ -5,7 +5,7 @@
 //!
 //! | Page | Stands for | Content |
 //! |---|---|---|
-//! | `/` (Start) | what was read at start | the usage guide built into the binary, brief, `always` rules, pending handoffs, open sessions, items in progress, in review and waiting on the owner, items blocked from outside, the to-do list and how many wait on another item |
+//! | `/` (Start) | what was read at start | the usage guide built into the binary, brief, objective (#668), `always` rules, pending handoffs, open sessions, items in progress, in review and waiting on the owner, items blocked from outside, the to-do list and how many wait on another item |
 //! | `/owner` (Waiting on you) | — | the items waiting on the owner (#554), each with its question and alternatives in a form, then the ones the owner told to wait (#664), each with a form to release it: the answer or the release is written to the database (see below) |
 //! | `/rules` | AGENTS.md / CLAUDE.md | rules grouped: always, `project`/`global`, by path; each with what brings it (the words of a message and the commands of its triggers, #408); inactive ones marked |
 //! | `/handoff` | HANDOFF.md | pending handoffs (automatic ones marked), open sessions with their draft, taken-over ones; filter by branch |
@@ -940,6 +940,31 @@ fn start(store: &Store) -> Res {
             );
         }
     }
+    // Below the brief, as the start of a session shows it (#668).
+    let _ = write!(c, "<h3>{}</h3>", t("Objective"));
+    match store.objective()? {
+        Some(o) => {
+            let _ = write!(
+                c,
+                "<article class=\"card objective\"><div class=\"body\">{}</div></article>\
+                 <p class=\"note\">{}</p>",
+                text(&o),
+                t(
+                    "Where the project wants to go. Every new decision is checked against it; \
+                   one that diverges goes to you as a question (Waiting on you)."
+                )
+            );
+        }
+        None => {
+            let _ = write!(
+                c,
+                "<p class=\"empty\">{}</p>",
+                t("No objective yet: <code>nomd objective --set \"…\"</code> \
+                   or the MCP tool <code>set_objective</code>. Where the project wants to go: \
+                   every new decision is checked against it.")
+            );
+        }
+    }
     c.push_str("</section>");
 
     let _ = write!(c, "<section><h2>{}</h2>", t("Always-on rules"));
@@ -1065,10 +1090,10 @@ fn start(store: &Store) -> Res {
         t("Start"),
         "start",
         t(
-            "What an agent gets when a session starts: the usage guide, the project brief, \
-             the always-on rules and the pending handoffs in full; the work in progress, what waits \
-             on something outside and the first to-do items (at least 5, most urgent, then oldest) \
-             as one title line each.",
+            "What an agent gets when a session starts: the usage guide, the project brief and \
+             objective, the always-on rules and the pending handoffs in full; the work in \
+             progress, what waits on something outside and the first to-do items (at least 5, \
+             most urgent, then oldest) as one title line each.",
         ),
         &c,
     ))
@@ -5445,6 +5470,26 @@ mod tests {
         let body = get(&s, "/").body;
         let brief = body.find("A tracker for agents.").unwrap();
         assert!(brief < body.find("Answer in Portuguese").unwrap());
+    }
+
+    /// #668: the objective, below the brief, with what it is for.
+    #[test]
+    fn start_shows_the_objective_below_the_brief() {
+        let mut s = store();
+        s.set_brief("A tracker for agents.").unwrap();
+        assert!(get(&s, "/").body.contains("No objective yet"));
+        s.set_objective("A local memory for any harness.\nEasy to leave.")
+            .unwrap();
+        let body = get(&s, "/").body;
+        let brief = body.find("A tracker for agents.").unwrap();
+        let objective = body.find("A local memory for any harness.").unwrap();
+        assert!(brief < objective, "{body}");
+        assert!(objective < body.find("Answer in Portuguese").unwrap());
+        assert!(body.contains("Every new decision is checked against it"));
+        assert!(!body.contains("No objective yet"));
+        let pt = get(&s, "/pt/").body;
+        assert!(pt.contains("<h3>Objetivo</h3>"), "{pt}");
+        assert!(pt.contains("Toda decisão nova é conferida com ele"), "{pt}");
     }
 
     #[test]

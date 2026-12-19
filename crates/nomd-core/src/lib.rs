@@ -36,7 +36,7 @@ pub use model::{
     OwnerAnswer, RefKind, Rule, RuleTrigger, SearchHit, Session, Status, Waiting,
 };
 pub use store::{
-    Actor, Answered, BRIEF_MAX_CHARS, CallOrigin, Compaction, Interrupt, Kept, OpenedBy, Opener,
-    ReturnedPriority, SessionKey, SessionSeen, Store, TodoView, WAIT_MARK, choice_line,
-    conversation_holder, session_holder,
+    Actor, Answered, BRIEF_MAX_CHARS, CallOrigin, Compaction, Interrupt, Kept, OBJECTIVE_HEADING,
+    OBJECTIVE_MAX_CHARS, OpenedBy, Opener, OwnerQuestion, ReturnedPriority, SessionKey,
+    SessionSeen, Store, TodoView, WAIT_MARK, choice_line, conversation_holder, session_holder,
 };

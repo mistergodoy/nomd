@@ -136,9 +136,10 @@ enum Command {
     /// with how sure Jev is that each is about the same thing (#237), the
     /// items of any kind with how sure it is that each bears on it (#238)
     /// and, for a decision, the decisions, notes and rules with how sure it
-    /// is that the decision diverges from or contradicts each (#494): what
-    /// the creation checks. `nomd similar 12`, or `nomd similar --kind bug
-    /// --title "..."`.
+    /// is that the decision diverges from or contradicts each (#494), and
+    /// how sure it is that it diverges from the project objective (#668):
+    /// what the creation checks. `nomd similar 12`, or `nomd similar --kind
+    /// bug --title "..."`.
     Similar {
         /// An item already recorded (it is left out of the candidates).
         id: Option<i64>,
@@ -503,6 +504,21 @@ enum Command {
         #[arg(long, conflicts_with = "clear")]
         file: Option<PathBuf>,
         /// Remove the brief.
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Show the project objective (where it wants to go, its mission: read
+    /// below the brief at the start of every session), or replace it. Every
+    /// new decision is checked against it; one that diverges goes to the
+    /// owner as a question.
+    Objective {
+        /// The new objective.
+        #[arg(long, conflicts_with_all = ["file", "clear"])]
+        set: Option<String>,
+        /// Read the new objective from this file.
+        #[arg(long, conflicts_with = "clear")]
+        file: Option<PathBuf>,
+        /// Remove the objective.
         #[arg(long)]
         clear: bool,
     },
@@ -1796,14 +1812,24 @@ fn dispatch(
                 None => {}
             }
             let text = format!("{title}\n{}", body.as_deref().unwrap_or(""));
-            let id = store.create_item(new)?;
+            // A decision that diverges from the objective goes to the owner
+            // in the same write (#668).
+            let (id, asked) = match found.objective_question(&title) {
+                Some(ask) => {
+                    let (id, task) = store.create_item_asking_owner(new, ask)?;
+                    (id, Some(task))
+                }
+                None => (store.create_item(new)?, None),
+            };
             outln!("created #{id}");
             let cited = store.unlinked_citations(id, &text, "")?;
             let tags = store.show(id)?.tags;
-            // What a decision contradicts first (#494), then what it bears
-            // on, then what the second opinion read.
+            // The question to the owner first (#668), then what a decision
+            // contradicts (#494), then what it bears on, then what the
+            // second opinion read.
             out!(
-                "{warn}{}{}{}{}",
+                "{warn}{}{}{}{}{}",
+                found.objective_note(id, asked, Via::Cli),
                 found.conflicts(id, Via::Cli),
                 found.links(id, Via::Cli),
                 similar::citation_note(id, &cited, &found.suggested(), Via::Cli),
@@ -1879,6 +1905,7 @@ fn dispatch(
                         && found.related.is_empty()
                         && found.conflict.is_empty()
                         && found.rule_conflict.is_empty()
+                        && found.objective.is_none()
                     {
                         outln!("(nothing alike)");
                     }
@@ -1933,6 +1960,14 @@ fn dispatch(
                             mark(*p)
                         );
                     }
+                    if let Some((_, p)) = &found.objective {
+                        let mark = if *p >= similar::OBJECTIVE_MIN {
+                            "  diverges: a question to the owner"
+                        } else {
+                            ""
+                        };
+                        outln!("the project objective {p:.2}{mark}");
+                    }
                 }
                 None => {
                     let c = similar::candidates(store, &new, id)?;
@@ -1940,6 +1975,7 @@ fn dispatch(
                         && c.related.is_empty()
                         && c.conflict.is_empty()
                         && c.rules.is_empty()
+                        && c.objective.is_none()
                     {
                         outln!("(nothing alike)");
                     }
@@ -1960,6 +1996,9 @@ fn dispatch(
                     }
                     for r in &c.rules {
                         outln!("R{} rule: {}", r.id, similar::rule_start(&r.text));
+                    }
+                    if c.objective.is_some() {
+                        outln!("the project objective");
                     }
                     outln!("(no judge: close in words only)");
                 }
@@ -2492,6 +2531,38 @@ fn dispatch(
                 None => match store.brief()? {
                     Some(b) => outln!("{b}"),
                     None => outln!("(no brief yet: nomd brief --set TEXT or --file PATH)"),
+                },
+            }
+        }
+        Command::Objective { set, file, clear } => {
+            let text = match (set, file) {
+                (Some(t), _) => Some(t),
+                (None, Some(f)) => Some(
+                    std::fs::read_to_string(&f)
+                        .with_context(|| format!("reading {}", f.display()))?,
+                ),
+                (None, None) if clear => Some(String::new()),
+                (None, None) => None,
+            };
+            match text {
+                Some(t) => {
+                    let what = if t.trim().is_empty() {
+                        "cleared"
+                    } else {
+                        "updated"
+                    };
+                    if store.set_objective(&t)? {
+                        outln!("objective {what}");
+                    } else {
+                        outln!("objective unchanged");
+                    }
+                }
+                None => match store.objective()? {
+                    Some(o) => outln!("{o}"),
+                    None => outln!(
+                        "(no objective yet: nomd objective --set TEXT or --file PATH; where the \
+                         project wants to go, which every new decision is checked against)"
+                    ),
                 },
             }
         }

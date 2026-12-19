@@ -102,7 +102,9 @@ the selection is mechanical only.
   its own, so sessions running in parallel do not hide each other's next
   steps; a session on a side branch takes over only that branch's handoffs.
   A short **project brief** (what the project is, its stack, where
-  things are) opens every session.
+  things are) opens every session, and below it the **objective**: where
+  the project wants to go, in your words, which every new decision is
+  checked against (see Contradictions, below).
 - **Search** that works in Portuguese and English: accents removed, plurals
   folded, Snowball stems, over SQLite FTS5 with BM25. No custom tokenizer, so
   the file opens in any SQLite tool.
@@ -372,6 +374,17 @@ nomd context --prompt "fix the upload retry" # shows what the judge kept and dro
   from 0.81 in two runs; 15 written to agree with one never passed 0.61;
   the 82 live decisions, each against its candidates, got two notes, one
   of them a real divergence between two decisions.
+- **The objective**: when the project has one (`nomd objective --set`,
+  where it wants to go, in your words), the same request also sends it
+  whole with a new decision and asks whether the decision diverges from
+  it. Here you decide, not the agent: a decision Jev reads so from 0.6 is
+  created together with a question to you, a task waiting on you (`nomd
+  web` shows it under Waiting on you) with three answers: keep the
+  decision, discard it, or change the objective. Against an objective
+  written for the test, 12 decisions written to diverge from it came from
+  0.64 in two runs (ten from 0.87); 12 written to agree with it, or to
+  settle what it does not speak to, never passed 0.47; the 104 live
+  decisions of this project, at most 0.50.
 
 ## Quick start (Claude Code)
 
@@ -670,6 +683,7 @@ nomd focus upload retry              # this worktree works on these topics
 nomd rule add "Run cargo test before every commit" --always
 nomd handoff                         # pending handoffs: where sessions stopped
 nomd brief --set "..."               # the project brief read by every session
+nomd objective --set "..."           # where the project wants to go: decisions are checked against it
 nomd handoff --summary "..." --next "..."   # record this session's (from a plain terminal: one of its own)
 ```
 
@@ -696,12 +710,13 @@ message works the same way for the open items about that file:
 in the message's 2,000 tokens, the rest come as title lines and the agent
 calls `show` for them.
 
-The agent gets 22 MCP tools:
+The agent gets 25 MCP tools:
 
 - items: `create_item`, `update_item`, `set_status`, `link`, `claim`,
-  `todo`, `list_items`, `search`, `show`;
-- sessions and the brief: `record_session`, `close_handoff`, `set_brief`;
-- rules: `list_rules`, `create_rule`, `set_rule_active`;
+  `start`, `todo`, `list_items`, `search`, `show`;
+- sessions, the brief and the objective: `record_session`,
+  `close_handoff`, `set_brief`, `set_objective`;
+- rules: `list_rules`, `create_rule`, `set_rule_active`, `set_rule_triggers`;
 - topics: `list_topics`, `create_topic`, `update_topic`, `merge_topic`;
 - the markdown migration: `md_read`, `md_classify`, `md_done`.
 

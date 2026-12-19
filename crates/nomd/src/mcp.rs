@@ -1520,6 +1520,13 @@ pub struct SetBrief {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+pub struct SetObjective {
+    /// The whole objective (replaces the current one; empty clears it):
+    /// where the project wants to go, its mission. At most 1000 characters.
+    text: String,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
 pub struct ListRules {
     #[serde(default)]
     include_inactive: bool,
@@ -1585,7 +1592,7 @@ pub struct SetRuleActive {
 #[tool_router]
 impl Nomd {
     #[tool(
-        description = "Create an item: task, debt (tech debt), decision, note or bug. Search first: an item of the same kind already about the subject is complemented (update_item), not recorded twice. A judge checks it: when it reads the item as the same thing as one already recorded, it is not created and the answer names that one (not_same_as overrides, after looking). After creating, it may read it otherwise and say so in a note: another kind, another item inside it (a decision in a task, a bug in a note) to record apart, its main topic missing from tags, or items it bears on or cites as #N with no link, with the link to make; a decision also gets the decisions, notes and rules it diverges from or contradicts, with what to do. The agent decides."
+        description = "Create an item: task, debt (tech debt), decision, note or bug. Search first: an item of the same kind already about the subject is complemented (update_item), not recorded twice. A judge checks it: when it reads the item as the same thing as one already recorded, it is not created and the answer names that one (not_same_as overrides, after looking). After creating, it may read it otherwise and say so in a note: another kind, another item inside it (a decision in a task, a bug in a note) to record apart, its main topic missing from tags, or items it bears on or cites as #N with no link, with the link to make; a decision also gets the decisions, notes and rules it diverges from or contradicts, with what to do. The agent decides; but a decision read as diverging from the project objective goes to the owner, as a task awaiting_owner."
     )]
     fn create_item(&self, Parameters(p): Parameters<CreateItem>) -> ToolResult {
         let kind = match &p.kind {
@@ -1650,8 +1657,16 @@ impl Nomd {
             None => {}
         }
         let text = format!("{title}\n{}", body.as_deref().unwrap_or(""));
-        let (id, tags, cited, rounds) = self.with(true, |s| {
-            let id = s.create_item(new)?;
+        let (id, asked, tags, cited, rounds) = self.with(true, |s| {
+            // A decision that diverges from the objective goes to the
+            // owner in the same write (#668).
+            let (id, asked) = match found.objective_question(&title) {
+                Some(ask) => {
+                    let (id, task) = s.create_item_asking_owner(new, ask)?;
+                    (id, Some(task))
+                }
+                None => (s.create_item(new)?, None),
+            };
             // A subagent while a review round is open (#431): if this is a
             // finding of the round, it belongs there.
             let rounds = if s.actor().agent.is_some() {
@@ -1661,6 +1676,7 @@ impl Nomd {
             };
             Ok((
                 id,
+                asked,
                 s.show(id)?.tags,
                 s.unlinked_citations(id, &text, "")?,
                 rounds,
@@ -1677,9 +1693,11 @@ impl Nomd {
                 )
             })
             .collect();
-        // What a decision contradicts first (#494), then what it bears on.
+        // The question to the owner first (#668), then what a decision
+        // contradicts (#494), then what it bears on.
         let links = format!(
-            "{}{}{}",
+            "{}{}{}{}",
+            found.objective_note(id, asked, Via::Mcp),
             found.conflicts(id, Via::Mcp),
             found.links(id, Via::Mcp),
             crate::similar::citation_note(id, &cited, &found.suggested(), Via::Mcp)
@@ -2043,7 +2061,7 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Start here: the project brief, the handoffs not taken over yet, the work in progress, awaiting review, waiting on the owner and waiting on something outside, then the to-do list: the items that can be started now (open, no open blocker, no open child), most urgent first. limit: only the next N of them; tags: only some topics' items (a worktree with a focus lists only its topics unless all_topics)."
+        description = "Start here: the project brief and objective, the handoffs not taken over yet, the work in progress, awaiting review, waiting on the owner and waiting on something outside, then the to-do list: the items that can be started now (open, no open blocker, no open child), most urgent first. limit: only the next N of them; tags: only some topics' items (a worktree with a focus lists only its topics unless all_topics)."
     )]
     fn todo(&self, Parameters(p): Parameters<Todo>) -> ToolResult {
         // The instructions only point to the guide: the start brings it.
@@ -2069,13 +2087,27 @@ impl Nomd {
             // not sent again: one line stands for it. What it left out, or
             // a start that never came, is sent (#244), and recorded: the
             // next call does not send it again (#257).
-            if let Some(brief) = s.brief()? {
+            // The brief with the objective below it (#668): one piece.
+            if let Some(project) = s.project_text()? {
                 if s.brief_given()? {
-                    out.push_str("project: the brief, already in this conversation\n\n");
+                    let what = match (s.brief()?.is_some(), s.objective()?.is_some()) {
+                        (true, true) => "the brief and the objective",
+                        (true, false) => "the brief",
+                        _ => "the objective",
+                    };
+                    out.push_str(&format!(
+                        "project: {what}, already in this conversation\n\n"
+                    ));
                 } else {
-                    s.record_text("pulled", Piece::Project, Some("MCP todo"), &brief, counter)?;
+                    s.record_text(
+                        "pulled",
+                        Piece::Project,
+                        Some("MCP todo"),
+                        &project,
+                        counter,
+                    )?;
                     out.push_str("project:\n");
-                    out.push_str(&brief);
+                    out.push_str(&project);
                     out.push_str("\n\n");
                 }
             }
@@ -2277,6 +2309,19 @@ impl Nomd {
             "brief updated"
         } else {
             "brief unchanged"
+        }
+        .to_owned())
+    }
+
+    #[tool(
+        description = "Replace the project objective: where the project wants to go, its mission, read below the brief at the start of every session. Every new decision is checked against it; one that diverges goes to the owner as a question. The owner's to set: write it in their words."
+    )]
+    fn set_objective(&self, Parameters(p): Parameters<SetObjective>) -> ToolResult {
+        let changed = self.with(true, |s| s.set_objective(&p.text))?;
+        Ok(if changed {
+            "objective updated"
+        } else {
+            "objective unchanged"
         }
         .to_owned())
     }

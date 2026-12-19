@@ -851,6 +851,20 @@ pub const CLI: &[Entry] = &[
         ],
     },
     Entry {
+        name: "objective",
+        pt: "Mostra o objetivo do projeto (aonde ele quer chegar, a missão: lido abaixo do brief \
+             no início de toda sessão) ou o substitui. Toda decisão nova é conferida com ele; a que \
+             diverge vai para o dono como pergunta",
+        examples: &[
+            ex("nomd objective", "Show it.", "Mostra o objetivo."),
+            ex(
+                r#"nomd objective --set "A memory for coding agents that any harness can use, local and private""#,
+                "Set it, in the owner's words.",
+                "Define o objetivo, nas palavras do dono.",
+            ),
+        ],
+    },
+    Entry {
         name: "mcp",
         pt: "Roda o servidor MCP no stdio (para `claude mcp add nomd -- nomd mcp`)",
         examples: &[
@@ -1340,6 +1354,16 @@ pub const MCP: &[Entry] = &[
             r#"{"text": "nomd: context manager for AI coding agents. Rust, two crates..."}"#,
             "The whole brief: what the project is, its stack, where things are.",
             "O resumo inteiro: o que é o projeto, a stack, onde fica cada coisa.",
+        )],
+    },
+    Entry {
+        name: "set_objective",
+        pt: "Troca o objetivo do projeto (aonde ele quer chegar), lido abaixo do brief no início de \
+             toda sessão; toda decisão nova é conferida com ele",
+        examples: &[ex(
+            r#"{"text": "A memory for coding agents that any harness can use, local and private."}"#,
+            "The whole objective, in the owner's words.",
+            "O objetivo inteiro, nas palavras do dono.",
         )],
     },
     Entry {

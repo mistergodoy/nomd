@@ -1092,6 +1092,80 @@ fn add_refuses_what_is_already_recorded() {
     assert!(shown.contains("(no judge"), "{shown}");
 }
 
+/// #668: `nomd objective` sets, shows and clears the objective; a
+/// decision `nomd add` records that Jev reads as diverging from it goes to
+/// the owner as a task waiting on them, and `nomd similar` shows the
+/// reading.
+#[test]
+fn a_decision_against_the_objective_goes_to_the_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let d = dir.path();
+    ok(d, &db, &["init"]);
+    assert!(ok(d, &db, &["objective"]).starts_with("(no objective yet"));
+    let objective = "A local memory for coding agents, for any harness.";
+    assert_eq!(
+        ok(d, &db, &["objective", "--set", objective]),
+        "objective updated\n"
+    );
+    assert_eq!(ok(d, &db, &["objective"]), format!("{objective}\n"));
+    let url = serve_always(r#"{"answers": {"objective": {"noul": 0.88}}}"#.into());
+    let run = |args: &[&str]| {
+        process::command(env!("CARGO_BIN_EXE_nomd"))
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env("NOMD_RELEVANCE", "off")
+            .env("NOMD_KIND_JUDGE", "jev")
+            .env("NOMD_KIND_JUDGE_URL", &url)
+            .env("TYPESAFE_API_KEY", "test-key")
+            .env("NOMD_DB", &db)
+            .current_dir(d)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let out = run(&[
+        "add",
+        "Only Claude Code is supported",
+        "-k",
+        "decision",
+        "--body",
+        "Codex and OpenCode are refused.",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(said.starts_with("created #1\n"), "{said}");
+    assert!(
+        said.contains(
+            "note: Jev reads decision #1 as diverging from the project objective (0.88): the \
+             owner settles it. Task #2 waits on them (awaiting_owner)"
+        ) && said.contains("(nomd answer 2 <letter>)"),
+        "{said}"
+    );
+    let task = ok(d, &db, &["show", "2"]);
+    assert!(
+        task.contains("status: awaiting_owner") && task.contains("Keep the decision"),
+        "{task}"
+    );
+    // The owner keeps it: the task goes to the to-do list with the answer.
+    ok(d, &db, &["answer", "2", "a"]);
+    let task = ok(d, &db, &["show", "2"]);
+    assert!(
+        task.contains("status: open") && task.contains("Owner's answer"),
+        "{task}"
+    );
+    let shown = String::from_utf8_lossy(&run(&["similar", "1"]).stdout).into_owned();
+    assert!(
+        shown.contains("the project objective 0.88  diverges: a question to the owner"),
+        "{shown}"
+    );
+    assert_eq!(ok(d, &db, &["objective", "--clear"]), "objective cleared\n");
+    assert!(ok(d, &db, &["objective"]).starts_with("(no objective yet"));
+}
+
 /// #245: what `add` refuses never reaches the judge: a secret is refused
 /// before it leaves the machine, invalid input before a call.
 #[test]

@@ -117,7 +117,8 @@ pub struct Draft {
     pub in_review: Vec<i64>,
     /// Items it put to the owner that still wait on them (#554).
     pub asked: Vec<i64>,
-    /// Writes that are not about items (rules, topics, the brief).
+    /// Writes that are not about items (rules, topics, the brief, the
+    /// objective).
     pub other_writes: usize,
     /// Files changed in the worktree that were not changed when it opened.
     pub files: Vec<String>,

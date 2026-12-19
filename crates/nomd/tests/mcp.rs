@@ -229,6 +229,7 @@ fn full_agent_flow_over_stdio() {
             "record_session",
             "search",
             "set_brief",
+            "set_objective",
             "set_rule_active",
             "set_rule_triggers",
             "set_status",
@@ -1878,6 +1879,106 @@ fn create_item_points_out_what_a_decision_contradicts() {
             .all(|k| !k.starts_with("conflict_")),
         "{got:?}"
     );
+}
+
+/// #668: the objective is set with set_objective and comes below the
+/// brief in todo; a decision Jev reads as diverging from it is created
+/// with a question to the owner (a task awaiting_owner, linked to it), and
+/// a task is not asked about it.
+#[test]
+fn a_decision_that_diverges_from_the_objective_goes_to_the_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    drop(Store::open(&db, Actor::default()).unwrap());
+    let (url, got) = serve_recorded(r#"{"answers": {"objective": {"noul": 0.91}}}"#);
+    let mut c = Client::spawn_with(
+        &db,
+        None,
+        &[
+            ("NOMD_KIND_JUDGE", "jev"),
+            ("NOMD_KIND_JUDGE_URL", &url),
+            ("TYPESAFE_API_KEY", "test-key"),
+        ],
+    );
+    c.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "nomd-test", "version": "0"}
+        }),
+    );
+    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let objective = "A local memory for coding agents, for any harness.";
+    assert_eq!(
+        c.ok("set_objective", json!({"text": objective})),
+        "objective updated"
+    );
+    assert_eq!(
+        c.ok("set_objective", json!({"text": objective})),
+        "objective unchanged"
+    );
+    let todo = c.ok("todo", json!({}));
+    assert!(
+        todo.starts_with(&format!(
+            "project:\n{}\n{objective}\n",
+            nomd_core::OBJECTIVE_HEADING
+        )),
+        "{todo}"
+    );
+    let out = c.ok(
+        "create_item",
+        json!({
+            "kind": "decision",
+            "title": "Only Claude Code is supported",
+            "body": "The harness layer goes: Codex and OpenCode are refused."
+        }),
+    );
+    assert!(out.starts_with("created #1\n"), "{out}");
+    assert!(
+        out.contains(
+            "note: Jev reads decision #1 as diverging from the project objective (0.91): the \
+             owner settles it. Task #2 waits on them (awaiting_owner)"
+        ),
+        "{out}"
+    );
+    let shown = c.ok("show", json!({"id": 2}));
+    assert!(
+        shown.contains("Decision #1 diverges from the project objective")
+            && shown.contains("awaiting_owner")
+            && shown.contains("Change the objective"),
+        "{shown}"
+    );
+    // A task on the same subject is not asked about the objective.
+    let out = c.ok(
+        "create_item",
+        json!({"title": "Measure the Codex sessions", "body": "How many a week."}),
+    );
+    assert_eq!(out.lines().next(), Some("created #3"), "{out}");
+    assert!(!out.contains("objective"), "{out}");
+    c.close();
+
+    let s = Store::open(&db, Actor::default()).unwrap();
+    let task = s.show(2).unwrap();
+    assert_eq!(task.item.status, nomd_core::Status::AwaitingOwner);
+    assert!(
+        task.links.iter().any(|l| l.outgoing && l.other_id == 1),
+        "{:?}",
+        task.links
+    );
+    assert_eq!(s.show(1).unwrap().item.status, nomd_core::Status::Open);
+    let got = got.lock().unwrap();
+    let asked: Vec<Value> = got
+        .iter()
+        .map(|r| serde_json::from_str::<Value>(r).unwrap())
+        .filter(|r| r["state"].get("new_item").is_some())
+        .collect();
+    // The task, with nothing close to it in words, asked nothing: the
+    // objective alone is asked about for a decision only.
+    assert_eq!(asked.len(), 1, "{got:?}");
+    assert_eq!(asked[0]["state"]["new_item"]["kind"], "decision");
+    assert_eq!(asked[0]["state"]["objective"], objective);
+    assert!(asked[0]["questions"].get("objective").is_some(), "{got:?}");
 }
 
 /// #175: work may start from a show or a set_status, without a claim; both

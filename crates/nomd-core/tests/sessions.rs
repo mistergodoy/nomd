@@ -956,6 +956,189 @@ fn the_brief_is_one_text_with_its_history() {
     );
 }
 
+/// #668: the objective is a text of its own, with its history, shown
+/// below the brief at the start of a session, in the start's budget.
+#[test]
+fn the_objective_comes_below_the_brief() {
+    use nomd_core::context::{DEFAULT_COUNTER, START_BUDGET};
+    use nomd_core::{OBJECTIVE_HEADING, OBJECTIVE_MAX_CHARS};
+    let mut s = store();
+    assert_eq!(s.objective().unwrap(), None);
+    assert_eq!(s.project_text().unwrap(), None);
+    assert!(s.set_objective("Local memory for any agent.").unwrap());
+    assert!(
+        !s.set_objective("  Local memory for any agent. ").unwrap(),
+        "same text"
+    );
+    // Alone, it is the whole project text, under its heading.
+    assert_eq!(
+        s.project_text().unwrap().as_deref(),
+        Some(format!("{OBJECTIVE_HEADING}\nLocal memory for any agent.").as_str())
+    );
+    s.set_brief("A tracker for agents.").unwrap();
+    assert_eq!(
+        s.project_text().unwrap().unwrap(),
+        format!("A tracker for agents.\n\n{OBJECTIVE_HEADING}\nLocal memory for any agent.")
+    );
+    let text = s
+        .context_start(START_BUDGET, &DEFAULT_COUNTER)
+        .unwrap()
+        .text;
+    let brief = text.find("## project\nA tracker for agents.").unwrap();
+    let objective = text.find("Local memory for any agent.").unwrap();
+    assert!(brief < objective, "{text}");
+    assert!(text.contains(OBJECTIVE_HEADING), "{text}");
+    // The brief alone reads as before.
+    let mut b = store();
+    b.set_brief("A tracker for agents.").unwrap();
+    assert_eq!(
+        b.project_text().unwrap().as_deref(),
+        Some("A tracker for agents.")
+    );
+
+    let too_long = "x".repeat(OBJECTIVE_MAX_CHARS + 1);
+    let err = s.set_objective(&too_long).unwrap_err().to_string();
+    assert!(err.contains("start of every session"), "{err}");
+    let err = s
+        .set_objective("Ship with ghp_1234567890abcdefghijABCDEFGHIJ123456")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("the objective") && !err.contains("ghp_"),
+        "{err}"
+    );
+    // The start's budget holds it with the brief: a brief that fills it
+    // leaves no room for an objective, and nothing is written.
+    let mut full = store();
+    let room = START_BUDGET as f64 * DEFAULT_COUNTER.0;
+    let mut brief = String::new();
+    while (brief.len() as f64) < room - 600.0 {
+        brief.push_str("Brief text. ");
+    }
+    // Past the brief's own limit: written straight, as an older nomd could.
+    full.connection()
+        .execute(
+            "INSERT INTO meta(key, value) VALUES ('brief', ?1)",
+            [brief.as_str()],
+        )
+        .unwrap();
+    let err = full
+        .set_objective(&"Where it goes. ".repeat(60))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("the brief, the objective and the pending handoffs")
+            && err.contains("shorten the objective"),
+        "{err}"
+    );
+    assert_eq!(full.objective().unwrap(), None);
+
+    assert!(s.set_objective("Local memory for any harness.").unwrap());
+    assert!(s.set_objective("").unwrap());
+    assert_eq!(s.objective().unwrap(), None);
+    let events: Vec<(String, Option<String>)> = s
+        .connection()
+        .prepare(
+            "SELECT action, new_value FROM events
+              WHERE target_type = 'project' AND target_id = 'objective' ORDER BY id",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        events,
+        vec![
+            ("create".into(), Some("Local memory for any agent.".into())),
+            (
+                "update".into(),
+                Some("Local memory for any harness.".into())
+            ),
+            ("delete".into(), None),
+        ]
+    );
+}
+
+/// #668: a decision that diverges from the objective is created with
+/// its question to the owner, in one write.
+#[test]
+fn an_item_is_created_with_a_question_to_the_owner() {
+    use nomd_core::{Choice, LinkKind, OwnerQuestion, Status};
+    let mut s = store();
+    let seen = s.list_topics().unwrap().0;
+    s.create_topic(
+        nomd_core::topics::NewTopic {
+            name: "storage".into(),
+            description: "Where the data lives".into(),
+            seen_version: Some(seen),
+            ..Default::default()
+        },
+        &nomd_core::topics::NoJudge,
+    )
+    .unwrap();
+    let mut new = NewItem::new(Kind::Decision, "The database moves to a hosted service");
+    new.priority = 1;
+    new.tags = vec!["storage".into()];
+    let question = |id: i64| OwnerQuestion {
+        title: format!("Decision #{id} diverges from the project objective"),
+        body: format!("What #{id} says against the objective."),
+        question: format!("Does #{id} hold?"),
+        choices: vec![
+            Choice::new("Keep it", None),
+            Choice::new("Discard it", Some("It goes.".into())),
+        ],
+    };
+    let (id, task) = s.create_item_asking_owner(new, question).unwrap();
+    let d = s.show(id).unwrap();
+    assert_eq!(d.item.kind, Kind::Decision);
+    assert_eq!(d.item.status, Status::Open);
+    let t = s.show(task).unwrap();
+    assert_eq!(t.item.kind, Kind::Task);
+    assert_eq!(t.item.status, Status::AwaitingOwner);
+    assert_eq!(t.item.priority, 1);
+    assert_eq!(t.tags, ["storage"]);
+    assert_eq!(
+        t.item.blocked_reason.as_deref(),
+        Some(format!("Does #{id} hold?").as_str())
+    );
+    assert_eq!(t.item.choices.len(), 2);
+    assert_eq!(
+        t.item.body.as_deref(),
+        Some(format!("What #{id} says against the objective.").as_str())
+    );
+    assert!(
+        t.links
+            .iter()
+            .any(|l| l.kind == LinkKind::Related && l.outgoing && l.other_id == id),
+        "{:?}",
+        t.links
+    );
+    assert_eq!(
+        s.awaiting_owner()
+            .unwrap()
+            .iter()
+            .map(|i| i.id)
+            .collect::<Vec<_>>(),
+        [task]
+    );
+
+    // A question refused creates neither.
+    let before = s.list_items(&Default::default()).unwrap().len();
+    let one = |id: i64| OwnerQuestion {
+        title: format!("About #{id}"),
+        body: String::new(),
+        question: "Does it hold?".into(),
+        choices: vec![Choice::new("Keep it", None)],
+    };
+    let err = s
+        .create_item_asking_owner(NewItem::new(Kind::Decision, "Another"), one)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("at least two"), "{err}");
+    assert_eq!(s.list_items(&Default::default()).unwrap().len(), before);
+}
+
 #[test]
 fn the_start_of_a_session_opens_with_the_guide_and_the_brief() {
     use nomd_core::context::{DEFAULT_COUNTER, GUIDE, START_BUDGET};
