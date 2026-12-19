@@ -1023,6 +1023,44 @@ pub fn returned_line(s: &Store, id: i64, to: Status) -> nomd_core::Result<String
     ))
 }
 
+/// The priority work just returned from review with one has (#659), said
+/// after [`returned_line`]: `\npriority P1 -> P3, that of what is left`,
+/// or `\npriority P2 kept for what is left` when the one given was the
+/// item's.
+pub fn priority_given_line(s: &Store, id: i64) -> nomd_core::Result<String> {
+    let now = s.get_item(id)?.priority;
+    Ok(match s.priority_before_return(id)? {
+        Some(was) => format!("\npriority P{was} -> P{now}, that of what is left"),
+        None => format!("\npriority P{now} kept for what is left"),
+    })
+}
+
+/// What `start` says of work returned from review (#659), after its first
+/// line: the priority it has, whether it changed since the return (by the
+/// review or after), and to reassess it, since what was urgent is often
+/// what was fixed. Empty for work not returned (no `review_note`).
+pub fn returned_start_line(s: &Store, id: i64, via: Via) -> nomd_core::Result<String> {
+    let i = s.get_item(id)?;
+    if i.review_note.is_none() {
+        return Ok(String::new());
+    }
+    let set = match via {
+        Via::Mcp => "update_item with priority".to_owned(),
+        Via::Cli => format!("nomd update {id} --priority N"),
+    };
+    let now = i.priority;
+    Ok(match s.priority_before_return(id)? {
+        Some(was) => format!(
+            "returned from review at P{now}, P{was} before the review: reassess it if what is \
+             left calls for another ({set})\n"
+        ),
+        None => format!(
+            "returned from review at P{now}, its priority before the review: what was urgent \
+             may be what was fixed, and what is left worth less. Reassess it ({set})\n"
+        ),
+    })
+}
+
 /// Where the to-do list leaves item `id` out (#625): `, but outside the
 /// focus of this worktree (cli) and of worktree <root> (web), where ...`,
 /// the worktrees whose focus has none of its topics; empty when none.
@@ -1170,6 +1208,14 @@ pub struct SetStatus {
     /// (in_progress or open): what the review found missing.
     #[serde(default)]
     reason: Option<String>,
+    /// Returning work from review (in_progress or open), 0 (most urgent) to
+    /// 4: the priority of what is left. The urgent part is often fixed and
+    /// what is missing worth less (or more): reassess it; the current one
+    /// keeps it. Recorded in the history with the reason. Or, what is left
+    /// being a piece apart: approve it (done) and record the rest as a debt
+    /// with its own priority (create_item, linked).
+    #[serde(default)]
+    priority: Option<u8>,
     /// Required for done and review on a task, bug or debt: what was done,
     /// fixed or implemented, with commits and files. Kept as the item's
     /// resolution, which show prints under a `Done:` line. Approving work in
@@ -1639,7 +1685,7 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Move an item to open, in_progress, blocked (with reason), done (a task, bug or debt only from in_progress, with a summary of what was done and what it leaves to remember: the ids of the notes recorded from it in notes, or why there is nothing in no_notes) or discarded. review: done, waiting for another conversation to approve it (required where the project turned review on), with what done takes. awaiting_owner: waits on a choice or go-ahead only the owner gives, the question in reason and the alternatives in choices; show them to the owner (in Claude Code, AskUserQuestion) and record the answer here with choice or answer. in_progress on an item no one holds also claims it for this session, with what claim brings. Refused on an item another session holds: its status is that session's."
+        description = "Move an item to open, in_progress, blocked (with reason), done (a task, bug or debt only from in_progress, with a summary of what was done and what it leaves to remember: the ids of the notes recorded from it in notes, or why there is nothing in no_notes) or discarded. review: done, waiting for another conversation to approve it (required where the project turned review on), with what done takes. Returning work from review (in_progress or open): what is missing in reason, and in priority that of what is left, reassessed. awaiting_owner: waits on a choice or go-ahead only the owner gives, the question in reason and the alternatives in choices; show them to the owner (in Claude Code, AskUserQuestion) and record the answer here with choice or answer. in_progress on an item no one holds also claims it for this session, with what claim brings. Refused on an item another session holds: its status is that session's."
     )]
     fn set_status(&self, Parameters(p): Parameters<SetStatus>) -> ToolResult {
         let status = parse::<Status>(&p.status)?;
@@ -1666,6 +1712,19 @@ impl Nomd {
             return Err(format!(
                 "choices are only accepted with status awaiting_owner, not {status}"
             ));
+        }
+        if p.priority.is_some() && !matches!(status, Status::InProgress | Status::Open) {
+            return Err(format!(
+                "priority is only accepted returning work from review (in_progress or open, with \
+                 what is missing in reason), not {status}; to change it otherwise, update_item"
+            ));
+        }
+        if p.priority.is_some() && (choice.is_some() || answer.is_some()) {
+            return Err(
+                "priority goes with returning work from review, choice and answer with the \
+                 owner's answer to an item awaiting_owner: not together"
+                    .into(),
+            );
         }
         if (choice.is_some() || answer.is_some())
             && !matches!(status, Status::InProgress | Status::Open)
@@ -1716,6 +1775,13 @@ impl Nomd {
                 Status::AwaitingOwner => {
                     s.ask_owner(p.id, reason.as_deref().unwrap_or(""), &p.choices)?;
                     done = format!("#{} -> awaiting_owner\n{}", p.id, OWNER_NEXT);
+                }
+                // Only out of review (#659): the store refuses it for an
+                // item that is not there, under its write lock.
+                _ if p.priority.is_some() => {
+                    s.return_review(p.id, status, reason.as_deref(), p.priority)?;
+                    done = returned_line(s, p.id, status)?;
+                    done.push_str(&priority_given_line(s, p.id)?);
                 }
                 _ if before.status == Status::AwaitingOwner
                     && (choice.is_some() || answer.is_some()) =>
@@ -1827,8 +1893,10 @@ impl Nomd {
                 "MCP start",
                 nomd_core::context::HINT_DONE,
             );
+            // Work returned from review: its priority, to reassess (#659).
+            let returned = returned_start_line(s, id, Via::Mcp)?;
             Ok(Self::with_hint(
-                format!("#{id} -> in_progress, claimed by {holder}\n\n{text}\n{related}")
+                format!("#{id} -> in_progress, claimed by {holder}\n{returned}\n{text}\n{related}")
                     .trim_end()
                     .to_owned(),
                 hint,

@@ -1898,3 +1898,139 @@ fn work_leaving_review_from_the_cli_says_where_it_went() {
          conversation)"
     );
 }
+
+/// #659 from the command line: returning work from review, --priority
+/// gives that of what is left, said in the answer and recorded in the
+/// history right after the reason, and the to-do list reads it; the
+/// current one keeps it, with nothing recorded. Refused by name with
+/// another status, and for an item not in review, each leaving the item
+/// as it was. start of returned work says its priority and to reassess
+/// it, changed by the review or not; of other work, nothing.
+#[test]
+fn a_return_from_review_takes_the_priority_from_the_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let (d, db) = (dir.path(), dir.path().join("state.db"));
+    ok(d, &db, &["init"]);
+    ok(d, &db, &["add", "Write the lexer", "-p", "1"]); // #1
+    ok(d, &db, &["add", "Write the parser"]); // #2
+    ok(d, &db, &["add", "Write the docs"]); // #3
+    ok(d, &db, &["review", "on", "task"]);
+    for id in ["1", "2"] {
+        ok(d, &db, &["start", id]);
+        let submit = [
+            "status",
+            id,
+            "review",
+            "--summary",
+            "written",
+            "--no-notes",
+            "x",
+        ];
+        ok(d, &db, &submit);
+    }
+    let refused = |args: &[&str]| {
+        let out = nomd(d, &db, args);
+        assert!(!out.status.success(), "nomd {args:?} should have failed");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let e = refused(&[
+        "status",
+        "1",
+        "done",
+        "--summary",
+        "read it",
+        "--priority",
+        "3",
+    ]);
+    assert!(
+        e.contains("--priority is only accepted returning work from review")
+            && e.contains("not done"),
+        "{e}"
+    );
+    let e = refused(&["status", "3", "in_progress", "--reason", "x", "-p", "3"]);
+    assert!(e.contains("#3 is open, not in review"), "{e}");
+    assert!(e.contains("nomd update 3 --priority N"), "{e}");
+    refused(&["status", "1", "open", "--reason", "x", "--priority", "5"]);
+    assert!(ok(d, &db, &["show", "1"]).contains("status: review   priority: P1"));
+    assert!(ok(d, &db, &["show", "3"]).contains("status: open   priority: P2"));
+
+    let r = ok(
+        d,
+        &db,
+        &[
+            "status",
+            "1",
+            "open",
+            "--reason",
+            "no test for empty input",
+            "--priority",
+            "3",
+        ],
+    );
+    assert_eq!(
+        r.trim_end(),
+        "#1 returned from review -> open: in the to-do list\npriority P1 -> P3, that of what is \
+         left"
+    );
+    let history = ok(d, &db, &["show", "1", "--history"]);
+    let lines: Vec<&str> = history.lines().collect();
+    let note = lines
+        .iter()
+        .position(|l| l.ends_with("review_note: - -> no test for empty input"))
+        .unwrap_or_else(|| panic!("{history}"));
+    assert!(lines[note + 1].ends_with("priority: 1 -> 3"), "{history}");
+    let r = ok(
+        d,
+        &db,
+        &[
+            "status",
+            "2",
+            "open",
+            "--reason",
+            "no docs",
+            "--priority",
+            "2",
+        ],
+    );
+    assert_eq!(
+        r.trim_end(),
+        "#2 returned from review -> open: in the to-do list\npriority P2 kept for what is left"
+    );
+    let history = ok(d, &db, &["show", "2", "--history"]);
+    assert!(history.contains("  review_note: - -> no docs"), "{history}");
+    assert!(
+        !history
+            .lines()
+            .any(|l| l.starts_with("  ") && l.contains("priority:")),
+        "{history}"
+    );
+    // The lexer, P1 before, now comes after the P2 work.
+    let todo = ok(d, &db, &["todo"]);
+    let at = |id: &str| {
+        todo.lines()
+            .position(|l| l.starts_with(&format!("#{id} ")))
+            .unwrap_or_else(|| panic!("{todo}"))
+    };
+    assert!(at("2") < at("3") && at("3") < at("1"), "{todo}");
+
+    let r = ok(d, &db, &["start", "1"]);
+    assert!(
+        r.starts_with("#1 -> in_progress, claimed by ")
+            && r.contains(
+                "\nreturned from review at P3, P1 before the review: reassess it if what is left \
+             calls for another (nomd update 1 --priority N)\n\n#1 Write the lexer\n"
+            ),
+        "{r}"
+    );
+    let r = ok(d, &db, &["start", "2"]);
+    assert!(
+        r.contains(
+            "\nreturned from review at P2, its priority before the review: what was urgent may \
+             be what was fixed, and what is left worth less. Reassess it (nomd update 2 \
+             --priority N)\n\n#2 Write the parser\n"
+        ),
+        "{r}"
+    );
+    let r = ok(d, &db, &["start", "3"]);
+    assert!(!r.contains("returned from review"), "{r}");
+}

@@ -940,8 +940,9 @@ impl Store {
     /// and so does `awaiting_owner`, whose reason is the question for the
     /// owner ([`Store::ask_owner`] gives the alternatives too). Returning
     /// work from review to in_progress or open requires one too: what the
-    /// review found missing (#553). Any other change refuses one. Closing
-    /// releases a claim; reopening unarchives.
+    /// review found missing (#553); [`Store::return_review`] takes with it
+    /// the priority of what is left (#659). Any other change refuses one.
+    /// Closing releases a claim; reopening unarchives.
     /// A task, bug or debt moved to in_progress is claimed for the actor
     /// if no one holds it, and one closed as done goes through
     /// [`Store::finish_item`], with what was done (#225); one submitted for
@@ -997,6 +998,68 @@ impl Store {
         .map(drop)
     }
 
+    /// Returns work from review (#553) to `status`, in_progress or open,
+    /// with what the review found missing in `reason`, as
+    /// [`Store::set_status`] does, and with `priority`, that of what is
+    /// left (#659): the urgent part is often what was fixed, and what the
+    /// review found missing may be worth less (or more). Given, it is
+    /// written in the same write as the return, its change recorded in the
+    /// history next to the reason; the current one keeps it, and none
+    /// leaves it as it was. Refused for an item not in review: the
+    /// priority otherwise changes with [`Store::update_item`].
+    pub fn return_review(
+        &mut self,
+        id: i64,
+        status: Status,
+        reason: Option<&str>,
+        priority: Option<u8>,
+    ) -> Result<()> {
+        if !matches!(status, Status::InProgress | Status::Open) {
+            return Err(Error::invalid(format!(
+                "work returns from review to in_progress or open, not {status}"
+            )));
+        }
+        if let Some(p) = priority {
+            check_priority(p)?;
+        }
+        self.apply_status(
+            id,
+            status,
+            StatusChange {
+                reason,
+                priority,
+                ..StatusChange::default()
+            },
+        )
+        .map(drop)
+    }
+
+    /// The priority item `id` had when it last came back from review, if
+    /// it has changed since (#659): by the review, with the return
+    /// ([`Store::return_review`]), or after it. `None` when it has not,
+    /// and for work never returned.
+    pub fn priority_before_return(&self, id: i64) -> Result<Option<u8>> {
+        let was: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT e.old_value FROM events e
+                  WHERE e.target_type = 'item' AND e.target_id = ?1
+                    AND e.field = 'priority' AND e.reverted_at IS NULL
+                    AND e.id > (SELECT max(r.id) FROM events r
+                                 WHERE r.target_type = 'item' AND r.target_id = ?1
+                                   AND r.field = 'status' AND r.old_value = 'review'
+                                   AND r.new_value IN ('open', 'in_progress')
+                                   AND r.reverted_at IS NULL)
+                  ORDER BY e.id LIMIT 1",
+                [id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let now = get_item(&self.conn, id)?.priority;
+        Ok(was.and_then(|p| p.parse::<u8>().ok()).filter(|p| *p != now))
+    }
+
     /// Changes the status with what goes with it, in one write: see
     /// [`StatusChange`]. Returns the status the item is left in, which is
     /// not the one asked for work returned from review to a subagent or a
@@ -1015,6 +1078,17 @@ impl Store {
             // review found missing (#553), kept apart from a wait's.
             let returning =
                 cur.status == Status::Review && matches!(status, Status::InProgress | Status::Open);
+            // The priority of what is left goes with a return (#659), read
+            // here, under the write lock: the item may have left review.
+            if ch.priority.is_some() && !returning {
+                return Err(Error::invalid(format!(
+                    "#{id} is {}, not in review: a priority goes with a status change only \
+                     returning work from review (in_progress or open, with what is missing in \
+                     reason); to change it otherwise, update_item with priority (nomd update \
+                     {id} --priority N)",
+                    cur.status
+                )));
+            }
             let wait = match (status.has_reason(), reason) {
                 (true, Some(r)) => Some(r),
                 (true, None) if status == Status::Blocked => {
@@ -1170,6 +1244,7 @@ impl Store {
                 cur.review_note.as_deref()
             };
             let body = ch.body.as_deref().or(cur.body.as_deref());
+            let priority = ch.priority.unwrap_or(cur.priority);
             // The resolution is searched with the body (#288).
             let indexed = (ch.body.is_some() || ch.resolution.is_some())
                 .then(|| search_body(body, resolution));
@@ -1182,15 +1257,15 @@ impl Store {
                 )?;
             }
             let indexed_sql = if indexed.is_some() {
-                ", search_body = ?10"
+                ", search_body = ?11"
             } else {
                 ""
             };
             let sql = format!(
                 "UPDATE items SET status = ?1, blocked_reason = ?2, closed_at = {closed_at}, \
                  updated_at = {NOW}, claimed_by = ?3, claimed_at = {claimed_at}, archived = ?4, \
-                 resolution = ?5, review_note = ?6, choices = ?7, body = ?8{indexed_sql} \
-                 WHERE id = ?9"
+                 resolution = ?5, review_note = ?6, choices = ?7, body = ?8, \
+                 priority = ?9{indexed_sql} WHERE id = ?10"
             );
             let archived = cur.archived && !unarchive;
             match &indexed {
@@ -1205,6 +1280,7 @@ impl Store {
                         review_note,
                         choices,
                         body,
+                        priority,
                         id,
                         b
                     ],
@@ -1220,6 +1296,7 @@ impl Store {
                         review_note,
                         choices,
                         body,
+                        priority,
                         id
                     ],
                 )?,
@@ -1249,6 +1326,12 @@ impl Store {
             }
             field("resolution", cur.resolution.as_deref(), resolution)?;
             field("review_note", cur.review_note.as_deref(), review_note)?;
+            // Next to the reason the review gave (#659).
+            field(
+                "priority",
+                Some(&cur.priority.to_string()),
+                Some(&priority.to_string()),
+            )?;
             field("body", cur.body.as_deref(), body)?;
             Ok(status)
         })
@@ -3703,6 +3786,9 @@ pub(crate) struct StatusChange<'a> {
     pub(crate) choices: Option<String>,
     /// The new body; the item's stays without one.
     pub(crate) body: Option<String>,
+    /// The new priority, only returning work from review (#659); the
+    /// item's stays without one.
+    pub(crate) priority: Option<u8>,
     pub(crate) claim: ClaimTo,
     /// The owner's answer: the claim of another session does not stop it.
     pub(crate) over_claim: bool,

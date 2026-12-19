@@ -219,9 +219,13 @@
 //! next step, in the MCP tools' answers, once per conversation (its
 //! context epoch, its subagent apart): `HINT_START` after `show` of an
 //! open task, bug or debt it does not hold; `HINT_DONE` when work starts
-//! (`start`, `claim`, `set_status in_progress`). Recorded as pulled text
-//! (pieces `hint-start`, `hint-done`) with its tokens. They remind; what
-//! can be required is (`start`, done with a summary, #215).
+//! (`start`, `claim`, `set_status in_progress`); `HINT_REVIEW` when a
+//! review starts (`start` with review), which asks a return for the
+//! priority of what is left besides what is missing (#659). Recorded as
+//! pulled text (pieces `hint-start`, `hint-done`, `hint-review`) with its
+//! tokens. They remind; what can be required is (`start`, done with a
+//! summary, #215). Not a hint, so said at every `start`: the priority of
+//! work returned from review, and to reassess it (#659).
 //!
 //! Work need not go through `claim` (#175): an agent may read the item
 //! with `show` and start. So the first `show` of an open task, bug or
@@ -1225,7 +1229,8 @@ is none in no_notes.";
 pub const HINT_REVIEW: &str = "To review it: read its summary (Submitted for review) against \
 the item and the changes it names (commits, files, tests). Then set_status done with a summary \
 of what you checked (it approves), or set_status in_progress with what is missing in reason \
-(it goes back in progress to the main conversation that submitted it while that one is open and \
+and, in priority, that of what is left, reassessed: what was urgent is often what was fixed (it \
+goes back in progress to the main conversation that submitted it while that one is open and \
 the work waits on no other item; otherwise, a subagent's work included, it is left open: in the \
 to-do list, except where a worktree's focus has none of its topics (todo and start without an id \
 there leave it out; the reply says which), or out of it while any task, bug or debt, neither done \

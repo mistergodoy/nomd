@@ -319,6 +319,11 @@ pub const CLI: &[Entry] = &[
                 "Devolve da revisão, com o que falta: em andamento para a conversa principal que enviou, enquanto ela está aberta e o trabalho não depende de outro item; senão (trabalho de subagente, conversa que acabou, trabalho que depende de outro item) fica aberto: na lista A Fazer, menos onde o foco de uma worktree não tem nenhum dos tópicos dele (o todo e o start sem id ali o deixam de fora; a resposta diz qual), ou fora dela enquanto uma task, bug ou debt, nem pronta nem descartada, o bloqueia ou está sob ele.",
             ),
             ex(
+                r#"nomd status 12 open --reason "no test for empty input" --priority 3"#,
+                "Returns it with the priority of what is left, reassessed: the urgent part is often what was fixed. Recorded in the history with the reason; the current one keeps it.",
+                "Devolve com a prioridade do que sobrou, reavaliada: a parte urgente costuma ser a que foi corrigida. Fica no histórico com o motivo; a atual a mantém.",
+            ),
+            ex(
                 r#"nomd status 12 awaiting_owner --reason "Which storage?" --choice "SQLite: one file" --choice "Postgres: a server""#,
                 "Waits on the owner's choice: the question and the alternatives (nomd answer, the web page or the chat records it).",
                 "Espera a escolha do dono: a pergunta e as alternativas (nomd answer, a página web ou o chat registram).",
@@ -1011,6 +1016,11 @@ pub const MCP: &[Entry] = &[
                 r#"{"id": 12, "status": "in_progress", "reason": "no test for empty input"}"#,
                 "Returns work from review, with what is missing.",
                 "Devolve da revisão, com o que falta.",
+            ),
+            ex(
+                r#"{"id": 12, "status": "in_progress", "reason": "no test for empty input", "priority": 3}"#,
+                "Returns it with the priority of what is left, reassessed: the urgent part is often what was fixed.",
+                "Devolve com a prioridade do que sobrou, reavaliada: a parte urgente costuma ser a que foi corrigida.",
             ),
             ex(
                 r#"{"id": 12, "status": "awaiting_owner", "reason": "Which storage?", "choices": [{"label": "SQLite", "text": "one file"}, {"label": "Postgres", "text": "a server"}]}"#,

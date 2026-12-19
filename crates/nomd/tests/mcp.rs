@@ -2713,6 +2713,143 @@ fn a_subagents_work_returned_from_review_goes_to_the_to_do_list() {
     a.close();
 }
 
+/// #659 over MCP: the reviewer is asked, when the review starts, for the
+/// priority of what is left with what is missing; given with the return,
+/// it is said in the answer (changed, or kept when it is the item's) and
+/// recorded in the history right after the reason. Refused by name with
+/// another status or with the owner's answer, and for an item not in
+/// review, each leaving the item as it was. start of returned work says
+/// its priority and to reassess it, changed by the review or not; of
+/// other work, nothing.
+#[test]
+fn a_return_from_review_takes_the_priority_over_mcp() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let mut s = Store::open(&db, Actor::default()).unwrap();
+    for (title, priority) in [
+        ("Write the parser", 1),
+        ("Write the lexer", 2),
+        ("Write the docs", 2),
+    ] {
+        s.create_item(nomd_core::NewItem {
+            priority,
+            ..nomd_core::NewItem::new(nomd_core::Kind::Task, title)
+        })
+        .unwrap();
+    }
+    s.set_review_kinds(&[nomd_core::Kind::Task]).unwrap();
+    let main = s.start_session(Some("cc-main")).unwrap();
+    s.start_session(Some("cc-r")).unwrap();
+    drop(s);
+    let submit = |id: i64| json!({"id": id, "status": "review", "summary": "Written (abc1234)", "no_notes": "x"});
+
+    let mut a = Client::spawn_as(&db, Some("cc-main"));
+    a.initialize();
+    for id in [1, 2] {
+        a.ok("start", json!({"id": id}));
+        a.ok("set_status", submit(id));
+    }
+    a.close();
+
+    let mut b = Client::spawn_as(&db, Some("cc-r"));
+    b.initialize();
+    let e = b.refused(
+        "set_status",
+        json!({"id": 1, "status": "done", "summary": "read it", "priority": 3}),
+    );
+    assert!(
+        e.contains("priority is only accepted returning work from review")
+            && e.contains("not done"),
+        "{e}"
+    );
+    let e = b.refused(
+        "set_status",
+        json!({"id": 1, "status": "in_progress", "choice": "a", "priority": 3}),
+    );
+    assert!(e.contains("not together"), "{e}");
+    let e = b.refused(
+        "set_status",
+        json!({"id": 3, "status": "in_progress", "reason": "x", "priority": 3}),
+    );
+    assert!(e.contains("#3 is open, not in review"), "{e}");
+    let r = b.ok("start", json!({"id": 1, "review": true}));
+    assert!(
+        r.contains(
+            "set_status in_progress with what is missing in reason and, in priority, that of what \
+             is left, reassessed: what was urgent is often what was fixed"
+        ),
+        "{r}"
+    );
+    for id in [1, 3] {
+        let shown = b.ok("show", json!({"id": id, "full": true}));
+        assert!(
+            shown.contains(if id == 1 {
+                "status: review   priority: P1"
+            } else {
+                "status: open   priority: P2"
+            }),
+            "{shown}"
+        );
+    }
+    let r = b.ok(
+        "set_status",
+        json!({"id": 1, "status": "in_progress", "reason": "no test for empty input", "priority": 3}),
+    );
+    assert_eq!(
+        r,
+        format!(
+            "#1 returned from review -> in_progress, claimed by session-{main}\npriority P1 -> \
+             P3, that of what is left"
+        )
+    );
+    let history = b.ok("show", json!({"id": 1, "history": true, "full": true}));
+    let lines: Vec<&str> = history.lines().collect();
+    let note = lines
+        .iter()
+        .position(|l| l.ends_with("review_note: - -> no test for empty input"))
+        .unwrap_or_else(|| panic!("{history}"));
+    assert!(lines[note + 1].ends_with("priority: 1 -> 3"), "{history}");
+    b.ok("start", json!({"id": 2, "review": true}));
+    let r = b.ok(
+        "set_status",
+        json!({"id": 2, "status": "open", "reason": "no docs", "priority": 2}),
+    );
+    assert_eq!(
+        r,
+        "#2 returned from review -> open: in the to-do list\npriority P2 kept for what is left"
+    );
+    b.close();
+
+    let mut a = Client::spawn_as(&db, Some("cc-main"));
+    a.initialize();
+    let r = a.ok("start", json!({"id": 1}));
+    assert!(
+        r.starts_with(&format!(
+            "#1 -> in_progress, claimed by session-{main}\nreturned from review at P3, P1 before \
+             the review: reassess it if what is left calls for another (update_item with \
+             priority)\n\n"
+        )),
+        "{r}"
+    );
+    let r = a.ok("start", json!({"id": 2}));
+    assert!(
+        r.starts_with(&format!(
+            "#2 -> in_progress, claimed by session-{main}\nreturned from review at P2, its \
+             priority before the review: what was urgent may be what was fixed, and what is left \
+             worth less. Reassess it (update_item with priority)\n\n"
+        )),
+        "{r}"
+    );
+    let r = a.ok("start", json!({"id": 3}));
+    assert!(
+        r.starts_with(&format!(
+            "#3 -> in_progress, claimed by session-{main}\n\n#3 Write the docs\n"
+        )),
+        "{r}"
+    );
+    a.close();
+}
+
 /// #625 over MCP, from review: work returned that waits on other items
 /// (open blockers, open work under it, both on one item, several of each)
 /// says so, and that it stays out of the to-do list while any task, bug or

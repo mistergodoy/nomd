@@ -585,6 +585,21 @@ Dois status evitam que trabalho termine, ou pare, fora de vista:
   uma worktree cujo foco, `nomd focus`, não tem nenhum dos tópicos dele o
   deixa fora do `todo` e do `start` sem id ali, e a resposta diz esse
   foco). Você aprova ou devolve pela CLI.
+
+  A devolução também leva a prioridade do que sobrou (`priority` no
+  `set_status`, `--priority` no `nomd status`): a parte urgente costuma ser
+  a que foi corrigida, e o que a revisão achou faltando pode valer menos,
+  então o trabalho devolvido por casos cada vez mais estreitos para de
+  furar a fila A Fazer. O revisor é lembrado disso quando a revisão começa;
+  a prioridade atual a mantém, e a mudança fica no histórico junto do
+  motivo. O `start` de um trabalho devolvido diz a prioridade, e se a
+  revisão a mudou, para ser reavaliada de novo. Quando o que sobrou é um
+  pedaço independente, aprove o item e registre o resto como um débito com
+  prioridade própria.
+
+  ```sh
+  nomd status 12 open --reason "falta teste de entrada vazia" --priority 3
+  ```
 - **`awaiting_owner`**: o que só você decide espera com a pergunta e duas
   ou mais alternativas, cada uma com um rótulo e o que quer dizer:
 

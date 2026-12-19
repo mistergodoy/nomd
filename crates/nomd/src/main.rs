@@ -294,6 +294,15 @@ enum Command {
         /// missing.
         #[arg(long)]
         reason: Option<String>,
+        /// Returning work from review (`in_progress` or `open`, with
+        /// --reason), 0 (highest) to 4: the priority of what is left. The
+        /// urgent part is often fixed and what is missing worth less (or
+        /// more): reassess it; the current one keeps it. Recorded in the
+        /// history with the reason. Or, what is left being a piece apart:
+        /// approve the item (`done`) and record the rest as a debt with its
+        /// own priority (`nomd add --kind debt`, linked).
+        #[arg(short, long, value_parser = clap::value_parser!(u8).range(0..=4))]
+        priority: Option<u8>,
         /// With `done` or `review`: what was done, fixed or implemented
         /// (commits, files), kept as the item's resolution. Required on a
         /// task, bug or debt, which is done only from in_progress (`nomd
@@ -1178,7 +1187,9 @@ fn start(
             Some(id) => store.start_item(Some(id), &holder)?,
             None => store.start_next(&holder, tags, all_tags, all_topics)?,
         };
-        outln!("#{id} -> in_progress, claimed by {holder}\n");
+        // Work returned from review: its priority, to reassess (#659).
+        let returned = mcp::returned_start_line(store, id, Via::Cli)?;
+        outln!("#{id} -> in_progress, claimed by {holder}\n{returned}");
         id
     };
     let mark = store.event_mark()?;
@@ -2008,6 +2019,7 @@ fn dispatch(
             id,
             status,
             reason,
+            priority,
             summary,
             notes,
             no_notes,
@@ -2034,6 +2046,13 @@ fn dispatch(
             }
             if !waits.is_empty() && status != Status::AwaitingOwner {
                 anyhow::bail!("--wait is only accepted with awaiting_owner, not {status}");
+            }
+            if priority.is_some() && !matches!(status, Status::InProgress | Status::Open) {
+                anyhow::bail!(
+                    "--priority is only accepted returning work from review (in_progress or open, \
+                     with --reason), not {status}; to change it otherwise, nomd update {id} \
+                     --priority N"
+                );
             }
             // Whoever closes a piece of work says what was done (#215);
             // the database refuses it without that since v18 (#225). And
@@ -2068,6 +2087,12 @@ fn dispatch(
             } else if status == Status::AwaitingOwner {
                 let choices = with_waits(choices.iter().map(|c| choice_from_line(c)), &waits)?;
                 store.ask_owner(id, reason.as_deref().unwrap_or(""), &choices)?;
+            } else if priority.is_some() {
+                // Only out of review (#659): the store refuses it for an
+                // item that is not there.
+                store.return_review(id, status, reason.as_deref(), priority)?;
+                done = mcp::returned_line(store, id, status)?;
+                done.push_str(&mcp::priority_given_line(store, id)?);
             } else {
                 store.set_status(id, status, reason.as_deref())?;
                 if before.status == Status::Review {
