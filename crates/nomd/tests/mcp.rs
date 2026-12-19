@@ -2720,8 +2720,8 @@ fn a_subagents_work_returned_from_review_goes_to_the_to_do_list() {
 /// another status or with the owner's answer, and for an item not in
 /// review, each leaving the item as it was. start of returned work says
 /// the priority the return left and to reassess it, changed by the review
-/// or not, and the one now when it changed since; of other work,
-/// nothing.
+/// or not, and the one now when it changed since, right after the return
+/// by the reviewer itself included; of other work, nothing.
 #[test]
 fn a_return_from_review_takes_the_priority_over_mcp() {
     let dir = tempfile::tempdir().unwrap();
@@ -2732,6 +2732,7 @@ fn a_return_from_review_takes_the_priority_over_mcp() {
         ("Write the lexer", 2),
         ("Write the docs", 2),
         ("Write the tests", 2),
+        ("Write the bench", 1),
     ] {
         s.create_item(nomd_core::NewItem {
             priority,
@@ -2747,7 +2748,7 @@ fn a_return_from_review_takes_the_priority_over_mcp() {
 
     let mut a = Client::spawn_as(&db, Some("cc-main"));
     a.initialize();
-    for id in [1, 2, 4] {
+    for id in [1, 2, 4, 5] {
         a.ok("start", json!({"id": id}));
         a.ok("set_status", submit(id));
     }
@@ -2824,19 +2825,29 @@ fn a_return_from_review_takes_the_priority_over_mcp() {
         r,
         "#2 returned from review -> open: in the to-do list\npriority P2 kept for what is left"
     );
-    // Kept, then changed after the return, by the conversation that takes
-    // the work up again.
+    // Kept, or given, then changed right after the return by the reviewer
+    // itself, the same session in the same second.
     b.ok("start", json!({"id": 4, "review": true}));
     let r = b.ok(
         "set_status",
         json!({"id": 4, "status": "open", "reason": "no fuzzing", "priority": 2}),
     );
     assert!(r.ends_with("\npriority P2 kept for what is left"), "{r}");
+    b.ok("update_item", json!({"id": 4, "priority": 4}));
+    b.ok("start", json!({"id": 5, "review": true}));
+    let r = b.ok(
+        "set_status",
+        json!({"id": 5, "status": "open", "reason": "no baseline", "priority": 3}),
+    );
+    assert!(
+        r.ends_with("\npriority P1 -> P3, that of what is left"),
+        "{r}"
+    );
+    b.ok("update_item", json!({"id": 5, "priority": 2}));
     b.close();
 
     let mut a = Client::spawn_as(&db, Some("cc-main"));
     a.initialize();
-    a.ok("update_item", json!({"id": 4, "priority": 4}));
     let r = a.ok("start", json!({"id": 1}));
     assert!(
         r.starts_with(&format!(
@@ -2868,6 +2879,15 @@ fn a_return_from_review_takes_the_priority_over_mcp() {
             "#4 -> in_progress, claimed by session-{main}\nreturned from review at P2, its \
              priority before the review, P4 now: reassess it if what is left calls for another \
              (update_item with priority)\n\n"
+        )),
+        "{r}"
+    );
+    let r = a.ok("start", json!({"id": 5}));
+    assert!(
+        r.starts_with(&format!(
+            "#5 -> in_progress, claimed by session-{main}\nreturned from review at P3, P1 before \
+             the review, P2 now: reassess it if what is left calls for another (update_item with \
+             priority)\n\n"
         )),
         "{r}"
     );

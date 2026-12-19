@@ -1012,7 +1012,9 @@ impl Store {
     /// review found missing may be worth less (or more). Given, it is
     /// written in the same write as the return, its change recorded in the
     /// history right after the status; the current one keeps it, and none
-    /// leaves it as it was. Returns the priority the item had and the one
+    /// leaves it as it was. Either way the return records both, the one it
+    /// found and the one it left, for [`Store::returned_priority`]
+    /// (`review_returns`). Returns the priority the item had and the one
     /// the return left it with, as this write found and wrote them, not
     /// read again after it: another write may have changed it since.
     /// Refused for an item not in review: the priority otherwise changes
@@ -1050,55 +1052,58 @@ impl Store {
     /// The priority of item `id` around its last return from review
     /// (#659): the one it had then and the one the return left it with
     /// ([`Store::return_review`]), whatever it is now. `None` for work never
-    /// returned.
+    /// returned. A return undone, or the status a discard puts back
+    /// ([`crate::branch::DISCARD`]), is not a return.
     ///
-    /// Read from the history as the values in force at the return, not
-    /// inferred from what came after it: the one it had is the
-    /// `old_value` of the first change to the priority after the return,
+    /// Both as the return recorded them, in its own write
+    /// (`review_returns`, keyed by its status event): nothing is inferred
+    /// from the events around it, which keep no id of the write that
+    /// recorded them (a change of the priority the same actor made right
+    /// after the return, in the same second, reads in the history as the
+    /// return's own).
+    ///
+    /// A return recorded before that record existed (schema 31) reads as
+    /// having kept the priority it found, the one in force at the return:
+    /// the `old_value` of the first change to the priority after it,
     /// undone or not (a discarded branch's change was in force until the
     /// discard, whose own change puts it back: the `old_value` of neither
     /// is what the priority was at the return), and the current one when
-    /// nothing changed it since. The one given is the change to the
-    /// priority in the return's own write ([`Store::return_review`]), told
-    /// apart from later writes by what its events share
-    /// (`changes_in_write`), wherever it falls among them: right after the
-    /// status, as it is written now, or after the `review_note`, as
-    /// 16418dc wrote it; none when the return kept the priority. A return
-    /// undone, or the status a discard puts back
-    /// ([`crate::branch::DISCARD`]), is not a return.
+    /// nothing changed it since. No released nomd gave a priority with a
+    /// return: the one some builds gave (16418dc to 28f5eb9, in the
+    /// databases they were tested on) is that first change, and reads as
+    /// a change made after the return.
     pub fn returned_priority(&self, id: i64) -> Result<Option<ReturnedPriority>> {
-        let row: Option<(i64, Option<String>)> = self
+        type Row = (Option<u8>, Option<u8>, Option<String>);
+        let row: Option<Row> = self
             .conn
             .query_row(
-                "SELECT r.id,
+                "SELECT x.priority_before, x.priority_given,
                         (SELECT e.old_value FROM events e
                           WHERE e.target_type = 'item' AND e.target_id = r.target_id
                             AND e.field = 'priority' AND e.id > r.id
                           ORDER BY e.id LIMIT 1)
-                   FROM events r
+                   FROM events r LEFT JOIN review_returns x ON x.event = r.id
                   WHERE r.target_type = 'item' AND r.target_id = ?1 AND r.field = 'status'
                     AND r.old_value = 'review' AND r.new_value IN ('open', 'in_progress')
                     AND r.reverted_at IS NULL AND coalesce(r.branch, '') NOT GLOB ?2
                   ORDER BY r.id DESC LIMIT 1",
                 params![id.to_string(), format!("{}*", crate::branch::DISCARD)],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        let Some((status, was)) = row else {
+        let Some((found, given, was)) = row else {
             return Ok(None);
         };
-        let given = changes_in_write(&self.conn, status)?
-            .into_iter()
-            .find(|(field, _)| field == "priority")
-            .and_then(|(_, p)| p);
-        let parse = |v: Option<String>| v.and_then(|p| p.parse::<u8>().ok());
-        let before = match parse(was) {
+        if let (Some(before), Some(given)) = (found, given) {
+            return Ok(Some(ReturnedPriority { before, given }));
+        }
+        let before = match was.and_then(|p| p.parse::<u8>().ok()) {
             Some(p) => p,
             None => get_item(&self.conn, id)?.priority,
         };
         Ok(Some(ReturnedPriority {
             before,
-            given: parse(given).unwrap_or(before),
+            given: before,
         }))
     }
 
@@ -1367,10 +1372,21 @@ impl Store {
                 Ok(())
             };
             field("status", Some(cur.status.as_str()), Some(status.as_str()))?;
-            // The priority a return gives (#659) right after its status,
-            // in the same write: `returned_priority` reads it among the
-            // changes of this write, wherever it falls, and a change made
-            // by a later write is not the return's.
+            // What a return did to the priority (#659), the one it found and
+            // the one it left, recorded by the return itself under its status
+            // event (a return always changes the status, from review): the
+            // history cannot tell its own change of the priority from one the
+            // same actor makes right after it, and `returned_priority` reads
+            // it here.
+            if returning {
+                w.conn.execute(
+                    "INSERT INTO review_returns(event, priority_before, priority_given)
+                     VALUES (?1, ?2, ?3)",
+                    params![w.conn.last_insert_rowid(), cur.priority, priority],
+                )?;
+            }
+            // The priority a return gives right after its status, in the
+            // same write.
             field(
                 "priority",
                 Some(&cur.priority.to_string()),
@@ -4060,48 +4076,6 @@ fn returned_to(conn: &Connection, submitter: &str) -> Result<Option<String>> {
         |r| r.get(0),
     )?;
     Ok(open.then(|| session_holder(sid)))
-}
-
-/// The changes that the write which recorded event `id` recorded after it
-/// to the same target, in order: `(field, new value)`.
-///
-/// The history keeps no id of a write: its events are told by what they
-/// share (#659). They come one after another (the write lock serializes
-/// writes, and no event is ever deleted: nothing comes between two of the
-/// same write), on the same target, by the same actor (session, branch
-/// and agent), within a second of the first (`at` is taken per statement:
-/// a write may turn a second), each field once (a write changes a field
-/// once). An event on another target, by another actor, later, or of a
-/// field already changed (the status again: another write) ends it. A
-/// later write by the same actor on the same target, in that second and
-/// with no event between, that changes none of the fields this one
-/// changed reads as part of it: nothing in the history tells them apart.
-fn changes_in_write(conn: &Connection, id: i64) -> Result<Vec<(String, Option<String>)>> {
-    let first: Option<String> =
-        conn.query_row("SELECT field FROM events WHERE id = ?1", [id], |r| r.get(0))?;
-    let mut seen: Vec<String> = first.into_iter().collect();
-    let mut stmt = conn.prepare(
-        "SELECT e.field, e.new_value,
-                e.target_type = w.target_type AND e.target_id = w.target_id
-                AND e.session_id IS w.session_id AND e.branch IS w.branch
-                AND e.agent IS w.agent
-                AND strftime('%s', e.at) - strftime('%s', w.at) BETWEEN 0 AND 1
-           FROM events w JOIN events e ON e.id > w.id
-          WHERE w.id = ?1
-          ORDER BY e.id",
-    )?;
-    let mut rows = stmt.query([id])?;
-    let mut changes = Vec::new();
-    while let Some(r) = rows.next()? {
-        let field: Option<String> = r.get(0)?;
-        let same = r.get::<_, Option<bool>>(2)? == Some(true);
-        let Some(field) = field.filter(|f| same && !seen.contains(f)) else {
-            break;
-        };
-        seen.push(field.clone());
-        changes.push((field, r.get(1)?));
-    }
-    Ok(changes)
 }
 
 /// `meta.review_kinds`, as stored: `task,bug,debt` or part of it.

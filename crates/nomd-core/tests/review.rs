@@ -450,11 +450,14 @@ fn a_return_from_review_reassesses_the_priority() {
     assert_eq!(i.review_note.as_deref(), Some("still no docs"));
     assert_eq!(changes(&s, a, "priority").len(), 2);
     assert_eq!(s.returned_priority(a).unwrap(), Some(kept));
-    // Changed after the return, by whoever takes the work up again, and
-    // put back: what the return left.
+    // Changed right after the return by the reviewer itself, the same
+    // session in the same second, then by whoever takes the work up again,
+    // and put back: what the return left.
+    set(&mut s, 4);
+    assert_eq!(s.returned_priority(a).unwrap(), Some(kept));
     let four = s.start_session(Some("four")).unwrap();
     s.start_item(Some(a), &session_holder(four)).unwrap();
-    set(&mut s, 4);
+    set(&mut s, 3);
     assert_eq!(s.returned_priority(a).unwrap(), Some(kept));
     set(&mut s, 2);
     assert_eq!(s.returned_priority(a).unwrap(), Some(kept));
@@ -585,148 +588,151 @@ fn a_discarded_branch_does_not_change_the_priority_of_a_return() {
     assert_eq!(s.returned_priority(b).unwrap(), Some(one_from_three));
 }
 
-/// An event of a write, recorded as is: `field: old -> new` on the item
-/// (or on another one), by a session on a branch, with an agent, at a time.
-#[derive(Clone, Copy)]
-struct Recorded<'a> {
-    field: &'a str,
-    old: Option<&'a str>,
-    new: Option<&'a str>,
-    other_item: bool,
-    session: i64,
-    branch: &'a str,
-    agent: Option<&'a str>,
-    at: &'a str,
-}
-
-/// The priority a return gave is read from the return's own write, the
-/// events it recorded together (#659), wherever it falls among them: after
-/// the review_note, as 16418dc wrote it, right after the status, as it is
-/// written now, or after another change of the same write. A change that
-/// follows the write is not the return's: by another session, branch or
-/// agent, after an event on another item, two seconds after the write's
-/// status (one second after is still the write: its time is taken per
-/// event), or after a field the write already changed (the status, or the
-/// claim, again). Nothing in the history tells a later write by the same
-/// actor in that second, with no event between, from the return's own:
-/// 16418dc's order reads as such a write would.
+/// What a return did to the priority is what it recorded, in its own write
+/// (#659), not read from the events after it. Changed right after the
+/// return by the reviewer itself (the same session, in the same second),
+/// it is still what the return left, whether the return kept the
+/// priority or gave another. The events cannot tell: the same ones (the
+/// status, the claim let go, what is missing and P1 -> P3, all by the
+/// reviewer in one second) are 16418dc's return giving P3 and a return
+/// keeping P1 with a change right after it. Without a record (a return
+/// recorded before schema 31) they read as a return that kept P1; with
+/// one, as the record says. The record is never changed nor deleted.
 #[test]
-fn the_priority_a_return_gave_is_read_from_its_own_write() {
+fn what_a_return_did_to_the_priority_is_what_it_recorded() {
     let mut s = store();
-    let two = s.start_session(Some("two")).unwrap();
-    let three = s.start_session(Some("three")).unwrap();
-    let reviewer = session_holder(two);
-    let ev = |field, old, new| Recorded {
-        field,
-        old,
-        new,
-        other_item: false,
-        session: two,
-        branch: "main",
-        agent: None,
-        at: "2026-12-18T22:11:00Z",
+    let new = |title: &str, priority| NewItem {
+        priority,
+        ..NewItem::new(Kind::Task, title)
     };
-    let status = ev("status", Some("review"), Some("open"));
-    let claim = ev("claimed_by", Some(reviewer.as_str()), None);
-    let note = ev("review_note", None, Some("no test for empty input"));
-    let given = ev("priority", Some("1"), Some("3"));
-    // Only the history is read: the item, P1, is not put through it.
-    let returned = |s: &mut Store, write: &[Recorded<'_>]| {
-        let a = s
-            .create_item(NewItem {
-                priority: 1,
-                ..NewItem::new(Kind::Task, "Lexer")
-            })
+    let a = s.create_item(new("Lexer", 2)).unwrap();
+    let b = s.create_item(new("Parser", 1)).unwrap();
+    let one = s.start_session(Some("one")).unwrap();
+    for id in [a, b] {
+        s.start_item(Some(id), &session_holder(one)).unwrap();
+        s.submit_review(id, Some("written"), Some(&nothing()))
             .unwrap();
-        let b = task(s, "Parser");
-        for e in write {
-            let target = if e.other_item { b } else { a };
-            s.connection()
-                .execute(
-                    "INSERT INTO events(target_type, target_id, action, field, old_value,
-                                        new_value, session_id, branch, agent, at)
-                     VALUES ('item', ?1, 'update', ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                    rusqlite::params![
-                        target.to_string(),
-                        e.field,
-                        e.old,
-                        e.new,
-                        e.session,
-                        e.branch,
-                        e.agent,
-                        e.at
-                    ],
-                )
-                .unwrap();
-        }
-        s.returned_priority(a).unwrap()
+    }
+    s.end_session(None).unwrap();
+    let two = s.start_session(Some("two")).unwrap();
+    let reviewer = session_holder(two);
+    let set = |s: &mut Store, id, p| {
+        s.update_item(
+            id,
+            ItemPatch {
+                priority: Some(p),
+                ..ItemPatch::default()
+            },
+        )
+        .unwrap();
     };
-    let three_from_one = Some(ReturnedPriority {
-        before: 1,
-        given: 3,
-    });
+    s.start_review(Some(a), &reviewer).unwrap();
+    s.return_review(a, Status::Open, Some("no docs"), Some(2))
+        .unwrap();
+    set(&mut s, a, 4);
+    s.start_review(Some(b), &reviewer).unwrap();
+    s.return_review(b, Status::Open, Some("no test for empty input"), Some(3))
+        .unwrap();
+    set(&mut s, b, 2);
+    assert_eq!(
+        changes(&s, a, "priority"),
+        [("2 -> 4".to_owned(), Some(two), None)]
+    );
+    assert_eq!(
+        changes(&s, b, "priority"),
+        [
+            ("1 -> 3".to_owned(), Some(two), None),
+            ("3 -> 2".to_owned(), Some(two), None)
+        ]
+    );
+    assert_eq!(
+        s.returned_priority(a).unwrap(),
+        Some(ReturnedPriority {
+            before: 2,
+            given: 2,
+        })
+    );
+    assert_eq!(
+        s.returned_priority(b).unwrap(),
+        Some(ReturnedPriority {
+            before: 1,
+            given: 3,
+        })
+    );
+    // Each return's record, under its status event.
+    let records: Vec<(String, String, u8, u8)> = s
+        .connection()
+        .prepare(
+            "SELECT e.target_id, e.field || ': ' || e.old_value || ' -> ' || e.new_value,
+                    x.priority_before, x.priority_given
+               FROM review_returns x JOIN events e ON e.id = x.event
+              ORDER BY x.event",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let returned = "status: review -> open".to_owned();
+    assert_eq!(
+        records,
+        [
+            (a.to_string(), returned.clone(), 2, 2),
+            (b.to_string(), returned, 1, 3)
+        ]
+    );
+    for change in [
+        "DELETE FROM review_returns",
+        "UPDATE review_returns SET priority_given = 0",
+    ] {
+        let e = s.connection().execute(change, []).unwrap_err();
+        assert!(e.to_string().contains("append-only"), "{e}");
+    }
+
+    // The same events, recorded as they are, with no record or with one;
+    // the item at P3, as they leave it.
+    let recorded = |s: &mut Store, record: Option<(u8, u8)>| {
+        let id = s.create_item(new("Docs", 3)).unwrap();
+        let conn = s.connection();
+        let mut status = None;
+        for (field, old, new) in [
+            ("status", Some("review"), Some("open")),
+            ("claimed_by", Some(reviewer.as_str()), None),
+            ("review_note", None, Some("no test for empty input")),
+            ("priority", Some("1"), Some("3")),
+        ] {
+            conn.execute(
+                "INSERT INTO events(target_type, target_id, action, field, old_value, new_value,
+                                    session_id, branch, at)
+                 VALUES ('item', ?1, 'update', ?2, ?3, ?4, ?5, 'main', '2026-12-18T22:11:00Z')",
+                rusqlite::params![id.to_string(), field, old, new, two],
+            )
+            .unwrap();
+            status = status.or(Some(conn.last_insert_rowid()));
+        }
+        if let Some((before, given)) = record {
+            conn.execute(
+                "INSERT INTO review_returns(event, priority_before, priority_given)
+                 VALUES (?1, ?2, ?3)",
+                rusqlite::params![status, before, given],
+            )
+            .unwrap();
+        }
+        s.returned_priority(id).unwrap()
+    };
     let kept = Some(ReturnedPriority {
         before: 1,
         given: 1,
     });
-
-    // 16418dc's order, the order now, and a change of the write between.
+    assert_eq!(recorded(&mut s, None), kept);
+    assert_eq!(recorded(&mut s, Some((1, 1))), kept);
     assert_eq!(
-        returned(&mut s, &[status, claim, note, given]),
-        three_from_one
+        recorded(&mut s, Some((1, 3))),
+        Some(ReturnedPriority {
+            before: 1,
+            given: 3,
+        })
     );
-    assert_eq!(
-        returned(&mut s, &[status, given, claim, note]),
-        three_from_one
-    );
-    assert_eq!(
-        returned(&mut s, &[status, claim, given, note]),
-        three_from_one
-    );
-    let next_second = Recorded {
-        at: "2026-12-18T22:11:01Z",
-        ..given
-    };
-    assert_eq!(
-        returned(&mut s, &[status, claim, note, next_second]),
-        three_from_one
-    );
-
-    // Kept, then changed by another write.
-    assert_eq!(returned(&mut s, &[status, claim, note]), kept);
-    let later = [
-        Recorded {
-            session: three,
-            ..given
-        },
-        Recorded {
-            branch: "feat",
-            ..given
-        },
-        Recorded {
-            agent: Some("worker"),
-            ..given
-        },
-        Recorded {
-            at: "2026-12-18T22:11:02Z",
-            ..given
-        },
-    ];
-    for after in later {
-        assert_eq!(returned(&mut s, &[status, claim, note, after]), kept);
-    }
-    let other_item = Recorded {
-        other_item: true,
-        ..ev("title", Some("Parser"), Some("Parse"))
-    };
-    let started = ev("status", Some("open"), Some("in_progress"));
-    let claimed = ev("claimed_by", None, Some(reviewer.as_str()));
-    for between in [other_item, started, claimed] {
-        assert_eq!(
-            returned(&mut s, &[status, claim, note, between, given]),
-            kept
-        );
-    }
 }
 
 /// Returned work that waits on other items (#625, from review): open
