@@ -5,7 +5,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use nomd_core::{Actor, OpenedBy, Status, Store, db};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 /// A database left at `version` by an older binary, in WAL mode like the
 /// ones nomd writes, with one item.
@@ -133,7 +133,11 @@ fn a_migration_failing_midway_keeps_the_copy_it_started_from() {
 }
 
 /// A new database (version 0) has nothing to copy; a database opened by
-/// two connections at once is created once.
+/// two connections at once is created once. Under load, a connection
+/// whose thread first read the version after the other had committed a
+/// step took it for an old database at that version and copied it, 2
+/// times in 1569 runs (#476): the creation's mark tells it now
+/// (`a_creation_stopped_midway_has_nothing_to_copy`).
 #[test]
 fn two_connections_creating_a_database_migrate_it_once() {
     let tmp = tempfile::tempdir().unwrap();
@@ -160,7 +164,69 @@ fn two_connections_creating_a_database_migrate_it_once() {
     let opened: Vec<_> = opens.into_iter().map(|o| o.join().unwrap()).collect();
     assert!(opened.iter().all(|(r, _)| r.is_ok()), "{}", said(&opened));
     assert_eq!(version(&path), db::schema_version());
-    assert!(pre_migration_backups(&path).is_empty());
+    let pre = pre_migration_backups(&path);
+    assert!(pre.is_empty(), "{pre:?}; {}", said(&opened));
+    assert_eq!(creating(&path), None, "the creation is done");
+}
+
+/// The mark of a creation under way or stopped: the version it reached.
+fn creating(path: &Path) -> Option<String> {
+    Connection::open(path)
+        .unwrap()
+        .query_row("SELECT value FROM meta WHERE key = 'creating'", [], |r| {
+            r.get(0)
+        })
+        .optional()
+        .unwrap()
+}
+
+/// #476: a creation stopped midway is how another connection's creation
+/// under way looks to one that first reads the database then: at that
+/// version, with no copy before it. The open that goes on has nothing to
+/// copy either, though from the version alone it is an old database at
+/// that version: the creation's mark, the version it reached, tells it.
+/// One whose mark is behind the version (an older binary, which does not
+/// know it, migrated the database on) is an old database again, and gets
+/// its copy.
+#[test]
+fn a_creation_stopped_midway_has_nothing_to_copy() {
+    let tmp = tempfile::tempdir().unwrap();
+    for (name, moved_on) in [("stopped", false), ("moved on", true)] {
+        let path = tmp.path().join(name).join("state.db");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // 0032 creates `rounds`: with the table already there the creation
+        // stops at 31, after the steps before it committed.
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TABLE rounds (id INTEGER)")
+            .unwrap();
+        let err = db::open(&path).unwrap_err().to_string();
+        assert!(
+            err.contains("from schema version 31 to 32"),
+            "{name}: {err}"
+        );
+        assert_eq!(version(&path), 31);
+        assert_eq!(creating(&path).as_deref(), Some("31"), "{name}");
+        assert!(pre_migration_backups(&path).is_empty(), "{name}");
+
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("DROP TABLE rounds").unwrap();
+        if moved_on {
+            conn.execute("UPDATE meta SET value = '30' WHERE key = 'creating'", [])
+                .unwrap();
+        }
+        drop(conn);
+        drop(db::open(&path).unwrap());
+        assert_eq!(version(&path), db::schema_version(), "{name}");
+        assert_eq!(creating(&path), None, "{name}: the creation is done");
+        let pre = pre_migration_backups(&path);
+        if moved_on {
+            assert_eq!(pre.len(), 1, "{name}: {pre:?}");
+            assert_eq!(version(&pre[0]), 31);
+        } else {
+            assert!(pre.is_empty(), "{name}: {pre:?}");
+        }
+    }
 }
 
 /// What each open did and how long it took, for a failure's message.

@@ -469,11 +469,13 @@ pub fn check_version(conn: &Connection) -> Result<()> {
 /// too, however the version moves: each wait is cut there.
 ///
 /// The first step a connection applies backs the database up first
-/// (`pre_migration_backup`), under the same lock; not one that was new
-/// (version 0) when the connection first read it, which has nothing to
-/// keep even if another connection migrated it part of the way since. In each step, what the
-/// released SQL of that migration does not handle comes before it, in the
-/// same transaction (`before_migration`).
+/// (`pre_migration_backup`), under the same lock; not one being created,
+/// which has nothing to keep: new (version 0) when the connection first
+/// read it, even if another connection migrated it part of the way
+/// since, or one whose creation another connection is in the middle of,
+/// or left there (`CREATING` in `meta`, the version it reached). In each
+/// step, what the released SQL of that migration does not handle comes
+/// before it, in the same transaction (`before_migration`).
 ///
 /// A step that rebuilds a table (`REBUILDS`) runs with foreign keys off,
 /// set before its transaction, and `foreign_key_check` must find nothing
@@ -498,10 +500,12 @@ fn migrate_steps(conn: &mut Connection, patience: Patience) -> Result<()> {
     let supported = schema_version();
     wait_until(conn, patience.deadline())?;
     let mut found = user_version(conn)?;
-    // A database still at 0 when this connection looked holds nothing to
-    // back up, also when another connection has migrated it part of the
-    // way by the time this one gets the lock (#476).
-    let mut backed_up = found == 0;
+    // A database still at 0 when this connection looked is being created:
+    // it holds nothing to back up, also when another connection has
+    // migrated it part of the way by the time this one gets the lock
+    // (#476).
+    let mut creating = found == 0;
+    let mut backed_up = creating;
     while found < supported {
         let rebuild = REBUILDS.contains(&found);
         conn.pragma_update(None, "foreign_keys", !rebuild)?;
@@ -550,7 +554,21 @@ fn migrate_steps(conn: &mut Connection, patience: Patience) -> Result<()> {
             )));
         };
         if !backed_up {
-            pre_migration_backup(&tx, found, patience)?;
+            // Nor one that this connection first saw in the middle of a
+            // creation: another connection's, under way or stopped there
+            // (#476). By the version alone it is an old database at that
+            // version, and it got a copy ([`CREATING`]).
+            match created_up_to(&tx)? {
+                Some(reached) if reached == found => creating = true,
+                left => {
+                    if left.is_some() {
+                        // Behind the version: an older binary moved the
+                        // creation on, and it is an old database now.
+                        forget_creation(&tx)?;
+                    }
+                    pre_migration_backup(&tx, found, patience)?;
+                }
+            }
             backed_up = true;
         }
         let broken = if rebuild {
@@ -576,12 +594,68 @@ fn migrate_steps(conn: &mut Connection, patience: Patience) -> Result<()> {
                 ))
             })?;
         found += 1;
+        if creating {
+            creation_reached(&tx, found, supported)?;
+        }
         tx.pragma_update(None, "user_version", found)?;
         tx.commit()?;
     }
     if found > supported {
         return Err(Error::SchemaTooNew { found, supported });
     }
+    Ok(())
+}
+
+/// The key of `meta` that says a creation is under way, or stopped (#476):
+/// its value is the version the creation reached, written in the
+/// transaction of each of its steps, and the last step takes it away.
+/// A connection that first reads the database midway through a creation
+/// cannot tell it from an old database at that version by the version
+/// alone; the mark equal to the version tells it, and it backs nothing
+/// up. Under load one did, 2 times in 1569 runs of
+/// `two_connections_creating_a_database_migrate_it_once`: its thread
+/// first read the version after the other had committed a step.
+///
+/// Older binaries do not know it: one that migrates a stopped creation
+/// further leaves it behind the version, and the database is taken for an
+/// old one again (copied, and the mark taken away). Left out: an older
+/// binary whose own version is the one a creation stopped at, used on that
+/// database, as it never migrates it: its writes get no copy.
+const CREATING: &str = "creating";
+
+/// The version a creation reached ([`CREATING`]): `None` when none is
+/// under way or stopped, or in a database without `meta`.
+fn created_up_to(conn: &Connection) -> Result<Option<i64>> {
+    use rusqlite::OptionalExtension;
+    if !has_table(conn, "meta")? {
+        return Ok(None);
+    }
+    let reached: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key = ?1", [CREATING], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    Ok(reached.and_then(|v| v.parse().ok()))
+}
+
+/// Records that a creation reached `version` ([`CREATING`]), in the
+/// transaction of its step; at `supported` it is done, and the mark goes.
+fn creation_reached(conn: &Connection, version: i64, supported: i64) -> Result<()> {
+    if version >= supported {
+        return forget_creation(conn);
+    }
+    conn.execute(
+        "INSERT INTO meta(key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        rusqlite::params![CREATING, version.to_string()],
+    )?;
+    Ok(())
+}
+
+/// Takes the mark of a creation ([`CREATING`]) away: it is done, or the
+/// database is an old one now.
+fn forget_creation(conn: &Connection) -> Result<()> {
+    conn.execute("DELETE FROM meta WHERE key = ?1", [CREATING])?;
     Ok(())
 }
 
@@ -670,7 +744,8 @@ DROP TABLE knowledge_held;
 /// so the copy is the state the migration starts from, taken once even
 /// when two processes migrate together.
 ///
-/// Nothing to copy in memory or in a new database (version 0). Skipped
+/// Nothing to copy in memory or in a new database (version 0), nor in one
+/// being created (not called then: `migrate_steps`, [`CREATING`]). Skipped
 /// too when the newest `pre-v<N>` copy holds an older schema than the
 /// database: a migration from that version stopped midway (a step failed,
 /// and every open tries again), and that copy is the one the older binary
