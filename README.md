@@ -454,9 +454,13 @@ in its parent's session, under its own id. In Codex's sandbox
 (`workspace-write`, the default) the agent's commands cannot write in
 `.git/`, where nomd's database is by default, nor outside the workspace:
 there the agent's `nomd` commands only read, leaving out what a read
-records on the side (the session's log, the pull `show` counts), and a
-write fails saying to use nomd's MCP tools, which Codex runs outside the
-sandbox and which write. Opening the database's folder to the sandbox
+records on the side (the session's log, the pull `show` counts, the
+handoffs `nomd handoff` read), and a write fails saying to use nomd's MCP
+tools, which Codex runs outside the sandbox and which write. nomd takes
+its command for Codex's agent's when the session comes from
+`CODEX_SESSION_ID`: one left in a terminal under another session's
+variable (`CLAUDE_CODE_SESSION_ID`, `NOMD_SESSION_ID`) changes nothing
+there. Opening the database's folder to the sandbox
 (`writable_roots = ["<repo>/.git/nomd"]` under `[sandbox_workspace_write]`)
 does not work on Windows: Codex (0.178.0, elevated sandbox or not) then
 refuses to run any of the agent's commands, a writable folder inside a

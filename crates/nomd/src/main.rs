@@ -2398,8 +2398,14 @@ fn dispatch(
                 }
                 out!("{}", render::handoff(s));
             }
-            // Inside a session: recording its own takes these over.
-            store.record_handoffs_read(&pending, "nomd handoff", mark)?;
+            // Inside a session: recording its own takes these over. Not in
+            // Codex's sandbox, where the database is read-only (#663, review
+            // of b8ff3e4): what was shown stays shown, as `show`'s.
+            if let Err(e) = store.record_handoffs_read(&pending, "nomd handoff", mark)
+                && !codex::sandboxed(&e)
+            {
+                return Err(e.into());
+            }
             let open = store.open_sessions()?;
             if !open.is_empty() {
                 outln!("\nother open sessions (no handoff yet):");

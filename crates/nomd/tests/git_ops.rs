@@ -3291,11 +3291,20 @@ impl Drop for ReadOnly {
 /// nothing of them, and a note that fails for another reason than the
 /// sandbox's is said. In Claude Code's shell all of it is said, as before.
 /// The sessions are opened by hooks, outside the sandbox, as Codex's are.
+/// Review of b8ff3e4: `nomd handoff` with handoffs pending reads them
+/// there too, without recording the read; and the shell is Codex's only
+/// when the session is: a `CODEX_SESSION_ID` left where Claude Code's
+/// agent runs nomd, or under another `NOMD_SESSION_ID`, says all of it as
+/// Claude Code's shell does, and a `NOMD_SESSION_ID` with Codex's own
+/// session is Codex's.
 #[test]
 fn the_agents_nomd_in_codexs_sandbox_reads_and_says_where_to_write() {
     let tmp = repo();
     let d = tmp.path();
     ok(d, &["add", "A"]);
+    // A handoff of a session of its own, pending: `nomd handoff` reads it,
+    // and records the read inside a session.
+    ok(d, &["handoff", "--summary", "S0 done", "--next", "N0 next"]);
     hook(d, "session-start", "019b-cx");
     hook(d, "session-start", "cc-1");
     let states = tempfile::tempdir().unwrap();
@@ -3314,19 +3323,24 @@ fn the_agents_nomd_in_codexs_sandbox_reads_and_says_where_to_write() {
     ) else {
         return;
     };
-    let agent = |shell: &str, args: &[&str], state: &Path| {
-        let (var, session) = match shell {
-            "codex" => ("CODEX_SESSION_ID", "019b-cx"),
-            _ => ("CLAUDE_CODE_SESSION_ID", "cc-1"),
-        };
-        let out = nomd_cmd()
-            .env_remove("CLAUDE_CODE_SESSION_ID")
-            .env_remove("CODEX_SESSION_ID")
+    // The agent's shell, with the session variables `vars` and no other.
+    let agent = |vars: &[(&str, &str)], args: &[&str], state: &Path| {
+        let mut cmd = nomd_cmd();
+        for name in [
+            "NOMD_SESSION_ID",
+            "CLAUDE_CODE_SESSION_ID",
+            "KIMI_CODE_SESSION_ID",
+            "OPENCODE_SESSION_ID",
+            "CODEX_SESSION_ID",
+        ] {
+            cmd.env_remove(name);
+        }
+        let out = cmd
             .env("NOMD_KIND_JUDGE", "off")
             .env_remove("NOMD_DB")
             .env("NOMD_RELEVANCE", "off")
             .env("NOMD_STATE_DIR", state)
-            .env(var, session)
+            .envs(vars.iter().copied())
             .args(args)
             .current_dir(d)
             .output()
@@ -3338,47 +3352,74 @@ fn the_agents_nomd_in_codexs_sandbox_reads_and_says_where_to_write() {
             stderr,
         )
     };
+    let codex: &[(&str, &str)] = &[("CODEX_SESSION_ID", "019b-cx")];
+    let claude: &[(&str, &str)] = &[("CLAUDE_CODE_SESSION_ID", "cc-1")];
     let refused = "attempt to write a readonly database";
     let mcp = "nomd's MCP tools";
+    let logged = "recording the command in the session's log";
+    let pending = |out: &str| out.contains("S0 done") && out.contains("N0 next");
 
-    let (read, out, err) = agent("codex", &["ls"], &state);
+    let (read, out, err) = agent(codex, &["ls"], &state);
     assert!(read && out.contains("A") && err.is_empty(), "{out}{err}");
-    let (read, out, err) = agent("codex", &["show", "1"], &state);
+    let (read, out, err) = agent(codex, &["show", "1"], &state);
     assert!(
         read && out.starts_with("#1 A\n") && err.is_empty(),
         "{out}{err}"
     );
-    let (wrote, _, err) = agent("codex", &["add", "B"], &state);
+    let (read, out, err) = agent(codex, &["handoff"], &state);
+    assert!(read && pending(&out) && err.is_empty(), "{out}{err}");
+    let (wrote, _, err) = agent(codex, &["add", "B"], &state);
     assert!(
         !wrote && err.contains(refused) && err.contains(mcp),
         "{err}"
     );
-    let (read, _, err) = agent("codex", &["show", "9"], &state);
+    let (read, _, err) = agent(codex, &["show", "9"], &state);
     assert!(
         !read && err.contains("9 not found") && !err.contains(mcp),
         "{err}"
     );
-    let (read, _, err) = agent("codex", &["ls"], &odd);
+    let (read, _, err) = agent(codex, &["ls"], &odd);
     assert!(read && err.contains("could not note"), "{err}");
 
-    let (read, _, err) = agent("claude", &["ls"], &state);
-    assert!(read, "{err}");
+    // Claude Code's shell, alone, with a CODEX_SESSION_ID left in it, and
+    // under an adapter's NOMD_SESSION_ID of another session: the same.
+    let both: &[(&str, &str)] = &[claude[0], codex[0]];
+    let nomds: &[(&str, &str)] = &[("NOMD_SESSION_ID", "cc-1"), codex[0]];
+    for shell in [claude, both, nomds] {
+        let (read, _, err) = agent(shell, &["ls"], &state);
+        assert!(read, "{shell:?}: {err}");
+        assert!(err.contains(logged), "{shell:?}: {err}");
+        assert!(
+            err.contains("could not note") && !err.contains(mcp),
+            "{shell:?}: {err}"
+        );
+        let (read, out, err) = agent(shell, &["show", "1"], &state);
+        assert!(
+            !read && out.starts_with("#1 A\n") && err.contains(refused),
+            "{shell:?}: {err}"
+        );
+        let (read, out, err) = agent(shell, &["handoff"], &state);
+        assert!(
+            !read && pending(&out) && err.contains(refused),
+            "{shell:?}: {out}{err}"
+        );
+        let (wrote, _, err) = agent(shell, &["add", "B"], &state);
+        assert!(
+            !wrote && err.contains(refused) && !err.contains(mcp),
+            "{shell:?}: {err}"
+        );
+    }
+
+    // NOMD_SESSION_ID with Codex's own session: Codex's shell.
+    let same: &[(&str, &str)] = &[("NOMD_SESSION_ID", "019b-cx"), codex[0]];
+    let (read, out, err) = agent(same, &["show", "1"], &state);
     assert!(
-        err.contains("recording the command in the session's log"),
-        "{err}"
+        read && out.starts_with("#1 A\n") && err.is_empty(),
+        "{out}{err}"
     );
+    let (wrote, _, err) = agent(same, &["add", "B"], &state);
     assert!(
-        err.contains("could not note") && !err.contains(mcp),
-        "{err}"
-    );
-    let (read, out, err) = agent("claude", &["show", "1"], &state);
-    assert!(
-        !read && out.starts_with("#1 A\n") && err.contains(refused),
-        "{err}"
-    );
-    let (wrote, _, err) = agent("claude", &["add", "B"], &state);
-    assert!(
-        !wrote && err.contains(refused) && !err.contains(mcp),
+        !wrote && err.contains(refused) && err.contains(mcp),
         "{err}"
     );
 }

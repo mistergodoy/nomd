@@ -398,7 +398,9 @@ pub const CODEX_SESSION_END_WAIT: Duration = Duration::from_secs(2);
 /// shell, the root's and a subagent's. Codex gives it to the commands the
 /// agent runs, not to the MCP server, which takes the session from each
 /// call's `_meta`. A Codex started from a Claude Code session's shell
-/// passes that one's `CLAUDE_CODE_SESSION_ID` on too, which comes first.
+/// passes that one's `CLAUDE_CODE_SESSION_ID` on too, which comes first:
+/// its agent's nomd then works in that session, and is not taken for
+/// Codex's agent's (`codex::in_shell`, #663).
 pub const SESSION_ENV: [&str; 5] = [
     "NOMD_SESSION_ID",
     "CLAUDE_CODE_SESSION_ID",
@@ -414,7 +416,7 @@ pub fn session_from_env() -> Option<String> {
 
 /// The value of the first of [`SESSION_ENV`] that `var` gives with text,
 /// trimmed. One set but blank is passed over.
-fn session_in(var: impl Fn(&str) -> Option<String>) -> Option<String> {
+pub(crate) fn session_in(var: impl Fn(&str) -> Option<String>) -> Option<String> {
     SESSION_ENV.iter().find_map(|name| {
         var(name)
             .map(|v| v.trim().to_owned())

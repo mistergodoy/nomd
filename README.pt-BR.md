@@ -402,8 +402,12 @@ um id próprio. No sandbox do Codex (`workspace-write`, o padrão) os comandos
 do agente não escrevem em `.git/`, onde fica o banco do nomd por padrão, nem
 fora do workspace: lá os comandos `nomd` do agente só leem, deixando de
 fora o que uma leitura grava de lado (o log da sessão, a leitura que o
-`show` conta), e uma escrita falha dizendo para usar as ferramentas MCP do
-nomd, que o Codex roda fora do sandbox e que escrevem. Abrir a pasta do
+`show` conta, os handoffs que o `nomd handoff` lê), e uma escrita falha
+dizendo para usar as ferramentas MCP do nomd, que o Codex roda fora do
+sandbox e que escrevem. O nomd toma o comando pelo do agente do Codex
+quando a sessão vem do `CODEX_SESSION_ID`: um que ficou num terminal sob a
+variável de outra sessão (`CLAUDE_CODE_SESSION_ID`, `NOMD_SESSION_ID`) não
+muda nada ali. Abrir a pasta do
 banco para o sandbox (`writable_roots = ["<repo>/.git/nomd"]` em
 `[sandbox_workspace_write]`) não funciona no Windows: o Codex (0.178.0, com
 o sandbox elevado ou não) passa a recusar todos os comandos do agente, por

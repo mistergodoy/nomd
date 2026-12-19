@@ -75,8 +75,11 @@
 //! agent's shell ([`in_shell`]) a write the database refuses as read-only
 //! says to write with nomd's MCP tools ([`read_only_note`]), and what a
 //! read writes on the side (the session's log, the pull `show` counts, the
-//! note of the session's database) is left out without a word
-//! ([`sandboxed`]).
+//! handoffs `nomd handoff` read, the note of the session's database) is
+//! left out without a word ([`sandboxed`]). That shell is told by the
+//! session the command works in, not by `CODEX_SESSION_ID` alone: one left
+//! in a terminal where another harness's agent runs nomd is not Codex's
+//! sandbox.
 
 use std::path::{Path, PathBuf};
 
@@ -163,10 +166,25 @@ pub const TRUST: &str = "Codex reads a project's .codex/ only once you trust the
 pub const SESSION_ENV: &str = "CODEX_SESSION_ID";
 
 /// Whether this process runs in the shell of Codex's agent, in Codex's
-/// sandbox when the session has one: [`SESSION_ENV`] set with text,
-/// whichever variable of another harness comes before it.
+/// sandbox when the session has one ([`shell_in`] of the environment).
 pub fn in_shell() -> bool {
-    std::env::var(SESSION_ENV).is_ok_and(|v| !v.trim().is_empty())
+    shell_in(|name| std::env::var(name).ok())
+}
+
+/// Whether the environment `var` gives is the shell of Codex's agent: the
+/// session the command works in (`harness::session_in`, the first of
+/// `harness::SESSION_ENV` with text) is the one [`SESSION_ENV`] names.
+/// Another harness's variable before it, with another session, wins
+/// (review of b8ff3e4): a `CODEX_SESSION_ID` left in a terminal where
+/// Claude Code's agent runs nomd (`CLAUDE_CODE_SESSION_ID`), or under an
+/// adapter's `NOMD_SESSION_ID`, is not Codex's sandbox, and what nomd
+/// fails to write there is said as anywhere else. `NOMD_SESSION_ID` set to
+/// Codex's own session names it: Codex's.
+fn shell_in(var: impl Fn(&str) -> Option<String>) -> bool {
+    let codexs = var(SESSION_ENV)
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    codexs.is_some() && crate::harness::session_in(&var) == codexs
 }
 
 /// What nomd adds, in the shell of Codex's agent, to the error of a write
@@ -1499,5 +1517,53 @@ mod tests {
         assert!(!read_only(&anyhow::anyhow!(
             "database error: attempt to write a readonly database"
         )));
+    }
+
+    /// #663, review of b8ff3e4: the shell of Codex's agent is the one whose
+    /// session comes from `CODEX_SESSION_ID`, in `harness::SESSION_ENV`'s
+    /// order: another harness's variable before it, with text and another
+    /// session, makes it that harness's, Claude Code's and an adapter's
+    /// (`NOMD_SESSION_ID`) above all; `NOMD_SESSION_ID` with Codex's own
+    /// session, or one blank, leaves it Codex's.
+    #[test]
+    fn the_shell_is_codexs_only_when_the_session_is() {
+        let shell = |pairs: &[(&str, &str)]| {
+            let pairs: Vec<(String, String)> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            shell_in(move |name| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| k == name)
+                    .map(|(_, v)| v.clone())
+            })
+        };
+        let codex = (SESSION_ENV, "019b-cx");
+        assert!(shell(&[codex]));
+        assert!(!shell(&[]));
+        assert!(!shell(&[(SESSION_ENV, " \t")]));
+        assert!(!shell(&[("CLAUDE_CODE_SESSION_ID", "cc-1")]));
+        assert!(!shell(&[("CODEX_THREAD_ID", "t")]));
+        for other in [
+            "NOMD_SESSION_ID",
+            "CLAUDE_CODE_SESSION_ID",
+            "KIMI_CODE_SESSION_ID",
+            "OPENCODE_SESSION_ID",
+        ] {
+            assert!(!shell(&[(other, "cc-1"), codex]), "{other}");
+            assert!(shell(&[(other, " "), codex]), "{other} blank");
+        }
+        // Codex's own session under nomd's variable, trimmed as it is read.
+        assert!(shell(&[("NOMD_SESSION_ID", " 019b-cx\n"), codex]));
+        assert!(shell(&[
+            ("NOMD_SESSION_ID", "019b-cx"),
+            (SESSION_ENV, " 019b-cx ")
+        ]));
+        assert!(!shell(&[
+            ("NOMD_SESSION_ID", "019b-cx"),
+            ("CLAUDE_CODE_SESSION_ID", "cc-1"),
+            (SESSION_ENV, "other")
+        ]));
     }
 }
