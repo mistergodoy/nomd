@@ -1976,7 +1976,13 @@ impl Store {
     /// An alternative that defers the item ([`Choice::wait`], #595) does
     /// not send it back to work, `start` or not: it is left blocked, the
     /// alternative picked as its reason, and no one holds it, so it stays
-    /// out of the to-do list until the owner asks for it.
+    /// out of the to-do list until the owner releases it.
+    ///
+    /// That item waits for the owner's go-ahead (#664,
+    /// [`Item::waits_for_owner_release`]): [`OwnerAnswer::Release`] sends
+    /// it back to work as an answer does, the release and what the owner
+    /// adds in its body. It is the only answer such an item takes, and no
+    /// other item takes it.
     pub fn answer_owner(
         &mut self,
         id: i64,
@@ -1985,73 +1991,57 @@ impl Store {
         start: bool,
     ) -> Result<Answered> {
         let cur = get_item(&self.conn, id)?;
-        if cur.status != Status::AwaitingOwner {
+        let releasing = matches!(answer, OwnerAnswer::Release(_));
+        if releasing && cur.status == Status::AwaitingOwner {
+            return Err(Error::invalid(format!(
+                "item {id} waits on the owner's answer to a question, not for a go-ahead: pick an \
+                 alternative, or say what the owner wants instead"
+            )));
+        }
+        if releasing && !cur.waits_for_owner_release() {
+            return Err(Error::invalid(format!(
+                "item {id} is {}: only an item the owner told to wait (blocked by an \
+                 alternative that keeps it waiting) is released",
+                cur.status
+            )));
+        }
+        if !releasing && cur.waits_for_owner_release() {
+            return Err(Error::invalid(format!(
+                "item {id} waits because the owner told it to: it has no alternatives left; the \
+                 owner's go-ahead releases it (nomd answer {id} --release, Release on nomd web, \
+                 or set_status open with answer alone)"
+            )));
+        }
+        if !releasing && cur.status != Status::AwaitingOwner {
             return Err(Error::invalid(format!(
                 "item {id} is {}: it is not waiting on the owner",
                 cur.status
             )));
         }
         let question = cur.blocked_reason.clone().unwrap_or_default();
-        let options = |cs: &[Choice]| -> String {
-            cs.iter()
-                .enumerate()
-                .map(|(i, c)| choice_line(i, c))
-                .collect::<Vec<_>>()
-                .join("; ")
-        };
         let today: String = self
             .conn
             .query_row("SELECT strftime('%Y-%m-%d','now')", [], |r| r.get(0))?;
         // The wait an alternative that defers the item leaves (#595): what
         // was picked, and what the owner added when it fits on the line.
         let mut wait = None;
-        let said = match answer {
-            OwnerAnswer::Choice(i, comment) => {
-                let Some(c) = cur.choices.get(*i) else {
-                    return Err(Error::invalid(format!(
-                        "#{id} has no alternative {}: it offers {}",
-                        Choice::letter((*i).min(25)),
-                        options(&cur.choices)
-                    )));
-                };
-                let comment = clean_opt(comment.as_deref());
-                secrets::refuse_opt("the answer", comment)?;
-                if c.wait {
-                    let picked = Choice {
-                        wait: false,
-                        ..c.clone()
-                    };
-                    let mut why = format!(
-                        "the owner chose to wait ({today}): {}",
-                        choice_said(&picked)
-                    );
-                    if let Some(more) =
-                        comment.filter(|m| !m.contains(crate::render::is_line_break))
-                    {
-                        why.push_str(&format!("; {more}"));
-                    }
-                    wait = Some(why);
+        let section = match answer {
+            // The go-ahead on what waited (#664): what it waited on, which
+            // the release clears, stays in the body with it.
+            OwnerAnswer::Release(more) => {
+                let more = clean_opt(more.as_deref());
+                secrets::refuse_opt("the answer", more)?;
+                let mut s = format!("Released by the owner ({today}, {via}) from: {question}");
+                if let Some(more) = more {
+                    s.push_str(&format!("\n{more}"));
                 }
-                match comment {
-                    Some(more) => format!("{}\n{more}", choice_line(*i, c)),
-                    None => choice_line(*i, c),
-                }
+                s
             }
-            OwnerAnswer::Other(text) => {
-                let Some(text) = clean_opt(Some(text)) else {
-                    return Err(Error::invalid(
-                        "the answer is empty: pick an alternative, or say what the owner wants \
-                         instead",
-                    ));
-                };
-                secrets::refuse("the answer", text)?;
-                format!(
-                    "None of the alternatives offered ({}). Instead: {text}",
-                    options(&cur.choices)
-                )
-            }
+            _ => format!(
+                "Owner's answer ({today}, {via}) to: {question}\n{}",
+                owner_said(&cur, answer, &today, &mut wait)?
+            ),
         };
-        let section = format!("Owner's answer ({today}, {via}) to: {question}\n{said}");
         let body = match cur.body.as_deref().map(str::trim_end) {
             Some(b) if !b.is_empty() => format!("{b}\n\n{section}"),
             _ => section,
@@ -2092,6 +2082,20 @@ impl Store {
             statuses: vec![Status::AwaitingOwner],
             ..ItemFilter::default()
         })
+    }
+
+    /// Items the owner told to wait (#595), each waiting for their
+    /// go-ahead (#664, [`Item::waits_for_owner_release`]), most urgent
+    /// first: for the web page and `nomd answer`, which release them.
+    pub fn owner_waits(&self) -> Result<Vec<Item>> {
+        Ok(self
+            .list_items(&ItemFilter {
+                statuses: vec![Status::Blocked],
+                ..ItemFilter::default()
+            })?
+            .into_iter()
+            .filter(Item::waits_for_owner_release)
+            .collect())
     }
 
     /// The items the actor's session left waiting on the owner since its
@@ -3935,6 +3939,72 @@ fn choice_said(c: &Choice) -> String {
         said.push_str(WAIT_MARK);
     }
     said
+}
+
+/// What the owner said to the question of `cur`, as its body keeps it
+/// ([`Store::answer_owner`]): the alternative picked and what they added,
+/// or what they want instead. One that defers the item leaves in `wait`
+/// the reason it waits with (#595). A release (#664) answers no question.
+fn owner_said(
+    cur: &Item,
+    answer: &OwnerAnswer,
+    today: &str,
+    wait: &mut Option<String>,
+) -> Result<String> {
+    let id = cur.id;
+    let options = |cs: &[Choice]| -> String {
+        cs.iter()
+            .enumerate()
+            .map(|(i, c)| choice_line(i, c))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    Ok(match answer {
+        OwnerAnswer::Choice(i, comment) => {
+            let Some(c) = cur.choices.get(*i) else {
+                return Err(Error::invalid(format!(
+                    "#{id} has no alternative {}: it offers {}",
+                    Choice::letter((*i).min(25)),
+                    options(&cur.choices)
+                )));
+            };
+            let comment = clean_opt(comment.as_deref());
+            secrets::refuse_opt("the answer", comment)?;
+            if c.wait {
+                let picked = Choice {
+                    wait: false,
+                    ..c.clone()
+                };
+                let mut why = format!("{}{today}): {}", Item::OWNER_WAIT, choice_said(&picked));
+                if let Some(more) = comment.filter(|m| !m.contains(crate::render::is_line_break)) {
+                    why.push_str(&format!("; {more}"));
+                }
+                *wait = Some(why);
+            }
+            match comment {
+                Some(more) => format!("{}\n{more}", choice_line(*i, c)),
+                None => choice_line(*i, c),
+            }
+        }
+        OwnerAnswer::Other(text) => {
+            let Some(text) = clean_opt(Some(text)) else {
+                return Err(Error::invalid(
+                    "the answer is empty: pick an alternative, or say what the owner wants \
+                     instead",
+                ));
+            };
+            secrets::refuse("the answer", text)?;
+            format!(
+                "None of the alternatives offered ({}). Instead: {text}",
+                options(&cur.choices)
+            )
+        }
+        OwnerAnswer::Release(_) => {
+            return Err(Error::invalid(format!(
+                "#{id} waits on the owner's answer to a question, not for a go-ahead"
+            )));
+        }
+    })
 }
 
 /// Refuses alternatives for the owner that cannot be shown or picked

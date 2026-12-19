@@ -232,8 +232,9 @@ branch base main` a troca à mão.
   binário. Toda página também existe em português, em `/pt/`, com um link
   para trocar. Ela só lê, menos numa aba: **Esperando você** lista as
   perguntas que os agentes deixaram para você, cada uma um formulário cuja
-  resposta é gravada no banco (só desta máquina e desta página: o `Host`, o
-  `Origin` e um token por processo são conferidos).
+  resposta é gravada no banco, e depois o que você mandou esperar, cada um
+  com um formulário para liberar (só desta máquina e desta página: o
+  `Host`, o `Origin` e um token por processo são conferidos).
 - `nomd attach 12 tela.png`: uma imagem (PNG, JPEG, GIF, WebP) para um item,
   copiada para `files/` ao lado do banco; o corpo a cita como
   `![alt](nome)`. A página a mostra; o contexto do agente leva só o texto.
@@ -700,6 +701,7 @@ Dois status evitam que trabalho termine, ou pare, fora de vista:
   nomd answer                 # o que espera você, com as alternativas
   nomd answer 7 a --text "pequeno"   # escolhe uma (e acrescenta)
   nomd answer 7 --text "nenhuma: um arquivo simples"   # outra coisa: o agente refaz a proposta
+  nomd answer 8 --release --text "as licenças chegaram"   # libera o que você mandou esperar
   ```
 
   O agente mostra a pergunta no chat (AskUserQuestion) e grava a sua
@@ -708,8 +710,10 @@ Dois status evitam que trabalho termine, ou pare, fora de vista:
   pergunta é um formulário. A resposta vai para o corpo do item com a
   pergunta, e o item volta para a lista (ou para a conversa que a grava);
   uma alternativa que só adia (`--wait`, ou `wait` nas choices do
-  `set_status`) o deixa bloqueado, fora da lista até você pedir. Os itens
-  que ele bloqueia começam quando ele termina.
+  `set_status`) o deixa bloqueado, fora da lista até você liberar: na mesma
+  aba, em **Você mandou esperar**, com `nomd answer --release`, ou no chat
+  (`set_status` só com `answer`). Os itens que ele bloqueia começam quando
+  ele termina.
 
 O início da sessão e o `todo` seguem esta ordem: em andamento, esperando
 revisão, esperando você, esperando algo de fora, e a lista a fazer.

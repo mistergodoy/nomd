@@ -5,7 +5,7 @@
 //! | Page | Stands for | Content |
 //! |---|---|---|
 //! | `/` (Start) | what was read at start | the usage guide built into the binary, brief, `always` rules, pending handoffs, open sessions, items in progress, in review and waiting on the owner, items blocked from outside, the to-do list and how many wait on another item |
-//! | `/owner` (Waiting on you) | — | the items waiting on the owner (#554), each with its question and alternatives in a form: the answer is written to the database (see below) |
+//! | `/owner` (Waiting on you) | — | the items waiting on the owner (#554), each with its question and alternatives in a form, then the ones the owner told to wait (#664), each with a form to release it: the answer or the release is written to the database (see below) |
 //! | `/rules` | AGENTS.md / CLAUDE.md | rules grouped: always, `project`/`global`, by path; each with what brings it (the words of a message and the commands of its triggers, #408); inactive ones marked |
 //! | `/handoff` | HANDOFF.md | pending handoffs (automatic ones marked), open sessions with their draft, taken-over ones; filter by branch |
 //! | `/items` | the rest | every item, filtered |
@@ -45,7 +45,11 @@
 //! the form of each item on `/owner` is a POST to `/owner`, and only there
 //! a second connection opens the database for writing, for that answer,
 //! through the store's one write path (`Store::answer_owner`, an event per
-//! field, as the CLI writes, with no session). It is refused unless the
+//! field, as the CLI writes, with no session). The go-ahead on an item the
+//! owner told to wait (#664, an alternative that keeps it waiting) is one
+//! of those answers, through the same path: without it, the item would
+//! wait for the owner with nowhere on the page to release it from. It is
+//! refused unless the
 //! `Host` is this machine's, an `Origin` (if sent) is this page's, a
 //! `Sec-Fetch-Site` (if sent) is same-origin, the body is a urlencoded
 //! form, and the form's token is the one this process put in the page
@@ -462,10 +466,11 @@ fn post<S: std::ops::Deref<Target = Store>>(
     let written = owner_answer(&form).and_then(|(id, given)| {
         let mut w = writes()?;
         w.answer_owner(id, &given, "web", false)?;
-        Ok(id)
+        Ok((id, matches!(given, OwnerAnswer::Release(_))))
     });
     match written {
-        Ok(id) => Page::redirect(&format!("{back}?answered={id}#i{id}")),
+        Ok((id, true)) => Page::redirect(&format!("{back}?released={id}")),
+        Ok((id, false)) => Page::redirect(&format!("{back}?answered={id}#i{id}")),
         Err(e) => {
             let store = store();
             let mut page = route_with(&store, &path, &Query::default(), Some(&e.to_string()));
@@ -479,13 +484,17 @@ fn post<S: std::ops::Deref<Target = Store>>(
 
 /// The item and the answer of the form of `/owner`: `choice` is a letter,
 /// or `other` with `text` (what the owner wants instead); with a letter,
-/// `text` is what they add.
+/// `text` is what they add. `release`: the go-ahead on an item the owner
+/// told to wait (#664), with what they add in `text`, if anything.
 fn owner_answer(form: &Query) -> nomd_core::Result<(i64, OwnerAnswer)> {
     let id = form
         .get("id")
         .and_then(|v| v.parse::<i64>().ok())
         .ok_or_else(|| Error::Invalid("the form names no item".into()))?;
     let text = form.get("text").map(str::to_owned);
+    if form.get("release").is_some() {
+        return Ok((id, OwnerAnswer::Release(text)));
+    }
     let given = match form.get("choice") {
         Some("other") | None => match text {
             Some(t) => OwnerAnswer::Other(t),
@@ -939,7 +948,12 @@ fn start(store: &Store) -> Res {
             continue;
         }
         let _ = write!(c, "<section><h2>{title}</h2>");
-        c.push_str(&item_table(&these, &tags, false));
+        c.push_str(&item_table_noted(
+            &these,
+            &tags,
+            false,
+            &release_notes(&these),
+        ));
         if status == Status::AwaitingOwner {
             let _ = write!(
                 c,
@@ -1150,10 +1164,13 @@ fn handoff(store: &Store, q: &Query) -> Res {
 
 /// `/owner` (#554): what waits on the owner, each item with its question
 /// and a form with its alternatives, "something else" and a text; sent, it
-/// is written through the store (`post`). `answered`: the item just
-/// answered; `refused`: why the last answer was not taken.
+/// is written through the store (`post`). Then what the owner told to wait
+/// (#664), each with a form to release it. `answered`: the item just
+/// answered; `released`: the one just released; `refused`: why the last
+/// answer was not taken.
 fn owner(store: &Store, q: &Query, refused: Option<&str>) -> Res {
     let waiting = store.awaiting_owner()?;
+    let told = store.owner_waits()?;
     let mut c = String::new();
     if let Some(why) = refused {
         let _ = write!(
@@ -1171,8 +1188,8 @@ fn owner(store: &Store, q: &Query, refused: Option<&str>) -> Res {
             .is_ok_and(|i| i.status == Status::Blocked);
         let said = if waits {
             tf(
-                "Answer recorded: {} waits, out of the to-do list until you ask for it, with \
-                 your answer in its body.",
+                "Answer recorded: {} waits, out of the to-do list until you release it below, \
+                 with your answer in its body.",
                 &[&link],
             )
         } else {
@@ -1183,7 +1200,17 @@ fn owner(store: &Store, q: &Query, refused: Option<&str>) -> Res {
         };
         let _ = write!(c, "<p class=\"done\">{said}</p>");
     }
-    if waiting.is_empty() {
+    if let Some(id) = q.get("released").and_then(|v| v.parse::<i64>().ok()) {
+        let _ = write!(
+            c,
+            "<p class=\"done\">{}</p>",
+            tf(
+                "Released: {} goes back to the to-do list, with your release in its body.",
+                &[&format!("<a href=\"/item/{id}\">#{id}</a>")]
+            )
+        );
+    }
+    if waiting.is_empty() && told.is_empty() {
         let _ = write!(c, "<p class=\"empty\">{}</p>", t("Nothing waits on you."));
     }
     for i in &waiting {
@@ -1242,6 +1269,39 @@ fn owner(store: &Store, q: &Query, refused: Option<&str>) -> Res {
             t("Answer")
         );
     }
+    // What the owner told to wait (#664): out of the to-do list, held by
+    // no one, until released here.
+    if !told.is_empty() {
+        let _ = write!(
+            c,
+            "<h2 id=\"told\">{}</h2><p class=\"note\">{}</p>",
+            t("Told to wait"),
+            t(
+                "Items you told to wait, out of the to-do list until you release them. \
+                 Released, an item goes back to the to-do list, with what you add in its body."
+            )
+        );
+    }
+    for i in &told {
+        let _ = write!(
+            c,
+            "<article class=\"card owner\" id=\"i{0}\"><h3><a href=\"/item/{0}\">#{0}</a> {1}</h3>\
+             <p class=\"question\">{2}</p>\
+             <form method=\"post\" action=\"/owner\" class=\"answer\">\
+             <input type=\"hidden\" name=\"token\" value=\"{3}\">\
+             <input type=\"hidden\" name=\"id\" value=\"{0}\">\
+             <input type=\"hidden\" name=\"release\" value=\"1\">\
+             <textarea name=\"text\" rows=\"2\" placeholder=\"{4}\" aria-label=\"{5}\"></textarea>\
+             <button type=\"submit\">{6}</button></form></article>",
+            i.id,
+            esc(&i.title),
+            esc(i.blocked_reason.as_deref().unwrap_or("")),
+            form_token(),
+            t("What you add, for whoever takes it (optional)"),
+            t("Your answer"),
+            t("Release")
+        );
+    }
     Ok(layout(
         store,
         t("Waiting on you"),
@@ -1249,11 +1309,30 @@ fn owner(store: &Store, q: &Query, refused: Option<&str>) -> Res {
         t(
             "Questions the agents left for you, each with its alternatives. Your answer is \
            written to the item, which goes back to the to-do list, or waits out of it with an \
-           alternative that keeps it waiting; something else sends the proposal back to be \
-           made again.",
+           alternative that keeps it waiting, until you release it; something else sends the \
+           proposal back to be made again.",
         ),
         &c,
     ))
+}
+
+/// Under each item the owner told to wait (#664), in the lists of what
+/// waits on something outside: where to release it.
+fn release_notes(items: &[&Item]) -> BTreeMap<i64, String> {
+    items
+        .iter()
+        .filter(|i| i.waits_for_owner_release())
+        .map(|i| {
+            (
+                i.id,
+                format!(
+                    "<a href=\"/owner#i{}\">{}</a>",
+                    i.id,
+                    t("Release it on Waiting on you →")
+                ),
+            )
+        })
+        .collect()
 }
 
 fn todo(store: &Store) -> Res {
@@ -1374,11 +1453,12 @@ fn todo(store: &Store) -> Res {
                 &[&blocked.len()]
             )
         );
+        let blocked: Vec<&Item> = blocked.iter().collect();
         c.push_str(&item_table_noted(
-            &blocked.iter().collect::<Vec<_>>(),
+            &blocked,
             &tags,
             false,
-            &BTreeMap::new(),
+            &release_notes(&blocked),
         ));
     }
 
@@ -5716,5 +5796,105 @@ mod tests {
             ),
             "{after}"
         );
+    }
+
+    /// What the owner told to wait (#664) stays on `/owner`, with a form
+    /// to release it, and the lists of what waits outside point there;
+    /// released, it goes back to the to-do list, the release in its body,
+    /// and leaves the page. An item blocked by something outside is not
+    /// there, and a release of it is refused.
+    #[test]
+    fn what_the_owner_told_to_wait_is_released_on_the_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let mut w = Store::open(&path, Actor::default()).unwrap();
+        w.create_item(NewItem::new(Kind::Task, "Publish")).unwrap();
+        w.create_item(NewItem::new(Kind::Task, "Sign <it>"))
+            .unwrap();
+        w.set_status(2, Status::Blocked, Some("the lawyer"))
+            .unwrap();
+        w.start_item(Some(1), "cli").unwrap();
+        w.ask_owner(
+            1,
+            "Publish now?",
+            &[
+                Choice::new("publish", Some("today".into())),
+                Choice::new("wait", Some("until you release it".into())).waiting(),
+            ],
+        )
+        .unwrap();
+        w.answer_owner(1, &OwnerAnswer::Choice(1, None), "web", false)
+            .unwrap();
+        drop(w);
+        let read = Store::open_read_only(&path).unwrap();
+
+        let b = route(&read, "/owner", &Query::default()).body;
+        assert!(!b.contains("Nothing waits on you."), "{b}");
+        assert!(b.contains("<h2 id=\"told\">Told to wait</h2>"), "{b}");
+        assert!(
+            b.contains("<p class=\"question\">the owner chose to wait ("),
+            "{b}"
+        );
+        assert!(
+            b.contains("<input type=\"hidden\" name=\"release\" value=\"1\">"),
+            "{b}"
+        );
+        assert!(!b.contains("the lawyer"), "{b}");
+        // Not a question: the count of the menu is the questions'.
+        assert!(!b.contains("Waiting on you <span class=\"count\">"), "{b}");
+        for page in ["/todo", "/"] {
+            let p = route(&read, page, &Query::default()).body;
+            assert_eq!(
+                p.matches("<a href=\"/owner#i1\">Release it on Waiting on you →</a>")
+                    .count(),
+                1,
+                "{page}: {p}"
+            );
+            assert!(!p.contains("/owner#i2"), "{page}: {p}");
+        }
+        let pt = route(&read, "/pt/owner", &Query::default()).body;
+        assert!(pt.contains("Você mandou esperar"), "{pt}");
+        assert!(pt.contains(">Liberar</button>"), "{pt}");
+
+        let h = Headers {
+            host: Some("127.0.0.1:7700".into()),
+            origin: Some("http://127.0.0.1:7700".into()),
+            fetch_site: Some("same-origin".into()),
+            content_type: Some("application/x-www-form-urlencoded".into()),
+            content_length: None,
+        };
+        let send = |body: &str| {
+            post(
+                "POST /owner HTTP/1.1",
+                &h,
+                &format!("token={}&{body}", form_token()),
+                7700,
+                || &read,
+                || Store::open(&path, Actor::default()),
+            )
+        };
+        // A pick is no go-ahead, and what waits outside is not released.
+        let p = send("id=1&choice=a");
+        assert_eq!(p.status, 400, "{}", p.body);
+        assert!(p.body.contains("--release"), "{}", p.body);
+        let p = send("id=2&release=1");
+        assert_eq!(p.status, 400, "{}", p.body);
+        assert_eq!(read.get_item(2).unwrap().status, Status::Blocked);
+
+        let p = send("id=1&release=1&text=the+licenses+are+in");
+        assert_eq!(p.status, 303, "{}", p.body);
+        assert_eq!(p.location.as_deref(), Some("/owner?released=1"));
+        let i = read.get_item(1).unwrap();
+        assert_eq!((i.status, i.blocked_reason), (Status::Open, None));
+        let body = i.body.unwrap();
+        assert!(body.contains("Released by the owner ("), "{body}");
+        assert!(body.ends_with("\nthe licenses are in"), "{body}");
+        let after = route(&read, "/owner", &Query::parse("released=1")).body;
+        assert!(
+            after.contains("Released: <a href=\"/item/1\">#1</a> goes back to the to-do list"),
+            "{after}"
+        );
+        assert!(!after.contains("Told to wait"), "{after}");
+        assert!(after.contains("Nothing waits on you."), "{after}");
     }
 }

@@ -831,7 +831,7 @@ pub struct ChoiceParam {
     text: Option<String>,
     /// It only defers the item (wait, not now; #595): picked, the item is
     /// blocked with it as the reason, out of the to-do list until the owner
-    /// asks for it, instead of going back to work.
+    /// releases it (their go-ahead, #664), instead of going back to work.
     #[serde(default)]
     wait: bool,
 }
@@ -912,8 +912,8 @@ pub fn given(text: Option<String>) -> Option<String> {
 pub const OWNER_NEXT: &str = "Show the owner the question and the alternatives (in Claude Code, \
 AskUserQuestion, with one option per alternative), then record the answer: set_status in_progress \
 (or open) with choice, the letter they picked, and answer for what they added; answer alone for \
-something else. One marked wait leaves the item blocked. They may also answer on nomd web, or \
-with nomd answer.";
+something else. One marked wait leaves the item blocked until their go-ahead (answer alone). They \
+may also answer on nomd web, or with nomd answer.";
 
 /// The owner's answer from `choice` (a letter) and `answer` (their
 /// words), as set_status and `nomd answer` take them.
@@ -940,7 +940,7 @@ pub fn answered_line(id: i64, given: &nomd_core::OwnerAnswer, r: &nomd_core::Ans
     let mut line = match given {
         nomd_core::OwnerAnswer::Choice(i, _) if r.status == Status::Blocked => format!(
             "#{id} -> blocked: the owner chose {}, to wait; it stays out of the to-do list until \
-             they ask for it",
+             they release it (their go-ahead: answer alone, nomd answer --release or nomd web)",
             nomd_core::Choice::letter(*i)
         ),
         nomd_core::OwnerAnswer::Choice(i, _) => format!(
@@ -951,6 +951,11 @@ pub fn answered_line(id: i64, given: &nomd_core::OwnerAnswer, r: &nomd_core::Ans
         nomd_core::OwnerAnswer::Other(_) => format!(
             "#{id} -> {}: the owner wants something else (in its body); make the proposal \
              again with it",
+            r.status
+        ),
+        nomd_core::OwnerAnswer::Release(_) => format!(
+            "#{id} -> {}: released by the owner, who had told it to wait (the release is in its \
+             body)",
             r.status
         ),
     };
@@ -1268,12 +1273,15 @@ pub struct SetStatus {
     /// Recording the owner's answer to an item awaiting_owner, with status
     /// in_progress (this conversation takes the work) or open (back to the
     /// to-do list): the letter of the alternative they picked (a, b, ...).
-    /// One marked wait leaves the item blocked instead.
+    /// One marked wait leaves the item blocked instead, until their go-ahead
+    /// (answer alone).
     #[serde(default)]
     choice: Option<String>,
     /// Recording the owner's answer, in their words: with choice, what they
     /// added; alone, what they want instead of the alternatives (the proposal
-    /// is made again with it).
+    /// is made again with it). Alone on an item the owner told to wait
+    /// (blocked by an alternative marked wait): their go-ahead, which sends
+    /// it back to work.
     #[serde(default)]
     answer: Option<String>,
 }
@@ -1809,10 +1817,21 @@ impl Nomd {
                     let r = s.answer_owner(p.id, &given, "chat", status == Status::InProgress)?;
                     done = answered_line(p.id, &given, &r);
                 }
+                // The owner's go-ahead on what they told to wait (#664): a
+                // pick, with nothing left to pick, the store refuses.
+                _ if before.waits_for_owner_release() && (choice.is_some() || answer.is_some()) => {
+                    let given = match choice {
+                        None => nomd_core::OwnerAnswer::Release(answer.clone()),
+                        Some(_) => owner_answer(choice.as_deref(), answer.clone())?,
+                    };
+                    let r = s.answer_owner(p.id, &given, "chat", status == Status::InProgress)?;
+                    done = answered_line(p.id, &given, &r);
+                }
                 _ if choice.is_some() || answer.is_some() => {
                     return Err(nomd_core::Error::Invalid(format!(
                         "#{} is {}: choice and answer record the owner's answer to an item \
-                         awaiting_owner",
+                         awaiting_owner; answer alone, their go-ahead on an item they told to \
+                         wait",
                         p.id, before.status
                     )));
                 }

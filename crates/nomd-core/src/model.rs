@@ -139,8 +139,8 @@ pub struct Choice {
     pub text: Option<String>,
     /// Picking it defers the item (#595): to wait, not do it now. The
     /// answer leaves the item blocked, with the alternative as its reason,
-    /// out of the to-do list until the owner asks for it, instead of
-    /// sending it back to work.
+    /// out of the to-do list until the owner releases it
+    /// ([`OwnerAnswer::Release`], #664), instead of sending it back to work.
     pub wait: bool,
 }
 
@@ -233,6 +233,10 @@ pub enum OwnerAnswer {
     /// None of them: what the owner wants instead. The item goes back for
     /// the proposal to be made again.
     Other(String),
+    /// The go-ahead on an item the owner told to wait (#664): one left
+    /// blocked by an alternative that defers it ([`Choice::wait`], #595)
+    /// goes back to work, with what the owner adds, if anything.
+    Release(Option<String>),
 }
 
 str_enum!(
@@ -292,6 +296,23 @@ pub struct Item {
     /// wrote to the item: what it shows from them may still be reverted
     /// (#148).
     pub pending_on: Vec<String>,
+}
+
+impl Item {
+    /// How the reason of an item the owner told to wait starts (#595):
+    /// `the owner chose to wait (AAAA-MM-DD): ...`.
+    pub const OWNER_WAIT: &'static str = "the owner chose to wait (";
+
+    /// Blocked by the owner's choice to wait (an alternative that defers
+    /// it, #595), not by something outside: it waits for the owner's
+    /// go-ahead ([`OwnerAnswer::Release`], #664).
+    pub fn waits_for_owner_release(&self) -> bool {
+        self.status == Status::Blocked
+            && self
+                .blocked_reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with(Self::OWNER_WAIT))
+    }
 }
 
 /// Input for [`crate::Store::create_item`].

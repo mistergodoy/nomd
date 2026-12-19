@@ -2618,6 +2618,27 @@ fn review_and_the_owners_answer_over_mcp() {
         shown.contains("waiting on: the owner chose to wait ("),
         "{shown}"
     );
+    // The owner's go-ahead in chat (#664): answer alone releases it; a
+    // pick is refused, there being nothing left to pick.
+    let err = b.refused(
+        "set_status",
+        json!({"id": 3, "status": "open", "choice": "a"}),
+    );
+    assert!(err.contains("no alternatives left"), "{err}");
+    let r = b.ok(
+        "set_status",
+        json!({"id": 3, "status": "open", "answer": "build it now"}),
+    );
+    assert!(
+        r.contains("#3 -> open: released by the owner, who had told it to wait"),
+        "{r}"
+    );
+    let shown = b.ok("show", json!({"id": 3, "full": true}));
+    assert!(shown.contains("status: open"), "{shown}");
+    assert!(
+        shown.contains("chat) from: the owner chose to wait (") && shown.contains("\nbuild it now"),
+        "{shown}"
+    );
     b.close();
 }
 

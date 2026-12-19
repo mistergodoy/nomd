@@ -234,8 +234,9 @@ main` after an init on `master`), `nomd verify --fix` follows the rename;
   read from the binary's own definitions. Every page is also in Portuguese,
   under `/pt/`, with a link to switch. It only reads, but for one tab:
   **Waiting on you** lists the questions the agents left for you, each a
-  form whose answer is written to the database (from this machine and this
-  page only: the `Host`, the `Origin` and a per-process token are checked).
+  form whose answer is written to the database, then what you told to wait,
+  each with a form to release it (from this machine and this page only: the
+  `Host`, the `Origin` and a per-process token are checked).
 - `nomd attach 12 screen.png`: an image (PNG, JPEG, GIF, WebP) for an item,
   copied into `files/` next to the database; the body names it as
   `![alt](name)`. The page shows it; the agent's context carries only the
@@ -765,6 +766,7 @@ Two statuses keep work from ending, or stalling, out of sight:
   nomd answer                 # what waits on you, with the alternatives
   nomd answer 7 a --text "keep it small"   # pick one (and add to it)
   nomd answer 7 --text "neither: a flat file"   # something else: the agent makes a new proposal
+  nomd answer 8 --release --text "the licenses are in"   # the go-ahead on what you told to wait
   ```
 
   The agent shows you the question in the chat (AskUserQuestion) and
@@ -774,8 +776,9 @@ Two statuses keep work from ending, or stalling, out of sight:
   the question, and the item goes back to the to-do list (or to the
   conversation that records it); an alternative that only defers it
   (`--wait`, or `wait` in `set_status`'s choices) leaves it blocked instead,
-  out of the to-do list until you ask for it. The items it blocks start once
-  it is done.
+  out of the to-do list until you release it: on the same tab, under **Told
+  to wait**, with `nomd answer --release`, or in the chat (`set_status` with
+  `answer` alone). The items it blocks start once it is done.
 
 Sessions start, and `todo` lists, in this order: in progress, awaiting
 review, waiting on you, waiting on something outside, then the to-do list.

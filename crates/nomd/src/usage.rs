@@ -369,7 +369,7 @@ pub const CLI: &[Entry] = &[
     },
     Entry {
         name: "answer",
-        pt: "A resposta do dono a um item que espera por ele: a alternativa escolhida ou outra coisa; sem resposta, mostra o que espera o dono",
+        pt: "A resposta do dono a um item que espera por ele: a alternativa escolhida ou outra coisa; ou a liberação de um que ele mandou esperar (--release); sem resposta, mostra o que espera o dono",
         examples: &[
             ex(
                 "nomd answer",
@@ -385,6 +385,11 @@ pub const CLI: &[Entry] = &[
                 r#"nomd answer 12 --text "neither: use a file""#,
                 "Something else: the proposal is made again with it.",
                 "Outra coisa: a proposta é refeita com ela.",
+            ),
+            ex(
+                r#"nomd answer 12 --release --text "the licenses are in""#,
+                "The go-ahead on an item the owner told to wait: it goes back to the to-do list.",
+                "A liberação de um item que o dono mandou esperar: ele volta para a lista A Fazer.",
             ),
         ],
     },
@@ -1036,6 +1041,11 @@ pub const MCP: &[Entry] = &[
                 r#"{"id": 12, "status": "in_progress", "choice": "a", "answer": "keep it simple"}"#,
                 "Records the owner's choice and takes the work back.",
                 "Registra a escolha do dono e retoma o trabalho.",
+            ),
+            ex(
+                r#"{"id": 12, "status": "open", "answer": "the licenses are in"}"#,
+                "On an item the owner told to wait: their go-ahead, back to the to-do list.",
+                "Num item que o dono mandou esperar: a liberação dele, de volta à lista A Fazer.",
             ),
         ],
     },

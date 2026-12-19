@@ -1413,6 +1413,102 @@ fn an_alternative_that_waits_keeps_the_item_out_of_the_to_do_list() {
     assert!(why.ends_with("): no"), "{why}");
 }
 
+/// What the owner told to wait waits for their go-ahead (#664): it is
+/// listed as such, takes no other answer, and released it goes back to
+/// work as an answer sends it, the release and what the owner adds in its
+/// body. An item blocked by something outside, or one with a question, is
+/// not released.
+#[test]
+fn the_owner_releases_what_they_told_to_wait() {
+    let mut s = store();
+    let a = task(&mut s, "Publish");
+    let after = task(&mut s, "Announce it");
+    s.link(a, LinkKind::Blocks, after).unwrap();
+    let outside = task(&mut s, "Sign the contract");
+    s.set_status(outside, Status::Blocked, Some("the lawyer"))
+        .unwrap();
+    let wait = [
+        Choice::new("publish", Some("today".into())),
+        Choice::new("wait", Some("until you release it".into())).waiting(),
+    ];
+    s.ask_owner(a, "Publish now?", &wait).unwrap();
+    // A question takes an answer, not a go-ahead.
+    let e = invalid(s.answer_owner(a, &OwnerAnswer::Release(None), "web", false));
+    assert!(e.contains("answer to a question"), "{e}");
+    s.answer_owner(a, &OwnerAnswer::Choice(1, None), "web", false)
+        .unwrap();
+    let i = s.get_item(a).unwrap();
+    assert!(i.waits_for_owner_release(), "{i:?}");
+    assert!(!s.get_item(outside).unwrap().waits_for_owner_release());
+    let told: Vec<i64> = s.owner_waits().unwrap().iter().map(|i| i.id).collect();
+    assert_eq!(told, [a]);
+    assert!(s.awaiting_owner().unwrap().is_empty());
+
+    // Only the go-ahead: no alternative is left to pick.
+    for given in [
+        OwnerAnswer::Choice(0, None),
+        OwnerAnswer::Other("publish it".into()),
+    ] {
+        let e = invalid(s.answer_owner(a, &given, "web", false));
+        assert!(e.contains("--release"), "{e}");
+    }
+    let e = invalid(s.answer_owner(outside, &OwnerAnswer::Release(None), "web", false));
+    assert!(e.contains("only an item the owner told to wait"), "{e}");
+    let e = invalid(s.answer_owner(
+        a,
+        &OwnerAnswer::Release(Some("use ghp_0123456789abcdefghijABCDEFGHIJ012345".into())),
+        "web",
+        false,
+    ));
+    assert!(e.contains("secret") || e.contains("token"), "{e}");
+
+    let r = s
+        .answer_owner(
+            a,
+            &OwnerAnswer::Release(Some("the licenses are in".into())),
+            "web",
+            false,
+        )
+        .unwrap();
+    assert_eq!(r.status, Status::Open);
+    assert_eq!(r.waiting, [after]);
+    let i = s.get_item(a).unwrap();
+    assert_eq!(
+        (
+            i.status,
+            i.blocked_reason.as_deref(),
+            i.claimed_by.as_deref()
+        ),
+        (Status::Open, None, None)
+    );
+    let body = i.body.unwrap();
+    assert!(
+        body.contains("web) from: the owner chose to wait (",)
+            && body.ends_with("): wait: until you release it\nthe licenses are in"),
+        "{body}"
+    );
+    assert!(body.contains("\n\nReleased by the owner ("), "{body}");
+    assert!(s.todo().unwrap().iter().any(|t| t.id == a));
+    assert!(s.owner_waits().unwrap().is_empty());
+    // Once released, it waits on no one.
+    let e = invalid(s.answer_owner(a, &OwnerAnswer::Release(None), "web", false));
+    assert!(e.contains("only an item the owner told to wait"), "{e}");
+
+    // Released in a conversation that takes the work, with nothing added.
+    let b = task(&mut s, "Rename");
+    s.ask_owner(b, "Rename now?", &wait).unwrap();
+    s.answer_owner(b, &OwnerAnswer::Choice(1, None), "chat", false)
+        .unwrap();
+    let one = s.start_session(Some("one")).unwrap();
+    let r = s
+        .answer_owner(b, &OwnerAnswer::Release(Some("  ".into())), "chat", true)
+        .unwrap();
+    assert_eq!(r.status, Status::InProgress);
+    let i = s.get_item(b).unwrap();
+    assert_eq!(i.claimed_by.as_deref(), Some(session_holder(one).as_str()));
+    assert!(i.body.unwrap().ends_with("): wait: until you release it"),);
+}
+
 /// The alternatives are stored one per line, a tab between the label and
 /// the text, and another tab and `wait` for one that defers the item
 /// (#595); a line of two columns, as before, does not.

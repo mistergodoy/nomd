@@ -367,17 +367,24 @@ enum Command {
         all_topics: bool,
     },
     /// The owner's answer to an item waiting on them: the alternative
-    /// picked, or something else. Without an answer, shows what waits on
-    /// the owner.
+    /// picked, or something else; or their go-ahead on one they told to
+    /// wait (--release). Without an answer, shows what waits on the owner.
     Answer {
-        /// The item; without it, every item waiting on the owner.
+        /// The item; without it, every item waiting on the owner, and every
+        /// one they told to wait.
         id: Option<i64>,
         /// The letter of the alternative picked (a, b, ...).
+        #[arg(conflicts_with = "release")]
         choice: Option<String>,
-        /// What the owner adds to the alternative; without one, what they
-        /// want instead of the alternatives (the proposal is made again).
+        /// What the owner adds to the alternative or the release; alone,
+        /// what they want instead of the alternatives (the proposal is made
+        /// again).
         #[arg(long)]
         text: Option<String>,
+        /// The owner's go-ahead on an item they told to wait (an
+        /// alternative that keeps it waiting): it goes back to work.
+        #[arg(long, requires = "id")]
+        release: bool,
         /// Take the work in progress for this conversation; otherwise it
         /// goes back to the to-do list.
         #[arg(long)]
@@ -967,31 +974,37 @@ fn with_waits(
 }
 
 /// `nomd answer`: the owner's answer to an item waiting on them (#554),
-/// or, without one, what waits on them. Out of `run`, whose frame is
-/// already large.
+/// or their go-ahead on one they told to wait (#664); without one, what
+/// waits on them. Out of `run`, whose frame is already large.
 fn answer_owner(
     store: &mut Store,
     id: Option<i64>,
     choice: Option<String>,
     text: Option<String>,
+    release: bool,
     start: bool,
 ) -> Result<()> {
     let (choice, text) = (mcp::given(choice), mcp::given(text));
     let Some(id) = id else {
         let waiting = store.awaiting_owner()?;
-        if waiting.is_empty() {
+        let told = store.owner_waits()?;
+        if waiting.is_empty() && told.is_empty() {
             outln!("nothing waits on the owner");
         }
-        for i in waiting {
-            out!("{}", owner_question(&i));
+        for i in waiting.iter().chain(&told) {
+            out!("{}", owner_question(i));
         }
         return Ok(());
     };
-    if choice.is_none() && text.is_none() {
+    if !release && choice.is_none() && text.is_none() {
         out!("{}", owner_question(&store.get_item(id)?));
         return Ok(());
     }
-    let given = mcp::owner_answer(choice.as_deref(), text)?;
+    let given = if release {
+        nomd_core::OwnerAnswer::Release(text)
+    } else {
+        mcp::owner_answer(choice.as_deref(), text)?
+    };
     // In an agent's conversation the owner answered in its chat.
     let via = if store.actor().session_id.is_some() {
         "chat"
@@ -1004,7 +1017,8 @@ fn answer_owner(
 }
 
 /// An item waiting on the owner: its line, the question, the
-/// alternatives and how to answer.
+/// alternatives and how to answer; one they told to wait (#664), what it
+/// waits on and how to release it.
 fn owner_question(i: &nomd_core::Item) -> String {
     let mut out = format!(
         "#{} {}\n  {}\n",
@@ -1012,6 +1026,13 @@ fn owner_question(i: &nomd_core::Item) -> String {
         i.title,
         i.blocked_reason.as_deref().unwrap_or("")
     );
+    if i.waits_for_owner_release() {
+        out.push_str(&format!(
+            "  release: nomd answer {} --release [--text \"...\"]\n",
+            i.id
+        ));
+        return out;
+    }
     for (n, c) in i.choices.iter().enumerate() {
         out.push_str(&format!("    {}\n", nomd_core::choice_line(n, c)));
     }
@@ -2151,8 +2172,9 @@ fn dispatch(
             id,
             choice,
             text,
+            release,
             start,
-        } => answer_owner(store, id, choice, text, start)?,
+        } => answer_owner(store, id, choice, text, release, start)?,
         Command::Review { action } => review(store, action)?,
         Command::Link { src, kind, dst } => {
             store.link(src, kind, dst)?;

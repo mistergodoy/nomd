@@ -1797,6 +1797,40 @@ fn review_and_the_owners_answer_from_the_cli() {
     assert!(todo.contains("#3 "), "{todo}");
     assert!(!todo.contains("todo:\n#3 "), "{todo}");
 
+    // It waits for the owner's go-ahead (#664): listed with how to give
+    // it, which takes no pick, and released, it is back in the list.
+    let asked = ok(d, &db, &["answer"]);
+    assert!(
+        asked.contains("#3 Later\n  the owner chose to wait (")
+            && asked.contains("  release: nomd answer 3 --release [--text \"...\"]\n"),
+        "{asked}"
+    );
+    let out = nomd(d, &db, &["answer", "3", "a"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("nomd answer 3 --release"), "{err}");
+    let out = nomd(d, &db, &["answer", "--release"]);
+    assert!(!out.status.success());
+    let r = ok(
+        d,
+        &db,
+        &["answer", "3", "--release", "--text", "the licenses are in"],
+    );
+    assert!(
+        r.contains("#3 -> open: released by the owner, who had told it to wait"),
+        "{r}"
+    );
+    let shown = ok(d, &db, &["show", "3"]);
+    assert!(
+        shown.contains("cli) from: the owner chose to wait (")
+            && shown.contains("\nthe licenses are in"),
+        "{shown}"
+    );
+    let todo = ok(d, &db, &["todo"]);
+    let list = &todo[todo.find("todo:").unwrap_or_else(|| panic!("{todo}"))..];
+    assert!(list.contains("#3 "), "{todo}");
+    assert!(!todo.contains("the owner chose to wait"), "{todo}");
+
     // The owner approves at a terminal (no session).
     let r = ok(d, &db, &["status", "1", "done", "--summary", "read it"]);
     assert!(r.contains("#1 -> done: approved"), "{r}");
