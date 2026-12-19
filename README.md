@@ -245,8 +245,10 @@ main` after an init on `master`), `nomd verify --fix` follows the rename;
   block, back to the to-do list, close as done, approve or return work in
   review, reopen, discard), adds and removes its links and lets go of a
   claim. A form made before an agent changed the item does not undo that
-  change: the fields you did not touch are left alone, and one you changed
-  that the agent changed too is refused, with what you typed kept.
+  change: the fields you did not touch are left alone, one you changed
+  that the agent changed too is refused, with what you typed kept, and so
+  is a status move or a claim release from a status or a holder the item
+  no longer has. The check and the write are one transaction.
 - `nomd attach 12 screen.png`: an image (PNG, JPEG, GIF, WebP) for an item,
   copied into `files/` next to the database; the body names it as
   `![alt](name)`. The page shows it; the agent's context carries only the

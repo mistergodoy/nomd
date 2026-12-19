@@ -1649,3 +1649,70 @@ fn knowledge_and_secrets_are_refused() {
     ));
     assert!(e.contains("secret") || e.contains("token"), "{e}");
 }
+
+/// Closing work as done, approving it and submitting it for review each
+/// write its status and the links to its notes together (#667): a link
+/// refused leaves the item as it was, not closed with its notes unlinked.
+#[test]
+fn the_notes_are_linked_in_the_write_that_closes_the_work() {
+    let mut s = store();
+    let note = s
+        .create_item(NewItem::new(Kind::Note, "The parser is slow on long lines"))
+        .unwrap();
+    let a = task(&mut s, "Parser");
+    let b = task(&mut s, "Lexer");
+    s.start_item(Some(a), "cli").unwrap();
+    s.start_item(Some(b), "cli").unwrap();
+    s.submit_review(b, Some("lexer written"), Some(&nothing()))
+        .unwrap();
+    // Every new link refused, from this connection only.
+    s.connection()
+        .execute_batch(
+            "CREATE TEMP TRIGGER no_links BEFORE INSERT ON links
+             BEGIN SELECT RAISE(ABORT, 'links refused in a test'); END",
+        )
+        .unwrap();
+    let kept = Kept::Notes(vec![note]);
+    let status_events = |s: &Store, id: i64| changes(s, id, "status").len();
+    let (a_before, b_before) = (status_events(&s, a), status_events(&s, b));
+
+    assert!(
+        s.finish_item(a, Some("parser written"), Some(&kept))
+            .is_err()
+    );
+    assert!(
+        s.submit_review(a, Some("parser written"), Some(&kept))
+            .is_err()
+    );
+    let i = s.get_item(a).unwrap();
+    assert_eq!((i.status, i.resolution), (Status::InProgress, None));
+    assert_eq!(status_events(&s, a), a_before);
+
+    assert!(
+        s.finish_item(b, Some("ran the tests"), Some(&kept))
+            .is_err()
+    );
+    let i = s.get_item(b).unwrap();
+    assert_eq!(i.status, Status::Review);
+    assert!(!i.resolution.unwrap().contains("ran the tests"));
+    assert_eq!(status_events(&s, b), b_before);
+
+    s.connection()
+        .execute_batch("DROP TRIGGER no_links")
+        .unwrap();
+    s.finish_item(b, Some("ran the tests"), Some(&kept))
+        .unwrap();
+    s.finish_item(a, Some("parser written"), Some(&kept))
+        .unwrap();
+    for id in [a, b] {
+        let d = s.show(id).unwrap();
+        assert_eq!(d.item.status, Status::Done);
+        assert!(
+            d.links
+                .iter()
+                .any(|l| l.kind == LinkKind::Related && l.other_id == note),
+            "{:?}",
+            d.links
+        );
+    }
+}

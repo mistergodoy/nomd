@@ -67,9 +67,13 @@
 //!   out. A form carries what it was made from: the status it saw, the
 //!   holder of the claim, a fingerprint of each field. A change to what
 //!   someone else changed since the page was loaded is refused and says
-//!   what (read just before the write, the store's own checks under its
-//!   lock); the fields the owner did not touch are not written, so an
-//!   agent's change to them stays.
+//!   what; the fields the owner did not touch are not written, so an
+//!   agent's change to them stays. The item is read, checked against the
+//!   form and written in one transaction (`Store::atomically`), so no
+//!   other writer lands between the check and the write; only the moves
+//!   the page offers from the status the item is in then are taken (the
+//!   go-ahead on what the owner told to wait stays `/owner`'s), and only
+//!   the claim of the holder the page showed, exactly, is let go.
 //!
 //! A form is refused unless the
 //! `Host` is this machine's, an `Origin` (if sent) is this page's, a
@@ -494,10 +498,7 @@ fn post<S: std::ops::Deref<Target = Store>>(
     if same_site == Some(false) || !origin_ok {
         return Page::plain(403, "the form comes from another site");
     }
-    if !h.content_type.as_deref().is_some_and(|c| {
-        c.to_ascii_lowercase()
-            .starts_with("application/x-www-form-urlencoded")
-    }) {
+    if !h.content_type.as_deref().is_some_and(is_form) {
         return Page::plain(400, "expected the page's form");
     }
     let form = Query::parse(body);
@@ -518,8 +519,10 @@ fn post<S: std::ops::Deref<Target = Store>>(
                 format!("{lang}/owner?answered={id}#i{id}")
             })
         }),
+        // Read, checked against what the form was made from and written
+        // in one transaction: no other writer lands in between.
         Form::Item(id) => writes()
-            .and_then(|mut w| item_change(&mut w, id, &form))
+            .and_then(|mut w| w.atomically(|w| item_change(w, id, &form)))
             .map(|done| format!("{lang}/item/{id}?{done}")),
     };
     match written {
@@ -537,6 +540,18 @@ fn post<S: std::ops::Deref<Target = Store>>(
             page
         }
     }
+}
+
+/// Whether a `Content-Type` is a urlencoded form: that media type, any
+/// case, with parameters after a `;` or none, and nothing else glued to
+/// it.
+fn is_form(content_type: &str) -> bool {
+    content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .eq_ignore_ascii_case("application/x-www-form-urlencoded")
 }
 
 /// The item and the answer of the form of `/owner`: `choice` is a letter,
@@ -2356,27 +2371,48 @@ fn item_form(id: i64, what: &str, class: &str) -> String {
     )
 }
 
-/// The status moves of an item's page (#667) that fit the status it is
-/// in, as the CLI's `nomd status` makes them, each a form that says what
-/// status it saw (`from`): those with nothing to fill in as buttons, the
-/// others each in a `<details>` with what goes with them. `review`: the
-/// item's kind needs review in this project, so it is not closed as done
-/// from in progress (the agent working on it submits it). What only an
-/// agent does (start, submit for review, ask the owner) is not here, nor
-/// the answer to the owner's question or the go-ahead on what they told
-/// to wait, which `/owner` takes.
+/// The statuses an item's page moves item `i` to (#667) from the one it
+/// is in, as the CLI's `nomd status` makes them: [`status_forms`] shows
+/// these, and [`status_change`] takes no other, worked out again from the
+/// item as the write finds it. `review`: the item's kind needs review in
+/// this project, so it is not closed as done from in progress (the agent
+/// working on it submits it). What only an agent does (start, submit for
+/// review, ask the owner) is not here, nor the answer to the owner's
+/// question or the go-ahead on what they told to wait (#664), which
+/// `/owner` takes: such an item is only discarded here.
+fn status_moves(i: &Item, review: bool) -> Vec<Status> {
+    let mut to = match (i.kind.is_work(), i.status) {
+        (true, Status::Open) => vec![Status::Blocked],
+        (true, Status::InProgress) if review => vec![Status::Open, Status::Blocked],
+        (true, Status::InProgress) => vec![Status::Open, Status::Done, Status::Blocked],
+        (true, Status::Blocked) if !i.waits_for_owner_release() => vec![Status::Open],
+        (true, Status::Review) => vec![Status::Done, Status::InProgress, Status::Open],
+        (_, Status::Done | Status::Discarded) => vec![Status::Open],
+        _ => Vec::new(),
+    };
+    if !i.status.is_closed() {
+        to.push(Status::Discarded);
+    }
+    to
+}
+
+/// The status moves of an item's page (#667), [`status_moves`], each a
+/// form that says what status it saw (`from`): those with nothing to fill
+/// in as buttons, the others each in a `<details>` with what goes with
+/// them. Then the button that lets go of the claim, with the holder it
+/// saw.
 fn status_forms(i: &Item, review: bool) -> (String, String) {
     let id = i.id;
     let from = format!(
         "<input type=\"hidden\" name=\"from\" value=\"{}\">",
         i.status
     );
-    let to = |s: Status| format!("<input type=\"hidden\" name=\"status\" value=\"{s}\">");
+    let to_hidden = |s: Status| format!("<input type=\"hidden\" name=\"status\" value=\"{s}\">");
     let move_to = |s: Status, label: &str| {
         format!(
             "{}{from}{}<button type=\"submit\">{label}</button></form>",
             item_form(id, "status", "inline"),
-            to(s)
+            to_hidden(s)
         )
     };
     // The status goes in `fields`: a hidden one, or radios to pick it.
@@ -2402,56 +2438,52 @@ fn status_forms(i: &Item, review: bool) -> (String, String) {
             esc(placeholder)
         )
     };
-    let block = || {
-        with(
-            t("Block"),
-            &format!(
-                "{}{}",
-                to(Status::Blocked),
-                input(
-                    "reason",
-                    t("What it waits on, outside the project (one line)"),
-                    true
-                )
-            ),
-        )
-    };
     let (mut buttons, mut forms) = (Vec::new(), Vec::new());
-    match (i.kind.is_work(), i.status) {
-        (true, Status::Open) => forms.push(block()),
-        (true, Status::InProgress) => {
-            buttons.push(move_to(Status::Open, t("Back to the to-do list")));
-            if !review {
-                forms.push(with(
-                    t("Close as done"),
-                    &format!(
-                        "{}{}{}{}",
-                        to(Status::Done),
-                        summary(t("What was done, fixed or implemented (commits, files)")),
-                        input(
-                            "notes",
-                            t("Notes recorded from it, by number: 12 15"),
-                            false
-                        ),
-                        input(
-                            "no_notes",
-                            t("Or why nothing in it is worth keeping"),
-                            false
-                        )
-                    ),
-                ));
+    for to in status_moves(i, review) {
+        match (i.status, to) {
+            (_, Status::Discarded) => buttons.push(move_to(to, t("Discard"))),
+            (Status::Blocked, Status::Open) => buttons.push(move_to(to, t("Unblock"))),
+            (Status::InProgress, Status::Open) => {
+                buttons.push(move_to(to, t("Back to the to-do list")));
             }
-            forms.push(block());
-        }
-        (true, Status::Blocked) if !i.waits_for_owner_release() => {
-            buttons.push(move_to(Status::Open, t("Unblock")));
-        }
-        (true, Status::Review) => {
-            forms.push(with(
+            (Status::Done | Status::Discarded, Status::Open) => {
+                buttons.push(move_to(to, t("Reopen")));
+            }
+            (_, Status::Blocked) => forms.push(with(
+                t("Block"),
+                &format!(
+                    "{}{}",
+                    to_hidden(to),
+                    input(
+                        "reason",
+                        t("What it waits on, outside the project (one line)"),
+                        true
+                    )
+                ),
+            )),
+            (Status::InProgress, Status::Done) => forms.push(with(
+                t("Close as done"),
+                &format!(
+                    "{}{}{}{}",
+                    to_hidden(to),
+                    summary(t("What was done, fixed or implemented (commits, files)")),
+                    input(
+                        "notes",
+                        t("Notes recorded from it, by number: 12 15"),
+                        false
+                    ),
+                    input(
+                        "no_notes",
+                        t("Or why nothing in it is worth keeping"),
+                        false
+                    )
+                ),
+            )),
+            (Status::Review, Status::Done) => forms.push(with(
                 t("Approve"),
                 &format!(
                     "{}{}{}",
-                    to(Status::Done),
+                    to_hidden(to),
                     summary(t("What you checked")),
                     input(
                         "notes",
@@ -2459,40 +2491,38 @@ fn status_forms(i: &Item, review: bool) -> (String, String) {
                         false
                     )
                 ),
-            ));
-            let mut keep = format!(
-                "<option value=\"\">{}</option>",
-                tf("keep P{}", &[&i.priority])
-            );
-            for p in 0..=4u8 {
-                let _ = write!(keep, "<option value=\"{p}\">P{p}</option>");
-            }
-            forms.push(with(
-                t("Return"),
-                &format!(
-                    "{}<label class=\"choice\"><input type=\"radio\" name=\"status\" \
-                     value=\"in_progress\" checked> {}</label>\
-                     <label class=\"choice\"><input type=\"radio\" name=\"status\" \
-                     value=\"open\"> {}</label>\
-                     <label>{} <select name=\"priority\">{keep}</select></label>",
-                    input(
-                        "reason",
-                        t("What the review found missing (one line)"),
-                        true
+            )),
+            // Returned to whoever submitted it or to the list: one form,
+            // the status picked in it.
+            (Status::Review, Status::InProgress) => {
+                let mut keep = format!(
+                    "<option value=\"\">{}</option>",
+                    tf("keep P{}", &[&i.priority])
+                );
+                for p in 0..=4u8 {
+                    let _ = write!(keep, "<option value=\"{p}\">P{p}</option>");
+                }
+                forms.push(with(
+                    t("Return"),
+                    &format!(
+                        "{}<label class=\"choice\"><input type=\"radio\" name=\"status\" \
+                         value=\"in_progress\" checked> {}</label>\
+                         <label class=\"choice\"><input type=\"radio\" name=\"status\" \
+                         value=\"open\"> {}</label>\
+                         <label>{} <select name=\"priority\">{keep}</select></label>",
+                        input(
+                            "reason",
+                            t("What the review found missing (one line)"),
+                            true
+                        ),
+                        t("to whoever submitted it, if they are still on it"),
+                        t("to the to-do list"),
+                        t("Priority of what is left")
                     ),
-                    t("to whoever submitted it, if they are still on it"),
-                    t("to the to-do list"),
-                    t("Priority of what is left")
-                ),
-            ));
+                ));
+            }
+            _ => {}
         }
-        (_, Status::Done | Status::Discarded) => {
-            buttons.push(move_to(Status::Open, t("Reopen")));
-        }
-        _ => {}
-    }
-    if !i.status.is_closed() {
-        buttons.push(move_to(Status::Discarded, t("Discard")));
     }
     if let Some(holder) = &i.claimed_by {
         buttons.push(format!(
@@ -2609,8 +2639,10 @@ fn fingerprint(text: &str) -> String {
 /// the form (its text no longer the one its fingerprint was made from),
 /// unless it is already so. A field someone else changed since the page
 /// was made is refused, named: what the owner typed would be written over
-/// it unseen. The fields the owner did not touch are left out, so a
-/// change an agent made to them stays.
+/// it unseen; so is Reviewed when the due date or its period changed
+/// since. The fields the owner did not touch are left out, so a change an
+/// agent made to them stays. `d` is the item as the write finds it, read
+/// in its transaction ([`Store::atomically`]).
 fn edit_patch(d: &ItemDetail, form: &Query) -> nomd_core::Result<ItemPatch> {
     let now = item_fields(d);
     let mut patch = ItemPatch {
@@ -2664,6 +2696,22 @@ fn edit_patch(d: &ItemDetail, form: &Query) -> nomd_core::Result<ItemPatch> {
                 patch.add_refs = added.into_iter().map(|f| (RefKind::File, f)).collect();
             }
             _ => patch.body = Some(Some(value.clone()).filter(|v| !v.is_empty())),
+        }
+    }
+    // Reviewed moves the due date the item has by its period: from the
+    // date and the period the page showed, or it would move on a date
+    // someone else set (or moved on, reviewing it) since.
+    if patch.reviewed {
+        for field in ["due", "every"] {
+            let Some(was) = form.get(&format!("was_{field}")) else {
+                return Err(Error::Invalid(format!(
+                    "the form does not say what {field} it saw: reload the page and send it again"
+                )));
+            };
+            let current = now.get(field).map(String::as_str).unwrap_or_default();
+            if fingerprint(current) != was && !changed_since.contains(&field) {
+                changed_since.push(field);
+            }
         }
     }
     if !changed_since.is_empty() {
@@ -2797,7 +2845,9 @@ fn edit_form(store: &Store, d: &ItemDetail, refused: Option<&Refused>) -> Res {
 /// store opened for it, and says what it did as the query of the page it
 /// goes back to (`done=…`). Each is what the CLI's command does, through
 /// the same call of the store: `update` ([`edit_patch`]), `status`
-/// ([`status_change`]), `link`, `unlink` and `release`.
+/// ([`status_change`]), `link`, `unlink` and `release`. Run inside
+/// [`Store::atomically`]: what it reads to check the form against is what
+/// it writes over, and a refusal anywhere writes nothing.
 fn item_change(w: &mut Store, id: i64, form: &Query) -> nomd_core::Result<String> {
     let number = |key: &str| {
         form.get(key)
@@ -2853,9 +2903,27 @@ fn item_change(w: &mut Store, id: i64, form: &Query) -> nomd_core::Result<String
             w.unlink(src, kind, dst)?;
             Ok("done=unlink#links".to_owned())
         }
-        // The claim the page showed: refused if another holds it now.
+        // The claim the page showed, that holder's exactly: refused if
+        // another holds it now, a subagent of the same session included.
         "release" => {
-            w.release(id, form.get("holder"))?;
+            let Some(holder) = form.get("holder") else {
+                return Err(Error::Invalid(
+                    "the form does not say whose claim it saw: reload the page and send it \
+                     again"
+                        .into(),
+                ));
+            };
+            match w.get_item(id)?.claimed_by {
+                Some(now) if now == holder => {}
+                Some(now) => {
+                    return Err(Error::Invalid(format!(
+                        "#{id} is claimed by {now} now, not {holder} as this page showed it: \
+                         it is shown as it is now"
+                    )));
+                }
+                None => return Err(Error::Invalid(format!("#{id} is not claimed now"))),
+            }
+            w.release(id, Some(holder))?;
             Ok("done=release".to_owned())
         }
         what => Err(Error::Invalid(format!(
@@ -2866,19 +2934,43 @@ fn item_change(w: &mut Store, id: i64, form: &Query) -> nomd_core::Result<String
 
 /// The status form of item `id`'s page (#667, [`status_forms`]): to
 /// `status`, with what goes with it, as `nomd status` writes it. `from`,
-/// the status the page showed: a form made before someone else moved the
-/// item is refused, not applied to what it is now.
+/// the status the page showed, goes with it: a form made before someone
+/// else moved the item is refused, not applied to what it is now. Only a
+/// move the page offers from the status the item is in
+/// ([`status_moves`]) is taken: the go-ahead on what the owner told to
+/// wait is `/owner`'s. Run in the transaction of the write
+/// ([`Store::atomically`]): the item checked is the one written.
 fn status_change(w: &mut Store, id: i64, form: &Query) -> nomd_core::Result<()> {
     let to: Status = form.get("status").unwrap_or_default().parse()?;
+    let Some(from) = form.get("from") else {
+        return Err(Error::Invalid(
+            "the form does not say what status it saw the item in: reload the page and send \
+             it again"
+                .into(),
+        ));
+    };
     let cur = w.get_item(id)?;
-    if let Some(from) = form.get("from")
-        && from != cur.status.as_str()
-    {
+    if from != cur.status.as_str() {
         return Err(Error::Invalid(format!(
             "#{id} is {} now, not {from} as this page showed it: someone changed it since the \
              page was loaded; it is shown as it is now",
             cur.status
         )));
+    }
+    let review = w.review_kinds()?.contains(&cur.kind);
+    if !status_moves(&cur, review).contains(&to) {
+        return Err(Error::Invalid(if cur.waits_for_owner_release() {
+            format!(
+                "#{id} waits because the owner told it to: release it on Waiting on you \
+                 (/owner), where the go-ahead goes in its body"
+            )
+        } else {
+            format!(
+                "this page does not move #{id} from {} to {to}: an agent does (nomd status \
+                 {id} {to})",
+                cur.status
+            )
+        }));
     }
     let reason = form.get("reason");
     match to {
@@ -2907,10 +2999,7 @@ fn status_change(w: &mut Store, id: i64, form: &Query) -> nomd_core::Result<()> 
                 .transpose()?;
             w.return_review(id, to, reason, priority).map(drop)
         }
-        Status::Open | Status::Blocked | Status::Discarded => w.set_status(id, to, reason),
-        _ => Err(Error::Invalid(format!(
-            "this page does not move an item to {to}: an agent does (nomd status {id} {to})"
-        ))),
+        _ => w.set_status(id, to, reason),
     }
 }
 
@@ -7521,5 +7610,166 @@ mod tests {
         // A link of other items is not this page's to remove.
         let other = browser_form(&p, "unlink", 0, &[("src", "5"), ("dst", "6")]);
         assert_eq!(send("/item/1", &other).status, 400);
+    }
+
+    /// A form's body is a urlencoded form by its media type alone (#667):
+    /// any case, with parameters or none, but nothing glued to the name.
+    #[test]
+    fn a_form_is_its_media_type_alone() {
+        for ok in [
+            "application/x-www-form-urlencoded",
+            "Application/X-WWW-Form-Urlencoded; charset=UTF-8",
+            " application/x-www-form-urlencoded ;charset=utf-8",
+        ] {
+            assert!(is_form(ok), "{ok}");
+        }
+        for no in [
+            "application/x-www-form-urlencodedx",
+            "application/x-www-form-urlencoded-evil; charset=UTF-8",
+            "application/x-www-form-urlencoded,text/plain",
+            "multipart/form-data",
+            "text/plain",
+            "",
+        ] {
+            assert!(!is_form(no), "{no}");
+        }
+        let (_dir, path) = form_db(&["Write the parser"]);
+        let read = Store::open_read_only(&path).unwrap();
+        let body = browser_form(
+            &get(&read, "/item/1").body,
+            "edit",
+            0,
+            &[("title", "Not mine")],
+        );
+        let mut glued = form_headers();
+        glued.content_type = Some("application/x-www-form-urlencodedx".into());
+        let p = post(
+            "POST /item/1 HTTP/1.1",
+            &glued,
+            &body,
+            7700,
+            || &read,
+            || Store::open(&path, Actor::default()),
+        );
+        assert_eq!(p.status, 400);
+        assert_eq!(read.get_item(1).unwrap().title, "Write the parser");
+    }
+
+    /// A form of an item's page is checked against the item as the write
+    /// finds it, in its transaction (#667): the status it saw, said or
+    /// refused; only a move the page offers from the status the item is
+    /// in, never the go-ahead on what the owner told to wait (`/owner`'s);
+    /// the claim of exactly the holder it saw, not a subagent of the same
+    /// session that took it since; and Reviewed from the due date it saw.
+    #[test]
+    fn an_items_page_writes_only_over_what_it_saw() {
+        let (_dir, path) = form_db(&["Publish", "Held", "Every week"]);
+        let mut w = Store::open(&path, Actor::default()).unwrap();
+        w.start_item(Some(1), "cli").unwrap();
+        w.ask_owner(
+            1,
+            "Publish now?",
+            &[
+                Choice::new("publish", None),
+                Choice::new("wait", Some("until you release it".into())).waiting(),
+            ],
+        )
+        .unwrap();
+        w.answer_owner(1, &OwnerAnswer::Choice(1, None), "web", false)
+            .unwrap();
+        w.start_item(Some(2), "session-9").unwrap();
+        w.update_item(
+            3,
+            ItemPatch {
+                due: Some(Some("2026-01-05".into())),
+                every: Some(Some(7)),
+                ..ItemPatch::default()
+            },
+        )
+        .unwrap();
+        let read = Store::open_read_only(&path).unwrap();
+        let send = |id: i64, body: &str| {
+            post(
+                &format!("POST /item/{id} HTTP/1.1"),
+                &form_headers(),
+                body,
+                7700,
+                || &read,
+                || Store::open(&path, Actor::default()),
+            )
+        };
+        let page = |id: i64| get(&read, &format!("/item/{id}")).body;
+
+        // Told to wait by the owner: released on `/owner` only, its own
+        // page offering the discard alone; a forged unblock is refused.
+        let p = page(1);
+        assert!(!p.contains(">Unblock</button>"), "{p}");
+        assert!(p.contains(">Discard</button>"), "{p}");
+        for to in ["open", "in_progress", "blocked"] {
+            let forged = browser_form(&p, "status", 0, &[("status", to), ("reason", "the vendor")]);
+            let r = send(1, &forged);
+            assert_eq!(r.status, 400, "{to}: {}", r.body);
+            assert!(
+                r.body.contains("release it on Waiting on you"),
+                "{}",
+                r.body
+            );
+        }
+        let i = read.get_item(1).unwrap();
+        assert!(i.waits_for_owner_release(), "{i:?}");
+
+        // A status form that does not say what it saw is refused.
+        let p = page(2);
+        let r = send(2, &browser_form(&p, "status", 0, &[("from", "")]));
+        assert_eq!(r.status, 400, "{}", r.body);
+        assert!(r.body.contains("does not say what status"), "{}", r.body);
+        assert_eq!(read.get_item(2).unwrap().status, Status::InProgress);
+
+        // The claim passed from session-9 to one of its subagents since
+        // the page was made: the page's release is refused, and one that
+        // names no holder too.
+        w.release(2, None).unwrap();
+        w.claim(2, "session-9/agent-1").unwrap();
+        let r = send(2, &browser_form(&p, "release", 0, &[]));
+        assert_eq!(r.status, 400, "{}", r.body);
+        assert!(
+            r.body
+                .contains("claimed by session-9/agent-1 now, not session-9"),
+            "{}",
+            r.body
+        );
+        let r = send(2, &browser_form(&p, "release", 0, &[("holder", "")]));
+        assert_eq!(r.status, 400, "{}", r.body);
+        assert_eq!(
+            read.get_item(2).unwrap().claimed_by.as_deref(),
+            Some("session-9/agent-1")
+        );
+        // From the page as it is now: let go.
+        let r = send(2, &browser_form(&page(2), "release", 0, &[]));
+        assert_eq!(r.status, 303, "{}", r.body);
+        assert_eq!(read.get_item(2).unwrap().claimed_by, None);
+
+        // Reviewed on a page made before an agent reviewed it: refused,
+        // naming the due date, which stays the agent's; sent again from the
+        // page that says so, it moves on from there.
+        let p = page(3);
+        assert!(p.contains("name=\"reviewed\""), "{p}");
+        let agents = w.reviewed(3).unwrap();
+        let r = send(3, &browser_form(&p, "edit", 0, &[("reviewed", "1")]));
+        assert_eq!(r.status, 400, "{}", r.body);
+        assert!(
+            r.body
+                .contains("someone changed the due of #3 since this page was loaded"),
+            "{}",
+            r.body
+        );
+        assert_eq!(
+            read.get_item(3).unwrap().due.as_deref(),
+            Some(agents.as_str())
+        );
+        let r = send(3, &browser_form(&r.body, "edit", 0, &[]));
+        assert_eq!(r.status, 303, "{}", r.body);
+        let due = read.get_item(3).unwrap().due.unwrap();
+        assert!(due > agents, "{due} after {agents}");
     }
 }

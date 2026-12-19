@@ -1877,3 +1877,76 @@ fn a_store_whose_caller_gave_up_writes_nothing_more() {
         .unwrap();
     s.record_pull(id, "MCP show", "#1 Written before").unwrap();
 }
+
+/// `atomically` (#667): what `f` reads and writes is one transaction,
+/// taken with the write lock from the start, so no other connection
+/// writes between a check and the write it guards; a refusal anywhere in
+/// `f` undoes what it wrote before; one inside another runs in it.
+#[test]
+fn what_is_read_atomically_is_what_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let mut s = Store::open(&path, Actor::default()).unwrap();
+    let id = task(&mut s, "Parser");
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other.busy_timeout(std::time::Duration::ZERO).unwrap();
+
+    s.atomically(|s| {
+        let seen = s.get_item(id)?;
+        // Between the read and the write: another writer waits.
+        let busy = other
+            .execute("UPDATE items SET priority = 4 WHERE id = ?1", [id])
+            .unwrap_err();
+        assert_eq!(
+            busy.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy),
+            "{busy}"
+        );
+        s.update_item(
+            id,
+            ItemPatch {
+                priority: Some(seen.priority + 1),
+                ..ItemPatch::default()
+            },
+        )?;
+        s.set_status(id, Status::Blocked, Some("the vendor"))
+    })
+    .unwrap();
+    let i = s.get_item(id).unwrap();
+    assert_eq!((i.priority, i.status), (3, Status::Blocked));
+    // The lock is let go once it commits.
+    other
+        .execute("UPDATE items SET priority = 4 WHERE id = ?1", [id])
+        .unwrap();
+
+    // Refused after a write: nothing it wrote stays, nor its events.
+    let events = |s: &Store| -> i64 {
+        s.connection()
+            .query_row("SELECT count(*) FROM events", [], |r| r.get(0))
+            .unwrap()
+    };
+    let before = events(&s);
+    let r = s.atomically(|s| {
+        s.update_item(
+            id,
+            ItemPatch {
+                title: Some("Parser, fast".into()),
+                ..ItemPatch::default()
+            },
+        )?;
+        s.atomically(|s| s.link(id, LinkKind::Related, id))
+    });
+    assert!(matches!(r, Err(Error::Invalid(_))), "{r:?}");
+    assert_eq!(s.get_item(id).unwrap().title, "Parser");
+    assert_eq!(events(&s), before);
+    // And the store writes on as before, each write its own.
+    s.update_item(
+        id,
+        ItemPatch {
+            title: Some("Parser, fast".into()),
+            ..ItemPatch::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(s.get_item(id).unwrap().title, "Parser, fast");
+}

@@ -1,5 +1,7 @@
 //! The single write path. Each public write is one `BEGIN IMMEDIATE`
-//! transaction that validates, writes and records events.
+//! transaction that validates, writes and records events;
+//! [`Store::atomically`] runs several, and the reads that decide them, in
+//! one (each write a savepoint of it).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -299,6 +301,36 @@ pub struct Store {
     context_via: Option<String>,
     /// Says when the caller gave up ([`Store::set_interrupt`]).
     interrupt: Option<Interrupt>,
+    /// Inside [`Store::atomically`]: each write is a savepoint of the
+    /// transaction it holds.
+    atomic: bool,
+}
+
+/// The transaction of one write ([`Store::write_with`]): its own, or a
+/// savepoint of the one [`Store::atomically`] holds.
+enum Tx<'c> {
+    Own(rusqlite::Transaction<'c>),
+    Within(rusqlite::Savepoint<'c>),
+}
+
+impl std::ops::Deref for Tx<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        match self {
+            Tx::Own(t) => t,
+            Tx::Within(s) => s,
+        }
+    }
+}
+
+impl Tx<'_> {
+    fn commit(self) -> rusqlite::Result<()> {
+        match self {
+            Tx::Own(t) => t.commit(),
+            Tx::Within(s) => s.commit(),
+        }
+    }
 }
 
 /// Says whether the caller gave up on what the store is doing for it: the
@@ -402,7 +434,47 @@ impl Store {
             base_branch,
             context_via: None,
             interrupt: None,
+            atomic: false,
         })
+    }
+
+    /// Runs `f` with all it reads and writes in one transaction (#667):
+    /// it takes the write lock first (`BEGIN IMMEDIATE`), each write of
+    /// `f` is a savepoint of it, and it commits only if `f` succeeds;
+    /// otherwise nothing `f` wrote stays. For a caller that checks what an
+    /// item is before changing it (a form made from a page, which is
+    /// refused when the item changed since): no other connection writes
+    /// between the check and the write. Inside another, `f` runs in that
+    /// one. `f` must not wait on anything outside the database (a judge on
+    /// the network): every other writer waits for it.
+    pub fn atomically<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.atomic {
+            return f(self);
+        }
+        self.check_interrupt()?;
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        self.atomic = true;
+        let out = f(self);
+        self.atomic = false;
+        match out {
+            Ok(v) => match self.conn.execute_batch("COMMIT") {
+                Ok(()) => Ok(v),
+                Err(e) => {
+                    // A commit that failed may leave the transaction open.
+                    if !self.conn.is_autocommit() {
+                        let _ = self.conn.execute_batch("ROLLBACK");
+                    }
+                    Err(e.into())
+                }
+            },
+            Err(e) => {
+                // Some errors end the transaction themselves.
+                if !self.conn.is_autocommit() {
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                }
+                Err(e)
+            }
+        }
     }
 
     /// What says the caller gave up on the operation under way (#314):
@@ -641,9 +713,10 @@ impl Store {
         self.write_with(true, f)
     }
 
-    /// One transaction. With `register_branch`, a non-base branch the actor
-    /// writes on is recorded in `branches` (its writes are pending). None
-    /// once the caller gave up ([`Store::set_interrupt`]).
+    /// One transaction (a savepoint of the one [`Store::atomically`]
+    /// holds, inside it). With `register_branch`, a non-base branch the
+    /// actor writes on is recorded in `branches` (its writes are pending).
+    /// None once the caller gave up ([`Store::set_interrupt`]).
     pub(crate) fn write_with<T>(
         &mut self,
         register_branch: bool,
@@ -654,9 +727,14 @@ impl Store {
             conn,
             actor,
             base_branch,
+            atomic,
             ..
         } = self;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = if *atomic {
+            Tx::Within(conn.savepoint()?)
+        } else {
+            Tx::Own(conn.transaction_with_behavior(TransactionBehavior::Immediate)?)
+        };
         // Read under the lock, not kept from the open: another process (the
         // start of a session, `nomd branch base`) may have changed the base
         // since this store opened, and a long-lived one (the MCP server)
@@ -1228,58 +1306,7 @@ impl Store {
     /// `src <kind> dst`. Refuses a `blocks` link that would close a cycle,
     /// or one from a decision or note (#323).
     pub fn link(&mut self, src: i64, kind: LinkKind, dst: i64) -> Result<()> {
-        if src == dst {
-            return Err(Error::invalid("an item cannot be linked to itself"));
-        }
-        self.write(|w| {
-            let from = get_item(w.conn, src)?;
-            get_item(w.conn, dst)?;
-            // Only work blocks work (#323): a decision or note holds while
-            // it is open and never finishes, so the work after it would
-            // never start. The to-do list does not count one either.
-            if kind == LinkKind::Blocks && !from.kind.is_work() {
-                return Err(Error::invalid(format!(
-                    "#{src} is a {}: it holds while open and never finishes, so it blocks \
-                     nothing. Link it as related; work that waits on a choice is blocked by \
-                     the task that makes it",
-                    from.kind
-                )));
-            }
-            // What is replaced is closed first (audit of 10/12/2026).
-            let replaced = match kind {
-                LinkKind::Supersedes => Some(dst),
-                LinkKind::Duplicates => Some(src),
-                _ => None,
-            };
-            if let Some(r) = replaced
-                && !get_item(w.conn, r)?.status.is_closed()
-            {
-                return Err(Error::invalid(format!(
-                    "#{r} is still open: what is {} is closed first (discard it, or \
-                     close it as done), then linked",
-                    if kind == LinkKind::Supersedes {
-                        "superseded"
-                    } else {
-                        "a duplicate"
-                    }
-                )));
-            }
-            if kind == LinkKind::Blocks && blocks_cycle(w.conn, src, dst)? {
-                return Err(Error::invalid(format!(
-                    "{dst} already blocks {src} (directly or transitively): cycle"
-                )));
-            }
-            let n = w.conn.execute(
-                "INSERT OR IGNORE INTO links(src_id, dst_id, kind) VALUES (?1, ?2, ?3)",
-                params![src, dst, kind],
-            )?;
-            if n == 0 {
-                return Err(Error::invalid(format!(
-                    "link {src} {kind} {dst} already exists"
-                )));
-            }
-            w.event("link", &link_id(src, kind, dst), "create", None, None, None)
-        })
+        self.write(|w| w.link(src, kind, dst))
     }
 
     pub fn unlink(&mut self, src: i64, kind: LinkKind, dst: i64) -> Result<()> {
@@ -1456,7 +1483,7 @@ impl Store {
                 .map(drop);
         }
         if cur.status == Status::Review {
-            return self.approve(&cur, summary, kept);
+            return self.approve(id, summary, kept);
         }
         // Step by step (#229): work is done from in_progress, which says
         // who did it and since when. The database refuses it too.
@@ -1479,64 +1506,69 @@ impl Store {
                 kind = cur.kind
             )));
         }
-        let (resolution, notes) = kept_resolution(&self.conn, id, summary, kept)?;
-        self.apply_status(
-            id,
-            Status::Done,
-            StatusChange {
-                resolution: Some(&resolution),
-                unreviewed,
-                ..StatusChange::default()
-            },
-        )?;
-        self.link_notes(id, &notes)
+        // The status and the links to the notes in one write: a refusal of
+        // either leaves the item as it was.
+        self.write(|w| {
+            let (resolution, notes) = kept_resolution(w.conn, id, summary, kept)?;
+            w.change_status(
+                id,
+                Status::Done,
+                StatusChange {
+                    resolution: Some(&resolution),
+                    unreviewed,
+                    ..StatusChange::default()
+                },
+            )?;
+            w.link_notes(id, &notes)
+        })
     }
 
-    /// Approves work in review (#553): see [`Store::finish_item`].
-    fn approve(&mut self, cur: &Item, summary: &str, kept: Option<&Kept>) -> Result<()> {
-        let id = cur.id;
-        let by = self.actor.holder();
-        if self.actor.session_id.is_some() && submitter(&self.conn, id)?.as_deref() == Some(&by) {
-            return Err(Error::invalid(format!(
-                "#{id} was submitted for review by this conversation: another one approves \
-                 it (start with review, in another conversation or a reviewer subagent), or \
-                 the owner (nomd status {id} done in a terminal)"
-            )));
-        }
-        let notes = match kept {
-            Some(Kept::Notes(ids)) => checked_notes(&self.conn, id, ids)?,
-            _ => Vec::new(),
-        };
-        let who = if self.actor.session_id.is_some() {
-            by
-        } else {
-            "the owner".to_owned()
-        };
-        let mut resolution = cur.resolution.clone().unwrap_or_default();
-        resolution.push_str(&format!("\n\nReviewed by {who}: {summary}"));
-        if !notes.is_empty() {
-            let list: Vec<String> = notes.iter().map(|n| format!("#{n}")).collect();
-            resolution.push_str(&format!("\nReview notes: {}", list.join(", ")));
-        }
-        self.apply_status(
-            id,
-            Status::Done,
-            StatusChange {
-                resolution: Some(resolution.trim()),
-                ..StatusChange::default()
-            },
-        )?;
-        self.link_notes(id, &notes)
-    }
-
-    /// Links the notes a piece of work recorded to it, as related.
-    fn link_notes(&mut self, id: i64, notes: &[i64]) -> Result<()> {
-        for n in notes {
-            if !self.links_between(id, *n)? {
-                self.link(id, LinkKind::Related, *n)?;
+    /// Approves work in review (#553): see [`Store::finish_item`]. All in
+    /// one write: the item is read again under its lock (refused if it
+    /// left review since), and its status and the links to the notes go
+    /// together, so a refusal of either leaves it in review.
+    fn approve(&mut self, id: i64, summary: &str, kept: Option<&Kept>) -> Result<()> {
+        self.write(|w| {
+            let cur = get_item(w.conn, id)?;
+            if cur.status != Status::Review {
+                return Err(Error::invalid(format!(
+                    "#{id} is {} now, no longer in review: someone moved it in the meantime",
+                    cur.status
+                )));
             }
-        }
-        Ok(())
+            let by = w.actor.holder();
+            if w.actor.session_id.is_some() && submitter(w.conn, id)?.as_deref() == Some(&by) {
+                return Err(Error::invalid(format!(
+                    "#{id} was submitted for review by this conversation: another one approves \
+                     it (start with review, in another conversation or a reviewer subagent), or \
+                     the owner (nomd status {id} done in a terminal)"
+                )));
+            }
+            let notes = match kept {
+                Some(Kept::Notes(ids)) => checked_notes(w.conn, id, ids)?,
+                _ => Vec::new(),
+            };
+            let who = if w.actor.session_id.is_some() {
+                by
+            } else {
+                "the owner".to_owned()
+            };
+            let mut resolution = cur.resolution.clone().unwrap_or_default();
+            resolution.push_str(&format!("\n\nReviewed by {who}: {summary}"));
+            if !notes.is_empty() {
+                let list: Vec<String> = notes.iter().map(|n| format!("#{n}")).collect();
+                resolution.push_str(&format!("\nReview notes: {}", list.join(", ")));
+            }
+            w.change_status(
+                id,
+                Status::Done,
+                StatusChange {
+                    resolution: Some(resolution.trim()),
+                    ..StatusChange::default()
+                },
+            )?;
+            w.link_notes(id, &notes)
+        })
     }
 
     /// Submits work in progress for review (#553): it goes to `review`
@@ -1579,17 +1611,20 @@ impl Store {
             ));
         };
         secrets::refuse("the summary", summary)?;
-        let (resolution, notes) = kept_resolution(&self.conn, id, summary, kept)?;
-        self.apply_status(
-            id,
-            Status::Review,
-            StatusChange {
-                resolution: Some(&resolution),
-                claim: ClaimTo::Release,
-                ..StatusChange::default()
-            },
-        )?;
-        self.link_notes(id, &notes)
+        // The status and the links to the notes in one write, as done.
+        self.write(|w| {
+            let (resolution, notes) = kept_resolution(w.conn, id, summary, kept)?;
+            w.change_status(
+                id,
+                Status::Review,
+                StatusChange {
+                    resolution: Some(&resolution),
+                    claim: ClaimTo::Release,
+                    ..StatusChange::default()
+                },
+            )?;
+            w.link_notes(id, &notes)
+        })
     }
 
     /// Takes work in review to review it (#553): `id`, or the first in
@@ -1924,16 +1959,6 @@ impl Store {
             }
         }
         Ok(asked)
-    }
-
-    /// Whether two items are linked, either way, by any kind.
-    fn links_between(&self, a: i64, b: i64) -> Result<bool> {
-        Ok(self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM links WHERE (src_id = ?1 AND dst_id = ?2) \
-             OR (src_id = ?2 AND dst_id = ?1))",
-            params![a, b],
-            |r| r.get(0),
-        )?)
     }
 
     /// Releases a claim. With `by`, only that holder's claim is released
@@ -3712,6 +3737,73 @@ pub(crate) fn clean_opt(text: Option<&str>) -> Option<&str> {
 }
 
 impl Writer<'_> {
+    /// [`Store::link`] in the write's transaction.
+    pub(crate) fn link(&self, src: i64, kind: LinkKind, dst: i64) -> Result<()> {
+        if src == dst {
+            return Err(Error::invalid("an item cannot be linked to itself"));
+        }
+        let w = self;
+        let from = get_item(w.conn, src)?;
+        get_item(w.conn, dst)?;
+        // Only work blocks work (#323): a decision or note holds while
+        // it is open and never finishes, so the work after it would
+        // never start. The to-do list does not count one either.
+        if kind == LinkKind::Blocks && !from.kind.is_work() {
+            return Err(Error::invalid(format!(
+                "#{src} is a {}: it holds while open and never finishes, so it blocks \
+                 nothing. Link it as related; work that waits on a choice is blocked by \
+                 the task that makes it",
+                from.kind
+            )));
+        }
+        // What is replaced is closed first (audit of 10/12/2026).
+        let replaced = match kind {
+            LinkKind::Supersedes => Some(dst),
+            LinkKind::Duplicates => Some(src),
+            _ => None,
+        };
+        if let Some(r) = replaced
+            && !get_item(w.conn, r)?.status.is_closed()
+        {
+            return Err(Error::invalid(format!(
+                "#{r} is still open: what is {} is closed first (discard it, or \
+                 close it as done), then linked",
+                if kind == LinkKind::Supersedes {
+                    "superseded"
+                } else {
+                    "a duplicate"
+                }
+            )));
+        }
+        if kind == LinkKind::Blocks && blocks_cycle(w.conn, src, dst)? {
+            return Err(Error::invalid(format!(
+                "{dst} already blocks {src} (directly or transitively): cycle"
+            )));
+        }
+        let n = w.conn.execute(
+            "INSERT OR IGNORE INTO links(src_id, dst_id, kind) VALUES (?1, ?2, ?3)",
+            params![src, dst, kind],
+        )?;
+        if n == 0 {
+            return Err(Error::invalid(format!(
+                "link {src} {kind} {dst} already exists"
+            )));
+        }
+        w.event("link", &link_id(src, kind, dst), "create", None, None, None)
+    }
+
+    /// Links the notes a piece of work recorded to it, as related, in the
+    /// write that closes it or submits it for review: a refusal leaves the
+    /// status as it was too.
+    fn link_notes(&self, id: i64, notes: &[i64]) -> Result<()> {
+        for n in notes {
+            if !links_between(self.conn, id, *n)? {
+                self.link(id, LinkKind::Related, *n)?;
+            }
+        }
+        Ok(())
+    }
+
     /// [`Store::change_status`] in the write's transaction: the item is
     /// read under its lock, as the write finds it.
     pub(crate) fn change_status(
@@ -4243,6 +4335,16 @@ fn kept_resolution(
             Ok((format!("{summary}\n\nNotes: {}", list.join(", ")), ids))
         }
     }
+}
+
+/// Whether items `a` and `b` are linked, either way, by any link.
+fn links_between(conn: &Connection, a: i64, b: i64) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM links WHERE (src_id = ?1 AND dst_id = ?2) \
+         OR (src_id = ?2 AND dst_id = ?1))",
+        params![a, b],
+        |r| r.get(0),
+    )?)
 }
 
 /// `ids`, sorted and without repeats, refused unless each is a note other
