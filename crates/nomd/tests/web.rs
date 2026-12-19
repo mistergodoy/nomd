@@ -182,12 +182,13 @@ fn attached_images_show_on_the_item_page() {
     assert!(get(port, "/files/0000000000000000-other.png").starts_with("HTTP/1.1 404"));
 }
 
-/// Past 16 KiB the request is refused (#401): headers with 431 wherever
-/// the `Host` is, a form with 413; and the refusal arrives whole however
-/// much more the client sends (the rest is read and thrown away, not left
-/// to reset the connection).
+/// Past its limit the request is refused (#401): headers past 16 KiB with
+/// 431 wherever the `Host` is, a form past 256 KiB (#667: an item's body
+/// goes whole in it) with 413; and the refusal arrives whole however much
+/// more the client sends (the rest is read and thrown away, not left to
+/// reset the connection).
 #[test]
-fn requests_past_16_kib_are_refused_whole() {
+fn requests_past_their_limit_are_refused_whole() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let db = d.join("state.db");
@@ -225,18 +226,25 @@ fn requests_past_16_kib_are_refused_whole() {
     );
     assert!(full.starts_with("HTTP/1.1 200 OK\r\n"), "{full}");
 
-    let form = request(
-        port,
-        &format!(
-            "POST /owner HTTP/1.1\r\n{host}Content-Type: application/x-www-form-urlencoded\r\n\
-             Content-Length: 20000\r\n\r\n{}",
-            "a".repeat(20_000)
-        ),
-    );
+    let form = |n: usize| {
+        request(
+            port,
+            &format!(
+                "POST /owner HTTP/1.1\r\n{host}Content-Type: \
+                 application/x-www-form-urlencoded\r\nContent-Length: {n}\r\n\r\n{}",
+                "a".repeat(n)
+            ),
+        )
+    };
+    // Past 16 KiB, a form is read (and refused for its token).
+    let read = form(20_000);
+    assert!(read.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{read}");
+    let large = form(300_000);
     assert!(
-        form.starts_with("HTTP/1.1 413 Content Too Large\r\n"),
-        "{form}"
+        large.starts_with("HTTP/1.1 413 Content Too Large\r\n"),
+        "{large}"
     );
+    assert!(large.ends_with("the form passes 256 KiB\n"), "{large}");
     // The headers' end not sent before the client stops: 400.
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
     s.write_all(format!("GET /todo HTTP/1.1\r\n{host}").as_bytes())

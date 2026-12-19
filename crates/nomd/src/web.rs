@@ -1,6 +1,7 @@
 //! `nomd web`: a local page over the database, laid out like the files
 //! nomd replaces (rules, handoff, TODO, decisions...), with filters. It
-//! only reads, but for one page: the owner's answers to what waits on them.
+//! reads, and writes only through its forms: the owner's answers to what
+//! waits on them, and the changes to an item on its page (#667).
 //!
 //! | Page | Stands for | Content |
 //! |---|---|---|
@@ -12,7 +13,7 @@
 //! | `/todo` | TODO.md | the `todo` view (open items only), then the items in progress (#233), in review (#553) and waiting on the owner (#554), then what waits on another item (an open blocker or child) with what holds it (#120), and what waits on something outside (status blocked) with its reason (#199) |
 //! | `/items?kind=…` | decisions, debts, notes… | the list filtered by kind |
 //! | `/items?status=review` | — | the work in review (#553), of any kind: the list filtered by that status, with its tab right of TODO (#666) |
-//! | `/item/N` | — | the whole item and its event history (newest first; reverted ones struck through) |
+//! | `/item/N` | — | the whole item and its event history (newest first; reverted ones struck through), with the forms that change it (#667, see below) |
 //! | `/topics` | — | topics with description, aliases and counts by status |
 //! | `/rounds` | — | the review rounds by agents (#431), each with its candidates by state; `/round/N`: its batches with who holds them, and its candidates with severity, verdict and the item each became. Candidates are no items: only these pages show them |
 //! | `/sessions` | `nomd stats` | every session that got context or wrote, newest first: tokens at start, by messages, pulled by the agent and from the Stop hook and compactions (their sum is the history's, #212), items given and what became of them (hit, read, noise, miss), handoff by the agent or automatic |
@@ -38,30 +39,51 @@
 //! closed, archived and order. They are applied in Rust over the core's
 //! list. `#N` in any text links to the item.
 //!
-//! **Read-only for real**: the database is opened with
-//! `SQLITE_OPEN_READ_ONLY`, so the page does not migrate or reindex (it
-//! refuses and says which command to run), joins no session and records
-//! nothing in `injections`.
+//! **Reads read-only for real**: the database is opened with
+//! `SQLITE_OPEN_READ_ONLY` for every page, so the page does not migrate or
+//! reindex (it refuses and says which command to run), joins no session
+//! and records nothing in `injections`.
 //!
-//! **But for the owner's answers** (decision #591, the exception to #63):
-//! the form of each item on `/owner` is a POST to `/owner`, and only there
-//! a second connection opens the database for writing, for that answer,
-//! through the store's one write path (`Store::answer_owner`, an event per
-//! field, as the CLI writes, with no session). The go-ahead on an item the
-//! owner told to wait (#664, an alternative that keeps it waiting) is one
-//! of those answers, through the same path: without it, the item would
-//! wait for the owner with nowhere on the page to release it from. It is
-//! refused unless the
+//! **Writes only through its forms** (decision #670, which widens #592,
+//! the exception to #63): a form is a POST to the page it is on, and only
+//! there a second connection opens the database for writing, for that
+//! change, through the store's one write path (an event per field, as the
+//! CLI writes, as the person at the terminal that started the page, with
+//! no session: what an agent's session holds does not stop it, as it does
+//! not stop the CLI). Two pages take them:
+//!
+//! - `/owner`: the owner's answer to each question (`Store::answer_owner`),
+//!   and the go-ahead on an item the owner told to wait (#664, an
+//!   alternative that keeps it waiting), through the same path.
+//! - `/item/N` (#667): what the CLI's `update`, `status`, `link`, `unlink`
+//!   and `release` do to one item, chosen from the commands for what a
+//!   person does by hand: its fields (title, body, kind, priority, parent,
+//!   due date and period, permanent, topics, files: [`edit_patch`]); its
+//!   status, with the moves that fit the one it is in ([`status_forms`]:
+//!   unblock, back to the to-do list, block with what it waits on, close as
+//!   done, approve or return work in review, reopen, discard); its links;
+//!   and the claim of a session that left it. What only an agent does
+//!   (start, submit for review, ask the owner, create with the judge) stays
+//!   out. A form carries what it was made from: the status it saw, the
+//!   holder of the claim, a fingerprint of each field. A change to what
+//!   someone else changed since the page was loaded is refused and says
+//!   what (read just before the write, the store's own checks under its
+//!   lock); the fields the owner did not touch are not written, so an
+//!   agent's change to them stays.
+//!
+//! A form is refused unless the
 //! `Host` is this machine's, an `Origin` (if sent) is this page's, a
 //! `Sec-Fetch-Site` (if sent) is same-origin, the body is a urlencoded
 //! form, and the form's token is the one this process put in the page
-//! (random per process: another site cannot read it). A good answer
-//! redirects to the page again (303); a refused one shows it with why.
+//! (random per process: another site cannot read it). A good one
+//! redirects to the page again (303), which says what it did; a refused
+//! one shows the page with why, an item's edit form with what was typed.
 //!
 //! The HTTP side is the standard library only: GET and HEAD, and POST on
-//! `/owner` alone; one thread per connection (browsers open idle
-//! connections ahead, and one must not hold up the others), bound to
-//! 127.0.0.1. A request (line, headers and a form's body) is up to 16 KiB:
+//! `/owner` and `/item/N` alone; one thread per connection (browsers open
+//! idle connections ahead, and one must not hold up the others), bound to
+//! 127.0.0.1. The request line and headers are up to 16 KiB, a form's
+//! body up to 256 KiB (an item's body goes whole in it, percent-encoded):
 //! longer headers are refused with 431, a longer form with 413, and what
 //! the client still sends is read and thrown away for a moment, so the
 //! refusal is not cut short by a reset. It all has to arrive within 10 s
@@ -91,8 +113,8 @@ use nomd_core::metrics::{Injection, MissEntry, SessionStats};
 use nomd_core::session_log::{Call, CallVia, Change, Entry};
 use nomd_core::topics::Topic;
 use nomd_core::{
-    Actor, Choice, Error, Event, Item, ItemFilter, Kind, LinkKind, OwnerAnswer, RefKind, Rule,
-    RuleTrigger, Session, Status, Store, images, render,
+    Actor, Choice, Error, Event, Item, ItemDetail, ItemFilter, ItemPatch, Kind, LinkKind,
+    OwnerAnswer, RefKind, Rule, RuleTrigger, Session, Status, Store, images, render,
 };
 
 use crate::output::outln;
@@ -104,9 +126,11 @@ use i18n::{Lang, t, tf};
 
 pub const DEFAULT_PORT: u16 = 7700;
 
-/// Request line, headers and a form's body; anything longer is refused
-/// (431 for the headers, 413 for the body).
+/// Request line and headers; anything longer is refused (431).
 const MAX_REQUEST: u64 = 16 * 1024;
+/// A form's body, after the headers (#667: an item's body goes whole in
+/// the form that edits it, percent-encoded); longer is refused (413).
+const MAX_FORM: u64 = 256 * 1024;
 /// The whole request, from the connection on: each read waits only for
 /// what is left of it, so a byte every few seconds does not stretch it
 /// (#401).
@@ -120,41 +144,38 @@ const HANDOFF_LIMIT: usize = 30;
 /// Longer event values fold into a `<details>`.
 const EVENT_VALUE_MAX: usize = 160;
 
-/// Where the owner's answers are written (#591): the database, opened for
-/// writing only for an answer, as `actor` (the person at the terminal that
-/// started the page: no session).
-pub struct Answers {
+/// Where the page's forms write (#591, #667): the database, opened for
+/// writing only for a form sent, as `actor` (the person at the terminal
+/// that started the page: no session).
+pub struct Writes {
     pub db: PathBuf,
     pub actor: Actor,
 }
 
-impl Answers {
+impl Writes {
     fn open(&self) -> nomd_core::Result<Store> {
         Store::open(&self.db, self.actor.clone())
     }
 }
 
 /// Serves until the process is stopped.
-pub fn serve(store: Store, port: u16, answers: Answers) -> Result<()> {
+pub fn serve(store: Store, port: u16, writes: Writes) -> Result<()> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).with_context(|| {
         format!("listening on 127.0.0.1:{port} (another port: nomd web --port N)")
     })?;
     let port = listener.local_addr()?.port();
-    outln!(
-        "nomd web: http://127.0.0.1:{port}/  (read-only, but for the owner's answers; Ctrl+C \
-         stops it)"
-    );
+    outln!("nomd web: http://127.0.0.1:{port}/  (writes only through its forms; Ctrl+C stops it)");
     std::io::stdout().flush()?;
     // A connection waits for its request without holding the database:
     // browsers open idle connections ahead of time.
     let store = Arc::new(Mutex::new(store));
-    let answers = Arc::new(answers);
+    let writes = Arc::new(writes);
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let store = Arc::clone(&store);
-        let answers = Arc::clone(&answers);
+        let writes = Arc::clone(&writes);
         std::thread::spawn(move || {
-            if let Err(e) = handle(&store, &answers, &stream, port) {
+            if let Err(e) = handle(&store, &writes, &stream, port) {
                 eprintln!("nomd web: {e}");
             }
         });
@@ -174,7 +195,7 @@ struct Headers {
 
 fn handle(
     store: &Mutex<Store>,
-    answers: &Answers,
+    writes: &Writes,
     stream: &TcpStream,
     port: u16,
 ) -> std::io::Result<()> {
@@ -201,7 +222,7 @@ fn handle(
             Received::TooLarge => return refuse(stream, Page::plain(413, BODY_TOO_LARGE)),
         };
         let body = String::from_utf8_lossy(&body);
-        let page = post(&request_line, &h, &body, port, lock, || answers.open());
+        let page = post(&request_line, &h, &body, port, lock, || writes.open());
         (page, false)
     } else {
         answer(&request_line, h.host.as_deref(), port, lock)
@@ -212,7 +233,7 @@ fn handle(
 const CUT: &str = "the request ended before it was whole";
 const HEADERS_TOO_LARGE: &str = "the request's headers pass 16 KiB (cookies set by other servers \
                                  on localhost count: a cookie is sent to every port)";
-const BODY_TOO_LARGE: &str = "the form passes 16 KiB, with the request's headers";
+const BODY_TOO_LARGE: &str = "the form passes 256 KiB";
 const NOT_UTF8: &str = "the request line is not UTF-8 (a link's address goes percent-encoded)";
 
 /// What came of reading a request, or the body of one.
@@ -292,18 +313,20 @@ fn read_head<R: Read>(
     }
 }
 
-/// A form's body of `len` bytes, out of what is left of [`MAX_REQUEST`]
-/// after the headers: more than that is [`Received::TooLarge`] before a
-/// byte of it is read.
+/// A form's body of `len` bytes, up to [`MAX_FORM`] (#667), a limit of
+/// its own after the headers': more than that is [`Received::TooLarge`]
+/// before a byte of it is read.
 fn read_body<R: Read>(
     reader: &mut BufReader<Take<R>>,
     len: u64,
 ) -> std::io::Result<Received<Vec<u8>>> {
-    // What the buffer holds was already counted against the limit.
-    let left = reader.get_ref().limit() + reader.buffer().len() as u64;
-    if len > left {
+    if len > MAX_FORM {
         return Ok(Received::TooLarge);
     }
+    // What the buffer holds was already taken from the stream: no more
+    // than the rest of the body is.
+    let buffered = reader.buffer().len() as u64;
+    reader.get_mut().set_limit(len.saturating_sub(buffered));
     let mut body = Vec::new();
     reader.by_ref().take(len).read_to_end(&mut body)?;
     Ok(if (body.len() as u64) < len {
@@ -381,13 +404,7 @@ fn answer<S: std::ops::Deref<Target = Store>>(
     };
     let head = method == "HEAD";
     if method != "GET" && !head {
-        return (
-            Page::plain(
-                405,
-                "nomd web only reads (GET), but for the answers on /owner (POST)",
-            ),
-            false,
-        );
+        return (Page::plain(405, ONLY_FORMS), false);
     }
     // Another site's page can point a name of its own at 127.0.0.1 (DNS
     // rebinding); only the names of this machine are served.
@@ -399,16 +416,49 @@ fn answer<S: std::ops::Deref<Target = Store>>(
     (route(&store, &decode(path), &Query::parse(query)), head)
 }
 
-/// The page's own paths that take a POST: the owner's answers (#591).
-fn takes_post(path: &str) -> bool {
-    matches!(path.trim_end_matches('/'), "/owner" | "/pt/owner")
+/// What a POST is refused with on any other path, and a method other
+/// than GET, HEAD and POST anywhere.
+const ONLY_FORMS: &str =
+    "nomd web reads (GET), and writes only through the forms of /owner and /item/N (POST)";
+
+/// The pages that take a POST, their forms' (#591, #667).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Form {
+    /// `/owner`: the owner's answers.
+    Owner,
+    /// `/item/N`: a change to the item.
+    Item(i64),
 }
 
-/// A POST (#591): an answer of the owner from the form of `/owner`,
-/// written through a store `writes` opens for it. Anything else is
-/// refused: another path (405), another host, origin or site (403), a
-/// body that is not the form, or a token that is not this process's
-/// (the page is reloaded and the answer given again).
+impl Form {
+    /// The page `path` names, in either language, if it takes a POST.
+    fn of(path: &str) -> Option<Form> {
+        let path = match path.strip_prefix("/pt") {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => rest,
+            _ => path,
+        };
+        match path.trim_end_matches('/') {
+            "/owner" => Some(Form::Owner),
+            p => p
+                .strip_prefix("/item/")
+                .and_then(|n| n.parse().ok())
+                .map(Form::Item),
+        }
+    }
+}
+
+/// A form sent and refused (#667): why, and what it carried, for the page
+/// to show again with it.
+struct Refused<'a> {
+    why: String,
+    form: &'a Query,
+}
+
+/// A POST (#591, #667): a form of `/owner` or of an item's page, written
+/// through a store `writes` opens for it. Anything else is refused:
+/// another path (405), another host, origin or site (403), a body that
+/// is not the form, or a token that is not this process's (the page is
+/// reloaded and the form sent again).
 fn post<S: std::ops::Deref<Target = Store>>(
     request_line: &str,
     h: &Headers,
@@ -420,12 +470,9 @@ fn post<S: std::ops::Deref<Target = Store>>(
     let target = request_line.split_whitespace().nth(1).unwrap_or("");
     let (path, _) = target.split_once('?').unwrap_or((target, ""));
     let path = decode(path);
-    if !takes_post(&path) {
-        return Page::plain(
-            405,
-            "nomd web only reads (GET), but for the answers on /owner (POST)",
-        );
-    }
+    let Some(to) = Form::of(&path) else {
+        return Page::plain(405, ONLY_FORMS);
+    };
     if !host_ok(h.host.as_deref(), port) {
         return Page::plain(403, "unexpected Host header");
     }
@@ -457,25 +504,33 @@ fn post<S: std::ops::Deref<Target = Store>>(
     if form.get("token") != Some(form_token()) {
         return Page::plain(
             403,
-            "the form is from an earlier nomd web: reload the page and answer again",
+            "the form is from an earlier nomd web: reload the page and send it again",
         );
     }
-    let back = if path.starts_with("/pt") {
-        "/pt/owner"
-    } else {
-        "/owner"
+    let lang = if path.starts_with("/pt/") { "/pt" } else { "" };
+    let written = match to {
+        Form::Owner => owner_answer(&form).and_then(|(id, given)| {
+            let mut w = writes()?;
+            w.answer_owner(id, &given, "web", false)?;
+            Ok(if matches!(given, OwnerAnswer::Release(_)) {
+                format!("{lang}/owner?released={id}")
+            } else {
+                format!("{lang}/owner?answered={id}#i{id}")
+            })
+        }),
+        Form::Item(id) => writes()
+            .and_then(|mut w| item_change(&mut w, id, &form))
+            .map(|done| format!("{lang}/item/{id}?{done}")),
     };
-    let written = owner_answer(&form).and_then(|(id, given)| {
-        let mut w = writes()?;
-        w.answer_owner(id, &given, "web", false)?;
-        Ok((id, matches!(given, OwnerAnswer::Release(_))))
-    });
     match written {
-        Ok((id, true)) => Page::redirect(&format!("{back}?released={id}")),
-        Ok((id, false)) => Page::redirect(&format!("{back}?answered={id}#i{id}")),
+        Ok(to) => Page::redirect(&to),
         Err(e) => {
             let store = store();
-            let mut page = route_with(&store, &path, &Query::default(), Some(&e.to_string()));
+            let refused = Refused {
+                why: e.to_string(),
+                form: &form,
+            };
+            let mut page = route_with(&store, &path, &Query::default(), Some(&refused));
             if page.status == 200 {
                 page.status = 400;
             }
@@ -763,9 +818,10 @@ pub fn route(store: &Store, path: &str, q: &Query) -> Page {
     route_with(store, path, q, None)
 }
 
-/// [`route`], with what refused the owner's answer (#591) for `/owner` to
-/// show.
-fn route_with(store: &Store, path: &str, q: &Query, refused: Option<&str>) -> Page {
+/// [`route`], with the form refused (#591, #667) for its page to show:
+/// `/owner` says why, an item's page also keeps what its edit form
+/// carried.
+fn route_with(store: &Store, path: &str, q: &Query, refused: Option<&Refused>) -> Page {
     // `/pt/…`: the same page in Portuguese (#94).
     let (lang, path) = match path.strip_prefix("/pt") {
         Some(rest) if rest.is_empty() || rest.starts_with('/') => (Lang::Pt, rest),
@@ -785,7 +841,7 @@ fn route_with(store: &Store, path: &str, q: &Query, refused: Option<&str>) -> Pa
     }
     let result = match path {
         "" => start(store),
-        "/owner" => owner(store, q, refused),
+        "/owner" => owner(store, q, refused.map(|r| r.why.as_str())),
         "/rules" => rules(store, q),
         "/handoff" => handoff(store, q),
         "/todo" => todo(store),
@@ -800,7 +856,7 @@ fn route_with(store: &Store, path: &str, q: &Query, refused: Option<&str>) -> Pa
                     .and_then(|n| n.trim_start_matches('#').parse::<i64>().ok())
             };
             match (id("/item/"), id("/session/"), id("/round/")) {
-                (Some(id), _, _) => item(store, id),
+                (Some(id), _, _) => item(store, id, q, refused),
                 (_, Some(id), _) => session(store, id, q),
                 (_, _, Some(id)) => round(store, id),
                 _ => Err(Error::Invalid(String::new())),
@@ -1930,10 +1986,50 @@ fn round(store: &Store, id: i64) -> Res {
     Ok(layout(store, &title, "rounds", "", &c))
 }
 
-fn item(store: &Store, id: i64) -> Res {
+fn item(store: &Store, id: i64, q: &Query, refused: Option<&Refused>) -> Res {
     let d = store.show(id)?;
     let i = &d.item;
     let mut c = String::new();
+    // What the form just sent did (#667), or why it was refused.
+    if let Some(r) = refused {
+        let _ = write!(
+            c,
+            "<p class=\"error\">{} {}</p>",
+            t("Not changed:"),
+            esc(&r.why)
+        );
+    }
+    let said = match q.get("done") {
+        Some("edit") => Some(t("Saved.").to_owned()),
+        Some("same") => Some(t("Nothing changed: the form had the item as it is.").to_owned()),
+        Some("status") => Some(tf("Status changed: now {}.", &[&status_badge(i.status)])),
+        Some("link") => Some(t("Link added.").to_owned()),
+        Some("unlink") => Some(t("Link removed.").to_owned()),
+        Some("release") => Some(t("Claim released: no one holds it.").to_owned()),
+        _ => None,
+    };
+    if let Some(said) = said {
+        let _ = write!(c, "<p class=\"done\">{said}</p>");
+    }
+    // A new text that cites items with no link (#239), as the CLI and the
+    // MCP tools say.
+    let cited: Vec<String> = q
+        .get("cites")
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|n| n.trim().parse::<i64>().ok())
+        .map(|n| format!("<a href=\"/item/{n}\">#{n}</a>"))
+        .collect();
+    if !cited.is_empty() {
+        let _ = write!(
+            c,
+            "<p class=\"note\">{}</p>",
+            tf(
+                "The new text cites {} with no link: link the ones it bears on, below.",
+                &[&cited.join(", ")]
+            )
+        );
+    }
     c.push_str("<div class=\"meta\">");
     let _ = write!(
         c,
@@ -1966,7 +2062,17 @@ fn item(store: &Store, id: i64) -> Res {
             );
             let _ = write!(c, "<dt>{}</dt><dd>{asked}</dd>", t("Asks the owner"));
         } else {
-            let _ = write!(c, "<dt>{}</dt><dd>{}</dd>", t("Waiting on"), esc(r));
+            let mut waits = esc(r);
+            // Released where the owner's answers are (#664).
+            if i.waits_for_owner_release() {
+                let _ = write!(
+                    waits,
+                    "<br><a href=\"/owner#i{}\">{}</a>",
+                    i.id,
+                    t("Release it on Waiting on you →")
+                );
+            }
+            let _ = write!(c, "<dt>{}</dt><dd>{waits}</dd>", t("Waiting on"));
         }
     }
     if let Some(n) = &i.review_note {
@@ -2027,6 +2133,27 @@ fn item(store: &Store, id: i64) -> Res {
         );
     }
     c.push_str("</dl>");
+
+    // What the owner changes on the page (#667).
+    let review = store.review_kinds()?.contains(&i.kind);
+    let (buttons, forms) = status_forms(i, review);
+    let _ = write!(
+        c,
+        "<section class=\"actions\" id=\"change\"><div class=\"buttons\">{buttons}</div>{forms}\
+         <details class=\"act\"{}><summary>{}</summary>{}</details>\
+         <p class=\"note\">{}</p></section>",
+        if refused.is_some_and(|r| r.form.get("do") == Some("edit")) {
+            " open"
+        } else {
+            ""
+        },
+        t("Edit"),
+        edit_form(store, &d, refused)?,
+        t(
+            "Written as you, with no session, as the CLI writes: each change goes in the \
+             history below."
+        )
+    );
 
     match &i.body {
         Some(b) => {
@@ -2094,8 +2221,9 @@ fn item(store: &Store, id: i64) -> Res {
         c.push_str("</ul></section>");
     }
 
+    let _ = write!(c, "<section><h2 id=\"links\">{}</h2>", t("Links"));
     if !d.links.is_empty() {
-        let _ = write!(c, "<section><h2>{}</h2><ul>", t("Links"));
+        c.push_str("<ul>");
         for l in &d.links {
             let verb = t(match (l.kind, l.outgoing) {
                 (LinkKind::Blocks, true) => "blocks",
@@ -2106,16 +2234,46 @@ fn item(store: &Store, id: i64) -> Res {
                 (LinkKind::Duplicates, true) => "duplicates",
                 (LinkKind::Duplicates, false) => "duplicated by",
             });
+            let (src, dst) = if l.outgoing {
+                (i.id, l.other_id)
+            } else {
+                (l.other_id, i.id)
+            };
             let _ = write!(
                 c,
-                "<li>{verb} <a href=\"/item/{}\">{}</a> {}</li>",
-                l.other_id,
-                esc(&linked_item(l.other_id, l.other_kind, &l.other_title)),
-                status_badge(l.other_status)
+                "<li>{verb} <a href=\"/item/{other}\">{shown}</a> {badge} {form}\
+                 <input type=\"hidden\" name=\"src\" value=\"{src}\">\
+                 <input type=\"hidden\" name=\"kind\" value=\"{kind}\">\
+                 <input type=\"hidden\" name=\"dst\" value=\"{dst}\">\
+                 <button type=\"submit\" class=\"quiet\" title=\"{remove}\" \
+                 aria-label=\"{remove}\">×</button></form></li>",
+                other = l.other_id,
+                shown = esc(&linked_item(l.other_id, l.other_kind, &l.other_title)),
+                badge = status_badge(l.other_status),
+                form = item_form(i.id, "unlink", "inline"),
+                kind = l.kind.as_str(),
+                remove = t("Remove this link")
             );
         }
-        c.push_str("</ul></section>");
+        c.push_str("</ul>");
     }
+    let _ = write!(
+        c,
+        "<details class=\"act\"><summary>{}</summary>{}<label>#{} <select name=\"rel\">",
+        t("Add a link"),
+        item_form(i.id, "link", "act"),
+        i.id
+    );
+    for (value, label) in RELATIONS {
+        let _ = write!(c, "<option value=\"{value}\">{}</option>", t(label));
+    }
+    let _ = write!(
+        c,
+        "</select></label><label>{} <input type=\"number\" name=\"other\" min=\"1\" required>\
+         </label><button type=\"submit\">{}</button></form></details></section>",
+        t("item #"),
+        t("Add")
+    );
 
     if !d.children.is_empty() {
         let tags = store.tags_by_item()?;
@@ -2144,6 +2302,591 @@ fn item(store: &Store, id: i64) -> Res {
         "",
         &c,
     ))
+}
+
+// ------------------------------------------------------- an item's forms
+
+/// The link the add form of an item's page makes (#667), by the words of
+/// its links (`this blocks #N`, `this is blocked by #N`): the value it
+/// sends and its label. [`item_change`] reads the value.
+const RELATIONS: &[(&str, &str)] = &[
+    ("related", "related to"),
+    ("blocks", "blocks"),
+    ("blocked_by", "blocked by"),
+    ("supersedes", "supersedes"),
+    ("superseded_by", "superseded by"),
+    ("duplicates", "duplicates"),
+    ("duplicated_by", "duplicated by"),
+];
+
+/// The start of a form of item `id`'s page (#667): a POST to the page,
+/// with this process's token and what the form does (`what`, read by
+/// [`item_change`]). The caller closes it.
+fn item_form(id: i64, what: &str, class: &str) -> String {
+    format!(
+        "<form method=\"post\" action=\"/item/{id}\" class=\"{class}\">\
+         <input type=\"hidden\" name=\"token\" value=\"{}\">\
+         <input type=\"hidden\" name=\"do\" value=\"{what}\">",
+        form_token()
+    )
+}
+
+/// The status moves of an item's page (#667) that fit the status it is
+/// in, as the CLI's `nomd status` makes them, each a form that says what
+/// status it saw (`from`): those with nothing to fill in as buttons, the
+/// others each in a `<details>` with what goes with them. `review`: the
+/// item's kind needs review in this project, so it is not closed as done
+/// from in progress (the agent working on it submits it). What only an
+/// agent does (start, submit for review, ask the owner) is not here, nor
+/// the answer to the owner's question or the go-ahead on what they told
+/// to wait, which `/owner` takes.
+fn status_forms(i: &Item, review: bool) -> (String, String) {
+    let id = i.id;
+    let from = format!(
+        "<input type=\"hidden\" name=\"from\" value=\"{}\">",
+        i.status
+    );
+    let to = |s: Status| format!("<input type=\"hidden\" name=\"status\" value=\"{s}\">");
+    let move_to = |s: Status, label: &str| {
+        format!(
+            "{}{from}{}<button type=\"submit\">{label}</button></form>",
+            item_form(id, "status", "inline"),
+            to(s)
+        )
+    };
+    // The status goes in `fields`: a hidden one, or radios to pick it.
+    let with = |label: &str, fields: &str| {
+        format!(
+            "<details class=\"act\"><summary>{label}</summary>{}{from}{fields}\
+             <button type=\"submit\">{label}</button></form></details>",
+            item_form(id, "status", "act")
+        )
+    };
+    let input = |name: &str, placeholder: &str, required: bool| {
+        format!(
+            "<label class=\"wide\"><input name=\"{name}\"{} placeholder=\"{1}\" \
+             aria-label=\"{1}\"></label>",
+            if required { " required" } else { "" },
+            esc(placeholder)
+        )
+    };
+    let summary = |placeholder: &str| {
+        format!(
+            "<label class=\"wide\"><textarea name=\"summary\" rows=\"3\" required \
+             placeholder=\"{0}\" aria-label=\"{0}\"></textarea></label>",
+            esc(placeholder)
+        )
+    };
+    let block = || {
+        with(
+            t("Block"),
+            &format!(
+                "{}{}",
+                to(Status::Blocked),
+                input(
+                    "reason",
+                    t("What it waits on, outside the project (one line)"),
+                    true
+                )
+            ),
+        )
+    };
+    let (mut buttons, mut forms) = (Vec::new(), Vec::new());
+    match (i.kind.is_work(), i.status) {
+        (true, Status::Open) => forms.push(block()),
+        (true, Status::InProgress) => {
+            buttons.push(move_to(Status::Open, t("Back to the to-do list")));
+            if !review {
+                forms.push(with(
+                    t("Close as done"),
+                    &format!(
+                        "{}{}{}{}",
+                        to(Status::Done),
+                        summary(t("What was done, fixed or implemented (commits, files)")),
+                        input(
+                            "notes",
+                            t("Notes recorded from it, by number: 12 15"),
+                            false
+                        ),
+                        input(
+                            "no_notes",
+                            t("Or why nothing in it is worth keeping"),
+                            false
+                        )
+                    ),
+                ));
+            }
+            forms.push(block());
+        }
+        (true, Status::Blocked) if !i.waits_for_owner_release() => {
+            buttons.push(move_to(Status::Open, t("Unblock")));
+        }
+        (true, Status::Review) => {
+            forms.push(with(
+                t("Approve"),
+                &format!(
+                    "{}{}{}",
+                    to(Status::Done),
+                    summary(t("What you checked")),
+                    input(
+                        "notes",
+                        t("Notes the review leaves, by number (optional): 12 15"),
+                        false
+                    )
+                ),
+            ));
+            let mut keep = format!(
+                "<option value=\"\">{}</option>",
+                tf("keep P{}", &[&i.priority])
+            );
+            for p in 0..=4u8 {
+                let _ = write!(keep, "<option value=\"{p}\">P{p}</option>");
+            }
+            forms.push(with(
+                t("Return"),
+                &format!(
+                    "{}<label class=\"choice\"><input type=\"radio\" name=\"status\" \
+                     value=\"in_progress\" checked> {}</label>\
+                     <label class=\"choice\"><input type=\"radio\" name=\"status\" \
+                     value=\"open\"> {}</label>\
+                     <label>{} <select name=\"priority\">{keep}</select></label>",
+                    input(
+                        "reason",
+                        t("What the review found missing (one line)"),
+                        true
+                    ),
+                    t("to whoever submitted it, if they are still on it"),
+                    t("to the to-do list"),
+                    t("Priority of what is left")
+                ),
+            ));
+        }
+        (_, Status::Done | Status::Discarded) => {
+            buttons.push(move_to(Status::Open, t("Reopen")));
+        }
+        _ => {}
+    }
+    if !i.status.is_closed() {
+        buttons.push(move_to(Status::Discarded, t("Discard")));
+    }
+    if let Some(holder) = &i.claimed_by {
+        buttons.push(format!(
+            "{}<input type=\"hidden\" name=\"holder\" value=\"{}\">\
+             <button type=\"submit\" class=\"quiet\">{}</button></form>",
+            item_form(id, "release", "inline"),
+            esc(holder),
+            t("Release the claim")
+        ));
+    }
+    (buttons.concat(), forms.concat())
+}
+
+/// The fields of an item's edit form (#667), in its order, each carried
+/// as the text [`item_fields`] makes of it.
+const FIELDS: &[&str] = &[
+    "title",
+    "kind",
+    "priority",
+    "parent",
+    "due",
+    "every",
+    "permanent",
+    "tags",
+    "files",
+    "body",
+];
+
+/// A text of a form as the item's field reads (#667): a browser sends the
+/// line breaks of a `<textarea>` as CRLF, and a value comes trimmed, as the
+/// store keeps it.
+fn form_text(s: &str) -> String {
+    s.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .trim()
+        .to_owned()
+}
+
+/// Lines as a set: sorted, without repeats, one per line.
+fn line_set<'a>(lines: impl Iterator<Item = &'a str>) -> String {
+    lines
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Item `d`'s fields as its edit form carries them (#667), a text each:
+/// what the page puts in the form, and what a form sent is compared with.
+/// Topics and files are sets, one per line.
+fn item_fields(d: &ItemDetail) -> BTreeMap<&'static str, String> {
+    let i = &d.item;
+    let num = |n: Option<i64>| n.map(|n| n.to_string()).unwrap_or_default();
+    BTreeMap::from([
+        ("title", form_text(&i.title)),
+        ("kind", i.kind.as_str().to_owned()),
+        ("priority", i.priority.to_string()),
+        ("parent", num(i.parent_id)),
+        ("due", i.due.clone().unwrap_or_default()),
+        ("every", num(i.every)),
+        ("permanent", if i.permanent { "1" } else { "" }.to_owned()),
+        ("tags", line_set(d.tags.iter().map(String::as_str))),
+        (
+            "files",
+            line_set(
+                d.refs
+                    .iter()
+                    .filter(|(k, _)| *k == RefKind::File)
+                    .map(|(_, v)| v.as_str()),
+            ),
+        ),
+        ("body", form_text(i.body.as_deref().unwrap_or_default())),
+    ])
+}
+
+/// The fields an edit form sent (#667), as [`item_fields`] makes them:
+/// only those it carries, each with its `was_` fingerprint. A box left
+/// unchecked is not sent, so the fingerprint says the field was in the
+/// form; a field left out of it is never cleared.
+fn sent_fields(form: &Query) -> BTreeMap<&'static str, String> {
+    let text = |k: &str| form_text(form.get(k).unwrap_or_default());
+    FIELDS
+        .iter()
+        .filter(|f| form.get(&format!("was_{f}")).is_some())
+        .map(|&f| {
+            let v = match f {
+                "parent" => text(f).trim_start_matches('#').to_owned(),
+                "every" => Some(text(f)).filter(|e| e != "0").unwrap_or_default(),
+                "permanent" => if form.flag(f) { "1" } else { "" }.to_owned(),
+                "tags" => line_set(form.all("tag")),
+                "files" => line_set(text(f).lines()),
+                _ => text(f),
+            };
+            (f, v)
+        })
+        .collect()
+}
+
+/// A field's text as the form carries it beside the field (`was_`): what
+/// it was made from, to tell what the owner changed and what someone else
+/// did since (#667). Within this process (a form from another is refused
+/// by its token), so the hasher's fixed keys are enough.
+fn fingerprint(text: &str) -> String {
+    use std::hash::Hasher;
+    let mut h = std::hash::DefaultHasher::new();
+    h.write(text.as_bytes());
+    format!("{:016x}", h.finish())
+}
+
+/// What item `d`'s edit form changes (#667), as one patch
+/// ([`Store::update_item`], one write): each field the owner changed in
+/// the form (its text no longer the one its fingerprint was made from),
+/// unless it is already so. A field someone else changed since the page
+/// was made is refused, named: what the owner typed would be written over
+/// it unseen. The fields the owner did not touch are left out, so a
+/// change an agent made to them stays.
+fn edit_patch(d: &ItemDetail, form: &Query) -> nomd_core::Result<ItemPatch> {
+    let now = item_fields(d);
+    let mut patch = ItemPatch {
+        reviewed: form.flag("reviewed"),
+        ..ItemPatch::default()
+    };
+    let mut changed_since = Vec::new();
+    for (field, value) in sent_fields(form) {
+        let was = form.get(&format!("was_{field}")).unwrap_or_default();
+        let current = now.get(field).map(String::as_str).unwrap_or_default();
+        if fingerprint(&value) == was || value == current {
+            continue;
+        }
+        if fingerprint(current) != was {
+            changed_since.push(field);
+            continue;
+        }
+        let number = |what: &str| -> nomd_core::Result<Option<i64>> {
+            if value.is_empty() {
+                return Ok(None);
+            }
+            value
+                .parse()
+                .map(Some)
+                .map_err(|_| Error::Invalid(format!("{what} is a number, not {value:?}")))
+        };
+        // What leaves the set and what comes in: removals first.
+        let set_change = || {
+            let (old, new): (BTreeSet<&str>, BTreeSet<&str>) =
+                (current.lines().collect(), value.lines().collect());
+            let gone = old.difference(&new).map(|s| (*s).to_owned()).collect();
+            let added = new.difference(&old).map(|s| (*s).to_owned()).collect();
+            (gone, added)
+        };
+        match field {
+            "title" => patch.title = Some(value.clone()),
+            "kind" => patch.kind = Some(value.parse()?),
+            "priority" => {
+                patch.priority = Some(value.parse().map_err(|_| {
+                    Error::Invalid(format!("the priority is 0 to 4, not {value:?}"))
+                })?);
+            }
+            "parent" => patch.parent_id = Some(number("the parent")?),
+            "due" => patch.due = Some(Some(value.clone()).filter(|v| !v.is_empty())),
+            "every" => patch.every = Some(number("the period")?),
+            "permanent" => patch.permanent = Some(value == "1"),
+            "tags" => (patch.remove_tags, patch.add_tags) = set_change(),
+            "files" => {
+                let (gone, added): (Vec<String>, Vec<String>) = set_change();
+                patch.remove_refs = gone.into_iter().map(|f| (RefKind::File, f)).collect();
+                patch.add_refs = added.into_iter().map(|f| (RefKind::File, f)).collect();
+            }
+            _ => patch.body = Some(Some(value.clone()).filter(|v| !v.is_empty())),
+        }
+    }
+    if !changed_since.is_empty() {
+        return Err(Error::Invalid(format!(
+            "someone changed the {} of #{} since this page was loaded (an agent, or another \
+             tab): it is shown as it is now, and what you typed is still in the form; send it \
+             again to write yours over it",
+            changed_since.join(", "),
+            d.item.id
+        )));
+    }
+    Ok(patch)
+}
+
+/// Item `d`'s edit form (#667): its fields, each with the fingerprint of
+/// what it is now. After a refused edit (`refused`), the fields the owner
+/// changed come back as they typed them, the rest as they are now: sent
+/// again, the form writes theirs over what changed in between, and leaves
+/// the others.
+fn edit_form(store: &Store, d: &ItemDetail, refused: Option<&Refused>) -> Res {
+    let i = &d.item;
+    let now = item_fields(d);
+    let typed = refused
+        .map(|r| r.form)
+        .filter(|f| f.get("do") == Some("edit"));
+    let mut shown = now.clone();
+    if let Some(form) = typed {
+        for (field, value) in sent_fields(form) {
+            if Some(fingerprint(&value).as_str()) != form.get(&format!("was_{field}")) {
+                shown.insert(field, value);
+            }
+        }
+    }
+    let v = |f: &str| esc(shown.get(f).map(String::as_str).unwrap_or_default());
+    let mut c = item_form(i.id, "edit", "edit");
+    for f in FIELDS {
+        let _ = write!(
+            c,
+            "<input type=\"hidden\" name=\"was_{f}\" value=\"{}\">",
+            fingerprint(now.get(f).map(String::as_str).unwrap_or_default())
+        );
+    }
+    let _ = write!(
+        c,
+        "<label class=\"wide\">{} <input name=\"title\" required value=\"{}\"></label>\
+         <label>{} <select name=\"kind\">",
+        t("Title"),
+        v("title"),
+        t("Kind")
+    );
+    let selected = |on: bool| if on { " selected" } else { "" };
+    for k in Kind::ALL {
+        let _ = write!(
+            c,
+            "<option value=\"{k}\"{}>{}</option>",
+            selected(shown["kind"] == k.as_str()),
+            kind_label(*k)
+        );
+    }
+    let _ = write!(
+        c,
+        "</select></label><label>{} <select name=\"priority\">",
+        t("Priority")
+    );
+    for p in 0..=4u8 {
+        let _ = write!(
+            c,
+            "<option value=\"{p}\"{}>P{p}</option>",
+            selected(shown["priority"] == p.to_string())
+        );
+    }
+    let _ = write!(
+        c,
+        "</select></label>\
+         <label>{} <input type=\"number\" name=\"parent\" min=\"1\" value=\"{}\"></label>\
+         <label>{} <input type=\"date\" name=\"due\" value=\"{}\"></label>\
+         <label>{} <input type=\"number\" name=\"every\" min=\"0\" value=\"{}\"></label>\
+         <label><input type=\"checkbox\" name=\"permanent\" value=\"1\"{}> {}</label>",
+        t("Parent"),
+        v("parent"),
+        t("Due"),
+        v("due"),
+        t("Every (days)"),
+        v("every"),
+        checked(shown["permanent"] == "1"),
+        t("Permanent: kept if its branch is discarded")
+    );
+    if i.every.is_some() {
+        let _ = write!(
+            c,
+            "<label><input type=\"checkbox\" name=\"reviewed\" value=\"1\"{}> {}</label>",
+            checked(typed.is_some_and(|f| f.flag("reviewed"))),
+            t("Reviewed: the due date moves on by its period")
+        );
+    }
+    // The project's topics, and any tag of the item that is not one.
+    let (_, topics) = store.list_topics()?;
+    let on: BTreeSet<&str> = shown["tags"].lines().collect();
+    let mut names: BTreeSet<&str> = topics.iter().map(|t| t.name.as_str()).collect();
+    names.extend(d.tags.iter().map(String::as_str));
+    let _ = write!(
+        c,
+        "<fieldset class=\"wide\"><legend>{}</legend>",
+        t("Topics")
+    );
+    for name in names {
+        let _ = write!(
+            c,
+            "<label class=\"tag\"><input type=\"checkbox\" name=\"tag\" value=\"{0}\"{1}> \
+             {0}</label>",
+            esc(name),
+            checked(on.contains(name))
+        );
+    }
+    let _ = write!(
+        c,
+        "</fieldset>\
+         <label class=\"wide\">{} <textarea name=\"files\" rows=\"2\">\n{}</textarea></label>\
+         <label class=\"wide\">{} <textarea name=\"body\" rows=\"14\">\n{}</textarea></label>\
+         <button type=\"submit\">{}</button></form>",
+        t("Files, one path per line"),
+        v("files"),
+        t("Body (Markdown)"),
+        v("body"),
+        t("Save")
+    );
+    Ok(c)
+}
+
+/// Writes what a form of item `id`'s page sent (#667) through `w`, the
+/// store opened for it, and says what it did as the query of the page it
+/// goes back to (`done=…`). Each is what the CLI's command does, through
+/// the same call of the store: `update` ([`edit_patch`]), `status`
+/// ([`status_change`]), `link`, `unlink` and `release`.
+fn item_change(w: &mut Store, id: i64, form: &Query) -> nomd_core::Result<String> {
+    let number = |key: &str| {
+        form.get(key)
+            .map(|v| v.trim_start_matches('#'))
+            .and_then(|v| v.parse::<i64>().ok())
+            .ok_or_else(|| Error::Invalid(format!("the form gives no item number in {key}")))
+    };
+    match form.get("do").unwrap_or_default() {
+        "edit" => {
+            let d = w.show(id)?;
+            let patch = edit_patch(&d, form)?;
+            let text = patch.title.is_some() || patch.body.is_some();
+            if patch.is_empty() || !w.update_item(id, patch)? {
+                return Ok("done=same".to_owned());
+            }
+            if !text {
+                return Ok("done=edit".to_owned());
+            }
+            // What the new text cites with no link (#239).
+            let said = |i: &Item| format!("{}\n{}", i.title, i.body.as_deref().unwrap_or(""));
+            let cited = w.unlinked_citations(id, &said(&w.get_item(id)?), &said(&d.item))?;
+            Ok(if cited.is_empty() {
+                "done=edit".to_owned()
+            } else {
+                let ids: Vec<String> = cited.iter().map(|i| i.id.to_string()).collect();
+                format!("done=edit&cites={}", encode(&ids.join(",")))
+            })
+        }
+        "status" => status_change(w, id, form).map(|()| "done=status".to_owned()),
+        "link" => {
+            let other = number("other")?;
+            let (src, kind, dst) = match form.get("rel").unwrap_or_default() {
+                "related" => (id, LinkKind::Related, other),
+                "blocks" => (id, LinkKind::Blocks, other),
+                "blocked_by" => (other, LinkKind::Blocks, id),
+                "supersedes" => (id, LinkKind::Supersedes, other),
+                "superseded_by" => (other, LinkKind::Supersedes, id),
+                "duplicates" => (id, LinkKind::Duplicates, other),
+                "duplicated_by" => (other, LinkKind::Duplicates, id),
+                rel => return Err(Error::Invalid(format!("no link {rel:?}"))),
+            };
+            w.link(src, kind, dst)?;
+            Ok("done=link#links".to_owned())
+        }
+        "unlink" => {
+            let (src, dst) = (number("src")?, number("dst")?);
+            let kind: LinkKind = form.get("kind").unwrap_or_default().parse()?;
+            if src != id && dst != id {
+                return Err(Error::Invalid(format!(
+                    "the link {src} {kind} {dst} is not #{id}'s"
+                )));
+            }
+            w.unlink(src, kind, dst)?;
+            Ok("done=unlink#links".to_owned())
+        }
+        // The claim the page showed: refused if another holds it now.
+        "release" => {
+            w.release(id, form.get("holder"))?;
+            Ok("done=release".to_owned())
+        }
+        what => Err(Error::Invalid(format!(
+            "the form asks for {what:?}, which this page does not do"
+        ))),
+    }
+}
+
+/// The status form of item `id`'s page (#667, [`status_forms`]): to
+/// `status`, with what goes with it, as `nomd status` writes it. `from`,
+/// the status the page showed: a form made before someone else moved the
+/// item is refused, not applied to what it is now.
+fn status_change(w: &mut Store, id: i64, form: &Query) -> nomd_core::Result<()> {
+    let to: Status = form.get("status").unwrap_or_default().parse()?;
+    let cur = w.get_item(id)?;
+    if let Some(from) = form.get("from")
+        && from != cur.status.as_str()
+    {
+        return Err(Error::Invalid(format!(
+            "#{id} is {} now, not {from} as this page showed it: someone changed it since the \
+             page was loaded; it is shown as it is now",
+            cur.status
+        )));
+    }
+    let reason = form.get("reason");
+    match to {
+        Status::Done => {
+            let notes = form
+                .get("notes")
+                .unwrap_or_default()
+                .split(|c: char| c == ',' || c.is_whitespace())
+                .filter(|n| !n.is_empty())
+                .map(|n| {
+                    n.trim_start_matches('#').parse::<i64>().map_err(|_| {
+                        Error::Invalid(format!("the notes are item numbers, not {n:?}"))
+                    })
+                })
+                .collect::<nomd_core::Result<Vec<_>>>()?;
+            let kept = crate::mcp::kept(notes, form.get("no_notes").map(str::to_owned))?;
+            w.finish_item(id, form.get("summary"), kept.as_ref())
+        }
+        Status::InProgress | Status::Open if cur.status == Status::Review => {
+            let priority = form
+                .get("priority")
+                .map(|p| {
+                    p.parse::<u8>()
+                        .map_err(|_| Error::Invalid(format!("the priority is 0 to 4, not {p:?}")))
+                })
+                .transpose()?;
+            w.return_review(id, to, reason, priority).map(drop)
+        }
+        Status::Open | Status::Blocked | Status::Discarded => w.set_status(id, to, reason),
+        _ => Err(Error::Invalid(format!(
+            "this page does not move an item to {to}: an agent does (nomd status {id} {to})"
+        ))),
+    }
 }
 
 /// How many sessions `/sessions` shows unless `limit` says otherwise.
@@ -3171,7 +3914,7 @@ fn layout(store: &Store, title: &str, nav: &str, intro: &str, content: &str) -> 
         out,
         "</main><footer>nomd web · {} · {} · {}</footer></body></html>",
         t("context manager for AI coding agents"),
-        t("read-only, but for your answers"),
+        t("writes only through its forms"),
         esc(db)
     );
     // Every link of the page stays in its language: the pages build them
@@ -4164,6 +4907,17 @@ details.cmd .ex-title{font-weight:600;margin-bottom:.2rem}dl.examples{margin:.2r
 details.cmd:target{border-color:var(--accent)}details.cmd,h2[id]{scroll-margin-top:4.5rem}table.args{margin:.4rem 0}table.args td:first-child{white-space:nowrap}
 pre.sent{margin:.2rem 0 0;white-space:pre-wrap;overflow-wrap:anywhere;font:.8rem ui-monospace,Consolas,monospace;background:var(--soft);padding:.3rem .5rem;border-radius:4px}
 .error{color:#a11d1d}
+section.actions{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:.5rem 1rem;margin:0 0 1rem}
+.actions .buttons{display:flex;flex-wrap:wrap;gap:.4rem}.actions .note{margin:.4rem 0 0}
+form.inline{display:inline;margin:0}li form.inline{margin-left:.25rem}
+details.act{margin:.4rem 0}details.act>summary{color:var(--fg)}
+form.act,form.edit{display:flex;flex-wrap:wrap;gap:.5rem 1rem;align-items:flex-end;margin:.5rem 0}
+form.act .wide,form.edit .wide{flex:1 1 100%}form.act label.wide input,form.edit label.wide input,form.act textarea,form.edit textarea{width:100%}
+form.edit fieldset{border:0;margin:0;padding:0;display:flex;flex-wrap:wrap;gap:.2rem .6rem}form.edit legend{font-size:.8rem;color:var(--muted);padding:0}
+form.edit label.tag{white-space:nowrap}form.edit textarea[name=body]{font:.85rem ui-monospace,Consolas,monospace}
+textarea{font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:.3rem .45rem}
+button.quiet{background:var(--bg);color:var(--fg);border-color:var(--line)}
+p.error{background:#ffe3e3;padding:.5em}
 footer{max-width:1200px;margin:0 auto;padding:1rem;color:var(--muted);font-size:.8rem;border-top:1px solid var(--line)}
 "#;
 
@@ -5640,7 +6394,8 @@ mod tests {
         assert!(
             p.body.contains(
                 "<li>related to <a href=\"/item/2\">#2 Decision: Use SQLite for state</a> \
-                 <span class=\"badge st-open\">open</span></li>"
+                 <span class=\"badge st-open\">open</span> <form method=\"post\" \
+                 action=\"/item/1\" class=\"inline\">"
             ),
             "{}",
             p.body
@@ -5742,7 +6497,8 @@ mod tests {
         assert!(matches!(head(&unended), Received::Cut));
         assert!(matches!(head("GET / HTTP/1.1"), Received::Cut));
 
-        // A form's body: within what the headers left, whole or cut.
+        // A form's body: up to its own limit after the headers (#667),
+        // whole or cut, and never past what it says it is.
         let form = |raw: &str, len: u64| {
             let mut r = BufReader::new(Read::take(raw.as_bytes(), MAX_REQUEST));
             let Received::Whole(_) = read_head(&mut r).unwrap() else {
@@ -5752,11 +6508,11 @@ mod tests {
         };
         let post = format!("POST /owner HTTP/1.1\r\n{host}\r\nid=1&choice=a");
         assert!(matches!(form(&post, 13), Received::Whole(b) if b == b"id=1&choice=a"));
+        assert!(matches!(form(&post, 4), Received::Whole(b) if b == b"id=1"));
         assert!(matches!(form(&post, 20), Received::Cut));
-        let left = (max - (post.len() - 13)) as u64;
-        let big = format!("{post}{}", "a".repeat(max));
-        assert!(matches!(form(&big, left), Received::Whole(b) if b.len() as u64 == left));
-        assert!(matches!(form(&big, left + 1), Received::TooLarge));
+        let big = format!("{post}{}", "a".repeat(MAX_FORM as usize));
+        assert!(matches!(form(&big, MAX_FORM), Received::Whole(b) if b.len() as u64 == MAX_FORM));
+        assert!(matches!(form(&big, MAX_FORM + 1), Received::TooLarge));
     }
 
     /// A byte that is not UTF-8 does not end the reading (#402): before,
@@ -6214,5 +6970,502 @@ mod tests {
         );
         assert!(!after.contains("Told to wait"), "{after}");
         assert!(after.contains("Nothing waits on you."), "{after}");
+    }
+
+    /// The headers of the page's own form, as a browser sends them.
+    fn form_headers() -> Headers {
+        Headers {
+            host: Some("127.0.0.1:7700".into()),
+            origin: Some("null".into()),
+            fetch_site: Some("same-origin".into()),
+            content_type: Some("application/x-www-form-urlencoded".into()),
+            content_length: None,
+        }
+    }
+
+    /// The value of attribute `name` in `tag`, unescaped.
+    fn attr(tag: &str, name: &str) -> Option<String> {
+        let key = format!(" {name}=\"");
+        let at = tag.find(&key)? + key.len();
+        let end = tag[at..].find('"')? + at;
+        Some(unescape(&tag[at..end]))
+    }
+
+    fn unescape(s: &str) -> String {
+        s.replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&amp;", "&")
+    }
+
+    /// What a browser sends for the form of `page` that does `what`
+    /// (#667), the `n`th of them: its inputs (boxes and radios only when
+    /// checked), the selected option of each select and its textareas
+    /// (line breaks as CRLF), with `set` in place of what the page put
+    /// in the fields it names (a field named more than once takes every
+    /// value, as boxes of one name do).
+    fn browser_form(page: &str, what: &str, n: usize, set: &[(&str, &str)]) -> String {
+        let marker = format!("<input type=\"hidden\" name=\"do\" value=\"{what}\">");
+        let start = page.match_indices(&marker).nth(n).expect(what).0;
+        let form = &page[start..start + page[start..].find("</form>").unwrap()];
+        let mut fields: Vec<(String, String)> = vec![("do".into(), what.into())];
+        let token_at = page[..start].rfind("name=\"token\" value=\"").unwrap();
+        fields.push((
+            "token".into(),
+            attr(&page[token_at - 1..start], "value").unwrap(),
+        ));
+        let mut rest = form;
+        while let Some(at) = rest.find('<') {
+            rest = &rest[at..];
+            let end = rest.find('>').unwrap();
+            let tag = &rest[..=end];
+            if tag.starts_with("<input ") && !tag.contains("name=\"do\"") {
+                let checkable = tag.contains("type=\"checkbox\"") || tag.contains("type=\"radio\"");
+                if let Some(name) = attr(tag, "name")
+                    && (!checkable || tag.contains(" checked"))
+                {
+                    fields.push((name, attr(tag, "value").unwrap_or_default()));
+                }
+            } else if tag.starts_with("<textarea ") {
+                let close = rest.find("</textarea>").unwrap();
+                let text = rest[end + 1..close]
+                    .strip_prefix('\n')
+                    .unwrap_or(&rest[end + 1..close]);
+                fields.push((
+                    attr(tag, "name").unwrap(),
+                    unescape(text).replace('\n', "\r\n"),
+                ));
+            } else if tag.starts_with("<select ") {
+                let close = rest.find("</select>").unwrap();
+                let options = &rest[end + 1..close];
+                let chosen = options
+                    .split("<option ")
+                    .skip(1)
+                    .find(|o| o.contains(" selected"))
+                    .or_else(|| options.split("<option ").nth(1))
+                    .unwrap();
+                fields.push((
+                    attr(tag, "name").unwrap(),
+                    attr(&format!(" {chosen}"), "value").unwrap(),
+                ));
+            }
+            rest = &rest[end + 1..];
+        }
+        for (k, _) in set {
+            fields.retain(|(f, _)| f != k);
+        }
+        for (k, v) in set {
+            fields.push(((*k).to_owned(), (*v).to_owned()));
+        }
+        fields
+            .iter()
+            .map(|(k, v)| format!("{}={}", encode(k), encode(v)))
+            .collect::<Vec<_>>()
+            .join("&")
+    }
+
+    /// A database for the forms of an item's page (#667): `items` tasks
+    /// and the topics parser and search.
+    fn form_db(items: &[&str]) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let mut w = Store::open(&path, Actor::default()).unwrap();
+        for (name, description) in [
+            ("parser", "Reading source files into a tree."),
+            ("search", "Finding items by words, ranked by relevance."),
+        ] {
+            let (v, _) = w.list_topics().unwrap();
+            w.create_topic(
+                NewTopic {
+                    name: name.into(),
+                    description: description.into(),
+                    seen_version: Some(v),
+                    ..NewTopic::default()
+                },
+                &NoJudge,
+            )
+            .unwrap();
+        }
+        for title in items {
+            w.create_item(NewItem::new(Kind::Task, *title)).unwrap();
+        }
+        (dir, path)
+    }
+
+    /// An item's edit form (#667): what the owner changed is written in
+    /// one write, as they typed it; what they did not touch is left as
+    /// it is now, even if an agent changed it after the page was made; a
+    /// field they changed that someone else changed in between is refused,
+    /// and the page keeps what they typed, so sending it again writes it.
+    #[test]
+    fn an_items_page_edits_it() {
+        let (_dir, path) = form_db(&["Write the parser", "Other"]);
+        let mut w = Store::open(&path, Actor::default()).unwrap();
+        w.update_item(
+            1,
+            ItemPatch {
+                body: Some(Some("First line".into())),
+                add_tags: vec!["parser".into()],
+                add_refs: vec![(RefKind::File, "src/a.rs".into())],
+                ..ItemPatch::default()
+            },
+        )
+        .unwrap();
+        let read = Store::open_read_only(&path).unwrap();
+        let send = |target: &str, body: &str| {
+            post(
+                &format!("POST {target} HTTP/1.1"),
+                &form_headers(),
+                body,
+                7700,
+                || &read,
+                || Store::open(&path, Actor::default()),
+            )
+        };
+        let page = get(&read, "/item/1").body;
+        assert!(page.contains("<summary>Edit</summary>"), "{page}");
+        assert!(
+            page.contains("name=\"tag\" value=\"parser\" checked> parser</label>"),
+            "{page}"
+        );
+        assert!(
+            page.contains("name=\"tag\" value=\"search\"> search</label>"),
+            "{page}"
+        );
+
+        // Unchanged: nothing is written.
+        let p = send("/item/1", &browser_form(&page, "edit", 0, &[]));
+        assert_eq!(
+            p.location.as_deref(),
+            Some("/item/1?done=same"),
+            "{}",
+            p.body
+        );
+
+        let p = send(
+            "/item/1",
+            &browser_form(
+                &page,
+                "edit",
+                0,
+                &[
+                    ("title", "Write the parser, fast"),
+                    ("body", "First line\r\nSecond, after #2"),
+                    ("priority", "1"),
+                    ("tag", "search"),
+                    ("files", "src/b.rs\r\n"),
+                ],
+            ),
+        );
+        assert_eq!(
+            p.location.as_deref(),
+            Some("/item/1?done=edit&cites=2"),
+            "{}",
+            p.body
+        );
+        let d = read.show(1).unwrap();
+        assert_eq!(d.item.title, "Write the parser, fast");
+        assert_eq!(d.item.body.as_deref(), Some("First line\nSecond, after #2"));
+        assert_eq!(d.item.priority, 1);
+        assert_eq!(d.tags, ["search"]);
+        assert_eq!(d.refs, [(RefKind::File, "src/b.rs".to_owned())]);
+        let after = get(&read, "/item/1?done=edit&cites=2").body;
+        assert!(after.contains("<p class=\"done\">Saved.</p>"), "{after}");
+        assert!(
+            after.contains("cites <a href=\"/item/2\">#2</a> with no link"),
+            "{after}"
+        );
+
+        // An agent changes the priority and the body after the page was
+        // made; the owner changes the title and the body there.
+        let page = get(&read, "/item/1").body;
+        w.update_item(
+            1,
+            ItemPatch {
+                priority: Some(4),
+                body: Some(Some("The agent's body".into())),
+                ..ItemPatch::default()
+            },
+        )
+        .unwrap();
+        let typed = [("title", "Parser"), ("body", "The owner's body")];
+        let p = send("/item/1", &browser_form(&page, "edit", 0, &typed));
+        assert_eq!(p.status, 400, "{}", p.body);
+        assert!(
+            p.body
+                .contains("someone changed the body of #1 since this page was loaded"),
+            "{}",
+            p.body
+        );
+        // Nothing written; the page shows the item as it is, the owner's
+        // text kept in the form, open.
+        let i = read.get_item(1).unwrap();
+        assert_eq!(
+            (i.title.as_str(), i.body.as_deref()),
+            ("Write the parser, fast", Some("The agent's body"))
+        );
+        assert!(p.body.contains("The agent&#39;s body"), "{}", p.body);
+        assert!(
+            p.body
+                .contains("<textarea name=\"body\" rows=\"14\">\nThe owner&#39;s body"),
+            "{}",
+            p.body
+        );
+        assert!(p.body.contains("value=\"Parser\""), "{}", p.body);
+        assert!(
+            p.body.contains("<details class=\"act\" open><summary>Edit"),
+            "{}",
+            p.body
+        );
+        // Sent again from there: the owner's over the agent's, and the
+        // priority the owner did not touch stays the agent's.
+        let p = send("/item/1", &browser_form(&p.body, "edit", 0, &[]));
+        assert_eq!(p.status, 303, "{}", p.body);
+        let i = read.get_item(1).unwrap();
+        assert_eq!(
+            (i.title.as_str(), i.body.as_deref(), i.priority),
+            ("Parser", Some("The owner's body"), 4)
+        );
+
+        // The same refusals as the owner's answers: another site, an old
+        // token, a path that takes no form.
+        let page = get(&read, "/item/1").body;
+        let body = browser_form(&page, "edit", 0, &[("title", "Not mine")]);
+        let mut cross = form_headers();
+        cross.fetch_site = Some("cross-site".into());
+        let p = post(
+            "POST /item/1 HTTP/1.1",
+            &cross,
+            &body,
+            7700,
+            || &read,
+            || Store::open(&path, Actor::default()),
+        );
+        assert_eq!(p.status, 403);
+        let old = body.replacen(&format!("token={}", form_token()), "token=old", 1);
+        assert_eq!(send("/item/1", &old).status, 403);
+        assert_eq!(send("/item/one", &body).status, 405);
+        assert_eq!(send("/items", &body).status, 405);
+        assert_eq!(read.get_item(1).unwrap().title, "Parser");
+        // Written as the CLI writes, with no session.
+        let events: i64 = read
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM events WHERE target_id = '1' AND field = 'title'
+                   AND session_id IS NULL AND new_value = 'Parser'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(events, 1);
+    }
+
+    /// An item's page moves its status (#667) the ways that fit the one it
+    /// is in, as `nomd status` does, and refuses a form made before
+    /// someone else moved it.
+    #[test]
+    fn an_items_page_moves_its_status() {
+        let (_dir, path) = form_db(&["Ship it", "Reviewed", "Returned", "Started"]);
+        let mut w = Store::open(&path, Actor::default()).unwrap();
+        for id in [2, 3] {
+            w.start_item(Some(id), "cli").unwrap();
+            w.submit_review(id, Some("did it"), Some(&Kept::Nothing("small".into())))
+                .unwrap();
+        }
+        w.start_item(Some(4), "session-9").unwrap();
+        let decision = w
+            .create_item(NewItem::new(Kind::Decision, "Use SQLite"))
+            .unwrap();
+        drop(w);
+        let read = Store::open_read_only(&path).unwrap();
+        let send = |id: i64, body: &str| {
+            post(
+                &format!("POST /item/{id} HTTP/1.1"),
+                &form_headers(),
+                body,
+                7700,
+                || &read,
+                || Store::open(&path, Actor::default()),
+            )
+        };
+        let page = |id: i64| get(&read, &format!("/item/{id}")).body;
+        let status = |id: i64| read.get_item(id).unwrap().status;
+
+        // Open: block it with what it waits on, then unblock it.
+        let p = page(1);
+        assert!(p.contains("<summary>Block</summary>"), "{p}");
+        assert!(!p.contains(">Unblock</button>"), "{p}");
+        let stale = browser_form(&p, "status", 0, &[]);
+        let r = send(
+            1,
+            &browser_form(&p, "status", 1, &[("reason", "the vendor")]),
+        );
+        assert_eq!(
+            r.location.as_deref(),
+            Some("/item/1?done=status"),
+            "{}",
+            r.body
+        );
+        let i = read.get_item(1).unwrap();
+        assert_eq!(
+            (i.status, i.blocked_reason.as_deref()),
+            (Status::Blocked, Some("the vendor"))
+        );
+        let said = get(&read, "/item/1?done=status").body;
+        assert!(
+            said.contains("Status changed: now <span class=\"badge st-blocked\">"),
+            "{said}"
+        );
+        // The discard of the page made while it was open: refused.
+        let r = send(1, &stale);
+        assert_eq!(r.status, 400);
+        assert!(r.body.contains("#1 is blocked now, not open"), "{}", r.body);
+        assert_eq!(status(1), Status::Blocked);
+        let r = send(1, &browser_form(&page(1), "status", 0, &[]));
+        assert_eq!(r.status, 303, "{}", r.body);
+        assert_eq!(status(1), Status::Open);
+
+        // In review: approved by the owner, or returned with what is
+        // missing and the priority of what is left.
+        let p = page(2);
+        assert!(p.contains("<summary>Approve</summary>"), "{p}");
+        let r = send(
+            2,
+            &browser_form(&p, "status", 1, &[("summary", "ran the tests")]),
+        );
+        assert_eq!(r.status, 303, "{}", r.body);
+        let i = read.get_item(2).unwrap();
+        assert_eq!(i.status, Status::Done);
+        assert!(
+            i.resolution
+                .unwrap()
+                .ends_with("Reviewed by the owner: ran the tests"),
+        );
+        let r = send(
+            3,
+            &browser_form(
+                &page(3),
+                "status",
+                2,
+                &[("reason", "no test"), ("status", "open"), ("priority", "3")],
+            ),
+        );
+        assert_eq!(r.status, 303, "{}", r.body);
+        let i = read.get_item(3).unwrap();
+        assert_eq!(
+            (i.status, i.priority, i.review_note.as_deref()),
+            (Status::Open, 3, Some("no test"))
+        );
+
+        // In progress, held by a session: the claim let go, then closed
+        // as done by the owner.
+        let p = page(4);
+        assert!(p.contains(">Release the claim</button>"), "{p}");
+        let wrong = browser_form(&p, "release", 0, &[("holder", "session-8")]);
+        assert_eq!(send(4, &wrong).status, 400);
+        let r = send(4, &browser_form(&p, "release", 0, &[]));
+        assert_eq!(
+            r.location.as_deref(),
+            Some("/item/4?done=release"),
+            "{}",
+            r.body
+        );
+        assert_eq!(read.get_item(4).unwrap().claimed_by, None);
+        let p = page(4);
+        assert!(p.contains("<summary>Close as done</summary>"), "{p}");
+        // The buttons first (back to the list, discard), then the forms.
+        let r = send(
+            4,
+            &browser_form(&p, "status", 2, &[("summary", "done by hand")]),
+        );
+        assert_eq!(r.status, 400, "{}", r.body);
+        assert_eq!(status(4), Status::InProgress);
+        let r = send(
+            4,
+            &browser_form(
+                &p,
+                "status",
+                2,
+                &[("summary", "done by hand"), ("no_notes", "nothing new")],
+            ),
+        );
+        assert_eq!(r.status, 303, "{}", r.body);
+        assert_eq!(status(4), Status::Done);
+        assert!(page(4).contains(">Reopen</button>"));
+
+        // A decision: discarded, and reopened.
+        let p = page(decision);
+        assert!(!p.contains("<summary>Block</summary>"), "{p}");
+        assert_eq!(
+            send(decision, &browser_form(&p, "status", 0, &[])).status,
+            303
+        );
+        assert_eq!(status(decision), Status::Discarded);
+        assert_eq!(
+            send(decision, &browser_form(&page(decision), "status", 0, &[])).status,
+            303
+        );
+        assert_eq!(status(decision), Status::Open);
+        // What only an agent does is refused.
+        let ask = browser_form(&page(1), "status", 0, &[("status", "awaiting_owner")]);
+        assert_eq!(send(1, &ask).status, 400);
+        assert_eq!(status(1), Status::Open);
+    }
+
+    /// An item's page adds and removes its links (#667), in either
+    /// language.
+    #[test]
+    fn an_items_page_links_and_unlinks() {
+        let (_dir, path) = form_db(&["Build on it", "Pick a storage"]);
+        let read = Store::open_read_only(&path).unwrap();
+        let send = |target: &str, body: &str| {
+            post(
+                &format!("POST {target} HTTP/1.1"),
+                &form_headers(),
+                body,
+                7700,
+                || &read,
+                || Store::open(&path, Actor::default()),
+            )
+        };
+        let p = get(&read, "/pt/item/1").body;
+        assert!(p.contains("<summary>Adicionar um link</summary>"), "{p}");
+        assert!(p.contains("action=\"/pt/item/1\""), "{p}");
+        let body = browser_form(&p, "link", 0, &[("rel", "blocked_by"), ("other", "#2")]);
+        let r = send("/pt/item/1", &body);
+        assert_eq!(
+            r.location.as_deref(),
+            Some("/pt/item/1?done=link#links"),
+            "{}",
+            r.body
+        );
+        let links = read.show(1).unwrap().links;
+        assert_eq!(
+            (
+                links.len(),
+                links[0].kind,
+                links[0].outgoing,
+                links[0].other_id
+            ),
+            (1, LinkKind::Blocks, false, 2)
+        );
+        // Again: the store's refusal, on the page.
+        let r = send("/pt/item/1", &body);
+        assert_eq!(r.status, 400);
+        assert!(r.body.contains("Não foi alterado:"), "{}", r.body);
+
+        let p = get(&read, "/item/1").body;
+        let r = send("/item/1", &browser_form(&p, "unlink", 0, &[]));
+        assert_eq!(
+            r.location.as_deref(),
+            Some("/item/1?done=unlink#links"),
+            "{}",
+            r.body
+        );
+        assert!(read.show(1).unwrap().links.is_empty());
+        // A link of other items is not this page's to remove.
+        let other = browser_form(&p, "unlink", 0, &[("src", "5"), ("dst", "6")]);
+        assert_eq!(send("/item/1", &other).status, 400);
     }
 }

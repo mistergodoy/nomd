@@ -232,11 +232,19 @@ main` after an init on `master`), `nomd verify --fix` follows the rename;
   conversation (main or a subagent), a page at a time. A Docs tab lists every
   command and MCP tool with a summary and, opened, its usage and arguments,
   read from the binary's own definitions. Every page is also in Portuguese,
-  under `/pt/`, with a link to switch. It only reads, but for one tab:
-  **Waiting on you** lists the questions the agents left for you, each a
-  form whose answer is written to the database, then what you told to wait,
-  each with a form to release it (from this machine and this page only: the
-  `Host`, the `Origin` and a per-process token are checked).
+  under `/pt/`, with a link to switch. It writes only through its forms
+  (from this machine and this page only: the `Host`, the `Origin` and a
+  per-process token are checked), as the CLI writes, each change in the
+  item's history: **Waiting on you** lists the questions the agents left
+  for you, each a form whose answer is written to the database, then what
+  you told to wait, each with a form to release it; and an item's page
+  edits its fields (title, body, kind, priority, parent, due date, topics,
+  files), moves its status the ways that fit the one it is in (unblock,
+  block, back to the to-do list, close as done, approve or return work in
+  review, reopen, discard), adds and removes its links and lets go of a
+  claim. A form made before an agent changed the item does not undo that
+  change: the fields you did not touch are left alone, and one you changed
+  that the agent changed too is refused, with what you typed kept.
 - `nomd attach 12 screen.png`: an image (PNG, JPEG, GIF, WebP) for an item,
   copied into `files/` next to the database; the body names it as
   `![alt](name)`. The page shows it; the agent's context carries only the
@@ -880,8 +888,8 @@ The main ones:
 
 - Rules no longer diff in git: `nomd export` gives the whole database as
   deterministic text.
-- Editing by hand goes through the CLI (`nomd web` reads, and takes only
-  your answers to the agents' questions).
+- Editing by hand goes through the CLI or an item's page on `nomd web`;
+  rules, the brief, topics and new items only through the CLI.
 - An agent or person without the binary sees nothing: a one-line
   `AGENTS.md` pointing at `nomd context` helps, if needed.
 - The database stays out of git, so it does not travel between machines on

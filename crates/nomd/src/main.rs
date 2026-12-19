@@ -657,8 +657,9 @@ enum Command {
         baseline: Vec<PathBuf>,
     },
     /// Local web page over the database (rules, handoff, to-do, items with
-    /// filters, topics), on 127.0.0.1: read-only, but for the owner's
-    /// answers on Waiting on you.
+    /// filters, topics), on 127.0.0.1. It writes only through its forms:
+    /// the owner's answers on Waiting on you, and on an item's page its
+    /// fields, status, links and claim (#667), as this terminal writes.
     Web {
         #[arg(long, default_value_t = web::DEFAULT_PORT)]
         port: u16,
@@ -1519,7 +1520,7 @@ fn run(cli: Cli, name: &str) -> Result<()> {
             .with_context(|| format!("opening {} read-only", path.display()))?;
         // The owner's answers are its one write (#591): through the
         // store, as this terminal, with no session.
-        return web::serve(store, port, web::Answers { db: path, actor });
+        return web::serve(store, port, web::Writes { db: path, actor });
     }
     guard_migration(&path, explicit, None)?;
     let mut store =

@@ -115,7 +115,7 @@ pub fn pt(en: &str) -> Option<&'static str> {
         "Notes" => "Notas",
         "Search items" => "Buscar itens",
         "Item views" => "Visões dos itens",
-        "read-only, but for your answers" => "só leitura, menos as suas respostas",
+        "writes only through its forms" => "grava só pelos formulários",
         // The owner's answers (#554).
         "Waiting on you" => "Esperando você",
         "Awaiting review" => "Esperando revisão",
@@ -482,6 +482,64 @@ pub fn pt(en: &str) -> Option<&'static str> {
         "Children" => "Filhos",
         "History" => "Histórico",
         "No events." => "Nenhum evento.",
+        // Changing an item (#667).
+        "Not changed:" => "Não foi alterado:",
+        "Saved." => "Salvo.",
+        "Nothing changed: the form had the item as it is." => {
+            "Nada mudou: o formulário estava igual ao item."
+        }
+        "Status changed: now {}." => "Status alterado: agora {}.",
+        "Link added." => "Link adicionado.",
+        "Link removed." => "Link removido.",
+        "Claim released: no one holds it." => "Claim solto: ninguém está com ele.",
+        "The new text cites {} with no link: link the ones it bears on, below." => {
+            "O texto novo cita {} sem link: ligue abaixo os que têm a ver com ele."
+        }
+        "Edit" => "Editar",
+        "Written as you, with no session, as the CLI writes: each change goes in the history below." => {
+            "Gravado como você, sem sessão, como a CLI grava: cada mudança vai para o histórico \
+             abaixo."
+        }
+        "Remove this link" => "Remover este link",
+        "Add a link" => "Adicionar um link",
+        "item #" => "item nº",
+        "Add" => "Adicionar",
+        "Block" => "Bloquear",
+        "What it waits on, outside the project (one line)" => {
+            "O que ele espera, fora do projeto (uma linha)"
+        }
+        "Back to the to-do list" => "Voltar para A Fazer",
+        "Close as done" => "Fechar como pronto",
+        "What was done, fixed or implemented (commits, files)" => {
+            "O que foi feito, corrigido ou implementado (commits, arquivos)"
+        }
+        "Notes recorded from it, by number: 12 15" => "Notas gravadas dele, pelo número: 12 15",
+        "Or why nothing in it is worth keeping" => "Ou por que nada dele vale guardar",
+        "Unblock" => "Desbloquear",
+        "Approve" => "Aprovar",
+        "What you checked" => "O que você conferiu",
+        "Notes the review leaves, by number (optional): 12 15" => {
+            "Notas que a revisão deixa, pelo número (opcional): 12 15"
+        }
+        "keep P{}" => "manter P{}",
+        "Return" => "Devolver",
+        "What the review found missing (one line)" => "O que a revisão achou faltando (uma linha)",
+        "to whoever submitted it, if they are still on it" => {
+            "para quem enviou, se ainda estiver nele"
+        }
+        "to the to-do list" => "para A Fazer",
+        "Priority of what is left" => "Prioridade do que sobra",
+        "Reopen" => "Reabrir",
+        "Discard" => "Descartar",
+        "Release the claim" => "Soltar o claim",
+        "Every (days)" => "A cada (dias)",
+        "Permanent: kept if its branch is discarded" => {
+            "Permanente: fica mesmo se o branch for descartado"
+        }
+        "Reviewed: the due date moves on by its period" => "Revisado: o prazo anda um período",
+        "Files, one path per line" => "Arquivos, um caminho por linha",
+        "Body (Markdown)" => "Corpo (Markdown)",
+        "Save" => "Salvar",
         "Change" => "Mudança",
         "long text changed" => "texto longo alterado",
 
