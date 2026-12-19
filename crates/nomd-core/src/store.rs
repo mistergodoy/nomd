@@ -1058,24 +1058,23 @@ impl Store {
     /// undone or not (a discarded branch's change was in force until the
     /// discard, whose own change puts it back: the `old_value` of neither
     /// is what the priority was at the return), and the current one when
-    /// nothing changed it since. The one given is the change the return
-    /// wrote right after its status ([`Store::return_review`]), none when
-    /// it kept the priority: the event right after a return's status is
-    /// always one of its own, since a return writes more than its status
-    /// (what is missing becomes the item's `review_note`, none in review).
-    /// A return undone, or the status a discard puts back
+    /// nothing changed it since. The one given is the change to the
+    /// priority in the return's own write ([`Store::return_review`]), told
+    /// apart from later writes by what its events share
+    /// (`changes_in_write`), wherever it falls among them: right after the
+    /// status, as it is written now, or after the `review_note`, as
+    /// 16418dc wrote it; none when the return kept the priority. A return
+    /// undone, or the status a discard puts back
     /// ([`crate::branch::DISCARD`]), is not a return.
     pub fn returned_priority(&self, id: i64) -> Result<Option<ReturnedPriority>> {
-        let row: Option<(Option<String>, Option<String>)> = self
+        let row: Option<(i64, Option<String>)> = self
             .conn
             .query_row(
-                "SELECT (SELECT e.old_value FROM events e
+                "SELECT r.id,
+                        (SELECT e.old_value FROM events e
                           WHERE e.target_type = 'item' AND e.target_id = r.target_id
                             AND e.field = 'priority' AND e.id > r.id
-                          ORDER BY e.id LIMIT 1),
-                        (SELECT g.new_value FROM events g
-                          WHERE g.id = r.id + 1 AND g.target_type = 'item'
-                            AND g.target_id = r.target_id AND g.field = 'priority')
+                          ORDER BY e.id LIMIT 1)
                    FROM events r
                   WHERE r.target_type = 'item' AND r.target_id = ?1 AND r.field = 'status'
                     AND r.old_value = 'review' AND r.new_value IN ('open', 'in_progress')
@@ -1085,9 +1084,13 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let Some((was, given)) = row else {
+        let Some((status, was)) = row else {
             return Ok(None);
         };
+        let given = changes_in_write(&self.conn, status)?
+            .into_iter()
+            .find(|(field, _)| field == "priority")
+            .and_then(|(_, p)| p);
         let parse = |v: Option<String>| v.and_then(|p| p.parse::<u8>().ok());
         let before = match parse(was) {
             Some(p) => p,
@@ -1365,8 +1368,9 @@ impl Store {
             };
             field("status", Some(cur.status.as_str()), Some(status.as_str()))?;
             // The priority a return gives (#659) right after its status,
-            // in the same write: `returned_priority` finds it there, and
-            // nowhere else, since a change made later is not the return's.
+            // in the same write: `returned_priority` reads it among the
+            // changes of this write, wherever it falls, and a change made
+            // by a later write is not the return's.
             field(
                 "priority",
                 Some(&cur.priority.to_string()),
@@ -4056,6 +4060,48 @@ fn returned_to(conn: &Connection, submitter: &str) -> Result<Option<String>> {
         |r| r.get(0),
     )?;
     Ok(open.then(|| session_holder(sid)))
+}
+
+/// The changes that the write which recorded event `id` recorded after it
+/// to the same target, in order: `(field, new value)`.
+///
+/// The history keeps no id of a write: its events are told by what they
+/// share (#659). They come one after another (the write lock serializes
+/// writes, and no event is ever deleted: nothing comes between two of the
+/// same write), on the same target, by the same actor (session, branch
+/// and agent), within a second of the first (`at` is taken per statement:
+/// a write may turn a second), each field once (a write changes a field
+/// once). An event on another target, by another actor, later, or of a
+/// field already changed (the status again: another write) ends it. A
+/// later write by the same actor on the same target, in that second and
+/// with no event between, that changes none of the fields this one
+/// changed reads as part of it: nothing in the history tells them apart.
+fn changes_in_write(conn: &Connection, id: i64) -> Result<Vec<(String, Option<String>)>> {
+    let first: Option<String> =
+        conn.query_row("SELECT field FROM events WHERE id = ?1", [id], |r| r.get(0))?;
+    let mut seen: Vec<String> = first.into_iter().collect();
+    let mut stmt = conn.prepare(
+        "SELECT e.field, e.new_value,
+                e.target_type = w.target_type AND e.target_id = w.target_id
+                AND e.session_id IS w.session_id AND e.branch IS w.branch
+                AND e.agent IS w.agent
+                AND strftime('%s', e.at) - strftime('%s', w.at) BETWEEN 0 AND 1
+           FROM events w JOIN events e ON e.id > w.id
+          WHERE w.id = ?1
+          ORDER BY e.id",
+    )?;
+    let mut rows = stmt.query([id])?;
+    let mut changes = Vec::new();
+    while let Some(r) = rows.next()? {
+        let field: Option<String> = r.get(0)?;
+        let same = r.get::<_, Option<bool>>(2)? == Some(true);
+        let Some(field) = field.filter(|f| same && !seen.contains(f)) else {
+            break;
+        };
+        seen.push(field.clone());
+        changes.push((field, r.get(1)?));
+    }
+    Ok(changes)
 }
 
 /// `meta.review_kinds`, as stored: `task,bug,debt` or part of it.

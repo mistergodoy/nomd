@@ -2824,18 +2824,19 @@ fn a_return_from_review_takes_the_priority_over_mcp() {
         r,
         "#2 returned from review -> open: in the to-do list\npriority P2 kept for what is left"
     );
-    // Kept, then changed after the return.
+    // Kept, then changed after the return, by the conversation that takes
+    // the work up again.
     b.ok("start", json!({"id": 4, "review": true}));
     let r = b.ok(
         "set_status",
         json!({"id": 4, "status": "open", "reason": "no fuzzing", "priority": 2}),
     );
     assert!(r.ends_with("\npriority P2 kept for what is left"), "{r}");
-    b.ok("update_item", json!({"id": 4, "priority": 4}));
     b.close();
 
     let mut a = Client::spawn_as(&db, Some("cc-main"));
     a.initialize();
+    a.ok("update_item", json!({"id": 4, "priority": 4}));
     let r = a.ok("start", json!({"id": 1}));
     assert!(
         r.starts_with(&format!(
