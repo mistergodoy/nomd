@@ -1796,8 +1796,19 @@ fn dispatch(
             };
             let second = kind_judge::from_env();
             let same = similar::from_env();
+            let candidates = same
+                .as_ref()
+                .map(|_| similar::candidates(&*store, &ask, None))
+                .transpose()?;
+            // For a decision the judge is asked about, the objective it is
+            // given (#668): the write is refused if it changed meanwhile.
+            let read: Option<Option<String>> = candidates
+                .as_ref()
+                .filter(|_| kind == Kind::Decision)
+                .map(|c| c.objective.clone());
             let (checked, reading) = kind_judge::alongside(second.as_deref(), &reading_ask, || {
-                same.map(|judge| similar::check(&*store, judge.as_ref(), &ask, None))
+                same.zip(candidates)
+                    .map(|(judge, c)| similar::judge(judge.as_ref(), &ask, c))
             });
             let mut warn = String::new();
             let mut found = similar::Found::default();
@@ -1808,28 +1819,31 @@ fn dispatch(
                     }
                     found = f;
                 }
+                // Every decision is checked against the objective before it
+                // is recorded (#668): one that could not be is not.
+                Some(Err(e)) if matches!(read, Some(Some(_))) => {
+                    anyhow::bail!("{}", similar::objective_not_run(&e));
+                }
                 Some(Err(e)) => warn = similar::not_run(kind, &e),
                 None => {}
             }
             let text = format!("{title}\n{}", body.as_deref().unwrap_or(""));
             // A decision that diverges from the objective goes to the owner
             // in the same write (#668).
-            let (id, asked) = match found.objective_question(&title) {
-                Some(ask) => {
-                    let (id, task) = store.create_item_asking_owner(new, ask)?;
-                    (id, Some(task))
-                }
-                None => (store.create_item(new)?, None),
-            };
+            let created = similar::create(store, new, &found, read.as_ref().map(|r| r.as_deref()))?;
+            let id = created.id;
             outln!("created #{id}");
             let cited = store.unlinked_citations(id, &text, "")?;
             let tags = store.show(id)?.tags;
+            if created.unchecked {
+                out!("{}", similar::unchecked_note(id, Via::Cli));
+            }
             // The question to the owner first (#668), then what a decision
             // contradicts (#494), then what it bears on, then what the
             // second opinion read.
             out!(
                 "{warn}{}{}{}{}{}",
-                found.objective_note(id, asked, Via::Cli),
+                found.objective_note(id, created.asked, Via::Cli),
                 found.conflicts(id, Via::Cli),
                 found.links(id, Via::Cli),
                 similar::citation_note(id, &cited, &found.suggested(), Via::Cli),
@@ -1967,6 +1981,9 @@ fn dispatch(
                             ""
                         };
                         outln!("the project objective {p:.2}{mark}");
+                    }
+                    if !found.unanswered.is_empty() {
+                        outln!("not answered: {}", found.unanswered.join(", "));
                     }
                 }
                 None => {

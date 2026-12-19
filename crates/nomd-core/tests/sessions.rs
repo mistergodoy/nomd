@@ -1060,6 +1060,47 @@ fn the_objective_comes_below_the_brief() {
     );
 }
 
+/// #668: the value before is read under the write lock. A store that read
+/// no objective, then waited for the lock while another connection wrote
+/// one, records an update of that one, not a second create from nothing.
+#[test]
+fn the_objective_written_meanwhile_is_what_the_next_write_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("state.db");
+    let mut late = Store::open(&path, Actor::default()).unwrap();
+    let lock = rusqlite::Connection::open(&path).unwrap();
+    lock.execute_batch(
+        "BEGIN IMMEDIATE;
+         INSERT INTO meta(key, value) VALUES ('objective', 'Written by the other one.');",
+    )
+    .unwrap();
+    let writer = std::thread::spawn(move || {
+        late.set_objective("Written late.").unwrap();
+        late
+    });
+    // Long enough for `late` to read and wait on the lock; its busy
+    // timeout is longer.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    lock.execute_batch("COMMIT").unwrap();
+    let late = writer.join().unwrap();
+    assert_eq!(late.objective().unwrap().as_deref(), Some("Written late."));
+    let events: Vec<(String, Option<String>)> = late
+        .connection()
+        .prepare(
+            "SELECT action, old_value FROM events
+              WHERE target_type = 'project' AND target_id = 'objective' ORDER BY id",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        events,
+        [("update".into(), Some("Written by the other one.".into()))]
+    );
+}
+
 /// #668: a decision that diverges from the objective is created with
 /// its question to the owner, in one write.
 #[test]

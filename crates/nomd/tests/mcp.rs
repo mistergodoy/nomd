@@ -102,6 +102,23 @@ impl Client {
         }
     }
 
+    /// The response to request `id`, sent before with [`Client::send`].
+    fn response(&mut self, id: i64) -> Value {
+        loop {
+            let mut line = String::new();
+            assert!(
+                self.stdout.read_line(&mut line).unwrap() > 0,
+                "server closed stdout"
+            );
+            let msg: Value = serde_json::from_str(&line)
+                .unwrap_or_else(|e| panic!("stdout is not JSON-RPC ({e}): {line}"));
+            if msg["id"] == json!(id) {
+                return msg;
+            }
+            self.skipped.push(msg);
+        }
+    }
+
     /// Calls a tool; returns (is_error, text).
     fn call(&mut self, tool: &str, args: Value) -> (bool, String) {
         let resp = self.request("tools/call", json!({"name": tool, "arguments": args}));
@@ -1979,6 +1996,91 @@ fn a_decision_that_diverges_from_the_objective_goes_to_the_owner() {
     assert_eq!(asked[0]["state"]["new_item"]["kind"], "decision");
     assert_eq!(asked[0]["state"]["objective"], objective);
     assert!(asked[0]["questions"].get("objective").is_some(), "{got:?}");
+}
+
+/// #668: while the project has an objective, a decision whose check did
+/// not run is not created; a task still is.
+#[test]
+fn a_decision_unchecked_against_the_objective_is_not_created() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    Store::open(&db, Actor::default())
+        .unwrap()
+        .set_objective("Never lose an upload.")
+        .unwrap();
+    // An answer without the objective's reading.
+    let (url, _) = serve_recorded(r#"{"answers": {}}"#);
+    let mut c = Client::spawn_with(
+        &db,
+        None,
+        &[
+            ("NOMD_KIND_JUDGE", "jev"),
+            ("NOMD_KIND_JUDGE_URL", &url),
+            ("TYPESAFE_API_KEY", "test-key"),
+        ],
+    );
+    c.initialize();
+    let refused = c.refused(
+        "create_item",
+        json!({"kind": "decision", "title": "Uploads are never retried"}),
+    );
+    assert!(
+        refused.contains(
+            "not created: the check of the decision did not run (Jev's answer has no \
+             'objective'), and the project has an objective"
+        ),
+        "{refused}"
+    );
+    assert_eq!(c.ok("list_items", json!({})).trim(), "(nothing)");
+    let out = c.ok("create_item", json!({"title": "Retry the upload"}));
+    assert!(out.starts_with("created #1\n"), "{out}");
+    c.close();
+}
+
+/// #668: a decision read against an objective that changed before its
+/// write is not created: the reading is of another objective.
+#[test]
+fn a_decision_read_against_an_objective_changed_since_is_not_created() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    Store::open(&db, Actor::default())
+        .unwrap()
+        .set_objective("Never lose an upload.")
+        .unwrap();
+    let (url, arrivals, release) = serve_held(r#"{"answers": {"objective": {"noul": 0.1}}}"#);
+    let mut c = Client::spawn_with(
+        &db,
+        None,
+        &[
+            ("NOMD_KIND_JUDGE", "jev"),
+            ("NOMD_KIND_JUDGE_URL", &url),
+            ("TYPESAFE_API_KEY", "test-key"),
+        ],
+    );
+    c.initialize();
+    c.send(json!({
+        "jsonrpc": "2.0", "id": 900, "method": "tools/call",
+        "params": {"name": "create_item", "arguments": {
+            "kind": "decision",
+            "title": "Uploads are dropped after one failure"
+        }}
+    }));
+    arrivals
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the judge was not asked");
+    // The owner rewrites the objective while Jev reads the decision.
+    Store::open(&db, Actor::default())
+        .unwrap()
+        .set_objective("Ship fast, whatever is lost.")
+        .unwrap();
+    release.send(()).unwrap();
+    let resp = c.response(900);
+    let result = &resp["result"];
+    assert_eq!(result["isError"], json!(true), "{resp}");
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("the project objective changed"), "{text}");
+    assert_eq!(c.ok("list_items", json!({})).trim(), "(nothing)");
+    c.close();
 }
 
 /// #175: work may start from a show or a set_status, without a claim; both

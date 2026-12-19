@@ -382,7 +382,12 @@ nomd context --prompt "fix the upload retry" # shows what the judge kept and dro
   it. Here you decide, not the agent: a decision Jev reads so from 0.6 is
   created together with a question to you, a task waiting on you (`nomd
   web` shows it under Waiting on you) with three answers: keep the
-  decision, discard it, or change the objective. Against an objective
+  decision, discard it, or change the objective. A decision is never
+  recorded unchecked while there is an objective: if Jev does not answer,
+  or the objective changes while it reads, the decision is refused and
+  the agent tries again (with no judge configured at all, it is recorded
+  with a note to read it against the objective). `nomd import-md` checks
+  each decision it brings the same way. Against an objective
   written for the test, 12 decisions written to diverge from it came from
   0.64 in two runs (ten from 0.87); 12 written to agree with it, or to
   settle what it does not speak to, never passed 0.47; the 104 live

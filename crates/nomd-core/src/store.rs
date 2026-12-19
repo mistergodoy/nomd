@@ -104,6 +104,10 @@ pub struct OwnerQuestion {
     pub choices: Vec<Choice>,
 }
 
+/// What makes the [`OwnerQuestion`] about an item once it exists, given its
+/// id ([`Store::create_checked_decision`]).
+pub type AskOwner<'a> = Box<dyn FnOnce(i64) -> OwnerQuestion + 'a>;
+
 /// The to-do list as `todo` shows it ([`Store::todo_view`]).
 #[derive(Debug, Clone, Default)]
 pub struct TodoView {
@@ -930,6 +934,38 @@ impl Store {
             .map(drop)
         })?;
         Ok((id, task))
+    }
+
+    /// [`Store::create_item`] for a decision a judge checked against the
+    /// project objective (#668), `read` being the objective it was given
+    /// (`None`: there was none). In one transaction: refused, nothing
+    /// created, when the objective is no longer that one (it changed while
+    /// the judge read the decision, and the reading is of another
+    /// objective); with `ask` (the judge read it as diverging), created
+    /// with that question to the owner, as
+    /// [`Store::create_item_asking_owner`] does. Returns the item's id and
+    /// the question's task, if any.
+    pub fn create_checked_decision(
+        &mut self,
+        new: NewItem,
+        read: Option<&str>,
+        ask: Option<AskOwner<'_>>,
+    ) -> Result<(i64, Option<i64>)> {
+        self.atomically(|s| {
+            if s.objective()?.as_deref() != read {
+                return Err(Error::invalid(
+                    "the project objective changed while the decision was being checked against \
+                     it: nothing was created. Try again: it is checked against the objective as \
+                     it is now",
+                ));
+            }
+            match ask {
+                Some(ask) => s
+                    .create_item_asking_owner(new, ask)
+                    .map(|(id, task)| (id, Some(task))),
+                None => s.create_item(new).map(|id| (id, None)),
+            }
+        })
     }
 
     /// Applies the fields set in `patch`, then its references and tags
@@ -5286,12 +5322,18 @@ impl Store {
                  mission; what the project is goes in the brief, the rest in decisions"
             )));
         }
-        let old = self.objective()?;
         let new = (!text.is_empty()).then_some(text);
-        if old.as_deref() == new {
+        if self.objective()?.as_deref() == new {
             return Ok(false);
         }
         self.write(|w| {
+            // Read again under the lock: another connection may have
+            // written it since, and the event says what this write changed
+            // (two first writes are a create and an update, not two creates).
+            let old = meta_value(w.conn, "objective")?;
+            if old.as_deref() == new {
+                return Ok(false);
+            }
             match new {
                 Some(t) => w.conn.execute(
                     "INSERT INTO meta(key, value) VALUES ('objective', ?1)
@@ -5317,9 +5359,9 @@ impl Store {
                 Some("objective"),
                 old.as_deref(),
                 new,
-            )
-        })?;
-        Ok(true)
+            )?;
+            Ok(true)
+        })
     }
 
     /// Replaces the brief (an empty text clears it). Returns `false` when
@@ -5356,12 +5398,16 @@ impl Store {
                  are; move details into notes, decisions or rules"
             )));
         }
-        let old = self.brief()?;
         let new = (!text.is_empty()).then_some(text);
-        if old.as_deref() == new {
+        if self.brief()?.as_deref() == new {
             return Ok(false);
         }
         self.write(|w| {
+            // Read again under the lock, as the objective is.
+            let old = meta_value(w.conn, "brief")?;
+            if old.as_deref() == new {
+                return Ok(false);
+            }
             match new {
                 Some(t) => w.conn.execute(
                     "INSERT INTO meta(key, value) VALUES ('brief', ?1)
@@ -5382,9 +5428,9 @@ impl Store {
                 Some("brief"),
                 old.as_deref(),
                 new,
-            )
-        })?;
-        Ok(true)
+            )?;
+            Ok(true)
+        })
     }
 
     pub fn get_session(&self, id: i64) -> Result<Option<Session>> {

@@ -51,6 +51,14 @@
 //! stop the import halfway: it is kept as a note, as a brief too long for
 //! any session is, and the report names it (#279). Importing the file
 //! again finds that note and writes nothing.
+//!
+//! A decision is checked against the project objective before it is
+//! written, as every new decision is (#668), when the caller gives the
+//! check ([`Store::import_entries_checked`], `nomd import-md` with its
+//! judge): one read as diverging comes in with a question to the owner,
+//! and the report names both. A check that does not run stops the import
+//! there, since the decision would come in unchecked; importing the file
+//! again goes on from it.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -60,7 +68,7 @@ use rusqlite::OptionalExtension;
 
 use crate::markdown::{Fenced, Fences, Line};
 use crate::model::{Kind, NewItem, RefKind, Status};
-use crate::{Kept, Result, Store};
+use crate::{AskOwner, Error, Kept, Result, Store};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileClass {
@@ -679,7 +687,21 @@ pub struct ImportReport {
     /// pending handoffs it would pass what the start of every session
     /// reads whole (#279). Counted in `items` too.
     pub as_notes: Vec<AsNote>,
+    /// Decisions read as diverging from the project objective (#668), each
+    /// with the task that puts it to the owner (not counted in `items`).
+    pub asked: Vec<(i64, i64)>,
+    /// Decisions written while the project has an objective with nothing
+    /// to check them against it: no [`DecisionCheck`] was given.
+    pub unchecked: Vec<i64>,
 }
+
+/// What an import asks of each decision before it writes it, when the
+/// project has an objective (#668), as the creation of a decision asks
+/// its judge: given the objective, the decision's title and body, the
+/// question to the owner when the decision diverges from it, or `None`
+/// when it does not; an error, saying why, when the check did not run.
+pub type DecisionCheck<'a> = dyn FnMut(&str, &str, Option<&str>) -> std::result::Result<Option<AskOwner<'static>>, String>
+    + 'a;
 
 /// A handoff or a brief the import kept as a note.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -801,9 +823,75 @@ impl Store {
         self.create_item(new)
     }
 
+    /// Writes the decision `new` an import of `source` brings (#668). With
+    /// `check`, and an objective, it is checked against the objective
+    /// first, as the creation of a decision is, and written in one
+    /// transaction with its question to the owner when it diverges
+    /// ([`Store::create_checked_decision`]); a check that did not run, or
+    /// an objective changed meanwhile, stops the import there, an error:
+    /// what came before stays, and importing the file again goes on from
+    /// it. Without `check`, one written while there is an objective is
+    /// told in `report.unchecked`.
+    fn import_decision(
+        &mut self,
+        new: NewItem,
+        source: &str,
+        check: Option<&mut DecisionCheck<'_>>,
+        report: &mut ImportReport,
+    ) -> Result<i64> {
+        let objective = self.objective()?;
+        let Some(check) = check else {
+            let id = self.create_item(new)?;
+            if objective.is_some() {
+                report.unchecked.push(id);
+            }
+            return Ok(id);
+        };
+        let title = new.title.clone();
+        let stop = |why: &str| {
+            Error::invalid(format!(
+                "{source}: the decision \"{title}\" was not imported, nor what follows it: {why}. \
+                 What came before it is imported: import the file again to go on"
+            ))
+        };
+        let ask = match &objective {
+            Some(o) => check(o, &new.title, new.body.as_deref()).map_err(|why| {
+                stop(&format!(
+                    "its check against the project objective did not run ({why}), and every \
+                     decision is checked against it before it is recorded"
+                ))
+            })?,
+            None => None,
+        };
+        let (id, task) = self
+            .create_checked_decision(new, objective.as_deref(), ask)
+            .map_err(|e| match e {
+                Error::Invalid(why) => stop(&why),
+                e => e,
+            })?;
+        if let Some(task) = task {
+            report.asked.push((id, task));
+        }
+        Ok(id)
+    }
+
     /// Writes the entries of one file. `source` is recorded as a file
     /// reference of each item.
     pub fn import_entries(&mut self, source: &str, entries: &[Entry]) -> Result<ImportReport> {
+        self.import_entries_checked(source, entries, None)
+    }
+
+    /// [`Store::import_entries`], each decision checked against the project
+    /// objective by `check` before it is written (#668: every decision is).
+    /// A check that does not run, or an objective that changes while one
+    /// runs, stops the import there, an error: what came before stays, and
+    /// importing the file again goes on from it.
+    pub fn import_entries_checked(
+        &mut self,
+        source: &str,
+        entries: &[Entry],
+        mut check: Option<&mut DecisionCheck<'_>>,
+    ) -> Result<ImportReport> {
         // A markdown file may hold a key: it comes in masked (#169), not
         // refused, or one secret would stop the whole import.
         let entries: Vec<Entry> = entries.iter().map(Entry::masked).collect();
@@ -849,7 +937,11 @@ impl Store {
                     {
                         new.parent_id = None;
                     }
-                    let id = self.create_item(new)?;
+                    let id = if *kind == Kind::Decision {
+                        self.import_decision(new, source, check.as_deref_mut(), &mut report)?
+                    } else {
+                        self.create_item(new)?
+                    };
                     taken.insert(id);
                     ids[n] = Some(id);
                     if *done {

@@ -1628,6 +1628,12 @@ impl Nomd {
                 .transpose()?;
             Ok((candidates, crate::kind_judge::topics(s)?))
         })?;
+        // For a decision the judge is asked about, the objective it is
+        // given (#668): the write is refused if it changed meanwhile.
+        let read: Option<Option<String>> = candidates
+            .as_ref()
+            .filter(|_| kind == Kind::Decision)
+            .map(|c| c.objective.clone());
         // Both judges at once, before the item exists (#314, the owner's
         // answer of 14/12/2026): a call cancelled while they read creates
         // nothing, and the creation waits for the slower, not for both.
@@ -1653,20 +1659,21 @@ impl Nomd {
                 }
                 found = f;
             }
+            // Every decision is checked against the objective before it is
+            // recorded (#668): one that could not be is not.
+            Some(Err(e)) if matches!(read, Some(Some(_))) => {
+                return Err(crate::similar::objective_not_run(&e));
+            }
             Some(Err(e)) => warn = crate::similar::not_run(kind, &e),
             None => {}
         }
         let text = format!("{title}\n{}", body.as_deref().unwrap_or(""));
-        let (id, asked, tags, cited, rounds) = self.with(true, |s| {
+        let (created, tags, cited, rounds) = self.with(true, |s| {
             // A decision that diverges from the objective goes to the
             // owner in the same write (#668).
-            let (id, asked) = match found.objective_question(&title) {
-                Some(ask) => {
-                    let (id, task) = s.create_item_asking_owner(new, ask)?;
-                    (id, Some(task))
-                }
-                None => (s.create_item(new)?, None),
-            };
+            let created =
+                crate::similar::create(s, new, &found, read.as_ref().map(|r| r.as_deref()))?;
+            let id = created.id;
             // A subagent while a review round is open (#431): if this is a
             // finding of the round, it belongs there.
             let rounds = if s.actor().agent.is_some() {
@@ -1675,13 +1682,18 @@ impl Nomd {
                 Vec::new()
             };
             Ok((
-                id,
-                asked,
+                created,
                 s.show(id)?.tags,
                 s.unlinked_citations(id, &text, "")?,
                 rounds,
             ))
         })?;
+        let id = created.id;
+        let unchecked = if created.unchecked {
+            crate::similar::unchecked_note(id, Via::Mcp)
+        } else {
+            String::new()
+        };
         let rounds: String = rounds
             .iter()
             .map(|r| {
@@ -1696,8 +1708,8 @@ impl Nomd {
         // The question to the owner first (#668), then what a decision
         // contradicts (#494), then what it bears on.
         let links = format!(
-            "{}{}{}{}",
-            found.objective_note(id, asked, Via::Mcp),
+            "{unchecked}{}{}{}{}",
+            found.objective_note(id, created.asked, Via::Mcp),
             found.conflicts(id, Via::Mcp),
             found.links(id, Via::Mcp),
             crate::similar::citation_note(id, &cited, &found.suggested(), Via::Mcp)

@@ -445,6 +445,9 @@ pub fn import_md(
         outln!("(no markdown files)");
         return Ok(());
     }
+    // Each decision is checked against the project objective before it is
+    // written, as a new one is (#668), by the judge of a creation.
+    let judge = crate::similar::from_env();
     for file in files {
         let raw = std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
         // UTF-16 read as text; what does not read whole is refused, never
@@ -462,7 +465,15 @@ pub fn import_md(
         outln!("{source} ({class:?}): {} entr(ies)", entries.len());
         out!("{}", describe(&entries));
         if apply {
-            let r = store.import_entries(&source, &entries)?;
+            let r = match &judge {
+                Some(j) => {
+                    let mut check = |objective: &str, title: &str, body: Option<&str>| {
+                        crate::similar::objective_check(j.as_ref(), objective, title, body)
+                    };
+                    store.import_entries_checked(&source, &entries, Some(&mut check))?
+                }
+                None => store.import_entries(&source, &entries)?,
+            };
             let brief = if r.brief { ", the brief" } else { "" };
             outln!(
                 "  imported: {} item(s), {} rule(s), {} handoff(s){brief}; {} already there; \
@@ -489,6 +500,22 @@ pub fn import_md(
                     n.what,
                     n.id,
                     nomd_core::context::START_BUDGET
+                );
+            }
+            for (decision, task) in &r.asked {
+                outln!(
+                    "  Jev reads decision #{decision} as diverging from the project objective: \
+                     the owner settles it. Task #{task} waits on them (awaiting_owner): keep the \
+                     decision, discard it, or change the objective (nomd answer {task} <letter>)"
+                );
+            }
+            if !r.unchecked.is_empty() {
+                let ids: Vec<String> = r.unchecked.iter().map(|i| format!("#{i}")).collect();
+                outln!(
+                    "  decision(s) {} not checked against the project objective: no judge runs \
+                     here (Jev, with TYPESAFE_API_KEY, and NOMD_KIND_JUDGE unset or jev). Read \
+                     them against the objective: one that diverges is the owner's to settle",
+                    ids.join(", ")
                 );
             }
         }

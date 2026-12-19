@@ -1166,6 +1166,161 @@ fn a_decision_against_the_objective_goes_to_the_owner() {
     assert!(ok(d, &db, &["objective"]).starts_with("(no objective yet"));
 }
 
+/// #668: while the project has an objective, a decision whose check did
+/// not run is not recorded (every decision is checked against it before
+/// it is); other items are, as before. With no judge at all, a decision
+/// is recorded and said to be unchecked.
+#[test]
+fn a_decision_unchecked_against_the_objective_is_not_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let d = dir.path();
+    ok(d, &db, &["init"]);
+    ok(d, &db, &["objective", "--set", "Never lose an upload."]);
+    // An answer without the objective's reading: the check did not run.
+    let url = serve_always(r#"{"answers": {}}"#.into());
+    let run = |args: &[&str]| {
+        process::command(env!("CARGO_BIN_EXE_nomd"))
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env("NOMD_RELEVANCE", "off")
+            .env("NOMD_KIND_JUDGE", "jev")
+            .env("NOMD_KIND_JUDGE_URL", &url)
+            .env("TYPESAFE_API_KEY", "test-key")
+            .env("NOMD_DB", &db)
+            .current_dir(d)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let out = run(&["add", "Uploads are never retried", "-k", "decision"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains(
+            "not created: the check of the decision did not run (Jev's answer has no \
+             'objective'), and the project has an objective"
+        ),
+        "{err}"
+    );
+    assert_eq!(ok(d, &db, &["ls"]).trim(), "(nothing)");
+    // A task is not checked against the objective: created, with the note.
+    let out = run(&["add", "Retry the upload"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).starts_with("created #1\n"));
+    // No judge: recorded, and said to be unchecked.
+    let said = ok(
+        d,
+        &db,
+        &["add", "Uploads are never retried", "-k", "decision"],
+    );
+    assert!(
+        said.starts_with(
+            "created #2\nnote: decision #2 was not checked against the project objective"
+        ),
+        "{said}"
+    );
+    // Without an objective, nothing changes for a decision.
+    ok(d, &db, &["objective", "--clear"]);
+    let said = ok(
+        d,
+        &db,
+        &["add", "Uploads go through the queue", "-k", "decision"],
+    );
+    assert_eq!(said, "created #3\n");
+    let out = run(&["add", "Uploads wait in the queue", "-k", "decision"]);
+    assert!(out.status.success());
+}
+
+/// #668: `import-md` checks each decision it brings against the objective
+/// before it writes it, as `add` does; a check that does not run stops
+/// the import there, and importing again goes on from it.
+#[test]
+fn import_md_checks_each_decision_against_the_objective() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    std::fs::write(
+        d.join("decisions.md"),
+        "# Decisions\n\n## Only Claude Code is supported\n\nCodex is refused.\n\n\
+         ## Items live in SQLite\n\nOne file, no server.\n",
+    )
+    .unwrap();
+    let import = |db: &Path, body: &str| {
+        let url = serve_always(body.into());
+        process::command(env!("CARGO_BIN_EXE_nomd"))
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env("NOMD_RELEVANCE", "off")
+            .env("NOMD_KIND_JUDGE", "jev")
+            .env("NOMD_KIND_JUDGE_URL", &url)
+            .env("TYPESAFE_API_KEY", "test-key")
+            .env("NOMD_DB", db)
+            .current_dir(d)
+            .args(["import-md", "decisions.md", "--apply"])
+            .output()
+            .unwrap()
+    };
+    let db = d.join("state.db");
+    ok(d, &db, &["init"]);
+    ok(
+        d,
+        &db,
+        &["objective", "--set", "A local memory for any harness."],
+    );
+    let out = import(&db, r#"{"answers": {"objective": {"noul": 0.9}}}"#);
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{said}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        said.contains(
+            "Jev reads decision #1 as diverging from the project objective: the owner settles \
+             it. Task #2 waits on them (awaiting_owner)"
+        ) && said.contains("Task #4 waits on them"),
+        "{said}"
+    );
+    assert!(ok(d, &db, &["show", "2"]).contains("status: awaiting_owner"));
+
+    // A check that does not run: nothing of the decision, the import
+    // stops; once the check runs, importing again brings it.
+    let stopped = d.join("stopped.db");
+    ok(d, &stopped, &["init"]);
+    ok(
+        d,
+        &stopped,
+        &["objective", "--set", "A local memory for any harness."],
+    );
+    let out = import(&stopped, r#"{"answers": {}}"#);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("was not imported, nor what follows it: its check against the project objective did not run (Jev's answer has no 'objective')"),
+        "{err}"
+    );
+    assert_eq!(ok(d, &stopped, &["ls"]).trim(), "(nothing)");
+    let out = import(&stopped, r#"{"answers": {"objective": {"noul": 0.1}}}"#);
+    assert!(out.status.success());
+    assert_eq!(
+        ok(d, &stopped, &["ls", "-k", "decision"]).lines().count(),
+        2
+    );
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("diverging"));
+
+    // No judge: imported, and said to be unchecked.
+    let off = d.join("off.db");
+    ok(d, &off, &["init"]);
+    ok(
+        d,
+        &off,
+        &["objective", "--set", "A local memory for any harness."],
+    );
+    let said = ok(d, &off, &["import-md", "decisions.md", "--apply"]);
+    assert!(
+        said.contains("decision(s) #1, #2 not checked against the project objective"),
+        "{said}"
+    );
+}
+
 /// #245: what `add` refuses never reaches the judge: a secret is refused
 /// before it leaves the machine, invalid input before a call.
 #[test]

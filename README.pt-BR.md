@@ -105,9 +105,10 @@ chave, a seleção é só mecânica.
   assume os handoffs dessa branch. Um **brief do projeto** curto (o que é o
   projeto, a stack, onde fica cada coisa) abre toda sessão, e abaixo dele o
   **objetivo**: aonde o projeto quer chegar, nas suas palavras. Toda decisão
-  nova é conferida com ele, e a que diverge vai para você como pergunta (uma
-  tarefa esperando você, com três respostas: manter a decisão, descartá-la
-  ou mudar o objetivo).
+  nova (as do `import-md` também) é conferida com ele antes de ser gravada,
+  e a que diverge vai para você como pergunta (uma tarefa esperando você,
+  com três respostas: manter a decisão, descartá-la ou mudar o objetivo);
+  a que não pôde ser conferida não é gravada.
 - **Busca** que funciona em português e em inglês: sem acentos, plurais
   reduzidos, radicais do Snowball, sobre o FTS5 do SQLite com BM25. Sem
   tokenizador próprio, então o arquivo abre em qualquer ferramenta de SQLite.

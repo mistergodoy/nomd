@@ -26,19 +26,29 @@
 //!
 //! A new decision is also checked against the project's objective
 //! (`Store::objective`, #668, the owner's request of 19/12/2026: where the
-//! project wants to go; every decision is checked against it, and one that
-//! diverges is the owner's to settle), in the same request. Read so from
-//! [`OBJECTIVE_MIN`], the decision is created and, in the same write, a
-//! question goes to the owner ([`Found::objective_question`],
-//! `Store::create_item_asking_owner`): a task waiting on them
+//! project wants to go; every decision is checked against it before it is
+//! recorded, and one that diverges is the owner's to settle), in the same
+//! request. Read so from [`OBJECTIVE_MIN`], the decision is created and,
+//! in the same write, a question goes to the owner
+//! ([`Found::objective_question`], [`create`]): a task waiting on them
 //! (`awaiting_owner`), linked to the decision, with three alternatives:
 //! keep the decision, discard it, or change the objective. Here the owner
-//! decides, not the agent: the objective is theirs.
+//! decides, not the agent: the objective is theirs. The write is refused
+//! when the objective changed while Jev read the decision
+//! (`Store::create_checked_decision`): the reading is of another
+//! objective. An answer that leaves out what a decision contradicts keeps
+//! the rest, the objective's reading with it, and names what it left out
+//! ([`Reading::unanswered`]); one without the objective's is not read.
+//! `nomd import-md` checks each decision it brings the same way
+//! ([`objective_check`]).
 //!
 //! Same switch as the kind judge (`NOMD_KIND_JUDGE`, `NOMD_KIND_JUDGE_MODEL`,
 //! `NOMD_KIND_JUDGE_URL`): Jev by default, with `TYPESAFE_API_KEY`; with
-//! `off`, or `claude`, or without the key, no check. A failure or a
-//! timeout never stops the creation.
+//! `off`, or `claude`, or without the key, no check (a decision created so
+//! while there is an objective says it went unchecked: [`unchecked_note`]).
+//! A failure or a timeout never stops the creation, but for a decision
+//! while the project has an objective: unchecked, it is not recorded
+//! ([`objective_not_run`]).
 //!
 //! Asking both in one request was measured against asking each alone, on
 //! the requests the binary builds for this project's 216 live items, with
@@ -71,7 +81,7 @@
 use std::time::Duration;
 
 use nomd_core::render::one_line;
-use nomd_core::{Choice, Item, Kind, OwnerQuestion, Rule, Store};
+use nomd_core::{AskOwner, Choice, Item, Kind, NewItem, OwnerQuestion, Rule, Store};
 use serde_json::{Map, Value, json};
 
 use crate::judge::jev;
@@ -205,6 +215,11 @@ pub struct Reading {
     /// For a new decision, when the project has an objective: how sure it
     /// is that the decision diverges from it (#668).
     pub objective: Option<f64>,
+    /// The decisions, notes and rules asked about that the answer left
+    /// out, as a note names them (`#5 (decision: title)`, `rule R3
+    /// (text)`): not read as "no contradiction", nor as a reason to drop
+    /// the rest of the answer, the objective's above all.
+    pub unanswered: Vec<String>,
 }
 
 pub trait SimilarJudge {
@@ -298,6 +313,9 @@ pub struct Found {
     /// The project's objective (a new decision only, when there is one),
     /// with how sure it is that the decision diverges from it (#668).
     pub objective: Option<(String, f64)>,
+    /// What the judge was asked about as contradicted and did not answer
+    /// ([`Reading::unanswered`]).
+    pub unanswered: Vec<String>,
 }
 
 impl Found {
@@ -312,16 +330,16 @@ impl Found {
 
     /// The question the decision titled `title` puts to the owner when it
     /// diverges from the objective (#668, [`Found::diverges`]), given its
-    /// id once created (`Store::create_item_asking_owner`): a task waiting
+    /// id once created (`Store::create_checked_decision`): a task waiting
     /// on them, with what to do after each answer. `None` when it does not
     /// diverge.
-    pub fn objective_question<'a>(
-        &'a self,
-        title: &'a str,
-    ) -> Option<impl FnOnce(i64) -> OwnerQuestion + 'a> {
+    pub fn objective_question(&self, title: &str) -> Option<AskOwner<'static>> {
         let p = self.diverges()?;
-        let (objective, _) = self.objective.as_ref()?;
-        Some(move |id| objective_question(id, title, objective, p))
+        let (objective, _) = self.objective.clone()?;
+        let title = title.to_owned();
+        Some(Box::new(move |id| {
+            objective_question(id, &title, &objective, p)
+        }))
     }
 
     /// What the creation of decision `id` says when it went to the owner
@@ -489,7 +507,17 @@ impl Found {
             )
             .collect();
         lines.sort_by(|a, b| b.0.total_cmp(&a.0));
-        lines.into_iter().map(|(_, l)| l).collect()
+        let mut out: String = lines.into_iter().map(|(_, l)| l).collect();
+        if !self.unanswered.is_empty() {
+            out.push_str(&format!(
+                "note: Jev did not say whether decision #{id} diverges from or contradicts {}: \
+                 look at them yourself. One it replaces is discarded and linked ({}); if one \
+                 of them is wrong, correct it; if both hold, leave them.\n",
+                self.unanswered.join(", "),
+                via.link(id, "supersedes", "<it>")
+            ));
+        }
+        out
     }
 }
 
@@ -552,16 +580,111 @@ pub fn rule_start(text: &str) -> String {
 }
 
 /// The note that the check did not run, with why: for a decision, the
-/// check of what it contradicts did not run either (#494), nor the one
-/// against the project's objective (#668).
+/// check of what it contradicts did not run either (#494). Not for a
+/// decision while the project has an objective: that one is not created
+/// ([`objective_not_run`], #668).
 pub fn not_run(kind: Kind, why: &str) -> String {
     let what = if kind == Kind::Decision {
         "the check for the same item already recorded, and for what the decision diverges from \
-         or contradicts (the project objective included),"
+         or contradicts,"
     } else {
         "the check for the same item already recorded"
     };
     format!("note: {what} did not run: {why}\n")
+}
+
+/// Why a decision is not created when its check did not run (`why`) and
+/// the project has an objective (#668): every decision is checked against
+/// the objective before it is recorded, so one that could not be is not.
+pub fn objective_not_run(why: &str) -> String {
+    format!(
+        "not created: the check of the decision did not run ({why}), and the project has an \
+         objective: every decision is checked against it before it is recorded (#668). Try \
+         again in a moment; if the check keeps failing, keep the decision in the body of the \
+         work it came from and record it once the check runs."
+    )
+}
+
+/// The note on decision `id`, created with no judge while the project has
+/// an objective (#668): nothing checked it against the objective, so the
+/// agent reads it against it, as the objective's heading at the start of a
+/// session says.
+pub fn unchecked_note(id: i64, via: Via) -> String {
+    let ask = match via {
+        Via::Mcp => "set_status awaiting_owner",
+        Via::Cli => "nomd status <task> awaiting_owner --reason ... --choice ...",
+    };
+    format!(
+        "note: decision #{id} was not checked against the project objective: no judge runs here \
+         (Jev, with TYPESAFE_API_KEY, and NOMD_KIND_JUDGE unset or jev). Read it against the \
+         objective yourself: if it diverges, the owner settles it, as a task waiting on them \
+         ({ask}) linked to #{id}.\n"
+    )
+}
+
+/// An item [`create`] wrote.
+pub struct Created {
+    pub id: i64,
+    /// The task that puts it to the owner, when the judge read it as
+    /// diverging from the objective (#668).
+    pub asked: Option<i64>,
+    /// A decision written with no judge while the project has an
+    /// objective ([`unchecked_note`]).
+    pub unchecked: bool,
+}
+
+/// Creates `new` once its check is over (#668). `read` is, for a decision
+/// the judge was asked about, the project objective as the judge was
+/// given it (`Some(None)`: there was none); `None` for any other item, and
+/// for a decision no judge was asked about. A checked decision is written
+/// by [`Store::create_checked_decision`]: refused if the objective changed
+/// meanwhile, and with its question to the owner when the judge read it
+/// as diverging ([`Found::objective_question`]).
+pub fn create(
+    store: &mut Store,
+    new: NewItem,
+    found: &Found,
+    read: Option<Option<&str>>,
+) -> nomd_core::Result<Created> {
+    if let Some(read) = read {
+        let ask = found.objective_question(&new.title);
+        let (id, asked) = store.create_checked_decision(new, read, ask)?;
+        return Ok(Created {
+            id,
+            asked,
+            unchecked: false,
+        });
+    }
+    let decision = new.kind == Kind::Decision;
+    let id = store.create_item(new)?;
+    Ok(Created {
+        id,
+        asked: None,
+        unchecked: decision && store.objective()?.is_some(),
+    })
+}
+
+/// Checks a decision, `title` and `body`, against the project objective
+/// alone (#668): what an import asks of each decision it brings
+/// (`Store::import_entries_checked`). The question to the owner when the
+/// judge reads it as diverging, `None` when it does not; an error when the
+/// check did not run.
+pub fn objective_check(
+    judge: &dyn SimilarJudge,
+    objective: &str,
+    title: &str,
+    body: Option<&str>,
+) -> Result<Option<AskOwner<'static>>, String> {
+    let new = New {
+        kind: Kind::Decision,
+        title,
+        body,
+    };
+    let c = Candidates {
+        objective: Some(objective.to_owned()),
+        ..Candidates::default()
+    };
+    Ok(self::judge(judge, &new, c)?.objective_question(title))
 }
 
 /// The note on the items a text of `id` cites as `#N` with no link
@@ -687,6 +810,7 @@ pub fn judge(judge: &dyn SimilarJudge, new: &New<'_>, c: Candidates) -> Result<F
         conflict: ranked(c.conflict, &r.conflict),
         rule_conflict,
         objective: c.objective.map(|o| (o, r.objective.unwrap_or(0.0))),
+        unanswered: r.unanswered,
     })
 }
 
@@ -881,7 +1005,16 @@ fn jev_parse(answer: &Value, c: &Candidates) -> Result<Reading, String> {
     let answers = answer
         .get("answers")
         .ok_or("Jev's answer has no 'answers'")?;
-    let mut reading = Reading::default();
+    // The objective first: a question to the owner hangs on it, and an
+    // answer without it is not read as "it does not diverge" (#668).
+    let mut reading = Reading {
+        objective: c
+            .objective
+            .as_ref()
+            .map(|_| noul(answers, "objective"))
+            .transpose()?,
+        ..Reading::default()
+    };
     if !same.is_empty() {
         let ps = &answers["same"]["probabilities"];
         if !ps.is_object() {
@@ -901,24 +1034,28 @@ fn jev_parse(answer: &Value, c: &Candidates) -> Result<Reading, String> {
             (i.id, p)
         })
         .collect();
-    // What it contradicts must be read, or the note would say nothing
-    // where Jev said nothing.
-    reading.conflict = c
-        .conflict
-        .iter()
-        .map(|i| Ok((i.id, noul(answers, &format!("conflict_{}", i.id))?)))
-        .collect::<Result<_, String>>()?;
-    reading.rule_conflict = c
-        .rules
-        .iter()
-        .map(|r| Ok((r.id, noul(answers, &format!("conflict_r{}", r.id))?)))
-        .collect::<Result<_, String>>()?;
-    // The same for the objective: a question to the owner hangs on it.
-    reading.objective = c
-        .objective
-        .as_ref()
-        .map(|_| noul(answers, "objective"))
-        .transpose()?;
+    // What it contradicts: one left out is not read as "no contradiction",
+    // or the note would say nothing where Jev said nothing; it is named as
+    // unanswered, and the rest of the answer (the objective's above all)
+    // stands.
+    for i in &c.conflict {
+        match noul(answers, &format!("conflict_{}", i.id)) {
+            Ok(p) => reading.conflict.push((i.id, p)),
+            Err(_) => {
+                reading
+                    .unanswered
+                    .push(format!("#{} ({}: {})", i.id, i.kind, one_line(&i.title)))
+            }
+        }
+    }
+    for r in &c.rules {
+        match noul(answers, &format!("conflict_r{}", r.id)) {
+            Ok(p) => reading.rule_conflict.push((r.id, p)),
+            Err(_) => reading
+                .unanswered
+                .push(format!("rule R{} ({})", r.id, rule_start(&r.text))),
+        }
+    }
     Ok(reading)
 }
 
@@ -1174,16 +1311,172 @@ mod tests {
                 ..Reading::default()
             }
         );
-        // An answer that leaves one out is not read as "no contradiction".
+        // An answer that leaves one out is not read as "no contradiction":
+        // it is named as unanswered, and the rest stands (#668).
         let mut partial = answer.clone();
-        partial["answers"]
-            .as_object_mut()
-            .unwrap()
-            .remove("conflict_r3");
-        let Err(e) = jev_parse(&partial, &c) else {
+        let answers = partial["answers"].as_object_mut().unwrap();
+        answers.remove("conflict_r3");
+        answers.remove("conflict_5");
+        let read = jev_parse(&partial, &c).unwrap();
+        assert_eq!(
+            read,
+            Reading {
+                same: vec![(4, 0.1)],
+                conflict: vec![(4, 0.96)],
+                unanswered: vec![
+                    "#5 (note: 503 seen twice)".into(),
+                    "rule R3 (Retry every upload three times)".into()
+                ],
+                ..Reading::default()
+            }
+        );
+        let found = self::judge(&Fake(read), &DECISION, c).unwrap();
+        // Not read as a contradiction either, and named for the agent.
+        assert!(found.rule_conflict.iter().all(|(_, p)| *p == 0.0));
+        let notes = found.conflicts(9, Via::Cli);
+        let last = notes.lines().last().unwrap();
+        assert!(
+            last.starts_with(
+                "note: Jev did not say whether decision #9 diverges from or contradicts #5 \
+                 (note: 503 seen twice), rule R3 (Retry every upload three times): look at them \
+                 yourself."
+            ),
+            "{notes}"
+        );
+        assert!(last.contains("nomd link 9 supersedes <it>"), "{notes}");
+    }
+
+    /// #668: an answer with the objective's reading and without what the
+    /// decision contradicts keeps the objective's: the question to the
+    /// owner does not hang on the other questions.
+    #[test]
+    fn the_objective_is_read_whatever_else_the_answer_leaves_out() {
+        let c = || Candidates {
+            conflict: vec![item(5, Kind::Decision, "Uploads retry three times")],
+            rules: vec![rule(3, "Retry every upload three times")],
+            objective: Some("Never lose an upload.".into()),
+            ..Candidates::default()
+        };
+        let answer = json!({"answers": {"objective": {"noul": 0.93}}});
+        let read = jev_parse(&answer, &c()).unwrap();
+        assert_eq!(read.objective, Some(0.93));
+        assert_eq!(read.unanswered.len(), 2, "{:?}", read.unanswered);
+        let found = self::judge(&Fake(read), &DECISION, c()).unwrap();
+        assert_eq!(found.diverges(), Some(0.93));
+        assert!(found.objective_question(DECISION.title).is_some());
+        // Without the objective's, nothing is read, whatever else came.
+        let answer =
+            json!({"answers": {"conflict_5": {"noul": 0.1}, "conflict_r3": {"noul": 0.1}}});
+        let Err(e) = jev_parse(&answer, &c()) else {
             panic!("read")
         };
-        assert!(e.contains("conflict_r3"), "{e}");
+        assert!(e.contains("'objective'"), "{e}");
+    }
+
+    /// #668: a decision checked against the objective is written only if
+    /// the objective is still the one the judge read, with its question to
+    /// the owner when it diverges; with no judge, one written while there
+    /// is an objective says so.
+    #[test]
+    fn a_checked_decision_is_written_against_the_objective_it_was_read_with() {
+        let mut s = Store::open_in_memory(nomd_core::Actor::default()).unwrap();
+        s.set_objective("Never lose an upload.").unwrap();
+        let read = |p: f64, objective: &str| {
+            let c = Candidates {
+                objective: Some(objective.into()),
+                ..Candidates::default()
+            };
+            let judge = Fake(Reading {
+                objective: Some(p),
+                ..Reading::default()
+            });
+            self::judge(&judge, &DECISION, c).unwrap()
+        };
+        let decision = || NewItem::new(Kind::Decision, DECISION.title);
+        // Read against the objective as it is: written, with the question.
+        let found = read(0.93, "Never lose an upload.");
+        let made = create(
+            &mut s,
+            decision(),
+            &found,
+            Some(Some("Never lose an upload.")),
+        )
+        .unwrap();
+        let task = made.asked.expect("asked");
+        assert!(!made.unchecked);
+        assert_eq!(
+            s.show(task).unwrap().item.status,
+            nomd_core::Status::AwaitingOwner
+        );
+        // Read against another objective: nothing is written.
+        let before = s.list_items(&Default::default()).unwrap().len();
+        let stale = read(0.1, "Ship fast.");
+        let err = create(&mut s, decision(), &stale, Some(Some("Ship fast.")))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("objective changed"), "{err}");
+        let none = create(&mut s, decision(), &Found::default(), Some(None))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(none.contains("objective changed"), "{none}");
+        assert_eq!(s.list_items(&Default::default()).unwrap().len(), before);
+        // No judge: written, and said to be unchecked; a task is not.
+        let unchecked = create(&mut s, decision(), &Found::default(), None).unwrap();
+        assert!(unchecked.unchecked && unchecked.asked.is_none());
+        let task = create(
+            &mut s,
+            NewItem::new(Kind::Task, "Retry the upload"),
+            &Found::default(),
+            None,
+        )
+        .unwrap();
+        assert!(!task.unchecked);
+        let note = unchecked_note(unchecked.id, Via::Mcp);
+        assert!(
+            note.contains("was not checked against the project objective")
+                && note.contains("set_status awaiting_owner"),
+            "{note}"
+        );
+        let refused = objective_not_run("no answer in 10 s");
+        assert!(
+            refused.starts_with(
+                "not created: the check of the decision did not run (no answer in 10 s), and the \
+                 project has an objective"
+            ),
+            "{refused}"
+        );
+    }
+
+    /// #668: what an import asks of each decision: the objective alone.
+    #[test]
+    fn an_imported_decision_is_checked_against_the_objective_alone() {
+        struct Asked(std::cell::RefCell<Vec<Value>>, f64);
+        impl SimilarJudge for Asked {
+            fn read(&self, new: &New<'_>, c: &Candidates) -> Result<Reading, String> {
+                self.0.borrow_mut().push(jev_request("jev-latest", new, c));
+                Ok(Reading {
+                    objective: Some(self.1),
+                    ..Reading::default()
+                })
+            }
+        }
+        let judge = Asked(Default::default(), 0.9);
+        let ask = objective_check(&judge, "Never lose an upload.", DECISION.title, None)
+            .unwrap()
+            .expect("diverges");
+        assert!(ask(4).title.starts_with("Decision #4 diverges"));
+        let asked = judge.0.borrow();
+        let q: Vec<&String> = asked[0]["questions"].as_object().unwrap().keys().collect();
+        assert_eq!(q, ["objective"]);
+        assert_eq!(asked[0]["state"]["objective"], "Never lose an upload.");
+        let low = Asked(Default::default(), 0.1);
+        assert!(
+            objective_check(&low, "Never lose an upload.", DECISION.title, None)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -1256,10 +1549,8 @@ mod tests {
         );
         let decision = not_run(Kind::Decision, "no answer in 10 s");
         assert!(
-            decision.contains(
-                "and for what the decision diverges from or contradicts (the project objective \
-                 included)"
-            ),
+            decision
+                .contains("and for what the decision diverges from or contradicts, did not run"),
             "{decision}"
         );
     }
@@ -1437,6 +1728,7 @@ mod tests {
             conflict: vec![(5, 0.9)],
             rule_conflict: vec![(3, 0.92)],
             objective: None,
+            unanswered: Vec::new(),
         });
         let found = self::judge(
             &judge,
