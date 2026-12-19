@@ -24,7 +24,7 @@ pub(crate) const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%SZ','now')";
 pub(crate) const ITEM_COLUMNS: &str = "i.id, i.kind, i.title, i.body, i.status, i.blocked_reason, \
     i.priority, i.parent_id, i.archived, i.permanent, i.origin_branch, i.claimed_by, \
     i.claimed_at, i.created_at, i.updated_at, i.closed_at, i.due, i.every, i.resolution, \
-    i.review_note, i.choices, \
+    i.review_note, i.choices, i.owner_wait, \
     (SELECT group_concat(b.name, ',') FROM branches b \
       WHERE b.state = 'active' \
         AND b.name = (SELECT nullif(b.name, value) FROM meta WHERE key = 'base_branch') \
@@ -66,7 +66,7 @@ pub(crate) fn handoff_seen(j: &str, id: &str) -> String {
 
 /// How many columns [`ITEM_COLUMNS`] has: the index of the first one a
 /// query adds after them.
-pub(crate) const ITEM_COLUMN_COUNT: usize = 22;
+pub(crate) const ITEM_COLUMN_COUNT: usize = 23;
 
 /// Most urgent first (#178): by priority; inside one, bugs, then debts,
 /// then tasks, then the rest (`Kind::rank`); then the oldest.
@@ -1154,285 +1154,7 @@ impl Store {
         status: Status,
         ch: StatusChange<'_>,
     ) -> Result<(Status, u8)> {
-        let reason = clean_opt(ch.reason);
-        secrets::refuse_opt("the reason", reason)?;
-        self.write(|w| {
-            let cur = get_item(w.conn, id)?;
-            // Out of review, back to the work: the reason is what the
-            // review found missing (#553), kept apart from a wait's.
-            let returning =
-                cur.status == Status::Review && matches!(status, Status::InProgress | Status::Open);
-            // The priority of what is left goes with a return (#659), read
-            // here, under the write lock: the item may have left review.
-            if ch.priority.is_some() && !returning {
-                return Err(Error::invalid(format!(
-                    "#{id} is {}, not in review: a priority goes with a status change only \
-                     returning work from review (in_progress or open, with what is missing in \
-                     reason); to change it otherwise, update_item with priority (nomd update \
-                     {id} --priority N)",
-                    cur.status
-                )));
-            }
-            let wait = match (status.has_reason(), reason) {
-                (true, Some(r)) => Some(r),
-                (true, None) if status == Status::Blocked => {
-                    return Err(Error::invalid(
-                        "status blocked requires a reason (what it is waiting on); \
-                         blocking by another item is a `blocks` link",
-                    ));
-                }
-                (true, None) => {
-                    return Err(Error::invalid(
-                        "status awaiting_owner requires a reason: the question for the owner, \
-                         in one line (the alternatives go in choices)",
-                    ));
-                }
-                (false, None) => None,
-                (false, Some(_)) if returning => None,
-                (false, Some(_)) => {
-                    return Err(Error::invalid(
-                        "a reason is only accepted with status blocked or awaiting_owner, or \
-                         to return work from review to in_progress or open",
-                    ));
-                }
-            };
-            // A reason out of place is told as such, line break or not.
-            if let Some(r) = reason {
-                check_reason(r)?;
-            }
-            if returning && reason.is_none() {
-                return Err(Error::invalid(format!(
-                    "#{id} is in review: to return it, say in reason what the review found \
-                     missing; to approve it, set it done with a summary of what was checked"
-                )));
-            }
-            let choices = if status == Status::AwaitingOwner {
-                ch.choices.clone()
-            } else {
-                None
-            };
-            let stored_choices = Choice::stored(&cur.choices);
-            if cur.status == status
-                && cur.blocked_reason.as_deref() == wait
-                && stored_choices == choices
-                && ch.body.is_none()
-            {
-                return Err(Error::invalid(format!("item {id} is already {status}")));
-            }
-            // Knowledge holds or not (audit of 10/12/2026): never worked on.
-            if !cur.kind.is_work() && !matches!(status, Status::Open | Status::Discarded) {
-                return Err(Error::invalid(format!(
-                    "item {id} is a {}: a decision or note is open while it holds and \
-                     discarded when it no longer does (it is never {status})",
-                    cur.kind
-                )));
-            }
-            // Out of review: approved, returned, put to the owner or
-            // discarded (#553).
-            if cur.status == Status::Review
-                && !matches!(
-                    status,
-                    Status::Done
-                        | Status::InProgress
-                        | Status::Open
-                        | Status::AwaitingOwner
-                        | Status::Discarded
-                )
-            {
-                return Err(Error::invalid(format!(
-                    "#{id} is in review: approve it (done, with what was checked), return it \
-                     (in_progress or open, with what is missing in reason), put a question to \
-                     the owner (awaiting_owner) or discard it"
-                )));
-            }
-            // Returned with in_progress, work goes back to the main
-            // conversation that submitted it while that one is open;
-            // otherwise (a subagent's work, #625), when it waits on another
-            // item, and whenever it is returned with open, to open.
-            let mut status = status;
-            let mut claim = ch.claim.clone();
-            if returning {
-                let back = submitter(w.conn, id)?
-                    .and_then(|s| returned_to(w.conn, &s).transpose())
-                    .transpose()?;
-                match back {
-                    Some(holder)
-                        if status == Status::InProgress
-                            && waiting_reason(w.conn, id)?.is_none() =>
-                    {
-                        claim = ClaimTo::To(holder);
-                    }
-                    _ => status = Status::Open,
-                }
-            }
-            if status == Status::InProgress && cur.status != Status::InProgress {
-                waiting_error(w.conn, id)?;
-            }
-            // Another session is working on it (#224): its status is not
-            // changed from here. A subagent goes with its session; a person
-            // (no session) may. The owner's answer is the owner's.
-            if !ch.over_claim
-                && let (Some(sid), Some(holder)) = (w.actor.session_id, cur.claimed_by.as_deref())
-                && holder.split('/').next() != Some(session_holder(sid).as_str())
-            {
-                return Err(Error::invalid(format!(
-                    "item {id} is claimed by {holder}: another session is working on it. \
-                     Leave its status to that session, or, if it is gone, release the \
-                     claim first (nomd release {id})"
-                )));
-            }
-            let closed_at = match (cur.status.is_closed(), status.is_closed()) {
-                (true, true) => "closed_at",
-                (false, true) => NOW,
-                (_, false) => "NULL",
-            };
-            // A claim is held on started work only: in progress, waiting,
-            // in review (the reviewer's) or waiting on the owner.
-            let holds = cur.kind.is_work() && status.holds_claim();
-            let (release, take) = match &claim {
-                ClaimTo::Default => (
-                    cur.claimed_by.is_some() && !holds,
-                    // Work in progress has someone working on it (#225):
-                    // whoever moves it there, when no one holds it.
-                    (status == Status::InProgress
-                        && cur.kind.is_work()
-                        && cur.claimed_by.is_none())
-                    .then(|| w.actor.holder()),
-                ),
-                ClaimTo::Release => (cur.claimed_by.is_some(), None),
-                ClaimTo::To(h) if cur.claimed_by.as_deref() == Some(h.as_str()) => (false, None),
-                ClaimTo::To(h) => (cur.claimed_by.is_some(), Some(h.clone())),
-            };
-            if let Some(h) = &take {
-                refuse_ended_holder(w.conn, id, h)?;
-            }
-            let claimed_by = match (&take, release) {
-                (Some(h), _) => Some(h.clone()),
-                (None, true) => None,
-                (None, false) => cur.claimed_by.clone(),
-            };
-            let claimed_at = match (&take, &claimed_by) {
-                (Some(_), _) => NOW,
-                (None, None) => "NULL",
-                (None, Some(_)) => "claimed_at",
-            };
-            let unarchive = !status.is_closed() && cur.archived;
-            let resolution = ch.resolution.or(cur.resolution.as_deref());
-            // What the review found missing stays until the work is
-            // submitted again, or closed.
-            let review_note = if returning {
-                reason
-            } else if matches!(status, Status::Review | Status::Done | Status::Discarded) {
-                None
-            } else {
-                cur.review_note.as_deref()
-            };
-            let body = ch.body.as_deref().or(cur.body.as_deref());
-            let priority = ch.priority.unwrap_or(cur.priority);
-            // The resolution is searched with the body (#288).
-            let indexed = (ch.body.is_some() || ch.resolution.is_some())
-                .then(|| search_body(body, resolution));
-            // Done without the review its kind requires: an import closing
-            // what a file checks as done is not work done now.
-            if ch.unreviewed {
-                w.conn.execute(
-                    "INSERT OR REPLACE INTO meta(key, value) VALUES ('unreviewed', '1')",
-                    [],
-                )?;
-            }
-            let indexed_sql = if indexed.is_some() {
-                ", search_body = ?11"
-            } else {
-                ""
-            };
-            let sql = format!(
-                "UPDATE items SET status = ?1, blocked_reason = ?2, closed_at = {closed_at}, \
-                 updated_at = {NOW}, claimed_by = ?3, claimed_at = {claimed_at}, archived = ?4, \
-                 resolution = ?5, review_note = ?6, choices = ?7, body = ?8, \
-                 priority = ?9{indexed_sql} WHERE id = ?10"
-            );
-            let archived = cur.archived && !unarchive;
-            match &indexed {
-                Some(b) => w.conn.execute(
-                    &sql,
-                    params![
-                        status,
-                        wait,
-                        claimed_by,
-                        archived,
-                        resolution,
-                        review_note,
-                        choices,
-                        body,
-                        priority,
-                        id,
-                        b
-                    ],
-                )?,
-                None => w.conn.execute(
-                    &sql,
-                    params![
-                        status,
-                        wait,
-                        claimed_by,
-                        archived,
-                        resolution,
-                        review_note,
-                        choices,
-                        body,
-                        priority,
-                        id
-                    ],
-                )?,
-            };
-            if ch.unreviewed {
-                w.conn
-                    .execute("DELETE FROM meta WHERE key = 'unreviewed'", [])?;
-            }
-
-            let sid = id.to_string();
-            let field = |name: &str, old: Option<&str>, new: Option<&str>| -> Result<()> {
-                if old != new {
-                    w.event("item", &sid, "update", Some(name), old, new)?;
-                }
-                Ok(())
-            };
-            field("status", Some(cur.status.as_str()), Some(status.as_str()))?;
-            // What a return did to the priority (#659), the one it found and
-            // the one it left, recorded by the return itself under its status
-            // event (a return always changes the status, from review): the
-            // history cannot tell its own change of the priority from one the
-            // same actor makes right after it, and `returned_priority` reads
-            // it here.
-            if returning {
-                w.conn.execute(
-                    "INSERT INTO review_returns(event, priority_before, priority_given)
-                     VALUES (?1, ?2, ?3)",
-                    params![w.conn.last_insert_rowid(), cur.priority, priority],
-                )?;
-            }
-            // The priority a return gives right after its status, in the
-            // same write.
-            field(
-                "priority",
-                Some(&cur.priority.to_string()),
-                Some(&priority.to_string()),
-            )?;
-            field("blocked_reason", cur.blocked_reason.as_deref(), wait)?;
-            field("choices", stored_choices.as_deref(), choices.as_deref())?;
-            field(
-                "claimed_by",
-                cur.claimed_by.as_deref(),
-                claimed_by.as_deref(),
-            )?;
-            if unarchive {
-                field("archived", Some("1"), Some("0"))?;
-            }
-            field("resolution", cur.resolution.as_deref(), resolution)?;
-            field("review_note", cur.review_note.as_deref(), review_note)?;
-            field("body", cur.body.as_deref(), body)?;
-            Ok((status, cur.priority))
-        })
+        self.write(|w| w.change_status(id, status, ch))
     }
 
     /// Archives a closed item (hides it from default listings).
@@ -1997,6 +1719,11 @@ impl Store {
     /// it back to work as an answer does, the release and what the owner
     /// adds in its body. It is the only answer such an item takes, and no
     /// other item takes it.
+    ///
+    /// All in one write: the item is read, checked and changed under its
+    /// lock, so an answer never lands on a state another process left in
+    /// the meantime (a wait from outside put in place of the owner's, a
+    /// question asked again).
     pub fn answer_owner(
         &mut self,
         id: i64,
@@ -2004,89 +1731,93 @@ impl Store {
         via: &str,
         start: bool,
     ) -> Result<Answered> {
-        let cur = get_item(&self.conn, id)?;
-        let releasing = matches!(answer, OwnerAnswer::Release(_));
-        if releasing && cur.status == Status::AwaitingOwner {
-            return Err(Error::invalid(format!(
-                "item {id} waits on the owner's answer to a question, not for a go-ahead: pick an \
-                 alternative, or say what the owner wants instead"
-            )));
-        }
-        if releasing && !cur.waits_for_owner_release() {
-            return Err(Error::invalid(format!(
-                "item {id} is {}: only an item the owner told to wait (blocked by an \
-                 alternative that keeps it waiting) is released",
-                cur.status
-            )));
-        }
-        if !releasing && cur.waits_for_owner_release() {
-            return Err(Error::invalid(format!(
-                "item {id} waits because the owner told it to: it has no alternatives left; the \
-                 owner's go-ahead releases it (nomd answer {id} --release, Release on nomd web, \
-                 or set_status open with answer alone)"
-            )));
-        }
-        if !releasing && cur.status != Status::AwaitingOwner {
-            return Err(Error::invalid(format!(
-                "item {id} is {}: it is not waiting on the owner",
-                cur.status
-            )));
-        }
-        let question = cur.blocked_reason.clone().unwrap_or_default();
-        let today: String = self
-            .conn
-            .query_row("SELECT strftime('%Y-%m-%d','now')", [], |r| r.get(0))?;
-        // The wait an alternative that defers the item leaves (#595): what
-        // was picked, and what the owner added when it fits on the line.
-        let mut wait = None;
-        let section = match answer {
-            // The go-ahead on what waited (#664): what it waited on, which
-            // the release clears, stays in the body with it.
-            OwnerAnswer::Release(more) => {
-                let more = clean_opt(more.as_deref());
-                secrets::refuse_opt("the answer", more)?;
-                let mut s = format!("Released by the owner ({today}, {via}) from: {question}");
-                if let Some(more) = more {
-                    s.push_str(&format!("\n{more}"));
-                }
-                s
+        self.write(|w| {
+            let cur = get_item(w.conn, id)?;
+            let releasing = matches!(answer, OwnerAnswer::Release(_));
+            if releasing && cur.status == Status::AwaitingOwner {
+                return Err(Error::invalid(format!(
+                    "item {id} waits on the owner's answer to a question, not for a go-ahead: \
+                     pick an alternative, or say what the owner wants instead"
+                )));
             }
-            _ => format!(
-                "Owner's answer ({today}, {via}) to: {question}\n{}",
-                owner_said(&cur, answer, &today, &mut wait)?
-            ),
-        };
-        let body = match cur.body.as_deref().map(str::trim_end) {
-            Some(b) if !b.is_empty() => format!("{b}\n\n{section}"),
-            _ => section,
-        };
-        let (to, claim) = match (&wait, start) {
-            (Some(_), _) => (Status::Blocked, ClaimTo::Release),
-            (None, true) => (Status::InProgress, ClaimTo::To(self.actor.holder())),
-            (None, false) => (Status::Open, ClaimTo::Release),
-        };
-        let status = self.apply_status(
-            id,
-            to,
-            StatusChange {
-                reason: wait.as_deref(),
-                body: Some(body),
-                claim,
-                over_claim: true,
-                ..StatusChange::default()
-            },
-        )?;
-        let waiting: Vec<i64> = self
-            .conn
-            .prepare(
-                "SELECT l.dst_id FROM links l JOIN items d ON d.id = l.dst_id
-                  WHERE l.src_id = ?1 AND l.kind = 'blocks'
-                    AND d.status NOT IN ('done','discarded')
-                  ORDER BY l.dst_id",
-            )?
-            .query_map([id], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        Ok(Answered { status, waiting })
+            if releasing && !cur.waits_for_owner_release() {
+                return Err(Error::invalid(format!(
+                    "item {id} is {}: only an item the owner told to wait (blocked by an \
+                     alternative that keeps it waiting) is released",
+                    cur.status
+                )));
+            }
+            if !releasing && cur.waits_for_owner_release() {
+                return Err(Error::invalid(format!(
+                    "item {id} waits because the owner told it to: it has no alternatives left; \
+                     the owner's go-ahead releases it (nomd answer {id} --release, Release on \
+                     nomd web, or set_status open with answer alone)"
+                )));
+            }
+            if !releasing && cur.status != Status::AwaitingOwner {
+                return Err(Error::invalid(format!(
+                    "item {id} is {}: it is not waiting on the owner",
+                    cur.status
+                )));
+            }
+            let question = cur.blocked_reason.clone().unwrap_or_default();
+            let today: String = w
+                .conn
+                .query_row("SELECT strftime('%Y-%m-%d','now')", [], |r| r.get(0))?;
+            // The wait an alternative that defers the item leaves (#595):
+            // what was picked, and what the owner added when it fits on the
+            // line.
+            let mut wait = None;
+            let section = match answer {
+                // The go-ahead on what waited (#664): what it waited on,
+                // which the release clears, stays in the body with it.
+                OwnerAnswer::Release(more) => {
+                    let more = clean_opt(more.as_deref());
+                    secrets::refuse_opt("the answer", more)?;
+                    let mut s = format!("Released by the owner ({today}, {via}) from: {question}");
+                    if let Some(more) = more {
+                        s.push_str(&format!("\n{more}"));
+                    }
+                    s
+                }
+                _ => format!(
+                    "Owner's answer ({today}, {via}) to: {question}\n{}",
+                    owner_said(&cur, answer, &today, &mut wait)?
+                ),
+            };
+            let body = match cur.body.as_deref().map(str::trim_end) {
+                Some(b) if !b.is_empty() => format!("{b}\n\n{section}"),
+                _ => section,
+            };
+            let (to, claim) = match (&wait, start) {
+                (Some(_), _) => (Status::Blocked, ClaimTo::Release),
+                (None, true) => (Status::InProgress, ClaimTo::To(w.actor.holder())),
+                (None, false) => (Status::Open, ClaimTo::Release),
+            };
+            let (status, _) = w.change_status(
+                id,
+                to,
+                StatusChange {
+                    reason: wait.as_deref(),
+                    body: Some(body),
+                    claim,
+                    over_claim: true,
+                    owner_wait: wait.is_some(),
+                    ..StatusChange::default()
+                },
+            )?;
+            let waiting: Vec<i64> = w
+                .conn
+                .prepare(
+                    "SELECT l.dst_id FROM links l JOIN items d ON d.id = l.dst_id
+                      WHERE l.src_id = ?1 AND l.kind = 'blocks'
+                        AND d.status NOT IN ('done','discarded')
+                      ORDER BY l.dst_id",
+                )?
+                .query_map([id], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(Answered { status, waiting })
+        })
     }
 
     /// Items waiting on the owner (#554), most urgent first: for the web
@@ -3786,8 +3517,9 @@ pub(crate) fn item_from_row(r: &Row<'_>) -> rusqlite::Result<Item> {
         resolution: r.get(18)?,
         review_note: r.get(19)?,
         choices: Choice::parse(r.get::<_, Option<String>>(20)?.as_deref()),
+        owner_wait: r.get(21)?,
         pending_on: r
-            .get::<_, Option<String>>(21)?
+            .get::<_, Option<String>>(22)?
             .map(|s| s.split(',').map(str::to_owned).collect())
             .unwrap_or_default(),
     })
@@ -3874,6 +3606,302 @@ pub(crate) fn clean_opt(text: Option<&str>) -> Option<&str> {
     text.map(str::trim).filter(|t| !t.is_empty())
 }
 
+impl Writer<'_> {
+    /// [`Store::change_status`] in the write's transaction: the item is
+    /// read under its lock, as the write finds it.
+    pub(crate) fn change_status(
+        &self,
+        id: i64,
+        status: Status,
+        ch: StatusChange<'_>,
+    ) -> Result<(Status, u8)> {
+        let w = self;
+        let reason = clean_opt(ch.reason);
+        secrets::refuse_opt("the reason", reason)?;
+        let cur = get_item(w.conn, id)?;
+        // Out of review, back to the work: the reason is what the
+        // review found missing (#553), kept apart from a wait's.
+        let returning =
+            cur.status == Status::Review && matches!(status, Status::InProgress | Status::Open);
+        // The priority of what is left goes with a return (#659), read
+        // here, under the write lock: the item may have left review.
+        if ch.priority.is_some() && !returning {
+            return Err(Error::invalid(format!(
+                "#{id} is {}, not in review: a priority goes with a status change only \
+                 returning work from review (in_progress or open, with what is missing in \
+                 reason); to change it otherwise, update_item with priority (nomd update \
+                 {id} --priority N)",
+                cur.status
+            )));
+        }
+        let wait = match (status.has_reason(), reason) {
+            (true, Some(r)) => Some(r),
+            (true, None) if status == Status::Blocked => {
+                return Err(Error::invalid(
+                    "status blocked requires a reason (what it is waiting on); \
+                     blocking by another item is a `blocks` link",
+                ));
+            }
+            (true, None) => {
+                return Err(Error::invalid(
+                    "status awaiting_owner requires a reason: the question for the owner, \
+                     in one line (the alternatives go in choices)",
+                ));
+            }
+            (false, None) => None,
+            (false, Some(_)) if returning => None,
+            (false, Some(_)) => {
+                return Err(Error::invalid(
+                    "a reason is only accepted with status blocked or awaiting_owner, or \
+                     to return work from review to in_progress or open",
+                ));
+            }
+        };
+        // A reason out of place is told as such, line break or not.
+        if let Some(r) = reason {
+            check_reason(r)?;
+        }
+        if returning && reason.is_none() {
+            return Err(Error::invalid(format!(
+                "#{id} is in review: to return it, say in reason what the review found \
+                 missing; to approve it, set it done with a summary of what was checked"
+            )));
+        }
+        let choices = if status == Status::AwaitingOwner {
+            ch.choices.clone()
+        } else {
+            None
+        };
+        let stored_choices = Choice::stored(&cur.choices);
+        if cur.status == status
+            && cur.blocked_reason.as_deref() == wait
+            && stored_choices == choices
+            && ch.body.is_none()
+        {
+            return Err(Error::invalid(format!("item {id} is already {status}")));
+        }
+        // Knowledge holds or not (audit of 10/12/2026): never worked on.
+        if !cur.kind.is_work() && !matches!(status, Status::Open | Status::Discarded) {
+            return Err(Error::invalid(format!(
+                "item {id} is a {}: a decision or note is open while it holds and \
+                 discarded when it no longer does (it is never {status})",
+                cur.kind
+            )));
+        }
+        // Out of review: approved, returned, put to the owner or
+        // discarded (#553).
+        if cur.status == Status::Review
+            && !matches!(
+                status,
+                Status::Done
+                    | Status::InProgress
+                    | Status::Open
+                    | Status::AwaitingOwner
+                    | Status::Discarded
+            )
+        {
+            return Err(Error::invalid(format!(
+                "#{id} is in review: approve it (done, with what was checked), return it \
+                 (in_progress or open, with what is missing in reason), put a question to \
+                 the owner (awaiting_owner) or discard it"
+            )));
+        }
+        // Returned with in_progress, work goes back to the main
+        // conversation that submitted it while that one is open;
+        // otherwise (a subagent's work, #625), when it waits on another
+        // item, and whenever it is returned with open, to open.
+        let mut status = status;
+        let mut claim = ch.claim.clone();
+        if returning {
+            let back = submitter(w.conn, id)?
+                .and_then(|s| returned_to(w.conn, &s).transpose())
+                .transpose()?;
+            match back {
+                Some(holder)
+                    if status == Status::InProgress && waiting_reason(w.conn, id)?.is_none() =>
+                {
+                    claim = ClaimTo::To(holder);
+                }
+                _ => status = Status::Open,
+            }
+        }
+        if status == Status::InProgress && cur.status != Status::InProgress {
+            waiting_error(w.conn, id)?;
+        }
+        // Another session is working on it (#224): its status is not
+        // changed from here. A subagent goes with its session; a person
+        // (no session) may. The owner's answer is the owner's.
+        if !ch.over_claim
+            && let (Some(sid), Some(holder)) = (w.actor.session_id, cur.claimed_by.as_deref())
+            && holder.split('/').next() != Some(session_holder(sid).as_str())
+        {
+            return Err(Error::invalid(format!(
+                "item {id} is claimed by {holder}: another session is working on it. \
+                 Leave its status to that session, or, if it is gone, release the \
+                 claim first (nomd release {id})"
+            )));
+        }
+        let closed_at = match (cur.status.is_closed(), status.is_closed()) {
+            (true, true) => "closed_at",
+            (false, true) => NOW,
+            (_, false) => "NULL",
+        };
+        // A claim is held on started work only: in progress, waiting,
+        // in review (the reviewer's) or waiting on the owner.
+        let holds = cur.kind.is_work() && status.holds_claim();
+        let (release, take) = match &claim {
+            ClaimTo::Default => (
+                cur.claimed_by.is_some() && !holds,
+                // Work in progress has someone working on it (#225):
+                // whoever moves it there, when no one holds it.
+                (status == Status::InProgress && cur.kind.is_work() && cur.claimed_by.is_none())
+                    .then(|| w.actor.holder()),
+            ),
+            ClaimTo::Release => (cur.claimed_by.is_some(), None),
+            ClaimTo::To(h) if cur.claimed_by.as_deref() == Some(h.as_str()) => (false, None),
+            ClaimTo::To(h) => (cur.claimed_by.is_some(), Some(h.clone())),
+        };
+        if let Some(h) = &take {
+            refuse_ended_holder(w.conn, id, h)?;
+        }
+        let claimed_by = match (&take, release) {
+            (Some(h), _) => Some(h.clone()),
+            (None, true) => None,
+            (None, false) => cur.claimed_by.clone(),
+        };
+        let claimed_at = match (&take, &claimed_by) {
+            (Some(_), _) => NOW,
+            (None, None) => "NULL",
+            (None, Some(_)) => "claimed_at",
+        };
+        let unarchive = !status.is_closed() && cur.archived;
+        let resolution = ch.resolution.or(cur.resolution.as_deref());
+        // What the review found missing stays until the work is
+        // submitted again, or closed.
+        let review_note = if returning {
+            reason
+        } else if matches!(status, Status::Review | Status::Done | Status::Discarded) {
+            None
+        } else {
+            cur.review_note.as_deref()
+        };
+        let body = ch.body.as_deref().or(cur.body.as_deref());
+        let priority = ch.priority.unwrap_or(cur.priority);
+        // The mark of the owner's wait (#664) goes with the wait the
+        // answer leaves, and off with any other change.
+        let owner_wait = ch.owner_wait && status == Status::Blocked;
+        // The resolution is searched with the body (#288).
+        let indexed =
+            (ch.body.is_some() || ch.resolution.is_some()).then(|| search_body(body, resolution));
+        // Done without the review its kind requires: an import closing
+        // what a file checks as done is not work done now.
+        if ch.unreviewed {
+            w.conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('unreviewed', '1')",
+                [],
+            )?;
+        }
+        let indexed_sql = if indexed.is_some() {
+            ", search_body = ?11"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "UPDATE items SET status = ?1, blocked_reason = ?2, closed_at = {closed_at}, \
+             updated_at = {NOW}, claimed_by = ?3, claimed_at = {claimed_at}, archived = ?4, \
+             resolution = ?5, review_note = ?6, choices = ?7, body = ?8, \
+             priority = ?9, owner_wait = {}{indexed_sql} WHERE id = ?10",
+            u8::from(owner_wait)
+        );
+        let archived = cur.archived && !unarchive;
+        match &indexed {
+            Some(b) => w.conn.execute(
+                &sql,
+                params![
+                    status,
+                    wait,
+                    claimed_by,
+                    archived,
+                    resolution,
+                    review_note,
+                    choices,
+                    body,
+                    priority,
+                    id,
+                    b
+                ],
+            )?,
+            None => w.conn.execute(
+                &sql,
+                params![
+                    status,
+                    wait,
+                    claimed_by,
+                    archived,
+                    resolution,
+                    review_note,
+                    choices,
+                    body,
+                    priority,
+                    id
+                ],
+            )?,
+        };
+        if ch.unreviewed {
+            w.conn
+                .execute("DELETE FROM meta WHERE key = 'unreviewed'", [])?;
+        }
+
+        let sid = id.to_string();
+        let field = |name: &str, old: Option<&str>, new: Option<&str>| -> Result<()> {
+            if old != new {
+                w.event("item", &sid, "update", Some(name), old, new)?;
+            }
+            Ok(())
+        };
+        field("status", Some(cur.status.as_str()), Some(status.as_str()))?;
+        // What a return did to the priority (#659), the one it found and
+        // the one it left, recorded by the return itself under its status
+        // event (a return always changes the status, from review): the
+        // history cannot tell its own change of the priority from one the
+        // same actor makes right after it, and `returned_priority` reads
+        // it here.
+        if returning {
+            w.conn.execute(
+                "INSERT INTO review_returns(event, priority_before, priority_given)
+                 VALUES (?1, ?2, ?3)",
+                params![w.conn.last_insert_rowid(), cur.priority, priority],
+            )?;
+        }
+        // The priority a return gives right after its status, in the
+        // same write.
+        field(
+            "priority",
+            Some(&cur.priority.to_string()),
+            Some(&priority.to_string()),
+        )?;
+        field("blocked_reason", cur.blocked_reason.as_deref(), wait)?;
+        field("choices", stored_choices.as_deref(), choices.as_deref())?;
+        field(
+            "owner_wait",
+            Some(flag(cur.owner_wait)),
+            Some(flag(owner_wait)),
+        )?;
+        field(
+            "claimed_by",
+            cur.claimed_by.as_deref(),
+            claimed_by.as_deref(),
+        )?;
+        if unarchive {
+            field("archived", Some("1"), Some("0"))?;
+        }
+        field("resolution", cur.resolution.as_deref(), resolution)?;
+        field("review_note", cur.review_note.as_deref(), review_note)?;
+        field("body", cur.body.as_deref(), body)?;
+        Ok((status, cur.priority))
+    }
+}
+
 /// What goes with a change of status, written with it
 /// ([`Store::apply_status`]).
 #[derive(Debug, Default)]
@@ -3894,6 +3922,10 @@ pub(crate) struct StatusChange<'a> {
     pub(crate) claim: ClaimTo,
     /// The owner's answer: the claim of another session does not stop it.
     pub(crate) over_claim: bool,
+    /// Left blocked by the owner's choice to wait (#664,
+    /// [`Item::owner_wait`]): only the answer that picked an alternative
+    /// deferring the item. Any other change takes the mark off.
+    pub(crate) owner_wait: bool,
     /// Done without the review the kind requires (an import).
     pub(crate) unreviewed: bool,
 }

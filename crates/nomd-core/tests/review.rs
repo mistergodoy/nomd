@@ -1509,6 +1509,104 @@ fn the_owner_releases_what_they_told_to_wait() {
     assert!(i.body.unwrap().ends_with("): wait: until you release it"),);
 }
 
+/// The owner's wait is a mark the answer leaves (#664), not the words of
+/// the reason: an item blocked by hand with a reason that reads as the
+/// owner's wait is not released, and one the owner told to wait, blocked
+/// again by something outside, loses the mark and is not released either:
+/// its reason stays. The history records the mark, on and off.
+#[test]
+fn only_the_owners_answer_marks_what_waits_for_their_go_ahead() {
+    let mut s = store();
+    let posing = task(&mut s, "Supplier");
+    let lookalike = "the owner chose to wait (2026-12-19): supplier approval";
+    s.set_status(posing, Status::Blocked, Some(lookalike))
+        .unwrap();
+    let i = s.get_item(posing).unwrap();
+    assert!(!i.owner_wait && !i.waits_for_owner_release(), "{i:?}");
+    assert!(s.owner_waits().unwrap().is_empty());
+    let e = invalid(s.answer_owner(posing, &OwnerAnswer::Release(None), "web", false));
+    assert!(e.contains("only an item the owner told to wait"), "{e}");
+    let i = s.get_item(posing).unwrap();
+    assert_eq!(
+        (i.status, i.blocked_reason.as_deref()),
+        (Status::Blocked, Some(lookalike))
+    );
+
+    let a = task(&mut s, "Publish");
+    let wait = [
+        Choice::new("publish", None),
+        Choice::new("wait", None).waiting(),
+    ];
+    s.ask_owner(a, "Publish now?", &wait).unwrap();
+    s.answer_owner(a, &OwnerAnswer::Choice(1, None), "web", false)
+        .unwrap();
+    assert!(s.get_item(a).unwrap().owner_wait);
+    let told: Vec<i64> = s.owner_waits().unwrap().iter().map(|i| i.id).collect();
+    assert_eq!(told, [a]);
+    // Something outside takes the place of the owner's wait.
+    s.set_status(a, Status::Blocked, Some("supplier approval"))
+        .unwrap();
+    let i = s.get_item(a).unwrap();
+    assert!(!i.owner_wait && !i.waits_for_owner_release(), "{i:?}");
+    assert!(s.owner_waits().unwrap().is_empty());
+    let e = invalid(s.answer_owner(a, &OwnerAnswer::Release(None), "web", false));
+    assert!(e.contains("only an item the owner told to wait"), "{e}");
+    assert_eq!(
+        s.get_item(a).unwrap().blocked_reason.as_deref(),
+        Some("supplier approval")
+    );
+    let marks: Vec<String> = changes(&s, a, "owner_wait")
+        .into_iter()
+        .map(|c| c.0)
+        .collect();
+    assert_eq!(marks, ["0 -> 1", "1 -> 0"]);
+    assert!(changes(&s, posing, "owner_wait").is_empty());
+}
+
+/// The release is checked under the write's lock (#664): another process
+/// that puts a wait from outside in place of the owner's between the call
+/// and its write (here, as the write is about to start) is not overwritten.
+/// The item stays blocked with the new reason, and the release is refused.
+#[test]
+fn a_wait_from_outside_put_in_meanwhile_is_not_released() {
+    use std::sync::{Arc, Mutex};
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("state.db");
+    let mut s = Store::open(&path, Actor::default()).unwrap();
+    s.set_base_branch("main").unwrap();
+    let a = task(&mut s, "Publish");
+    s.ask_owner(
+        a,
+        "Publish now?",
+        &[
+            Choice::new("publish", None),
+            Choice::new("wait", None).waiting(),
+        ],
+    )
+    .unwrap();
+    s.answer_owner(a, &OwnerAnswer::Choice(1, None), "web", false)
+        .unwrap();
+    assert!(s.get_item(a).unwrap().waits_for_owner_release());
+
+    let other = Mutex::new(Some(Store::open(&path, Actor::default()).unwrap()));
+    s.set_interrupt(Some(Arc::new(move || {
+        if let Some(mut o) = other.lock().unwrap().take() {
+            o.set_status(a, Status::Blocked, Some("supplier approval"))
+                .unwrap();
+        }
+        false
+    })));
+    let e = invalid(s.answer_owner(a, &OwnerAnswer::Release(None), "web", false));
+    assert!(e.contains("only an item the owner told to wait"), "{e}");
+    s.set_interrupt(None);
+    let i = s.get_item(a).unwrap();
+    assert_eq!(
+        (i.status, i.blocked_reason.as_deref(), i.owner_wait),
+        (Status::Blocked, Some("supplier approval"), false)
+    );
+    assert!(!i.body.unwrap_or_default().contains("Released by the owner"));
+}
+
 /// The alternatives are stored one per line, a tab between the label and
 /// the text, and another tab and `wait` for one that defers the item
 /// (#595); a line of two columns, as before, does not.

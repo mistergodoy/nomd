@@ -503,7 +503,13 @@ struct Ev {
 fn is_workflow(field: &str) -> bool {
     matches!(
         field,
-        "status" | "blocked_reason" | "claimed_by" | "archived" | "review_note" | "choices"
+        "status"
+            | "blocked_reason"
+            | "claimed_by"
+            | "archived"
+            | "review_note"
+            | "choices"
+            | "owner_wait"
     )
 }
 
@@ -533,6 +539,7 @@ fn field_value(i: &Item, field: &str) -> Option<String> {
         "resolution" => i.resolution.clone(),
         "review_note" => i.review_note.clone(),
         "choices" => Choice::stored(&i.choices),
+        "owner_wait" => Some(flag(i.owner_wait)),
         _ => None,
     }
 }
@@ -888,8 +895,15 @@ fn put_back<C: std::borrow::Borrow<FieldChange>>(cur: &Item, changes: &[C]) -> R
             "resolution" => next.resolution = to.map(str::to_owned),
             "review_note" => next.review_note = to.map(str::to_owned),
             "choices" => next.choices = Choice::parse(to),
+            "owner_wait" => next.owner_wait = to == Some("1"),
             _ => return Err(bad()),
         }
+    }
+    // The mark of the owner's wait (#664) holds only on the wait: a status
+    // put back other than blocked takes it off, as the write path does (one
+    // marked by migration 0033 has no event that puts it back).
+    if next.status != Status::Blocked {
+        next.owner_wait = false;
     }
     let (kind, status) = (next.kind, next.status);
     if touches(changes, &["status", "kind"])
@@ -1003,7 +1017,8 @@ fn restore_item(w: &Writer<'_>, id: i64, changes: &[&FieldChange]) -> Result<()>
                     permanent = ?6, status = ?7, blocked_reason = ?8, claimed_by = ?9,
                     archived = ?10, search_title = ?11, search_body = ?12,
                     due = ?14, every = ?15, resolution = ?16, review_note = ?17,
-                    choices = ?18, closed_at = {closed_at}, claimed_at = {claimed_at}, updated_at = {NOW}
+                    choices = ?18, owner_wait = ?19, closed_at = {closed_at},
+                    claimed_at = {claimed_at}, updated_at = {NOW}
               WHERE id = ?13"
         ),
         params![
@@ -1024,12 +1039,15 @@ fn restore_item(w: &Writer<'_>, id: i64, changes: &[&FieldChange]) -> Result<()>
             next.every,
             next.resolution,
             next.review_note,
-            Choice::stored(&next.choices)
+            Choice::stored(&next.choices),
+            next.owner_wait
         ],
     )?;
     w.conn
         .execute("DELETE FROM meta WHERE key = 'restoring'", [])?;
-    for c in changes {
+    // The mark of the owner's wait is recorded as it was written: `put_back`
+    // may take it off with the status.
+    for c in changes.iter().filter(|c| c.field != "owner_wait") {
         w.event(
             "item",
             &id.to_string(),
@@ -1037,6 +1055,16 @@ fn restore_item(w: &Writer<'_>, id: i64, changes: &[&FieldChange]) -> Result<()>
             Some(&c.field),
             c.from.as_deref(),
             c.to.as_deref(),
+        )?;
+    }
+    if next.owner_wait != cur.owner_wait {
+        w.event(
+            "item",
+            &id.to_string(),
+            "update",
+            Some("owner_wait"),
+            Some(flag(cur.owner_wait).as_str()),
+            Some(flag(next.owner_wait).as_str()),
         )?;
     }
     Ok(())
@@ -1051,7 +1079,7 @@ fn discard_item(w: &Writer<'_>, item: &Item) -> Result<()> {
     w.conn.execute(
         &format!(
             "UPDATE items SET status = 'discarded', blocked_reason = NULL, claimed_by = NULL,
-                    claimed_at = NULL, choices = NULL, review_note = NULL,
+                    claimed_at = NULL, choices = NULL, review_note = NULL, owner_wait = 0,
                     closed_at = {closed_at}, updated_at = {NOW}
               WHERE id = ?1"
         ),
@@ -1078,6 +1106,16 @@ fn discard_item(w: &Writer<'_>, item: &Item) -> Result<()> {
     }
     if let Some(c) = Choice::stored(&item.choices) {
         w.event("item", &sid, "update", Some("choices"), Some(&c), None)?;
+    }
+    if item.owner_wait {
+        w.event(
+            "item",
+            &sid,
+            "update",
+            Some("owner_wait"),
+            Some("1"),
+            Some("0"),
+        )?;
     }
     if let Some(c) = &item.claimed_by {
         w.event("item", &sid, "update", Some("claimed_by"), Some(c), None)?;

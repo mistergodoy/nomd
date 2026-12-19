@@ -800,6 +800,7 @@ mod tests {
             resolution: None,
             review_note: None,
             choices: Vec::new(),
+            owner_wait: false,
             pending_on: Vec::new(),
         }
     }

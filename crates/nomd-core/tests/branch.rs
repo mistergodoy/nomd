@@ -176,6 +176,66 @@ fn a_field_changed_elsewhere_is_a_conflict_not_overwritten() {
     assert_eq!(a.status, Status::Open, "the rest is reverted");
 }
 
+/// #664: the mark of the owner's wait goes back with the wait. The
+/// owner's answer to wait, discarded, leaves the question as it was,
+/// unmarked; their release, discarded, leaves the item waiting for their
+/// go-ahead again. One marked with no event that puts the mark back (as
+/// migration 0033 marks what waited before it) loses it with the wait.
+#[test]
+fn the_owners_wait_goes_back_with_its_mark() {
+    use nomd_core::{Choice, OwnerAnswer};
+    let mut s = store();
+    let wait = [
+        Choice::new("publish", None),
+        Choice::new("wait", None).waiting(),
+    ];
+    let a = task(&mut s, Kind::Task, "Publish");
+    s.ask_owner(a, "Publish now?", &wait).unwrap();
+    let b = task(&mut s, Kind::Task, "Announce");
+    s.ask_owner(b, "Announce now?", &wait).unwrap();
+    s.answer_owner(b, &OwnerAnswer::Choice(1, None), "web", false)
+        .unwrap();
+    let c = task(&mut s, Kind::Task, "Rename");
+    s.ask_owner(c, "Rename now?", &wait).unwrap();
+
+    on(&mut s, "feat");
+    s.answer_owner(a, &OwnerAnswer::Choice(1, None), "web", false)
+        .unwrap();
+    s.answer_owner(b, &OwnerAnswer::Release(None), "web", false)
+        .unwrap();
+    s.answer_owner(c, &OwnerAnswer::Choice(1, None), "web", false)
+        .unwrap();
+    assert!(s.get_item(a).unwrap().waits_for_owner_release());
+    assert!(!s.get_item(b).unwrap().owner_wait);
+    // The mark of c as 0033 leaves one: no event of it.
+    s.connection()
+        .execute(
+            "UPDATE events SET reverted_at = '2026-12-19T00:00:00Z'
+              WHERE target_type = 'item' AND target_id = ?1 AND field = 'owner_wait'",
+            [c.to_string()],
+        )
+        .unwrap();
+
+    on(&mut s, "main");
+    let done = s.discard_branch("feat").unwrap();
+    assert!(done.conflicts.is_empty(), "{:?}", done.conflicts);
+    for id in [a, c] {
+        let i = s.get_item(id).unwrap();
+        assert_eq!(
+            (i.status, i.owner_wait, i.choices.len()),
+            (Status::AwaitingOwner, false, 2),
+            "#{id}"
+        );
+    }
+    let i = s.get_item(b).unwrap();
+    assert_eq!((i.status, i.owner_wait), (Status::Blocked, true));
+    let told: Vec<i64> = s.owner_waits().unwrap().iter().map(|i| i.id).collect();
+    assert_eq!(told, [b]);
+    s.answer_owner(b, &OwnerAnswer::Release(None), "web", false)
+        .unwrap();
+    assert_eq!(s.get_item(b).unwrap().status, Status::Open);
+}
+
 /// #344: the history holds values masked (#176). A body from before #169
 /// with a password in it is in the branch's first event only masked: put
 /// back, the item would hold a text it never had, with no word of it. A

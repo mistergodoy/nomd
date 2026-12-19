@@ -686,3 +686,57 @@ fn a_session_with_an_id_before_0030_was_opened_by_claude_codes_hooks() {
     assert_eq!(s.ensure_session().unwrap(), 1);
     assert_eq!(s.newest_open_session(Some("opencode")).unwrap(), Some(6));
 }
+
+/// #664: 0033 marks what the owner told to wait before the mark existed,
+/// when the reason was the mark: blocked with the reason their answer
+/// wrote, after an answer to a question (`awaiting_owner -> blocked`, not
+/// undone). Not one blocked by hand with a reason that reads the same, nor
+/// one whose answer a branch discard undid. The marked one is released.
+#[test]
+fn what_the_owner_told_to_wait_before_0033_waits_for_their_go_ahead() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("state.db");
+    let conn = old_database(&path, 32);
+    let why = "the owner chose to wait (2026-12-14): wait: until you release it";
+    conn.execute(
+        "INSERT INTO items(id, kind, title, search_title, status, blocked_reason)
+         VALUES (2, 'task', 'told', 'told', 'blocked', ?1),
+                (3, 'task', 'by hand', 'by hand', 'blocked', ?1),
+                (4, 'task', 'undone', 'undone', 'blocked', ?1),
+                (5, 'task', 'outside', 'outside', 'blocked', 'the lawyer')",
+        [why],
+    )
+    .unwrap();
+    conn.execute_batch(
+        "INSERT INTO events(target_type, target_id, action, field, old_value, new_value)
+         VALUES ('item', '2', 'update', 'status', 'awaiting_owner', 'blocked'),
+                ('item', '3', 'update', 'status', 'in_progress', 'blocked'),
+                ('item', '5', 'update', 'status', 'awaiting_owner', 'blocked');
+         INSERT INTO events(target_type, target_id, action, field, old_value, new_value,
+                            reverted_at)
+         VALUES ('item', '4', 'update', 'status', 'awaiting_owner', 'blocked',
+                 '2026-12-15T00:00:00Z');",
+    )
+    .unwrap();
+    drop(conn);
+
+    let mut s = Store::open(&path, Actor::default()).unwrap();
+    assert_eq!(version(&path), db::schema_version());
+    let told: Vec<i64> = s.owner_waits().unwrap().iter().map(|i| i.id).collect();
+    assert_eq!(told, [2]);
+    let marked: Vec<i64> = (1..=5)
+        .filter(|&id| s.get_item(id).unwrap().owner_wait)
+        .collect();
+    assert_eq!(marked, [2]);
+    let r = s
+        .answer_owner(2, &nomd_core::OwnerAnswer::Release(None), "cli", false)
+        .unwrap();
+    assert_eq!(r.status, Status::Open);
+    assert!(!s.get_item(2).unwrap().owner_wait);
+    // The schema holds the mark to the wait.
+    let e = s
+        .connection()
+        .execute("UPDATE items SET owner_wait = 1 WHERE id = 2", [])
+        .unwrap_err();
+    assert!(e.to_string().contains("CHECK"), "{e}");
+}

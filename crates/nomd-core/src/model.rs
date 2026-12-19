@@ -292,6 +292,11 @@ pub struct Item {
     /// The alternatives put to the owner while it is `awaiting_owner`
     /// (#554), in order.
     pub choices: Vec<Choice>,
+    /// Blocked by the owner's choice to wait (#664): the mark the answer
+    /// that picked an alternative deferring it ([`Choice::wait`], #595)
+    /// writes with the wait, and any other change of its status or reason
+    /// takes off. See [`Item::waits_for_owner_release`].
+    pub owner_wait: bool,
     /// Active branches (not the base, not yet merged or discarded) that
     /// wrote to the item: what it shows from them may still be reverted
     /// (#148).
@@ -300,18 +305,17 @@ pub struct Item {
 
 impl Item {
     /// How the reason of an item the owner told to wait starts (#595):
-    /// `the owner chose to wait (AAAA-MM-DD): ...`.
+    /// `the owner chose to wait (AAAA-MM-DD): ...`. Text for whoever reads
+    /// it, not the mark: a reason given by hand may start so too.
     pub const OWNER_WAIT: &'static str = "the owner chose to wait (";
 
     /// Blocked by the owner's choice to wait (an alternative that defers
     /// it, #595), not by something outside: it waits for the owner's
-    /// go-ahead ([`OwnerAnswer::Release`], #664).
+    /// go-ahead ([`OwnerAnswer::Release`], #664). Read from the mark the
+    /// answer left ([`Item::owner_wait`], schema 33), never from the words
+    /// of the reason.
     pub fn waits_for_owner_release(&self) -> bool {
-        self.status == Status::Blocked
-            && self
-                .blocked_reason
-                .as_deref()
-                .is_some_and(|r| r.starts_with(Self::OWNER_WAIT))
+        self.status == Status::Blocked && self.owner_wait
     }
 }
 
