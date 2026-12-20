@@ -2037,6 +2037,67 @@ fn a_decision_unchecked_against_the_objective_is_not_created() {
     c.close();
 }
 
+/// #668 (the owner's answer of 20/12/2026): with no judge, a decision
+/// while the project has an objective takes the agent's own reading in
+/// `objective`: refused without it, with the objective to read it
+/// against; `diverges` creates it with a question to the owner.
+#[test]
+fn a_decision_no_judge_checked_takes_the_agents_reading() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    Store::open(&db, Actor::default())
+        .unwrap()
+        .set_objective("Never lose an upload.")
+        .unwrap();
+    let mut c = Client::spawn(&db);
+    c.initialize();
+    let refused = c.refused(
+        "create_item",
+        json!({"kind": "decision", "title": "Uploads are never retried"}),
+    );
+    assert!(
+        refused.contains("not created: no judge runs here")
+            && refused.contains("with objective: \"agrees\", or objective: \"diverges\"")
+            && refused.contains("The objective:\nNever lose an upload."),
+        "{refused}"
+    );
+    let wrong = c.refused(
+        "create_item",
+        json!({"kind": "decision", "title": "Uploads are never retried", "objective": "maybe"}),
+    );
+    assert!(wrong.contains("agrees or diverges"), "{wrong}");
+    assert_eq!(c.ok("list_items", json!({})).trim(), "(nothing)");
+    let out = c.ok(
+        "create_item",
+        json!({
+            "kind": "decision",
+            "title": "Uploads are never retried",
+            "objective": "diverges"
+        }),
+    );
+    assert!(
+        out.starts_with(
+            "created #1\nnote: you read decision #1 as diverging from the project objective: the \
+             owner settles it. Task #2 waits on them (awaiting_owner)"
+        ) && out.contains("(set_status with choice)"),
+        "{out}"
+    );
+    let out = c.ok(
+        "create_item",
+        json!({
+            "kind": "decision",
+            "title": "Failed uploads are kept",
+            "objective": "agrees"
+        }),
+    );
+    assert_eq!(out, "created #3");
+    c.close();
+    let s = Store::open(&db, Actor::default()).unwrap();
+    let task = s.show(2).unwrap();
+    assert_eq!(task.item.status, nomd_core::Status::AwaitingOwner);
+    assert!(task.links.iter().any(|l| l.outgoing && l.other_id == 1));
+}
+
 /// #668: a decision read against an objective that changed before its
 /// write is not created: the reading is of another objective.
 #[test]

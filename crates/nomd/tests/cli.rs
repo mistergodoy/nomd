@@ -1168,8 +1168,9 @@ fn a_decision_against_the_objective_goes_to_the_owner() {
 
 /// #668: while the project has an objective, a decision whose check did
 /// not run is not recorded (every decision is checked against it before
-/// it is); other items are, as before. With no judge at all, a decision
-/// is recorded and said to be unchecked.
+/// it is); other items are, as before. With no judge at all, the agent
+/// checks it: refused without its reading (`--objective`), and recorded
+/// with a question to the owner when it reads a divergence.
 #[test]
 fn a_decision_unchecked_against_the_objective_is_not_recorded() {
     let dir = tempfile::tempdir().unwrap();
@@ -1207,18 +1208,57 @@ fn a_decision_unchecked_against_the_objective_is_not_recorded() {
     let out = run(&["add", "Retry the upload"]);
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).starts_with("created #1\n"));
-    // No judge: recorded, and said to be unchecked.
-    let said = ok(
+    // No judge: the agent checks it (the owner's answer of 20/12/2026).
+    // Without its reading, refused, with the objective to read it against.
+    let out = nomd(
         d,
         &db,
         &["add", "Uploads are never retried", "-k", "decision"],
     );
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("not created: no judge runs here")
+            && err.contains("--objective agrees, or --objective diverges")
+            && err.contains("The objective:\nNever lose an upload."),
+        "{err}"
+    );
+    assert_eq!(ok(d, &db, &["ls", "-k", "decision"]).trim(), "(nothing)");
+    // Read as diverging: recorded with the question to the owner.
+    let said = ok(
+        d,
+        &db,
+        &[
+            "add",
+            "Uploads are never retried",
+            "-k",
+            "decision",
+            "--objective",
+            "diverges",
+        ],
+    );
     assert!(
         said.starts_with(
-            "created #2\nnote: decision #2 was not checked against the project objective"
-        ),
+            "created #2\nnote: you read decision #2 as diverging from the project objective: \
+             the owner settles it. Task #3 waits on them (awaiting_owner)"
+        ) && said.contains("(nomd answer 3 <letter>)"),
         "{said}"
     );
+    assert!(ok(d, &db, &["show", "3"]).contains("status: awaiting_owner"));
+    // Read as agreeing: recorded alone.
+    let said = ok(
+        d,
+        &db,
+        &[
+            "add",
+            "Failed uploads are kept",
+            "-k",
+            "decision",
+            "--objective",
+            "agrees",
+        ],
+    );
+    assert_eq!(said, "created #4\n");
     // Without an objective, nothing changes for a decision.
     ok(d, &db, &["objective", "--clear"]);
     let said = ok(
@@ -1226,14 +1266,15 @@ fn a_decision_unchecked_against_the_objective_is_not_recorded() {
         &db,
         &["add", "Uploads go through the queue", "-k", "decision"],
     );
-    assert_eq!(said, "created #3\n");
+    assert_eq!(said, "created #5\n");
     let out = run(&["add", "Uploads wait in the queue", "-k", "decision"]);
     assert!(out.status.success());
 }
 
 /// #668: `import-md` checks each decision it brings against the objective
 /// before it writes it, as `add` does; a check that does not run stops
-/// the import there, and importing again goes on from it.
+/// the import there, and importing again goes on from it. With no judge,
+/// every decision goes to the owner.
 #[test]
 fn import_md_checks_each_decision_against_the_objective() {
     let dir = tempfile::tempdir().unwrap();
@@ -1306,7 +1347,8 @@ fn import_md_checks_each_decision_against_the_objective() {
     );
     assert!(!String::from_utf8_lossy(&out.stdout).contains("diverging"));
 
-    // No judge: imported, and said to be unchecked.
+    // No judge: every decision comes in with a question to the owner (the
+    // owner's answer of 20/12/2026).
     let off = d.join("off.db");
     ok(d, &off, &["init"]);
     ok(
@@ -1316,8 +1358,19 @@ fn import_md_checks_each_decision_against_the_objective() {
     );
     let said = ok(d, &off, &["import-md", "decisions.md", "--apply"]);
     assert!(
-        said.contains("decision(s) #1, #2 not checked against the project objective"),
+        said.contains(
+            "decision #1 was not checked against the project objective: no judge runs here"
+        ) && said.contains("the owner settles it. Task #2 waits on them (awaiting_owner)")
+            && said.contains("decision #3 was not checked")
+            && said.contains("Task #4 waits on them"),
         "{said}"
+    );
+    let task = ok(d, &off, &["show", "2"]);
+    assert!(
+        task.contains("status: awaiting_owner")
+            && task
+                .contains("Decision #1 was imported with no check against the project objective"),
+        "{task}"
     );
 }
 

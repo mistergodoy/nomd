@@ -108,7 +108,8 @@ chave, a seleção é só mecânica.
   nova (as do `import-md` também) é conferida com ele antes de ser gravada,
   e a que diverge vai para você como pergunta (uma tarefa esperando você,
   com três respostas: manter a decisão, descartá-la ou mudar o objetivo);
-  a que não pôde ser conferida não é gravada.
+  a que não pôde ser conferida não é gravada. Sem juiz configurado, quem
+  confere é o agente (e o `import-md` pergunta a você sobre cada uma).
 - **Busca** que funciona em português e em inglês: sem acentos, plurais
   reduzidos, radicais do Snowball, sobre o FTS5 do SQLite com BM25. Sem
   tokenizador próprio, então o arquivo abre em qualquer ferramenta de SQLite.

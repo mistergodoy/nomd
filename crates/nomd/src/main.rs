@@ -120,6 +120,12 @@ enum Command {
         /// not (repeatable): create it anyway.
         #[arg(long = "not-same-as")]
         not_same_as: Vec<i64>,
+        /// A decision: your own reading of it against the project
+        /// objective. Required when no judge runs and the project has an
+        /// objective (the refusal says so, with the objective); diverges
+        /// creates it with a question to the owner, with a judge too.
+        #[arg(long, value_enum, value_name = "READING")]
+        objective: Option<similar::OwnReading>,
     },
     /// The live items whose text (title, body, resolution) cites `#N` with
     /// no link, each with what it cites (#240): to review what was written
@@ -1779,6 +1785,7 @@ fn dispatch(
             due,
             every,
             not_same_as,
+            objective,
         } => {
             let mut new = NewItem::new(kind, title);
             new.due = due;
@@ -1846,21 +1853,26 @@ fn dispatch(
             }
             let text = format!("{title}\n{}", body.as_deref().unwrap_or(""));
             // A decision that diverges from the objective goes to the owner
-            // in the same write (#668).
-            let created = similar::create(store, new, &found, read.as_ref().map(|r| r.as_deref()))?;
+            // in the same write (#668); with no judge, the agent's reading
+            // decides.
+            let created = similar::create(
+                store,
+                new,
+                &found,
+                read.as_ref().map(|r| r.as_deref()),
+                objective,
+                Via::Cli,
+            )?;
             let id = created.id;
             outln!("created #{id}");
             let cited = store.unlinked_citations(id, &text, "")?;
             let tags = store.show(id)?.tags;
-            if created.unchecked {
-                out!("{}", similar::unchecked_note(id, Via::Cli));
-            }
             // The question to the owner first (#668), then what a decision
             // contradicts (#494), then what it bears on, then what the
             // second opinion read.
             out!(
                 "{warn}{}{}{}{}{}",
-                found.objective_note(id, created.asked, Via::Cli),
+                created.objective_note(Via::Cli),
                 found.conflicts(id, Via::Cli),
                 found.links(id, Via::Cli),
                 similar::citation_note(id, &cited, &found.suggested(), Via::Cli),

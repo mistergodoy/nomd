@@ -57,17 +57,17 @@
 //! any session is, and the report names it (#279). Importing the file
 //! again finds that note and writes nothing.
 //!
-//! A decision is checked against the project objective before it is
-//! written, as every new decision is (#668), when the caller gives the
-//! check ([`Store::import_entries_checked`], `nomd import-md` with its
-//! judge): one read as diverging comes in with a question to the owner,
-//! and the report names both. A check that does not run stops the import
-//! there, since the decision would come in unchecked; importing the file
-//! again goes on from it. What the file checks before that decision (its
-//! checkboxes, entries before every section) closes all the same, and the
-//! refusal says what came of it. Without the check, a decision written
-//! while the project has an objective is named in the report as unchecked,
-//! read in the transaction that writes it.
+//! While the project has an objective, a decision is checked against it
+//! before it is written, as every new decision is (#668), by the check the
+//! caller gives ([`Store::import_entries_checked`]; `nomd import-md` gives
+//! its judge's, or, with no judge, one that puts every decision to the
+//! owner, the owner's answer of 20/12/2026): one the check asks about
+//! comes in with a question to the owner, and the report names both. A
+//! check that does not run, or none given, stops the import there, since
+//! the decision would come in unchecked; importing the file again goes on
+//! from it. What the file checks before that decision (its checkboxes,
+//! entries before every section) closes all the same, and the refusal
+//! says what came of it.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -725,19 +725,19 @@ pub struct ImportReport {
     /// pending handoffs it would pass what the start of every session
     /// reads whole (#279). Counted in `items` too.
     pub as_notes: Vec<AsNote>,
-    /// Decisions read as diverging from the project objective (#668), each
-    /// with the task that puts it to the owner (not counted in `items`).
+    /// Decisions the [`DecisionCheck`] put to the owner (#668): read as
+    /// diverging from the project objective, or, with no judge, every one
+    /// (`nomd import-md`). Each with the task that asks the owner (not
+    /// counted in `items`).
     pub asked: Vec<(i64, i64)>,
-    /// Decisions written while the project has an objective with nothing
-    /// to check them against it: no [`DecisionCheck`] was given.
-    pub unchecked: Vec<i64>,
 }
 
 /// What an import asks of each decision before it writes it, when the
 /// project has an objective (#668), as the creation of a decision asks
 /// its judge: given the objective, the decision's title and body, the
-/// question to the owner when the decision diverges from it, or `None`
-/// when it does not; an error, saying why, when the check did not run.
+/// question to the owner when the decision diverges from it (with no
+/// judge, `nomd import-md` asks about every one), or `None` when it does
+/// not; an error, saying why, when the check did not run.
 pub type DecisionCheck<'a> = dyn FnMut(&str, &str, Option<&str>) -> std::result::Result<Option<AskOwner<'static>>, String>
     + 'a;
 
@@ -861,18 +861,17 @@ impl Store {
         self.create_item(new)
     }
 
-    /// Writes the decision `new` an import of `source` brings (#668). With
-    /// `check`, and an objective, it is checked against the objective
+    /// Writes the decision `new` an import of `source` brings (#668). While
+    /// the project has an objective, it is checked against it by `check`
     /// first, as the creation of a decision is, and written in one
-    /// transaction with its question to the owner when it diverges
-    /// ([`Store::create_checked_decision`]); a check that did not run, or
-    /// an objective changed meanwhile, stops the import there, an error:
-    /// what came before stays, and importing the file again goes on from
-    /// it. Without `check`, one written while there is an objective is
-    /// told in `report.unchecked`: whether there is one is read in the
-    /// transaction that writes it ([`Store::create_unchecked_decision`]),
-    /// so an objective set meanwhile by another connection is not missed
-    /// (review of 64f7f76).
+    /// transaction with its question to the owner when the check asks one
+    /// ([`Store::create_checked_decision`]); a check that did not run, no
+    /// `check` at all, or an objective changed meanwhile (set while there
+    /// was none included: the write reads it again) stops the import
+    /// there, an error: what came before stays, and importing the file
+    /// again goes on from it. No decision comes in unchecked while there
+    /// is an objective (the owner's answer of 20/12/2026: `nomd import-md`
+    /// with no judge gives a check that puts each one to the owner).
     fn import_decision(
         &mut self,
         new: NewItem,
@@ -880,14 +879,7 @@ impl Store {
         check: Option<&mut DecisionCheck<'_>>,
         report: &mut ImportReport,
     ) -> Result<i64> {
-        let Some(check) = check else {
-            let (id, unchecked) = self.create_unchecked_decision(new)?;
-            if unchecked {
-                report.unchecked.push(id);
-            }
-            return Ok(id);
-        };
-        // Read before the check, which waits on the network: the write
+        // Read before the check, which may wait on the network: the write
         // refuses it if it changed meanwhile.
         let objective = self.objective()?;
         let title = new.title.clone();
@@ -897,14 +889,20 @@ impl Store {
                  What came before it is imported: import the file again to go on"
             ))
         };
-        let ask = match &objective {
-            Some(o) => check(o, &new.title, new.body.as_deref()).map_err(|why| {
+        let ask = match (&objective, check) {
+            (None, _) => None,
+            (Some(o), Some(check)) => check(o, &new.title, new.body.as_deref()).map_err(|why| {
                 stop(&format!(
                     "its check against the project objective did not run ({why}), and every \
                      decision is checked against it before it is recorded"
                 ))
             })?,
-            None => None,
+            (Some(_), None) => {
+                return Err(stop(
+                    "nothing was given to check it against the project objective, and every \
+                     decision is checked against it before it is recorded",
+                ));
+            }
         };
         let (id, task) = self
             .create_checked_decision(new, objective.as_deref(), ask)
@@ -919,16 +917,19 @@ impl Store {
     }
 
     /// Writes the entries of one file. `source` is recorded as a file
-    /// reference of each item.
+    /// reference of each item. With nothing to check a decision against
+    /// the project objective, one while there is an objective stops the
+    /// import ([`Store::import_entries_checked`]).
     pub fn import_entries(&mut self, source: &str, entries: &[Entry]) -> Result<ImportReport> {
         self.import_entries_checked(source, entries, None)
     }
 
     /// [`Store::import_entries`], each decision checked against the project
     /// objective by `check` before it is written (#668: every decision is).
-    /// A check that does not run, or an objective that changes while one
-    /// runs, stops the import there, an error: what came before stays, and
-    /// importing the file again goes on from it.
+    /// A check that does not run, none given while there is an objective,
+    /// or an objective that changes while one runs, stops the import there,
+    /// an error: what came before stays, and importing the file again goes
+    /// on from it.
     pub fn import_entries_checked(
         &mut self,
         source: &str,
@@ -1146,13 +1147,8 @@ impl Store {
         }
         for (decision, task) in &report.asked {
             before.push(format!(
-                "decision #{decision} diverges from the project objective: task #{task} waits \
-                 on the owner (awaiting_owner)"
-            ));
-        }
-        for id in &report.unchecked {
-            before.push(format!(
-                "decision #{id} not checked against the project objective"
+                "decision #{decision} went to the owner: task #{task} waits on them \
+                 (awaiting_owner)"
             ));
         }
         if before.is_empty() {
@@ -1474,8 +1470,8 @@ mod tests {
         );
         assert!(
             err.ends_with(
-                "Before it: 1 item(s) closed as checked; decision #3 diverges from the project \
-                 objective: task #4 waits on the owner (awaiting_owner)"
+                "Before it: 1 item(s) closed as checked; decision #3 went to the owner: task #4 \
+                 waits on them (awaiting_owner)"
             ),
             "{err}"
         );
@@ -1499,6 +1495,34 @@ mod tests {
         assert_eq!((r.items, r.skipped, r.closed), (1, 3, 0), "{r:?}");
         assert!(r.asked.is_empty(), "{r:?}");
         assert_eq!(s.get_item(5).unwrap().title, "Items live in SQLite");
+    }
+
+    /// #668 (the owner's answer of 20/12/2026 on the review of 508816d): no
+    /// decision comes in unchecked while there is an objective. An import
+    /// with nothing to check it stops at it, what the file checks before
+    /// it closed; with no objective, it comes in.
+    #[test]
+    fn an_import_with_no_check_stops_at_a_decision_while_there_is_an_objective() {
+        let md = "- [x] Write the parser\n\n## Items live in SQLite\n\nOne file, no server.\n";
+        let entries = parse(FileClass::Sections(Kind::Decision), "decisions", md);
+        let mut s = Store::open_in_memory(crate::Actor::default()).unwrap();
+        s.set_objective("A local memory for any harness.").unwrap();
+        let err = s
+            .import_entries("decisions.md", &entries)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(
+                "the decision \"Items live in SQLite\" was not imported, nor what follows it: \
+                 nothing was given to check it against the project objective"
+            ) && err.ends_with("Before it: 1 item(s) closed as checked"),
+            "{err}"
+        );
+        assert_eq!(s.get_item(1).unwrap().status, Status::Done);
+        assert!(s.get_item(2).is_err(), "the decision came in unchecked");
+        let mut none = Store::open_in_memory(crate::Actor::default()).unwrap();
+        let r = none.import_entries("decisions.md", &entries).unwrap();
+        assert_eq!((r.items, r.closed), (2, 1), "{r:?}");
     }
 
     /// Review of 508816d: a heading that denies "done" is not a done

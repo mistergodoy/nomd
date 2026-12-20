@@ -446,7 +446,8 @@ pub fn import_md(
         return Ok(());
     }
     // Each decision is checked against the project objective before it is
-    // written, as a new one is (#668), by the judge of a creation.
+    // written, as a new one is (#668), by the judge of a creation; with no
+    // judge, each one goes to the owner (the owner's answer of 20/12/2026).
     let judge = crate::similar::from_env();
     for file in files {
         let raw = std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
@@ -472,7 +473,12 @@ pub fn import_md(
                     };
                     store.import_entries_checked(&source, &entries, Some(&mut check))?
                 }
-                None => store.import_entries(&source, &entries)?,
+                None => {
+                    let mut ask = |objective: &str, title: &str, _: Option<&str>| {
+                        Ok::<_, String>(Some(crate::similar::import_question(objective, title)))
+                    };
+                    store.import_entries_checked(&source, &entries, Some(&mut ask))?
+                }
             };
             let brief = if r.brief { ", the brief" } else { "" };
             outln!(
@@ -502,20 +508,22 @@ pub fn import_md(
                     nomd_core::context::START_BUDGET
                 );
             }
+            let read = |d: i64| match &judge {
+                Some(_) => {
+                    format!("Jev reads decision #{d} as diverging from the project objective")
+                }
+                None => format!(
+                    "decision #{d} was not checked against the project objective: no judge runs \
+                     here (Jev, with TYPESAFE_API_KEY, and NOMD_KIND_JUDGE unset or jev), and \
+                     with none every imported decision goes to the owner"
+                ),
+            };
             for (decision, task) in &r.asked {
                 outln!(
-                    "  Jev reads decision #{decision} as diverging from the project objective: \
-                     the owner settles it. Task #{task} waits on them (awaiting_owner): keep the \
-                     decision, discard it, or change the objective (nomd answer {task} <letter>)"
-                );
-            }
-            if !r.unchecked.is_empty() {
-                let ids: Vec<String> = r.unchecked.iter().map(|i| format!("#{i}")).collect();
-                outln!(
-                    "  decision(s) {} not checked against the project objective: no judge runs \
-                     here (Jev, with TYPESAFE_API_KEY, and NOMD_KIND_JUDGE unset or jev). Read \
-                     them against the objective: one that diverges is the owner's to settle",
-                    ids.join(", ")
+                    "  {}: the owner settles it. Task #{task} waits on them (awaiting_owner): \
+                     keep the decision, discard it, or change the objective (nomd answer {task} \
+                     <letter>)",
+                    read(*decision)
                 );
             }
         }

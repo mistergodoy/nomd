@@ -1172,6 +1172,13 @@ pub struct CreateItem {
     /// (the ids its refusal named): create it anyway.
     #[serde(default, deserialize_with = "flex::ids")]
     not_same_as: Vec<i64>,
+    /// A decision: your own reading of it against the project objective,
+    /// agrees or diverges. Required when no judge runs and the project
+    /// has an objective (the refusal says so, with the objective);
+    /// diverges creates it with a question to the owner (a task
+    /// awaiting_owner), with a judge too.
+    #[serde(default)]
+    objective: Option<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -1597,13 +1604,21 @@ pub struct SetRuleActive {
 #[tool_router]
 impl Nomd {
     #[tool(
-        description = "Create an item: task, debt (tech debt), decision, note or bug. Search first: an item of the same kind already about the subject is complemented (update_item), not recorded twice. A judge checks it: when it reads the item as the same thing as one already recorded, it is not created and the answer names that one (not_same_as overrides, after looking). After creating, it may read it otherwise and say so in a note: another kind, another item inside it (a decision in a task, a bug in a note) to record apart, its main topic missing from tags, or items it bears on or cites as #N with no link, with the link to make; a decision also gets the decisions, notes and rules it diverges from or contradicts, with what to do. The agent decides; but a decision read as diverging from the project objective goes to the owner, as a task awaiting_owner."
+        description = "Create an item: task, debt (tech debt), decision, note or bug. Search first: an item of the same kind already about the subject is complemented (update_item), not recorded twice. A judge checks it: when it reads the item as the same thing as one already recorded, it is not created and the answer names that one (not_same_as overrides, after looking). After creating, it may read it otherwise and say so in a note: another kind, another item inside it (a decision in a task, a bug in a note) to record apart, its main topic missing from tags, or items it bears on or cites as #N with no link, with the link to make; a decision also gets the decisions, notes and rules it diverges from or contradicts, with what to do. The agent decides; but a decision read as diverging from the project objective goes to the owner, as a task awaiting_owner. With no judge, a decision while the project has an objective takes your own reading of it in objective (agrees or diverges)."
     )]
     fn create_item(&self, Parameters(p): Parameters<CreateItem>) -> ToolResult {
         let kind = match &p.kind {
             Some(k) => parse::<Kind>(k)?,
             None => Kind::Task,
         };
+        // The agent's own reading against the objective (#668, the owner's
+        // answer of 20/12/2026): what a decision with no judge needs.
+        let own = p
+            .objective
+            .as_deref()
+            .filter(|o| !o.trim().is_empty())
+            .map(str::parse::<crate::similar::OwnReading>)
+            .transpose()?;
         let mut new = NewItem::new(kind, p.title);
         new.body = p.body;
         new.priority = p.priority.unwrap_or(2);
@@ -1676,8 +1691,14 @@ impl Nomd {
         let (created, tags, cited, rounds) = self.with(true, |s| {
             // A decision that diverges from the objective goes to the
             // owner in the same write (#668).
-            let created =
-                crate::similar::create(s, new, &found, read.as_ref().map(|r| r.as_deref()))?;
+            let created = crate::similar::create(
+                s,
+                new,
+                &found,
+                read.as_ref().map(|r| r.as_deref()),
+                own,
+                Via::Mcp,
+            )?;
             let id = created.id;
             // A subagent while a review round is open (#431): if this is a
             // finding of the round, it belongs there.
@@ -1694,11 +1715,6 @@ impl Nomd {
             ))
         })?;
         let id = created.id;
-        let unchecked = if created.unchecked {
-            crate::similar::unchecked_note(id, Via::Mcp)
-        } else {
-            String::new()
-        };
         let rounds: String = rounds
             .iter()
             .map(|r| {
@@ -1713,8 +1729,8 @@ impl Nomd {
         // The question to the owner first (#668), then what a decision
         // contradicts (#494), then what it bears on.
         let links = format!(
-            "{unchecked}{}{}{}{}",
-            found.objective_note(id, created.asked, Via::Mcp),
+            "{}{}{}{}",
+            created.objective_note(Via::Mcp),
             found.conflicts(id, Via::Mcp),
             found.links(id, Via::Mcp),
             crate::similar::citation_note(id, &cited, &found.suggested(), Via::Mcp)

@@ -1101,11 +1101,11 @@ fn the_objective_written_meanwhile_is_what_the_next_write_changes() {
     );
 }
 
-/// #668 (review of 64f7f76): whether a decision written with no judge
-/// went unchecked against the objective is read in the transaction that
-/// writes it: an objective another connection sets while the write waits
-/// on the lock is the one it was written under, and the import names the
-/// decision as unchecked; one cleared meanwhile is not.
+/// #668 (review of 64f7f76): what decides a decision no judge checked is
+/// the objective read in the transaction that writes it: one another
+/// connection sets while the write waits on the lock stops an import with
+/// nothing to check the decision against it, nothing of it written, and
+/// one cleared meanwhile is not what `create_decision_with` is given.
 #[test]
 fn a_decision_written_unchecked_reads_the_objective_it_was_written_under() {
     use nomd_core::import::{FileClass, parse};
@@ -1123,7 +1123,7 @@ fn a_decision_written_unchecked_reads_the_objective_it_was_written_under() {
         writer.join().unwrap()
     };
     let s = Store::open(&path, Actor::default()).unwrap();
-    let (s, unchecked) = other(
+    let (s, stopped) = other(
         "INSERT INTO meta(key, value) VALUES ('objective', 'Never lose an upload.');",
         s,
         |mut s| {
@@ -1132,18 +1132,27 @@ fn a_decision_written_unchecked_reads_the_objective_it_was_written_under() {
                 "decisions",
                 "## Uploads are never retried\n\nThe client gives up.\n",
             );
-            let r = s.import_entries("decisions.md", &entries).unwrap();
-            let unchecked = r.unchecked == [1];
-            (s, unchecked)
+            let stopped = s.import_entries("decisions.md", &entries).is_err();
+            (s, stopped)
         },
     );
-    assert!(unchecked, "the objective set meanwhile is missed");
-    let (s, unchecked) = other("DELETE FROM meta WHERE key = 'objective';", s, |mut s| {
+    assert!(stopped, "the objective set meanwhile is missed");
+    let items: i64 = s
+        .connection()
+        .query_row("SELECT count(*) FROM items", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(items, 0, "the unchecked decision was written");
+    let (s, had) = other("DELETE FROM meta WHERE key = 'objective';", s, |mut s| {
         let new = NewItem::new(Kind::Decision, "Uploads go through the queue");
-        let (_, unchecked) = s.create_unchecked_decision(new).unwrap();
-        (s, unchecked)
+        let mut had = None;
+        s.create_decision_with(new, |objective| {
+            had = Some(objective.is_some());
+            Ok(None)
+        })
+        .unwrap();
+        (s, had == Some(true))
     });
-    assert!(!unchecked, "the objective cleared meanwhile is read");
+    assert!(!had, "the objective cleared meanwhile is read");
     assert_eq!(s.objective().unwrap(), None);
 }
 

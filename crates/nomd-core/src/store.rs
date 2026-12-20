@@ -1275,34 +1275,42 @@ impl Store {
         read: Option<&str>,
         ask: Option<AskOwner<'_>>,
     ) -> Result<(i64, Option<i64>)> {
-        self.atomically(|s| {
-            if s.objective()?.as_deref() != read {
+        self.create_decision_with(new, |now| {
+            if now != read {
                 return Err(Error::invalid(
                     "the project objective changed while the decision was being checked against \
                      it: nothing was created. Try again: it is checked against the objective as \
                      it is now",
                 ));
             }
-            match ask {
+            Ok(ask)
+        })
+    }
+
+    /// [`Store::create_item`] for a decision, with what `decide` makes of
+    /// the project objective (#668), read in the transaction that writes
+    /// it (`None`: there is none): an error refuses the decision, nothing
+    /// created; `None` writes it alone; a question writes it with that
+    /// question to the owner, as [`Store::create_item_asking_owner`] does.
+    /// Read and written in one transaction (review of 64f7f76): an
+    /// objective another connection sets or clears just before or just
+    /// after the write is not the one `decide` was given. What a decision
+    /// no judge checked takes: the agent's own reading of it against the
+    /// objective (the owner's answer of 20/12/2026). Returns the item's id
+    /// and the question's task, if any.
+    pub fn create_decision_with<'a>(
+        &mut self,
+        new: NewItem,
+        decide: impl FnOnce(Option<&str>) -> Result<Option<AskOwner<'a>>>,
+    ) -> Result<(i64, Option<i64>)> {
+        self.atomically(|s| {
+            let objective = s.objective()?;
+            match decide(objective.as_deref())? {
                 Some(ask) => s
                     .create_item_asking_owner(new, ask)
                     .map(|(id, task)| (id, Some(task))),
                 None => s.create_item(new).map(|id| (id, None)),
             }
-        })
-    }
-
-    /// [`Store::create_item`] for a decision no judge checked against the
-    /// project objective (#668), with whether the project had an objective
-    /// when it was written: then it went unchecked against it, and the
-    /// caller says so. Written and read in one transaction (review of
-    /// 64f7f76): an objective another connection sets or clears just
-    /// before or just after the write is not what the answer says. Returns
-    /// the item's id and whether there was an objective.
-    pub fn create_unchecked_decision(&mut self, new: NewItem) -> Result<(i64, bool)> {
-        self.atomically(|s| {
-            let id = s.create_item(new)?;
-            Ok((id, s.objective()?.is_some()))
         })
     }
 

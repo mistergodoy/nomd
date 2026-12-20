@@ -89,6 +89,11 @@ pub const CLI: &[Entry] = &[
                 "The judge read it as #12; looked at, it is not the same: create it anyway.",
                 "O juiz leu como o #12; conferido, não é o mesmo: cria assim mesmo.",
             ),
+            ex(
+                r#"nomd add "Uploads go through a queue" -k decision --objective agrees"#,
+                "No judge runs and the project has an objective: your reading of the decision against it (diverges asks the owner).",
+                "Sem juiz e com objetivo no projeto: sua leitura da decisão contra ele (diverges pergunta ao dono).",
+            ),
         ],
     },
     Entry {
@@ -1088,6 +1093,11 @@ pub const MCP: &[Entry] = &[
                 r#"{"title": "Retry uploads on 503", "kind": "bug", "not_same_as": [12]}"#,
                 "Refused as the same as #12; looked at, it is not: create it anyway.",
                 "Recusado como o mesmo que o #12; conferido, não é: cria assim mesmo.",
+            ),
+            ex(
+                r#"{"title": "Only Claude Code is supported", "kind": "decision", "objective": "diverges"}"#,
+                "No judge runs and the project has an objective: your reading of the decision against it. diverges records it with a question to the owner.",
+                "Sem juiz e com objetivo no projeto: sua leitura da decisão contra ele. diverges grava com uma pergunta ao dono.",
             ),
         ],
     },

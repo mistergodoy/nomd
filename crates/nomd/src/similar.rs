@@ -44,11 +44,17 @@
 //!
 //! Same switch as the kind judge (`NOMD_KIND_JUDGE`, `NOMD_KIND_JUDGE_MODEL`,
 //! `NOMD_KIND_JUDGE_URL`): Jev by default, with `TYPESAFE_API_KEY`; with
-//! `off`, or `claude`, or without the key, no check (a decision created so
-//! while there is an objective says it went unchecked: [`unchecked_note`]).
-//! A failure or a timeout never stops the creation, but for a decision
-//! while the project has an objective: unchecked, it is not recorded
-//! ([`objective_not_run`]).
+//! `off`, or `claude`, or without the key, no check. With no judge, while
+//! the project has an objective, the agent checks a new decision (the
+//! owner's answer of 20/12/2026 on #668): `create_item` and `nomd add`
+//! refuse it without the agent's own reading against the objective
+//! ([`OwnReading`], [`undeclared`]), and one it reads as diverging goes to
+//! the owner as Jev's does ([`Asker::Agent`]); `nomd import-md` puts every
+//! decision it brings to the owner ([`import_question`]). With a judge,
+//! the agent's reading may come too: a divergence it reads goes to the
+//! owner even when Jev does not read one. A failure or a timeout never
+//! stops the creation, but for a decision while the project has an
+//! objective: unchecked, it is not recorded ([`objective_not_run`]).
 //!
 //! Asking both in one request was measured against asking each alone, on
 //! the requests the binary builds for this project's 216 live items, with
@@ -336,28 +342,7 @@ impl Found {
     pub fn objective_question(&self, title: &str) -> Option<AskOwner<'static>> {
         let p = self.diverges()?;
         let (objective, _) = self.objective.clone()?;
-        let title = title.to_owned();
-        Some(Box::new(move |id| {
-            objective_question(id, &title, &objective, p)
-        }))
-    }
-
-    /// What the creation of decision `id` says when it went to the owner
-    /// as task `task` (#668). Empty when it did not.
-    pub fn objective_note(&self, id: i64, task: Option<i64>, via: Via) -> String {
-        let (Some(p), Some(task)) = (self.diverges(), task) else {
-            return String::new();
-        };
-        let answer = match via {
-            Via::Mcp => "set_status with choice".to_owned(),
-            Via::Cli => format!("nomd answer {task} <letter>"),
-        };
-        format!(
-            "note: Jev reads decision #{id} as diverging from the project objective ({p:.2}): the \
-             owner settles it. Task #{task} waits on them (awaiting_owner): keep the decision, \
-             discard it, or change the objective. Put the question to the owner as any other \
-             (nomd web shows it too) and record the answer on #{task} ({answer}).\n"
-        )
+        Some(ask_owner(title, &objective, Asker::Jev(p)))
     }
 
     /// The ones read as the same thing, from [`SAME_MIN`], those the agent
@@ -521,17 +506,104 @@ impl Found {
     }
 }
 
-/// The question of [`Found::objective_question`]: decision `id`, titled
-/// `title`, read as diverging from `objective` with probability `p`.
-fn objective_question(id: i64, title: &str, objective: &str, p: f64) -> OwnerQuestion {
+/// Who puts a new decision to the owner (#668), which the question and
+/// the creation's answer say.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Asker {
+    /// Jev read it as diverging from the objective, with this probability.
+    Jev(f64),
+    /// The agent that recorded it, with no judge to check it, read it as
+    /// diverging ([`OwnReading::Diverges`], the owner's answer of
+    /// 20/12/2026).
+    Agent,
+    /// `nomd import-md` brought it with no judge to check it: every one
+    /// goes to the owner (the owner's answer of 20/12/2026).
+    Import,
+}
+
+/// The agent's own reading of a new decision against the project
+/// objective (#668, the owner's answer of 20/12/2026): what `create_item`
+/// (`objective`) and `nomd add` (`--objective`) take for a decision. With
+/// no judge, required while the project has an objective; with one, a
+/// divergence it reads puts the decision to the owner even when the judge
+/// does not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum OwnReading {
+    /// The decision agrees with the objective: it is recorded.
+    #[value(alias = "agree")]
+    Agrees,
+    /// It diverges: it is recorded with a question to the owner.
+    #[value(alias = "diverge")]
+    Diverges,
+}
+
+impl std::str::FromStr for OwnReading {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "agrees" | "agree" => Ok(Self::Agrees),
+            "diverges" | "diverge" => Ok(Self::Diverges),
+            other => Err(format!(
+                "objective must be agrees or diverges (your reading of the decision against the \
+                 project objective), not {other:?}"
+            )),
+        }
+    }
+}
+
+/// What puts decision `title` to the owner once it has an id (#668): the
+/// question of [`objective_question`].
+fn ask_owner(title: &str, objective: &str, by: Asker) -> AskOwner<'static> {
+    let (title, objective) = (title.to_owned(), objective.to_owned());
+    Box::new(move |id| objective_question(id, &title, &objective, by))
+}
+
+/// What puts decision `title`, which `nomd import-md` brings with no judge
+/// to check it, to the owner, given the project `objective`
+/// ([`Asker::Import`]): with no judge, an import asks about every decision
+/// (the owner's answer of 20/12/2026).
+pub fn import_question(objective: &str, title: &str) -> AskOwner<'static> {
+    ask_owner(title, objective, Asker::Import)
+}
+
+/// The question to the owner about decision `id`, titled `title`, and
+/// `objective`, as `by` came to ask it (#668).
+fn objective_question(id: i64, title: &str, objective: &str, by: Asker) -> OwnerQuestion {
     let title = one_line(title);
+    let (heading, how, asked) = match by {
+        Asker::Jev(p) => (
+            "diverges from the project objective",
+            format!(
+                "Jev read decision #{id} as diverging from the project objective ({p:.2}) when \
+                 it was recorded."
+            ),
+            format!("diverges from the project objective (Jev, {p:.2})"),
+        ),
+        Asker::Agent => (
+            "diverges from the project objective",
+            format!(
+                "The agent that recorded decision #{id} read it as diverging from the project \
+                 objective, with no judge to check it."
+            ),
+            "diverges from the project objective (the agent's reading)".to_owned(),
+        ),
+        Asker::Import => (
+            "was imported with no check against the project objective",
+            format!(
+                "Decision #{id} came in with nomd import-md, and no judge ran to check it \
+                 against the project objective: with none, an import puts every decision it \
+                 brings to the owner."
+            ),
+            "was imported with no check against the project objective".to_owned(),
+        ),
+    };
     OwnerQuestion {
-        title: format!("Decision #{id} diverges from the project objective: {title}"),
+        title: format!("Decision #{id} {heading}: {title}"),
         body: format!(
-            "Jev read decision #{id} as diverging from the project objective ({p:.2}) when \
-             it was recorded. Every new decision is checked against the objective, and one \
-             that diverges is the owner's to settle (#668): the decision is recorded, and \
-             holds unless the answer says otherwise.\n\n\
+            "{how} Every new decision is checked against the objective, and one that diverges \
+             is the owner's to settle (#668): the decision is recorded, and holds unless the \
+             answer says otherwise.\n\n\
              Decision #{id}: {title}\n\n\
              Objective:\n{objective}\n\n\
              After the answer, start this task and do what it says, then close it:\n\
@@ -541,10 +613,7 @@ fn objective_question(id: i64, title: &str, objective: &str, p: f64) -> OwnerQue
              - c) change the objective: rewrite it so it takes the decision in \
              (set_objective, or nomd objective --set), with the owner's words."
         ),
-        question: format!(
-            "Decision #{id} diverges from the project objective (Jev, {p:.2}): does it \
-             hold, or does the objective change?"
-        ),
+        question: format!("Decision #{id} {asked}: does it hold, or does the objective change?"),
         choices: vec![
             Choice::new(
                 "Keep the decision",
@@ -605,70 +674,126 @@ pub fn objective_not_run(why: &str) -> String {
     )
 }
 
-/// The note on decision `id`, created with no judge while the project has
-/// an objective (#668): nothing checked it against the objective, so the
-/// agent reads it against it, as the objective's heading at the start of a
-/// session says.
-pub fn unchecked_note(id: i64, via: Via) -> String {
-    let ask = match via {
-        Via::Mcp => "set_status awaiting_owner",
-        Via::Cli => "nomd status <task> awaiting_owner --reason ... --choice ...",
+/// Why a decision no judge checked is not created while the project has
+/// `objective` and the agent gave no reading of its own ([`OwnReading`],
+/// the owner's answer of 20/12/2026): the agent checks it, and calls
+/// again with what it read. The objective comes along, to read it against.
+pub fn undeclared(objective: &str, via: Via) -> String {
+    let again = match via {
+        Via::Mcp => "objective: \"agrees\", or objective: \"diverges\"",
+        Via::Cli => "--objective agrees, or --objective diverges",
     };
     format!(
-        "note: decision #{id} was not checked against the project objective: no judge runs here \
-         (Jev, with TYPESAFE_API_KEY, and NOMD_KIND_JUDGE unset or jev). Read it against the \
-         objective yourself: if it diverges, the owner settles it, as a task waiting on them \
-         ({ask}) linked to #{id}.\n"
+        "not created: no judge runs here to check the decision against the project objective \
+         (Jev, with TYPESAFE_API_KEY, and NOMD_KIND_JUDGE unset or jev), and every decision is \
+         checked against it before it is recorded (#668). Read it against the objective \
+         yourself and create it again with {again}, which records it with a question to the \
+         owner (a task awaiting_owner). The objective:\n{objective}"
     )
 }
 
 /// An item [`create`] wrote.
 pub struct Created {
     pub id: i64,
-    /// The task that puts it to the owner, when the judge read it as
-    /// diverging from the objective (#668).
-    pub asked: Option<i64>,
-    /// A decision written with no judge while the project has an
-    /// objective ([`unchecked_note`]).
-    pub unchecked: bool,
+    /// The task that puts it to the owner (#668), and who read it as
+    /// diverging from the objective.
+    pub asked: Option<(i64, Asker)>,
+}
+
+impl Created {
+    /// What the creation of the decision says when it went to the owner
+    /// (#668). Empty when it did not.
+    pub fn objective_note(&self, via: Via) -> String {
+        let (id, Some((task, by))) = (self.id, self.asked) else {
+            return String::new();
+        };
+        let answer = match via {
+            Via::Mcp => "set_status with choice".to_owned(),
+            Via::Cli => format!("nomd answer {task} <letter>"),
+        };
+        let read = match by {
+            Asker::Jev(p) => format!(
+                "Jev reads decision #{id} as diverging from the project objective ({p:.2}): the \
+                 owner settles it."
+            ),
+            Asker::Agent => format!(
+                "you read decision #{id} as diverging from the project objective: the owner \
+                 settles it."
+            ),
+            Asker::Import => format!(
+                "decision #{id} was not checked against the project objective: the owner \
+                 settles it."
+            ),
+        };
+        format!(
+            "note: {read} Task #{task} waits on them (awaiting_owner): keep the decision, \
+             discard it, or change the objective. Put the question to the owner as any other \
+             (nomd web shows it too) and record the answer on #{task} ({answer}).\n"
+        )
+    }
 }
 
 /// Creates `new` once its check is over (#668). `read` is, for a decision
 /// the judge was asked about, the project objective as the judge was
 /// given it (`Some(None)`: there was none); `None` for any other item, and
-/// for a decision no judge was asked about. A checked decision is written
-/// by [`Store::create_checked_decision`]: refused if the objective changed
-/// meanwhile, and with its question to the owner when the judge read it
-/// as diverging ([`Found::objective_question`]). One no judge was asked
-/// about is written by [`Store::create_unchecked_decision`], which says
-/// whether there was an objective when it was written.
+/// for a decision no judge was asked about. `own` is the agent's reading
+/// of a decision against the objective ([`OwnReading`]; anything else
+/// leaves it aside, and so does a project with no objective). A checked
+/// decision is written by [`Store::create_checked_decision`]: refused if
+/// the objective changed meanwhile, and with its question to the owner
+/// when the judge read it as diverging ([`Found::objective_question`]), or
+/// the agent did. One no judge was asked about is written by
+/// [`Store::create_decision_with`], against the objective read in the
+/// transaction that writes it (review of 64f7f76): with one, refused
+/// without the agent's reading ([`undeclared`]), and with its question
+/// to the owner when the agent read it as diverging.
 pub fn create(
     store: &mut Store,
     new: NewItem,
     found: &Found,
     read: Option<Option<&str>>,
+    own: Option<OwnReading>,
+    via: Via,
 ) -> nomd_core::Result<Created> {
-    if let Some(read) = read {
-        let ask = found.objective_question(&new.title);
-        let (id, asked) = store.create_checked_decision(new, read, ask)?;
+    if new.kind != Kind::Decision {
         return Ok(Created {
-            id,
-            asked,
-            unchecked: false,
+            id: store.create_item(new)?,
+            asked: None,
         });
     }
-    // Whether a decision went unchecked is read in the transaction that
-    // writes it (review of 64f7f76): an objective cleared right after the
-    // write still held for it.
-    let (id, unchecked) = if new.kind == Kind::Decision {
-        store.create_unchecked_decision(new)?
-    } else {
-        (store.create_item(new)?, false)
-    };
+    let title = new.title.clone();
+    if let Some(read) = read {
+        // Jev's question first; the agent's when it reads a divergence Jev
+        // does not.
+        let ask = match (found.diverges(), read) {
+            (Some(p), _) => found
+                .objective_question(&title)
+                .map(|ask| (ask, Asker::Jev(p))),
+            (None, Some(objective)) if own == Some(OwnReading::Diverges) => {
+                Some((ask_owner(&title, objective, Asker::Agent), Asker::Agent))
+            }
+            _ => None,
+        };
+        let by = ask.as_ref().map(|(_, by)| *by);
+        let (id, task) = store.create_checked_decision(new, read, ask.map(|(ask, _)| ask))?;
+        return Ok(Created {
+            id,
+            asked: task.zip(by),
+        });
+    }
+    let (id, task) = store.create_decision_with(new, |objective| {
+        let Some(objective) = objective else {
+            return Ok(None);
+        };
+        match own {
+            None => Err(nomd_core::Error::Invalid(undeclared(objective, via))),
+            Some(OwnReading::Agrees) => Ok(None),
+            Some(OwnReading::Diverges) => Ok(Some(ask_owner(&title, objective, Asker::Agent))),
+        }
+    })?;
     Ok(Created {
         id,
-        asked: None,
-        unchecked,
+        asked: task.map(|task| (task, Asker::Agent)),
     })
 }
 
@@ -1383,8 +1508,7 @@ mod tests {
 
     /// #668: a decision checked against the objective is written only if
     /// the objective is still the one the judge read, with its question to
-    /// the owner when it diverges; with no judge, one written while there
-    /// is an objective says so.
+    /// the owner when it diverges.
     #[test]
     fn a_checked_decision_is_written_against_the_objective_it_was_read_with() {
         let mut s = Store::open_in_memory(nomd_core::Actor::default()).unwrap();
@@ -1401,52 +1525,69 @@ mod tests {
             self::judge(&judge, &DECISION, c).unwrap()
         };
         let decision = || NewItem::new(Kind::Decision, DECISION.title);
+        let objective = Some(Some("Never lose an upload."));
         // Read against the objective as it is: written, with the question.
         let found = read(0.93, "Never lose an upload.");
-        let made = create(
-            &mut s,
-            decision(),
-            &found,
-            Some(Some("Never lose an upload.")),
-        )
-        .unwrap();
-        let task = made.asked.expect("asked");
-        assert!(!made.unchecked);
+        let made = create(&mut s, decision(), &found, objective, None, Via::Mcp).unwrap();
+        let (task, by) = made.asked.expect("asked");
+        assert_eq!(by, Asker::Jev(0.93));
         assert_eq!(
             s.show(task).unwrap().item.status,
             nomd_core::Status::AwaitingOwner
         );
+        let note = made.objective_note(Via::Mcp);
+        assert!(
+            note.starts_with(&format!(
+                "note: Jev reads decision #{} as diverging from the project objective (0.93)",
+                made.id
+            )),
+            "{note}"
+        );
+        // Jev reads no divergence: the agent's reading of one asks all the
+        // same; its agreement changes nothing.
+        let low = read(0.1, "Never lose an upload.");
+        let own = Some(OwnReading::Diverges);
+        let made = create(&mut s, decision(), &low, objective, own, Via::Mcp).unwrap();
+        let (task, by) = made.asked.expect("asked");
+        assert_eq!(by, Asker::Agent);
+        assert!(
+            s.show(task)
+                .unwrap()
+                .item
+                .title
+                .starts_with(&format!("Decision #{} diverges", made.id))
+        );
+        let own = Some(OwnReading::Agrees);
+        let made = create(&mut s, decision(), &low, objective, own, Via::Mcp).unwrap();
+        assert!(made.asked.is_none() && made.objective_note(Via::Mcp).is_empty());
         // Read against another objective: nothing is written.
         let before = s.list_items(&Default::default()).unwrap().len();
         let stale = read(0.1, "Ship fast.");
-        let err = create(&mut s, decision(), &stale, Some(Some("Ship fast.")))
-            .err()
-            .unwrap()
-            .to_string();
+        let err = create(
+            &mut s,
+            decision(),
+            &stale,
+            Some(Some("Ship fast.")),
+            None,
+            Via::Mcp,
+        )
+        .err()
+        .unwrap()
+        .to_string();
         assert!(err.contains("objective changed"), "{err}");
-        let none = create(&mut s, decision(), &Found::default(), Some(None))
-            .err()
-            .unwrap()
-            .to_string();
+        let none = create(
+            &mut s,
+            decision(),
+            &Found::default(),
+            Some(None),
+            None,
+            Via::Mcp,
+        )
+        .err()
+        .unwrap()
+        .to_string();
         assert!(none.contains("objective changed"), "{none}");
         assert_eq!(s.list_items(&Default::default()).unwrap().len(), before);
-        // No judge: written, and said to be unchecked; a task is not.
-        let unchecked = create(&mut s, decision(), &Found::default(), None).unwrap();
-        assert!(unchecked.unchecked && unchecked.asked.is_none());
-        let task = create(
-            &mut s,
-            NewItem::new(Kind::Task, "Retry the upload"),
-            &Found::default(),
-            None,
-        )
-        .unwrap();
-        assert!(!task.unchecked);
-        let note = unchecked_note(unchecked.id, Via::Mcp);
-        assert!(
-            note.contains("was not checked against the project objective")
-                && note.contains("set_status awaiting_owner"),
-            "{note}"
-        );
         let refused = objective_not_run("no answer in 10 s");
         assert!(
             refused.starts_with(
@@ -1455,6 +1596,90 @@ mod tests {
             ),
             "{refused}"
         );
+    }
+
+    /// #668 (the owner's answer of 20/12/2026): with no judge, a decision
+    /// while the project has an objective takes the agent's own reading:
+    /// refused without it, the objective in the refusal; diverges puts it
+    /// to the owner, agrees writes it alone. With no objective, and for
+    /// another kind, none is needed.
+    #[test]
+    fn a_decision_no_judge_checked_takes_the_agents_reading() {
+        let mut s = Store::open_in_memory(nomd_core::Actor::default()).unwrap();
+        let decision = || NewItem::new(Kind::Decision, DECISION.title);
+        let none = Found::default();
+        let (agrees, diverges) = (Some(OwnReading::Agrees), Some(OwnReading::Diverges));
+        // No objective: written alone, whatever the agent read.
+        for own in [None, diverges] {
+            let made = create(&mut s, decision(), &none, None, own, Via::Mcp).unwrap();
+            assert!(made.asked.is_none());
+        }
+        s.set_objective("Never lose an upload.").unwrap();
+        let before = s.list_items(&Default::default()).unwrap().len();
+        for (via, again) in [
+            (
+                Via::Mcp,
+                "with objective: \"agrees\", or objective: \"diverges\"",
+            ),
+            (Via::Cli, "with --objective agrees, or --objective diverges"),
+        ] {
+            let err = create(&mut s, decision(), &none, None, None, via)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(err.starts_with("not created: no judge runs here"), "{err}");
+            assert!(err.contains(again), "{err}");
+            assert!(
+                err.ends_with("The objective:\nNever lose an upload."),
+                "{err}"
+            );
+        }
+        assert_eq!(s.list_items(&Default::default()).unwrap().len(), before);
+        let made = create(&mut s, decision(), &none, None, agrees, Via::Mcp).unwrap();
+        assert!(made.asked.is_none());
+        let made = create(&mut s, decision(), &none, None, diverges, Via::Cli).unwrap();
+        let (task, by) = made.asked.expect("asked");
+        assert_eq!(by, Asker::Agent);
+        let asked = s.show(task).unwrap().item;
+        assert_eq!(asked.status, nomd_core::Status::AwaitingOwner);
+        let body = asked.body.unwrap_or_default();
+        assert!(
+            body.starts_with(&format!(
+                "The agent that recorded decision #{} read it as diverging",
+                made.id
+            )) && body.contains("Objective:\nNever lose an upload."),
+            "{body}"
+        );
+        let note = made.objective_note(Via::Cli);
+        assert!(
+            note.starts_with(&format!(
+                "note: you read decision #{} as diverging from the project objective",
+                made.id
+            )) && note.contains(&format!("(nomd answer {task} <letter>)")),
+            "{note}"
+        );
+        // A task takes no reading.
+        let retry = NewItem::new(Kind::Task, "Retry the upload");
+        assert!(
+            create(&mut s, retry, &none, None, None, Via::Mcp)
+                .unwrap()
+                .asked
+                .is_none()
+        );
+        assert_eq!(" Diverges ".parse::<OwnReading>(), Ok(OwnReading::Diverges));
+        assert_eq!("agree".parse::<OwnReading>(), Ok(OwnReading::Agrees));
+        let wrong = "maybe".parse::<OwnReading>().unwrap_err();
+        assert!(wrong.contains("agrees or diverges"), "{wrong}");
+        // What an import with no judge asks of each decision.
+        let q = import_question("Never lose an upload.", DECISION.title)(7);
+        assert!(
+            q.title.starts_with(
+                "Decision #7 was imported with no check against the project objective"
+            ),
+            "{}",
+            q.title
+        );
+        assert_eq!(q.choices.len(), 3);
     }
 
     /// #668: what an import asks of each decision: the objective alone.
@@ -1648,7 +1873,11 @@ mod tests {
             "{}",
             q.body
         );
-        let note = found.objective_note(9, Some(12), Via::Mcp);
+        let made = Created {
+            id: 9,
+            asked: Some((12, Asker::Jev(0.93))),
+        };
+        let note = made.objective_note(Via::Mcp);
         assert!(
             note.starts_with(
                 "note: Jev reads decision #9 as diverging from the project objective (0.93): \
@@ -1657,13 +1886,14 @@ mod tests {
             "{note}"
         );
         assert!(note.contains("(set_status with choice)"), "{note}");
-        let cli = found.objective_note(9, Some(12), Via::Cli);
+        let cli = made.objective_note(Via::Cli);
         assert!(cli.contains("(nomd answer 12 <letter>)"), "{cli}");
         // Under OBJECTIVE_MIN: no question, no note.
         let low = read(OBJECTIVE_MIN - 0.01);
         assert_eq!(low.diverges(), None);
         assert!(low.objective_question(DECISION.title).is_none());
-        assert_eq!(low.objective_note(9, None, Via::Mcp), "");
+        let alone = Created { id: 9, asked: None };
+        assert_eq!(alone.objective_note(Via::Mcp), "");
         assert!(read(OBJECTIVE_MIN).diverges().is_some());
     }
 
