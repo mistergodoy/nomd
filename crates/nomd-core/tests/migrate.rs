@@ -97,46 +97,80 @@ fn two_connections_opening_an_old_database_migrate_it_once() {
 /// database between versions, and every open tries again. The copy of the
 /// version it started from is the one the older binary opens: the attempts
 /// that fail do not take another one, which the rotation would keep in its
-/// place.
+/// place. The mark of its last step, with the fingerprint of what it left,
+/// tells them. An older binary of the version it stopped at wrote to it
+/// meanwhile ("written meanwhile", #476): the open that goes on copies it
+/// first, with that write; the copy from v10 does not have it.
 #[test]
 fn a_migration_failing_midway_keeps_the_copy_it_started_from() {
     let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("state.db");
-    let conn = old_database(&path, 10);
-    // 0012 adds `injections.via`: with the column already there it fails,
-    // after 0011 committed.
-    conn.execute_batch("ALTER TABLE injections ADD COLUMN via TEXT")
-        .unwrap();
-    for _ in 0..4 {
-        let err = db::open(&path).unwrap_err().to_string();
-        // It says it is the migration, and which one.
+    for (name, written) in [("tried again", false), ("written meanwhile", true)] {
+        let path = tmp.path().join(name).join("state.db");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let conn = old_database(&path, 10);
+        // 0012 adds `injections.via`: with the column already there it
+        // fails, after 0011 committed.
+        conn.execute_batch("ALTER TABLE injections ADD COLUMN via TEXT")
+            .unwrap();
+        for _ in 0..4 {
+            let err = db::open(&path).unwrap_err().to_string();
+            // It says it is the migration, and which one.
+            assert!(
+                err.contains("from schema version 11 to 12") && err.contains("duplicate column"),
+                "{name}: {err}"
+            );
+        }
+        assert_eq!(version(&path), 11);
+        let mark = migrating(&path).unwrap_or_default();
         assert!(
-            err.contains("from schema version 11 to 12") && err.contains("duplicate column"),
-            "{err}"
+            mark.starts_with(&format!("{} 11 ", db::schema_version())),
+            "{name}: {mark}"
         );
-    }
-    assert_eq!(version(&path), 11);
-    let pre = pre_migration_backups(&path);
-    assert_eq!(pre.len(), 1, "{pre:?}");
-    assert_eq!(version(&pre[0]), 10);
+        let pre = pre_migration_backups(&path);
+        assert_eq!(pre.len(), 1, "{name}: {pre:?}");
+        assert_eq!(version(&pre[0]), 10);
 
-    // With the cause gone it goes on from where it stopped, without
-    // another copy.
-    conn.execute_batch("ALTER TABLE injections DROP COLUMN via")
-        .unwrap();
-    drop(conn);
-    drop(db::open(&path).unwrap());
-    assert_eq!(version(&path), db::schema_version());
-    let pre = pre_migration_backups(&path);
-    assert_eq!(pre.len(), 1);
-    assert_eq!(version(&pre[0]), 10);
+        // With the cause gone it goes on from where it stopped, without
+        // another copy unless the database was written to meanwhile.
+        conn.execute_batch("ALTER TABLE injections DROP COLUMN via")
+            .unwrap();
+        if written {
+            conn.execute(
+                "INSERT INTO items(kind, title, search_title) VALUES ('task', 'meanwhile', 'meanwhile')",
+                [],
+            )
+            .unwrap();
+        }
+        drop(conn);
+        drop(db::open(&path).unwrap());
+        assert_eq!(version(&path), db::schema_version());
+        assert_eq!(migrating(&path), None, "{name}: done");
+        let pre = pre_migration_backups(&path);
+        if written {
+            assert_eq!(pre.len(), 2, "{name}: {pre:?}");
+            assert_eq!(version(&pre[0]), 11);
+            let titles: Vec<String> = Connection::open(&pre[0])
+                .unwrap()
+                .prepare("SELECT title FROM items ORDER BY id")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            assert_eq!(titles, ["kept", "meanwhile"], "{name}");
+        } else {
+            assert_eq!(pre.len(), 1, "{name}: {pre:?}");
+            assert_eq!(version(&pre[0]), 10);
+        }
+    }
 }
 
 /// A new database (version 0) has nothing to copy; a database opened by
 /// two connections at once is created once. Under load, a connection
 /// whose thread first read the version after the other had committed a
 /// step took it for an old database at that version and copied it, 2
-/// times in 1569 runs (#476): the creation's mark tells it now
+/// times in 1569 runs (#476): a database that holds only what the
+/// migrations put in it has nothing to keep
 /// (`a_creation_stopped_midway_has_nothing_to_copy`).
 #[test]
 fn two_connections_creating_a_database_migrate_it_once() {
@@ -166,14 +200,16 @@ fn two_connections_creating_a_database_migrate_it_once() {
     assert_eq!(version(&path), db::schema_version());
     let pre = pre_migration_backups(&path);
     assert!(pre.is_empty(), "{pre:?}; {}", said(&opened));
-    assert_eq!(creating(&path), None, "the creation is done");
+    assert_eq!(migrating(&path), None, "the creation is done");
 }
 
-/// The mark of a creation under way or stopped: the version it reached.
-fn creating(path: &Path) -> Option<String> {
+/// The mark of a migration under way or stopped: this binary's version,
+/// the one its last step reached and the fingerprint of what it left. A
+/// creation leaves none.
+fn migrating(path: &Path) -> Option<String> {
     Connection::open(path)
         .unwrap()
-        .query_row("SELECT value FROM meta WHERE key = 'creating'", [], |r| {
+        .query_row("SELECT value FROM meta WHERE key = 'migrating'", [], |r| {
             r.get(0)
         })
         .optional()
@@ -184,14 +220,15 @@ fn creating(path: &Path) -> Option<String> {
 /// under way looks to one that first reads the database then: at that
 /// version, with no copy before it. The open that goes on has nothing to
 /// copy either, though from the version alone it is an old database at
-/// that version: the creation's mark, the version it reached, tells it.
-/// One whose mark is behind the version (an older binary, which does not
-/// know it, migrated the database on) is an old database again, and gets
-/// its copy.
+/// that version: it holds only what the migrations put in it. One an
+/// older binary of that version wrote to meanwhile ("written where it
+/// stopped"), without moving the version on, is copied before it goes on,
+/// with what that binary wrote: the creation's mark at the version took
+/// it for one being created, and the item went without a copy.
 #[test]
 fn a_creation_stopped_midway_has_nothing_to_copy() {
     let tmp = tempfile::tempdir().unwrap();
-    for (name, moved_on) in [("stopped", false), ("moved on", true)] {
+    for (name, written) in [("stopped", false), ("written where it stopped", true)] {
         let path = tmp.path().join(name).join("state.db");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         // 0032 creates `rounds`: with the table already there the creation
@@ -206,23 +243,31 @@ fn a_creation_stopped_midway_has_nothing_to_copy() {
             "{name}: {err}"
         );
         assert_eq!(version(&path), 31);
-        assert_eq!(creating(&path).as_deref(), Some("31"), "{name}");
+        assert_eq!(migrating(&path), None, "{name}: a creation has no mark");
         assert!(pre_migration_backups(&path).is_empty(), "{name}");
 
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch("DROP TABLE rounds").unwrap();
-        if moved_on {
-            conn.execute("UPDATE meta SET value = '30' WHERE key = 'creating'", [])
-                .unwrap();
+        if written {
+            conn.execute(
+                "INSERT INTO items(kind, title, search_title) VALUES ('task', 'kept', 'kept')",
+                [],
+            )
+            .unwrap();
         }
         drop(conn);
         drop(db::open(&path).unwrap());
         assert_eq!(version(&path), db::schema_version(), "{name}");
-        assert_eq!(creating(&path), None, "{name}: the creation is done");
+        assert_eq!(migrating(&path), None, "{name}: the creation is done");
         let pre = pre_migration_backups(&path);
-        if moved_on {
+        if written {
             assert_eq!(pre.len(), 1, "{name}: {pre:?}");
             assert_eq!(version(&pre[0]), 31);
+            let title: String = Connection::open(&pre[0])
+                .unwrap()
+                .query_row("SELECT title FROM items", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(title, "kept", "{name}");
         } else {
             assert!(pre.is_empty(), "{name}: {pre:?}");
         }
@@ -319,26 +364,24 @@ fn an_open_with_a_deadline_waits_no_longer_than_it() {
     assert_eq!(version(&old), db::schema_version());
 }
 
-/// #476: before it migrates, an open reads the version of the newest
-/// pre-v<N> copy (one a migration stopped midway left is not taken
-/// again), holding the database's write lock. With a deadline (a hook's)
-/// that read waits for another connection's lock no longer than it
-/// either: here another connection holds the copy whole, and the read
-/// waited SQLite's busy timeout (5 s). Busy when the deadline cut the
-/// wait short, the copy is not taken for one that is not midway: the open
-/// fails, migrating nothing and copying nothing (a command's, which waits
-/// a whole window, goes on and takes a copy, as before: the unit test
-/// `a_copy_busy_a_whole_window_is_no_midway_copy` in db.rs). Let go, it
-/// migrates.
+/// #476: the newest pre-v<N> copy says nothing about the database: one at
+/// an older version than it may come from another database once at the
+/// same path, deleted and created again by an older binary. A migration
+/// takes its copy all the same, also with the old copy held by another
+/// connection. Before, that copy was taken for one a migration from its
+/// version left when it stopped midway, and the database went without
+/// one; reading it waited for that connection, past a hook's deadline.
+/// A migration that stops midway is told by its mark now
+/// (`a_migration_failing_midway_keeps_the_copy_it_started_from`).
 #[test]
-fn the_read_of_the_last_backup_waits_no_longer_than_the_deadline() {
+fn a_database_past_its_newest_copy_gets_its_own() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("state.db");
     drop(old_database(&path, 10));
     let dir = tmp.path().join(db::BACKUP_DIR);
     std::fs::create_dir_all(&dir).unwrap();
     let copy = dir.join(format!("pre-v{}-20261201-000000.db", db::schema_version()));
-    drop(old_database(&copy, 10));
+    drop(old_database(&copy, 5));
     let whole = Connection::open(&copy).unwrap();
     whole
         .execute_batch(
@@ -347,23 +390,16 @@ fn the_read_of_the_last_backup_waits_no_longer_than_the_deadline() {
         )
         .unwrap();
     let started = Instant::now();
-    let err = db::open_until(&path, started + Duration::from_millis(300))
-        .map(drop)
-        .unwrap_err()
-        .to_string();
-    let took = started.elapsed();
+    drop(db::open_until(&path, started + Duration::from_millis(300)).unwrap());
     drop(whole);
-    assert!(
-        err.contains("database is locked") && err.contains("backup"),
-        "{err}"
-    );
-    assert!(took < Duration::from_secs(2), "{took:?}");
-    assert_eq!(version(&path), 10);
-    assert_eq!(pre_migration_backups(&path), std::slice::from_ref(&copy));
-    drop(db::open_until(&path, Instant::now() + Duration::from_secs(5)).unwrap());
     assert_eq!(version(&path), db::schema_version());
     let copies = pre_migration_backups(&path);
-    assert_eq!(copies.len(), 2, "a copy at the version it migrated from");
+    assert_eq!(copies.len(), 2, "{copies:?}");
+    assert_eq!(
+        version(&copies[0]),
+        10,
+        "a copy at the version it migrated from"
+    );
 }
 
 /// Until v17 a decision or note could be in progress or blocked, with a

@@ -70,10 +70,17 @@ fn migrating_an_old_database_backs_it_up_first() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("state.db");
     {
-        // A database left at schema version 1 by an older binary.
+        // A database left at schema version 1 by an older binary, with an
+        // item: one with nothing but what the migrations put in it has
+        // nothing to copy (#476).
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(db::MIGRATIONS[0]).unwrap();
         conn.pragma_update(None, "user_version", 1).unwrap();
+        conn.execute(
+            "INSERT INTO items(kind, title, search_title) VALUES ('task', 'kept', 'kept')",
+            [],
+        )
+        .unwrap();
     }
     let conn = db::open(&path).unwrap();
     assert_eq!(db::user_version(&conn).unwrap(), db::schema_version());
@@ -87,6 +94,11 @@ fn migrating_an_old_database_backs_it_up_first() {
         1,
         "the copy is the old schema"
     );
+    let title: String = old
+        .query_row("SELECT title FROM items", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(title, "kept");
+    drop(old);
 
     // An up-to-date database is not copied again.
     drop(conn);

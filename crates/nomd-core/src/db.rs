@@ -235,18 +235,10 @@ impl Patience {
 
     /// When a wait that starts now ends: a window later, or at `until`.
     fn deadline(self) -> Instant {
-        self.wait().0
-    }
-
-    /// When a wait that starts now ends ([`Patience::deadline`]), and
-    /// whether `until` cuts it short of a whole window: a wait that ran
-    /// its window out was not cut, even when `until` came right after it,
-    /// by the time the caller looks at the answer.
-    fn wait(self) -> (Instant, bool) {
         let end = Instant::now() + self.window;
         match self.until {
-            Some(until) if until < end => (until, true),
-            _ => (end, false),
+            Some(until) if until < end => until,
+            _ => end,
         }
     }
 
@@ -331,9 +323,8 @@ fn busy(e: &rusqlite::Error) -> bool {
 
 /// What a unit test does at a step of an open (`step`): when it met
 /// another connection's lock, before it decides whether to wait again
-/// (the other connection lets go, moves the version, or holds on) or,
-/// `"copy busy"`, what to take the newest pre-v<N> copy it could not read
-/// for (time passes); or, `"migrated"`, once a step of a migration
+/// (the other connection lets go, moves the version, or holds on); or,
+/// `"migrated"`, once a step of a migration
 /// committed, before the next one takes the lock (another connection moves
 /// the database on); or, `"opened"`, once a store opened with a deadline
 /// ([`crate::Store::open_within`], and so `open_until`) has the
@@ -471,17 +462,21 @@ pub fn check_version(conn: &Connection) -> Result<()> {
 /// Opened with a deadline ([`open_until`]), it gives up at the deadline
 /// too, however the version moves: each wait is cut there.
 ///
-/// Before the first step it applies to an old database, a connection backs
-/// it up (`pre_migration_backup`), under the same lock. Not one being
-/// created, which has nothing to keep: new (version 0), or one whose
-/// creation this connection or another is in the middle of, or left there
-/// (`CREATING` in `meta`, the version it reached). Until it backs the
-/// database up, the connection looks at that again under the lock of each
-/// step: between two steps of a creation an older binary, which does not
-/// write the mark, may have moved the database on and written to it, and
-/// it is an old one from there. In each step, what the released SQL of
-/// that migration does not handle comes before it, in the same transaction
-/// (`before_migration`).
+/// Before the first step it applies to a database with something to keep,
+/// a connection backs it up (`pre_migration_backup`), under the same lock.
+/// A new one (version 0) has nothing to keep, nor one that holds only what
+/// the migrations put in a new database (`nothing_to_keep`): a creation
+/// under way, or stopped. Each step on a database with something to keep
+/// leaves a mark of the version it reached and of what the database holds
+/// then (`MIGRATING`). A connection that finds the database as a step of
+/// this binary left it (another connection's, or an open's that stopped)
+/// takes no copy: the one from where that migration started holds all
+/// there is. One an older binary moved on or wrote to in between is copied
+/// as it is then, whatever copy came before (#476). The connection that
+/// took the last step itself, with no commit of another one since
+/// (`PRAGMA data_version`), goes on without looking. In each step, what
+/// the released SQL of that migration does not handle comes before it, in
+/// the same transaction (`before_migration`).
 ///
 /// A step that rebuilds a table (`REBUILDS`) runs with foreign keys off,
 /// set before its transaction, and `foreign_key_check` must find nothing
@@ -506,10 +501,17 @@ fn migrate_steps(conn: &mut Connection, patience: Patience) -> Result<()> {
     let supported = schema_version();
     wait_until(conn, patience.deadline())?;
     let mut found = user_version(conn)?;
-    // Whether this connection took the database for an old one and backed
-    // it up: from then on it migrates it as one. Until then, each step
-    // looks again under the lock at whether it is being created (#476).
-    let mut copied = false;
+    // What this connection's last step left (#476).
+    struct Left {
+        /// The version it reached.
+        version: i64,
+        /// `PRAGMA data_version` under its lock: another connection's
+        /// commit since changes it, this one's does not.
+        seen: i64,
+        /// Whether the database had something to keep.
+        keep: bool,
+    }
+    let mut left: Option<Left> = None;
     while found < supported {
         let rebuild = REBUILDS.contains(&found);
         conn.pragma_update(None, "foreign_keys", !rebuild)?;
@@ -557,18 +559,13 @@ fn migrate_steps(conn: &mut Connection, patience: Patience) -> Result<()> {
                 "database schema version {found} is not one nomd writes"
             )));
         };
-        // A copy before the first step from an old database, looked at
-        // again in each step until then: between two steps of a creation,
-        // this connection's or another's, an older binary may have moved it
-        // on and written to it (#476, [`CREATING`]).
-        let creating = if copied {
-            false
-        } else if being_created(&tx, found)? {
-            true
-        } else {
-            pre_migration_backup(&tx, found, patience)?;
-            copied = true;
-            false
+        // Found as this connection's last step left it, nothing to look
+        // at; otherwise a copy when the database may hold what no copy
+        // does (#476, [`MIGRATING`]).
+        let seen = data_version(&tx)?;
+        let keep = match &left {
+            Some(left) if left.version == found && left.seen == seen => left.keep,
+            _ => back_up_if_needed(&tx, found, patience)?,
         };
         let broken = if rebuild {
             broken_foreign_keys(&tx)?
@@ -593,11 +590,14 @@ fn migrate_steps(conn: &mut Connection, patience: Patience) -> Result<()> {
                 ))
             })?;
         found += 1;
-        if creating {
-            creation_reached(&tx, found, supported)?;
-        }
+        migration_reached(&tx, found, supported, keep)?;
         tx.pragma_update(None, "user_version", found)?;
         tx.commit()?;
+        left = Some(Left {
+            version: found,
+            seen,
+            keep,
+        });
         meanwhile("migrated");
     }
     if found > supported {
@@ -606,81 +606,215 @@ fn migrate_steps(conn: &mut Connection, patience: Patience) -> Result<()> {
     Ok(())
 }
 
-/// The key of `meta` that says a creation is under way, or stopped (#476):
-/// its value is the version the creation reached, written in the
-/// transaction of each of its steps, and the last step takes it away.
-/// A connection that first reads the database midway through a creation
-/// cannot tell it from an old database at that version by the version
-/// alone; the mark equal to the version tells it, and it backs nothing
-/// up. Under load one did, 2 times in 1569 runs of
-/// `two_connections_creating_a_database_migrate_it_once`: its thread
-/// first read the version after the other had committed a step.
+/// The key of `meta` that marks a migration by this binary of a database
+/// with something to keep, under way or stopped (#476): `<N> <version>
+/// <fingerprint>`, `N` the binary's schema version, `version` the one its
+/// last step reached and the fingerprint of what that step left
+/// (`fingerprint`). Written in the transaction of each step; the last one
+/// takes it away. A creation leaves none: what the database holds says it
+/// is one (`nothing_to_keep`).
 ///
-/// Older binaries do not know it: one that migrates a creation further
-/// leaves the mark behind the version, or none when it created the
-/// database from 0, and the database is taken for an old one again
-/// (copied, and the mark taken away). So it is looked at under the lock of
-/// every step until the connection copies the database, also when the
-/// connection read 0 before the lock or committed steps of the creation
-/// itself: an older binary may have moved it on and written to it in
-/// between. A connection that had read 0 took the database for one being
-/// created whatever it found under the lock, and those writes got no
-/// copy. A binary of before the mark creating the database alongside this
-/// one is taken for an older binary too: the copy holds nothing, but takes
-/// a place in the rotation. Left out: an older binary whose own version is
-/// the one a creation stopped at, used on that database, as it never
-/// migrates it: its writes get no copy.
-const CREATING: &str = "creating";
+/// A connection that first reads the database midway through another
+/// connection's migration, or where an open left one that stopped, cannot
+/// tell by the version alone whether it is as that migration left it:
+/// copies by connections taking turns at the database, or by opens trying
+/// again a migration that fails midway, would push the one from where it
+/// started out of the rotation. The mark at the version, with the
+/// fingerprint of what the database holds now, tells it: the copy from
+/// where the migration started holds all there is, and it takes no other.
+///
+/// Older binaries do not write it. One that moved the database on leaves
+/// the mark behind the version, or none in what was a creation; one that
+/// wrote to it where it stood, at its own version (between two steps, or
+/// after a migration stopped), leaves a fingerprint that no longer
+/// matches, or no mark in what was a creation. Either way the database is
+/// copied as it is then, whatever copy the migration took before. Without
+/// the mark, a database with something to keep is at the start of a
+/// migration, and copied.
+const MIGRATING: &str = "migrating";
 
-/// Whether the database at `found`, read under the migration's lock, is
-/// being created ([`CREATING`]): new (version 0), or with the mark of a
-/// creation at that version. A mark behind it is taken away: an older
-/// binary moved the creation on, and it is an old database now.
-fn being_created(conn: &Connection, found: i64) -> Result<bool> {
-    if found == 0 {
-        return Ok(true);
+/// Whether the database at `found` has something to keep, read under a
+/// step's lock by a connection that did not leave it so itself (#476,
+/// [`MIGRATING`]). Backed up first when the copy from where the migration
+/// started may not hold it all: always, but when it has nothing to keep or
+/// is as a step of this binary left it (the mark at `found`, with the
+/// fingerprint of what it holds now).
+fn back_up_if_needed(conn: &Connection, found: i64, patience: Patience) -> Result<bool> {
+    if found == 0 || nothing_to_keep(conn)? {
+        return Ok(false);
     }
-    match created_up_to(conn)? {
-        Some(reached) if reached == found => Ok(true),
-        Some(_) => forget_creation(conn).map(|()| false),
-        None => Ok(false),
+    let ours = format!("{} {found} ", schema_version());
+    let mark = migration_mark(conn)?;
+    let left_so = match mark.as_deref().and_then(|m| m.strip_prefix(&ours)) {
+        Some(print) => print == fingerprint(conn)?,
+        None => false,
+    };
+    if !left_so {
+        pre_migration_backup(conn, found, patience)?;
     }
+    Ok(true)
 }
 
-/// The version a creation reached ([`CREATING`]): `None` when none is
-/// under way or stopped, or in a database without `meta`.
-fn created_up_to(conn: &Connection) -> Result<Option<i64>> {
+/// The mark of a migration under way or stopped ([`MIGRATING`]): `None`
+/// when there is none, or no `meta`.
+fn migration_mark(conn: &Connection) -> Result<Option<String>> {
     use rusqlite::OptionalExtension;
     if !has_table(conn, "meta")? {
         return Ok(None);
     }
-    let reached: Option<String> = conn
-        .query_row("SELECT value FROM meta WHERE key = ?1", [CREATING], |r| {
+    Ok(conn
+        .query_row("SELECT value FROM meta WHERE key = ?1", [MIGRATING], |r| {
             r.get(0)
         })
-        .optional()?;
-    Ok(reached.and_then(|v| v.parse().ok()))
+        .optional()?)
 }
 
-/// Records that a creation reached `version` ([`CREATING`]), in the
-/// transaction of its step; at `supported` it is done, and the mark goes.
-fn creation_reached(conn: &Connection, version: i64, supported: i64) -> Result<()> {
+/// Marks that this binary's migration reached `version` ([`MIGRATING`]),
+/// with the fingerprint of what the database holds, in the transaction of
+/// the step; only in a database with something to keep (`keep`). At
+/// `supported` the migration is done, and the mark goes.
+fn migration_reached(conn: &Connection, version: i64, supported: i64, keep: bool) -> Result<()> {
     if version >= supported {
-        return forget_creation(conn);
+        conn.execute("DELETE FROM meta WHERE key = ?1", [MIGRATING])?;
+        return Ok(());
     }
+    if !keep {
+        return Ok(());
+    }
+    let mark = format!("{supported} {version} {}", fingerprint(conn)?);
     conn.execute(
         "INSERT INTO meta(key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        rusqlite::params![CREATING, version.to_string()],
+        rusqlite::params![MIGRATING, mark],
     )?;
     Ok(())
 }
 
-/// Takes the mark of a creation ([`CREATING`]) away: it is done, or the
-/// database is an old one now.
-fn forget_creation(conn: &Connection) -> Result<()> {
-    conn.execute("DELETE FROM meta WHERE key = ?1", [CREATING])?;
-    Ok(())
+/// `PRAGMA data_version` of `conn`: another connection's commit changes
+/// it, one of `conn`'s does not.
+fn data_version(conn: &Connection) -> Result<i64> {
+    Ok(conn.pragma_query_value(None, "data_version", |r| r.get(0))?)
+}
+
+/// Whether the database of `conn` holds only what the migrations put in a
+/// new one (#476): no row in its tables but the topic they create, which
+/// any change to the topics moves on from (`topics_version` past 1, and an
+/// event), and in `meta` that version at 1, the search index's
+/// (`search_version`) and the mark of a migration ([`MIGRATING`]). The
+/// search index is built from the rest (`data_tables`).
+///
+/// A creation under way, another connection's, or stopped: the version
+/// alone does not tell it from an old database at that version, and under
+/// load a connection that first read it then copied it, 2 times in 1569
+/// runs of `two_connections_creating_a_database_migrate_it_once`.
+fn nothing_to_keep(conn: &Connection) -> Result<bool> {
+    for table in data_tables(conn)? {
+        let any: bool = match table.as_str() {
+            "topics" => continue,
+            "meta" => conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM meta
+                  WHERE key NOT IN ('search_version', ?1)
+                    AND NOT (key = 'topics_version' AND value = '1'))",
+                [MIGRATING],
+                |r| r.get(0),
+            )?,
+            _ => conn.query_row(
+                &format!("SELECT EXISTS (SELECT 1 FROM {})", quoted(&table)),
+                [],
+                |r| r.get(0),
+            )?,
+        };
+        if any {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The tables of the database of `conn` that hold rows of their own, by
+/// name: not SQLite's (`sqlite_*`), nor the search index, virtual tables
+/// that keep theirs in tables of their own (`shadow`).
+fn data_tables(conn: &Connection) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        r"SELECT name FROM pragma_table_list
+           WHERE schema = 'main' AND type = 'table' AND name NOT LIKE 'sqlite\_%' ESCAPE '\'
+           ORDER BY name",
+    )?;
+    let names = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(names)
+}
+
+/// `name` as an SQL identifier.
+fn quoted(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// What the database of `conn` holds, in 32 hex digits (#476,
+/// [`MIGRATING`]): every row of its tables (`data_tables`), in whatever
+/// order they come, but the mark of a migration; not the schema. Two reads
+/// give the same one unless a row was written, added or taken away in
+/// between.
+fn fingerprint(conn: &Connection) -> Result<String> {
+    use rusqlite::types::ValueRef;
+    use sha2::{Digest, Sha256};
+    let mut all = Sha256::new();
+    for table in data_tables(conn)? {
+        let meta = table == "meta";
+        let mut stmt = conn.prepare(&if meta {
+            "SELECT * FROM meta WHERE key IS NOT ?1".to_owned()
+        } else {
+            format!("SELECT * FROM {}", quoted(&table))
+        })?;
+        let columns = stmt.column_count();
+        let mut rows = if meta {
+            stmt.query([MIGRATING])?
+        } else {
+            stmt.query([])?
+        };
+        // Each row's digest added up: the same rows give the same sum in
+        // any order.
+        let (mut count, mut sum) = (0u64, 0u128);
+        while let Some(row) = rows.next()? {
+            let mut one = Sha256::new();
+            for i in 0..columns {
+                match row.get_ref(i)? {
+                    ValueRef::Null => one.update([0u8]),
+                    ValueRef::Integer(n) => {
+                        one.update([1u8]);
+                        one.update(n.to_le_bytes());
+                    }
+                    ValueRef::Real(x) => {
+                        one.update([2u8]);
+                        one.update(x.to_bits().to_le_bytes());
+                    }
+                    ValueRef::Text(t) => {
+                        one.update([3u8]);
+                        one.update((t.len() as u64).to_le_bytes());
+                        one.update(t);
+                    }
+                    ValueRef::Blob(b) => {
+                        one.update([4u8]);
+                        one.update((b.len() as u64).to_le_bytes());
+                        one.update(b);
+                    }
+                }
+            }
+            let mut head = [0u8; 16];
+            head.copy_from_slice(&one.finalize()[..16]);
+            sum = sum.wrapping_add(u128::from_le_bytes(head));
+            count += 1;
+        }
+        all.update((table.len() as u64).to_le_bytes());
+        all.update(table.as_bytes());
+        all.update(count.to_le_bytes());
+        all.update(sum.to_le_bytes());
+    }
+    Ok(all.finalize()[..16]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
 }
 
 /// The rows that break a foreign key: `table row N -> parent`.
@@ -768,32 +902,21 @@ DROP TABLE knowledge_held;
 /// so the copy is the state the migration starts from, taken once even
 /// when two processes migrate together.
 ///
-/// Nothing to copy in memory or in a new database (version 0), nor in one
-/// being created (not called then: `migrate_steps`, [`CREATING`]). Skipped
-/// too when the newest `pre-v<N>` copy holds an older schema than the
-/// database: a migration from that version stopped midway (a step failed,
-/// and every open tries again), and that copy is the one the older binary
-/// opens. A copy per failed attempt would push it out of the rotation.
+/// Nothing to copy in memory or in a new database (version 0); nor in one
+/// with nothing to keep, or as a step of this binary left it (not called
+/// then: `back_up_if_needed`, [`MIGRATING`]). So a migration that fails
+/// midway, tried again by every open, takes no copy at each try: the one
+/// from where it started is the one the older binary opens, and the
+/// rotation would push it out.
 ///
-/// Every wait for another connection's lock, the look at that copy's
-/// version included, ends by the open's deadline (#476): the write lock of
-/// the database is held all the while. A copy that stays busy is taken
-/// for no midway copy after a whole window, as before; when the deadline
-/// cut the wait short, the open fails instead (`copied_version`).
+/// The wait for another connection's lock ends by the open's deadline
+/// (#476): the write lock of the database is held all the while.
 fn pre_migration_backup(conn: &Connection, found: i64, patience: Patience) -> Result<()> {
     use rusqlite::OpenFlags;
-    let (Some(dir), Some(path)) = (backup_dir(conn), conn.path()) else {
+    let (Some(_), Some(path)) = (backup_dir(conn), conn.path()) else {
         return Ok(());
     };
     if found == 0 {
-        return Ok(());
-    }
-    let prefix = format!("pre-v{}", schema_version());
-    let midway = match backups(&dir, &prefix)?.first() {
-        Some(copy) => copied_version(copy, patience)?.is_some_and(|copied| copied < found),
-        None => false,
-    };
-    if midway {
         return Ok(());
     }
     let mut reader = Connection::open_with_flags(
@@ -801,49 +924,12 @@ fn pre_migration_backup(conn: &Connection, found: i64, patience: Patience) -> Re
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     wait_until(&mut reader, patience.deadline())?;
-    backup(&reader, &prefix, PRE_MIGRATION_KEEP)?;
+    backup(
+        &reader,
+        &format!("pre-v{}", schema_version()),
+        PRE_MIGRATION_KEEP,
+    )?;
     Ok(())
-}
-
-/// The schema version of the backup at `copy`, waiting for another
-/// connection's lock on it no longer than the open does (`patience`;
-/// before, SQLite's busy timeout of 5 s, past a hook's deadline, #476).
-/// `None`: it cannot be opened or read, so it is no midway copy; busy a
-/// whole window (`BUSY_TIMEOUT`) included, as before the deadline: a
-/// command's open goes on and takes a copy. Busy when a deadline cut the
-/// wait short (a hook's) is an error instead: a moment more might have
-/// read it, and if it is the midway copy a new one could push it out of
-/// the rotation; the migration waits for an open that can read it.
-///
-/// Whether the deadline cut the wait short is settled when the wait
-/// starts ([`Patience::wait`]), not by the clock when the answer comes: a
-/// deadline that comes right after a whole window, by the time the busy
-/// answer is looked at, did not cut it, and the open goes on as without
-/// one.
-fn copied_version(copy: &Path, patience: Patience) -> Result<Option<i64>> {
-    use rusqlite::OpenFlags;
-    let Ok(mut conn) = Connection::open_with_flags(
-        copy,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) else {
-        return Ok(None);
-    };
-    let (deadline, cut) = patience.wait();
-    wait_until(&mut conn, deadline)?;
-    let read = user_version(&conn);
-    if read.is_err() {
-        meanwhile("copy busy");
-    }
-    match read {
-        Ok(copied) => Ok(Some(copied)),
-        Err(Error::Sqlite(e)) if busy(&e) && cut && patience.over() => {
-            Err(Error::invalid(format!(
-                "reading the schema version of the backup {}: {e}",
-                copy.display()
-            )))
-        }
-        Err(_) => Ok(None),
-    }
 }
 
 /// Images attached to items live next to the database, in `files/`.
@@ -1048,20 +1134,22 @@ mod tests {
             self.0.execute_batch("ROLLBACK").unwrap();
         }
 
-        /// A step of a creation by this binary: [`Migrating::step`], with
-        /// the creation's mark ([`CREATING`]).
-        fn creation_step(&self) {
+        /// A step of this binary's migration: [`Migrating::step`], with its
+        /// mark ([`MIGRATING`]), for a database with something to keep or
+        /// not (`keep`).
+        fn this_binary_step(&self, keep: bool) {
             let found = user_version(&self.0).unwrap();
             self.0
                 .execute_batch(MIGRATIONS[usize::try_from(found).unwrap()])
                 .unwrap();
-            creation_reached(&self.0, found + 1, schema_version()).unwrap();
+            migration_reached(&self.0, found + 1, schema_version(), keep).unwrap();
             self.commit(found + 1);
         }
 
-        /// What an older binary, which does not know the creation's mark,
-        /// does: takes the database on to `version` a step at a time,
-        /// writes an item there, and lets go.
+        /// What an older binary, which does not know the mark of a
+        /// migration, does: takes the database on to `version` a step at a
+        /// time (none, at its own version), writes an item there, and lets
+        /// go.
         fn older_binary_to(&self, version: i64) {
             while user_version(&self.0).unwrap() < version {
                 self.step();
@@ -1077,42 +1165,94 @@ mod tests {
         }
     }
 
-    /// #476: until it copies the database, a connection looks under the
-    /// lock of each step at whether it is being created. Between two steps
-    /// of its creation, an older binary, which does not write the
-    /// creation's mark, took the database on to v18 and wrote there
-    /// ("moved on"); or it created it from 0 to v18 and wrote, while this
-    /// connection, which had read 0, waited for the lock ("created by an
-    /// older binary"). It is an old database at v18 then, copied before
-    /// the step from there: the connection took it for one being created,
-    /// as it had read 0, and the writes got no copy. Another connection of
-    /// this binary going on with the creation ("created along") leaves the
-    /// mark at the version, and nothing to copy.
+    /// The titles of the items of the database at `path`, by id.
+    fn titles(path: &Path) -> Vec<String> {
+        let conn = Connection::open(path).unwrap();
+        let mut stmt = conn.prepare("SELECT title FROM items ORDER BY id").unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    /// #476: what a connection finds under the lock of its next step. As
+    /// a step of this binary left it, another connection's ("created
+    /// along", "migrated along"), it takes no copy: the one from where the
+    /// migration started holds all there is. One an older binary, which
+    /// does not write the mark, moved on ("moved on", "created by an older
+    /// binary", "copied, then moved on") or wrote to where it stood
+    /// ("written where it stood", also after a step of another connection,
+    /// "written after a step along", and in a database already copied,
+    /// "copied, then written where it stood") is copied as it is then,
+    /// with the older binary's item. Before, a connection that had read 0
+    /// or had copied the database once took no other copy, whatever it
+    /// found, and one that found a creation's mark at the version took
+    /// none, written to or not: those writes went without a copy.
     #[test]
-    fn a_creation_an_older_binary_moved_on_gets_its_copy() {
+    fn a_database_an_older_binary_moved_on_or_wrote_to_gets_its_copy() {
         let tmp = tempfile::tempdir().unwrap();
         let prefix = format!("pre-v{}", schema_version());
-        for name in ["moved on", "created by an older binary", "created along"] {
+        // The version it starts at (with an item "old" past 0), the copies
+        // it ends with and the items of the newest.
+        let cases: [(&str, usize, usize, &[&str]); 8] = [
+            ("moved on", 0, 1, &["kept"]),
+            ("created by an older binary", 0, 1, &["kept"]),
+            ("written where it stood", 0, 1, &["kept"]),
+            ("written after a step along", 0, 1, &["kept"]),
+            ("created along", 0, 0, &[]),
+            ("copied, then moved on", 10, 2, &["old", "kept"]),
+            (
+                "copied, then written where it stood",
+                10,
+                2,
+                &["old", "kept"],
+            ),
+            ("migrated along", 10, 1, &["old"]),
+        ];
+        for (name, start, copies, items) in cases {
             let path = tmp.path().join(name).join("state.db");
             let dir = tmp.path().join(name).join(BACKUP_DIR);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            old_database(&path, 0);
+            old_database(&path, start);
+            if start > 0 {
+                Connection::open(&path)
+                    .unwrap()
+                    .execute(
+                        "INSERT INTO items(kind, title, search_title) VALUES ('task', 'old', 'old')",
+                        [],
+                    )
+                    .unwrap();
+            }
             let acted = Rc::new(Cell::new(false));
             let steps = {
                 let (path, acted) = (path.clone(), acted.clone());
                 // Holding the lock before the open, the older binary in
                 // "created by an older binary".
-                let other = (name == "created by an older binary").then(|| Migrating::at(&path));
+                let first = (name == "created by an older binary").then(|| Migrating::at(&path));
                 at_each_step(move |step| {
-                    match (name, step, acted.get()) {
-                        ("moved on", "migrated", false) => Migrating::at(&path).older_binary_to(18),
-                        ("created by an older binary", "migrate busy", false) => {
-                            other.as_ref().unwrap().older_binary_to(18);
+                    match (step, acted.get()) {
+                        ("migrated", true) => return,
+                        ("migrate busy", false) if first.is_some() => {
+                            first.as_ref().unwrap().older_binary_to(18);
                         }
-                        ("created along", "migrated", false) => {
-                            Migrating::at(&path).creation_step();
+                        ("migrated", false) => {
+                            let other = Migrating::at(&path);
+                            let here = user_version(&other.0).unwrap();
+                            match name {
+                                "moved on" | "copied, then moved on" => other.older_binary_to(18),
+                                "written where it stood"
+                                | "copied, then written where it stood" => {
+                                    other.older_binary_to(here);
+                                }
+                                "written after a step along" => {
+                                    other.this_binary_step(false);
+                                    Migrating::at(&path).older_binary_to(here + 1);
+                                }
+                                "created along" => other.this_binary_step(false),
+                                "migrated along" => other.this_binary_step(true),
+                                _ => panic!("{name}: {step}"),
+                            }
                         }
-                        (_, "migrated", true) => return,
                         _ => panic!("{name}: {step}"),
                     }
                     acted.set(true);
@@ -1123,20 +1263,86 @@ mod tests {
             drop(steps);
             assert!(acted.get(), "{name}: the other connection acted");
             assert_eq!(user_version(&conn).unwrap(), schema_version(), "{name}");
-            assert_eq!(created_up_to(&conn).unwrap(), None, "{name}: no mark left");
-            let copies = backups(&dir, &prefix).unwrap();
-            if name == "created along" {
-                assert!(copies.is_empty(), "{name}: {copies:?}");
-                continue;
+            assert_eq!(migration_mark(&conn).unwrap(), None, "{name}: no mark left");
+            let found = backups(&dir, &prefix).unwrap();
+            assert_eq!(found.len(), copies, "{name}: {found:?}");
+            if let Some(newest) = found.first() {
+                assert_eq!(titles(newest), items, "{name}: {found:?}");
             }
-            assert_eq!(copies.len(), 1, "{name}: {copies:?}");
-            let copy = Connection::open(&copies[0]).unwrap();
-            assert_eq!(user_version(&copy).unwrap(), 18, "{name}");
-            let title: String = copy
-                .query_row("SELECT title FROM items", [], |r| r.get(0))
-                .unwrap();
-            assert_eq!(title, "kept", "{name}: the older binary's write");
         }
+    }
+
+    /// A database fresh at any version holds nothing to keep, with the
+    /// search index built and the mark of a migration too; an item, the
+    /// brief, a change to the topics or a session is something to keep
+    /// (#476).
+    #[test]
+    fn only_what_the_migrations_put_in_is_nothing_to_keep() {
+        for version in 0..MIGRATIONS.len() {
+            let conn = Connection::open_in_memory().unwrap();
+            for sql in &MIGRATIONS[..version] {
+                conn.execute_batch(sql).unwrap();
+            }
+            assert!(nothing_to_keep(&conn).unwrap(), "v{version}");
+        }
+        let fresh = || {
+            let conn = open_in_memory().unwrap();
+            migration_reached(&conn, 1, schema_version(), false).unwrap();
+            conn
+        };
+        assert!(nothing_to_keep(&fresh()).unwrap(), "v{}", schema_version());
+        for (what, sql) in [
+            (
+                "an item",
+                "INSERT INTO items(kind, title, search_title) VALUES ('task', 't', 't')",
+            ),
+            (
+                "the brief",
+                "INSERT INTO meta(key, value) VALUES ('brief', 'b')",
+            ),
+            (
+                "a change to the topics",
+                "UPDATE meta SET value = '2' WHERE key = 'topics_version'",
+            ),
+            (
+                "a session",
+                "INSERT INTO sessions(external_id) VALUES ('s')",
+            ),
+        ] {
+            let conn = fresh();
+            conn.execute_batch(sql).unwrap();
+            assert!(!nothing_to_keep(&conn).unwrap(), "{what}");
+        }
+    }
+
+    /// The fingerprint of a database stays while nothing is written, the
+    /// mark of a migration included, and moves with a row written in
+    /// place, added or taken away (#476).
+    #[test]
+    fn a_fingerprint_moves_with_any_row_written() {
+        let conn = open_in_memory().unwrap();
+        conn.execute(
+            "INSERT INTO items(kind, title, search_title) VALUES ('task', 'a', 'a')",
+            [],
+        )
+        .unwrap();
+        let before = fingerprint(&conn).unwrap();
+        assert_eq!(before.len(), 32);
+        assert_eq!(fingerprint(&conn).unwrap(), before);
+        migration_reached(&conn, 1, schema_version(), true).unwrap();
+        assert_eq!(fingerprint(&conn).unwrap(), before, "the mark");
+        conn.execute_batch("UPDATE items SET title = 'b'").unwrap();
+        let written = fingerprint(&conn).unwrap();
+        assert_ne!(written, before, "a row written in place");
+        conn.execute_batch("INSERT INTO meta(key, value) VALUES ('brief', 'b')")
+            .unwrap();
+        assert_ne!(fingerprint(&conn).unwrap(), written, "a row added");
+        conn.execute_batch("DELETE FROM meta WHERE key = 'brief'")
+            .unwrap();
+        assert_eq!(fingerprint(&conn).unwrap(), written, "as before the row");
+        conn.execute_batch("DELETE FROM meta WHERE key = 'topics_version'")
+            .unwrap();
+        assert_ne!(fingerprint(&conn).unwrap(), written, "a row taken away");
     }
 
     /// Putting a new file in WAL is a read that becomes a write: with
@@ -1319,85 +1525,6 @@ mod tests {
         assert!(is_busy(&err), "{err}");
         assert!(met.get() < 6, "it waited until the other let go");
         assert!(Instant::now() >= until);
-    }
-
-    /// #476: a command's open (no deadline) that finds the newest pre-v<N>
-    /// copy held whole by another connection a whole window takes it for
-    /// no midway copy, as before the hook's deadline: it migrates and
-    /// takes another copy. Since f2ba95b it failed, and a command could
-    /// not migrate while another process held that copy. So does an open
-    /// with a deadline later than the window, also one that comes right
-    /// after it, by the time the open looks at the busy answer ("copy
-    /// busy"): the window ended the wait, not the deadline; it failed when
-    /// the deadline was looked at by the clock then. One whose deadline
-    /// cut the wait short (a hook's) fails without migrating or copying
-    /// (`the_read_of_the_last_backup_waits_no_longer_than_the_deadline`,
-    /// tests/migrate.rs).
-    #[test]
-    fn a_copy_busy_a_whole_window_is_no_midway_copy() {
-        let tmp = tempfile::tempdir().unwrap();
-        let prefix = format!("pre-v{}", schema_version());
-        // A database at v10 whose newest copy another connection holds.
-        let held = |name: &str| {
-            let path = tmp.path().join(name).join("state.db");
-            let dir = tmp.path().join(name).join(BACKUP_DIR);
-            std::fs::create_dir_all(&dir).unwrap();
-            old_database(&path, 10);
-            let copy = dir.join(format!("{prefix}-20261201-000000.db"));
-            old_database(&copy, 10);
-            let whole = Connection::open(&copy).unwrap();
-            whole
-                .execute_batch(
-                    "PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; \
-                     UPDATE meta SET value = value;",
-                )
-                .unwrap();
-            (path, dir, whole)
-        };
-        for (name, until) in [
-            ("command", None),
-            ("later", Some(Instant::now() + Duration::from_secs(60))),
-        ] {
-            let (path, dir, _whole) = held(name);
-            let conn = prepare(Connection::open(&path).unwrap(), patience(100, until))
-                .unwrap_or_else(|e| panic!("{name}: {e}"));
-            assert_eq!(user_version(&conn).unwrap(), schema_version(), "{name}");
-            assert_eq!(backups(&dir, &prefix).unwrap().len(), 2, "{name}: a copy");
-        }
-        // A deadline 400 ms after the window, come by the time the open
-        // looks at the busy answer: the window ended the wait.
-        let (path, dir, _whole) = held("right after");
-        let until = Instant::now() + Duration::from_millis(100 + 400);
-        let met = Rc::new(Cell::new(0));
-        let steps = {
-            let met = met.clone();
-            at_each_step(move |step| {
-                if step == "migrated" {
-                    return;
-                }
-                assert_eq!(step, "copy busy");
-                met.set(met.get() + 1);
-                std::thread::sleep(until.saturating_duration_since(Instant::now()));
-            })
-        };
-        let conn = prepare(Connection::open(&path).unwrap(), patience(100, Some(until)))
-            .unwrap_or_else(|e| panic!("right after: {e}"));
-        assert_eq!(met.get(), 1, "the copy was busy");
-        assert!(Instant::now() >= until);
-        assert_eq!(user_version(&conn).unwrap(), schema_version());
-        assert_eq!(backups(&dir, &prefix).unwrap().len(), 2, "a copy");
-        drop(steps);
-        // A deadline before the window ends: it cut the wait.
-        let (path, dir, _whole) = held("hook");
-        let until = Instant::now() + Duration::from_millis(100);
-        let err = prepare(
-            Connection::open(&path).unwrap(),
-            patience(5000, Some(until)),
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("backup"), "{err}");
-        assert_eq!(user_version(&Connection::open(&path).unwrap()).unwrap(), 10);
-        assert_eq!(backups(&dir, &prefix).unwrap().len(), 1, "no copy");
     }
 
     /// A store opened with a deadline reads its base branch within it
