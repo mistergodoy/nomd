@@ -572,19 +572,24 @@ fn caught_everywhere_beside_a_slug(key: &str, kind: &str, slug: &str) {
 /// #498: a reference's value is in its event's target, which the store
 /// does not mask as it masks the values (#325); the history `show` writes
 /// masks it there, also once the reference is removed, and so do the
-/// changes `show` sends a conversation that has the item.
+/// changes `show` sends a conversation that has the item and the list of
+/// the references it still has. A value that starts with the name of its
+/// secret (`password=…`) is masked apart from the number and kind before
+/// it in the target, which would hide the assignment.
 #[test]
 fn the_history_masks_a_reference_read_from_its_target() {
     use nomd_core::RefKind;
     use nomd_core::render::{History, changes, detail_with};
+    const PIN: &str = "password=73519";
     let mut s = Store::open_in_memory(Actor::default()).unwrap();
     let id = s.create_item(NewItem::new(Kind::Task, "Hook")).unwrap();
     let url = format!("https://example.com/hook?access={GH}");
-    let refs = vec![(RefKind::Url, url.clone())];
+    let refs = vec![(RefKind::Url, url.clone()), (RefKind::File, PIN.to_owned())];
+    let kept = format!("https://example.com/kept?access={GH}");
     s.update_item(
         id,
         ItemPatch {
-            add_refs: refs.clone(),
+            add_refs: [refs.clone(), vec![(RefKind::Url, kept)]].concat(),
             ..Default::default()
         },
     )
@@ -599,7 +604,7 @@ fn the_history_masks_a_reference_read_from_its_target() {
     .unwrap();
     let d = s.show(id).unwrap();
     let full = detail_with(&d, History::Full);
-    assert!(!full.contains("ghp_"), "{full}");
+    assert!(!full.contains("ghp_") && !full.contains(PIN), "{full}");
     assert!(
         full.contains("create ref") && full.contains("delete ref"),
         "{full}"
@@ -608,6 +613,18 @@ fn the_history_masks_a_reference_read_from_its_target() {
         full.contains("https://example.com/hook?access=[secret: "),
         "{full}"
     );
+    assert_eq!(
+        full.matches(&format!("ref {id}:file:password=[secret: "))
+            .count(),
+        2,
+        "added and removed: {full}"
+    );
+    assert!(
+        full.contains("references:\n  url: https://example.com/kept?access=[secret: "),
+        "still on the item: {full}"
+    );
+    let hidden = detail_with(&d, History::Hidden);
+    assert!(!hidden.contains("ghp_"), "{hidden}");
     // The removal alone, as the changes after the conversation got it.
     let removed: Vec<_> = s
         .item_events(id)
@@ -617,11 +634,48 @@ fn the_history_masks_a_reference_read_from_its_target() {
         .collect();
     let since = d.item.created_at.clone();
     let changed = changes(&d.item, &since, &removed, None).unwrap();
-    assert!(!changed.contains("ghp_"), "{changed}");
+    assert!(
+        !changed.contains("ghp_") && !changed.contains(PIN),
+        "{changed}"
+    );
     assert!(
         changed.contains("files: -url:https://example.com/hook?access=[secret: "),
         "{changed}"
     );
+    assert!(changed.contains(", -file:password=[secret: "), "{changed}");
+}
+
+/// #498: `secrets::mask_after` masks a value apart from the fields before
+/// it, which hide an assignment from the detector when masked with it; the
+/// fields too, and the text whole with fewer fields.
+#[test]
+fn mask_after_masks_the_value_apart_from_its_fields() {
+    use nomd_core::secrets;
+    let assigned = "[secret: a password or token assigned to a name]";
+    assert_eq!(
+        secrets::mask("1:file:password=73519"),
+        "1:file:password=73519"
+    );
+    assert_eq!(
+        secrets::mask_after(2, "1:file:password=73519"),
+        format!("1:file:password={assigned}")
+    );
+    assert_eq!(
+        secrets::mask_after(1, "file:password=73519"),
+        format!("file:password={assigned}")
+    );
+    // The value keeps its own colons.
+    assert_eq!(
+        secrets::mask_after(2, "1:url:https://x.io/?a=b"),
+        "1:url:https://x.io/?a=b"
+    );
+    // A secret in a field, and too few fields.
+    assert!(!secrets::mask_after(2, &format!("{GH}:file:a")).contains("ghp_"));
+    assert_eq!(
+        secrets::mask_after(2, "password=73519"),
+        format!("password={assigned}")
+    );
+    assert_eq!(secrets::mask_after(0, "a:b"), "a:b");
 }
 
 /// #177: a secret an older nomd left in the history is masked by the full

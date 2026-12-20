@@ -191,6 +191,28 @@ pub fn mask_opt(text: Option<&str>) -> Option<Cow<'_, str>> {
     text.map(mask)
 }
 
+/// [`mask`] for a value written after `fields` fields, each ended by a
+/// `:`, as an event's target names a reference (`N:kind:value`) or a topic
+/// (`N:topic`) (#498). The value is masked apart from the fields before
+/// it, which would otherwise read as the name of its assignment:
+/// `1:file:password=1234` is the pair `1:…`, and `1` names no secret. The
+/// fields are masked apart too, and the text whole when neither holds a
+/// secret (one across the cut); with fewer fields, the text is masked
+/// whole.
+pub fn mask_after(fields: usize, text: &str) -> Cow<'_, str> {
+    let Some((at, _)) = fields
+        .checked_sub(1)
+        .and_then(|n| text.match_indices(':').nth(n))
+    else {
+        return mask(text);
+    };
+    let (head, value) = text.split_at(at + 1);
+    match (mask(head), mask(value)) {
+        (Cow::Borrowed(_), Cow::Borrowed(_)) => mask(text),
+        (head, value) => Cow::Owned(format!("{head}{value}")),
+    }
+}
+
 /// Refuses `text` for `field` if it holds a secret, without echoing it.
 pub fn refuse(field: &str, text: &str) -> Result<()> {
     let Some(s) = scan(text).into_iter().next() else {

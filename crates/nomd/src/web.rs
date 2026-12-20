@@ -2221,12 +2221,17 @@ fn item(store: &Store, id: i64, q: &Query, refused: Option<&Refused>) -> Res {
         );
     }
 
-    // Images the body does not show inline, below it.
+    // Images the body does not show inline, below it; one whose name has a
+    // secret only among the references, masked (#498).
     let body = i.body.as_deref().unwrap_or("");
     let loose: Vec<&String> = d
         .refs
         .iter()
-        .filter(|(k, v)| *k == RefKind::Image && !body.contains(&format!("]({v})")))
+        .filter(|(k, v)| {
+            *k == RefKind::Image
+                && !body.contains(&format!("]({v})"))
+                && matches!(secrets::mask(v), Cow::Borrowed(_))
+        })
         .map(|(_, v)| v)
         .collect();
     if !loose.is_empty() {
@@ -2555,10 +2560,18 @@ fn line_set<'a>(lines: impl Iterator<Item = &'a str>) -> String {
 
 /// Item `d`'s fields as its edit form carries them (#667), a text each:
 /// what the page puts in the form, and what a form sent is compared with.
-/// Topics and files are sets, one per line.
+/// Topics and files are sets, one per line; a file with a secret comes
+/// masked (#498), as the page shows it ([`edit_patch`] takes off the file
+/// a masked line stands for).
 fn item_fields(d: &ItemDetail) -> BTreeMap<&'static str, String> {
     let i = &d.item;
     let num = |n: Option<i64>| n.map(|n| n.to_string()).unwrap_or_default();
+    let files: Vec<Cow<str>> = d
+        .refs
+        .iter()
+        .filter(|(k, _)| *k == RefKind::File)
+        .map(|(_, v)| secrets::mask(v))
+        .collect();
     BTreeMap::from([
         ("title", form_text(&i.title)),
         ("kind", i.kind.as_str().to_owned()),
@@ -2568,15 +2581,7 @@ fn item_fields(d: &ItemDetail) -> BTreeMap<&'static str, String> {
         ("every", num(i.every)),
         ("permanent", if i.permanent { "1" } else { "" }.to_owned()),
         ("tags", line_set(d.tags.iter().map(String::as_str))),
-        (
-            "files",
-            line_set(
-                d.refs
-                    .iter()
-                    .filter(|(k, _)| *k == RefKind::File)
-                    .map(|(_, v)| v.as_str()),
-            ),
-        ),
+        ("files", line_set(files.iter().map(AsRef::as_ref))),
         ("body", form_text(i.body.as_deref().unwrap_or_default())),
     ])
 }
@@ -2673,7 +2678,16 @@ fn edit_patch(d: &ItemDetail, form: &Query) -> nomd_core::Result<ItemPatch> {
             "tags" => (patch.remove_tags, patch.add_tags) = set_change(),
             "files" => {
                 let (gone, added): (Vec<String>, Vec<String>) = set_change();
-                patch.remove_refs = gone.into_iter().map(|f| (RefKind::File, f)).collect();
+                // A line taken off is a file's as the form shows it, masked
+                // if it has a secret (#498): what goes is the file.
+                patch.remove_refs = d
+                    .refs
+                    .iter()
+                    .filter(|(k, v)| {
+                        *k == RefKind::File && gone.iter().any(|g| *g == secrets::mask(v))
+                    })
+                    .cloned()
+                    .collect();
                 patch.add_refs = added.into_iter().map(|f| (RefKind::File, f)).collect();
             }
             _ => patch.body = Some(Some(value.clone()).filter(|v| !v.is_empty())),
@@ -3691,8 +3705,9 @@ fn change_row(ch: &Change, miss: bool) -> String {
     // value before and after (#498). A link's goes in its name.
     let object = event_object(e, None);
     // A target shown as written, masked: a reference's or a topic's that
-    // event_object could not read still holds its value (#498).
-    let raw = || esc(&secrets::mask(&e.target_id));
+    // event_object could not read still holds its value (#498), masked
+    // apart from the number and kind before it.
+    let raw = || esc(&render::masked_target(&e.target_type, &e.target_id));
     let target = match e.target_type.as_str() {
         "item" => format!("<a href=\"/item/{0}\">#{0}</a>", esc(&e.target_id)),
         "link" => format!("{} {}", t("link"), object.clone().unwrap_or_else(raw)),
@@ -4423,16 +4438,7 @@ fn event_object(e: &Event, item: Option<i64>) -> Option<String> {
             let mut parts = e.target_id.splitn(3, ':');
             parts.next()?.parse::<i64>().ok()?;
             let kind: RefKind = parts.next()?.parse().ok()?;
-            let value = parts.next()?;
-            Some(match secrets::mask(value) {
-                Cow::Borrowed(_) => reference(kind, value),
-                Cow::Owned(masked) => {
-                    format!(
-                        "<span class=\"muted\">{kind}</span> {}",
-                        masked_value(&masked)
-                    )
-                }
-            })
+            Some(reference(kind, parts.next()?))
         }
         "tag" => {
             let (n, topic) = e.target_id.split_once(':')?;
@@ -4470,9 +4476,13 @@ fn link_verb(kind: LinkKind, outgoing: bool) -> &'static str {
 }
 
 /// A reference of an item, its kind first: a web address as a link out, a
-/// stored image as a link to the file, anything else as code.
+/// stored image as a link to the file, anything else as code. One with a
+/// secret comes masked, as text ([`masked_value`]): the store keeps a
+/// reference as written (#325), and the page shows none (#498).
 fn reference(kind: RefKind, value: &str) -> String {
-    let shown = if kind == RefKind::Url
+    let shown = if let Cow::Owned(masked) = secrets::mask(value) {
+        masked_value(&masked)
+    } else if kind == RefKind::Url
         && (value.starts_with("https://") || value.starts_with("http://"))
     {
         format!(
@@ -6674,14 +6684,24 @@ mod tests {
     /// store does not mask as it masks the values, and the history keeps it
     /// after the reference is removed; masked, it is text, not a link. Only
     /// an http(s) address is a link out, never `javascript:`. The session's
-    /// log reads it the same, also a target the history cannot read.
+    /// log reads it the same, also a target the history cannot read. A
+    /// reference still on the item is masked too, in its list and in the
+    /// edit form, and so is a value that starts with the name of its
+    /// secret (`password=…`), which the number and kind before it in the
+    /// target would hide from the detector.
     #[test]
     fn the_history_escapes_and_masks_what_it_reads_from_the_target() {
         const GH: &str = "ghp_1234567890abcdefghijABCDEFGHIJ123456";
+        const PIN: &str = "password=73519";
         let mut s = store();
         let secret_url = format!("https://example.com/hook?access={GH}");
         let refs = vec![
             (RefKind::Url, secret_url.clone()),
+            (
+                RefKind::Url,
+                format!("https://example.com/kept?access={GH}"),
+            ),
+            (RefKind::File, PIN.to_owned()),
             (RefKind::Url, "javascript:alert(1)".to_owned()),
             (RefKind::Url, "https://example.com/\"><b>x".to_owned()),
             (RefKind::File, "src/<i>a</i>.rs".to_owned()),
@@ -6711,7 +6731,8 @@ mod tests {
                     "INSERT INTO events(target_type, target_id, action, session_id)
                      VALUES ('tag', '1:<b>t</b>&x', 'create', ?1),
                             ('tag', '1:{GH}', 'delete', ?1),
-                            ('ref', '1:gone:{GH}', 'create', ?1)"
+                            ('ref', '1:gone:{GH}', 'create', ?1),
+                            ('ref', '1:gone:{PIN}', 'create', ?1)"
                 ),
                 [sid],
             )
@@ -6719,9 +6740,23 @@ mod tests {
 
         let page = get(&s, "/item/1").body;
         assert!(!page.contains("ghp_"), "{page}");
+        assert!(!page.contains(PIN), "{page}");
         let masked = "<code>https://example.com/hook?access=[secret: ";
         assert_eq!(page.matches(masked).count(), 2, "added and removed: {page}");
         assert!(!page.contains("href=\"https://example.com/hook"), "{page}");
+        // Still on the item: masked in its references and in the history.
+        let kept = "<code>https://example.com/kept?access=[secret: ";
+        assert_eq!(page.matches(kept).count(), 2, "listed and added: {page}");
+        assert!(!page.contains("href=\"https://example.com/kept"), "{page}");
+        assert_eq!(
+            page.matches("<code>password=[secret: ").count(),
+            2,
+            "listed and added: {page}"
+        );
+        assert!(
+            page.contains("<textarea name=\"files\" rows=\"2\">\npassword=[secret: "),
+            "the edit form: {page}"
+        );
         assert!(page.contains("<code>[secret: "), "the topic: {page}");
         // javascript: is not a link, here or in the references.
         assert!(!page.contains("href=\"javascript:"), "{page}");
@@ -6757,8 +6792,10 @@ mod tests {
         // cannot read included.
         let log = get(&s, &format!("/session/{sid}")).body;
         assert!(!log.contains("ghp_"), "{log}");
+        assert!(!log.contains(PIN), "{log}");
         assert_eq!(log.matches(masked).count(), 2, "{log}");
         assert!(log.contains("ref 1:gone:[secret: "), "{log}");
+        assert!(log.contains("ref 1:gone:password=[secret: "), "{log}");
         assert!(!log.contains("href=\"javascript:"), "{log}");
         assert!(
             !log.contains("<b>t</b>") && !log.contains("<i>a</i>"),
@@ -7706,6 +7743,84 @@ mod tests {
             )
             .unwrap();
         assert_eq!(events, 1);
+    }
+
+    /// A file with a secret is in the edit form masked (#498), as the page
+    /// lists it: the form sent untouched writes nothing, one that keeps its
+    /// line keeps the file, and taking its line off takes off the file.
+    #[test]
+    fn the_edit_form_masks_a_file_with_a_secret() {
+        const PIN: &str = "password=73519";
+        let (_dir, path) = form_db(&["Deploy"]);
+        let mut w = Store::open(&path, Actor::default()).unwrap();
+        w.update_item(
+            1,
+            ItemPatch {
+                add_refs: vec![
+                    (RefKind::File, PIN.into()),
+                    (RefKind::File, "src/a.rs".into()),
+                ],
+                ..ItemPatch::default()
+            },
+        )
+        .unwrap();
+        let read = Store::open_read_only(&path).unwrap();
+        let send = |body: &str| {
+            post(
+                "POST /item/1 HTTP/1.1",
+                &form_headers(),
+                body,
+                7700,
+                || &read,
+                || Store::open(&path, Actor::default()),
+            )
+        };
+        let files = |s: &Store| -> Vec<String> {
+            s.show(1)
+                .unwrap()
+                .refs
+                .into_iter()
+                .map(|(_, v)| v)
+                .collect()
+        };
+        let page = get(&read, "/item/1").body;
+        assert!(!page.contains(PIN), "{page}");
+        let masked = "password=[secret: a password or token assigned to a name]";
+        assert!(
+            page.contains(&format!(
+                "<textarea name=\"files\" rows=\"2\">\n{masked}\nsrc/a.rs</textarea>"
+            )),
+            "{page}"
+        );
+
+        let p = send(&browser_form(&page, "edit", 0, &[]));
+        assert_eq!(
+            p.location.as_deref(),
+            Some("/item/1?done=same"),
+            "{}",
+            p.body
+        );
+        assert_eq!(files(&read), [PIN, "src/a.rs"]);
+
+        let typed = format!("{masked}\r\nsrc/a.rs\r\nsrc/b.rs");
+        let p = send(&browser_form(&page, "edit", 0, &[("files", &typed)]));
+        assert_eq!(
+            p.location.as_deref(),
+            Some("/item/1?done=edit"),
+            "{}",
+            p.body
+        );
+        assert_eq!(files(&read), [PIN, "src/a.rs", "src/b.rs"]);
+
+        let page = get(&read, "/item/1").body;
+        let p = send(&browser_form(&page, "edit", 0, &[("files", "src/b.rs")]));
+        assert_eq!(
+            p.location.as_deref(),
+            Some("/item/1?done=edit"),
+            "{}",
+            p.body
+        );
+        assert_eq!(files(&read), ["src/b.rs"]);
     }
 
     /// An item's page moves its status (#667) the ways that fit the one it

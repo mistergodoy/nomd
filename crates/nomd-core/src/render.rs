@@ -367,8 +367,9 @@ pub fn detail_with(d: &ItemDetail, history: History) -> String {
     }
     if !d.refs.is_empty() {
         let _ = writeln!(out, "\nreferences:");
+        // Masked (#498): the store keeps a reference as written (#325).
         for (k, v) in &d.refs {
-            let _ = writeln!(out, "  {k}: {v}");
+            let _ = writeln!(out, "  {k}: {}", crate::secrets::mask(v));
         }
     }
     if history == History::Hidden {
@@ -406,7 +407,7 @@ pub fn detail_with(d: &ItemDetail, history: History) -> String {
             // The target, masked (#498): a reference's holds its value as
             // written, which the store does not mask there as it masks the
             // values before and after (#325).
-            (None, t) => format!("{} {t} {}", e.action, crate::secrets::mask(&e.target_id)),
+            (None, t) => format!("{} {t} {}", e.action, masked_target(t, &e.target_id)),
         };
         let branch = e
             .branch
@@ -423,6 +424,24 @@ pub fn detail_with(d: &ItemDetail, history: History) -> String {
         );
     }
     out
+}
+
+/// An event's target (`events.target_id`) as the history shows it, masked
+/// (#498). A reference's (`N:kind:value`) keeps its value as written, which
+/// the store does not mask there as it masks the values before and after
+/// (#325); its value and a topic's (`N:topic`) are masked apart from the
+/// number and kind before them ([`secrets::mask_after`]), which would hide
+/// an assignment from the detector (`1:file:password=1234`). Any other
+/// target is masked whole.
+///
+/// [`secrets::mask_after`]: crate::secrets::mask_after
+pub fn masked_target<'a>(target_type: &str, target_id: &'a str) -> Cow<'a, str> {
+    let fields = match target_type {
+        "ref" => 2,
+        "tag" => 1,
+        _ => 0,
+    };
+    crate::secrets::mask_after(fields, target_id)
 }
 
 /// A field's net change in [`changes`]: its name, its first old value, its
@@ -521,10 +540,11 @@ pub fn changes(i: &Item, since: &str, events: &[Event], body_max: Option<usize>)
             .iter()
             .filter(|(l, _, n)| *l == label && *n != 0)
             // Masked as in the history (#498): a reference's name is its
-            // value, read from the event's target.
+            // value, read from the event's target, after its kind (`url:…`).
             .map(|(_, name, n)| {
                 let sign = if *n > 0 { "+" } else { "-" };
-                format!("{sign}{}", crate::secrets::mask(name))
+                let fields = usize::from(label == "files");
+                format!("{sign}{}", crate::secrets::mask_after(fields, name))
             })
             .collect();
         if !parts.is_empty() {
