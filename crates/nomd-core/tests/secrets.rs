@@ -575,16 +575,27 @@ fn caught_everywhere_beside_a_slug(key: &str, kind: &str, slug: &str) {
 /// changes `show` sends a conversation that has the item and the list of
 /// the references it still has. A value that starts with the name of its
 /// secret (`password=…`) is masked apart from the number and kind before
-/// it in the target, which would hide the assignment.
+/// it in the target, which would hide the assignment; an address with two
+/// has both masked.
 #[test]
 fn the_history_masks_a_reference_read_from_its_target() {
     use nomd_core::RefKind;
     use nomd_core::render::{History, changes, detail_with};
     const PIN: &str = "password=73519";
+    const TWO: &str = "https://example.com/two?password=zq7391x&token=wv4826y";
     let mut s = Store::open_in_memory(Actor::default()).unwrap();
     let id = s.create_item(NewItem::new(Kind::Task, "Hook")).unwrap();
     let url = format!("https://example.com/hook?access={GH}");
-    let refs = vec![(RefKind::Url, url.clone()), (RefKind::File, PIN.to_owned())];
+    let refs = vec![
+        (RefKind::Url, url.clone()),
+        (RefKind::File, PIN.to_owned()),
+        (RefKind::Url, TWO.to_owned()),
+    ];
+    let leaks = |text: &str| {
+        ["ghp_", PIN, "zq7391x", "wv4826y"]
+            .iter()
+            .any(|s| text.contains(s))
+    };
     let kept = format!("https://example.com/kept?access={GH}");
     s.update_item(
         id,
@@ -604,7 +615,13 @@ fn the_history_masks_a_reference_read_from_its_target() {
     .unwrap();
     let d = s.show(id).unwrap();
     let full = detail_with(&d, History::Full);
-    assert!(!full.contains("ghp_") && !full.contains(PIN), "{full}");
+    assert!(!leaks(&full), "{full}");
+    assert_eq!(
+        full.matches("https://example.com/two?password=[secret: ")
+            .count(),
+        2,
+        "added and removed: {full}"
+    );
     assert!(
         full.contains("create ref") && full.contains("delete ref"),
         "{full}"
@@ -634,8 +651,9 @@ fn the_history_masks_a_reference_read_from_its_target() {
         .collect();
     let since = d.item.created_at.clone();
     let changed = changes(&d.item, &since, &removed, None).unwrap();
+    assert!(!leaks(&changed), "{changed}");
     assert!(
-        !changed.contains("ghp_") && !changed.contains(PIN),
+        changed.contains("-url:https://example.com/two?password=[secret: "),
         "{changed}"
     );
     assert!(

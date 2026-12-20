@@ -118,7 +118,11 @@ pub fn scan(text: &str) -> Vec<Secret> {
                 .iter()
                 .any(|s| s.start == start && s.kind == PRIVATE_KEY)
         };
-        if let Some((start, end)) = assignment(text, &toks, i).filter(|&(s, _)| !key_at(s)) {
+        let assigned: Vec<_> = assignments(text, &toks, i)
+            .into_iter()
+            .filter(|&(s, _)| !key_at(s))
+            .collect();
+        for (start, end) in assigned {
             // A key of a known format keeps its kind:
             // `GITHUB_TOKEN=[secret: a GitHub token]`.
             let kind = known(&text[start..end]).unwrap_or("a password or token assigned to a name");
@@ -311,12 +315,14 @@ fn adjacent(gap: &str) -> bool {
     gap.chars().all(|c| matches!(c, ' ' | '\t' | '"' | '\''))
 }
 
-/// The value of `name=value` or `name: value` starting at token `i`, if the
-/// name sounds secret and the value is real.
-fn assignment(text: &str, toks: &[(usize, &str)], i: usize) -> Option<(usize, usize)> {
+/// The values of `name=value` or `name: value` starting at token `i`
+/// whose name sounds secret and whose value is real: in a word, each of its
+/// pairs (#498: `?password=…&token=…` holds two).
+fn assignments(text: &str, toks: &[(usize, &str)], i: usize) -> Vec<(usize, usize)> {
     let (pos, tok) = toks[i];
     // `key=value` or `key:value` in one token, in any of its pairs.
     if tok.contains(['=', ':']) {
+        let mut found = Vec::new();
         for (at, pair) in pairs(tok) {
             let Some(sep_at) = pair.find(['=', ':']) else {
                 continue;
@@ -334,13 +340,17 @@ fn assignment(text: &str, toks: &[(usize, &str)], i: usize) -> Option<(usize, us
                 amp: at > 0,
                 spaced: false,
             };
-            if let Some(span) = value_span(text, after) {
-                return Some(span);
-            }
+            found.extend(value_span(text, after));
         }
-        return None;
+        return found;
     }
-    // `key = value`, `key : value`.
+    assignment_spaced(text, toks, i).into_iter().collect()
+}
+
+/// The value of `name = value` or `name : value` starting at token `i`, if
+/// the name sounds secret and the value is real.
+fn assignment_spaced(text: &str, toks: &[(usize, &str)], i: usize) -> Option<(usize, usize)> {
+    let (pos, tok) = toks[i];
     if secret_name(tok) {
         let (spos, s) = *toks.get(i + 1)?;
         let before = &text[pos + tok.len()..spos];
@@ -2054,6 +2064,15 @@ mod tests {
             (
                 "token=$T&password=hunter22".to_string(),
                 format!("token=$T&password={a}"),
+            ),
+            // Nor does a secret in it (#498): each pair is masked.
+            (
+                "https://example.com/hook?password=73519&token=abcd1234&page=2".to_string(),
+                format!("https://example.com/hook?password={a}&token={a}&page=2"),
+            ),
+            (
+                "user=bob&pwd=hunter22&api_key=abcd1234efgh".to_string(),
+                format!("user=bob&pwd={a}&api_key={a}"),
             ),
             // The value in quotes after the last pair's `=`.
             (

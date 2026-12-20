@@ -65,7 +65,9 @@
 //!   and the claim of a session that left it. What only an agent does
 //!   (start, submit for review, ask the owner, create with the judge) stays
 //!   out. A form carries what it was made from: the status it saw, the
-//!   holder of the claim, a fingerprint of each field. A change to what
+//!   holder of the claim, a fingerprint of each field (of what it shows,
+//!   and of what it holds: a file with a secret is shown masked, #498, and
+//!   a form refused shows what was typed masked too). A change to what
 //!   someone else changed since the page was loaded is refused and says
 //!   what; the fields the owner did not touch are not written, so an
 //!   agent's change to them stays. The item is read, checked against the
@@ -530,8 +532,10 @@ fn post<S: std::ops::Deref<Target = Store>>(
         Ok(to) => Page::redirect(&to),
         Err(e) => {
             let store = store();
+            // Why, masked: an error may quote what the form carried (a
+            // value it could not read), and the page shows no secret (#498).
             let refused = Refused {
-                why: e.to_string(),
+                why: secrets::mask(&e.to_string()).into_owned(),
                 form: &form,
             };
             let mut page = route_with(&store, &path, &Query::default(), Some(&refused));
@@ -2586,6 +2590,30 @@ fn item_fields(d: &ItemDetail) -> BTreeMap<&'static str, String> {
     ])
 }
 
+/// Item `d`'s fields as it holds them (#498): [`item_fields`] with the
+/// files as they are, not masked, to tell what someone else changed since
+/// a form was made: another value under the same mask is a change.
+fn held_fields(d: &ItemDetail) -> BTreeMap<&'static str, String> {
+    let mut held = item_fields(d);
+    let files = d.refs.iter().filter(|(k, _)| *k == RefKind::File);
+    held.insert("files", line_set(files.map(|(_, v)| v.as_str())));
+    held
+}
+
+/// What an edit form sent (`value`, of `field`), masked as the page shows
+/// what the item holds (#498), for the form to show it again after a
+/// refusal: a file with a secret typed there is not written back into the
+/// page, nor is a secret in the text the store refused for it. A file is
+/// masked line by line, as [`item_fields`] masks it.
+fn masked_typed(field: &str, value: &str) -> String {
+    if field == "files" {
+        let lines: Vec<Cow<str>> = value.lines().map(secrets::mask).collect();
+        line_set(lines.iter().map(AsRef::as_ref))
+    } else {
+        secrets::mask(value).into_owned()
+    }
+}
+
 /// The fields an edit form sent (#667), as [`item_fields`] makes them:
 /// only those it carries, each with its `was_` fingerprint. A box left
 /// unchecked is not sent, so the fingerprint says the field was in the
@@ -2609,15 +2637,35 @@ fn sent_fields(form: &Query) -> BTreeMap<&'static str, String> {
         .collect()
 }
 
-/// A field's text as the form carries it beside the field (`was_`): what
-/// it was made from, to tell what the owner changed and what someone else
-/// did since (#667). Within this process (a form from another is refused
-/// by its token), so the hasher's fixed keys are enough.
+/// A text as the form carries it beside a field ([`was`]), 16 hex digits,
+/// keyed at random once per process: a form is this process's (another's
+/// is refused by its token), and what a field holds, a file with a secret
+/// included (#498), cannot be tried against it outside the process.
 fn fingerprint(text: &str) -> String {
-    use std::hash::Hasher;
-    let mut h = std::hash::DefaultHasher::new();
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    static KEYS: OnceLock<RandomState> = OnceLock::new();
+    let mut h = KEYS.get_or_init(RandomState::new).build_hasher();
     h.write(text.as_bytes());
     format!("{:016x}", h.finish())
+}
+
+/// What the form carries beside a field (`was_`, #667): the fingerprint of
+/// the text it shows in the field, to tell what the owner changed, then
+/// that of what the item holds there, to tell what someone else changed
+/// since. They differ only for files with a secret, shown masked (#498).
+fn was(shown: &str, held: &str) -> String {
+    format!("{}{}", fingerprint(shown), fingerprint(held))
+}
+
+/// A `was_` sent back ([`was`]), as its two fingerprints: of what the
+/// form showed and of what the item held. One that is not of this shape
+/// (a form not made by the page) matches no text.
+fn was_parts(was: &str) -> (&str, &str) {
+    match (was.get(..16), was.get(16..)) {
+        (Some(shown), Some(held)) if held.len() == 16 => (shown, held),
+        _ => ("", ""),
+    }
 }
 
 /// What item `d`'s edit form changes (#667), as one patch
@@ -2627,22 +2675,28 @@ fn fingerprint(text: &str) -> String {
 /// was made is refused, named: what the owner typed would be written over
 /// it unseen; so is Reviewed when the due date or its period changed
 /// since. The fields the owner did not touch are left out, so a change an
-/// agent made to them stays. `d` is the item as the write finds it, read
-/// in its transaction ([`Store::atomically`]).
+/// agent made to them stays. A file with a secret is a masked line in the
+/// form (#498): taken off, it takes off the file; a value of it someone
+/// else changed since, under the same mask, is a change as any other. `d`
+/// is the item as the write finds it, read in its transaction
+/// ([`Store::atomically`]).
 fn edit_patch(d: &ItemDetail, form: &Query) -> nomd_core::Result<ItemPatch> {
     let now = item_fields(d);
+    let held = held_fields(d);
     let mut patch = ItemPatch {
         reviewed: form.flag("reviewed"),
         ..ItemPatch::default()
     };
     let mut changed_since = Vec::new();
     for (field, value) in sent_fields(form) {
-        let was = form.get(&format!("was_{field}")).unwrap_or_default();
+        let (was_shown, was_held) =
+            was_parts(form.get(&format!("was_{field}")).unwrap_or_default());
         let current = now.get(field).map(String::as_str).unwrap_or_default();
-        if fingerprint(&value) == was || value == current {
+        if fingerprint(&value) == was_shown || value == current {
             continue;
         }
-        if fingerprint(current) != was {
+        let holds = held.get(field).map(String::as_str).unwrap_or_default();
+        if fingerprint(holds) != was_held {
             changed_since.push(field);
             continue;
         }
@@ -2678,6 +2732,16 @@ fn edit_patch(d: &ItemDetail, form: &Query) -> nomd_core::Result<ItemPatch> {
             "tags" => (patch.remove_tags, patch.add_tags) = set_change(),
             "files" => {
                 let (gone, added): (Vec<String>, Vec<String>) = set_change();
+                // A masked line that is no file of the item's (one typed
+                // with a secret, shown masked after a refusal) would be
+                // written as the mask: the file is typed again instead.
+                if let Some(line) = added.iter().find(|f| f.contains(secrets::MASK_PREFIX)) {
+                    return Err(Error::Invalid(format!(
+                        "the file {line:?} is masked, and #{} has no file under that mask now: \
+                         type the file again, or take the line off",
+                        d.item.id
+                    )));
+                }
                 // A line taken off is a file's as the form shows it, masked
                 // if it has a secret (#498): what goes is the file.
                 patch.remove_refs = d
@@ -2703,8 +2767,8 @@ fn edit_patch(d: &ItemDetail, form: &Query) -> nomd_core::Result<ItemPatch> {
                     "the form does not say what {field} it saw: reload the page and send it again"
                 )));
             };
-            let current = now.get(field).map(String::as_str).unwrap_or_default();
-            if fingerprint(current) != was && !changed_since.contains(&field) {
+            let holds = held.get(field).map(String::as_str).unwrap_or_default();
+            if fingerprint(holds) != was_parts(was).1 && !changed_since.contains(&field) {
                 changed_since.push(field);
             }
         }
@@ -2721,32 +2785,35 @@ fn edit_patch(d: &ItemDetail, form: &Query) -> nomd_core::Result<ItemPatch> {
     Ok(patch)
 }
 
-/// Item `d`'s edit form (#667): its fields, each with the fingerprint of
-/// what it is now. After a refused edit (`refused`), the fields the owner
-/// changed come back as they typed them, the rest as they are now: sent
-/// again, the form writes theirs over what changed in between, and leaves
-/// the others.
+/// Item `d`'s edit form (#667): its fields, each with what it is now
+/// ([`was`]). After a refused edit (`refused`), the fields the owner
+/// changed come back as they typed them, masked (#498), the rest as they
+/// are now: sent again, the form writes theirs over what changed in
+/// between, and leaves the others.
 fn edit_form(store: &Store, d: &ItemDetail, refused: Option<&Refused>) -> Res {
     let i = &d.item;
     let now = item_fields(d);
+    let held = held_fields(d);
     let typed = refused
         .map(|r| r.form)
         .filter(|f| f.get("do") == Some("edit"));
     let mut shown = now.clone();
     if let Some(form) = typed {
         for (field, value) in sent_fields(form) {
-            if Some(fingerprint(&value).as_str()) != form.get(&format!("was_{field}")) {
-                shown.insert(field, value);
+            let was = form.get(&format!("was_{field}")).unwrap_or_default();
+            if fingerprint(&value) != was_parts(was).0 {
+                shown.insert(field, masked_typed(field, &value));
             }
         }
     }
     let v = |f: &str| esc(shown.get(f).map(String::as_str).unwrap_or_default());
     let mut c = item_form(i.id, "edit", "edit");
     for f in FIELDS {
+        let text = |m: &BTreeMap<&str, String>| m.get(f).cloned().unwrap_or_default();
         let _ = write!(
             c,
             "<input type=\"hidden\" name=\"was_{f}\" value=\"{}\">",
-            fingerprint(now.get(f).map(String::as_str).unwrap_or_default())
+            was(&text(&now), &text(&held))
         );
     }
     let _ = write!(
@@ -6688,11 +6755,13 @@ mod tests {
     /// reference still on the item is masked too, in its list and in the
     /// edit form, and so is a value that starts with the name of its
     /// secret (`password=…`), which the number and kind before it in the
-    /// target would hide from the detector.
+    /// target would hide from the detector, and each secret of an address
+    /// with two.
     #[test]
     fn the_history_escapes_and_masks_what_it_reads_from_the_target() {
         const GH: &str = "ghp_1234567890abcdefghijABCDEFGHIJ123456";
         const PIN: &str = "password=73519";
+        const TWO: &str = "https://example.com/two?password=zq7391x&token=wv4826y";
         let mut s = store();
         let secret_url = format!("https://example.com/hook?access={GH}");
         let refs = vec![
@@ -6702,6 +6771,7 @@ mod tests {
                 format!("https://example.com/kept?access={GH}"),
             ),
             (RefKind::File, PIN.to_owned()),
+            (RefKind::Url, TWO.to_owned()),
             (RefKind::Url, "javascript:alert(1)".to_owned()),
             (RefKind::Url, "https://example.com/\"><b>x".to_owned()),
             (RefKind::File, "src/<i>a</i>.rs".to_owned()),
@@ -6757,6 +6827,14 @@ mod tests {
             page.contains("<textarea name=\"files\" rows=\"2\">\npassword=[secret: "),
             "the edit form: {page}"
         );
+        // Both secrets of the address with two, not only the first.
+        assert!(
+            !page.contains("zq7391x") && !page.contains("wv4826y"),
+            "{page}"
+        );
+        let two = "<code>https://example.com/two?password=[secret: a password or token \
+                   assigned to a name]&amp;token=[secret: ";
+        assert_eq!(page.matches(two).count(), 2, "listed and added: {page}");
         assert!(page.contains("<code>[secret: "), "the topic: {page}");
         // javascript: is not a link, here or in the references.
         assert!(!page.contains("href=\"javascript:"), "{page}");
@@ -6793,6 +6871,11 @@ mod tests {
         let log = get(&s, &format!("/session/{sid}")).body;
         assert!(!log.contains("ghp_"), "{log}");
         assert!(!log.contains(PIN), "{log}");
+        assert!(
+            !log.contains("zq7391x") && !log.contains("wv4826y"),
+            "{log}"
+        );
+        assert_eq!(log.matches(two).count(), 1, "added: {log}");
         assert_eq!(log.matches(masked).count(), 2, "{log}");
         assert!(log.contains("ref 1:gone:[secret: "), "{log}");
         assert!(log.contains("ref 1:gone:password=[secret: "), "{log}");
@@ -7821,6 +7904,131 @@ mod tests {
             p.body
         );
         assert_eq!(files(&read), ["src/b.rs"]);
+    }
+
+    /// A file with a secret, masked in the edit form (#498), is still
+    /// told apart: another value under the same mask, written since the
+    /// page was made, refuses taking its line off, as any change someone
+    /// else made. What the owner typed comes back masked after a refusal:
+    /// a file with a secret, which is then typed again rather than written
+    /// as the mask, and a secret in the text the store refused.
+    #[test]
+    fn the_edit_form_sees_a_secret_changed_under_its_mask() {
+        const PIN: &str = "password=73519";
+        const NEW_PIN: &str = "password=28406";
+        const TOKEN: &str = "token=zq7391xw";
+        let (_dir, path) = form_db(&["Deploy"]);
+        let mut w = Store::open(&path, Actor::default()).unwrap();
+        let files_patch = |add: &[&str], remove: &[&str]| ItemPatch {
+            add_refs: add.iter().map(|f| (RefKind::File, (*f).into())).collect(),
+            remove_refs: remove
+                .iter()
+                .map(|f| (RefKind::File, (*f).into()))
+                .collect(),
+            ..ItemPatch::default()
+        };
+        w.update_item(1, files_patch(&[PIN, "src/a.rs"], &[]))
+            .unwrap();
+        let read = Store::open_read_only(&path).unwrap();
+        let send = |body: &str| {
+            post(
+                "POST /item/1 HTTP/1.1",
+                &form_headers(),
+                body,
+                7700,
+                || &read,
+                || Store::open(&path, Actor::default()),
+            )
+        };
+        let files = |s: &Store| -> Vec<String> {
+            s.show(1)
+                .unwrap()
+                .refs
+                .into_iter()
+                .map(|(_, v)| v)
+                .collect()
+        };
+        let leaks = |page: &str| {
+            [PIN, NEW_PIN, TOKEN, "hunter22"]
+                .iter()
+                .any(|s| page.contains(s))
+        };
+
+        // Another value under the same mask since the page was made: the
+        // line taken off is refused, and the new value stays.
+        let page = get(&read, "/item/1").body;
+        w.update_item(1, files_patch(&[NEW_PIN], &[PIN])).unwrap();
+        let p = send(&browser_form(&page, "edit", 0, &[("files", "src/a.rs")]));
+        assert_eq!(p.status, 400, "{}", p.body);
+        assert!(
+            p.body
+                .contains("someone changed the files of #1 since this page was loaded"),
+            "{}",
+            p.body
+        );
+        assert!(!leaks(&p.body), "{}", p.body);
+        assert_eq!(files(&read), [NEW_PIN, "src/a.rs"]);
+        // Sent again from there, the change seen: the owner's over it.
+        let p = send(&browser_form(&p.body, "edit", 0, &[]));
+        assert_eq!(p.status, 303, "{}", p.body);
+        assert_eq!(files(&read), ["src/a.rs"]);
+
+        // A file with a secret typed while someone else changed the
+        // files: refused, and it comes back masked.
+        let page = get(&read, "/item/1").body;
+        w.update_item(1, files_patch(&["src/c.rs"], &[])).unwrap();
+        let typed = format!("src/a.rs\r\n{TOKEN}");
+        let p = send(&browser_form(&page, "edit", 0, &[("files", &typed)]));
+        assert_eq!(p.status, 400, "{}", p.body);
+        assert!(
+            p.body.contains("someone changed the files of #1"),
+            "{}",
+            p.body
+        );
+        assert!(!leaks(&p.body), "{}", p.body);
+        let masked = "token=[secret: a password or token assigned to a name]";
+        assert!(
+            p.body.contains(&format!("\nsrc/a.rs\n{masked}</textarea>")),
+            "{}",
+            p.body
+        );
+        // Sent again as it is, the mask is no file of the item's: refused,
+        // not written as the mask.
+        let p = send(&browser_form(&p.body, "edit", 0, &[]));
+        assert_eq!(p.status, 400, "{}", p.body);
+        assert!(
+            p.body
+                .contains("is masked, and #1 has no file under that mask now"),
+            "{}",
+            p.body
+        );
+        assert!(!leaks(&p.body), "{}", p.body);
+        assert_eq!(files(&read), ["src/a.rs", "src/c.rs"]);
+        // Typed again: written.
+        let typed = format!("src/a.rs\r\nsrc/c.rs\r\n{TOKEN}");
+        let p = send(&browser_form(&p.body, "edit", 0, &[("files", &typed)]));
+        assert_eq!(p.status, 303, "{}", p.body);
+        assert_eq!(files(&read), ["src/a.rs", "src/c.rs", TOKEN]);
+
+        // A secret in the body, which the store refuses: it comes back
+        // masked, and the error names no value.
+        let page = get(&read, "/item/1").body;
+        let body = "Deploy with password=hunter22";
+        let p = send(&browser_form(&page, "edit", 0, &[("body", body)]));
+        assert_eq!(p.status, 400, "{}", p.body);
+        assert!(
+            p.body.contains("looks like it holds a secret"),
+            "{}",
+            p.body
+        );
+        assert!(!leaks(&p.body), "{}", p.body);
+        assert!(
+            p.body
+                .contains("<textarea name=\"body\" rows=\"14\">\nDeploy with password=[secret: "),
+            "{}",
+            p.body
+        );
+        assert_eq!(read.get_item(1).unwrap().body, None);
     }
 
     /// An item's page moves its status (#667) the ways that fit the one it
