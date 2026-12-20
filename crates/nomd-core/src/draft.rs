@@ -671,10 +671,17 @@ impl Store {
     /// handoff names the HEAD of that worktree (#261). With HEAD on the
     /// branch the session started on, it is also what that branch reached
     /// (`branch_commit`, #266).
+    ///
+    /// A write around the Store's: it asks `Store::check_atomic` before it
+    /// reads the baseline (review of 55f359a). Asked after, it read the
+    /// baseline a transaction left stranded (its `ROLLBACK` failed) had
+    /// set: once the check undid it, no baseline was set and the files of
+    /// that baseline were counted as the session's.
     pub fn note_activity(&mut self, a: &Activity<'_>) -> Result<()> {
         let Some(id) = self.actor().session_id else {
             return Ok(());
         };
+        self.check_atomic()?;
         // The user's message, which nomd cannot refuse: its secrets masked.
         let prompt = a
             .prompt
@@ -707,7 +714,6 @@ impl Store {
         let head = a.head.map(str::trim).filter(|h| !h.is_empty());
         let transcript = a.transcript.map(str::trim).filter(|t| !t.is_empty());
         let worktree = self.actor().worktree.clone();
-        self.check_atomic()?;
         self.connection().execute(
             &format!(
                 "UPDATE sessions SET activity_at = {NOW},
@@ -759,11 +765,13 @@ impl Store {
     /// what it names (#362): neither the Stop hook nor the draft counts
     /// them as its work. With a turn open they are the session's, also when
     /// the turn ended without the Stop hook (interrupted) or a message came
-    /// in the middle of it (#263).
+    /// in the middle of it (#263). It asks `Store::check_atomic` before it
+    /// reads the session, as [`Store::note_activity`] does.
     pub fn note_idle(&mut self, a: &Activity<'_>) -> Result<()> {
         let Some(id) = self.actor().session_id else {
             return Ok(());
         };
+        self.check_atomic()?;
         type Row = (bool, Option<String>, Option<String>, Option<String>);
         let row: Option<Row> = self
             .connection()
@@ -778,7 +786,6 @@ impl Store {
         let Some((false, Some(start_files), last_files, named)) = row else {
             return Ok(());
         };
-        self.check_atomic()?;
         if let Some(head) = a.head.map(str::trim).filter(|h| !h.is_empty()) {
             self.connection().execute(
                 "UPDATE sessions

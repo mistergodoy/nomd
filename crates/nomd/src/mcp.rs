@@ -502,6 +502,11 @@ impl Nomd {
         state.store.check_version().map_err(|e| {
             format!("{e}. This MCP server is an older nomd than the database: restart it (/mcp) after installing the new nomd")
         })?;
+        // A transaction an earlier call left open, its rollback failed, is
+        // undone before this one reads anything (review of 55f359a): what
+        // it wrote would be in what this call reads, shows and records as
+        // read, and the next write would undo it.
+        state.store.settle().map_err(err)?;
         // The conversation the call comes from, as nomd's PreToolUse hook
         // recorded it: its session (#254) and its subagent, if one made it
         // (#146). It holds after a /clear, when this process goes on in
@@ -2565,12 +2570,15 @@ impl Nomd {
     /// arguments did not parse), as the PreToolUse hook recorded it, so the
     /// session's log has it too; `None` without that record.
     fn refused_call(&self, call: Option<&str>) -> Option<Started> {
-        let guard = self.state.lock().unwrap_or_else(|poisoned| {
+        let mut guard = self.state.lock().unwrap_or_else(|poisoned| {
             self.state.clear_poison();
             poisoned.into_inner()
         });
-        let store = &guard.store;
+        let store = &mut guard.store;
         store.check_version().ok()?;
+        // The mark is read with nothing stranded, as every call reads
+        // (review of 55f359a).
+        store.settle().ok()?;
         let origin = store.call_origin(call?).ok()??;
         Some(Started {
             session: origin.session,

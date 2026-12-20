@@ -512,9 +512,12 @@ impl Store {
     /// undoes it before it begins, or is refused. A write that goes around
     /// the Store's (the record of a tool call, what the hooks note of a
     /// session) asks first too (`Store::check_atomic`, review of
-    /// 94dcce8): refused while the transaction is doomed and, stranded,
-    /// it undoes it before it writes, or is refused; it never writes, and
-    /// says it wrote, in what is undone after it. The commit hook is set
+    /// 94dcce8), before it reads what decides it (review of 55f359a):
+    /// refused while the transaction is doomed and, stranded, it undoes it
+    /// before it reads and writes, or is refused; it never writes, and
+    /// says it wrote, in what is undone after it, nor writes what it read
+    /// there. A long-running process undoes a stranded one before each
+    /// operation reads anything ([`Store::settle`]). The commit hook is set
     /// before the `BEGIN`: a transaction stranded before `f`, at its first
     /// read, is under it too. Each savepoint has a name of its own: one
     /// left open inside another, its rollback failed, is undone with the
@@ -732,7 +735,12 @@ impl Store {
     /// of a session, the reads counted, the parts of an archived file
     /// read), asks here before it writes (review of 94dcce8): otherwise it
     /// would write in the transaction doomed or stranded, say it wrote, and
-    /// be undone with it.
+    /// be undone with it. And before it reads what decides the write
+    /// (review of 55f359a): a read in a transaction stranded sees what the
+    /// transaction wrote, which this check then undoes; the write decided
+    /// by it went on as if that had stayed (a part of an archived file
+    /// counted as read, a file closed without `force`, a session's
+    /// baseline left unset).
     pub(crate) fn check_atomic(&mut self) -> Result<()> {
         match &self.atomic {
             None => Ok(()),
@@ -742,6 +750,20 @@ impl Store {
             }
             Some(_) => Ok(()),
         }
+    }
+
+    /// Undoes the transaction a [`Store::atomically`] left open, its
+    /// `ROLLBACK` failed, before the caller reads anything (review of
+    /// 55f359a): what a read sees in it is undone by the next write of the
+    /// store, and what was read from it (shown, or recorded as read, as
+    /// `show` does with its text) would no longer be there. Still not
+    /// undone, refused with the error of the `ROLLBACK`. For long-running
+    /// processes (the MCP server), before every operation, as
+    /// [`Store::check_version`]: one whose write stranded its transaction
+    /// leaves it to the next. Out of [`Store::atomically`] and with nothing
+    /// stranded, it does nothing.
+    pub fn settle(&mut self) -> Result<()> {
+        self.check_atomic()
     }
 
     /// Undoes the transaction a [`Store::atomically`] left open, its
@@ -5808,8 +5830,15 @@ impl Store {
 
     /// Telemetry: the agent pulled an item it was not necessarily given
     /// (a miss in [`crate::metrics`]). `via` is the tool or command that
-    /// read it (`MCP show`, `nomd show`). No-op without a session.
+    /// read it (`MCP show`, `nomd show`). No-op without a session. The
+    /// mark is read once a transaction left stranded is undone
+    /// (`Store::check_atomic`, review of 55f359a): read before, it
+    /// counted events that the check then undid.
     pub fn record_pull(&mut self, item_id: i64, via: &str, text: &str) -> Result<()> {
+        if self.actor.session_id.is_none() {
+            return Ok(());
+        }
+        self.check_atomic()?;
         let mark = self.event_mark()?;
         self.record_pull_seen(item_id, via, text, mark)
     }
@@ -6565,6 +6594,142 @@ mod tests {
         assert_eq!(bases(&s), (main.clone(), main));
         let i = s.get_item(id).unwrap();
         assert_eq!((i.title.as_str(), i.priority), ("Parser", 2));
+        takes_the_write_lock(&other).unwrap();
+    }
+
+    /// Runs `f` in an `atomically` that fails while SQLite refuses its
+    /// `ROLLBACK` ([`refuse_rollbacks`], with `refusals`): what `f` wrote
+    /// stays in the transaction, left stranded, which SQLite lets undo from
+    /// then on.
+    fn strand(s: &mut Store, refusals: &AtomicUsize, f: impl FnOnce(&mut Store) -> Result<()>) {
+        refusals.store(usize::MAX, Ordering::SeqCst);
+        let r = s.atomically(|s| {
+            f(s)?;
+            Err::<(), _>(Error::invalid("undone in a test"))
+        });
+        assert!(matches!(r, Err(Error::Invalid(_))), "{r:?}");
+        assert!(!s.connection().is_autocommit(), "stranded");
+        refusals.store(0, Ordering::SeqCst);
+    }
+
+    /// A write that goes around the Store's asks `check_atomic` before it
+    /// reads what decides it, not only before it writes (review of
+    /// 55f359a): a transaction left stranded is undone first, and what it
+    /// wrote decides nothing. Before, `md_done` read every part as read in
+    /// it and closed the file without `force` once the check undid that;
+    /// `md_part` kept the part counted in it as read with the one asked
+    /// for; and `note_activity` read the baseline set in it and, with that
+    /// undone, set none and counted its files as the session's.
+    #[test]
+    fn a_write_around_the_store_asks_before_it_reads() {
+        let (dir, mut s, _id, other) = store_and_other();
+        let session = s.start_session(Some("conversation")).unwrap();
+        s.set_session(Some(session));
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let git = crate::process::command("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(git.status.success(), "git init");
+        let sentences = |n: usize| -> String {
+            (0..n)
+                .map(|k| format!("Sentence {k} says something about the parser. "))
+                .collect()
+        };
+        std::fs::write(
+            root.join("notes.md"),
+            format!(
+                "# One\n\n{}\n\n# Two\n\n{}\n",
+                sentences(90).trim_end(),
+                sentences(90).trim_end()
+            ),
+        )
+        .unwrap();
+        let archive_dir = root.join(".git").join("nomd").join("archive");
+        let found = crate::mdarchive::scan(&s, &root, &[]).unwrap();
+        let md = crate::mdarchive::archive(&mut s, &root, &archive_dir, &found).unwrap()[0].id;
+        let last = s.md_file(md).unwrap().parts;
+        assert!(last >= 2, "{last} part(s)");
+        let refusals = Arc::new(AtomicUsize::new(0));
+        refuse_rollbacks(&mut s, true, false, &refusals);
+
+        strand(&mut s, &refusals, |s| {
+            for part in 1..=last {
+                s.md_part(&archive_dir, md, part)?;
+            }
+            Ok(())
+        });
+        let refused = s.md_done(md, "the notes, into items", false).unwrap_err();
+        assert!(refused.to_string().contains("not read"), "{refused}");
+        assert!(s.connection().is_autocommit(), "undone first");
+        let f = s.md_file(md).unwrap();
+        assert_eq!(f.status, "pending");
+        assert!(f.parts_read.is_empty(), "{:?}", f.parts_read);
+
+        strand(&mut s, &refusals, |s| {
+            s.md_part(&archive_dir, md, 1).map(drop)
+        });
+        s.md_part(&archive_dir, md, 2).unwrap();
+        assert!(s.connection().is_autocommit(), "undone first");
+        assert_eq!(s.md_file(md).unwrap().parts_read, [2]);
+
+        fn seen(files: &[String]) -> crate::draft::Activity<'_> {
+            crate::draft::Activity {
+                prompt: None,
+                files,
+                head: None,
+                branch: None,
+                transcript: None,
+            }
+        }
+        let before = ["a.rs".to_owned()];
+        let now = ["a.rs".to_owned(), "b.rs".to_owned()];
+        strand(&mut s, &refusals, |s| s.note_activity(&seen(&before)));
+        s.note_activity(&seen(&now)).unwrap();
+        assert!(s.connection().is_autocommit(), "undone first");
+        let (start, own): (Option<String>, Option<String>) = other
+            .query_row(
+                "SELECT start_files, files FROM sessions WHERE id = ?1",
+                [session],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (start.as_deref(), own.as_deref()),
+            (Some("a.rs\nb.rs"), Some(""))
+        );
+        takes_the_write_lock(&other).unwrap();
+    }
+
+    /// [`Store::settle`], before a long-running process reads (review of
+    /// 55f359a): a transaction an earlier write left stranded is undone,
+    /// and the read sees what the database has, not what the transaction
+    /// wrote; refused while its `ROLLBACK` still cannot run. With nothing
+    /// stranded it does nothing.
+    #[test]
+    fn settling_undoes_a_stranded_transaction_before_a_read() {
+        let (_dir, mut s, id, other) = store_and_other();
+        s.settle().unwrap();
+        let refusals = Arc::new(AtomicUsize::new(0));
+        refuse_rollbacks(&mut s, true, false, &refusals);
+
+        strand(&mut s, &refusals, |s| {
+            s.update_item(id, retitle("Parser, fast")).map(drop)
+        });
+        assert_eq!(s.get_item(id).unwrap().title, "Parser, fast", "in it");
+        refusals.store(usize::MAX, Ordering::SeqCst);
+        let refused = s.settle().unwrap_err();
+        assert!(not_authorized(&refused), "{refused}");
+        assert!(!s.connection().is_autocommit());
+
+        refusals.store(0, Ordering::SeqCst);
+        s.settle().unwrap();
+        assert!(s.connection().is_autocommit());
+        assert_eq!(s.get_item(id).unwrap().title, "Parser");
+        let main = Some("main".to_owned());
+        assert_eq!(bases(&s), (main.clone(), main));
         takes_the_write_lock(&other).unwrap();
     }
 }

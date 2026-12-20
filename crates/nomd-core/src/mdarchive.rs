@@ -2468,7 +2468,14 @@ impl Store {
     /// the file whole ([`decode`]); the part counts as read. The copy must
     /// still match its checksum. An empty file, which has no part, says so
     /// whatever part is asked for (#354).
+    ///
+    /// The parts it counts go around the Store's writes: it asks
+    /// `Store::check_atomic` before it reads the row (review of 55f359a).
+    /// Asked after, the parts read in a transaction left stranded (its
+    /// `ROLLBACK` failed) were in what it read, and stayed recorded once
+    /// the check undid them.
     pub fn md_part(&mut self, archive_root: &Path, id: i64, part: i64) -> Result<String> {
+        self.check_atomic()?;
         let f = self.md_file(id)?;
         let Text { text, lost } = archived_text(archive_root, &f)?;
         let parts = split_parts(&text, PART_CHARS);
@@ -2477,7 +2484,6 @@ impl Store {
             // Archived by an older version, left to convert (#354): with no
             // part counted, `md_done` closes it.
             if f.parts != 0 || !f.parts_read.is_empty() {
-                self.check_atomic()?;
                 self.connection().execute(
                     "UPDATE md_files SET parts = 0, parts_read = '' WHERE id = ?1",
                     [id],
@@ -2509,7 +2515,6 @@ impl Store {
                 .map(i64::to_string)
                 .collect::<Vec<_>>()
                 .join(",");
-            self.check_atomic()?;
             self.connection().execute(
                 "UPDATE md_files SET parts = ?1, parts_read = ?2 WHERE id = ?3",
                 params![total, list, id],
@@ -2637,8 +2642,11 @@ impl Store {
 
     /// Records what the skim of pending file `id` found: its main subject
     /// (one of [`CATEGORIES`]) and a one-line summary. Classifying again
-    /// replaces both.
+    /// replaces both. A write around the Store's: it asks
+    /// `Store::check_atomic` before it reads the row, as [`Store::md_part`]
+    /// does.
     pub fn md_classify(&mut self, id: i64, category: &str, summary: &str) -> Result<()> {
+        self.check_atomic()?;
         let f = self.md_file(id)?;
         if f.status != "pending" {
             return Err(Error::invalid(format!("md #{id} is already {}", f.status)));
@@ -2655,7 +2663,6 @@ impl Store {
             return Err(Error::invalid("say in a line what the file does"));
         }
         crate::secrets::refuse("the summary", &summary)?;
-        self.check_atomic()?;
         self.connection().execute(
             "UPDATE md_files SET category = ?1, summary = ?2 WHERE id = ?3",
             params![category, summary, id],
@@ -2664,8 +2671,13 @@ impl Store {
     }
 
     /// File `id` was converted: closed with `note` (what it became).
-    /// Refused while some part is unread, unless `force`.
+    /// Refused while some part is unread, unless `force`. A write around
+    /// the Store's: it asks `Store::check_atomic` before it reads the parts
+    /// read (review of 55f359a). Asked after, the last part read in a
+    /// transaction left stranded let it close the file without `force`
+    /// once the check undid that read.
     pub fn md_done(&mut self, id: i64, note: &str, force: bool) -> Result<()> {
+        self.check_atomic()?;
         let f = self.md_file(id)?;
         if f.status != "pending" {
             return Err(Error::invalid(format!("md #{id} is already {}", f.status)));
@@ -2685,7 +2697,6 @@ impl Store {
             return Err(Error::invalid("say in a line what the file became"));
         }
         crate::secrets::refuse("the note", note)?;
-        self.check_atomic()?;
         self.connection().execute(
             "UPDATE md_files SET status = 'converted', note = ?1, session_id = ?2,
                     done_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
