@@ -1950,3 +1950,103 @@ fn what_is_read_atomically_is_what_is_written() {
     .unwrap();
     assert_eq!(s.get_item(id).unwrap().title, "Parser, fast");
 }
+
+/// A panic in `atomically` (review of 63415ea) rolls it back before it
+/// goes on: a caller that catches it keeps neither the write lock nor a
+/// store whose every later write is a savepoint of a transaction that
+/// never ends.
+#[test]
+fn a_panic_in_atomically_rolls_it_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let mut s = Store::open(&path, Actor::default()).unwrap();
+    let id = task(&mut s, "Parser");
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other.busy_timeout(std::time::Duration::ZERO).unwrap();
+    let retitle = |title: &str| ItemPatch {
+        title: Some(title.into()),
+        ..ItemPatch::default()
+    };
+
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        s.atomically(|s| -> nomd_core::Result<()> {
+            s.update_item(id, retitle("Parser, fast"))?;
+            panic!("a bug in the closure, in a test");
+        })
+    }));
+    assert!(caught.is_err());
+    assert!(s.connection().is_autocommit(), "no transaction left open");
+    assert_eq!(s.get_item(id).unwrap().title, "Parser");
+    // The lock is let go: another connection writes.
+    other
+        .execute("UPDATE items SET priority = 4 WHERE id = ?1", [id])
+        .unwrap();
+    // A write after it is its own transaction, committed when it returns.
+    s.update_item(id, retitle("Parser, faster")).unwrap();
+    let title: String = other
+        .query_row("SELECT title FROM items WHERE id = ?1", [id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(title, "Parser, faster");
+}
+
+/// Undone, `atomically` leaves the base branch the store keeps as the
+/// database has it again (review of 63415ea), not the one set inside it.
+/// One inside another is a savepoint of it: its refusal undoes what it
+/// wrote, base included, and the outer one goes on and commits its own.
+#[test]
+fn undoing_atomically_puts_back_the_base_branch() {
+    let mut s = store();
+    let id = task(&mut s, "Parser");
+    let stored = |s: &Store| -> String {
+        s.connection()
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'base_branch'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+
+    let r = s.atomically(|s| {
+        s.set_base_branch("trunk")?;
+        assert_eq!(s.base_branch(), Some("trunk"));
+        s.link(id, LinkKind::Related, id)
+    });
+    assert!(matches!(r, Err(Error::Invalid(_))), "{r:?}");
+    assert_eq!(
+        (s.base_branch(), stored(&s).as_str()),
+        (Some("main"), "main")
+    );
+
+    s.atomically(|s| {
+        s.update_item(
+            id,
+            ItemPatch {
+                priority: Some(1),
+                ..ItemPatch::default()
+            },
+        )?;
+        let inner = s.atomically(|s| {
+            s.set_base_branch("trunk")?;
+            s.update_item(
+                id,
+                ItemPatch {
+                    title: Some("Parser, fast".into()),
+                    ..ItemPatch::default()
+                },
+            )?;
+            s.link(id, LinkKind::Related, id)
+        });
+        assert!(matches!(inner, Err(Error::Invalid(_))), "{inner:?}");
+        assert_eq!(s.base_branch(), Some("main"));
+        assert_eq!(s.get_item(id)?.title, "Parser");
+        Ok(())
+    })
+    .unwrap();
+    let i = s.get_item(id).unwrap();
+    assert_eq!((i.priority, i.title.as_str()), (1, "Parser"));
+    assert_eq!(
+        (s.base_branch(), stored(&s).as_str()),
+        (Some("main"), "main")
+    );
+}

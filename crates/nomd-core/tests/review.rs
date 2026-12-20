@@ -1716,3 +1716,61 @@ fn the_notes_are_linked_in_the_write_that_closes_the_work() {
         );
     }
 }
+
+/// Done and review read the item under the lock of their write (review of
+/// 63415ea): work another process submits for review between the call and
+/// its write (here, as the write is about to start) is approved, not closed
+/// over the submission; and work it closes meanwhile is not sent to review.
+#[test]
+fn done_and_review_see_the_item_as_their_write_finds_it() {
+    use std::sync::{Arc, Mutex};
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("state.db");
+    let mut s = Store::open(&path, Actor::default()).unwrap();
+    s.set_base_branch("main").unwrap();
+    let a = task(&mut s, "Parser");
+    let b = task(&mut s, "Lexer");
+    let mut other = Store::open(&path, Actor::default()).unwrap();
+    let one = other.start_session(Some("one")).unwrap();
+    let me = session_holder(one);
+    other.start_item(Some(a), &me).unwrap();
+    other.start_item(Some(b), &me).unwrap();
+    let other = Arc::new(Mutex::new(other));
+
+    // Submitted for review as done is about to write.
+    let submit = Mutex::new(Some(Arc::clone(&other)));
+    s.set_interrupt(Some(Arc::new(move || {
+        if let Some(o) = submit.lock().unwrap().take() {
+            o.lock()
+                .unwrap()
+                .submit_review(a, Some("parser written, commit abc"), Some(&nothing()))
+                .unwrap();
+        }
+        false
+    })));
+    s.finish_item(a, Some("ran the tests"), Some(&nothing()))
+        .unwrap();
+    let i = s.get_item(a).unwrap();
+    assert_eq!(i.status, Status::Done);
+    let r = i.resolution.unwrap();
+    assert!(r.starts_with("parser written, commit abc"), "{r}");
+    assert!(r.ends_with("Reviewed by the owner: ran the tests"), "{r}");
+
+    // Closed as review is about to write.
+    let close = Mutex::new(Some(Arc::clone(&other)));
+    s.set_interrupt(Some(Arc::new(move || {
+        if let Some(o) = close.lock().unwrap().take() {
+            o.lock()
+                .unwrap()
+                .finish_item(b, Some("lexer written elsewhere"), Some(&nothing()))
+                .unwrap();
+        }
+        false
+    })));
+    let e = invalid(s.submit_review(b, Some("lexer written"), Some(&nothing())));
+    assert!(e.contains("is done"), "{e}");
+    s.set_interrupt(None);
+    let i = s.get_item(b).unwrap();
+    assert_eq!(i.status, Status::Done);
+    assert!(i.resolution.unwrap().starts_with("lexer written elsewhere"));
+}

@@ -349,6 +349,17 @@ pub(crate) fn check_interrupt(interrupt: Option<&Interrupt>) -> Result<()> {
     }
 }
 
+/// The base branch as `conn` reads it now ([`Store::base_branch`] keeps
+/// it).
+fn base_branch_of(conn: &Connection) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT value FROM meta WHERE key = 'base_branch'",
+        [],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
 /// Write access inside one transaction.
 pub(crate) struct Writer<'a> {
     pub(crate) conn: &'a Connection,
@@ -425,13 +436,7 @@ impl Store {
     }
 
     fn from_connection(conn: Connection, actor: Actor) -> Result<Self> {
-        let base_branch = conn
-            .query_row(
-                "SELECT value FROM meta WHERE key = 'base_branch'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
+        let base_branch = base_branch_of(&conn)?;
         Ok(Self {
             conn,
             actor,
@@ -448,37 +453,78 @@ impl Store {
     /// otherwise nothing `f` wrote stays. For a caller that checks what an
     /// item is before changing it (a form made from a page, which is
     /// refused when the item changed since): no other connection writes
-    /// between the check and the write. Inside another, `f` runs in that
-    /// one. `f` must not wait on anything outside the database (a judge on
-    /// the network): every other writer waits for it.
+    /// between the check and the write. Inside another, it is a savepoint
+    /// of that one: `f` failing undoes what `f` wrote, not what the outer
+    /// one wrote before, and the outer one decides whether it all stays.
+    /// `f` must not wait on anything outside the database (a judge on the
+    /// network): every other writer waits for it.
+    ///
+    /// Undone, it leaves the store as the transaction found it (review of
+    /// 63415ea): the base branch the store keeps
+    /// ([`Store::base_branch`]) goes back to the one the database has
+    /// again, not the one `f` set and the rollback took away; and a panic
+    /// in `f` rolls it back too, before it goes on to the caller, so a
+    /// caller that catches it does not keep the write lock, nor a store
+    /// whose every later write is a savepoint of a transaction that never
+    /// ends.
     pub fn atomically<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        if self.atomic {
-            return f(self);
-        }
         self.check_interrupt()?;
-        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let nested = self.atomic;
+        self.conn.execute_batch(if nested {
+            "SAVEPOINT atomically"
+        } else {
+            "BEGIN IMMEDIATE"
+        })?;
+        // What undoing it puts back: the base as the database has it now.
+        let base = match base_branch_of(&self.conn) {
+            Ok(base) => base,
+            Err(e) => {
+                let kept = self.base_branch.take();
+                self.undo_atomically(nested, kept);
+                return Err(e.into());
+            }
+        };
+        self.base_branch = base.clone();
         self.atomic = true;
-        let out = f(self);
-        self.atomic = false;
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self)));
+        self.atomic = nested;
         match out {
-            Ok(v) => match self.conn.execute_batch("COMMIT") {
+            Ok(Ok(v)) => match self.conn.execute_batch(if nested {
+                "RELEASE atomically"
+            } else {
+                "COMMIT"
+            }) {
                 Ok(()) => Ok(v),
                 Err(e) => {
                     // A commit that failed may leave the transaction open.
-                    if !self.conn.is_autocommit() {
-                        let _ = self.conn.execute_batch("ROLLBACK");
-                    }
+                    self.undo_atomically(nested, base);
                     Err(e.into())
                 }
             },
-            Err(e) => {
-                // Some errors end the transaction themselves.
-                if !self.conn.is_autocommit() {
-                    let _ = self.conn.execute_batch("ROLLBACK");
-                }
+            Ok(Err(e)) => {
+                self.undo_atomically(nested, base);
                 Err(e)
             }
+            Err(panic) => {
+                self.undo_atomically(nested, base);
+                std::panic::resume_unwind(panic)
+            }
         }
+    }
+
+    /// Undoes what [`Store::atomically`] began (its transaction, or its
+    /// savepoint when `nested`) and puts back `base`, the base branch the
+    /// database has once it is undone.
+    fn undo_atomically(&mut self, nested: bool, base: Option<String>) {
+        // Some errors end the transaction themselves.
+        if !self.conn.is_autocommit() {
+            let _ = self.conn.execute_batch(if nested {
+                "ROLLBACK TO atomically; RELEASE atomically"
+            } else {
+                "ROLLBACK"
+            });
+        }
+        self.base_branch = base;
     }
 
     /// What says the caller gave up on the operation under way (#314):
@@ -670,14 +716,7 @@ impl Store {
         // becomes the base.
         self.write_with(false, |w| {
             // Under the lock: another process may have changed it.
-            let old: Option<String> = w
-                .conn
-                .query_row(
-                    "SELECT value FROM meta WHERE key = 'base_branch'",
-                    [],
-                    |r| r.get(0),
-                )
-                .optional()?;
+            let old = base_branch_of(w.conn)?;
             if old.as_deref() == Some(name) {
                 return Ok(());
             }
@@ -743,13 +782,8 @@ impl Store {
         // start of a session, `nomd branch base`) may have changed the base
         // since this store opened, and a long-lived one (the MCP server)
         // would go on registering the new base as a pending branch (#269).
-        *base_branch = tx
-            .query_row(
-                "SELECT value FROM meta WHERE key = 'base_branch'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
+        // Inside `atomically`, undoing it puts back the one it found.
+        *base_branch = base_branch_of(&tx)?;
         if register_branch
             && let Some(b) = actor.branch.as_deref()
             && Some(b) != base_branch.as_deref()
@@ -1482,7 +1516,25 @@ impl Store {
 
     /// [`Store::finish_item`]; `unreviewed`, for an import closing what a
     /// file checks as done, skips the review its kind may require.
+    ///
+    /// The way it goes (approved, done, or refused for the review it
+    /// needs) is chosen from the item as it is under the write lock, in
+    /// one transaction with the write (review of 63415ea): read before
+    /// the lock, another connection could submit the item for review in
+    /// between, and done closed it over the submission, without the
+    /// approval.
     pub(crate) fn finish(
+        &mut self,
+        id: i64,
+        summary: Option<&str>,
+        kept: Option<&Kept>,
+        unreviewed: bool,
+    ) -> Result<()> {
+        self.atomically(|s| s.finish_locked(id, summary, kept, unreviewed))
+    }
+
+    /// [`Store::finish`], inside [`Store::atomically`].
+    fn finish_locked(
         &mut self,
         id: i64,
         summary: Option<&str>,
@@ -1613,8 +1665,21 @@ impl Store {
     /// approves it ([`Store::finish_item`]) or returns it with what is
     /// missing ([`Store::set_status`] with a reason), and the owner may
     /// do either. Open for any task, bug or debt, required for the kinds
-    /// in [`Store::review_kinds`].
+    /// in [`Store::review_kinds`]. The item is read under the write lock,
+    /// in one transaction with the write, as [`Store::finish_item`] reads
+    /// it: work closed by another connection meanwhile is not sent to
+    /// review.
     pub fn submit_review(
+        &mut self,
+        id: i64,
+        summary: Option<&str>,
+        kept: Option<&Kept>,
+    ) -> Result<()> {
+        self.atomically(|s| s.submit_review_locked(id, summary, kept))
+    }
+
+    /// [`Store::submit_review`], inside [`Store::atomically`].
+    fn submit_review_locked(
         &mut self,
         id: i64,
         summary: Option<&str>,
