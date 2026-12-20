@@ -4,7 +4,7 @@
 //! | file name has | becomes |
 //! |---|---|
 //! | `claude`, `agents`, `rules`, `conventions`, `guidelines` | `always` rules: one per bullet or paragraph |
-//! | `todo`, `task`, `backlog`, `roadmap` | tasks: one per bullet; `[x]` or a "done" heading closes them |
+//! | `todo`, `task`, `backlog`, `roadmap` | tasks: one per bullet; `[x]`, or a "done" heading over a plain bullet, closes them |
 //! | `debt`, `divida` | debts, the same way |
 //! | `bug`, `issue` | bugs, the same way |
 //! | `decision`, `adr`, `decis` | decisions: one per section (heading + text) |
@@ -12,8 +12,11 @@
 //! | anything else (memory, notes, context…) | notes: one per section |
 //!
 //! Checkboxes (`- [ ]`, `- [x]`) become tasks in any file, nested ones as
-//! subtasks. A bullet wrapped onto the next lines, indented past its
-//! marker, is one text: one rule, or the title of one item. What a task
+//! subtasks; the box alone says whether one is done, whatever the heading
+//! above it says. A "done" heading closes the plain bullets of a list file
+//! under it; `Not done`, `To be done` or `Unfinished` is not one. A
+//! bullet wrapped onto the next lines, indented past its marker, is one
+//! text: one rule, or the title of one item. What a task
 //! has indented under it after a blank line (paragraphs, a code block) is
 //! its body. A code block fenced with backticks or tildes, read as
 //! CommonMark reads it ([`crate::markdown`]), is code: a checkbox or a
@@ -38,8 +41,10 @@
 //! there because of the other.
 //!
 //! A checked item closes after the import writes everything, children
-//! first. Work that waits on another item (a checked task over an
-//! unchecked subtask) cannot start, so it cannot close: it stays open, the
+//! first, and one that waits on another the file checks after it (linked
+//! since) once that one closes. Work that waits on an item that stays open
+//! (a checked task over an unchecked subtask) cannot start, so it cannot
+//! close: it stays open, the
 //! report names it with what it waits on, and the rest closes. Importing
 //! the file again closes what it checks and an earlier import of it left
 //! open; an item closed and reopened since, or one someone started, is
@@ -259,11 +264,36 @@ fn checkbox(text: &str) -> Option<(bool, &str)> {
     }
 }
 
+/// Whether heading `h` says that what is under it is done (`## Done`,
+/// `## Concluídas`). A word says it only from its start, so `Undone`,
+/// `Unfinished` and `Abandoned` do not, and not after a word that denies
+/// it or puts it ahead (`Not done`, `Não concluído`, `To be done`, `A ser
+/// feito`), up to two words before it (`Not yet done`, `Não está pronto`):
+/// review of 508816d, where `## Not done` closed the tasks under it.
 fn is_done_heading(h: &str) -> bool {
+    const DONE: [&str; 7] = [
+        "done",
+        "feito",
+        "concluíd",
+        "concluid",
+        "finished",
+        "completed",
+        "pronto",
+    ];
+    const DENIED: [&str; 10] = [
+        "not", "não", "nao", "never", "nunca", "sem", "be", "being", "ser", "sendo",
+    ];
     let h = h.to_lowercase();
-    ["done", "feito", "conclu", "finished", "completed", "pronto"]
-        .iter()
-        .any(|w| h.contains(w))
+    let words: Vec<&str> = h
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    words.iter().enumerate().any(|(i, w)| {
+        DONE.iter().any(|d| w.starts_with(d))
+            && !words[i.saturating_sub(2)..i]
+                .iter()
+                .any(|p| DENIED.contains(p))
+    })
 }
 
 fn is_next_heading(h: &str) -> bool {
@@ -425,6 +455,10 @@ pub fn parse(class: FileClass, stem: &str, text: &str) -> Vec<Entry> {
         let blank_before = std::mem::take(&mut after_blank);
         let b = bullet(line);
         let check = b.and_then(|(indent, t)| checkbox(t).map(|(d, t)| (indent, d, t)));
+        // A box says itself whether it is done: an empty one under a
+        // "done" heading is not (review of 508816d), nor is one under a
+        // decision titled with the word. The heading decides for a plain
+        // bullet of a list file only.
         let as_item = match (check, b) {
             (Some((indent, done, t)), _) => {
                 Some((indent, done, t, list_kind.unwrap_or(Kind::Task)))
@@ -468,7 +502,7 @@ pub fn parse(class: FileClass, stem: &str, text: &str) -> Vec<Entry> {
             indent,
             text: t.to_owned(),
             under: Vec::new(),
-            done: done || section_done,
+            done,
             parent: stack.last().map(|&(_, idx)| idx),
         });
         stack.push((indent, items.len() - 1));
@@ -1031,34 +1065,49 @@ impl Store {
 
     /// Closes the items in `to_close`, written or found by an import of
     /// `source` in the file's order, that the file checks as done. Children
-    /// first: a parent closes after what is under it. One that still waits
-    /// (a checked task over an unchecked subtask) stays open and is told in
-    /// `report`, and the rest closes (#278): the items are all written by
-    /// now, so stopping at one would leave the checked ones before it open.
+    /// first: a parent closes after what is under it. Then, while a round
+    /// closes something, again what waited in it: a checked item may wait
+    /// on one the file checks after it (B blocks A, a link made since an
+    /// earlier import, and the file checks B, then A), which closes later
+    /// in the round (review of 508816d). One that still waits (a checked
+    /// task over an unchecked subtask) stays open and is told in `report`,
+    /// with what it waits on once the rest closed, and the rest closes
+    /// (#278): the items are all written by now, so stopping at one would
+    /// leave the checked ones before it open.
     fn close_all_checked(
         &mut self,
         source: &str,
         to_close: Vec<i64>,
         report: &mut ImportReport,
     ) -> Result<()> {
-        let from = report.left_open.len();
-        for id in to_close.into_iter().rev() {
-            let item = self.get_item(id)?;
-            if item.status.is_closed() {
-                continue;
+        let mut round: Vec<i64> = to_close.into_iter().rev().collect();
+        loop {
+            let mut waiting: Vec<LeftOpen> = Vec::new();
+            let mut closed = false;
+            for id in round {
+                let item = self.get_item(id)?;
+                if item.status.is_closed() {
+                    continue;
+                }
+                match self.close_checked(id, source)? {
+                    None => {
+                        report.closed += 1;
+                        closed = true;
+                    }
+                    Some(waits_on) => waiting.push(LeftOpen {
+                        id,
+                        title: item.title,
+                        waits_on,
+                    }),
+                }
             }
-            match self.close_checked(id, source)? {
-                None => report.closed += 1,
-                Some(waits_on) => report.left_open.push(LeftOpen {
-                    id,
-                    title: item.title,
-                    waits_on,
-                }),
+            if !closed || waiting.is_empty() {
+                // In the file's order.
+                report.left_open.extend(waiting.into_iter().rev());
+                return Ok(());
             }
+            round = waiting.into_iter().map(|l| l.id).collect();
         }
-        // In the file's order.
-        report.left_open[from..].reverse();
-        Ok(())
     }
 
     /// What an import of `source` that stops at a decision (`e`: its check
@@ -1452,6 +1501,144 @@ mod tests {
         assert_eq!(s.get_item(5).unwrap().title, "Items live in SQLite");
     }
 
+    /// Review of 508816d: a heading that denies "done" is not a done
+    /// heading, and an empty box is open whatever the heading above it says.
+    #[test]
+    fn a_heading_that_denies_done_and_an_empty_box_close_nothing() {
+        for h in [
+            "Done",
+            "DONE ✅",
+            "Feito",
+            "Concluídas",
+            "Already-done",
+            "Finished work",
+            "Completed",
+            "Prontos",
+        ] {
+            assert!(is_done_heading(h), "{h}");
+        }
+        for h in [
+            "Not done",
+            "Not yet done",
+            "Não concluído",
+            "Não está pronto",
+            "nao feito",
+            "To be done",
+            "A ser feito",
+            "Being done",
+            "Undone",
+            "Unfinished",
+            "Abandoned",
+            "Conclusão",
+            "A concluir",
+            "Next",
+        ] {
+            assert!(!is_done_heading(h), "{h}");
+        }
+
+        let done = |class: FileClass, md: &str| -> Vec<(String, bool)> {
+            parse(class, "file", md)
+                .into_iter()
+                .filter_map(|e| match e {
+                    Entry::Item {
+                        kind: Kind::Task,
+                        title,
+                        done,
+                        ..
+                    } => Some((title, done)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let todo = "## Not done\n\n- Alpha\n- [x] Beta\n\n## Done\n\n- Gamma\n- [ ] Delta\n";
+        assert_eq!(
+            done(FileClass::List(Kind::Task), todo),
+            [
+                ("Alpha".into(), false),
+                ("Beta".into(), true),
+                ("Gamma".into(), true),
+                ("Delta".into(), false),
+            ]
+        );
+        // In a file of sections a heading is a title, and its boxes say
+        // themselves whether they are done.
+        let decisions = "## Not done\n\n- [ ] Write it\n\nText.\n\n\
+                         ## Deploys are done by CI\n\n- [ ] Move the secrets\n\nText.\n";
+        assert_eq!(
+            done(FileClass::Sections(Kind::Decision), decisions),
+            [
+                ("Write it".into(), false),
+                ("Move the secrets".into(), false)
+            ]
+        );
+    }
+
+    /// Review of 508816d: an import that stops at the decision `## Not
+    /// done` leaves open the empty box under it, which the file does not
+    /// check.
+    #[test]
+    fn an_import_stopped_under_a_not_done_heading_closes_no_empty_box() {
+        let mut s = Store::open_in_memory(crate::Actor::default()).unwrap();
+        s.set_objective("A local memory for any harness.").unwrap();
+        let md = "## Not done\n\n- [ ] Write the docs\n\nThe docs wait for the parser.\n";
+        let entries = parse(FileClass::Sections(Kind::Decision), "decisions", md);
+        let mut failing = |_: &str, _: &str, _: Option<&str>| {
+            Err::<Option<AskOwner<'static>>, String>("down".to_owned())
+        };
+        let err = s
+            .import_entries_checked("decisions.md", &entries, Some(&mut failing))
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("Before it"), "{err}");
+        let task = s.get_item(1).unwrap();
+        assert_eq!(
+            (task.title.as_str(), task.status),
+            ("Write the docs", Status::Open)
+        );
+    }
+
+    /// Review of 508816d: an item that waits on another the file checks
+    /// after it closes once that one does, in the same import, stopped at a
+    /// decision or not.
+    #[test]
+    fn a_checked_item_waiting_on_one_checked_after_it_closes_too() {
+        use crate::model::LinkKind;
+        let mut s = Store::open_in_memory(crate::Actor::default()).unwrap();
+        s.set_objective("A local memory for any harness.").unwrap();
+        let md = "- [ ] Write the parser\n- [ ] Write the docs\n\n\
+                  ## Items live in SQLite\n\nOne file, no server.\n";
+        let mut failing = |_: &str, _: &str, _: Option<&str>| {
+            Err::<Option<AskOwner<'static>>, String>("down".to_owned())
+        };
+        let mut import = |s: &mut Store, md: &str| {
+            let entries = parse(FileClass::Sections(Kind::Decision), "decisions", md);
+            s.import_entries_checked("decisions.md", &entries, Some(&mut failing))
+                .unwrap_err()
+                .to_string()
+        };
+        import(&mut s, md);
+        // Linked since: the docs wait on the parser, checked before them.
+        s.link(1, LinkKind::Blocks, 2).unwrap();
+        let err = import(&mut s, &md.replace("[ ]", "[x]"));
+        assert!(
+            err.ends_with("Before it: 2 item(s) closed as checked"),
+            "{err}"
+        );
+        let status = |s: &Store, id: i64| s.get_item(id).unwrap().status;
+        assert_eq!((status(&s, 1), status(&s, 2)), (Status::Done, Status::Done));
+
+        // The same in an import that goes to its end.
+        let todo = "- [ ] Test it\n- [ ] Ship it\n";
+        let tasks = |md: &str| parse(FileClass::List(Kind::Task), "TODO", md);
+        s.import_entries("TODO.md", &tasks(todo)).unwrap();
+        s.link(3, LinkKind::Blocks, 4).unwrap();
+        let r = s
+            .import_entries("TODO.md", &tasks(&todo.replace("[ ]", "[x]")))
+            .unwrap();
+        assert_eq!(r.closed, 2, "{r:?}");
+        assert!(r.left_open.is_empty(), "{r:?}");
+    }
+
     /// An ADR per file, as adr-tools writes them.
     const ADR_1: &str = "# 1. Use SQLite\n\nDate: 2026-12-01\n\n## Status\n\nAccepted\n\n\
         ## Context\n\nOne file, no server.\n\n## Decision\n\nSQLite with WAL.\n";
@@ -1803,12 +1990,13 @@ mod tests {
         );
 
         // Under a list item, counted from its text: two columns past it, a
-        // heading; four, indented code, the task's body.
-        let md = "- [ ] a\n    ## Feito\n- [ ] b\n";
+        // heading (the plain bullet under it is done); four, indented code,
+        // the task's body.
+        let md = "- [ ] a\n    ## Feito\n- b\n";
         let e = parse(FileClass::List(Kind::Task), "TODO", md);
         let got: Vec<_> = e.iter().map(item).collect();
         assert_eq!(got, [("a", None, false, None), ("b", None, true, None)]);
-        let md = "- [ ] a\n\n      ## Feito\n- [ ] b\n";
+        let md = "- [ ] a\n\n      ## Feito\n- b\n";
         let e = parse(FileClass::List(Kind::Task), "TODO", md);
         let got: Vec<_> = e.iter().map(item).collect();
         assert_eq!(
