@@ -219,6 +219,7 @@ impl Store {
             .commits
             .map(|c| secrets::mask(c.trim()).into_owned())
             .filter(|c| !c.is_empty());
+        self.check_atomic()?;
         self.connection().execute(
             "INSERT INTO calls(session_id, agent, via, name, args, error, tokens, commits,
                                seen_event, seen_injection, at)

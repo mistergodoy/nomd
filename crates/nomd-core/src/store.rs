@@ -325,7 +325,8 @@ struct Atomic {
     /// own `COMMIT`, and once it ends: every other commit while it runs is
     /// a write that SQLite would commit apart from the transaction, which
     /// it undid by itself (a write made by `self.conn` directly, in
-    /// autocommit, such as the record of a tool call).
+    /// autocommit, that did not ask [`Store::check_atomic`] first). Set
+    /// before the `BEGIN` (review of 94dcce8).
     refusing: Arc<AtomicBool>,
     /// A rollback of it, or of a savepoint of it, failed even when tried
     /// again (review of cdc5fd9: SQLite could not even prepare the
@@ -340,6 +341,12 @@ struct Atomic {
     /// is refused while it cannot), or until the store is dropped (closing
     /// the connection undoes it).
     stranded: bool,
+    /// Savepoints begun in it so far, one per `atomically` inside it: each
+    /// is named by its number (review of 94dcce8). With one name for all, a
+    /// savepoint left open inside another, its rollback failed, was the one
+    /// the other's `ROLLBACK TO` undid, and the other's stayed in the
+    /// transaction with what it wrote.
+    savepoints: u64,
 }
 
 /// Times [`Store::try_undo`] runs a `ROLLBACK` that fails with the
@@ -503,35 +510,30 @@ impl Store {
     /// outermost ends, stranded, still open: the base the store says it has is
     /// the one the connection reads in it, and the next write of the store
     /// undoes it before it begins, or is refused. A write that goes around
-    /// the Store's (the record of a tool call) runs in it and is undone
-    /// with it. And nothing `f` returns is dropped before the transaction
-    /// and the store are put back: a value whose `Drop` panics would skip
-    /// that.
+    /// the Store's (the record of a tool call, what the hooks note of a
+    /// session) asks first too (`Store::check_atomic`, review of
+    /// 94dcce8): refused while the transaction is doomed and, stranded,
+    /// it undoes it before it writes, or is refused; it never writes, and
+    /// says it wrote, in what is undone after it. The commit hook is set
+    /// before the `BEGIN`: a transaction stranded before `f`, at its first
+    /// read, is under it too. Each savepoint has a name of its own: one
+    /// left open inside another, its rollback failed, is undone with the
+    /// other, not in its place. And nothing `f` returns is dropped before
+    /// the transaction and the store are put back: a value whose `Drop`
+    /// panics would skip that.
     pub fn atomically<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         self.check_interrupt()?;
         // Inside one SQLite undid, a savepoint would begin a transaction;
         // one stranded is undone first.
         self.check_atomic()?;
-        let nested = self.atomic.is_some();
-        self.conn.execute_batch(if nested {
-            "SAVEPOINT atomically"
-        } else {
-            "BEGIN IMMEDIATE"
-        })?;
-        if !nested {
-            // From here on whatever undoes it finds it.
-            self.atomic = Some(Atomic {
-                began_with: self.base_branch.clone(),
-                refusing: Arc::new(AtomicBool::new(true)),
-                doomed: false,
-                stranded: false,
-            });
-        }
+        // From here on whatever undoes it finds it.
+        let savepoint = self.begin_transaction()?;
+        let (sp, nested) = (savepoint.as_deref(), savepoint.is_some());
         let base = match self.begin_atomically(nested) {
             Ok(base) => base,
             Err(e) => {
                 let kept = self.base_branch.clone();
-                self.undo_atomically(nested, kept);
+                self.undo_atomically(sp, kept);
                 if !nested {
                     self.leave_atomically();
                 }
@@ -541,7 +543,7 @@ impl Store {
         let out = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self))) {
             Ok(out) => out,
             Err(panic) => {
-                self.undo_atomically(nested, base);
+                self.undo_atomically(sp, base);
                 if !nested {
                     self.leave_atomically();
                 }
@@ -549,12 +551,12 @@ impl Store {
             }
         };
         let ended = match &out {
-            Ok(_) => self.end_atomically(nested),
+            Ok(_) => self.end_atomically(sp),
             Err(_) => Ok(()),
         };
         if out.is_err() || ended.is_err() {
             // A commit that failed may leave the transaction open.
-            self.undo_atomically(nested, base);
+            self.undo_atomically(sp, base);
         }
         if !nested {
             self.leave_atomically();
@@ -563,29 +565,61 @@ impl Store {
         ended.and(out)
     }
 
+    /// Begins what [`Store::atomically`] holds. Inside another, a
+    /// savepoint of its transaction, with a name no other savepoint of it
+    /// has ([`Atomic::savepoints`]), which it returns. Outermost, the
+    /// transaction (`None`), its commit hook set before the `BEGIN`
+    /// (review of 94dcce8): from then on no commit goes by that the hook
+    /// does not let through, also when the transaction is stranded before
+    /// it read anything (the base, at its first read, and the `ROLLBACK`
+    /// both failing). A hook not set leaves no transaction begun; a
+    /// `BEGIN` that fails takes the hook off.
+    fn begin_transaction(&mut self) -> Result<Option<String>> {
+        if let Some(outermost) = &mut self.atomic {
+            outermost.savepoints += 1;
+            let name = format!("atomically{}", outermost.savepoints);
+            self.conn.execute_batch(&format!("SAVEPOINT {name}"))?;
+            return Ok(Some(name));
+        }
+        let refusing = Arc::new(AtomicBool::new(true));
+        let refuses = Arc::clone(&refusing);
+        self.conn
+            .commit_hook(Some(move || refuses.load(Ordering::SeqCst)))?;
+        if let Err(e) = self.conn.execute_batch("BEGIN IMMEDIATE") {
+            refusing.store(false, Ordering::SeqCst);
+            let _ = self.conn.commit_hook(None::<fn() -> bool>);
+            return Err(e.into());
+        }
+        self.atomic = Some(Atomic {
+            began_with: self.base_branch.clone(),
+            refusing,
+            doomed: false,
+            stranded: false,
+            savepoints: 0,
+        });
+        Ok(None)
+    }
+
     /// What [`Store::atomically`] does once its transaction (or its
     /// savepoint, when `nested`) began: reads the base as the database has
-    /// it now, which undoing it puts back, and the outermost sets its
-    /// commit hook.
+    /// it now, which undoing it puts back.
     fn begin_atomically(&mut self, nested: bool) -> Result<Option<String>> {
         let base = base_branch_of(&self.conn)?;
         self.base_branch = base.clone();
         if !nested && let Some(outermost) = &mut self.atomic {
             outermost.began_with = base.clone();
-            let refuses = Arc::clone(&outermost.refusing);
-            self.conn
-                .commit_hook(Some(move || refuses.load(Ordering::SeqCst)))?;
         }
         Ok(base)
     }
 
     /// Commits what [`Store::atomically`] began (releases its savepoint,
-    /// when `nested`), unless SQLite undid it already. The outermost's
-    /// `COMMIT` is the one commit its commit hook lets through.
-    fn end_atomically(&mut self, nested: bool) -> Result<()> {
+    /// `savepoint`, inside another), unless SQLite undid it already. The
+    /// outermost's `COMMIT` is the one commit its commit hook lets
+    /// through.
+    fn end_atomically(&mut self, savepoint: Option<&str>) -> Result<()> {
         self.check_atomic()?;
-        if nested {
-            self.conn.execute_batch("RELEASE atomically")?;
+        if let Some(name) = savepoint {
+            self.conn.execute_batch(&format!("RELEASE {name}"))?;
             return Ok(());
         }
         let refusing = self.atomic.as_ref().map(|a| Arc::clone(&a.refusing));
@@ -621,24 +655,25 @@ impl Store {
     }
 
     /// Undoes what [`Store::atomically`] began (its transaction, or its
-    /// savepoint when `nested`) and puts back the base branch the database
-    /// has once it is undone: `base`, the one it found when it began; or,
-    /// when the whole transaction is undone (by SQLite itself, or by one
-    /// inside another that could not undo only its savepoint), the one the
-    /// outermost began with, since under one inside another `base` may be
-    /// one the outer set and the rollback took away (review of 52bda82).
-    /// Not undone (review of cdc5fd9), the transaction is doomed and the
-    /// base is the one the connection reads in it.
-    fn undo_atomically(&mut self, nested: bool, base: Option<String>) {
+    /// savepoint, `savepoint`, inside another) and puts back the base
+    /// branch the database has once it is undone: `base`, the one it found
+    /// when it began; or, when the whole transaction is undone (by SQLite
+    /// itself, or by one inside another that could not undo only its
+    /// savepoint), the one the outermost began with, since under one
+    /// inside another `base` may be one the outer set and the rollback took
+    /// away (review of 52bda82). Not undone (review of cdc5fd9), the
+    /// transaction is doomed and the base is the one the connection reads
+    /// in it. Its savepoint undone takes with it any begun after it that
+    /// was left open, its rollback failed (review of 94dcce8).
+    fn undo_atomically(&mut self, savepoint: Option<&str>, base: Option<String>) {
         let undone = self.conn.is_autocommit()
             || self
-                .try_undo(if nested {
-                    "ROLLBACK TO atomically; RELEASE atomically"
-                } else {
-                    "ROLLBACK"
+                .try_undo(&match savepoint {
+                    Some(name) => format!("ROLLBACK TO {name}; RELEASE {name}"),
+                    None => "ROLLBACK".to_owned(),
                 })
                 .is_ok()
-            || (nested && self.try_undo("ROLLBACK").is_ok());
+            || (savepoint.is_some() && self.try_undo("ROLLBACK").is_ok());
         if self.conn.is_autocommit() {
             // Some errors end the whole transaction themselves.
             self.base_branch = match &self.atomic {
@@ -691,7 +726,14 @@ impl Store {
     /// one doomed (review of cdc5fd9), whose transaction is still open with
     /// what must not stay. One stranded, with no `atomically` running, is
     /// undone first ([`Store::undo_stranded`]).
-    fn check_atomic(&mut self) -> Result<()> {
+    ///
+    /// Every write that goes around the Store's write path, made with the
+    /// connection directly (the record of a tool call, what the hooks note
+    /// of a session, the reads counted, the parts of an archived file
+    /// read), asks here before it writes (review of 94dcce8): otherwise it
+    /// would write in the transaction doomed or stranded, say it wrote, and
+    /// be undone with it.
+    pub(crate) fn check_atomic(&mut self) -> Result<()> {
         match &self.atomic {
             None => Ok(()),
             Some(outermost) if outermost.stranded => self.undo_stranded(),
@@ -842,6 +884,7 @@ impl Store {
         let Some(session) = self.actor.session_id else {
             return Ok(());
         };
+        self.check_atomic()?;
         self.conn.execute(
             "INSERT OR REPLACE INTO tool_calls(tool_use_id, session_id, agent_id, agent_type, dir)
              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -5393,6 +5436,7 @@ impl Store {
     /// relevant may be injected again. Telemetry, not an audited write.
     pub fn reset_context(&mut self) -> Result<()> {
         if let Some(id) = self.actor.session_id {
+            self.check_atomic()?;
             self.conn.execute(RESET_CONTEXT, [id])?;
         }
         Ok(())
@@ -5782,6 +5826,7 @@ impl Store {
     ) -> Result<()> {
         if let Some(sid) = self.actor.session_id {
             self.check_interrupt()?;
+            self.check_atomic()?;
             let text = secrets::mask(text.trim_end());
             self.conn.execute(
                 "INSERT INTO injections(session_id, origin, target_type, target_id, epoch, via, text,
@@ -5824,6 +5869,7 @@ impl Store {
     pub fn record_handoffs_read(&mut self, read: &[Session], via: &str, mark: i64) -> Result<()> {
         if let Some(sid) = self.actor.session_id {
             self.check_interrupt()?;
+            self.check_atomic()?;
             for s in read.iter().filter(|s| s.id != sid) {
                 // What `todo` and `nomd handoff` printed, without the age.
                 let text = crate::render::handoff(s);
@@ -6340,6 +6386,185 @@ mod tests {
         assert_eq!((i.title.as_str(), i.priority), ("Parser", 3));
         let main = Some("main".to_owned());
         assert_eq!(bases(&s), (main.clone(), main));
+        takes_the_write_lock(&other).unwrap();
+    }
+
+    fn undone(e: &Error) -> bool {
+        matches!(e, Error::Sqlite(e)
+            if e.sqlite_error().map(|f| f.extended_code)
+                == Some(rusqlite::ffi::SQLITE_ABORT_ROLLBACK))
+    }
+
+    fn not_authorized(e: &Error) -> bool {
+        matches!(e, Error::Sqlite(e)
+            if e.sqlite_error_code() == Some(rusqlite::ErrorCode::AuthorizationForStatementDenied))
+    }
+
+    /// A write that goes around the Store's, made with the connection
+    /// directly (the record of a tool call, what the hooks note of a
+    /// session), asks first too (review of 94dcce8): refused while the
+    /// transaction of `atomically` is doomed; stranded, refused while its
+    /// `ROLLBACK` cannot run and, once it can, it undoes the transaction
+    /// before it writes. Before, it wrote in the transaction, said it
+    /// wrote, and was undone with it.
+    #[test]
+    fn a_write_around_the_store_asks_first() {
+        let (_dir, mut s, id, other) = store_and_other();
+        let session = s.start_session(Some("conversation")).unwrap();
+        s.set_session(Some(session));
+        let refusals = Arc::new(AtomicUsize::new(usize::MAX));
+        refuse_rollbacks(&mut s, true, true, &refusals);
+        let calls = |c: &Connection| -> Vec<String> {
+            c.prepare("SELECT tool_use_id FROM tool_calls ORDER BY tool_use_id")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+
+        let r = s.atomically(|s| {
+            let inner = s.atomically(|s| {
+                s.update_item(id, retitle("Parser, fast"))?;
+                s.link(id, LinkKind::Related, id)
+            });
+            assert!(matches!(inner, Err(Error::Invalid(_))), "{inner:?}");
+            assert!(!s.connection().is_autocommit(), "doomed");
+            let call = s.record_call("toolu_1", None, None, None).unwrap_err();
+            assert!(undone(&call), "{call}");
+            let turn = s.set_turn_open(true).unwrap_err();
+            assert!(undone(&turn), "{turn}");
+            Ok(())
+        });
+        let outer = r.unwrap_err();
+        assert!(undone(&outer), "{outer}");
+        assert!(!s.connection().is_autocommit(), "stranded");
+
+        let call = s.record_call("toolu_2", None, None, None).unwrap_err();
+        assert!(not_authorized(&call), "{call}");
+        let turn = s.set_turn_open(true).unwrap_err();
+        assert!(not_authorized(&turn), "{turn}");
+        assert!(calls(s.connection()).is_empty());
+        assert!(!s.connection().is_autocommit());
+
+        refusals.store(0, Ordering::SeqCst);
+        s.record_call("toolu_3", None, None, None).unwrap();
+        s.set_turn_open(true).unwrap();
+        assert!(s.connection().is_autocommit());
+        takes_the_write_lock(&other).unwrap();
+        assert_eq!(calls(&other), ["toolu_3"]);
+        let open: bool = other
+            .query_row(
+                "SELECT turn_open FROM sessions WHERE id = ?1",
+                [session],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(open);
+        assert_eq!(s.get_item(id).unwrap().title, "Parser");
+    }
+
+    /// The transaction of `atomically` stranded before `f` runs (review of
+    /// 94dcce8: its first read, the base, and its `ROLLBACK` both failed)
+    /// is under the commit hook all the same, set before its `BEGIN`: a
+    /// commit that goes around the Store is refused, and SQLite undoes the
+    /// transaction instead. Before, the hook was set after that read, and
+    /// such a commit went by. The next write of the store then goes on as
+    /// before.
+    #[test]
+    fn a_transaction_stranded_before_f_refuses_commits() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
+        let (_dir, mut s, id, other) = store_and_other();
+        let refusing = Arc::new(AtomicBool::new(true));
+        let refuses = Arc::clone(&refusing);
+        s.connection_mut()
+            .authorizer(Some(move |ctx: AuthContext<'_>| {
+                let refused = matches!(
+                    ctx.action,
+                    AuthAction::Read {
+                        table_name: "meta",
+                        ..
+                    } | AuthAction::Transaction {
+                        operation: TransactionOperation::Rollback,
+                    }
+                );
+                if refused && refuses.load(Ordering::SeqCst) {
+                    Authorization::Deny
+                } else {
+                    Authorization::Allow
+                }
+            }))
+            .unwrap();
+
+        let r = s.atomically(|_| -> Result<()> { unreachable!("the base was not read") });
+        let refused = r.unwrap_err();
+        assert!(not_authorized(&refused), "{refused}");
+        assert!(!s.connection().is_autocommit(), "stranded");
+
+        let commit = s.connection().execute_batch("COMMIT").unwrap_err();
+        assert_eq!(
+            commit.sqlite_error().map(|f| f.extended_code),
+            Some(rusqlite::ffi::SQLITE_CONSTRAINT_COMMITHOOK),
+            "{commit}"
+        );
+        assert!(s.connection().is_autocommit(), "undone instead");
+
+        refusing.store(false, Ordering::SeqCst);
+        s.update_item(id, reprioritize(1)).unwrap();
+        let committed: u8 = other
+            .query_row("SELECT priority FROM items WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(committed, 1);
+        let main = Some("main".to_owned());
+        assert_eq!(bases(&s), (main.clone(), main));
+        takes_the_write_lock(&other).unwrap();
+    }
+
+    /// Three `atomically`, one inside the other (review of 94dcce8): the
+    /// innermost undoes neither its savepoint nor the whole transaction,
+    /// and leaves its savepoint open; the middle one, once it can, undoes
+    /// its own savepoint, and that one with it. Before, all had one name,
+    /// and the middle one's `ROLLBACK TO` undid the innermost's instead:
+    /// what the middle one wrote (the base trunk) stayed in the
+    /// transaction, and the store said the base was main.
+    #[test]
+    fn a_savepoint_left_open_is_undone_with_the_one_around_it() {
+        let (_dir, mut s, id, other) = store_and_other();
+        let refusals = Arc::new(AtomicUsize::new(0));
+        refuse_rollbacks(&mut s, true, true, &refusals);
+        let main = Some("main".to_owned());
+
+        let r = s.atomically(|s| {
+            let middle = s.atomically(|s| {
+                s.set_base_branch("trunk")?;
+                s.update_item(id, retitle("Parser, fast"))?;
+                refusals.store(usize::MAX, Ordering::SeqCst);
+                let inner = s.atomically(|s| {
+                    s.update_item(id, reprioritize(1))?;
+                    s.link(id, LinkKind::Related, id)
+                });
+                assert!(matches!(inner, Err(Error::Invalid(_))), "{inner:?}");
+                assert!(!s.connection().is_autocommit(), "left open");
+                refusals.store(0, Ordering::SeqCst);
+                inner
+            });
+            assert!(matches!(middle, Err(Error::Invalid(_))), "{middle:?}");
+            assert!(!s.connection().is_autocommit());
+            assert_eq!(bases(s), (main.clone(), main.clone()));
+            let i = s.get_item(id).unwrap();
+            assert_eq!((i.title.as_str(), i.priority), ("Parser", 2));
+            let after = s.update_item(id, retitle("Parser, after")).unwrap_err();
+            assert!(undone(&after), "{after}");
+            Ok(())
+        });
+        let outer = r.unwrap_err();
+        assert!(undone(&outer), "{outer}");
+        assert!(s.connection().is_autocommit());
+        assert_eq!(bases(&s), (main.clone(), main));
+        let i = s.get_item(id).unwrap();
+        assert_eq!((i.title.as_str(), i.priority), ("Parser", 2));
         takes_the_write_lock(&other).unwrap();
     }
 }

@@ -2477,6 +2477,7 @@ impl Store {
             // Archived by an older version, left to convert (#354): with no
             // part counted, `md_done` closes it.
             if f.parts != 0 || !f.parts_read.is_empty() {
+                self.check_atomic()?;
                 self.connection().execute(
                     "UPDATE md_files SET parts = 0, parts_read = '' WHERE id = ?1",
                     [id],
@@ -2508,6 +2509,7 @@ impl Store {
                 .map(i64::to_string)
                 .collect::<Vec<_>>()
                 .join(",");
+            self.check_atomic()?;
             self.connection().execute(
                 "UPDATE md_files SET parts = ?1, parts_read = ?2 WHERE id = ?3",
                 params![total, list, id],
@@ -2653,6 +2655,7 @@ impl Store {
             return Err(Error::invalid("say in a line what the file does"));
         }
         crate::secrets::refuse("the summary", &summary)?;
+        self.check_atomic()?;
         self.connection().execute(
             "UPDATE md_files SET category = ?1, summary = ?2 WHERE id = ?3",
             params![category, summary, id],
@@ -2682,6 +2685,7 @@ impl Store {
             return Err(Error::invalid("say in a line what the file became"));
         }
         crate::secrets::refuse("the note", note)?;
+        self.check_atomic()?;
         self.connection().execute(
             "UPDATE md_files SET status = 'converted', note = ?1, session_id = ?2,
                     done_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')

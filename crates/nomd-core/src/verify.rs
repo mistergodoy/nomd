@@ -406,6 +406,9 @@ impl Store {
         opts: VerifyOptions,
         current: Option<i64>,
     ) -> Result<Vec<Finding>> {
+        // Its integrity checks of the search index and `PRAGMA optimize`
+        // go around the Store's writes.
+        self.check_atomic()?;
         let mut out = Vec::new();
         // `repair`: `None` when `fix` has no repair for the finding;
         // `Some(fixed)` when it has, `fixed` saying whether this run made it.

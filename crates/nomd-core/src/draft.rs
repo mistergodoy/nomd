@@ -707,6 +707,7 @@ impl Store {
         let head = a.head.map(str::trim).filter(|h| !h.is_empty());
         let transcript = a.transcript.map(str::trim).filter(|t| !t.is_empty());
         let worktree = self.actor().worktree.clone();
+        self.check_atomic()?;
         self.connection().execute(
             &format!(
                 "UPDATE sessions SET activity_at = {NOW},
@@ -735,6 +736,7 @@ impl Store {
         let Some(id) = self.actor().session_id else {
             return Ok(());
         };
+        self.check_atomic()?;
         for old in amended {
             self.connection().execute(
                 "UPDATE sessions SET handoff_commit = ?1 WHERE id = ?2 AND handoff_commit = ?3",
@@ -776,6 +778,7 @@ impl Store {
         let Some((false, Some(start_files), last_files, named)) = row else {
             return Ok(());
         };
+        self.check_atomic()?;
         if let Some(head) = a.head.map(str::trim).filter(|h| !h.is_empty()) {
             self.connection().execute(
                 "UPDATE sessions
@@ -833,6 +836,7 @@ impl Store {
         let Some(id) = self.actor().session_id else {
             return Ok(());
         };
+        self.check_atomic()?;
         self.connection().execute(
             "UPDATE sessions SET turn_open = ?1 WHERE id = ?2",
             params![open, id],
@@ -875,6 +879,7 @@ impl Store {
     /// Takes session `id`'s summary job: `None` if another process took it,
     /// or it has none. Once per session (until a new draft handoff).
     pub fn take_summary_job(&mut self, id: i64) -> Result<Option<SummaryJob>> {
+        self.check_atomic()?;
         let n = self.connection().execute(
             &format!(
                 "UPDATE sessions SET summarized_at = {NOW}
