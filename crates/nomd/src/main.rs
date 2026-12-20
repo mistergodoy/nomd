@@ -1554,6 +1554,23 @@ fn run(cli: Cli, name: &str) -> Result<()> {
         // gives goes by the conversation's current context window, even
         // when no hook of the session took them.
         hook::take_compactions(&path, &mut store, Some(&ext))?;
+        // Its conversation (#525): a subagent's shell has the session's id,
+        // not the subagent's. The hook before the shell command recorded
+        // whose command runs this nomd; without that record (no hook on
+        // shell commands, nomd started by a script), the main
+        // conversation's, as before. A failure to read it, or to take it
+        // (Codex's sandbox, where the database is read-only, #663), leaves
+        // the command to the main conversation, not without its work.
+        let args: Vec<String> = std::env::args_os()
+            .skip(1)
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        match store.take_shell_call(&args) {
+            Ok(Some(agent)) => store.set_agent(agent),
+            Ok(None) => {}
+            Err(e) if codex::sandboxed(&e) => {}
+            Err(e) => eprintln!("nomd: finding the conversation that runs this command: {e}"),
+        }
     }
 
     if let Command::Mcp { harness } = cli.command {

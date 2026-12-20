@@ -880,7 +880,8 @@ impl Store {
     }
 
     /// A subagent of the actor's session finished: its claims go (#150),
-    /// and the record of its tool calls (#336).
+    /// and the record of its tool calls (#336) and of its shell commands
+    /// that run nomd, whose nomd never ran (#525).
     pub fn end_agent(&mut self, agent_id: &str) -> Result<()> {
         let Some(id) = self.actor.session_id else {
             return Ok(());
@@ -889,6 +890,10 @@ impl Store {
         self.write(|w| {
             w.conn.execute(
                 "DELETE FROM tool_calls WHERE session_id = ?1 AND agent_id = ?2",
+                params![id, agent_id],
+            )?;
+            w.conn.execute(
+                "DELETE FROM shell_calls WHERE session_id = ?1 AND agent_id = ?2",
                 params![id, agent_id],
             )?;
             w.release_claims(&holder)
@@ -5051,9 +5056,12 @@ impl Writer<'_> {
         )?;
         // Before the claims go: the draft names what it still held.
         self.handoff_from_draft(id)?;
-        // Its tool calls were read when they were made (#336).
+        // Its tool calls were read when they were made (#336); what is left
+        // of its shell commands that run nomd never ran (#525).
         self.conn
             .execute("DELETE FROM tool_calls WHERE session_id = ?1", [id])?;
+        self.conn
+            .execute("DELETE FROM shell_calls WHERE session_id = ?1", [id])?;
         self.release_claims(&session_holder(id))?;
         Ok(true)
     }

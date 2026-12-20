@@ -26,6 +26,7 @@ pub mod rounds;
 pub mod search;
 pub mod secrets;
 pub mod session_log;
+pub mod shell_calls;
 mod store;
 pub mod topics;
 pub mod verify;

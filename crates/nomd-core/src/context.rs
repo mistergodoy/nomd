@@ -1478,7 +1478,7 @@ pub(crate) fn command_pattern_problem(pattern: &str) -> Option<String> {
 /// one with `<<EOF`, to the one that is `EOF`) or a PowerShell here-string.
 /// A quote that never closes takes the rest. What a quoted string runs
 /// (`"$(git tag v1)"`) is left out with the text.
-fn shell_commands(line: &str, shell: Shell) -> Vec<&str> {
+pub(crate) fn shell_commands(line: &str, shell: Shell) -> Vec<&str> {
     let b = line.as_bytes();
     let (bash, esc) = match shell {
         Shell::Bash => (true, b'\\'),
@@ -1665,7 +1665,7 @@ const COMMAND_KEYWORDS: [&str; 9] = [
 
 /// `text` without the shell keyword in front (any case: PowerShell's
 /// `Else`), or `None` when it does not start with one.
-fn without_keyword(text: &str) -> Option<&str> {
+pub(crate) fn without_keyword(text: &str) -> Option<&str> {
     let (word, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
     COMMAND_KEYWORDS
         .iter()
@@ -1675,7 +1675,7 @@ fn without_keyword(text: &str) -> Option<&str> {
 
 /// `text` without the `NAME=value` in front (a quoted value whole), or
 /// `None` when it does not start with one followed by more.
-fn without_assignment(text: &str) -> Option<&str> {
+pub(crate) fn without_assignment(text: &str) -> Option<&str> {
     let (name, value) = text.split_once('=')?;
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return None;

@@ -49,8 +49,10 @@
 //! again the same, by the same reviewer, in the same second included; a
 //! promotion compares it to know the candidate was not written since it
 //! was read. The names the round keeps (`added_by`, `verdict_by`, a
-//! batch's holder) are the reviewers' own, given to the command: a
-//! subagent's CLI command is its session's in the events (#525). None of
+//! batch's holder) are the reviewers' own, given to the command: the events
+//! name a subagent's CLI command its conversation only where the hook on
+//! shell commands recorded it (#525, [`crate::shell_calls`]), and otherwise
+//! its session's main one. None of
 //! it is a branch's pending work: a round is not put back by a branch
 //! discard, and its writes neither register a branch nor make a resolved
 //! one active again (`write_with(false)`), so `verify` does not read them

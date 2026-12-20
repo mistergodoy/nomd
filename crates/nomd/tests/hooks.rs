@@ -641,6 +641,86 @@ fn every_nomd_call_is_recorded_until_its_conversation_ends() {
     assert_eq!(calls(), []);
 }
 
+/// #525: the nomd a subagent runs in the shell is that subagent's. The
+/// hook before the command records whose each run of nomd in it is, and
+/// the nomd takes it by its command line: what it gives goes to the
+/// subagent's conversation (the main one still gets the item whole), and
+/// its line in the session's log names the subagent. Without a record (no
+/// hook on shell commands), the main conversation's, as before; a record
+/// whose nomd never ran goes with its subagent.
+#[test]
+fn the_nomd_a_subagent_runs_in_the_shell_is_its_conversation() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    ok(d, &db, &["init"]);
+    ok(d, &db, &["add", "Parser drops BOM"]);
+    let cwd = d.to_str().unwrap();
+    hook(
+        d,
+        &db,
+        "session-start",
+        json!({"session_id": "claude-1", "cwd": cwd, "source": "startup"}),
+    );
+    let before = |agent: Option<&str>, tool: &str, command: &str| {
+        let mut input = json!({"session_id": "claude-1", "cwd": cwd, "tool_name": tool,
+                               "tool_input": {"command": command}, "tool_use_id": "toolu_1"});
+        if let Some(a) = agent {
+            input["agent_id"] = json!(a);
+            input["agent_type"] = json!("general-purpose");
+        }
+        assert_eq!(hook(d, &db, "pre-tool-use", input), Value::Null);
+    };
+    let show = || ok_as(d, &db, &["show", "1"], "claude-1");
+    let rows = || -> i64 {
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .query_row("SELECT count(*) FROM shell_calls", [], |r| r.get(0))
+            .unwrap()
+    };
+
+    before(
+        Some("agent-1"),
+        "Bash",
+        "cd /x && nomd show 1 2>&1 | head -40",
+    );
+    assert_eq!(rows(), 1);
+    let whole = show();
+    assert!(whole.contains("Parser drops BOM"), "{whole}");
+    assert_eq!(rows(), 0, "taken by the nomd it started");
+    // The subagent has it now: only what changed.
+    before(Some("agent-1"), "Bash", "nomd show 1");
+    let again = show();
+    assert!(again.len() < whole.len(), "{again}");
+    // The main conversation never got it (no record: its own command).
+    assert_eq!(show(), whole);
+    // Another subagent, in PowerShell.
+    before(
+        Some("agent-2"),
+        "PowerShell",
+        "& nomd show 1 | Select-Object -First 5",
+    );
+    assert_eq!(show(), whole);
+
+    let c = rusqlite::Connection::open(&db).unwrap();
+    let agents: Vec<Option<String>> = c
+        .prepare("SELECT agent FROM calls WHERE via = 'cli' ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let (one, two) = (Some("agent-1".to_owned()), Some("agent-2".to_owned()));
+    assert_eq!(agents, [one.clone(), one, None, two]);
+
+    // A run of nomd that never ran goes with its subagent.
+    before(Some("agent-3"), "Bash", "false && nomd ls");
+    assert_eq!(rows(), 1);
+    let sub = json!({"session_id": "claude-1", "cwd": cwd, "agent_id": "agent-3"});
+    assert_eq!(hook(d, &db, "subagent-stop", sub), Value::Null);
+    assert_eq!(rows(), 0);
+}
+
 #[test]
 fn session_lifecycle() {
     let dir = tempfile::tempdir().unwrap();

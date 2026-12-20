@@ -60,7 +60,11 @@
 //!   shell on Windows, #264) and Monitor; the command read as the shell
 //!   that runs it writes it ([`Harness::command_shell`]: Codex's Bash is
 //!   PowerShell on Windows). It runs before every shell command, so it
-//!   opens no git and the database only.
+//!   opens no git and the database only. It also records whose
+//!   conversation each run of nomd in the command is (`shell_calls`, with
+//!   the subagent's `agent_id` when one makes the call): the nomd it starts
+//!   has the session in its environment, not the subagent, and takes it
+//!   from that record (#525, `nomd_core::shell_calls`).
 //! - `pre-tool-use` (PreToolUse) on nomd's MCP tools: records which
 //!   conversation makes the call (`tool_calls`, by Claude Code's
 //!   `tool_use_id`, or the field the harness puts it in,
@@ -78,7 +82,8 @@
 //!   subagent ([`SUBAGENT_GUIDE`], #150), recorded in its conversation.
 //! - `subagent-stop` (SubagentStop): releases the claims the subagent
 //!   still holds (`session-N/<agent_id>`, #150) and deletes the record of
-//!   its tool calls, as the end of the session does for the session's.
+//!   its tool calls and of its shell commands that run nomd, as the end of
+//!   the session does for the session's.
 //! - `session-end`: closes the session (time, commit) and releases its
 //!   claims. Without a handoff, its draft becomes one, and a model is
 //!   started in the background to rewrite it from the transcript
@@ -1739,6 +1744,13 @@ pub(crate) fn take_compactions(db: &Path, store: &mut Store, session: Option<&st
 /// actor has no branch: it writes only deliveries), and nothing at all
 /// for a command no rule names. A session the hooks did not open, or a
 /// call without a command (a Monitor on a WebSocket), gets nothing.
+///
+/// It also records the conversation of each run of nomd the command has,
+/// a subagent's or the main one's (#525, `nomd_core::shell_calls`): the
+/// nomd it starts knows the session from its environment, not the
+/// subagent, and takes it from there. That record failing costs the
+/// command only its subagent (the nomd counts as the main conversation's),
+/// not its rules: it is said on stderr and the hook goes on.
 fn command_rules(
     cwd: &Path,
     db: Option<PathBuf>,
@@ -1766,6 +1778,9 @@ fn command_rules(
     // description in Claude Code); Codex's Bash, PowerShell on Windows
     // (#649).
     let shell = harness.command_shell(input.tool_name.as_deref().unwrap_or_default());
+    if let Err(e) = store.record_shell_call(command, shell) {
+        eprintln!("nomd: recording the runs of nomd of the command for its conversation: {e}");
+    }
     let ctx = store.context_command(command, shell, COMMAND_BUDGET, &DEFAULT_COUNTER)?;
     Ok(context_output(Event::PreToolUse, &ctx.text))
 }

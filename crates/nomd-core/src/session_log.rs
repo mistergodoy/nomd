@@ -4,7 +4,9 @@
 //!
 //! - `calls`: each call of the session. A nomd tool over MCP, a command
 //!   its agent ran in the shell (the CLI joins the session by
-//!   `CLAUDE_CODE_SESSION_ID`), and each hook run but the one before every
+//!   `CLAUDE_CODE_SESSION_ID`, and a subagent's conversation by what the
+//!   hook before the command recorded, [`crate::shell_calls`]), and each
+//!   hook run but the one before every
 //!   tool call: the start (with its source), the message (with its start),
 //!   the end of a turn, a compaction, a subagent's start and end, the end
 //!   of the session. A call that reads without writing or giving context

@@ -1,0 +1,556 @@
+//! The shell commands that run nomd (#525): how the nomd a subagent runs
+//! in the shell knows it is that subagent's conversation.
+//!
+//! The nomd an agent runs in the shell joins its session by the session's
+//! id in its environment (`CLAUDE_CODE_SESSION_ID`, #61), which a
+//! subagent's shell inherits. Nothing there says which subagent runs it
+//! (Claude Code 2.1.352 sets no variable for it), so what it read and wrote
+//! went as the main conversation's: what it delivered, which the
+//! deduplication counts per conversation (#146), its events, and its line
+//! in the session's log (#499). The MCP server learns the subagent per
+//! call from the PreToolUse hook, by the call's id (#153); the nomd of a
+//! shell command has no id to look it up by.
+//!
+//! So the hook before each shell command (PreToolUse, installed when a
+//! rule has a command trigger, #202), which Claude Code tells the subagent
+//! that makes the call (`agent_id`), records each command of the line
+//! whose program is nomd ([`Store::record_shell_call`]): a row of
+//! `shell_calls` with its text from the program on and the shell that
+//! reads it, for the main conversation too. The nomd that runs takes the
+//! newest row of its session whose words are its own command line
+//! ([`Store::take_shell_call`]), deletes it, and works in that
+//! conversation.
+//!
+//! The newest, not the oldest: a row whose nomd never ran (a permission
+//! denied, a command before it that failed, the side of `||` that did not
+//! run) stays, and the same words run later by another conversation would
+//! take it instead of their own. Two conversations whose lines with the
+//! same words are both waiting to run nomd may swap them. A row goes with
+//! the end of its subagent or of its session, or [`WINDOW`] after it was
+//! made.
+//!
+//! The words are read as the shell writes them ([`Shell`]), each command
+//! of the line on its own as the command triggers of rules read them
+//! (`context::shell_commands`, #458): quotes and escapes undone,
+//! redirections (`2>&1`, `> out`, `<<EOF`) left out with their target. A
+//! word whose value only the shell knows (`$VAR`, `"$(cat …)"`, a glob,
+//! `~`) matches any. Not found (no hook, nomd started by a script, an
+//! alias or `bash -c`, a word the shell split in two), the command is the
+//! main conversation's, as before.
+
+use std::time::Duration;
+
+use rusqlite::params;
+
+use crate::context::{Shell, shell_commands, without_assignment, without_keyword};
+use crate::{Result, Store};
+
+/// How long a row of `shell_calls` waits for the nomd of its command: an
+/// older one is no longer taken, and the next record deletes it. The hook
+/// runs before Claude Code asks the user to allow the command, and what
+/// the line runs before nomd (a build) can take minutes.
+pub const WINDOW: Duration = Duration::from_secs(600);
+
+/// A word of a command as the shell gives it to the program.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Word {
+    /// Its value.
+    Text(String),
+    /// A value only the shell knows (`$VAR`, `"$(cat …)"`, a glob, `~`):
+    /// it matches any. With what was read of it, the unknown parts as
+    /// written (`~/.cargo/bin/nomd`), which only the program's name is
+    /// taken from.
+    Any(String),
+}
+
+impl Word {
+    /// What was read of it.
+    fn text(&self) -> &str {
+        match self {
+            Word::Text(t) | Word::Any(t) => t,
+        }
+    }
+}
+
+impl Store {
+    /// Records each command of the line `command`, as the shell `shell`
+    /// writes it, whose program is nomd, for the actor's conversation (the
+    /// hook before a shell command, #525): the nomd it runs finds its row
+    /// ([`Store::take_shell_call`]). Rows past [`WINDOW`] go first. How
+    /// many it recorded; none without a session.
+    pub fn record_shell_call(&mut self, command: &str, shell: Shell) -> Result<usize> {
+        let Some(session) = self.actor().session_id else {
+            return Ok(0);
+        };
+        let runs = nomd_runs(command, shell);
+        if runs.is_empty() {
+            return Ok(0);
+        }
+        self.check_atomic()?;
+        let agent = self.actor().agent.clone();
+        let conn = self.connection();
+        conn.execute(
+            &format!("DELETE FROM shell_calls WHERE at < {}", window_start()),
+            [],
+        )?;
+        for run in &runs {
+            conn.execute(
+                "INSERT INTO shell_calls(session_id, agent_id, shell, command)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![session, agent, shell_name(shell), run],
+            )?;
+        }
+        Ok(runs.len())
+    }
+
+    /// The conversation of the actor's session whose shell command runs
+    /// this nomd, with the arguments `args` (its command line after the
+    /// program), as the hook before the command recorded it
+    /// ([`Store::record_shell_call`]): the newest row of the session, made
+    /// within [`WINDOW`], whose words are these. The row is deleted.
+    /// `Some(agent)`: found, `agent` the subagent, `None` for the main
+    /// conversation; `None`: no such row (no hook, or nomd not started by
+    /// a command it could read), or no session.
+    pub fn take_shell_call(&mut self, args: &[String]) -> Result<Option<Option<String>>> {
+        let Some(session) = self.actor().session_id else {
+            return Ok(None);
+        };
+        self.check_atomic()?;
+        let conn = self.connection();
+        let rows = conn
+            .prepare(&format!(
+                "SELECT id, agent_id, shell, command FROM shell_calls
+                  WHERE session_id = ?1 AND at >= {}
+                  ORDER BY id DESC",
+                window_start()
+            ))?
+            .query_map([session], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (id, agent, shell, command) in rows {
+            let Some(shell) = parse_shell(&shell) else {
+                continue;
+            };
+            // Another nomd with the same words may have taken it since:
+            // then the next one.
+            if runs_with(&command, shell, args)
+                && conn.execute("DELETE FROM shell_calls WHERE id = ?1", [id])? == 1
+            {
+                return Ok(Some(agent));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// The oldest time of a row still taken, in SQL.
+fn window_start() -> String {
+    format!(
+        "strftime('%Y-%m-%dT%H:%M:%SZ','now','-{} seconds')",
+        WINDOW.as_secs()
+    )
+}
+
+fn shell_name(shell: Shell) -> &'static str {
+    match shell {
+        Shell::Bash => "bash",
+        Shell::PowerShell => "powershell",
+    }
+}
+
+fn parse_shell(name: &str) -> Option<Shell> {
+    match name {
+        "bash" => Some(Shell::Bash),
+        "powershell" => Some(Shell::PowerShell),
+        _ => None,
+    }
+}
+
+/// The commands of the line `command` whose program is nomd, each from its
+/// program on.
+fn nomd_runs(command: &str, shell: Shell) -> Vec<&str> {
+    shell_commands(command, shell)
+        .into_iter()
+        .map(from_program)
+        .filter(|text| words(text, shell).first().is_some_and(is_nomd))
+        .collect()
+}
+
+/// A command of a line without the shell keywords (`then`, `!`) and the
+/// `NAME=value` in front, trimmed.
+fn from_program(piece: &str) -> &str {
+    let mut text = piece.trim();
+    while let Some(rest) = without_keyword(text).or_else(|| without_assignment(text)) {
+        text = rest;
+    }
+    text
+}
+
+/// Whether a program word runs nomd: `nomd`, `nomd.exe`, a path to one
+/// (`~/.cargo/bin/nomd` too).
+fn is_nomd(word: &Word) -> bool {
+    let program = word.text();
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let stem = name
+        .len()
+        .checked_sub(".exe".len())
+        .filter(|&n| name.is_char_boundary(n) && name[n..].eq_ignore_ascii_case(".exe"))
+        .map_or(name, |n| &name[..n]);
+    stem.eq_ignore_ascii_case("nomd")
+}
+
+/// Whether `command` (a row's, from its program on, as the shell `shell`
+/// writes it) runs nomd with the arguments `args`.
+fn runs_with(command: &str, shell: Shell, args: &[String]) -> bool {
+    let words = words(command, shell);
+    let Some((program, rest)) = words.split_first() else {
+        return false;
+    };
+    is_nomd(program)
+        && rest.len() == args.len()
+        && rest.iter().zip(args).all(|(w, a)| match w {
+            Word::Any(_) => true,
+            Word::Text(t) => t == a,
+        })
+}
+
+/// A word being read.
+#[derive(Default)]
+struct Building {
+    text: String,
+    /// Something was read: `''` is a word, empty.
+    started: bool,
+    /// Part of it was in quotes.
+    quoted: bool,
+    /// Part of it only the shell knows ([`Word::Any`]).
+    any: bool,
+}
+
+impl Building {
+    fn push(&mut self, c: char) {
+        self.text.push(c);
+        self.started = true;
+    }
+
+    /// The word read so far is the file descriptor of a redirection
+    /// (`2>`, PowerShell's `*>`), not an argument.
+    fn is_fd(&self, bash: bool) -> bool {
+        !self.quoted
+            && !self.any
+            && !self.text.is_empty()
+            && (self.text.chars().all(|c| c.is_ascii_digit()) || (!bash && self.text == "*"))
+    }
+
+    /// Ends the word: into `out`, unless it is the target of a redirection
+    /// (`target`, which it takes).
+    fn end(&mut self, out: &mut Vec<Word>, target: &mut bool) {
+        let word = std::mem::take(self);
+        if !word.started || std::mem::take(target) {
+            return;
+        }
+        out.push(if word.any {
+            Word::Any(word.text)
+        } else {
+            Word::Text(word.text)
+        });
+    }
+}
+
+/// Whether a `$` followed by `next` expands (a variable, `${…}`, `$(…)`),
+/// in the shell `bash` or PowerShell. At the end of a command it is the
+/// `$` of a `$(…)` or `${…}` the line was split at (`shell_commands`).
+fn expands(next: Option<char>, bash: bool) -> bool {
+    match next {
+        None => true,
+        Some(c) if c.is_alphanumeric() || matches!(c, '_' | '{' | '(') => true,
+        Some(c) if bash => matches!(c, '@' | '*' | '#' | '?' | '$' | '!' | '-' | '"'),
+        Some(c) => matches!(c, '$' | '?' | '^'),
+    }
+}
+
+/// The words of a command as the shell `shell` gives them to its program
+/// (the program first): quotes and escapes undone, redirections (`2>`,
+/// `> out`, `<<EOF`, `<<< text`) left out with their target, and a value
+/// only the shell knows as [`Word::Any`]. Bash: `'…'` as written, `"…"`
+/// with `\` before `$`, `` ` ``, `"` and `\`, `$'…'`, `$VAR`, `` `…` ``,
+/// globs and a `~` in front unknown. PowerShell: `'…'` with `''`, `"…"`
+/// with `""` and `` ` `` (before a letter, a character it names: unknown),
+/// `$var` and a splat (`@args`) unknown.
+fn words(text: &str, shell: Shell) -> Vec<Word> {
+    let bash = shell == Shell::Bash;
+    let esc = if bash { '\\' } else { '`' };
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut word = Building::default();
+    // The next word is the target of a redirection.
+    let mut target = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        i += 1;
+        match c {
+            ' ' | '\t' | '\r' | '\n' => word.end(&mut out, &mut target),
+            c if c == esc => {
+                match chars.get(i) {
+                    // A line continuation.
+                    Some('\r' | '\n') => {}
+                    // PowerShell's `` `n ``, `` `t ``: a character it names.
+                    Some(&n) if !bash && n.is_ascii_alphanumeric() => {
+                        word.push(n);
+                        word.any = true;
+                    }
+                    Some(&n) => word.push(n),
+                    None => word.push(c),
+                }
+                i += 1;
+            }
+            '\'' if bash => {
+                word.started = true;
+                word.quoted = true;
+                while let Some(&n) = chars.get(i) {
+                    i += 1;
+                    if n == '\'' {
+                        break;
+                    }
+                    word.push(n);
+                }
+            }
+            '\'' => {
+                word.started = true;
+                word.quoted = true;
+                while let Some(&n) = chars.get(i) {
+                    i += 1;
+                    if n == '\'' {
+                        if chars.get(i) != Some(&'\'') {
+                            break;
+                        }
+                        i += 1;
+                    }
+                    word.push(n);
+                }
+            }
+            '"' => {
+                word.started = true;
+                word.quoted = true;
+                while let Some(&n) = chars.get(i) {
+                    i += 1;
+                    match n {
+                        '"' if !bash && chars.get(i) == Some(&'"') => {
+                            i += 1;
+                            word.push('"');
+                        }
+                        '"' => break,
+                        n if n == esc => {
+                            match chars.get(i) {
+                                Some(&e) if bash && matches!(e, '$' | '`' | '"' | '\\') => {
+                                    word.push(e);
+                                }
+                                Some('\n') if bash => {}
+                                Some(_) if bash => {
+                                    word.push(n);
+                                    continue;
+                                }
+                                Some('\r' | '\n') => {}
+                                Some(&e) if e.is_ascii_alphanumeric() => {
+                                    word.push(e);
+                                    word.any = true;
+                                }
+                                Some(&e) => word.push(e),
+                                None => {}
+                            }
+                            i += 1;
+                        }
+                        '$' | '`' if n == '`' || expands(chars.get(i).copied(), bash) => {
+                            word.push(n);
+                            word.any = true;
+                        }
+                        n => word.push(n),
+                    }
+                }
+            }
+            '$' if bash && chars.get(i) == Some(&'\'') => {
+                // `$'…'`: escapes the shell reads.
+                word.started = true;
+                word.any = true;
+                i += 1;
+                while let Some(&n) = chars.get(i) {
+                    i += if n == '\\' { 2 } else { 1 };
+                    if n == '\'' {
+                        break;
+                    }
+                }
+            }
+            '$' if expands(chars.get(i).copied(), bash) => {
+                word.push(c);
+                word.any = true;
+            }
+            '`' if bash => {
+                // A command's output.
+                word.started = true;
+                word.any = true;
+                while let Some(&n) = chars.get(i) {
+                    i += if n == '\\' { 2 } else { 1 };
+                    if n == '`' {
+                        break;
+                    }
+                }
+            }
+            '*' | '?' | '[' if bash => {
+                word.push(c);
+                word.any = true;
+            }
+            '~' if bash && !word.started => {
+                word.push(c);
+                word.any = true;
+            }
+            '@' if !bash
+                && !word.started
+                && chars
+                    .get(i)
+                    .is_some_and(|n| n.is_alphanumeric() || *n == '_') =>
+            {
+                word.push(c);
+                word.any = true;
+            }
+            '<' | '>' => {
+                if word.is_fd(bash) {
+                    word = Building::default();
+                } else {
+                    word.end(&mut out, &mut target);
+                }
+                // The rest of the operator: `>>`, `<<`, `<<<`, `>&`, `<<-`.
+                while chars
+                    .get(i)
+                    .is_some_and(|n| matches!(n, '<' | '>' | '&' | '|' | '-'))
+                {
+                    i += 1;
+                }
+                target = true;
+            }
+            c => word.push(c),
+        }
+    }
+    word.end(&mut out, &mut target);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(words: &[&str]) -> Vec<Word> {
+        words.iter().map(|w| Word::Text((*w).to_owned())).collect()
+    }
+
+    fn args(words: &[&str]) -> Vec<String> {
+        words.iter().map(|w| (*w).to_owned()).collect()
+    }
+
+    #[test]
+    fn words_as_bash_gives_them() {
+        let bash = |t| words(t, Shell::Bash);
+        assert_eq!(bash("nomd show 5"), text(&["nomd", "show", "5"]));
+        assert_eq!(
+            bash(r#"nomd add "a title" --body 'it''s' x\ y"#),
+            text(&["nomd", "add", "a title", "--body", "its", "x y"])
+        );
+        assert_eq!(
+            bash(r#"nomd add "say \"hi\" \n \$5""#),
+            text(&["nomd", "add", r#"say "hi" \n $5"#])
+        );
+        assert_eq!(bash(r#"nomd add "" x"#), text(&["nomd", "add", "", "x"]));
+        // Redirections and their targets are not arguments.
+        assert_eq!(
+            bash("nomd show 5 2>/dev/null > out.txt <<'EOF'"),
+            text(&["nomd", "show", "5"])
+        );
+        assert_eq!(bash("nomd show 5 2>"), text(&["nomd", "show", "5"]));
+        assert_eq!(bash("nomd show 5 >>log"), text(&["nomd", "show", "5"]));
+        assert_eq!(bash("nomd ls <<< x -s"), text(&["nomd", "ls", "-s"]));
+        // What only the shell knows matches any word.
+        let any = |t| {
+            bash(t)
+                .into_iter()
+                .filter(|w| matches!(w, Word::Any(_)))
+                .count()
+        };
+        assert_eq!(any("nomd show $ID"), 1);
+        assert_eq!(any(r#"nomd add t --body "$(cat <<'EOF'"#), 1);
+        assert_eq!(any("nomd show `echo 5` --full"), 1);
+        assert_eq!(bash("nomd show `echo 5` --full").len(), 4);
+        assert_eq!(any("nomd search foo* ~/x $'a\\'b'"), 3);
+        assert_eq!(any("nomd show $"), 1, "the $ of a $( the line was split at");
+        assert_eq!(bash("nomd show a$")[2], Word::Any("a$".into()));
+        assert_eq!(any("nomd add 'cost: $5'"), 0);
+        assert_eq!(bash("nomd add a\\\nb"), text(&["nomd", "add", "ab"]));
+    }
+
+    #[test]
+    fn words_as_powershell_gives_them() {
+        let ps = |t| words(t, Shell::PowerShell);
+        assert_eq!(
+            ps(r#"nomd add 'it''s' "say ""hi""" a`"b C:\x\y"#),
+            text(&["nomd", "add", "it's", r#"say "hi""#, r#"a"b"#, r"C:\x\y"])
+        );
+        assert_eq!(ps("nomd show 5 2>"), text(&["nomd", "show", "5"]));
+        assert_eq!(ps("nomd show 5 *> out.txt"), text(&["nomd", "show", "5"]));
+        let any = |t| {
+            ps(t)
+                .into_iter()
+                .filter(|w| matches!(w, Word::Any(_)))
+                .count()
+        };
+        assert_eq!(any(r#"nomd show $id "$($x.Id)" @rest "a`tb" a`nb"#), 5);
+        assert_eq!(any("nomd search foo* ~"), 0, "no globs for a program");
+    }
+
+    #[test]
+    fn the_runs_of_nomd_in_a_line() {
+        let bash = |t| nomd_runs(t, Shell::Bash);
+        assert_eq!(
+            bash("cd /x && nomd show 5 2>&1 | head; git status"),
+            vec!["nomd show 5 2>"]
+        );
+        assert_eq!(
+            bash("if true; then NOMD_DB=x ~/.cargo/bin/nomd ls; fi; ./target/debug/nomd todo"),
+            vec!["~/.cargo/bin/nomd ls", "./target/debug/nomd todo"]
+        );
+        assert_eq!(
+            bash(r#""C:/Users/x/.cargo/bin/nomd.exe" show 1"#),
+            vec![r#""C:/Users/x/.cargo/bin/nomd.exe" show 1"#]
+        );
+        assert!(bash("echo 'nomd show 5'; grep nomd x; nomdx show; bash -c 'nomd ls'").is_empty());
+        assert!(bash("cat <<EOF\nnomd show 5\nEOF").is_empty());
+        let ps = |t| nomd_runs(t, Shell::PowerShell);
+        assert_eq!(
+            ps(r"git status; if ($?) { & 'C:\bin\NOMD.EXE' show 5 | Select-Object -First 3 }"),
+            vec![r"'C:\bin\NOMD.EXE' show 5"]
+        );
+        assert!(ps("Write-Output 'nomd show 5'").is_empty());
+    }
+
+    #[test]
+    fn a_run_matches_its_command_line() {
+        let run = |c, a: &[&str]| runs_with(c, Shell::Bash, &args(a));
+        assert!(run("nomd show 5 2>", &["show", "5"]));
+        assert!(!run("nomd show 5 2>", &["show", "55"]));
+        assert!(!run("nomd show 5", &["show", "5", "--full"]));
+        assert!(run(
+            r#"nomd add "a b" --body "$(cat <<'EOF'"#,
+            &["add", "a b", "--body", "x\ny"]
+        ));
+        assert!(!run("git show 5", &["show", "5"]));
+        assert!(run(r#"nomd add """#, &["add", ""]));
+        assert!(runs_with(
+            r"'C:\bin\nomd.exe' search 'a b'",
+            Shell::PowerShell,
+            &args(&["search", "a b"])
+        ));
+    }
+}

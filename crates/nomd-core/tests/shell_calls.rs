@@ -1,0 +1,142 @@
+//! The record of the shell commands that run nomd (#525,
+//! `nomd_core::shell_calls`): whose conversation each run is, for the nomd
+//! it starts.
+
+use nomd_core::context::Shell;
+use nomd_core::{Actor, Store};
+
+fn store() -> Store {
+    let mut s = Store::open_in_memory(Actor {
+        branch: Some("main".into()),
+        ..Actor::default()
+    })
+    .unwrap();
+    s.set_base_branch("main").unwrap();
+    s
+}
+
+fn args(words: &[&str]) -> Vec<String> {
+    words.iter().map(|w| (*w).to_owned()).collect()
+}
+
+fn rows(s: &Store) -> i64 {
+    s.connection()
+        .query_row("SELECT count(*) FROM shell_calls", [], |r| r.get(0))
+        .unwrap()
+}
+
+/// As the hook before a shell command records it, for conversation
+/// `agent` (`None`: the main one).
+fn record(s: &mut Store, agent: Option<&str>, command: &str, shell: Shell) -> usize {
+    s.set_agent(agent.map(str::to_owned));
+    let n = s.record_shell_call(command, shell).unwrap();
+    s.set_agent(None);
+    n
+}
+
+#[test]
+fn the_nomd_a_command_runs_takes_the_conversation_that_recorded_it() {
+    let mut s = store();
+    // No session: nothing recorded, nothing found.
+    assert_eq!(s.record_shell_call("nomd show 1", Shell::Bash).unwrap(), 0);
+    assert_eq!(s.take_shell_call(&args(&["show", "1"])).unwrap(), None);
+
+    s.start_session(Some("cc")).unwrap();
+    // A command that runs no nomd records nothing.
+    assert_eq!(
+        record(&mut s, Some("a1"), "git status; echo nomd", Shell::Bash),
+        0
+    );
+    assert_eq!(rows(&s), 0);
+
+    assert_eq!(
+        record(
+            &mut s,
+            Some("a1"),
+            "cd /x && nomd show 5 2>&1 | head",
+            Shell::Bash
+        ),
+        1
+    );
+    assert_eq!(
+        record(
+            &mut s,
+            Some("a2"),
+            "& 'C:\\bin\\nomd.exe' show 5 | Select-Object -First 3",
+            Shell::PowerShell
+        ),
+        1
+    );
+    assert_eq!(record(&mut s, None, "nomd show 5", Shell::Bash), 1);
+    // The newest of the same words first: a row whose nomd never ran stays
+    // older than the next one recorded.
+    let show = args(&["show", "5"]);
+    assert_eq!(s.take_shell_call(&show).unwrap(), Some(None));
+    assert_eq!(s.take_shell_call(&show).unwrap(), Some(Some("a2".into())));
+    assert_eq!(s.take_shell_call(&show).unwrap(), Some(Some("a1".into())));
+    assert_eq!(
+        s.take_shell_call(&show).unwrap(),
+        None,
+        "each is taken once"
+    );
+    assert_eq!(rows(&s), 0);
+
+    // Other words do not take it; a line with two runs is taken twice.
+    record(&mut s, Some("a1"), "nomd show 7; nomd show 7", Shell::Bash);
+    assert_eq!(s.take_shell_call(&args(&["show", "77"])).unwrap(), None);
+    assert_eq!(
+        s.take_shell_call(&args(&["show", "7", "--full"])).unwrap(),
+        None
+    );
+    let seven = args(&["show", "7"]);
+    assert_eq!(s.take_shell_call(&seven).unwrap(), Some(Some("a1".into())));
+    assert_eq!(s.take_shell_call(&seven).unwrap(), Some(Some("a1".into())));
+    assert_eq!(s.take_shell_call(&seven).unwrap(), None);
+
+    // A value only the shell knows matches any word.
+    record(
+        &mut s,
+        Some("a1"),
+        "nomd add \"a title\" --body \"$(cat <<'EOF'\nline \"one\"\nEOF\n)\"",
+        Shell::Bash,
+    );
+    assert_eq!(
+        s.take_shell_call(&args(&["add", "a title", "--body", "line \"one\""]))
+            .unwrap(),
+        Some(Some("a1".into()))
+    );
+}
+
+#[test]
+fn rows_go_with_their_subagent_their_session_or_their_time() {
+    let mut s = store();
+    s.start_session(Some("cc")).unwrap();
+    record(&mut s, Some("a1"), "nomd ls", Shell::Bash);
+    record(&mut s, Some("a2"), "nomd ls", Shell::Bash);
+    record(&mut s, None, "nomd todo", Shell::Bash);
+    assert_eq!(rows(&s), 3);
+
+    // The end of a subagent: its rows, whose nomd never ran.
+    s.end_agent("a1").unwrap();
+    assert_eq!(rows(&s), 2);
+    assert_eq!(
+        s.take_shell_call(&args(&["ls"])).unwrap(),
+        Some(Some("a2".into()))
+    );
+
+    // Past the window: no longer taken, and the next record deletes it.
+    s.connection()
+        .execute(
+            "UPDATE shell_calls SET at = strftime('%Y-%m-%dT%H:%M:%SZ','now','-601 seconds')",
+            [],
+        )
+        .unwrap();
+    assert_eq!(s.take_shell_call(&args(&["todo"])).unwrap(), None);
+    assert_eq!(rows(&s), 1);
+    record(&mut s, None, "nomd ls", Shell::Bash);
+    assert_eq!(rows(&s), 1, "the old row went with the new record");
+
+    // The end of the session: all of its rows.
+    s.end_session(None).unwrap();
+    assert_eq!(rows(&s), 0);
+}
