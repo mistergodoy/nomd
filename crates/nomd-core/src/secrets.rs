@@ -21,11 +21,12 @@
 //! What counts as a secret:
 //! - known formats, by prefix and shape: Anthropic and OpenAI-style `sk-`
 //!   keys (20 characters or more of base64url, with a digit but after
-//!   `sk-ant-`; not after a name that is no key, as scikit-learn's in the
-//!   slug of an article, `sk-learn-…`, #483),
+//!   `sk-ant-`),
 //!   Helicone's (`sk-` or `pk-helicone-` and four groups of 7) and
 //!   Langfuse's, which its operator may choose (`sk-lf-` and 8 characters
-//!   with a digit, or that do not read as words), GitHub
+//!   with a digit, or that do not read as words), but no `sk-` key after a
+//!   name that is none, in any of these shapes (scikit-learn's in the slug
+//!   of an article, `sk-learn-…`, #483), GitHub
 //!   (`ghp_`, `github_pat_`...), GitLab (the routable format,
 //!   with a dot before its version and CRC, too), Slack, AWS access key
 //!   ids, Google API keys, Stripe, npm, PyPI, SendGrid, JWTs, PEM private
@@ -653,7 +654,15 @@ const HELICONE_PARTS: &[&str] = &["helicone", "eu", "cp", "rl"];
 /// before #483, `sk-ant-` and 20 characters or more of base64url, `sk-` and
 /// 20 or more with a digit, but for a name that is no key ([`named`]): the
 /// slug of an article on scikit-learn (`sk-learn-tutorial-2024-intro`),
-/// alone or in a URL (#280), is none.
+/// alone or in a URL (#280), is none. Nor is one in any other shape of
+/// key after a bare `sk-`: a slug of four words of 7 letters or digits is
+/// in the shape of Helicone's older keys
+/// (`sk-telecom-network-upgrade-2024_q3`, the review of 0e99d2e). What it
+/// lets go is a key whose body starts with a name and `-` or `_`: fewer than
+/// 2 in a billion bodies of 20 random characters of base64url, and about 1
+/// in a billion of Helicone's older keys (a first group that is `telecom`,
+/// or `learn` or `hynix`, `_` and one character), if their groups are of
+/// letters, digits and `_` in any case.
 ///
 /// Any other slug after `sk-` is taken for a key (#483). Words joined by
 /// hyphens cannot be told by their shape from a random body of lower-case
@@ -670,11 +679,14 @@ fn sk_key(tail: &str) -> Option<&'static str> {
     if let Some(rest) = tail.strip_prefix("ant-") {
         return tail_ok(rest, 20).then_some(ANTHROPIC);
     }
+    if named(tail) {
+        return None;
+    }
     let digit = tail.contains(|c: char| c.is_ascii_digit());
     let langfuse = tail
         .strip_prefix("lf-")
         .is_some_and(|r| tail_ok(r, 8) && (digit || word_runs(r).is_none()));
-    let taken = tail_ok(tail, 20) && digit && !named(tail);
+    let taken = tail_ok(tail, 20) && digit;
     (taken || langfuse || helicone(tail)).then_some(SK)
 }
 
@@ -1440,7 +1452,8 @@ mod tests {
         // #483: `sk-` and 20 characters with a digit were taken for a key,
         // and the name of scikit-learn starts many a slug: alone or in a URL
         // (#280), none is one, whatever follows the name (the review of
-        // 5c79a37), nor is the slug of a company of the SK group.
+        // 5c79a37), even in the shape of a Helicone key (that of 0e99d2e),
+        // nor is the slug of a company of the SK group.
         let slug = "sk-learn-tutorial-2024-intro";
         let texts = [
             slug.to_string(),
@@ -1469,6 +1482,13 @@ mod tests {
             "https://example.com/news/sk-Hynix-Q3-2024-Earnings-Record".to_string(),
             "https://example.com/news/sk-telecom-5g-network-in-2024".to_string(),
             "https://example.com/news/sk-innovation-battery-plant-2025".to_string(),
+            // In the shape of Helicone's older keys, four groups of 7 after
+            // a bare `sk-` (the review of 0e99d2e): with a digit or not, and
+            // the name and `_` in the first group.
+            "sk-telecom-network-upgrade-2024_q3".to_string(),
+            "https://example.com/news/sk-telecom-network-upgrade-2024_q3".to_string(),
+            "https://example.com/news/sk-Telecom-Network-Upgrade-Release".to_string(),
+            "https://example.com/sk-learn_1-release-summary-2024_q3".to_string(),
             // Words joined by `_`.
             "sk-learn_tutorial_2024_intro_to_machine_learning_part_3".to_string(),
             // The formats written about.
@@ -1507,8 +1527,25 @@ mod tests {
             ("https://example.com/sk-learner-tutorial-2024-intro", SK),
             ("https://example.com/sk-learn2024-tutorial-intro", SK),
             ("https://example.com/sk-my-learn-tutorial-2024", SK),
+            // Helicone's groups, with no digit: after its name, or after a
+            // name with no `-` or `_` after it.
+            (
+                "https://example.com/sk-helicone-telecom-network-upgrade-release",
+                SK,
+            ),
+            ("https://example.com/sk-learnxy-network-upgrade-release", SK),
         ] {
             assert_eq!(kind(text), Some(want), "{text}");
+        }
+        // The slugs in Helicone's shape above are its shape indeed: only
+        // the name keeps them from being a key.
+        for tail in [
+            "telecom-network-upgrade-2024_q3",
+            "Telecom-Network-Upgrade-Release",
+            "learn_1-release-summary-2024_q3",
+        ] {
+            assert!(helicone(tail) && named(tail), "{tail}");
+            assert_eq!(sk_key(tail), None, "{tail}");
         }
         assert!(named("learn"));
         assert!(named("LEARN_x"));

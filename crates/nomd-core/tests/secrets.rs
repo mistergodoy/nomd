@@ -482,11 +482,15 @@ fn review_keys() -> Vec<(String, &'static str)> {
 }
 
 /// #483: slugs that start with the name of scikit-learn, as the review of
-/// 5c79a37 wrote them: two words, and a word with five consonants in a row.
-const SLUGS: [&str; 3] = [
+/// 5c79a37 wrote them: two words, and a word with five consonants in a row;
+/// and one of a company of the SK group in the shape of a Helicone key of
+/// its older shape (four groups of 7 after a bare `sk-`), as the review of
+/// 0e99d2e wrote it.
+const SLUGS: [&str; 4] = [
     "https://example.com/blog/sk-learn-tutorial-2024-intro",
     "https://example.com/sk-learn-introduction2024",
     "https://example.com/sk-learn-strengths-and-weaknesses-2024",
+    "https://example.com/news/sk-telecom-network-upgrade-2024_q3",
 ];
 
 /// #483: the key whose hyphens leave only short runs, keys whose runs all
@@ -494,7 +498,7 @@ const SLUGS: [&str; 3] = [
 /// keys of the reviews, in a URL (where the path's dots keep them from being
 /// a random-looking string), are refused in a body, masked in the user's
 /// message, and found and masked in the history by `verify`; a slug of
-/// scikit-learn beside them is none of that.
+/// scikit-learn or of the SK group beside them is none of that.
 #[test]
 fn an_sk_key_with_short_runs_is_caught_everywhere_and_a_slug_is_not() {
     let mut keys = vec![(short_runs_key(), "an Anthropic API key")];
