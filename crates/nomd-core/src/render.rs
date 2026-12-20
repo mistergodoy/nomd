@@ -403,7 +403,10 @@ pub fn detail_with(d: &ItemDetail, history: History) -> String {
                 format!("{f}: {old} -> {new}")
             }
             (None, "item") => e.action.clone(),
-            (None, t) => format!("{} {t} {}", e.action, e.target_id),
+            // The target, masked (#498): a reference's holds its value as
+            // written, which the store does not mask there as it masks the
+            // values before and after (#325).
+            (None, t) => format!("{} {t} {}", e.action, crate::secrets::mask(&e.target_id)),
         };
         let branch = e
             .branch
@@ -517,7 +520,12 @@ pub fn changes(i: &Item, since: &str, events: &[Event], body_max: Option<usize>)
         let parts: Vec<String> = sets
             .iter()
             .filter(|(l, _, n)| *l == label && *n != 0)
-            .map(|(_, name, n)| format!("{}{name}", if *n > 0 { "+" } else { "-" }))
+            // Masked as in the history (#498): a reference's name is its
+            // value, read from the event's target.
+            .map(|(_, name, n)| {
+                let sign = if *n > 0 { "+" } else { "-" };
+                format!("{sign}{}", crate::secrets::mask(name))
+            })
             .collect();
         if !parts.is_empty() {
             lines.push(format!("  {label}: {}", parts.join(", ")));

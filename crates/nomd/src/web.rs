@@ -102,6 +102,7 @@
 //! forms to it only), `frame-ancestors 'none'`, `nosniff`, `no-referrer`
 //! and `no-store`.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Take, Write};
@@ -118,7 +119,7 @@ use nomd_core::session_log::{Call, CallVia, Change, Entry};
 use nomd_core::topics::Topic;
 use nomd_core::{
     Actor, Choice, Error, Event, Item, ItemDetail, ItemFilter, ItemPatch, Kind, LinkKind,
-    OwnerAnswer, RefKind, Rule, RuleTrigger, Session, Status, Store, images, render,
+    OwnerAnswer, RefKind, Rule, RuleTrigger, Session, Status, Store, images, render, secrets,
 };
 
 use crate::output::outln;
@@ -3689,13 +3690,12 @@ fn change_row(ch: &Change, miss: bool) -> String {
     // A link, file or topic: what it is about, which says more than its
     // value before and after (#498). A link's goes in its name.
     let object = event_object(e, None);
+    // A target shown as written, masked: a reference's or a topic's that
+    // event_object could not read still holds its value (#498).
+    let raw = || esc(&secrets::mask(&e.target_id));
     let target = match e.target_type.as_str() {
         "item" => format!("<a href=\"/item/{0}\">#{0}</a>", esc(&e.target_id)),
-        "link" => format!(
-            "{} {}",
-            t("link"),
-            object.clone().unwrap_or_else(|| esc(&e.target_id))
-        ),
+        "link" => format!("{} {}", t("link"), object.clone().unwrap_or_else(raw)),
         // The number is the item's, read by event_object.
         "ref" | "tag" if object.is_some() => {
             let n = e.target_id.split(':').next().unwrap_or_default();
@@ -3716,7 +3716,7 @@ fn change_row(ch: &Change, miss: bool) -> String {
             esc(&e.target_id),
             tf("session {}", &[&esc(&e.target_id)])
         ),
-        other => format!("{} {}", esc(other), esc(&e.target_id)),
+        other => format!("{} {}", esc(other), raw()),
     };
     let action = match &e.field {
         Some(f) => format!("{} <code>{}</code>", esc(&e.action), esc(f)),
@@ -4402,8 +4402,9 @@ fn event_table(events: &[Event], item: i64) -> String {
 /// `N:kind:value`, `N:topic`): the link as the links of item `item`'s page
 /// read it (`blocked by #3`), or `#src kind #dst` with no item or one at
 /// neither end; the file, commit, address or image with its kind; the
-/// topic. `None` for an event of another kind, or a target written
-/// otherwise.
+/// topic. A reference or topic with a secret comes masked, as text
+/// ([`masked_value`]). `None` for an event of another kind, or a target
+/// written otherwise.
 fn event_object(e: &Event, item: Option<i64>) -> Option<String> {
     let number = |n: i64| format!("<a href=\"/item/{n}\">#{n}</a>");
     match e.target_type.as_str() {
@@ -4422,15 +4423,36 @@ fn event_object(e: &Event, item: Option<i64>) -> Option<String> {
             let mut parts = e.target_id.splitn(3, ':');
             parts.next()?.parse::<i64>().ok()?;
             let kind: RefKind = parts.next()?.parse().ok()?;
-            Some(reference(kind, parts.next()?))
+            let value = parts.next()?;
+            Some(match secrets::mask(value) {
+                Cow::Borrowed(_) => reference(kind, value),
+                Cow::Owned(masked) => {
+                    format!(
+                        "<span class=\"muted\">{kind}</span> {}",
+                        masked_value(&masked)
+                    )
+                }
+            })
         }
         "tag" => {
             let (n, topic) = e.target_id.split_once(':')?;
             n.parse::<i64>().ok()?;
-            Some(tag_link(topic))
+            Some(match secrets::mask(topic) {
+                Cow::Borrowed(_) => tag_link(topic),
+                Cow::Owned(masked) => masked_value(&masked),
+            })
         }
         _ => None,
     }
+}
+
+/// A value of the history that held a secret, masked (`[secret: <kind>]`),
+/// as text and never as a link: the history keeps no secret (#169). The
+/// store masks an event's values before and after but not its target,
+/// where a reference keeps its value as written (#325), so a reference or a
+/// topic read from the target is masked where it is shown (#498).
+fn masked_value(masked: &str) -> String {
+    format!("<code>{}</code>", esc(masked))
 }
 
 /// How item `i`'s page reads a link of kind `kind` (#667): from its source
@@ -6644,6 +6666,103 @@ mod tests {
                  <span class=\"muted\">create</span> </td>"
             ),
             "{b}"
+        );
+    }
+
+    /// What the history reads from an event's target is escaped and
+    /// masked (#498): a reference keeps a secret in its target, which the
+    /// store does not mask as it masks the values, and the history keeps it
+    /// after the reference is removed; masked, it is text, not a link. Only
+    /// an http(s) address is a link out, never `javascript:`. The session's
+    /// log reads it the same, also a target the history cannot read.
+    #[test]
+    fn the_history_escapes_and_masks_what_it_reads_from_the_target() {
+        const GH: &str = "ghp_1234567890abcdefghijABCDEFGHIJ123456";
+        let mut s = store();
+        let secret_url = format!("https://example.com/hook?access={GH}");
+        let refs = vec![
+            (RefKind::Url, secret_url.clone()),
+            (RefKind::Url, "javascript:alert(1)".to_owned()),
+            (RefKind::Url, "https://example.com/\"><b>x".to_owned()),
+            (RefKind::File, "src/<i>a</i>.rs".to_owned()),
+        ];
+        s.update_item(
+            1,
+            ItemPatch {
+                add_refs: refs.clone(),
+                ..ItemPatch::default()
+            },
+        )
+        .unwrap();
+        s.update_item(
+            1,
+            ItemPatch {
+                remove_refs: vec![(RefKind::Url, secret_url)],
+                ..ItemPatch::default()
+            },
+        )
+        .unwrap();
+        // A topic from before topics with markup, one with a secret, and a
+        // reference of a kind nomd no longer reads, written by hand.
+        let sid = s.actor().session_id.unwrap();
+        s.connection()
+            .execute(
+                &format!(
+                    "INSERT INTO events(target_type, target_id, action, session_id)
+                     VALUES ('tag', '1:<b>t</b>&x', 'create', ?1),
+                            ('tag', '1:{GH}', 'delete', ?1),
+                            ('ref', '1:gone:{GH}', 'create', ?1)"
+                ),
+                [sid],
+            )
+            .unwrap();
+
+        let page = get(&s, "/item/1").body;
+        assert!(!page.contains("ghp_"), "{page}");
+        let masked = "<code>https://example.com/hook?access=[secret: ";
+        assert_eq!(page.matches(masked).count(), 2, "added and removed: {page}");
+        assert!(!page.contains("href=\"https://example.com/hook"), "{page}");
+        assert!(page.contains("<code>[secret: "), "the topic: {page}");
+        // javascript: is not a link, here or in the references.
+        assert!(!page.contains("href=\"javascript:"), "{page}");
+        assert!(
+            page.contains("<span class=\"muted\">url</span> <code>javascript:alert(1)</code>"),
+            "{page}"
+        );
+        // Markup is text, in the address, its link and the file.
+        assert!(
+            !page.contains("<b>x") && !page.contains("<i>a</i>"),
+            "{page}"
+        );
+        assert!(
+            page.contains(
+                "<a href=\"https://example.com/&quot;&gt;&lt;b&gt;x\" rel=\"noreferrer noopener\">"
+            ),
+            "{page}"
+        );
+        assert!(
+            page.contains("<code>src/&lt;i&gt;a&lt;/i&gt;.rs</code>"),
+            "{page}"
+        );
+        assert!(
+            page.contains(
+                "<a class=\"tag\" href=\"/items?tag=%3Cb%3Et%3C%2Fb%3E%26x\">\
+                 &lt;b&gt;t&lt;/b&gt;&amp;x</a>"
+            ),
+            "{page}"
+        );
+        assert!(!page.contains("<b>t</b>"), "{page}");
+
+        // The session's log: masked and escaped too, the reference it
+        // cannot read included.
+        let log = get(&s, &format!("/session/{sid}")).body;
+        assert!(!log.contains("ghp_"), "{log}");
+        assert_eq!(log.matches(masked).count(), 2, "{log}");
+        assert!(log.contains("ref 1:gone:[secret: "), "{log}");
+        assert!(!log.contains("href=\"javascript:"), "{log}");
+        assert!(
+            !log.contains("<b>t</b>") && !log.contains("<i>a</i>"),
+            "{log}"
         );
     }
 

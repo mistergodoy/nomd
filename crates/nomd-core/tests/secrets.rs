@@ -569,6 +569,61 @@ fn caught_everywhere_beside_a_slug(key: &str, kind: &str, slug: &str) {
     assert!(!old.iter().any(|v| v.contains(tail)), "{old:?}");
 }
 
+/// #498: a reference's value is in its event's target, which the store
+/// does not mask as it masks the values (#325); the history `show` writes
+/// masks it there, also once the reference is removed, and so do the
+/// changes `show` sends a conversation that has the item.
+#[test]
+fn the_history_masks_a_reference_read_from_its_target() {
+    use nomd_core::RefKind;
+    use nomd_core::render::{History, changes, detail_with};
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let id = s.create_item(NewItem::new(Kind::Task, "Hook")).unwrap();
+    let url = format!("https://example.com/hook?access={GH}");
+    let refs = vec![(RefKind::Url, url.clone())];
+    s.update_item(
+        id,
+        ItemPatch {
+            add_refs: refs.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    s.update_item(
+        id,
+        ItemPatch {
+            remove_refs: refs,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let d = s.show(id).unwrap();
+    let full = detail_with(&d, History::Full);
+    assert!(!full.contains("ghp_"), "{full}");
+    assert!(
+        full.contains("create ref") && full.contains("delete ref"),
+        "{full}"
+    );
+    assert!(
+        full.contains("https://example.com/hook?access=[secret: "),
+        "{full}"
+    );
+    // The removal alone, as the changes after the conversation got it.
+    let removed: Vec<_> = s
+        .item_events(id)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.target_type == "ref" && e.action == "delete")
+        .collect();
+    let since = d.item.created_at.clone();
+    let changed = changes(&d.item, &since, &removed, None).unwrap();
+    assert!(!changed.contains("ghp_"), "{changed}");
+    assert!(
+        changed.contains("files: -url:https://example.com/hook?access=[secret: "),
+        "{changed}"
+    );
+}
+
 /// #177: a secret an older nomd left in the history is masked by the full
 /// run with --fix; the history stays append-only for everything else.
 #[test]
