@@ -13,7 +13,7 @@
 //! | `/todo` | TODO.md | the `todo` view (open items only), then the items in progress (#233), in review (#553) and waiting on the owner (#554), then what waits on another item (an open blocker or child) with what holds it (#120), and what waits on something outside (status blocked) with its reason (#199) |
 //! | `/items?kind=…` | decisions, debts, notes… | the list filtered by kind |
 //! | `/items?status=review` | — | the work in review (#553), of any kind: the list filtered by that status, with its tab right of TODO (#666) |
-//! | `/item/N` | — | the whole item and its event history (newest first; reverted ones struck through), with the forms that change it (#667, see below) |
+//! | `/item/N` | — | the whole item and its event history (newest first; reverted ones struck through; a link, file or topic by what it is about, #498), with the forms that change it (#667, see below) |
 //! | `/topics` | — | topics with description, aliases and counts by status |
 //! | `/rounds` | — | the review rounds by agents (#431), each with its candidates by state; `/round/N`: its batches with who holds them, and its candidates with severity, verdict and the item each became. Candidates are no items: only these pages show them |
 //! | `/sessions` | `nomd stats` | every session that got context or wrote, newest first: tokens at start, by messages, pulled by the agent and from the Stop hook and compactions (their sum is the history's, #212), items given and what became of them (hit, read, noise, miss), handoff by the agent or automatic |
@@ -2244,19 +2244,7 @@ fn item(store: &Store, id: i64, q: &Query, refused: Option<&Refused>) -> Res {
     if !d.refs.is_empty() {
         let _ = write!(c, "<section><h2>{}</h2><ul>", t("References"));
         for (kind, value) in &d.refs {
-            let shown = if *kind == RefKind::Url
-                && (value.starts_with("https://") || value.starts_with("http://"))
-            {
-                format!(
-                    "<a href=\"{0}\" rel=\"noreferrer noopener\">{0}</a>",
-                    esc(value)
-                )
-            } else if *kind == RefKind::Image && images::is_stored_name(value) {
-                format!("<a href=\"/files/{0}\"><code>{0}</code></a>", esc(value))
-            } else {
-                format!("<code>{}</code>", esc(value))
-            };
-            let _ = write!(c, "<li><span class=\"muted\">{kind}</span> {shown}</li>");
+            let _ = write!(c, "<li>{}</li>", reference(*kind, value));
         }
         c.push_str("</ul></section>");
     }
@@ -2265,15 +2253,7 @@ fn item(store: &Store, id: i64, q: &Query, refused: Option<&Refused>) -> Res {
     if !d.links.is_empty() {
         c.push_str("<ul>");
         for l in &d.links {
-            let verb = t(match (l.kind, l.outgoing) {
-                (LinkKind::Blocks, true) => "blocks",
-                (LinkKind::Blocks, false) => "blocked by",
-                (LinkKind::Related, _) => "related to",
-                (LinkKind::Supersedes, true) => "supersedes",
-                (LinkKind::Supersedes, false) => "superseded by",
-                (LinkKind::Duplicates, true) => "duplicates",
-                (LinkKind::Duplicates, false) => "duplicated by",
-            });
+            let verb = link_verb(l.kind, l.outgoing);
             let (src, dst) = if l.outgoing {
                 (i.id, l.other_id)
             } else {
@@ -2332,7 +2312,7 @@ fn item(store: &Store, id: i64, q: &Query, refused: Option<&Refused>) -> Res {
         t("History"),
         d.events.len()
     );
-    c.push_str(&event_table(&d.events));
+    c.push_str(&event_table(&d.events, i.id));
     c.push_str("</section>");
 
     Ok(layout(
@@ -3706,23 +3686,21 @@ fn call_outcome(call: &Call) -> String {
 /// before it was given (#428).
 fn change_row(ch: &Change, miss: bool) -> String {
     let e = &ch.event;
+    // A link, file or topic: what it is about, which says more than its
+    // value before and after (#498). A link's goes in its name.
+    let object = event_object(e, None);
     let target = match e.target_type.as_str() {
         "item" => format!("<a href=\"/item/{0}\">#{0}</a>", esc(&e.target_id)),
-        "link" => {
-            let parts: Vec<&str> = e.target_id.split(':').collect();
-            match parts.as_slice() {
-                [src, dst, kind] => format!(
-                    "{} <a href=\"/item/{src}\">#{src}</a> {} <a href=\"/item/{dst}\">#{dst}</a>",
-                    t("link"),
-                    esc(kind)
-                ),
-                _ => format!("{} {}", t("link"), esc(&e.target_id)),
-            }
+        "link" => format!(
+            "{} {}",
+            t("link"),
+            object.clone().unwrap_or_else(|| esc(&e.target_id))
+        ),
+        // The number is the item's, read by event_object.
+        "ref" | "tag" if object.is_some() => {
+            let n = e.target_id.split(':').next().unwrap_or_default();
+            format!("<a href=\"/item/{n}\">#{n}</a> {}", esc(&e.target_type))
         }
-        "ref" | "tag" => match e.target_id.split_once(':') {
-            Some((n, _)) => format!("<a href=\"/item/{n}\">#{n}</a> {}", esc(&e.target_type)),
-            None => esc(&e.target_id),
-        },
         "rule" => tf("rule R{}", &[&esc(&e.target_id)]),
         // A review round's writes (#431): the round has a page; a batch and
         // a candidate are named as the round's commands name them.
@@ -3768,7 +3746,11 @@ fn change_row(ch: &Change, miss: bool) -> String {
          <td></td><td></td><td></td><td>{outcome}</td></tr>",
         esc(&render::time(&e.at)),
         whose(how, ch.agent.as_deref()),
-        change(e.old_value.as_deref(), e.new_value.as_deref())
+        match object {
+            Some(_) if e.target_type == "link" => String::new(),
+            Some(o) => o,
+            None => change(e.old_value.as_deref(), e.new_value.as_deref()),
+        }
     )
 }
 
@@ -4367,7 +4349,12 @@ fn open_sessions_section(store: &Store, branch: Option<&str>) -> Res {
     Ok(c)
 }
 
-fn event_table(events: &[Event]) -> String {
+/// Item `item`'s history (`events`, oldest first), newest first. A link,
+/// file or topic event shows what it is about in the Change column, as the
+/// item's links and references read it (#498): those events carry it in
+/// `events.target_id`, and a link's has no value before and after (it read
+/// ∅ → ∅), a file's only the bare value (without its kind).
+fn event_table(events: &[Event], item: i64) -> String {
     if events.is_empty() {
         return format!("<p class=\"empty\">{}</p>", t("No events."));
     }
@@ -4396,17 +4383,86 @@ fn event_table(events: &[Event]) -> String {
             ),
             None => format!("{} {}", esc(&e.target_type), esc(&e.action)),
         };
+        let changed = event_object(e, Some(item))
+            .unwrap_or_else(|| change(e.old_value.as_deref(), e.new_value.as_deref()));
         let _ = write!(
             out,
-            "<tr{reverted}><td class=\"when\">{}</td><td>{what}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            "<tr{reverted}><td class=\"when\">{}</td><td>{what}</td><td>{changed}</td><td>{}</td><td>{}</td></tr>",
             esc(&render::time(&e.at)),
-            change(e.old_value.as_deref(), e.new_value.as_deref()),
             e.session_id.map(|s| s.to_string()).unwrap_or_default(),
             esc(e.branch.as_deref().unwrap_or(""))
         );
     }
     out.push_str("</tbody></table>");
     out
+}
+
+/// What a link, file or topic event is about (#498), from its
+/// `events.target_id` as the store writes it (`src:dst:kind`,
+/// `N:kind:value`, `N:topic`): the link as the links of item `item`'s page
+/// read it (`blocked by #3`), or `#src kind #dst` with no item or one at
+/// neither end; the file, commit, address or image with its kind; the
+/// topic. `None` for an event of another kind, or a target written
+/// otherwise.
+fn event_object(e: &Event, item: Option<i64>) -> Option<String> {
+    let number = |n: i64| format!("<a href=\"/item/{n}\">#{n}</a>");
+    match e.target_type.as_str() {
+        "link" => {
+            let mut parts = e.target_id.splitn(3, ':');
+            let src: i64 = parts.next()?.parse().ok()?;
+            let dst: i64 = parts.next()?.parse().ok()?;
+            let kind: LinkKind = parts.next()?.parse().ok()?;
+            Some(match item {
+                Some(i) if i == src => format!("{} {}", link_verb(kind, true), number(dst)),
+                Some(i) if i == dst => format!("{} {}", link_verb(kind, false), number(src)),
+                _ => format!("{} {} {}", number(src), esc(kind.as_str()), number(dst)),
+            })
+        }
+        "ref" => {
+            let mut parts = e.target_id.splitn(3, ':');
+            parts.next()?.parse::<i64>().ok()?;
+            let kind: RefKind = parts.next()?.parse().ok()?;
+            Some(reference(kind, parts.next()?))
+        }
+        "tag" => {
+            let (n, topic) = e.target_id.split_once(':')?;
+            n.parse::<i64>().ok()?;
+            Some(tag_link(topic))
+        }
+        _ => None,
+    }
+}
+
+/// How item `i`'s page reads a link of kind `kind` (#667): from its source
+/// (`outgoing`), `blocks`; from its target, `blocked by`.
+fn link_verb(kind: LinkKind, outgoing: bool) -> &'static str {
+    t(match (kind, outgoing) {
+        (LinkKind::Blocks, true) => "blocks",
+        (LinkKind::Blocks, false) => "blocked by",
+        (LinkKind::Related, _) => "related to",
+        (LinkKind::Supersedes, true) => "supersedes",
+        (LinkKind::Supersedes, false) => "superseded by",
+        (LinkKind::Duplicates, true) => "duplicates",
+        (LinkKind::Duplicates, false) => "duplicated by",
+    })
+}
+
+/// A reference of an item, its kind first: a web address as a link out, a
+/// stored image as a link to the file, anything else as code.
+fn reference(kind: RefKind, value: &str) -> String {
+    let shown = if kind == RefKind::Url
+        && (value.starts_with("https://") || value.starts_with("http://"))
+    {
+        format!(
+            "<a href=\"{0}\" rel=\"noreferrer noopener\">{0}</a>",
+            esc(value)
+        )
+    } else if kind == RefKind::Image && images::is_stored_name(value) {
+        format!("<a href=\"/files/{0}\"><code>{0}</code></a>", esc(value))
+    } else {
+        format!("<code>{}</code>", esc(value))
+    };
+    format!("<span class=\"muted\">{kind}</span> {shown}")
 }
 
 fn change(old: Option<&str>, new: Option<&str>) -> String {
@@ -6460,6 +6516,135 @@ mod tests {
         assert!(p.body.contains("item create"));
         assert_eq!(get(&s, "/item/99").status, 404);
         assert_eq!(get(&s, "/nowhere").status, 404);
+    }
+
+    /// The history of an item says what each link, file and topic event is
+    /// about (#498), as the item's links and references read it, from the
+    /// event's target: a link event has no value before and after (it read
+    /// ∅ → ∅); a file and a topic written here with none read the same.
+    #[test]
+    fn the_history_says_what_links_files_and_topics_are_about() {
+        let mut s = store();
+        let debt = s
+            .create_item(NewItem::new(Kind::Debt, "Old reader"))
+            .unwrap();
+        s.link(2, LinkKind::Related, 1).unwrap();
+        s.link(debt, LinkKind::Blocks, 1).unwrap();
+        s.link(1, LinkKind::Supersedes, 3).unwrap();
+        s.unlink(debt, LinkKind::Blocks, 1).unwrap();
+        s.update_item(
+            1,
+            ItemPatch {
+                add_refs: vec![
+                    (RefKind::File, "src/a.rs".into()),
+                    (RefKind::Url, "https://example.com/a:b".into()),
+                ],
+                ..ItemPatch::default()
+            },
+        )
+        .unwrap();
+        // A file and a topic with no value: read from the target too.
+        let sid = s.actor().session_id.unwrap();
+        s.connection()
+            .execute(
+                "INSERT INTO events(target_type, target_id, action, session_id)
+                 VALUES ('ref', '1:file:src/old.rs', 'create', ?1),
+                        ('tag', '1:old-topic', 'delete', ?1)",
+                [sid],
+            )
+            .unwrap();
+        let history = |s: &Store, target: &str| {
+            let b = get(s, target).body;
+            let start = b.find("<table class=\"events\">").unwrap();
+            let end = start + b[start..].find("</table>").unwrap();
+            b[start..end].to_owned()
+        };
+        let rows = |h: &str| -> Vec<String> { h.split("<tr").skip(2).map(str::to_owned).collect() };
+
+        let h = history(&s, "/item/1");
+        assert!(!h.contains('∅'), "{h}");
+        let r = rows(&h);
+        let row = |what: &str| {
+            r.iter()
+                .find(|row| row.contains(what))
+                .unwrap_or_else(|| panic!("{what}: {h}"))
+                .clone()
+        };
+        assert!(row("related to <a href=\"/item/2\">#2</a>").contains("link create"));
+        let blocked = format!("blocked by <a href=\"/item/{debt}\">#{debt}</a>");
+        assert_eq!(
+            r.iter().filter(|row| row.contains(&blocked)).count(),
+            2,
+            "{h}"
+        );
+        assert!(row(&blocked).contains("link delete"), "newest first");
+        assert!(row("supersedes <a href=\"/item/3\">#3</a>").contains("link create"));
+        assert!(
+            row("<span class=\"muted\">file</span> <code>src/a.rs</code>").contains("ref create")
+        );
+        // A web address keeps its colons, and is a link out.
+        assert!(
+            row(
+                "<span class=\"muted\">url</span> <a href=\"https://example.com/a:b\" \
+                 rel=\"noreferrer noopener\">https://example.com/a:b</a>"
+            )
+            .contains("ref create")
+        );
+        assert!(
+            row("<a class=\"tag\" href=\"/items?tag=parser\">parser</a>").contains("tag create")
+        );
+        assert!(
+            row("<span class=\"muted\">file</span> <code>src/old.rs</code>").contains("ref create")
+        );
+        assert!(
+            row("<a class=\"tag\" href=\"/items?tag=old-topic\">old-topic</a>")
+                .contains("tag delete")
+        );
+
+        // From the other end, the link reads the other way.
+        let h = history(&s, "/item/3");
+        assert!(
+            h.contains("superseded by <a href=\"/item/1\">#1</a>"),
+            "{h}"
+        );
+        let h = history(&s, &format!("/item/{debt}"));
+        assert!(h.contains("blocks <a href=\"/item/1\">#1</a>"), "{h}");
+        // In Portuguese.
+        let h = history(&s, "/pt/item/2");
+        assert!(
+            h.contains("relacionado a <a href=\"/pt/item/1\">#1</a>"),
+            "{h}"
+        );
+
+        // The session's log says it too, with no value before and after.
+        let b = get(&s, &format!("/session/{sid}")).body;
+        for (what, object) in [
+            (
+                "ref create",
+                "<span class=\"muted\">file</span> <code>src/a.rs</code>",
+            ),
+            (
+                "ref create",
+                "<span class=\"muted\">file</span> <code>src/old.rs</code>",
+            ),
+            (
+                "tag delete",
+                "<a class=\"tag\" href=\"/items?tag=old-topic\">old-topic</a>",
+            ),
+        ] {
+            let (kind, action) = what.split_once(' ').unwrap();
+            let row = format!(
+                "<a href=\"/item/1\">#1</a> {kind} <span class=\"muted\">{action}</span> {object}</td>"
+            );
+            assert!(b.contains(&row), "{row}: {b}");
+        }
+        assert!(
+            b.contains(
+                "link <a href=\"/item/2\">#2</a> related <a href=\"/item/1\">#1</a> \
+                 <span class=\"muted\">create</span> </td>"
+            ),
+            "{b}"
+        );
     }
 
     /// The resolution's heading says how the item stands (#405): done,
