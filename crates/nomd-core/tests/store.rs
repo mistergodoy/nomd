@@ -1878,6 +1878,13 @@ fn a_store_whose_caller_gave_up_writes_nothing_more() {
     s.record_pull(id, "MCP show", "#1 Written before").unwrap();
 }
 
+/// Whether `other` takes the write lock now: it begins a write transaction
+/// and ends it without writing anything, so no write goes around the
+/// `Store` (decision #13).
+fn takes_the_write_lock(other: &rusqlite::Connection) -> rusqlite::Result<()> {
+    other.execute_batch("BEGIN IMMEDIATE; ROLLBACK")
+}
+
 /// `atomically` (#667): what `f` reads and writes is one transaction,
 /// taken with the write lock from the start, so no other connection
 /// writes between a check and the write it guards; a refusal anywhere in
@@ -1894,9 +1901,7 @@ fn what_is_read_atomically_is_what_is_written() {
     s.atomically(|s| {
         let seen = s.get_item(id)?;
         // Between the read and the write: another writer waits.
-        let busy = other
-            .execute("UPDATE items SET priority = 4 WHERE id = ?1", [id])
-            .unwrap_err();
+        let busy = takes_the_write_lock(&other).unwrap_err();
         assert_eq!(
             busy.sqlite_error_code(),
             Some(rusqlite::ErrorCode::DatabaseBusy),
@@ -1915,9 +1920,7 @@ fn what_is_read_atomically_is_what_is_written() {
     let i = s.get_item(id).unwrap();
     assert_eq!((i.priority, i.status), (3, Status::Blocked));
     // The lock is let go once it commits.
-    other
-        .execute("UPDATE items SET priority = 4 WHERE id = ?1", [id])
-        .unwrap();
+    takes_the_write_lock(&other).unwrap();
 
     // Refused after a write: nothing it wrote stays, nor its events.
     let events = |s: &Store| -> i64 {
@@ -1977,10 +1980,8 @@ fn a_panic_in_atomically_rolls_it_back() {
     assert!(caught.is_err());
     assert!(s.connection().is_autocommit(), "no transaction left open");
     assert_eq!(s.get_item(id).unwrap().title, "Parser");
-    // The lock is let go: another connection writes.
-    other
-        .execute("UPDATE items SET priority = 4 WHERE id = ?1", [id])
-        .unwrap();
+    // The lock is let go: another connection takes it.
+    takes_the_write_lock(&other).unwrap();
     // A write after it is its own transaction, committed when it returns.
     s.update_item(id, retitle("Parser, faster")).unwrap();
     let title: String = other
@@ -2049,4 +2050,83 @@ fn undoing_atomically_puts_back_the_base_branch() {
         (s.base_branch(), stored(&s).as_str()),
         (Some("main"), "main")
     );
+}
+
+/// SQLite undoing the whole transaction by itself under one `atomically`
+/// inside another (review of 52bda82; here a trigger's `RAISE(ROLLBACK)`,
+/// which undoes it as an interrupt or a full disk does): the base the
+/// store keeps is the one the outer began with, not the one the outer set
+/// before and SQLite took away; and the outer one, if it takes the error
+/// and goes on, writes nothing more (each write would be a transaction of
+/// its own, committed apart from the rest) and does not say it all stayed.
+#[test]
+fn sqlite_undoing_the_whole_transaction_ends_atomically() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let mut s = Store::open(&path, actor("main")).unwrap();
+    s.set_base_branch("main").unwrap();
+    let id = task(&mut s, "Parser");
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other.busy_timeout(std::time::Duration::ZERO).unwrap();
+    let stored = |c: &rusqlite::Connection| -> String {
+        c.query_row(
+            "SELECT value FROM meta WHERE key = 'base_branch'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let retitle = |title: &str| ItemPatch {
+        title: Some(title.into()),
+        ..ItemPatch::default()
+    };
+    s.connection()
+        .execute_batch(
+            "CREATE TEMP TRIGGER undo_all BEFORE UPDATE OF title ON items
+             WHEN NEW.title = 'Parser, undone'
+             BEGIN SELECT RAISE(ROLLBACK, 'undone by SQLite'); END;",
+        )
+        .unwrap();
+    let undone = |e: &Error| {
+        matches!(e, Error::Sqlite(e)
+            if e.sqlite_error().map(|f| f.extended_code)
+                == Some(rusqlite::ffi::SQLITE_ABORT_ROLLBACK))
+    };
+
+    let r = s.atomically(|s| {
+        s.set_base_branch("trunk")?;
+        s.update_item(
+            id,
+            ItemPatch {
+                priority: Some(1),
+                ..ItemPatch::default()
+            },
+        )?;
+        let inner = s.atomically(|s| s.update_item(id, retitle("Parser, undone")));
+        assert!(matches!(inner, Err(Error::Invalid(_))), "{inner:?}");
+        assert!(s.connection().is_autocommit());
+        assert_eq!(s.base_branch(), Some("main"));
+        // Going on: refused, not committed by itself.
+        let after = s.update_item(id, retitle("Parser, after")).unwrap_err();
+        assert!(undone(&after), "{after}");
+        let nested = s.atomically(|_| Ok(())).unwrap_err();
+        assert!(undone(&nested), "{nested}");
+        assert!(s.connection().is_autocommit());
+        Ok(())
+    });
+    let outer = r.unwrap_err();
+    assert!(undone(&outer), "{outer}");
+    let i = s.get_item(id).unwrap();
+    assert_eq!((i.title.as_str(), i.priority), ("Parser", 2));
+    assert_eq!(
+        (s.base_branch(), stored(&other).as_str()),
+        (Some("main"), "main")
+    );
+    takes_the_write_lock(&other).unwrap();
+    // And the store writes on as before, each write its own.
+    s.update_item(id, retitle("Parser, fast")).unwrap();
+    let title: String = other
+        .query_row("SELECT title FROM items WHERE id = ?1", [id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(title, "Parser, fast");
 }

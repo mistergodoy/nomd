@@ -305,9 +305,19 @@ pub struct Store {
     context_via: Option<String>,
     /// Says when the caller gave up ([`Store::set_interrupt`]).
     interrupt: Option<Interrupt>,
-    /// Inside [`Store::atomically`]: each write is a savepoint of the
-    /// transaction it holds.
-    atomic: bool,
+    /// Inside [`Store::atomically`], the transaction it holds: each write
+    /// is a savepoint of it.
+    atomic: Option<Atomic>,
+}
+
+/// The transaction [`Store::atomically`] holds (the outermost one, when
+/// one runs inside another).
+struct Atomic {
+    /// The base branch the database had when it began: what it has again
+    /// once SQLite undoes all of it by itself (an interrupt, a full disk, a
+    /// trigger's `RAISE(ROLLBACK)`), even under one inside another, whose
+    /// savepoint may have begun after the outer one set another base.
+    began_with: Option<String>,
 }
 
 /// The transaction of one write ([`Store::write_with`]): its own, or a
@@ -443,7 +453,7 @@ impl Store {
             base_branch,
             context_via: None,
             interrupt: None,
-            atomic: false,
+            atomic: None,
         })
     }
 
@@ -467,9 +477,20 @@ impl Store {
     /// caller that catches it does not keep the write lock, nor a store
     /// whose every later write is a savepoint of a transaction that never
     /// ends.
+    ///
+    /// SQLite may undo the whole transaction by itself (an interrupt, a
+    /// full disk, a trigger's `RAISE(ROLLBACK)`), also under one inside
+    /// another (review of 52bda82). Then the base the store keeps is the
+    /// one the outermost began with, and every later write of the outer
+    /// `f`, and the outer one's end, are refused
+    /// ([`rusqlite::ffi::SQLITE_ABORT_ROLLBACK`]): otherwise a write after
+    /// it, with no transaction around, would be one of its own, committed
+    /// apart from the rest, which was undone.
     pub fn atomically<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         self.check_interrupt()?;
-        let nested = self.atomic;
+        // Inside one SQLite undid, a savepoint would begin a transaction.
+        self.check_atomic()?;
+        let nested = self.atomic.is_some();
         self.conn.execute_batch(if nested {
             "SAVEPOINT atomically"
         } else {
@@ -485,46 +506,83 @@ impl Store {
             }
         };
         self.base_branch = base.clone();
-        self.atomic = true;
-        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self)));
-        self.atomic = nested;
-        match out {
-            Ok(Ok(v)) => match self.conn.execute_batch(if nested {
-                "RELEASE atomically"
-            } else {
-                "COMMIT"
-            }) {
-                Ok(()) => Ok(v),
-                Err(e) => {
-                    // A commit that failed may leave the transaction open.
-                    self.undo_atomically(nested, base);
-                    Err(e.into())
-                }
-            },
-            Ok(Err(e)) => {
-                self.undo_atomically(nested, base);
-                Err(e)
-            }
+        if !nested {
+            self.atomic = Some(Atomic {
+                began_with: base.clone(),
+            });
+        }
+        let out = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self))) {
+            Ok(out) => out.and_then(|v| self.end_atomically(nested).map(|()| v)),
             Err(panic) => {
                 self.undo_atomically(nested, base);
+                if !nested {
+                    self.atomic = None;
+                }
                 std::panic::resume_unwind(panic)
             }
+        };
+        if out.is_err() {
+            // A commit that failed may leave the transaction open.
+            self.undo_atomically(nested, base);
         }
+        if !nested {
+            self.atomic = None;
+        }
+        out
+    }
+
+    /// Commits what [`Store::atomically`] began (releases its savepoint,
+    /// when `nested`), unless SQLite undid it already.
+    fn end_atomically(&mut self, nested: bool) -> Result<()> {
+        self.check_atomic()?;
+        self.conn.execute_batch(if nested {
+            "RELEASE atomically"
+        } else {
+            "COMMIT"
+        })?;
+        Ok(())
     }
 
     /// Undoes what [`Store::atomically`] began (its transaction, or its
-    /// savepoint when `nested`) and puts back `base`, the base branch the
-    /// database has once it is undone.
+    /// savepoint when `nested`) and puts back the base branch the database
+    /// has once it is undone: `base`, the one it found when it began; or,
+    /// when SQLite already undid the whole transaction, the one the
+    /// outermost began with, since under one inside another `base` may be
+    /// one the outer set and SQLite took away (review of 52bda82).
     fn undo_atomically(&mut self, nested: bool, base: Option<String>) {
-        // Some errors end the transaction themselves.
-        if !self.conn.is_autocommit() {
+        if self.conn.is_autocommit() {
+            // Some errors end the whole transaction themselves.
+            self.base_branch = match &self.atomic {
+                Some(outermost) => outermost.began_with.clone(),
+                None => base,
+            };
+        } else {
             let _ = self.conn.execute_batch(if nested {
                 "ROLLBACK TO atomically; RELEASE atomically"
             } else {
                 "ROLLBACK"
             });
+            self.base_branch = base;
         }
-        self.base_branch = base;
+    }
+
+    /// Refuses to go on inside [`Store::atomically`] once SQLite undid its
+    /// whole transaction by itself (review of 52bda82): with no transaction
+    /// around, a write would be one of its own, committed apart from the
+    /// rest, which was undone; and so would one inside it, and the end of
+    /// the outermost would say it all stayed.
+    fn check_atomic(&self) -> Result<()> {
+        if self.atomic.is_some() && self.conn.is_autocommit() {
+            return Err(Error::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ABORT_ROLLBACK),
+                Some(
+                    "the database undid this operation's whole transaction (an interrupt, a \
+                     full disk): nothing it wrote stays, and it writes nothing more"
+                        .to_owned(),
+                ),
+            )));
+        }
+        Ok(())
     }
 
     /// What says the caller gave up on the operation under way (#314):
@@ -766,6 +824,7 @@ impl Store {
         f: impl FnOnce(&Writer<'_>) -> Result<T>,
     ) -> Result<T> {
         self.check_interrupt()?;
+        self.check_atomic()?;
         let Store {
             conn,
             actor,
@@ -773,7 +832,7 @@ impl Store {
             atomic,
             ..
         } = self;
-        let tx = if *atomic {
+        let tx = if atomic.is_some() {
             Tx::Within(conn.savepoint()?)
         } else {
             Tx::Own(conn.transaction_with_behavior(TransactionBehavior::Immediate)?)
