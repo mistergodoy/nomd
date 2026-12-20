@@ -21,8 +21,8 @@
 //! What counts as a secret:
 //! - known formats, by prefix and shape: Anthropic and OpenAI-style `sk-`
 //!   keys (20 characters or more of base64url, with a digit but after
-//!   `sk-ant-`; with no provider's family after `sk-`, not what reads as
-//!   three or more words joined by hyphens, as a slug does, #483),
+//!   `sk-ant-`; not after a name that is no key, as scikit-learn's in the
+//!   slug of an article, `sk-learn-…`, #483),
 //!   Helicone's (`sk-` or `pk-helicone-` and four groups of 7) and
 //!   Langfuse's, which its operator may choose (`sk-lf-` and 8 characters
 //!   with a digit, or that do not read as words), GitHub
@@ -638,48 +638,54 @@ const SK: &str = "an API key (sk-)";
 /// The kind of a Helicone key that is not an `sk-` one (`pk-helicone-`).
 const HELICONE: &str = "a Helicone key";
 
-/// The families a provider puts right after `sk-` (#483), as gitleaks,
-/// TruffleHog and the providers' own code read their keys: OpenAI's
-/// (`proj-`, `svcacct-`, `admin-`), OpenRouter's (`or-`), Langfuse's (`lf-`)
-/// and Helicone's (`helicone-`). Anthropic's `ant-` is apart: its keys have
-/// a kind of their own.
-const SK_FAMILIES: &[&str] = &["proj-", "svcacct-", "admin-", "or-", "lf-", "helicone-"];
+/// Names written right after `sk-` that are no key (#483): scikit-learn's
+/// (`sk-learn`, which starts the slug of many an article) and those of the
+/// SK group's companies that start news slugs (`sk-hynix`, `sk-telecom`,
+/// `sk-innovation`). Each has 5 letters or more: with `-` or `_` after it,
+/// in any case, it starts fewer than 2 in a billion random bodies.
+const SK_NAMES: &[&str] = &["learn", "hynix", "telecom", "innovation"];
 
 /// What Helicone puts between `sk-` or `pk-` and the four groups of its
 /// keys, if anything: its name, a region and a kind.
 const HELICONE_PARTS: &[&str] = &["helicone", "eu", "cp", "rl"];
 
-/// The kind of key `sk-` and `tail` make, if they make one (#483): the rule
+/// The kind of key `sk-` and `tail` make, if they make one: the rule
 /// before #483, `sk-ant-` and 20 characters or more of base64url, `sk-` and
-/// 20 or more with a digit, but for what reads as words, as a slug does
-/// ([`slug`]): the name of scikit-learn starts many
-/// (`sk-learn-tutorial-2024-intro`), alone or in a URL (#280). Words after
-/// a provider's mark are a key all the same: after `ant-`, whatever family
-/// follows (`api03-`, `admin01-` or one this code does not know), and after
-/// a provider's family ([`SK_FAMILIES`]), where an operator may choose
-/// them. Langfuse lets the operator set its keys, `sk-lf-` and any value,
-/// so after `lf-` 8 characters are enough, with a digit or not read as
-/// words ([`word_runs`]: `NqVpZmtKaXwr` is a key, `prefixed` or
-/// `xxxxxxxx` is not); Helicone's keys are known by their shape too
-/// ([`helicone`]), even with no digit or family.
+/// 20 or more with a digit, but for a name that is no key ([`named`]): the
+/// slug of an article on scikit-learn (`sk-learn-tutorial-2024-intro`),
+/// alone or in a URL (#280), is none.
 ///
-/// A random body seldom reads as words, however its hyphens fall: in a
-/// simulation of a million random bodies of base64url of each length after
-/// a bare `sk-`, 2 keys of 20 characters were lost so, 2 of 22 (LiteLLM's
-/// keys, `sk-` and 22), 1 of 24 and none of 28 to 160; of base62 or hex,
-/// none. OpenAI's keys need no family of their own to be safe: their mark
-/// in the middle, the base64 of `OpenAI`, has a digit and is never a word.
+/// Any other slug after `sk-` is taken for a key (#483). Words joined by
+/// hyphens cannot be told by their shape from a random body of lower-case
+/// letters and digits, which LiteLLM's keys (`sk-` and 22 characters of
+/// base64url) may be: every rule by shape that was tried let go some keys
+/// the rule before #483 takes, and an operator may choose words for a key
+/// after a provider's mark (`sk-ant-usr-`, `sk-proj-`). Langfuse lets its
+/// operator set its keys, `sk-lf-` and any value, so after `lf-` 8
+/// characters are enough, with a digit or not read as words
+/// ([`word_runs`]: `NqVpZmtKaXwr` is a key, `prefixed` or `xxxxxxxx` is
+/// not); Helicone's keys are known by their shape too ([`helicone`]), even
+/// with no digit.
 fn sk_key(tail: &str) -> Option<&'static str> {
     if let Some(rest) = tail.strip_prefix("ant-") {
         return tail_ok(rest, 20).then_some(ANTHROPIC);
     }
     let digit = tail.contains(|c: char| c.is_ascii_digit());
-    let family = SK_FAMILIES.iter().any(|f| tail.starts_with(f));
     let langfuse = tail
         .strip_prefix("lf-")
         .is_some_and(|r| tail_ok(r, 8) && (digit || word_runs(r).is_none()));
-    let taken = tail_ok(tail, 20) && digit && (family || !slug(tail));
+    let taken = tail_ok(tail, 20) && digit && !named(tail);
     (taken || langfuse || helicone(tail)).then_some(SK)
+}
+
+/// Whether `tail`, what follows `sk-`, starts with one of [`SK_NAMES`], in
+/// any case (`sk-Learn-Python3-Tutorial`), then `-`, `_` or nothing.
+fn named(tail: &str) -> bool {
+    SK_NAMES.iter().any(|n| {
+        tail.get(..n.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(n))
+            && matches!(tail.as_bytes().get(n.len()), None | Some(b'-' | b'_'))
+    })
 }
 
 /// Whether `tail`, what follows `sk-` or `pk-`, is a Helicone key in the
@@ -704,36 +710,25 @@ fn helicone(tail: &str) -> bool {
             .any(|g| g.bytes().any(|b| b != g.as_bytes()[0]))
 }
 
-/// Whether `rest`, what follows a bare `sk-`, reads as three or more words
-/// joined by `-` or `_`, as a slug or a name does (#483): every run between
-/// them a [`word`]. A run of a random body is seldom one, and an id of hex
-/// digits is none: Langfuse's keys are `lf-` and a UUID, and OpenRouter's
-/// `v1-` and hex, and a provider this code does not know may do the same,
-/// so a slug that ends in a blog's id or a UUID is taken for a key. Two
-/// words are not a slug: one hyphen in 22 characters of base64url, as in
-/// LiteLLM's keys, is common, and two runs of lower-case letters each
-/// reads as a word too often (`muspqcwgh8-…`), while a slug of 20
-/// characters or more with a digit has more (`learn-tutorial-2024-intro`).
-fn slug(rest: &str) -> bool {
-    word_runs(rest).is_some_and(|n| n >= 3)
-}
-
-/// How many runs `rest` has between `-` and `_`, if every one is a [`word`].
+/// How many runs `rest` has between `-` and `_`, if every one is a [`word`]:
+/// if it reads as words, as the placeholder of a Langfuse key does
+/// (`sk-lf-prefixed`, `sk-lf-YOUR_SECRET_KEY`). An id of hex digits is no
+/// word, nor is a run of a random body, most of the time.
 fn word_runs(rest: &str) -> Option<usize> {
     rest.split(['-', '_'])
         .filter(|r| !r.is_empty())
         .try_fold(0, |n, r| word(r).then_some(n + 1))
 }
 
-/// Whether `run` is a word of a slug: a number, or words of letters and
+/// Whether `run` reads as a word: a number, or words of letters and
 /// then the digits of a number, if any (`python3`, `Part2`, `API2`). The
 /// letters are one word in capitals (`API`), or words in camel case: lower
 /// case first, if any (`learn`), then each a capital and three or more
 /// lower-case letters (`Learn`, `learnPython`), with digits only before a
 /// capital (`Python3Developers`), and never five consonants in a row
 /// ([`consonants`]). A random body mixes them in ways a word does not
-/// (`x9fq`, `aB`, `Ab7c`, `kvjnrytbzcw`), and so do some words, which are
-/// taken for a key (`k8s`, `3rd`, `XGBoost`, `To`, `lengths`, `https`).
+/// (`x9fq`, `aB`, `Ab7c`, `kvjnrytbzcw`), and so do some words, which after
+/// `sk-lf-` make a key (`k8s`, `3rd`, `XGBoost`, `To`, `lengths`, `https`).
 fn word(run: &str) -> bool {
     let b = run.as_bytes();
     if consonants(b) {
@@ -1282,15 +1277,25 @@ mod tests {
                 format!("sk-{}-{}", body(36, 10, B62), body(37, 11, B62)),
                 sk,
             ),
-            // The same in lower case, two runs that read as words, or would
-            // with no limit of consonants (the review of 4b38862): two words
-            // are no slug.
+            // The same in lower case, in runs that read as words, or would
+            // with no limit of consonants (the reviews of 4b38862 and
+            // 5c79a37): words after `sk-` are a key.
             (format!("sk-{}-{}", "muspqcwgh8", "kvjnrytbzcw"), sk),
             (
                 format!("sk-{}8-{}", body(65, 9, LOWER), body(66, 11, LOWER)),
                 sk,
             ),
             (format!("sk-{}-{}", "kavomebuxi8", "tolerifan"), sk),
+            (format!("sk-{}-{}-{}", "qavomebu8", "toler", "ivanog"), sk),
+            (
+                format!(
+                    "sk-{}-{}-{}2",
+                    body(67, 8, LOWER),
+                    body(68, 5, LOWER),
+                    body(69, 6, LOWER)
+                ),
+                sk,
+            ),
             // Anthropic's cut short.
             (
                 format!("sk-ant-api03-{}", hyphenated(38, 40, 9, 8)),
@@ -1308,7 +1313,7 @@ mod tests {
 
     #[test]
     fn sk_keys_in_their_real_shapes() {
-        // #483: the rule that leaves slugs out still takes every format.
+        // #483: the rule that leaves a name out still takes every format.
         for (key, kind) in sk_keys() {
             let k = format!("[secret: {kind}]");
             let cases = [
@@ -1346,13 +1351,13 @@ mod tests {
     }
 
     #[test]
-    fn a_provider_s_mark_makes_words_a_key() {
-        // #483: after a provider's mark (`sk-ant-`, a family), what reads as
-        // words is a key all the same, as an operator may choose it, and so
-        // is a Helicone key with no digit: every run here is a word, which
-        // after a bare `sk-` would make a slug of it. Helicone's groups as
-        // words: four of 7 lower-case letters, none with five consonants
-        // in a row.
+    fn words_after_sk_are_a_key() {
+        // #483: what reads as words after `sk-` is a key all the same, but
+        // after a name that is none (`SK_NAMES`): after a provider's mark
+        // (`sk-ant-`, a family) an operator may choose them, and a random
+        // body of lower-case letters may read as words. So is a Helicone
+        // key with no digit. Helicone's groups as words: four of 7
+        // lower-case letters, none with five consonants in a row.
         let hel = ["fake", "only", "test", "demo"]
             .map(|w| format!("{w}key"))
             .join("-");
@@ -1395,24 +1400,19 @@ mod tests {
             (format!("sk-helicone-{under}"), SK),
             (format!("pk-helicone-{hel}"), HELICONE),
             (format!("pk-helicone-eu-rl-{hel}"), HELICONE),
+            // Words with a digit after a bare `sk-`.
+            (format!("sk-{}-2024", words(19)), SK),
+            (format!("sk-blog-tutorial-{}", "2024-intro"), SK),
         ];
         for (key, kind) in &keys {
             assert_eq!(known(key), Some(*kind), "{key}");
-        }
-        for rest in [
-            format!("ant-usr-{}", words(20)),
-            "ant-colony-optimization-2024-tutorial-part-1".to_string(),
-            format!("proj-{}-2024", words(19)),
-            format!("lf-{}-2024", words(19)),
-            hel.clone(),
-        ] {
-            assert!(slug(&rest), "{rest}");
         }
         // Near them, not keys: short after `sk-ant-` or `lf-`, the prefix
         // in prose, words or a placeholder after `lf-` with no digit,
         // Langfuse's public key, `pk-` with no `helicone-`, a group of 6 or
         // a part that is not Helicone's (and no digit), the placeholders of
-        // Helicone's documentation, and words after a bare `sk-`.
+        // Helicone's documentation, and words with no digit after a bare
+        // `sk-`.
         for t in [
             format!("sk-ant-{}", words(19)),
             format!("sk-lf-{}", "secret1"),
@@ -1430,17 +1430,17 @@ mod tests {
             "sk-helicone-xxxxxxx-xxxxxxx-xxxxxxx-xxxxxxx".to_string(),
             "sk-helicone-rrrrrrr-xxxxxxx-vvvvvvv-wwwwwww".to_string(),
             "pk-helicone-xxxxxxx-xxxxxxx-xxxxxxx-xxxxxxx".to_string(),
-            format!("sk-{}-2024", words(19)),
         ] {
             assert_eq!(known(&t), None, "{t}");
         }
     }
 
     #[test]
-    fn slugs_after_sk_are_not_keys() {
-        // #483: `sk-` and 20 characters with a digit were taken for a key.
-        // The hyphens of a slug separate words, and the name of
-        // scikit-learn starts many: alone or in a URL (#280), none is one.
+    fn a_name_after_sk_is_no_key() {
+        // #483: `sk-` and 20 characters with a digit were taken for a key,
+        // and the name of scikit-learn starts many a slug: alone or in a URL
+        // (#280), none is one, whatever follows the name (the review of
+        // 5c79a37), nor is the slug of a company of the SK group.
         let slug = "sk-learn-tutorial-2024-intro";
         let texts = [
             slug.to_string(),
@@ -1455,9 +1455,20 @@ mod tests {
             "https://example.com/wiki/sk-Learn-Python3-Tutorial-Part2-Intro".to_string(),
             "https://example.com/sk-learn-Python3Developers-guide-2024".to_string(),
             "https://example.com/sk-learn-RandomForestClassifier-API-v1-2".to_string(),
-            "https://example.com/news/sk-hynix-q3-2024-earnings-record-high".to_string(),
             "https://example.com/blog/sk-learn-rhythm-of-mysql-and-html5-in-2024".to_string(),
             "https://exemplo.com.br/sk-learn-aprendizado-de-maquina-em-2024".to_string(),
+            // Whatever follows the name: two words, five consonants in a
+            // row, digits between letters, a blog's id, a UUID.
+            "https://example.com/sk-learn-introduction2024".to_string(),
+            "https://example.com/sk-learn-strengths-and-weaknesses-2024".to_string(),
+            "https://example.com/sk-learn-on-k8s-in-2024".to_string(),
+            "https://medium.com/@autor/sk-learn-pipelines-explained-3f9a2c1b7e4d".to_string(),
+            "https://example.com/sk-learn-6f1c2d3e-4b5a-6978-8a9b-0c1d2e3f4a5b".to_string(),
+            // The SK group's companies, in any case.
+            "https://example.com/news/sk-hynix-q3-2024-earnings-record-high".to_string(),
+            "https://example.com/news/sk-Hynix-Q3-2024-Earnings-Record".to_string(),
+            "https://example.com/news/sk-telecom-5g-network-in-2024".to_string(),
+            "https://example.com/news/sk-innovation-battery-plant-2025".to_string(),
             // Words joined by `_`.
             "sk-learn_tutorial_2024_intro_to_machine_learning_part_3".to_string(),
             // The formats written about.
@@ -1481,36 +1492,34 @@ mod tests {
             )),
             format!("https://example.com/blog/{slug} e OPENAI_API_KEY=[secret: {what}]")
         );
-        // An id of hex digits is no word: Langfuse's keys are `sk-lf-` and a
-        // UUID, so a slug that ends in a blog's id or a UUID is taken for
-        // one, as are words whose digits fall between lower-case letters,
-        // words with five consonants in a row, and two words alone (one
-        // hyphen in LiteLLM's keys is common).
-        for text in [
-            "https://medium.com/@autor/sk-learn-pipelines-explained-3f9a2c1b7e4d",
-            "https://example.com/sk-learn-6f1c2d3e-4b5a-6978-8a9b-0c1d2e3f4a5b",
-            "https://example.com/sk-learn-on-k8s-in-2024",
-            "https://example.com/sk-learn-strengths-and-weaknesses-2024",
-            "https://example.com/sk-learn-introduction2024",
-        ] {
-            assert_eq!(kind(text), Some(SK), "{text}");
-        }
-        // After a provider's mark, words are a key, as an operator may choose
-        // them: a slug that starts with one is taken for one.
+        // Any other slug after `sk-` is taken for a key: by its shape it
+        // cannot be told from a random body of lower-case letters and
+        // digits, nor from words an operator chose after a provider's mark.
+        // So is a name with no `-` or `_` after it, or not right after
+        // `sk-`.
         for (text, want) in [
             (
                 "https://example.com/sk-ant-colony-optimization-2024-tutorial-part-1",
                 ANTHROPIC,
             ),
             ("https://example.com/sk-proj-management-tips-for-2024", SK),
+            ("https://example.com/sk-planner-tutorial-2024-intro", SK),
+            ("https://example.com/sk-learner-tutorial-2024-intro", SK),
+            ("https://example.com/sk-learn2024-tutorial-intro", SK),
+            ("https://example.com/sk-my-learn-tutorial-2024", SK),
         ] {
             assert_eq!(kind(text), Some(want), "{text}");
         }
+        assert!(named("learn"));
+        assert!(named("LEARN_x"));
+        assert!(!named("lear"));
+        assert!(!named("learn.x"));
     }
 
     #[test]
-    fn words_of_a_slug() {
-        // #483: what reads as a word, and what a random body gives.
+    fn what_reads_as_words() {
+        // #483: what reads as a word (a placeholder after `sk-lf-`), and
+        // what a random body gives.
         for w in [
             "learn",
             "Learn",
@@ -1561,8 +1570,6 @@ mod tests {
         assert_eq!(word_runs("learn-tutorial_2024--intro"), Some(4));
         assert_eq!(word_runs("--"), Some(0));
         assert_eq!(word_runs("learn-kvjnrytbzcw"), None);
-        assert!(!slug("learn-introduction2024"));
-        assert!(slug("learn-tutorial-2024"));
     }
 
     #[test]

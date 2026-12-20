@@ -463,10 +463,10 @@ fn worded_keys() -> Vec<(String, &'static str)> {
     ]
 }
 
-/// #483: the keys the review of 4b38862 found loose, built at run time: a
-/// Langfuse key its operator set with no digit, and one in LiteLLM's shape
-/// (`sk-` and 22 characters of base64url) whose hyphen leaves two runs of
-/// lower-case letters.
+/// #483: the keys the reviews of 4b38862 and 5c79a37 found loose, built at
+/// run time: a Langfuse key its operator set with no digit, and keys in
+/// LiteLLM's shape (`sk-` and 22 characters of base64url) whose hyphens
+/// leave two or three runs of lower-case letters that read as words.
 fn review_keys() -> Vec<(String, &'static str)> {
     vec![
         (format!("sk-lf-{}", "NqVpZmtKaXwr"), "an API key (sk-)"),
@@ -474,30 +474,41 @@ fn review_keys() -> Vec<(String, &'static str)> {
             format!("sk-{}-{}", "muspqcwgh8", "kvjnrytbzcw"),
             "an API key (sk-)",
         ),
+        (
+            format!("sk-{}-{}-{}", "qavomebu8", "toler", "ivanog"),
+            "an API key (sk-)",
+        ),
     ]
 }
 
+/// #483: slugs that start with the name of scikit-learn, as the review of
+/// 5c79a37 wrote them: two words, and a word with five consonants in a row.
+const SLUGS: [&str; 3] = [
+    "https://example.com/blog/sk-learn-tutorial-2024-intro",
+    "https://example.com/sk-learn-introduction2024",
+    "https://example.com/sk-learn-strengths-and-weaknesses-2024",
+];
+
 /// #483: the key whose hyphens leave only short runs, keys whose runs all
 /// read as words after a provider's mark or in a provider's shape, and the
-/// keys of the review of 4b38862, in a URL (where the path's dots keep them
-/// from being a random-looking string), are refused in a body, masked in
-/// the user's message, and found and masked in the history by `verify`; the
-/// slug of scikit-learn beside them is none of that.
+/// keys of the reviews, in a URL (where the path's dots keep them from being
+/// a random-looking string), are refused in a body, masked in the user's
+/// message, and found and masked in the history by `verify`; a slug of
+/// scikit-learn beside them is none of that.
 #[test]
 fn an_sk_key_with_short_runs_is_caught_everywhere_and_a_slug_is_not() {
     let mut keys = vec![(short_runs_key(), "an Anthropic API key")];
     keys.extend(worded_keys());
     keys.extend(review_keys());
-    for (key, kind) in &keys {
-        caught_everywhere_beside_a_slug(key, kind);
+    for (i, (key, kind)) in keys.iter().enumerate() {
+        caught_everywhere_beside_a_slug(key, kind, SLUGS[i % SLUGS.len()]);
     }
 }
 
-/// The checks of the test above for `key`, of `kind`.
-fn caught_everywhere_beside_a_slug(key: &str, kind: &str) {
+/// The checks of the test above for `key`, of `kind`, beside `slug`.
+fn caught_everywhere_beside_a_slug(key: &str, kind: &str, slug: &str) {
     let tail = &key[key.len().saturating_sub(20)..];
     let url = format!("https://console.example.com/keys/{key}/edit");
-    let slug = "https://example.com/blog/sk-learn-tutorial-2024-intro";
     let masked = format!("https://console.example.com/keys/[secret: {kind}]/edit");
     let mut s = Store::open_in_memory(Actor::default()).unwrap();
     let mut new = NewItem::new(Kind::Note, "Key");
