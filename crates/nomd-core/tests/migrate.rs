@@ -756,9 +756,11 @@ fn a_session_with_an_id_before_0030_was_opened_by_claude_codes_hooks() {
 /// #664: 0033 marks what the owner told to wait before the mark existed,
 /// when the reason was the mark and the wait the item has is the one their
 /// answer left. The answer is told by its write (review of ebf6e58): in one
-/// write, from awaiting_owner to blocked, the question replaced by the
-/// reason, and its section (`Owner's answer (<date>, <via>) to: <question>`,
-/// the alternative marked `[keeps it waiting]`) appended to the body; and no
+/// write (events one after the other, a second apart at most, and no call
+/// or delivery that saw the status without the body: review of 49c7664), to
+/// blocked with the reason an answer gives, and the body ending with its
+/// section (`Owner's answer (<date>, <via>) to: <question>`, the
+/// alternative marked `[keeps it waiting]`, the comment after it); and no
 /// change of the status or the reason since, other than one undone or a
 /// branch discard.
 ///
@@ -768,10 +770,17 @@ fn a_session_with_an_id_before_0030_was_opened_by_claude_codes_hooks() {
 /// outside that starts with the same words (review of ace351b), or (review
 /// of ebf6e58) to another and back to the owner's words; one blocked again
 /// by hand with the owner's words after it moved on; one blocked by hand
-/// whose body was written right after, with an older answer in it; one
-/// whose status, reason and body were not one write. Marked: the answer as
-/// it was written, over a body with trailing whitespace, and one a branch
-/// discard put back as the answer left it. The marked ones are released.
+/// whose body was written right after, not ending with a section; one
+/// whose status, reason and body were not one write; (review of 49c7664)
+/// one blocked by hand from awaiting_owner whose body got the section, word
+/// for word, from an `update_item` right after: in a conversation, whose
+/// call is recorded, or by a person, a minute later. Marked: the answer as
+/// it was written, over a body with trailing whitespace; one a branch
+/// discard put back as the answer left it; (review of 49c7664) the answer
+/// whose body, question or status changed between its read and its write,
+/// which the history records as what it found, not what its text was built
+/// on; answers with a comment of one line (in the reason too) and of
+/// several (only in the body). The marked ones are released.
 #[test]
 fn what_the_owner_told_to_wait_before_0033_waits_for_their_go_ahead() {
     let tmp = tempfile::tempdir().unwrap();
@@ -856,18 +865,94 @@ fn what_the_owner_told_to_wait_before_0033_waits_for_their_go_ahead() {
         rusqlite::params![why, outside, answered, said, later],
     )
     .unwrap();
+    // Review of 49c7664: what a write found against what an answer's text
+    // was built on, and two writes that read as one answer.
+    let commented = format!("{why}; after the trip");
+    let one_line = "Owner's answer (2026-12-14, chat) to: Now?\n\
+                    b) wait: until you release it [keeps it waiting]\nafter the trip";
+    let lines = "Owner's answer (2026-12-14, cli) to: Now?\n\
+                 b) wait: until you release it [keeps it waiting]\nafter the trip\nand the audit";
+    conn.execute_batch("INSERT INTO sessions(id, external_id) VALUES (1, 'one')")
+        .unwrap();
+    conn.execute(
+        "INSERT INTO items(id, kind, title, search_title, status, blocked_reason)
+         VALUES (13, 'task', 'appended in a call', 'appended in a call', 'blocked', ?1),
+                (14, 'task', 'appended later', 'appended later', 'blocked', ?1),
+                (15, 'task', 'body changed', 'body changed', 'blocked', ?1),
+                (16, 'task', 'asked again', 'asked again', 'blocked', ?1),
+                (17, 'task', 'started', 'started', 'blocked', ?1),
+                (18, 'task', 'one line', 'one line', 'blocked', ?2),
+                (19, 'task', 'lines', 'lines', 'blocked', ?1)",
+        [why, commented.as_str()],
+    )
+    .unwrap();
+    let t = "2026-12-14T10:00:00Z";
+    conn.execute(
+        "INSERT INTO events(id, target_type, target_id, action, field, old_value, new_value,
+                            session_id, branch, at)
+         VALUES (100, 'item', '13', 'update', 'status', 'awaiting_owner', 'blocked', 1, 'main', ?6),
+                (101, 'item', '13', 'update', 'blocked_reason', 'Now?', ?1, 1, 'main', ?6),
+                (102, 'item', '13', 'update', 'choices', 'a\tnow\nb\twait', NULL, 1, 'main', ?6),
+                (103, 'item', '13', 'update', 'body', 'Context.', ?3, 1, 'main', ?6),
+                (110, 'item', '14', 'update', 'status', 'awaiting_owner', 'blocked', NULL, 'main', ?6),
+                (111, 'item', '14', 'update', 'blocked_reason', 'Now?', ?1, NULL, 'main', ?6),
+                (112, 'item', '14', 'update', 'choices', 'a\tnow\nb\twait', NULL, NULL, 'main', ?6),
+                (113, 'item', '14', 'update', 'body', 'Context.', ?3, NULL, 'main',
+                 '2026-12-14T10:01:00Z'),
+                (120, 'item', '15', 'update', 'body', 'Context.', 'Changed meanwhile.', 1, 'main', ?6),
+                (121, 'item', '15', 'update', 'status', 'awaiting_owner', 'blocked', NULL, 'main', ?6),
+                (122, 'item', '15', 'update', 'blocked_reason', 'Now?', ?1, NULL, 'main', ?6),
+                (123, 'item', '15', 'update', 'choices', 'a\tnow\nb\twait', NULL, NULL, 'main', ?6),
+                (124, 'item', '15', 'update', 'body', 'Changed meanwhile.', ?3, NULL, 'main',
+                 '2026-12-14T10:00:01Z'),
+                (130, 'item', '16', 'update', 'status', 'awaiting_owner', 'blocked', NULL, 'main', ?6),
+                (131, 'item', '16', 'update', 'blocked_reason', 'Now, really?', ?1, NULL, 'main', ?6),
+                (132, 'item', '16', 'update', 'choices', 'a\tnow\nb\twait', NULL, NULL, 'main', ?6),
+                (133, 'item', '16', 'update', 'body', NULL, ?4, NULL, 'main', ?6),
+                (140, 'item', '17', 'update', 'status', 'in_progress', 'blocked', 1, 'main', ?6),
+                (141, 'item', '17', 'update', 'blocked_reason', NULL, ?1, 1, 'main', ?6),
+                (142, 'item', '17', 'update', 'claimed_by', 'session-9', NULL, 1, 'main', ?6),
+                (143, 'item', '17', 'update', 'body', NULL, ?4, 1, 'main', ?6),
+                (150, 'item', '18', 'update', 'status', 'awaiting_owner', 'blocked', 1, 'main', ?6),
+                (151, 'item', '18', 'update', 'blocked_reason', 'Now?', ?2, 1, 'main', ?6),
+                (152, 'item', '18', 'update', 'body', NULL, ?5, 1, 'main', ?6),
+                (160, 'item', '19', 'update', 'status', 'awaiting_owner', 'blocked', NULL, 'main', ?6),
+                (161, 'item', '19', 'update', 'blocked_reason', 'Now?', ?1, NULL, 'main', ?6),
+                (162, 'item', '19', 'update', 'body', 'Context.', ?7, NULL, 'main', ?6)",
+        rusqlite::params![
+            why,
+            commented,
+            answered,
+            said,
+            one_line,
+            t,
+            format!("Context.\n\n{lines}")
+        ],
+    )
+    .unwrap();
+    // 13's section came from an update_item, a call of its own: it saw the
+    // status without the body. One that saw both, or neither, says nothing.
+    conn.execute(
+        "INSERT INTO calls(session_id, via, name, seen_event, seen_injection, at)
+         VALUES (1, 'mcp', 'set_status', 99, 0, ?1),
+                (1, 'mcp', 'update_item', 102, 0, ?1),
+                (1, 'mcp', 'show', 103, 0, ?1)",
+        [t],
+    )
+    .unwrap();
     drop(conn);
 
     let mut s = Store::open(&path, Actor::default()).unwrap();
     assert_eq!(version(&path), db::schema_version());
+    let waits = [2, 7, 15, 16, 17, 18, 19];
     let mut told: Vec<i64> = s.owner_waits().unwrap().iter().map(|i| i.id).collect();
     told.sort_unstable();
-    assert_eq!(told, [2, 7]);
-    let marked: Vec<i64> = (1..=12)
+    assert_eq!(told, waits);
+    let marked: Vec<i64> = (1..=19)
         .filter(|&id| s.get_item(id).unwrap().owner_wait)
         .collect();
-    assert_eq!(marked, [2, 7]);
-    for id in [2, 7] {
+    assert_eq!(marked, waits);
+    for id in waits {
         let r = s
             .answer_owner(id, &nomd_core::OwnerAnswer::Release(None), "cli", false)
             .unwrap();
