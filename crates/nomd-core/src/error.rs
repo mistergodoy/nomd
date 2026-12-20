@@ -54,15 +54,18 @@ impl Error {
 
     /// A write refused inside [`crate::Store::atomically`] after SQLite
     /// undid its whole transaction by itself (an interrupt, a full disk, a
-    /// trigger's `RAISE(ROLLBACK)`; reviews of 52bda82 and 64b70c2):
-    /// [`rusqlite::ffi::SQLITE_ABORT_ROLLBACK`], whether the Store refused
-    /// it before it began or its commit hook refused to commit it.
+    /// trigger's `RAISE(ROLLBACK)`; reviews of 52bda82 and 64b70c2), or
+    /// after a rollback of part of it failed, which dooms all of it (review
+    /// of cdc5fd9): [`rusqlite::ffi::SQLITE_ABORT_ROLLBACK`], whether the
+    /// Store refused it before it began or its commit hook refused to
+    /// commit it.
     pub(crate) fn undone_atomically() -> Self {
         Error::Sqlite(rusqlite::Error::SqliteFailure(
             rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ABORT_ROLLBACK),
             Some(
-                "the database undid this operation's whole transaction (an interrupt, a full \
-                 disk): nothing it wrote stays, and it writes nothing more"
+                "the database undid this operation's whole transaction, or could not undo a \
+                 part of it (an interrupt, a full disk, no memory left): nothing it wrote \
+                 stays, and it writes nothing more"
                     .to_owned(),
             ),
         ))

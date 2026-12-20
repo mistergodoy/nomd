@@ -2204,3 +2204,55 @@ fn nothing_is_committed_apart_once_sqlite_undid_atomically() {
     s.record_call("toolu_3", None, None, None).unwrap();
     assert_eq!(calls(&s), 1);
 }
+
+/// What `f` returns, refused at the end of `atomically` because SQLite
+/// undid its transaction (review of cdc5fd9), is dropped only once the
+/// transaction and the store are put back: a value whose `Drop` panics
+/// does not leave, to a caller that catches the panic, a store whose
+/// commit hook refuses every later write.
+#[test]
+fn what_atomically_returns_is_dropped_once_it_ended() {
+    struct PanicsWhenDropped;
+    impl Drop for PanicsWhenDropped {
+        fn drop(&mut self) {
+            panic!("a Drop that panics, in a test");
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let mut s = Store::open(&path, actor("main")).unwrap();
+    s.set_base_branch("main").unwrap();
+    let id = task(&mut s, "Parser");
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other.busy_timeout(std::time::Duration::ZERO).unwrap();
+    s.connection()
+        .execute_batch(
+            "CREATE TEMP TRIGGER undo_all BEFORE UPDATE OF title ON items
+             WHEN NEW.title = 'Parser, undone'
+             BEGIN SELECT RAISE(ROLLBACK, 'undone by SQLite'); END;",
+        )
+        .unwrap();
+    let retitle = |title: &str| ItemPatch {
+        title: Some(title.into()),
+        ..ItemPatch::default()
+    };
+
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        s.atomically(|s| {
+            let undone = s.update_item(id, retitle("Parser, undone"));
+            assert!(matches!(undone, Err(Error::Invalid(_))), "{undone:?}");
+            Ok(PanicsWhenDropped)
+        })
+        .map(std::mem::forget)
+    }));
+    assert!(caught.is_err(), "the Drop panicked");
+    assert!(s.connection().is_autocommit());
+    assert_eq!(s.base_branch(), Some("main"));
+    takes_the_write_lock(&other).unwrap();
+    // The store writes on as before, each write its own.
+    s.update_item(id, retitle("Parser, fast")).unwrap();
+    let title: String = other
+        .query_row("SELECT title FROM items WHERE id = ?1", [id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(title, "Parser, fast");
+}

@@ -327,34 +327,24 @@ struct Atomic {
     /// it undid by itself (a write made by `self.conn` directly, in
     /// autocommit, such as the record of a tool call).
     refusing: Arc<AtomicBool>,
+    /// A rollback of it, or of a savepoint of it, failed even when tried
+    /// again (review of cdc5fd9: SQLite could not even prepare the
+    /// `ROLLBACK`, out of memory): its transaction is still open, with
+    /// writes that must not stay. What is left of it is refused, as once
+    /// SQLite undid it, and its end undoes it all.
+    doomed: bool,
+    /// The outermost ended with its transaction still open, its
+    /// `ROLLBACK` failed ([`Atomic::doomed`]): no `atomically` runs, but
+    /// the transaction holds the write lock until the next write of the
+    /// store, or the next `atomically`, undoes it before it begins (each
+    /// is refused while it cannot), or until the store is dropped (closing
+    /// the connection undoes it).
+    stranded: bool,
 }
 
-/// The transaction of one write ([`Store::write_with`]): its own, or a
-/// savepoint of the one [`Store::atomically`] holds.
-enum Tx<'c> {
-    Own(rusqlite::Transaction<'c>),
-    Within(rusqlite::Savepoint<'c>),
-}
-
-impl std::ops::Deref for Tx<'_> {
-    type Target = Connection;
-
-    fn deref(&self) -> &Connection {
-        match self {
-            Tx::Own(t) => t,
-            Tx::Within(s) => s,
-        }
-    }
-}
-
-impl Tx<'_> {
-    fn commit(self) -> rusqlite::Result<()> {
-        match self {
-            Tx::Own(t) => t.commit(),
-            Tx::Within(s) => s.commit(),
-        }
-    }
-}
+/// Times [`Store::try_undo`] runs a `ROLLBACK` that fails with the
+/// transaction still open, in all.
+const UNDO_TRIES: usize = 3;
 
 /// Says whether the caller gave up on what the store is doing for it: the
 /// MCP server's, when the client cancelled the call (#314).
@@ -501,9 +491,26 @@ impl Store {
     /// transaction of its own, is refused when it would commit: while it
     /// runs, the outermost sets a commit hook on the connection that lets
     /// through only its own `COMMIT` (the connection's only commit hook).
+    ///
+    /// A rollback that fails (review of cdc5fd9: SQLite could not even
+    /// prepare the `ROLLBACK`, out of memory) is tried again after freeing
+    /// what memory the connection can (its prepared statements, its page
+    /// cache). One inside another that still cannot undo its savepoint
+    /// undoes the whole transaction, which can no longer commit without
+    /// what it wrote: the outer one goes on as when SQLite undoes it all.
+    /// If even that, or the outermost's `ROLLBACK`, keeps failing, the
+    /// transaction is refused all that is left of it and, once the
+    /// outermost ends, stranded, still open: the base the store says it has is
+    /// the one the connection reads in it, and the next write of the store
+    /// undoes it before it begins, or is refused. A write that goes around
+    /// the Store's (the record of a tool call) runs in it and is undone
+    /// with it. And nothing `f` returns is dropped before the transaction
+    /// and the store are put back: a value whose `Drop` panics would skip
+    /// that.
     pub fn atomically<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         self.check_interrupt()?;
-        // Inside one SQLite undid, a savepoint would begin a transaction.
+        // Inside one SQLite undid, a savepoint would begin a transaction;
+        // one stranded is undone first.
         self.check_atomic()?;
         let nested = self.atomic.is_some();
         self.conn.execute_batch(if nested {
@@ -511,33 +518,28 @@ impl Store {
         } else {
             "BEGIN IMMEDIATE"
         })?;
-        // What undoing it puts back: the base as the database has it now.
-        let base = match base_branch_of(&self.conn) {
-            Ok(base) => base,
-            Err(e) => {
-                let kept = self.base_branch.take();
-                self.undo_atomically(nested, kept);
-                return Err(e.into());
-            }
-        };
-        self.base_branch = base.clone();
         if !nested {
-            let refusing = Arc::new(AtomicBool::new(true));
-            let refuses = Arc::clone(&refusing);
-            let hook = self
-                .conn
-                .commit_hook(Some(move || refuses.load(Ordering::SeqCst)));
-            if let Err(e) = hook {
-                self.undo_atomically(nested, base);
-                return Err(e.into());
-            }
+            // From here on whatever undoes it finds it.
             self.atomic = Some(Atomic {
-                began_with: base.clone(),
-                refusing,
+                began_with: self.base_branch.clone(),
+                refusing: Arc::new(AtomicBool::new(true)),
+                doomed: false,
+                stranded: false,
             });
         }
+        let base = match self.begin_atomically(nested) {
+            Ok(base) => base,
+            Err(e) => {
+                let kept = self.base_branch.clone();
+                self.undo_atomically(nested, kept);
+                if !nested {
+                    self.leave_atomically();
+                }
+                return Err(e);
+            }
+        };
         let out = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self))) {
-            Ok(out) => out.and_then(|v| self.end_atomically(nested).map(|()| v)),
+            Ok(out) => out,
             Err(panic) => {
                 self.undo_atomically(nested, base);
                 if !nested {
@@ -546,14 +548,35 @@ impl Store {
                 std::panic::resume_unwind(panic)
             }
         };
-        if out.is_err() {
+        let ended = match &out {
+            Ok(_) => self.end_atomically(nested),
+            Err(_) => Ok(()),
+        };
+        if out.is_err() || ended.is_err() {
             // A commit that failed may leave the transaction open.
             self.undo_atomically(nested, base);
         }
         if !nested {
             self.leave_atomically();
         }
-        out
+        // What `f` returned, refused at the end, is dropped only now.
+        ended.and(out)
+    }
+
+    /// What [`Store::atomically`] does once its transaction (or its
+    /// savepoint, when `nested`) began: reads the base as the database has
+    /// it now, which undoing it puts back, and the outermost sets its
+    /// commit hook.
+    fn begin_atomically(&mut self, nested: bool) -> Result<Option<String>> {
+        let base = base_branch_of(&self.conn)?;
+        self.base_branch = base.clone();
+        if !nested && let Some(outermost) = &mut self.atomic {
+            outermost.began_with = base.clone();
+            let refuses = Arc::clone(&outermost.refusing);
+            self.conn
+                .commit_hook(Some(move || refuses.load(Ordering::SeqCst)))?;
+        }
+        Ok(base)
     }
 
     /// Commits what [`Store::atomically`] began (releases its savepoint,
@@ -580,34 +603,82 @@ impl Store {
 
     /// The outermost [`Store::atomically`] ended, its transaction committed
     /// or undone: its commit hook goes. If taking it off fails, the hook
-    /// stays but lets every commit through.
+    /// stays but lets every commit through. With its transaction still
+    /// open (its `ROLLBACK` failed: review of cdc5fd9), it stays instead,
+    /// stranded, its hook refusing every commit.
     fn leave_atomically(&mut self) {
-        if let Some(outermost) = self.atomic.take() {
-            outermost.refusing.store(false, Ordering::SeqCst);
-            let _ = self.conn.commit_hook(None::<fn() -> bool>);
+        let Some(outermost) = &mut self.atomic else {
+            return;
+        };
+        if !self.conn.is_autocommit() {
+            outermost.doomed = true;
+            outermost.stranded = true;
+            return;
         }
+        outermost.refusing.store(false, Ordering::SeqCst);
+        self.atomic = None;
+        let _ = self.conn.commit_hook(None::<fn() -> bool>);
     }
 
     /// Undoes what [`Store::atomically`] began (its transaction, or its
     /// savepoint when `nested`) and puts back the base branch the database
     /// has once it is undone: `base`, the one it found when it began; or,
-    /// when SQLite already undid the whole transaction, the one the
+    /// when the whole transaction is undone (by SQLite itself, or by one
+    /// inside another that could not undo only its savepoint), the one the
     /// outermost began with, since under one inside another `base` may be
-    /// one the outer set and SQLite took away (review of 52bda82).
+    /// one the outer set and the rollback took away (review of 52bda82).
+    /// Not undone (review of cdc5fd9), the transaction is doomed and the
+    /// base is the one the connection reads in it.
     fn undo_atomically(&mut self, nested: bool, base: Option<String>) {
+        let undone = self.conn.is_autocommit()
+            || self
+                .try_undo(if nested {
+                    "ROLLBACK TO atomically; RELEASE atomically"
+                } else {
+                    "ROLLBACK"
+                })
+                .is_ok()
+            || (nested && self.try_undo("ROLLBACK").is_ok());
         if self.conn.is_autocommit() {
             // Some errors end the whole transaction themselves.
             self.base_branch = match &self.atomic {
                 Some(outermost) => outermost.began_with.clone(),
                 None => base,
             };
-        } else {
-            let _ = self.conn.execute_batch(if nested {
-                "ROLLBACK TO atomically; RELEASE atomically"
-            } else {
-                "ROLLBACK"
-            });
+        } else if undone {
             self.base_branch = base;
+        } else {
+            if let Some(outermost) = &mut self.atomic {
+                outermost.doomed = true;
+            }
+            // Each write keeps it as the connection reads it; read again
+            // when it can be.
+            if let Ok(read) = base_branch_of(&self.conn) {
+                self.base_branch = read;
+            }
+        }
+    }
+
+    /// Runs `sql`, which undoes the transaction or a savepoint of it; while
+    /// it fails with the transaction still open (SQLite could not even
+    /// prepare it, out of memory: review of cdc5fd9), again, [`UNDO_TRIES`]
+    /// times in all, each after freeing what memory the connection can
+    /// (its prepared statements, its page cache). Ok once it ran, or once
+    /// SQLite undid the whole transaction by itself; the last error, if it
+    /// never did.
+    fn try_undo(&self, sql: &str) -> rusqlite::Result<()> {
+        let mut tries = 1;
+        loop {
+            match self.conn.execute_batch(sql) {
+                Ok(()) => return Ok(()),
+                Err(_) if self.conn.is_autocommit() => return Ok(()),
+                Err(e) if tries == UNDO_TRIES => return Err(e),
+                Err(_) => {
+                    tries += 1;
+                    self.conn.flush_prepared_statement_cache();
+                    let _ = self.conn.release_memory();
+                }
+            }
         }
     }
 
@@ -616,11 +687,34 @@ impl Store {
     /// around, a write would be one of its own, committed apart from the
     /// rest, which was undone; and so would one inside it, and the end of
     /// the outermost would say it all stayed. A write that does not ask
-    /// here is refused by the commit hook when it would commit.
-    fn check_atomic(&self) -> Result<()> {
-        if self.undone_atomically() {
-            return Err(Error::undone_atomically());
+    /// here is refused by the commit hook when it would commit. So with
+    /// one doomed (review of cdc5fd9), whose transaction is still open with
+    /// what must not stay. One stranded, with no `atomically` running, is
+    /// undone first ([`Store::undo_stranded`]).
+    fn check_atomic(&mut self) -> Result<()> {
+        match &self.atomic {
+            None => Ok(()),
+            Some(outermost) if outermost.stranded => self.undo_stranded(),
+            Some(outermost) if outermost.doomed || self.conn.is_autocommit() => {
+                Err(Error::undone_atomically())
+            }
+            Some(_) => Ok(()),
         }
+    }
+
+    /// Undoes the transaction a [`Store::atomically`] left open, its
+    /// `ROLLBACK` failed ([`Atomic::stranded`]), before the store does
+    /// anything more (review of cdc5fd9): undone, or found undone by SQLite
+    /// itself, the store goes on as before it, with the base it began with;
+    /// still not, refused with the error of the `ROLLBACK`.
+    fn undo_stranded(&mut self) -> Result<()> {
+        if !self.conn.is_autocommit() {
+            self.try_undo("ROLLBACK")?;
+        }
+        if let Some(outermost) = &self.atomic {
+            self.base_branch = outermost.began_with.clone();
+        }
+        self.leave_atomically();
         Ok(())
     }
 
@@ -797,7 +891,8 @@ impl Store {
     /// transaction by itself, the one the outermost began with, which the
     /// database has again (review of 64b70c2): not one that `f` set before
     /// and SQLite took away, which the store keeps until the transaction
-    /// ends.
+    /// ends. With its transaction still open, a `ROLLBACK` failed (review
+    /// of cdc5fd9), the one the connection reads in it.
     pub fn base_branch(&self) -> Option<&str> {
         match &self.atomic {
             Some(outermost) if self.undone_atomically() => outermost.began_with.as_deref(),
@@ -872,31 +967,38 @@ impl Store {
     /// holds, inside it). With `register_branch`, a non-base branch the
     /// actor writes on is recorded in `branches` (its writes are pending).
     /// None once the caller gave up ([`Store::set_interrupt`]).
+    ///
+    /// Its transaction is an `atomically`'s (review of cdc5fd9): undone
+    /// the same way, its own or a savepoint of the one under way, a
+    /// `ROLLBACK` that fails included, which a savepoint of rusqlite's
+    /// would leave with what the write did before it failed, for the outer
+    /// one to commit. And the base it compares the branch with is the one
+    /// `atomically` reads under the lock, not kept from the open: another
+    /// process (the start of a session, `nomd branch base`) may have
+    /// changed it since this store opened, and a long-lived one (the MCP
+    /// server) would go on registering the new base as a pending branch
+    /// (#269).
     pub(crate) fn write_with<T>(
         &mut self,
         register_branch: bool,
         f: impl FnOnce(&Writer<'_>) -> Result<T>,
     ) -> Result<T> {
-        self.check_interrupt()?;
-        self.check_atomic()?;
+        self.atomically(|s| s.write_locked(register_branch, f))
+    }
+
+    /// [`Store::write_with`], in its transaction.
+    fn write_locked<T>(
+        &mut self,
+        register_branch: bool,
+        f: impl FnOnce(&Writer<'_>) -> Result<T>,
+    ) -> Result<T> {
         let Store {
             conn,
             actor,
             base_branch,
-            atomic,
             ..
         } = self;
-        let tx = if atomic.is_some() {
-            Tx::Within(conn.savepoint()?)
-        } else {
-            Tx::Own(conn.transaction_with_behavior(TransactionBehavior::Immediate)?)
-        };
-        // Read under the lock, not kept from the open: another process (the
-        // start of a session, `nomd branch base`) may have changed the base
-        // since this store opened, and a long-lived one (the MCP server)
-        // would go on registering the new base as a pending branch (#269).
-        // Inside `atomically`, undoing it puts back the one it found.
-        *base_branch = base_branch_of(&tx)?;
+        let tx = &*conn;
         if register_branch
             && let Some(b) = actor.branch.as_deref()
             && Some(b) != base_branch.as_deref()
@@ -940,7 +1042,7 @@ impl Store {
         let mark: i64 =
             tx.query_row("SELECT coalesce(max(id), 0) FROM events", [], |r| r.get(0))?;
         let w = Writer {
-            conn: &tx,
+            conn: tx,
             actor: &*actor,
         };
         let out = f(&w)?;
@@ -950,7 +1052,6 @@ impl Store {
         {
             crate::branch::resume_if_resolved(&w, b, mark)?;
         }
-        tx.commit()?;
         Ok(out)
     }
 
@@ -5892,6 +5993,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     /// Another session starts, and takes the topic off the first item,
     /// between one session's read of the to-do list and its claim of the
@@ -5991,5 +6093,253 @@ mod tests {
                 .unwrap(),
             second
         );
+    }
+
+    /// Makes SQLite refuse to prepare, on `s`'s connection, the next
+    /// `refusals` rollbacks of the whole transaction (with `whole`) and to
+    /// a savepoint of it (with `savepoints`), as it would out of memory
+    /// (review of cdc5fd9): not authorized. With `usize::MAX`, until it is
+    /// set to 0.
+    fn refuse_rollbacks(s: &mut Store, whole: bool, savepoints: bool, refusals: &Arc<AtomicUsize>) {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
+        let refusals = Arc::clone(refusals);
+        s.connection_mut()
+            .authorizer(Some(move |ctx: AuthContext<'_>| {
+                let rollback = match ctx.action {
+                    AuthAction::Transaction {
+                        operation: TransactionOperation::Rollback,
+                    } => whole,
+                    AuthAction::Savepoint {
+                        operation: TransactionOperation::Rollback,
+                        ..
+                    } => savepoints,
+                    _ => false,
+                };
+                if rollback && refusals.load(Ordering::SeqCst) > 0 {
+                    refusals.fetch_sub(1, Ordering::SeqCst);
+                    Authorization::Deny
+                } else {
+                    Authorization::Allow
+                }
+            }))
+            .unwrap();
+    }
+
+    /// A store, on a file, with one task ("Parser", P2) and the base
+    /// branch main; and another connection to it, which gives up at once
+    /// on a held lock.
+    fn store_and_other() -> (tempfile::TempDir, Store, i64, Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        let mut s = Store::open(&db, Actor::default()).unwrap();
+        s.set_base_branch("main").unwrap();
+        let id = s.create_item(NewItem::new(Kind::Task, "Parser")).unwrap();
+        let other = Connection::open(&db).unwrap();
+        other.busy_timeout(std::time::Duration::ZERO).unwrap();
+        (dir, s, id, other)
+    }
+
+    /// Whether `other` takes the write lock now, writing nothing.
+    fn takes_the_write_lock(other: &Connection) -> rusqlite::Result<()> {
+        other.execute_batch("BEGIN IMMEDIATE; ROLLBACK")
+    }
+
+    fn retitle(title: &str) -> ItemPatch {
+        ItemPatch {
+            title: Some(title.into()),
+            ..ItemPatch::default()
+        }
+    }
+
+    fn reprioritize(priority: u8) -> ItemPatch {
+        ItemPatch {
+            priority: Some(priority),
+            ..ItemPatch::default()
+        }
+    }
+
+    /// The base the store says it has, and the one its connection reads.
+    fn bases(s: &Store) -> (Option<String>, Option<String>) {
+        (
+            s.base_branch().map(str::to_owned),
+            base_branch_of(s.connection()).unwrap(),
+        )
+    }
+
+    /// A `ROLLBACK` that SQLite could not prepare (review of cdc5fd9) is
+    /// tried again: `atomically` refused leaves no transaction open, nor
+    /// the write lock, and the base the store keeps is the one the
+    /// database has again.
+    #[test]
+    fn a_rollback_that_fails_is_tried_again() {
+        let (_dir, mut s, id, other) = store_and_other();
+        let refusals = Arc::new(AtomicUsize::new(1));
+        refuse_rollbacks(&mut s, true, false, &refusals);
+
+        let r = s.atomically(|s| {
+            s.set_base_branch("trunk")?;
+            s.update_item(id, retitle("Parser, fast"))?;
+            s.link(id, LinkKind::Related, id)
+        });
+        assert!(matches!(r, Err(Error::Invalid(_))), "{r:?}");
+        assert_eq!(refusals.load(Ordering::SeqCst), 0, "one was refused");
+        assert!(s.connection().is_autocommit());
+        assert_eq!(s.get_item(id).unwrap().title, "Parser");
+        let main = Some("main".to_owned());
+        assert_eq!(bases(&s), (main.clone(), main));
+        takes_the_write_lock(&other).unwrap();
+    }
+
+    /// A `ROLLBACK` that keeps failing (review of cdc5fd9) leaves the
+    /// transaction of `atomically` open, stranded: the base the store says
+    /// it has is the one the connection reads in it, the transaction holds
+    /// the write lock, and every write is refused, committing nothing,
+    /// until one, once SQLite lets the `ROLLBACK` run, undoes it before it
+    /// begins.
+    #[test]
+    fn a_rollback_that_keeps_failing_is_undone_before_the_next_write() {
+        let (_dir, mut s, id, other) = store_and_other();
+        let refusals = Arc::new(AtomicUsize::new(usize::MAX));
+        refuse_rollbacks(&mut s, true, false, &refusals);
+        let not_authorized = |e: &Error| {
+            matches!(e, Error::Sqlite(e)
+                if e.sqlite_error_code()
+                    == Some(rusqlite::ErrorCode::AuthorizationForStatementDenied))
+        };
+
+        let r = s.atomically(|s| {
+            s.set_base_branch("trunk")?;
+            s.update_item(id, retitle("Parser, fast"))?;
+            s.link(id, LinkKind::Related, id)
+        });
+        assert!(matches!(r, Err(Error::Invalid(_))), "{r:?}");
+        assert!(!s.connection().is_autocommit(), "still open");
+        let trunk = Some("trunk".to_owned());
+        assert_eq!(bases(&s), (trunk.clone(), trunk));
+        let busy = takes_the_write_lock(&other).unwrap_err();
+        assert_eq!(
+            busy.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy),
+            "{busy}"
+        );
+        let refused = s.update_item(id, reprioritize(1)).unwrap_err();
+        assert!(not_authorized(&refused), "{refused}");
+        let refused = s.atomically(|_| Ok(())).unwrap_err();
+        assert!(not_authorized(&refused), "{refused}");
+        assert!(!s.connection().is_autocommit());
+
+        refusals.store(0, Ordering::SeqCst);
+        s.update_item(id, reprioritize(1)).unwrap();
+        assert!(s.connection().is_autocommit());
+        let i = s.get_item(id).unwrap();
+        assert_eq!((i.title.as_str(), i.priority), ("Parser", 1));
+        let main = Some("main".to_owned());
+        assert_eq!(bases(&s), (main.clone(), main));
+        takes_the_write_lock(&other).unwrap();
+        let committed: u8 = other
+            .query_row("SELECT priority FROM items WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(committed, 1);
+    }
+
+    /// A write inside `atomically`, or one `atomically` inside another,
+    /// that cannot undo its savepoint (review of cdc5fd9: a savepoint of
+    /// rusqlite's left what the write did before it failed, for the outer
+    /// one to commit) undoes the whole transaction, which can no longer
+    /// commit without what it wrote: the outer one, if it takes the error
+    /// and goes on, writes nothing more and does not say it all stayed, as
+    /// when SQLite undoes it all by itself.
+    #[test]
+    fn a_savepoint_that_cannot_be_undone_undoes_it_all() {
+        let (_dir, mut s, id, other) = store_and_other();
+        s.connection()
+            .execute_batch(
+                "CREATE TEMP TRIGGER refuse BEFORE UPDATE OF title ON items
+                 WHEN NEW.title = 'Parser, refused'
+                 BEGIN SELECT RAISE(ABORT, 'refused in a test'); END;",
+            )
+            .unwrap();
+        let refusals = Arc::new(AtomicUsize::new(usize::MAX));
+        refuse_rollbacks(&mut s, false, true, &refusals);
+        let undone = |e: &Error| {
+            matches!(e, Error::Sqlite(e)
+                if e.sqlite_error().map(|f| f.extended_code)
+                    == Some(rusqlite::ffi::SQLITE_ABORT_ROLLBACK))
+        };
+
+        for nested in [false, true] {
+            let r = s.atomically(|s| {
+                s.update_item(id, reprioritize(1))?;
+                let refused = if nested {
+                    s.atomically(|s| {
+                        s.update_item(id, retitle("Parser, fast"))?;
+                        s.update_item(id, retitle("Parser, refused"))
+                    })
+                } else {
+                    s.update_item(id, retitle("Parser, refused"))
+                };
+                assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
+                assert!(s.connection().is_autocommit(), "all of it undone");
+                assert_eq!(s.base_branch(), Some("main"));
+                let after = s.update_item(id, retitle("Parser, after")).unwrap_err();
+                assert!(undone(&after), "{after}");
+                Ok(())
+            });
+            let outer = r.unwrap_err();
+            assert!(undone(&outer), "{outer}");
+            let i = s.get_item(id).unwrap();
+            assert_eq!((i.title.as_str(), i.priority), ("Parser", 2), "{nested}");
+            takes_the_write_lock(&other).unwrap();
+        }
+    }
+
+    /// One `atomically` inside another that can undo neither its savepoint
+    /// nor the whole transaction (review of cdc5fd9) leaves it open with
+    /// what it wrote, doomed: the outer one, if it takes the error and goes
+    /// on, sees the base the connection reads, writes nothing more and does
+    /// not say it all stayed; ended, the transaction is stranded until a
+    /// write, once SQLite lets the `ROLLBACK` run, undoes it all.
+    #[test]
+    fn a_transaction_that_cannot_be_undone_refuses_the_rest() {
+        let (_dir, mut s, id, other) = store_and_other();
+        let refusals = Arc::new(AtomicUsize::new(usize::MAX));
+        refuse_rollbacks(&mut s, true, true, &refusals);
+        let undone = |e: &Error| {
+            matches!(e, Error::Sqlite(e)
+                if e.sqlite_error().map(|f| f.extended_code)
+                    == Some(rusqlite::ffi::SQLITE_ABORT_ROLLBACK))
+        };
+        let trunk = Some("trunk".to_owned());
+
+        let r = s.atomically(|s| {
+            s.update_item(id, reprioritize(1))?;
+            let inner = s.atomically(|s| {
+                s.set_base_branch("trunk")?;
+                s.update_item(id, retitle("Parser, fast"))?;
+                s.link(id, LinkKind::Related, id)
+            });
+            assert!(matches!(inner, Err(Error::Invalid(_))), "{inner:?}");
+            assert!(!s.connection().is_autocommit(), "still open");
+            assert_eq!(bases(s), (trunk.clone(), trunk.clone()));
+            let after = s.update_item(id, retitle("Parser, after")).unwrap_err();
+            assert!(undone(&after), "{after}");
+            let nested = s.atomically(|_| Ok(())).unwrap_err();
+            assert!(undone(&nested), "{nested}");
+            Ok(())
+        });
+        let outer = r.unwrap_err();
+        assert!(undone(&outer), "{outer}");
+        assert!(!s.connection().is_autocommit(), "stranded");
+        assert_eq!(bases(&s), (trunk.clone(), trunk));
+
+        refusals.store(0, Ordering::SeqCst);
+        s.update_item(id, reprioritize(3)).unwrap();
+        let i = s.get_item(id).unwrap();
+        assert_eq!((i.title.as_str(), i.priority), ("Parser", 3));
+        let main = Some("main".to_owned());
+        assert_eq!(bases(&s), (main.clone(), main));
+        takes_the_write_lock(&other).unwrap();
     }
 }
