@@ -3777,7 +3777,8 @@ fn a_secret_in_the_message_is_masked_and_in_an_item_refused() {
 }
 
 /// #483: an Anthropic key in its documented shape whose hyphens leave only
-/// runs shorter than 16 (built at run time), in a URL, is masked in the
+/// runs shorter than 16, and a Helicone key of its older shape whose groups
+/// are all words (both built at run time), in a URL, are masked in the
 /// user's message and refused in `nomd add`; the slug of scikit-learn in
 /// the same message is kept.
 #[test]
@@ -3791,11 +3792,16 @@ fn an_sk_key_with_short_runs_is_masked_and_a_slug_kept() {
     let tail = &key[key.len() - 20..];
     let url = format!("https://console.example.com/keys/{key}/edit");
     let slug = "https://example.com/blog/sk-learn-tutorial-2024-intro";
+    let groups = ["fake", "only", "body", "keys"]
+        .map(|w| format!("{w}042"))
+        .join("-");
+    let helicone = format!("sk-{groups}");
+    let gateway = format!("https://gateway.example.com/{helicone}/v1");
     hook(
         d,
         &db,
         "prompt",
-        json!({"session_id": "cc-1", "cwd": d, "prompt": format!("{url} and {slug}")}),
+        json!({"session_id": "cc-1", "cwd": d, "prompt": format!("{url} and {slug} via {gateway}")}),
     );
     let s = Store::open(&db, Actor::default()).unwrap();
     let last: String = s
@@ -3804,17 +3810,22 @@ fn an_sk_key_with_short_runs_is_masked_and_a_slug_kept() {
         .unwrap();
     assert_eq!(
         last,
-        format!("https://console.example.com/keys/[secret: an Anthropic API key]/edit and {slug}")
-    );
-    let stored: i64 = s
-        .connection()
-        .query_row(
-            "SELECT count(*) FROM injections WHERE instr(message, ?1) > 0",
-            [tail],
-            |r| r.get(0),
+        format!(
+            "https://console.example.com/keys/[secret: an Anthropic API key]/edit and {slug} \
+             via https://gateway.example.com/[secret: an API key (sk-)]/v1"
         )
-        .unwrap();
-    assert_eq!(stored, 0);
+    );
+    for secret in [tail, groups.as_str()] {
+        let stored: i64 = s
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM injections WHERE instr(message, ?1) > 0",
+                [secret],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, 0, "{secret}");
+    }
     drop(s);
 
     let out = nomd(d, &db, &["add", "Key", "--body", &url], "");
@@ -3822,6 +3833,13 @@ fn an_sk_key_with_short_runs_is_masked_and_a_slug_kept() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
         err.contains("an Anthropic API key") && !err.contains(tail),
+        "{err}"
+    );
+    let out = nomd(d, &db, &["add", "Gateway", "--body", &gateway], "");
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("an API key (sk-)") && !err.contains(&groups),
         "{err}"
     );
     let out = nomd(d, &db, &["add", "Article", "--body", slug], "");

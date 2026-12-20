@@ -441,25 +441,54 @@ fn short_runs_key() -> String {
     format!("sk-ant-api03-{}AA", &body[..93])
 }
 
-/// #483: the key whose hyphens leave only short runs, in a URL (where the
-/// path's dots keep it from being a random-looking string), is refused in a
-/// body, masked in the user's message, and found and masked in the history
-/// by `verify`; the slug of scikit-learn beside it is none of that.
+/// #483: keys whose runs all read as words, with their kind, built at run
+/// time: an Anthropic key of a family with no version, a Helicone key of
+/// its older shape (four groups of 7 after a bare `sk-`) and its key to
+/// write, and a Langfuse key as its operator may set it.
+fn worded_keys() -> Vec<(String, &'static str)> {
+    let groups = ["fake", "only", "body", "keys"]
+        .map(|w| format!("{w}042"))
+        .join("-");
+    vec![
+        (
+            format!("sk-ant-usr-{}", "Fake-Only-Body-".repeat(3)),
+            "an Anthropic API key",
+        ),
+        (format!("sk-{groups}"), "an API key (sk-)"),
+        (format!("pk-helicone-{groups}"), "a Helicone key"),
+        (
+            format!("sk-lf-acme-prod-{}-{}", "secret", "2024"),
+            "an API key (sk-)",
+        ),
+    ]
+}
+
+/// #483: the key whose hyphens leave only short runs, and keys whose runs
+/// all read as words after a provider's mark or in a provider's shape, in a
+/// URL (where the path's dots keep them from being a random-looking string),
+/// are refused in a body, masked in the user's message, and found and
+/// masked in the history by `verify`; the slug of scikit-learn beside them
+/// is none of that.
 #[test]
 fn an_sk_key_with_short_runs_is_caught_everywhere_and_a_slug_is_not() {
-    let key = short_runs_key();
-    let tail = &key[key.len() - 20..];
+    let mut keys = vec![(short_runs_key(), "an Anthropic API key")];
+    keys.extend(worded_keys());
+    for (key, kind) in &keys {
+        caught_everywhere_beside_a_slug(key, kind);
+    }
+}
+
+/// The checks of the test above for `key`, of `kind`.
+fn caught_everywhere_beside_a_slug(key: &str, kind: &str) {
+    let tail = &key[key.len().saturating_sub(20)..];
     let url = format!("https://console.example.com/keys/{key}/edit");
     let slug = "https://example.com/blog/sk-learn-tutorial-2024-intro";
-    let masked = "https://console.example.com/keys/[secret: an Anthropic API key]/edit";
+    let masked = format!("https://console.example.com/keys/[secret: {kind}]/edit");
     let mut s = Store::open_in_memory(Actor::default()).unwrap();
     let mut new = NewItem::new(Kind::Note, "Key");
     new.body = Some(format!("see {url}"));
     let err = s.create_item(new).unwrap_err().to_string();
-    assert!(
-        err.contains("an Anthropic API key") && !err.contains(tail),
-        "{err}"
-    );
+    assert!(err.contains(kind) && !err.contains(tail), "{key}: {err}");
     let mut new = NewItem::new(Kind::Note, "Article");
     new.body = Some(format!("read {slug}"));
     let id = s.create_item(new).unwrap();

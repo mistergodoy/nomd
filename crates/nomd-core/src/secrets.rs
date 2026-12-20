@@ -20,10 +20,12 @@
 //!
 //! What counts as a secret:
 //! - known formats, by prefix and shape: Anthropic and OpenAI-style `sk-`
-//!   keys (in the shape a provider gives them, as `ant-api03-` or the
-//!   OpenAI mark; any other, 20 characters or more of base64url with a
-//!   digit, unless they read as words joined by hyphens, as a slug does,
-//!   #483), GitHub (`ghp_`, `github_pat_`...), GitLab (the routable format,
+//!   keys (20 characters or more of base64url, with a digit but after
+//!   `sk-ant-`; with no provider's family after `sk-`, not what reads as
+//!   words joined by hyphens, as a slug does, #483), Helicone's (`sk-` or
+//!   `pk-helicone-` and four groups of 7) and Langfuse's, which its
+//!   operator may choose (`sk-lf-` and 8 characters with a digit), GitHub
+//!   (`ghp_`, `github_pat_`...), GitLab (the routable format,
 //!   with a dot before its version and CRC, too), Slack, AWS access key
 //!   ids, Google API keys, Stripe, npm, PyPI, SendGrid, JWTs, PEM private
 //!   keys (also indented, or on one line with its breaks written as `\n`,
@@ -629,84 +631,80 @@ fn tail_ok(rest: &str, min: usize) -> bool {
 /// The kind of an `sk-ant-` key.
 const ANTHROPIC: &str = "an Anthropic API key";
 
-/// Base64 of `OpenAI`, in the middle of every OpenAI key.
-const OPENAI_MARK: &str = "T3BlbkFJ";
+/// The kind of any other `sk-` key.
+const SK: &str = "an API key (sk-)";
 
-/// The kind of key `sk-` and `tail` make, if they make one (#483). A key in
-/// a shape its provider gives ([`documented`]) is one whatever its hyphens
-/// leave between them. Any other is taken as before #483, `sk-ant-` and 20
-/// characters or more of base64url, `sk-` and 20 or more with a digit,
-/// unless what follows the prefix reads as words, as a slug does
+/// The kind of a Helicone key that is not an `sk-` one (`pk-helicone-`).
+const HELICONE: &str = "a Helicone key";
+
+/// The families a provider puts right after `sk-` (#483), as gitleaks,
+/// TruffleHog and the providers' own code read their keys: OpenAI's
+/// (`proj-`, `svcacct-`, `admin-`), OpenRouter's (`or-`), Langfuse's (`lf-`)
+/// and Helicone's (`helicone-`). Anthropic's `ant-` is apart: its keys have
+/// a kind of their own.
+const SK_FAMILIES: &[&str] = &["proj-", "svcacct-", "admin-", "or-", "lf-", "helicone-"];
+
+/// What Helicone puts between `sk-` or `pk-` and the four groups of its
+/// keys, if anything: its name, a region and a kind.
+const HELICONE_PARTS: &[&str] = &["helicone", "eu", "cp", "rl"];
+
+/// The kind of key `sk-` and `tail` make, if they make one (#483): the rule
+/// before #483, `sk-ant-` and 20 characters or more of base64url, `sk-` and
+/// 20 or more with a digit, but for what reads as words, as a slug does
 /// ([`slug`]): the name of scikit-learn starts many
-/// (`sk-learn-tutorial-2024-intro`), alone or in a URL (#280). A random
-/// body seldom reads as words, however its hyphens fall: in a simulation
-/// of a million random bodies of base64url of each length, 16 keys of 20
-/// characters were lost so, 7 of 22, 3 of 24 and none of 28 to 160; of
-/// base62 or hex, none. Groups of lower-case letters and digits read as
-/// words more often (4 groups of 7: 658 in a million), so Helicone's keys,
-/// made of them, are known by their shape.
+/// (`sk-learn-tutorial-2024-intro`), alone or in a URL (#280). Words after
+/// a provider's mark are a key all the same: after `ant-`, whatever family
+/// follows (`api03-`, `admin01-` or one this code does not know), and after
+/// a provider's family ([`SK_FAMILIES`]), where an operator may choose
+/// them. Langfuse lets the operator set its keys, `sk-lf-` and any value,
+/// so after `lf-` 8 characters with a digit are enough; Helicone's keys are
+/// known by their shape too ([`helicone`]), even with no digit or family.
+///
+/// A random body seldom reads as words, however its hyphens fall: in a
+/// simulation of a million random bodies of base64url of each length after
+/// a bare `sk-`, 16 keys of 20 characters were lost so, 7 of 22, 3 of 24
+/// and none of 28 to 160; of base62 or hex, none. OpenAI's keys need no
+/// family of their own to be safe: their mark in the middle, the base64 of
+/// `OpenAI`, has a digit and is never a word.
 fn sk_key(tail: &str) -> Option<&'static str> {
-    let (kind, rest) = match tail.strip_prefix("ant-") {
-        Some(r) => (ANTHROPIC, r),
-        None => ("an API key (sk-)", tail),
-    };
-    let taken =
-        tail_ok(rest, 20) && (kind == ANTHROPIC || rest.contains(|c: char| c.is_ascii_digit()));
-    (documented(tail) || (taken && !slug(rest))).then_some(kind)
-}
-
-/// Whether `tail`, what follows `sk-`, is a key in a shape its provider
-/// gives (#483), as gitleaks and TruffleHog take them:
-/// - Anthropic: `ant-` and a family with its version (`api03-`,
-///   `admin01-`), then base64url: 93 characters and `AA` in the keys it
-///   gives, fewer in a key cut short, which is taken as before #483;
-/// - OpenAI: base64url with its mark, the base64 of `OpenAI`, in the middle
-///   (after `proj-`, `svcacct-`, `admin-` or nothing);
-/// - OpenRouter: `or-v1-` and 64 hex digits;
-/// - Langfuse: `lf-` and a UUID;
-/// - Helicone: `helicone-` and four groups of 7 lower-case letters and
-///   digits, after a region or a kind (`eu-`, `rl-`) if the key has one.
-fn documented(tail: &str) -> bool {
-    if !tail_ok(tail, 20) {
-        return false;
+    if let Some(rest) = tail.strip_prefix("ant-") {
+        return tail_ok(rest, 20).then_some(ANTHROPIC);
     }
-    let hex = |s: &str| s.bytes().all(|b| b.is_ascii_hexdigit());
-    let anthropic = tail
-        .strip_prefix("ant-")
-        .and_then(|r| r.split_once('-'))
-        .is_some_and(|(family, _)| {
-            let letters = family.trim_end_matches(|c: char| c.is_ascii_digit());
-            family.len() - letters.len() == 2
-                && !letters.is_empty()
-                && letters.bytes().all(|b| b.is_ascii_lowercase())
-        });
-    let openrouter = tail
-        .strip_prefix("or-v1-")
-        .is_some_and(|b| b.len() == 64 && hex(b));
-    let langfuse = tail.strip_prefix("lf-").is_some_and(|b| {
-        let groups: Vec<&str> = b.split('-').collect();
-        groups.iter().map(|g| g.len()).eq([8, 4, 4, 4, 12]) && groups.iter().all(|g| hex(g))
-    });
-    let helicone = tail.strip_prefix("helicone-").is_some_and(|r| {
-        let groups: Vec<&str> = r.rsplit('-').take(4).collect();
-        groups.len() == 4
-            && groups.iter().all(|g| {
-                g.len() == 7
-                    && g.bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-            })
-            // Not the placeholder of its documentation (`xxxxxxx-…`).
-            && groups.iter().any(|g| g.bytes().any(|b| b != g.as_bytes()[0]))
-    });
-    anthropic || tail.contains(OPENAI_MARK) || openrouter || langfuse || helicone
+    let digit = tail.contains(|c: char| c.is_ascii_digit());
+    let family = SK_FAMILIES.iter().any(|f| tail.starts_with(f));
+    let langfuse = digit && tail.strip_prefix("lf-").is_some_and(|r| tail_ok(r, 8));
+    let taken = tail_ok(tail, 20) && digit && (family || !slug(tail));
+    (taken || langfuse || helicone(tail)).then_some(SK)
 }
 
-/// Whether `rest`, what follows `sk-` or `sk-ant-`, reads as two or more
-/// words joined by `-` or `_`, as a slug or a name does (#483): every run
-/// between them a [`word`]. A run of a random body is seldom one, and an id
-/// of hex digits is none: Langfuse's keys are `lf-` and a UUID, and
-/// OpenRouter's `v1-` and hex, so a slug that ends in a blog's id or a UUID
-/// is taken for a key.
+/// Whether `tail`, what follows `sk-` or `pk-`, is a Helicone key in the
+/// shape its own code reads them (`worker/src/lib/util/apiKeyRegex.ts`):
+/// four groups of 7 letters, digits or `_`, after its name, a region or a
+/// kind ([`HELICONE_PARTS`]), or nothing (its older keys, `sk-` and the
+/// groups). The groups may all be words and have no digit. Not the
+/// placeholders of its documentation and examples, each group a letter
+/// repeated (`xxxxxxx-…`, `rrrrrrr-xxxxxxx-…`).
+fn helicone(tail: &str) -> bool {
+    let parts: Vec<&str> = tail.split('-').collect();
+    let Some(at) = parts.len().checked_sub(4) else {
+        return false;
+    };
+    let (head, groups) = parts.split_at(at);
+    head.iter().all(|p| HELICONE_PARTS.contains(p))
+        && groups
+            .iter()
+            .all(|g| g.len() == 7 && g.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        && groups
+            .iter()
+            .any(|g| g.bytes().any(|b| b != g.as_bytes()[0]))
+}
+
+/// Whether `rest`, what follows a bare `sk-`, reads as two or more words
+/// joined by `-` or `_`, as a slug or a name does (#483): every run between
+/// them a [`word`]. A run of a random body is seldom one, and an id of hex
+/// digits is none: Langfuse's keys are `lf-` and a UUID, and OpenRouter's
+/// `v1-` and hex, and a provider this code does not know may do the same,
+/// so a slug that ends in a blog's id or a UUID is taken for a key.
 fn slug(rest: &str) -> bool {
     let runs: Vec<&str> = rest.split(['-', '_']).filter(|r| !r.is_empty()).collect();
     runs.len() >= 2 && runs.iter().all(|r| word(r))
@@ -756,6 +754,11 @@ fn known(t: &str) -> Option<&'static str> {
     let after = |p: &str| t.strip_prefix(p);
     if let Some(r) = after("sk-") {
         return sk_key(r);
+    }
+    if let Some(r) = after("pk-") {
+        // A `pk-` key is mostly a public one, but Helicone's is its key to
+        // write, which may go in the path of its gateway's URL.
+        return (r.starts_with("helicone-") && helicone(r)).then_some(HELICONE);
     }
     for p in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"] {
         if let Some(r) = after(p) {
@@ -1099,18 +1102,39 @@ mod tests {
         )
     }
 
+    /// Base64 of `OpenAI`, in the middle of every OpenAI key.
+    const OPENAI_MARK: &str = "T3BlbkFJ";
+
+    /// Lower-case letters, for the groups of the fake Helicone keys.
+    const LOWER: &str = "abcdefghijklmnopqrstuvwxyz";
+
+    /// `n` characters of words joined by hyphens, as a slug is made.
+    fn words(n: usize) -> String {
+        "Fake-Only-Body-".repeat(n / 15 + 1)[..n].to_string()
+    }
+
+    /// Four groups of 7 characters of `alphabet` joined by hyphens, as
+    /// Helicone's keys end.
+    fn groups(seed: u64, alphabet: &str) -> String {
+        (0..4)
+            .map(|i| body(seed + i, 7, alphabet))
+            .collect::<Vec<_>>()
+            .join("-")
+    }
+
     /// Keys in the shape of the real ones (#483), with their kind: OpenAI's
     /// (`sk-proj-`, `sk-svcacct-`, `sk-admin-`, 58 or 74 characters of
     /// base64url on each side of the mark; the legacy ones, 20 of base62 on
     /// each side and no family), Anthropic's (`sk-ant-api03-`,
-    /// `sk-ant-admin01-`, 93 of base64url and `AA`), OpenRouter's
-    /// (`sk-or-v1-` and 64 hex digits), Langfuse's (`sk-lf-` and a UUID),
-    /// Helicone's (`sk-helicone-` and four groups of 7) and the `sk-` of
-    /// other services (32 hex digits, 22 characters, a UUID).
+    /// `sk-ant-admin01-`, 93 of base64url and `AA`, and families with no
+    /// version), OpenRouter's (`sk-or-v1-` and 64 hex digits), Langfuse's
+    /// (`sk-lf-` and a UUID, or what its operator sets), Helicone's (four
+    /// groups of 7 after `sk-`, `sk-helicone-` or `pk-helicone-`, and its
+    /// proxy keys) and the `sk-` of other services (32 hex digits, 22
+    /// characters, a UUID).
     fn sk_keys() -> Vec<(String, &'static str)> {
         let b64 = format!("{B62}-_");
-        let lower = "abcdefghijklmnopqrstuvwxyz";
-        let sk = "an API key (sk-)";
+        let sk = SK;
         let mark = |family: &str, half: usize, seed: u64, alphabet: &str| {
             format!(
                 "sk-{family}{}{OPENAI_MARK}{}",
@@ -1118,12 +1142,17 @@ mod tests {
                 body(seed + 1, half, alphabet)
             )
         };
-        let groups = |seed: u64, alphabet: &str| {
-            (0..4)
-                .map(|i| body(seed + i, 7, alphabet))
-                .collect::<Vec<_>>()
-                .join("-")
-        };
+        // Groups that are words: letters, then the digits of a number.
+        let worded = (0..4)
+            .map(|i| {
+                format!(
+                    "{}{}",
+                    body(80 + i, 4, LOWER),
+                    body(90 + i, 3, "0123456789")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("-");
         vec![
             (mark("proj-", 74, 1, &b64), sk),
             (mark("proj-", 58, 3, &b64), sk),
@@ -1176,11 +1205,37 @@ mod tests {
             (format!("sk-or-v1-{}", body(20, 64, HEX)), sk),
             (format!("sk-lf-{}", uuid(26)), sk),
             // Only letters in the groups: words, and no digit.
-            (format!("sk-helicone-{}", groups(27, lower)), sk),
+            (format!("sk-helicone-{}", groups(27, LOWER)), sk),
             (
                 format!("sk-helicone-eu-{}", groups(31, "abc0123456789")),
                 sk,
             ),
+            // Its older keys, the groups after a bare `sk-`: words, with no
+            // digit or with the digits of a number.
+            (format!("sk-{}", groups(50, LOWER)), sk),
+            (format!("sk-{worded}"), sk),
+            // Any letter, digit or `_` in the groups, after a region and a
+            // kind; a proxy key (base32 groups and a UUID); a key to write.
+            (format!("sk-eu-cp-{}", groups(54, &format!("{B62}_"))), sk),
+            (format!("sk-helicone-eu-rl-{worded}"), sk),
+            (
+                format!(
+                    "sk-helicone-proxy-{}-{}",
+                    groups(58, "abcdefghijklmnopqrstuvwxyz234567"),
+                    uuid(62)
+                ),
+                sk,
+            ),
+            (format!("pk-helicone-{}", groups(63, LOWER)), HELICONE),
+            (format!("pk-helicone-eu-{worded}"), HELICONE),
+            // Anthropic's of a family with no version, and words in the
+            // body: after `sk-ant-` the words are a key.
+            (format!("sk-ant-usr-{}", words(39)), ANTHROPIC),
+            (format!("sk-ant-svc-{}", words(24)), ANTHROPIC),
+            // Langfuse's as its operator sets them: the example of its
+            // documentation, short, and words with a number.
+            (format!("sk-lf-{}", "1234567890"), sk),
+            (format!("sk-lf-acme-prod-{}-{}", "secret", "2024"), sk),
             (format!("sk-{}", body(21, 32, HEX)), sk),
             (format!("sk-{}", uuid(35)), sk),
             // 22 characters a hyphen cuts short (a proxy's, as LiteLLM's).
@@ -1196,7 +1251,7 @@ mod tests {
             // With no hyphen, no slug: digits only at the end of lower-case
             // letters, and `sk-ant-` of no known family, without a digit.
             (
-                format!("sk-{}{}", body(46, 28, lower), body(47, 4, "0123456789")),
+                format!("sk-{}{}", body(46, 28, LOWER), body(47, 4, "0123456789")),
                 sk,
             ),
             (format!("sk-ant-{}", body(48, 40, &B62[..52])), ANTHROPIC),
@@ -1237,55 +1292,90 @@ mod tests {
                 assert!(scan(&mask(&text)).is_empty(), "{text}");
                 let err = refuse("the body", &text).unwrap_err().to_string();
                 assert!(err.contains(kind), "{err}");
-                assert!(!err.contains(&key[key.len() - 20..]), "{err}");
+                assert!(!err.contains(&key[key.len().saturating_sub(20)..]), "{err}");
             }
         }
     }
 
     #[test]
-    fn documented_shapes_are_keys_whatever_their_runs() {
-        // #483: a key in the shape its provider gives is one by that shape,
-        // not by its runs: here every run is a word, which would make a slug
-        // of it, and the Helicone key has no digit.
-        let words = |n: usize| "Fake-Only-Body-".repeat(7)[..n].to_string();
-        let lower = "abcdefghijklmnopqrstuvwxyz";
-        let helicone = (0..4)
-            .map(|i| body(40 + i, 7, lower))
-            .collect::<Vec<_>>()
-            .join("-");
+    fn a_provider_s_mark_makes_words_a_key() {
+        // #483: after a provider's mark (`sk-ant-`, a family), what reads as
+        // words is a key all the same, as an operator may choose it, and so
+        // is a Helicone key with no digit: every run here is a word, which
+        // after a bare `sk-` would make a slug of it.
+        let hel = groups(40, LOWER);
+        // Capitals and `_` in the groups, still with no digit.
+        let caps: Vec<String> = hel
+            .split('-')
+            .map(|g| g[..1].to_uppercase() + &g[1..])
+            .collect();
+        let caps = caps.join("-");
+        let under = format!("ab_cdef-{}", &hel[8..]);
         let keys = [
-            format!("ant-api03-{}ab-AA", words(90)),
-            format!("ant-admin01-{}ab-AA", words(90)),
-            // Cut short.
-            format!("ant-api03-{}", words(20)),
-            format!("proj-{}{OPENAI_MARK}{}", words(74), words(74)),
-            format!("or-v1-{}", body(44, 64, HEX)),
-            format!("lf-{}", uuid(45)),
-            format!("helicone-{helicone}"),
-            format!("helicone-rl-{helicone}"),
+            (format!("sk-ant-api03-{}ab-AA", words(90)), ANTHROPIC),
+            (format!("sk-ant-admin01-{}ab-AA", words(90)), ANTHROPIC),
+            // Families with no version, or none.
+            (format!("sk-ant-usr-{}", words(20)), ANTHROPIC),
+            (format!("sk-ant-svc-{}", words(20)), ANTHROPIC),
+            (format!("sk-ant-{}", words(20)), ANTHROPIC),
+            (
+                "sk-ant-colony-optimization-2024-tutorial-part-1".to_string(),
+                ANTHROPIC,
+            ),
+            (
+                format!("sk-proj-{}{OPENAI_MARK}{}", words(74), words(74)),
+                SK,
+            ),
+            (format!("sk-proj-{}-2024", words(19)), SK),
+            (format!("sk-svcacct-{}-2024", words(19)), SK),
+            (format!("sk-admin-{}-2024", words(19)), SK),
+            (format!("sk-or-{}-2024", words(19)), SK),
+            (format!("sk-lf-{}-2024", words(19)), SK),
+            // Langfuse's from 8 characters after `lf-`.
+            (format!("sk-lf-{}-{}", "secret", "1"), SK),
+            (format!("sk-helicone-{}-2024", words(19)), SK),
+            // Helicone's groups, after a bare `sk-`, its parts, or `pk-helicone-`.
+            (format!("sk-{hel}"), SK),
+            (format!("sk-helicone-{hel}"), SK),
+            (format!("sk-helicone-rl-{hel}"), SK),
+            (format!("sk-eu-cp-{hel}"), SK),
+            (format!("sk-cp-{caps}"), SK),
+            (format!("sk-helicone-{under}"), SK),
+            (format!("pk-helicone-{hel}"), HELICONE),
+            (format!("pk-helicone-eu-rl-{hel}"), HELICONE),
         ];
-        for tail in &keys {
-            assert!(documented(tail), "{tail}");
-            assert!(known(&format!("sk-{tail}")).is_some(), "{tail}");
+        for (key, kind) in &keys {
+            assert_eq!(known(key), Some(*kind), "{key}");
         }
-        assert!(slug(keys[0].strip_prefix("ant-").unwrap()), "{}", keys[0]);
-        assert!(slug(&keys[6]), "{}", keys[6]);
-        // Near them, not the shape: a family without its version, another
-        // length of hex, a short UUID or one beyond hex, upper case in
-        // Helicone's groups, its documentation's placeholder, OpenAI's family
-        // without the mark.
-        for tail in [
-            format!("ant-api3-{}ab-AA", words(90)),
-            format!("ant-API03-{}ab-AA", words(90)),
+        for rest in [
+            format!("ant-usr-{}", words(20)),
             "ant-colony-optimization-2024-tutorial-part-1".to_string(),
-            format!("or-v1-{}", body(44, 63, HEX)),
-            format!("lf-{}", &uuid(45)[1..]),
-            format!("lf-{}", uuid(45).replace(['a', 'b'], "z")),
-            format!("helicone-{}", helicone.to_uppercase()),
-            "helicone-xxxxxxx-xxxxxxx-xxxxxxx-xxxxxxx".to_string(),
-            format!("proj-{}", words(74)),
+            format!("proj-{}-2024", words(19)),
+            format!("lf-{}-2024", words(19)),
+            hel.clone(),
         ] {
-            assert!(!documented(&tail), "{tail}");
+            assert!(slug(&rest), "{rest}");
+        }
+        // Near them, not keys: short after `sk-ant-` or `lf-`, the prefix
+        // in prose, Langfuse's public key, `pk-` with no `helicone-`, a
+        // group of 6 or a part that is not Helicone's (and no digit), the
+        // placeholders of Helicone's documentation, and words after a bare
+        // `sk-`.
+        for t in [
+            format!("sk-ant-{}", words(19)),
+            format!("sk-lf-{}", "secret1"),
+            "sk-lf-prefixed".to_string(),
+            format!("pk-lf-{}", uuid(45)),
+            format!("pk-{hel}"),
+            format!("sk-{}", &hel[1..]),
+            format!("sk-helicone-{}", &hel[1..]),
+            format!("sk-blog-{hel}"),
+            "sk-helicone-xxxxxxx-xxxxxxx-xxxxxxx-xxxxxxx".to_string(),
+            "sk-helicone-rrrrrrr-xxxxxxx-vvvvvvv-wwwwwww".to_string(),
+            "pk-helicone-xxxxxxx-xxxxxxx-xxxxxxx-xxxxxxx".to_string(),
+            format!("sk-{}-2024", words(19)),
+        ] {
+            assert_eq!(known(&t), None, "{t}");
         }
     }
 
@@ -1311,7 +1401,6 @@ mod tests {
             "https://example.com/news/sk-hynix-q3-2024-earnings-record-high".to_string(),
             // Words joined by `_`.
             "sk-learn_tutorial_2024_intro_to_machine_learning_part_3".to_string(),
-            "sk-ant-colony-optimization-2024-tutorial-part-1".to_string(),
             // The formats written about.
             "the prefixes sk-proj- and sk-ant-api03- come before the body".to_string(),
         ];
@@ -1341,7 +1430,18 @@ mod tests {
             "https://example.com/sk-learn-6f1c2d3e-4b5a-6978-8a9b-0c1d2e3f4a5b",
             "https://example.com/sk-learn-on-k8s-in-2024",
         ] {
-            assert_eq!(kind(text), Some("an API key (sk-)"), "{text}");
+            assert_eq!(kind(text), Some(SK), "{text}");
+        }
+        // After a provider's mark, words are a key, as an operator may choose
+        // them: a slug that starts with one is taken for one.
+        for (text, want) in [
+            (
+                "https://example.com/sk-ant-colony-optimization-2024-tutorial-part-1",
+                ANTHROPIC,
+            ),
+            ("https://example.com/sk-proj-management-tips-for-2024", SK),
+        ] {
+            assert_eq!(kind(text), Some(want), "{text}");
         }
     }
 
