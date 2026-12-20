@@ -2130,3 +2130,77 @@ fn sqlite_undoing_the_whole_transaction_ends_atomically() {
         .unwrap();
     assert_eq!(title, "Parser, fast");
 }
+
+/// SQLite undoing the whole transaction of one `atomically`, with no
+/// other inside it (review of 64b70c2): the base the store says it has,
+/// from then on in `f`, is the one the database has again, not the one
+/// `f` set and SQLite took away; and no write of `f` after it is
+/// committed by itself, not even one that does not go through the
+/// savepoints of the Store (the record of a tool call, which writes in
+/// autocommit), whether `f` then fails or takes the error and goes on.
+#[test]
+fn nothing_is_committed_apart_once_sqlite_undid_atomically() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let mut s = Store::open(&path, actor("main")).unwrap();
+    s.set_base_branch("main").unwrap();
+    let id = task(&mut s, "Parser");
+    let session = s.start_session(Some("conversation")).unwrap();
+    s.set_session(Some(session));
+    s.connection()
+        .execute_batch(
+            "CREATE TEMP TRIGGER undo_all BEFORE UPDATE OF title ON items
+             WHEN NEW.title = 'Parser, undone'
+             BEGIN SELECT RAISE(ROLLBACK, 'undone by SQLite'); END;",
+        )
+        .unwrap();
+    let undo = |s: &mut Store| {
+        let undone = s.update_item(
+            id,
+            ItemPatch {
+                title: Some("Parser, undone".into()),
+                ..ItemPatch::default()
+            },
+        );
+        assert!(matches!(undone, Err(Error::Invalid(_))), "{undone:?}");
+        assert!(s.connection().is_autocommit());
+    };
+    let refused = |e: &Error| {
+        matches!(e, Error::Sqlite(e)
+            if e.sqlite_error().map(|f| f.extended_code)
+                == Some(rusqlite::ffi::SQLITE_ABORT_ROLLBACK))
+    };
+    let calls = |s: &Store| -> i64 {
+        s.connection()
+            .query_row("SELECT count(*) FROM tool_calls", [], |r| r.get(0))
+            .unwrap()
+    };
+
+    // `f` takes the errors and goes on.
+    let r = s.atomically(|s| {
+        s.set_base_branch("trunk")?;
+        assert_eq!(s.base_branch(), Some("trunk"));
+        undo(s);
+        assert_eq!(s.base_branch(), Some("main"));
+        let call = s.record_call("toolu_1", None, None, None).unwrap_err();
+        assert!(refused(&call), "{call}");
+        assert!(s.connection().is_autocommit());
+        Ok(())
+    });
+    assert!(refused(&r.unwrap_err()));
+    assert_eq!(s.base_branch(), Some("main"));
+    assert_eq!(calls(&s), 0);
+
+    // `f` fails with what it wrote after.
+    let r: Result<(), Error> = s.atomically(|s| {
+        undo(s);
+        s.record_call("toolu_2", None, None, None)
+    });
+    assert!(refused(&r.unwrap_err()));
+    assert_eq!(calls(&s), 0);
+    assert_eq!(s.get_item(id).unwrap().title, "Parser");
+
+    // Out of `atomically`, the same write is its own, as always.
+    s.record_call("toolu_3", None, None, None).unwrap();
+    assert_eq!(calls(&s), 1);
+}

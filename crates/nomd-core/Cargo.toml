@@ -12,7 +12,9 @@ readme = "README.md"
 
 [dependencies]
 globset = "0.4.22"
-rusqlite.workspace = true
+# `hooks`: `Store::atomically` refuses, by the commit hook, every commit but
+# its own while it runs (review of 64b70c2).
+rusqlite = { workspace = true, features = ["hooks"] }
 rust-stemmers = "1.2.0"
 sha2 = "0.11"
 thiserror.workspace = true

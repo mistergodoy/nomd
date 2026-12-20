@@ -5,6 +5,8 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, ToSql, TransactionBehavior, params};
@@ -318,6 +320,13 @@ struct Atomic {
     /// trigger's `RAISE(ROLLBACK)`), even under one inside another, whose
     /// savepoint may have begun after the outer one set another base.
     began_with: Option<String>,
+    /// What the commit hook it sets answers (review of 64b70c2): true, it
+    /// refuses the commit, which SQLite then undoes. False only for its
+    /// own `COMMIT`, and once it ends: every other commit while it runs is
+    /// a write that SQLite would commit apart from the transaction, which
+    /// it undid by itself (a write made by `self.conn` directly, in
+    /// autocommit, such as the record of a tool call).
+    refusing: Arc<AtomicBool>,
 }
 
 /// The transaction of one write ([`Store::write_with`]): its own, or a
@@ -480,12 +489,18 @@ impl Store {
     ///
     /// SQLite may undo the whole transaction by itself (an interrupt, a
     /// full disk, a trigger's `RAISE(ROLLBACK)`), also under one inside
-    /// another (review of 52bda82). Then the base the store keeps is the
-    /// one the outermost began with, and every later write of the outer
-    /// `f`, and the outer one's end, are refused
+    /// another (review of 52bda82). Then the base the store keeps, and
+    /// says it has to the rest of `f` ([`Store::base_branch`]), is the one
+    /// the outermost began with (review of 64b70c2), and every later write
+    /// of the outer `f`, and the outer one's end, are refused
     /// ([`rusqlite::ffi::SQLITE_ABORT_ROLLBACK`]): otherwise a write after
     /// it, with no transaction around, would be one of its own, committed
-    /// apart from the rest, which was undone.
+    /// apart from the rest, which was undone. The writes of the Store
+    /// refuse before they begin; any other, one that `self.conn` makes
+    /// directly in autocommit (the record of a tool call) or in a
+    /// transaction of its own, is refused when it would commit: while it
+    /// runs, the outermost sets a commit hook on the connection that lets
+    /// through only its own `COMMIT` (the connection's only commit hook).
     pub fn atomically<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         self.check_interrupt()?;
         // Inside one SQLite undid, a savepoint would begin a transaction.
@@ -507,8 +522,18 @@ impl Store {
         };
         self.base_branch = base.clone();
         if !nested {
+            let refusing = Arc::new(AtomicBool::new(true));
+            let refuses = Arc::clone(&refusing);
+            let hook = self
+                .conn
+                .commit_hook(Some(move || refuses.load(Ordering::SeqCst)));
+            if let Err(e) = hook {
+                self.undo_atomically(nested, base);
+                return Err(e.into());
+            }
             self.atomic = Some(Atomic {
                 began_with: base.clone(),
+                refusing,
             });
         }
         let out = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self))) {
@@ -516,7 +541,7 @@ impl Store {
             Err(panic) => {
                 self.undo_atomically(nested, base);
                 if !nested {
-                    self.atomic = None;
+                    self.leave_atomically();
                 }
                 std::panic::resume_unwind(panic)
             }
@@ -526,21 +551,41 @@ impl Store {
             self.undo_atomically(nested, base);
         }
         if !nested {
-            self.atomic = None;
+            self.leave_atomically();
         }
         out
     }
 
     /// Commits what [`Store::atomically`] began (releases its savepoint,
-    /// when `nested`), unless SQLite undid it already.
+    /// when `nested`), unless SQLite undid it already. The outermost's
+    /// `COMMIT` is the one commit its commit hook lets through.
     fn end_atomically(&mut self, nested: bool) -> Result<()> {
         self.check_atomic()?;
-        self.conn.execute_batch(if nested {
-            "RELEASE atomically"
-        } else {
-            "COMMIT"
-        })?;
+        if nested {
+            self.conn.execute_batch("RELEASE atomically")?;
+            return Ok(());
+        }
+        let refusing = self.atomic.as_ref().map(|a| Arc::clone(&a.refusing));
+        let let_through = |refuse: bool| {
+            if let Some(r) = &refusing {
+                r.store(refuse, Ordering::SeqCst);
+            }
+        };
+        let_through(false);
+        let committed = self.conn.execute_batch("COMMIT");
+        let_through(true);
+        committed?;
         Ok(())
+    }
+
+    /// The outermost [`Store::atomically`] ended, its transaction committed
+    /// or undone: its commit hook goes. If taking it off fails, the hook
+    /// stays but lets every commit through.
+    fn leave_atomically(&mut self) {
+        if let Some(outermost) = self.atomic.take() {
+            outermost.refusing.store(false, Ordering::SeqCst);
+            let _ = self.conn.commit_hook(None::<fn() -> bool>);
+        }
     }
 
     /// Undoes what [`Store::atomically`] began (its transaction, or its
@@ -570,19 +615,19 @@ impl Store {
     /// whole transaction by itself (review of 52bda82): with no transaction
     /// around, a write would be one of its own, committed apart from the
     /// rest, which was undone; and so would one inside it, and the end of
-    /// the outermost would say it all stayed.
+    /// the outermost would say it all stayed. A write that does not ask
+    /// here is refused by the commit hook when it would commit.
     fn check_atomic(&self) -> Result<()> {
-        if self.atomic.is_some() && self.conn.is_autocommit() {
-            return Err(Error::Sqlite(rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ABORT_ROLLBACK),
-                Some(
-                    "the database undid this operation's whole transaction (an interrupt, a \
-                     full disk): nothing it wrote stays, and it writes nothing more"
-                        .to_owned(),
-                ),
-            )));
+        if self.undone_atomically() {
+            return Err(Error::undone_atomically());
         }
         Ok(())
+    }
+
+    /// Whether SQLite undid by itself the whole transaction of the
+    /// [`Store::atomically`] under way.
+    fn undone_atomically(&self) -> bool {
+        self.atomic.is_some() && self.conn.is_autocommit()
     }
 
     /// What says the caller gave up on the operation under way (#314):
@@ -747,8 +792,17 @@ impl Store {
             .flatten())
     }
 
+    /// The base branch (see [`crate::branch`]) as the store last read it
+    /// or set it. Inside [`Store::atomically`], once SQLite undid its whole
+    /// transaction by itself, the one the outermost began with, which the
+    /// database has again (review of 64b70c2): not one that `f` set before
+    /// and SQLite took away, which the store keeps until the transaction
+    /// ends.
     pub fn base_branch(&self) -> Option<&str> {
-        self.base_branch.as_deref()
+        match &self.atomic {
+            Some(outermost) if self.undone_atomically() => outermost.began_with.as_deref(),
+            _ => self.base_branch.as_deref(),
+        }
     }
 
     /// Recomputes every search column and rebuilds the FTS indexes.

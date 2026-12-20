@@ -31,6 +31,12 @@ pub enum Error {
 
 impl From<rusqlite::Error> for Error {
     fn from(e: rusqlite::Error) -> Self {
+        if let rusqlite::Error::SqliteFailure(f, _) = &e
+            && f.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_COMMITHOOK
+        {
+            // The only commit hook is `Store::atomically`'s.
+            return Error::undone_atomically();
+        }
         // Constraint failures (CHECK, triggers' RAISE) are refusals, not crashes.
         if let rusqlite::Error::SqliteFailure(f, Some(msg)) = &e
             && f.code == ErrorCode::ConstraintViolation
@@ -44,6 +50,22 @@ impl From<rusqlite::Error> for Error {
 impl Error {
     pub(crate) fn invalid(msg: impl Into<String>) -> Self {
         Error::Invalid(msg.into())
+    }
+
+    /// A write refused inside [`crate::Store::atomically`] after SQLite
+    /// undid its whole transaction by itself (an interrupt, a full disk, a
+    /// trigger's `RAISE(ROLLBACK)`; reviews of 52bda82 and 64b70c2):
+    /// [`rusqlite::ffi::SQLITE_ABORT_ROLLBACK`], whether the Store refused
+    /// it before it began or its commit hook refused to commit it.
+    pub(crate) fn undone_atomically() -> Self {
+        Error::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ABORT_ROLLBACK),
+            Some(
+                "the database undid this operation's whole transaction (an interrupt, a full \
+                 disk): nothing it wrote stays, and it writes nothing more"
+                    .to_owned(),
+            ),
+        ))
     }
 
     /// Whether it is SQLite's `SQLITE_READONLY` ("attempt to write a
