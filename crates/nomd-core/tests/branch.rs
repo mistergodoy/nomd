@@ -179,8 +179,8 @@ fn a_field_changed_elsewhere_is_a_conflict_not_overwritten() {
 /// #664: the mark of the owner's wait goes back with the wait. The
 /// owner's answer to wait, discarded, leaves the question as it was,
 /// unmarked; their release, discarded, leaves the item waiting for their
-/// go-ahead again. One marked with no event that puts the mark back (as
-/// migration 0033 marks what waited before it) loses it with the wait.
+/// go-ahead again. One marked with no event that puts the mark back (its
+/// events undone) loses it with the wait.
 #[test]
 fn the_owners_wait_goes_back_with_its_mark() {
     use nomd_core::{Choice, OwnerAnswer};
@@ -207,7 +207,7 @@ fn the_owners_wait_goes_back_with_its_mark() {
         .unwrap();
     assert!(s.get_item(a).unwrap().waits_for_owner_release());
     assert!(!s.get_item(b).unwrap().owner_wait);
-    // The mark of c as 0033 leaves one: no event of it.
+    // c's mark with no event of it.
     s.connection()
         .execute(
             "UPDATE events SET reverted_at = '2026-12-19T00:00:00Z'

@@ -753,220 +753,68 @@ fn a_session_with_an_id_before_0030_was_opened_by_claude_codes_hooks() {
     assert_eq!(s.newest_open_session(Some("opencode")).unwrap(), Some(6));
 }
 
-/// #664: 0033 marks what the owner told to wait before the mark existed,
-/// when the reason was the mark and the wait the item has is the one their
-/// answer left. The answer is told by its write (review of ebf6e58): in one
-/// write (events one after the other, a second apart at most, and no call
-/// or delivery that saw the status without the body: review of 49c7664), to
-/// blocked with the reason an answer gives, and the body ending with its
-/// section (`Owner's answer (<date>, <via>) to: <question>`, the
-/// alternative marked `[keeps it waiting]`, the comment after it); and no
-/// change of the status or the reason since, other than one undone or a
-/// branch discard.
-///
-/// Not marked: one blocked by hand with a reason that reads the same, from
-/// in progress or (review of ebf6e58) from awaiting_owner; one whose answer
-/// a branch discard undid; one whose reason changed since to a wait from
-/// outside that starts with the same words (review of ace351b), or (review
-/// of ebf6e58) to another and back to the owner's words; one blocked again
-/// by hand with the owner's words after it moved on; one blocked by hand
-/// whose body was written right after, not ending with a section; one
-/// whose status, reason and body were not one write; (review of 49c7664)
-/// one blocked by hand from awaiting_owner whose body got the section, word
-/// for word, from an `update_item` right after: in a conversation, whose
-/// call is recorded, or by a person, a minute later. Marked: the answer as
-/// it was written, over a body with trailing whitespace; one a branch
-/// discard put back as the answer left it; (review of 49c7664) the answer
-/// whose body, question or status changed between its read and its write,
-/// which the history records as what it found, not what its text was built
-/// on; answers with a comment of one line (in the reason too) and of
-/// several (only in the body). The marked ones are released.
+/// #664: 0033 marks nothing (review of 6146d08). The owner's answer to
+/// wait, as it was written before 0033 (status, reason, alternatives taken
+/// off and body, in one write), and a wait put by hand from the terminal
+/// with the same texts (a `set_status`, then an `update_item` in the same
+/// second) leave the same events: the log does not keep where a write
+/// starts and ends. Neither is the owner's to release by the go-ahead, so
+/// one put there by someone else is not; both stay blocked with their
+/// reason, out of "Told to wait", and leave the wait as any blocked work
+/// does (a move on the item's page, #667). The schema holds the mark to the
+/// wait.
 #[test]
-fn what_the_owner_told_to_wait_before_0033_waits_for_their_go_ahead() {
+fn what_waited_before_0033_is_not_taken_for_the_owners_wait() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("state.db");
     let conn = old_database(&path, 32);
     let why = "the owner chose to wait (2026-12-14): wait: until you release it";
-    let outside = "the owner chose to wait (2026-12-14): supplier approval";
-    // What an answer appends to the body, after a blank line.
-    let said = "Owner's answer (2026-12-14, web) to: Now?\n\
-                b) wait: until you release it [keeps it waiting]";
-    let answered = format!("Context.\n\n{said}");
-    let later = format!("{said}\n\nmore context");
+    let answered = "Context.\n\nOwner's answer (2026-12-14, web) to: Now?\n\
+                    b) wait: until you release it [keeps it waiting]";
     conn.execute(
-        "INSERT INTO items(id, kind, title, search_title, status, blocked_reason)
-         VALUES (2, 'task', 'told', 'told', 'blocked', ?1),
-                (3, 'task', 'by hand', 'by hand', 'blocked', ?1),
-                (4, 'task', 'undone', 'undone', 'blocked', ?1),
-                (5, 'task', 'outside', 'outside', 'blocked', 'the lawyer'),
-                (6, 'task', 'reason changed', 'reason changed', 'blocked', ?2),
-                (7, 'task', 'put back', 'put back', 'blocked', ?1),
-                (8, 'task', 'again by hand', 'again by hand', 'blocked', ?1),
-                (9, 'task', 'asked, by hand', 'asked, by hand', 'blocked', ?1),
-                (10, 'task', 'and back', 'and back', 'blocked', ?1),
-                (11, 'task', 'body apart', 'body apart', 'blocked', ?1),
-                (12, 'task', 'not one write', 'not one write', 'blocked', ?1)",
-        [why, outside],
+        "INSERT INTO items(id, kind, title, search_title, status, blocked_reason, body)
+         VALUES (2, 'task', 'told', 'told', 'blocked', ?1, ?2),
+                (3, 'task', 'by hand', 'by hand', 'blocked', ?1, ?2)",
+        [why, answered],
     )
     .unwrap();
-    // As an answer writes them: the status, the reason, the alternatives
-    // taken off, then the body.
     conn.execute(
         "INSERT INTO events(target_type, target_id, action, field, old_value, new_value,
-                            branch, reverted_at)
-         VALUES ('item', '2', 'update', 'status', 'awaiting_owner', 'blocked', 'main', NULL),
-                ('item', '2', 'update', 'blocked_reason', 'Now?', ?1, 'main', NULL),
-                ('item', '2', 'update', 'choices', 'a\tnow\nb\twait', NULL, 'main', NULL),
-                ('item', '2', 'update', 'body', 'Context.\n  ', ?3, 'main', NULL),
-                ('item', '3', 'update', 'status', 'in_progress', 'blocked', 'main', NULL),
-                ('item', '3', 'update', 'blocked_reason', NULL, ?1, 'main', NULL),
-                ('item', '4', 'update', 'status', 'awaiting_owner', 'blocked', 'main',
-                 '2026-12-15T00:00:00Z'),
-                ('item', '4', 'update', 'blocked_reason', 'Now?', ?1, 'main',
-                 '2026-12-15T00:00:00Z'),
-                ('item', '4', 'update', 'body', NULL, ?4, 'main', '2026-12-15T00:00:00Z'),
-                ('item', '5', 'update', 'status', 'awaiting_owner', 'blocked', 'main', NULL),
-                ('item', '5', 'update', 'blocked_reason', 'Now?', 'the lawyer', 'main', NULL),
-                ('item', '6', 'update', 'status', 'awaiting_owner', 'blocked', 'main', NULL),
-                ('item', '6', 'update', 'blocked_reason', 'Now?', ?1, 'main', NULL),
-                ('item', '6', 'update', 'body', NULL, ?4, 'main', NULL),
-                ('item', '6', 'update', 'blocked_reason', ?1, ?2, 'main', NULL),
-                ('item', '7', 'update', 'status', 'awaiting_owner', 'blocked', 'main', NULL),
-                ('item', '7', 'update', 'blocked_reason', 'Now?', ?1, 'main', NULL),
-                ('item', '7', 'update', 'body', NULL, ?4, 'main', NULL),
-                ('item', '7', 'update', 'status', 'blocked', 'open', 'feat',
-                 '2026-12-15T00:00:00Z'),
-                ('item', '7', 'update', 'blocked_reason', ?1, NULL, 'feat',
-                 '2026-12-15T00:00:00Z'),
-                ('item', '7', 'update', 'status', 'open', 'blocked', 'discard:feat', NULL),
-                ('item', '7', 'update', 'blocked_reason', NULL, ?1, 'discard:feat', NULL),
-                ('item', '8', 'update', 'status', 'awaiting_owner', 'blocked', 'main', NULL),
-                ('item', '8', 'update', 'blocked_reason', 'Now?', ?1, 'main', NULL),
-                ('item', '8', 'update', 'body', NULL, ?4, 'main', NULL),
-                ('item', '8', 'update', 'status', 'blocked', 'open', 'main', NULL),
-                ('item', '8', 'update', 'blocked_reason', ?1, NULL, 'main', NULL),
-                ('item', '8', 'update', 'status', 'open', 'blocked', 'main', NULL),
-                ('item', '8', 'update', 'blocked_reason', NULL, ?1, 'main', NULL),
-                ('item', '9', 'update', 'status', 'awaiting_owner', 'blocked', 'main', NULL),
-                ('item', '9', 'update', 'blocked_reason', 'Now?', ?1, 'main', NULL),
-                ('item', '9', 'update', 'choices', 'a\tnow\nb\twait', NULL, 'main', NULL),
-                ('item', '10', 'update', 'status', 'awaiting_owner', 'blocked', 'main', NULL),
-                ('item', '10', 'update', 'blocked_reason', 'Now?', ?1, 'main', NULL),
-                ('item', '10', 'update', 'body', NULL, ?4, 'main', NULL),
-                ('item', '10', 'update', 'blocked_reason', ?1, 'the lawyer', 'main', NULL),
-                ('item', '10', 'update', 'blocked_reason', 'the lawyer', ?1, 'main', NULL),
-                ('item', '11', 'update', 'status', 'awaiting_owner', 'blocked', 'main', NULL),
-                ('item', '11', 'update', 'blocked_reason', 'Now?', ?1, 'main', NULL),
-                ('item', '11', 'update', 'body', ?4, ?5, 'main', NULL),
-                ('item', '12', 'update', 'status', 'awaiting_owner', 'blocked', 'main', NULL),
-                ('item', '12', 'update', 'blocked_reason', 'Now?', ?1, 'main', NULL),
-                ('item', '1', 'update', 'title', 'kept', 'kept on', 'main', NULL),
-                ('item', '12', 'update', 'body', NULL, ?4, 'main', NULL)",
-        rusqlite::params![why, outside, answered, said, later],
-    )
-    .unwrap();
-    // Review of 49c7664: what a write found against what an answer's text
-    // was built on, and two writes that read as one answer.
-    let commented = format!("{why}; after the trip");
-    let one_line = "Owner's answer (2026-12-14, chat) to: Now?\n\
-                    b) wait: until you release it [keeps it waiting]\nafter the trip";
-    let lines = "Owner's answer (2026-12-14, cli) to: Now?\n\
-                 b) wait: until you release it [keeps it waiting]\nafter the trip\nand the audit";
-    conn.execute_batch("INSERT INTO sessions(id, external_id) VALUES (1, 'one')")
-        .unwrap();
-    conn.execute(
-        "INSERT INTO items(id, kind, title, search_title, status, blocked_reason)
-         VALUES (13, 'task', 'appended in a call', 'appended in a call', 'blocked', ?1),
-                (14, 'task', 'appended later', 'appended later', 'blocked', ?1),
-                (15, 'task', 'body changed', 'body changed', 'blocked', ?1),
-                (16, 'task', 'asked again', 'asked again', 'blocked', ?1),
-                (17, 'task', 'started', 'started', 'blocked', ?1),
-                (18, 'task', 'one line', 'one line', 'blocked', ?2),
-                (19, 'task', 'lines', 'lines', 'blocked', ?1)",
-        [why, commented.as_str()],
-    )
-    .unwrap();
-    let t = "2026-12-14T10:00:00Z";
-    conn.execute(
-        "INSERT INTO events(id, target_type, target_id, action, field, old_value, new_value,
-                            session_id, branch, at)
-         VALUES (100, 'item', '13', 'update', 'status', 'awaiting_owner', 'blocked', 1, 'main', ?6),
-                (101, 'item', '13', 'update', 'blocked_reason', 'Now?', ?1, 1, 'main', ?6),
-                (102, 'item', '13', 'update', 'choices', 'a\tnow\nb\twait', NULL, 1, 'main', ?6),
-                (103, 'item', '13', 'update', 'body', 'Context.', ?3, 1, 'main', ?6),
-                (110, 'item', '14', 'update', 'status', 'awaiting_owner', 'blocked', NULL, 'main', ?6),
-                (111, 'item', '14', 'update', 'blocked_reason', 'Now?', ?1, NULL, 'main', ?6),
-                (112, 'item', '14', 'update', 'choices', 'a\tnow\nb\twait', NULL, NULL, 'main', ?6),
-                (113, 'item', '14', 'update', 'body', 'Context.', ?3, NULL, 'main',
-                 '2026-12-14T10:01:00Z'),
-                (120, 'item', '15', 'update', 'body', 'Context.', 'Changed meanwhile.', 1, 'main', ?6),
-                (121, 'item', '15', 'update', 'status', 'awaiting_owner', 'blocked', NULL, 'main', ?6),
-                (122, 'item', '15', 'update', 'blocked_reason', 'Now?', ?1, NULL, 'main', ?6),
-                (123, 'item', '15', 'update', 'choices', 'a\tnow\nb\twait', NULL, NULL, 'main', ?6),
-                (124, 'item', '15', 'update', 'body', 'Changed meanwhile.', ?3, NULL, 'main',
-                 '2026-12-14T10:00:01Z'),
-                (130, 'item', '16', 'update', 'status', 'awaiting_owner', 'blocked', NULL, 'main', ?6),
-                (131, 'item', '16', 'update', 'blocked_reason', 'Now, really?', ?1, NULL, 'main', ?6),
-                (132, 'item', '16', 'update', 'choices', 'a\tnow\nb\twait', NULL, NULL, 'main', ?6),
-                (133, 'item', '16', 'update', 'body', NULL, ?4, NULL, 'main', ?6),
-                (140, 'item', '17', 'update', 'status', 'in_progress', 'blocked', 1, 'main', ?6),
-                (141, 'item', '17', 'update', 'blocked_reason', NULL, ?1, 1, 'main', ?6),
-                (142, 'item', '17', 'update', 'claimed_by', 'session-9', NULL, 1, 'main', ?6),
-                (143, 'item', '17', 'update', 'body', NULL, ?4, 1, 'main', ?6),
-                (150, 'item', '18', 'update', 'status', 'awaiting_owner', 'blocked', 1, 'main', ?6),
-                (151, 'item', '18', 'update', 'blocked_reason', 'Now?', ?2, 1, 'main', ?6),
-                (152, 'item', '18', 'update', 'body', NULL, ?5, 1, 'main', ?6),
-                (160, 'item', '19', 'update', 'status', 'awaiting_owner', 'blocked', NULL, 'main', ?6),
-                (161, 'item', '19', 'update', 'blocked_reason', 'Now?', ?1, NULL, 'main', ?6),
-                (162, 'item', '19', 'update', 'body', 'Context.', ?7, NULL, 'main', ?6)",
-        rusqlite::params![
-            why,
-            commented,
-            answered,
-            said,
-            one_line,
-            t,
-            format!("Context.\n\n{lines}")
-        ],
-    )
-    .unwrap();
-    // 13's section came from an update_item, a call of its own: it saw the
-    // status without the body. One that saw both, or neither, says nothing.
-    conn.execute(
-        "INSERT INTO calls(session_id, via, name, seen_event, seen_injection, at)
-         VALUES (1, 'mcp', 'set_status', 99, 0, ?1),
-                (1, 'mcp', 'update_item', 102, 0, ?1),
-                (1, 'mcp', 'show', 103, 0, ?1)",
-        [t],
+                            branch, at)
+         VALUES ('item', '2', 'update', 'status', 'awaiting_owner', 'blocked', 'main', ?3),
+                ('item', '2', 'update', 'blocked_reason', 'Now?', ?1, 'main', ?3),
+                ('item', '2', 'update', 'choices', 'a\tnow\nb\twait', NULL, 'main', ?3),
+                ('item', '2', 'update', 'body', 'Context.', ?2, 'main', ?3),
+                ('item', '3', 'update', 'status', 'awaiting_owner', 'blocked', 'main', ?3),
+                ('item', '3', 'update', 'blocked_reason', 'Now?', ?1, 'main', ?3),
+                ('item', '3', 'update', 'choices', 'a\tnow\nb\twait', NULL, 'main', ?3),
+                ('item', '3', 'update', 'body', 'Context.', ?2, 'main', ?3)",
+        rusqlite::params![why, answered, "2026-12-14T10:00:00Z"],
     )
     .unwrap();
     drop(conn);
 
     let mut s = Store::open(&path, Actor::default()).unwrap();
     assert_eq!(version(&path), db::schema_version());
-    let waits = [2, 7, 15, 16, 17, 18, 19];
-    let mut told: Vec<i64> = s.owner_waits().unwrap().iter().map(|i| i.id).collect();
-    told.sort_unstable();
-    assert_eq!(told, waits);
-    let marked: Vec<i64> = (1..=19)
-        .filter(|&id| s.get_item(id).unwrap().owner_wait)
-        .collect();
-    assert_eq!(marked, waits);
-    for id in waits {
-        let r = s
-            .answer_owner(id, &nomd_core::OwnerAnswer::Release(None), "cli", false)
-            .unwrap();
-        assert_eq!(r.status, Status::Open);
-        assert!(!s.get_item(id).unwrap().owner_wait);
+    assert!(s.owner_waits().unwrap().is_empty());
+    for id in [2, 3] {
+        let i = s.get_item(id).unwrap();
+        assert_eq!(
+            (i.status, i.blocked_reason.as_deref(), i.owner_wait),
+            (Status::Blocked, Some(why), false),
+            "#{id}"
+        );
+        let e = s
+            .answer_owner(id, &nomd_core::OwnerAnswer::Release(None), "web", false)
+            .unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("only an item the owner told to wait"),
+            "{e}"
+        );
+        s.set_status(id, Status::Open, None).unwrap();
+        assert_eq!(s.get_item(id).unwrap().status, Status::Open);
     }
-    let e = s
-        .answer_owner(6, &nomd_core::OwnerAnswer::Release(None), "cli", false)
-        .unwrap_err();
-    assert!(
-        e.to_string()
-            .contains("only an item the owner told to wait"),
-        "{e}"
-    );
     // The schema holds the mark to the wait.
     let e = s
         .connection()

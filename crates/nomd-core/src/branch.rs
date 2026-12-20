@@ -931,8 +931,9 @@ fn put_back<C: std::borrow::Borrow<FieldChange>>(cur: &Item, changes: &[C]) -> R
         }
     }
     // The mark of the owner's wait (#664) holds only on the wait: a status
-    // put back other than blocked takes it off, as the write path does (one
-    // marked by migration 0033 has no event that puts it back).
+    // put back other than blocked takes it off, as the write path does,
+    // even when no event of the mark is there to put it back (the schema
+    // holds the mark to blocked).
     if next.status != Status::Blocked {
         next.owner_wait = false;
     }
