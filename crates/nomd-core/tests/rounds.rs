@@ -670,11 +670,70 @@ fn a_promotion_refuses_a_candidate_changed_since_it_was_read() {
     assert_eq!(s.candidate(later).unwrap().related, vec![id]);
 }
 
+/// The same verdict given again, by the same reviewer, in the same second
+/// (review of 6bcaf36): no field changes, but it is a write on the
+/// candidate, with its event, and its revision moves on, so a promotion
+/// made from the reading before it is refused as any other.
+#[test]
+fn the_same_verdict_again_refuses_a_promotion_read_before_it() {
+    let mut s = store();
+    let review = s.create_item(NewItem::new(Kind::Task, "Review")).unwrap();
+    let round = s.open_round(review, None, "o").unwrap();
+    let id = s.add_candidates(round, &[found("One")], "f").unwrap()[0];
+    verdict(&mut s, id, Verdict::Confirmed);
+    let read = s.candidate(id).unwrap();
+    let item = s.promotion_item(&read).unwrap();
+
+    verdict(&mut s, id, Verdict::Confirmed);
+    // In the same second: the clock may have turned, and the time is not
+    // what this is about.
+    s.connection()
+        .execute(
+            "UPDATE round_candidates SET verdict_at = ?1 WHERE id = ?2",
+            rusqlite::params![read.verdict_at, id],
+        )
+        .unwrap();
+    let now = s.candidate(id).unwrap();
+    assert!(now.revision > read.revision, "{now:?} after {read:?}");
+    assert_eq!(
+        nomd_core::rounds::Candidate {
+            revision: read.revision,
+            ..now
+        },
+        read,
+        "nothing but the revision tells them apart"
+    );
+    let before = items(&s);
+    let m = invalid(s.promote_candidate(&read, item));
+    assert!(
+        m.contains(&format!("C{id} changed since it was read")),
+        "{m}"
+    );
+    assert_eq!(items(&s), before);
+
+    // A candidate added since that bears on it writes its own event, not
+    // this one's: a reading of it still promotes it.
+    let read = s.candidate(id).unwrap();
+    let item = s.promotion_item(&read).unwrap();
+    s.add_candidates(
+        round,
+        &[NewCandidate {
+            related: vec![id],
+            ..found("Two")
+        }],
+        "f",
+    )
+    .unwrap();
+    assert_eq!(s.candidate(id).unwrap().revision, read.revision);
+    s.promote_candidate(&read, item).unwrap();
+}
+
 /// Every write of a round is an event, as any write (decision #13, review
-/// of ea568ec): opening and closing it, a candidate added, a batch made
-/// and each candidate put in it, a batch reserved and taken over, each
-/// field a verdict changes (the verdict always, even the same again), the
-/// item a promotion made. With the branch it was written on, and none of
+/// of ea568ec and of 6bcaf36): opening and closing it, a candidate added
+/// and each reference it was added with, a batch made and each candidate
+/// put in it, a batch reserved and taken over, each field a verdict
+/// changes (the verdict always, even the same again; its time when it
+/// moved), the item a promotion made. With the branch it was written on, and none of
 /// it a branch's pending work: a round's write registers no branch.
 #[test]
 fn every_write_of_a_round_is_an_event() {
@@ -685,6 +744,17 @@ fn every_write_of_a_round_is_an_event() {
     })
     .unwrap();
     s.set_base_branch("main").unwrap();
+    let (version, _) = s.list_topics().unwrap();
+    s.create_topic(
+        NewTopic {
+            name: "parser".into(),
+            description: "Reading source files into a tree.".into(),
+            seen_version: Some(version),
+            ..NewTopic::default()
+        },
+        &NoJudge,
+    )
+    .unwrap();
     let review = s.create_item(NewItem::new(Kind::Task, "Review")).unwrap();
     let start: i64 = s
         .connection()
@@ -693,9 +763,21 @@ fn every_write_of_a_round_is_an_event() {
 
     s.set_location(Some("feat".into()), Some("/wt/feat".into()));
     let round = s.open_round(review, None, "o").unwrap();
-    let ids = s
-        .add_candidates(round, &[found("One"), found("Two")], "f")
-        .unwrap();
+    // Its references are each an event (review of 6bcaf36), the same file
+    // given twice once.
+    let one = NewCandidate {
+        files: vec!["src/a.rs".into(), "src/a.rs".into()],
+        tags: vec!["parser".into()],
+        cites: vec![review],
+        ..found("One")
+    };
+    let c0 = s.add_candidates(round, &[one], "f").unwrap()[0];
+    let two = NewCandidate {
+        related: vec![c0],
+        ..found("Two")
+    };
+    let c1 = s.add_candidates(round, &[two], "f").unwrap()[0];
+    let ids = [c0, c1];
     assert!(
         s.list_branches().unwrap().is_empty(),
         "no branch registered by a round's writes"
@@ -709,8 +791,20 @@ fn every_write_of_a_round_is_an_event() {
     v.severity = Some(Severity::High);
     v.not_same_as = vec![review];
     s.give_verdict(ids[0], &v).unwrap();
+    let at0 = s.candidate(ids[0]).unwrap().verdict_at.unwrap();
+    // The same verdict again in another second: its time changes, and that
+    // is an event too (review of 6bcaf36).
+    let long_ago = "2000-01-01T00:00:00Z";
+    s.connection()
+        .execute(
+            "UPDATE round_candidates SET verdict_at = ?1 WHERE id = ?2",
+            rusqlite::params![long_ago, ids[0]],
+        )
+        .unwrap();
     s.give_verdict(ids[0], &v).unwrap();
+    let at1 = s.candidate(ids[0]).unwrap().verdict_at.unwrap();
     verdict(&mut s, ids[1], Verdict::Refuted);
+    let at2 = s.candidate(ids[1]).unwrap().verdict_at.unwrap();
     let made = promote(&mut s, ids[0]).unwrap().item;
     s.close_round(round, false).unwrap();
     let closed = s.round(round).unwrap().closed_at.unwrap();
@@ -765,17 +859,21 @@ fn every_write_of_a_round_is_an_event() {
             Some(branch.into()),
         )
     };
-    let (c0, c1) = (ids[0], ids[1]);
     let (b, item, made_s) = (batch.to_string(), review.to_string(), made.to_string());
     let label = format!("C{c0} to C{c1}");
     let cand = "round_candidate";
     let upd = "update";
+    let c0_s = c0.to_string();
     assert_eq!(
         got,
         vec![
             ev("round", round, "create", None, None, Some("Review"), "feat"),
             ev(cand, c0, "create", None, None, Some("One"), "feat"),
+            ev(cand, c0, upd, Some("file"), None, Some("src/a.rs"), "feat"),
+            ev(cand, c0, upd, Some("tag"), None, Some("parser"), "feat"),
+            ev(cand, c0, upd, Some("item"), None, Some(&item), "feat"),
             ev(cand, c1, "create", None, None, Some("Two"), "feat"),
+            ev(cand, c1, upd, Some("candidate"), None, Some(&c0_s), "feat"),
             ev(
                 "round_batch",
                 batch,
@@ -823,6 +921,7 @@ fn every_write_of_a_round_is_an_event() {
                 Some("checker"),
                 "main"
             ),
+            ev(cand, c0, upd, Some("verdict_at"), None, Some(&at0), "main"),
             ev(
                 cand,
                 c0,
@@ -852,6 +951,15 @@ fn every_write_of_a_round_is_an_event() {
             ),
             ev(
                 cand,
+                c0,
+                upd,
+                Some("verdict_at"),
+                Some(long_ago),
+                Some(&at1),
+                "main"
+            ),
+            ev(
+                cand,
                 c1,
                 upd,
                 Some("verdict"),
@@ -868,6 +976,7 @@ fn every_write_of_a_round_is_an_event() {
                 Some("checker"),
                 "main"
             ),
+            ev(cand, c1, upd, Some("verdict_at"), None, Some(&at2), "main"),
             ev(cand, c0, upd, Some("item_id"), None, Some(&made_s), "main"),
             ev(
                 "round",

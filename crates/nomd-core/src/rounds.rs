@@ -38,10 +38,17 @@
 //!
 //! Every write of a round records its events, as any write (decision #13,
 //! schema v34): opening and closing it (target `round`), making a batch
-//! and reserving it (`round_batch`), adding a candidate, putting it in a
-//! batch, each field its verdict changes and the item its promotion made
+//! and reserving it (`round_batch`), adding a candidate and each reference
+//! it is added with (the field named as the kind of reference in
+//! `round_refs`: `file`, `tag`, `item`, `candidate`), putting it in a
+//! batch, each field its verdict changes (`verdict_at` included) and each
+//! `not_same_as` it adds, and the item its promotion made
 //! (`round_candidate`), with the session, the conversation and the branch
-//! that wrote them. The names the round keeps (`added_by`, `verdict_by`, a
+//! that wrote them. So the last event about a candidate is its revision
+//! ([`Candidate::revision`]): any write on it moves it on, a verdict given
+//! again the same, by the same reviewer, in the same second included; a
+//! promotion compares it to know the candidate was not written since it
+//! was read. The names the round keeps (`added_by`, `verdict_by`, a
 //! batch's holder) are the reviewers' own, given to the command: a
 //! subagent's CLI command is its session's in the events (#525). None of
 //! it is a branch's pending work: a round is not put back by a branch
@@ -180,6 +187,11 @@ pub struct Candidate {
     pub duplicate_item: Option<i64>,
     /// The item it became.
     pub item_id: Option<i64>,
+    /// The id of the last event written about it: every write on it moves
+    /// it on, even one that leaves its fields as they were (the same
+    /// verdict again in the same second). A promotion compares it with
+    /// the candidate as it was read ([`Store::promote_candidate`]).
+    pub revision: i64,
     pub files: Vec<String>,
     pub tags: Vec<String>,
     pub cites: Vec<i64>,
@@ -307,9 +319,14 @@ pub struct Promoted {
     pub linked: Vec<i64>,
 }
 
+/// The columns of a candidate, read `FROM round_candidates` (unaliased:
+/// its revision is read from the events by its id, with `events_target`).
 const CANDIDATE_COLUMNS: &str = "id, round_id, kind, lead, title, body, severity, category, \
      confidence, evidence, scenario, unit, added_by, added_at, batch_id, verdict, verdict_note, \
-     verdict_by, verdict_at, duplicate_of, duplicate_item, item_id";
+     verdict_by, verdict_at, duplicate_of, duplicate_item, item_id, \
+     (SELECT coalesce(max(e.id), 0) FROM events e \
+       WHERE e.target_type = 'round_candidate' \
+         AND e.target_id = CAST(round_candidates.id AS TEXT))";
 
 fn candidate_from_row(r: &Row<'_>) -> rusqlite::Result<Candidate> {
     Ok(Candidate {
@@ -335,6 +352,7 @@ fn candidate_from_row(r: &Row<'_>) -> rusqlite::Result<Candidate> {
         duplicate_of: r.get(19)?,
         duplicate_item: r.get(20)?,
         item_id: r.get(21)?,
+        revision: r.get(22)?,
         files: Vec::new(),
         tags: Vec::new(),
         cites: Vec::new(),
@@ -816,13 +834,14 @@ impl Store {
                     return Err(Error::NotFound(*item));
                 }
             }
-            w.conn.execute(
+            let at: String = w.conn.query_row(
                 &format!(
                     "UPDATE round_candidates
                         SET verdict = ?1, verdict_note = ?2, verdict_by = ?3, verdict_at = {NOW},
                             duplicate_of = ?4, duplicate_item = ?5,
                             severity = coalesce(?6, severity), kind = coalesce(?7, kind)
-                      WHERE id = ?8"
+                      WHERE id = ?8
+                  RETURNING verdict_at"
                 ),
                 params![
                     v.verdict,
@@ -834,9 +853,11 @@ impl Store {
                     v.kind,
                     id
                 ],
+                |r| r.get(0),
             )?;
-            // The verdict always, even the same again (it is this check's);
-            // the rest only where it changed.
+            // The verdict always, even the same again (it is this check's,
+            // and moves the candidate's revision on); the rest only where it
+            // changed, its time included (the same verdict in another second).
             let target = id.to_string();
             w.event(
                 "round_candidate",
@@ -851,6 +872,7 @@ impl Store {
             for (field, old, new) in [
                 ("verdict_note", c.verdict_note.clone(), note.clone()),
                 ("verdict_by", c.verdict_by.clone(), Some(by.clone())),
+                ("verdict_at", c.verdict_at.clone(), Some(at.clone())),
                 (
                     "duplicate_of",
                     c.duplicate_of.map(|i| i.to_string()),
@@ -1019,10 +1041,12 @@ impl Store {
     /// links made, in one write. Links: to the items it cites, and to the
     /// items of the promoted candidates it bears on (those promoted later
     /// link back to it). Refused unless confirmed, not yet promoted, in an
-    /// open round; and when it changed since it was read (another verdict,
-    /// a severity or a kind corrected while the judge was asked): the item
-    /// would be made from what it no longer is. Read again, it is promoted
-    /// as it is now.
+    /// open round; and when it was written since it was read (another
+    /// verdict, even the same one by the same reviewer in the same second,
+    /// a severity or a kind corrected while the judge was asked: its
+    /// [`Candidate::revision`] moved on): the item would be made from a
+    /// reading the check no longer stands behind. Read again, it is
+    /// promoted as it is now.
     pub fn promote_candidate(&mut self, read: &Candidate, item: NewItem) -> Result<Promoted> {
         let id = read.id;
         check_promotable(self.connection(), read)?;
@@ -1035,8 +1059,8 @@ impl Store {
             if !same_for_item(&c, read) {
                 return Err(Error::invalid(format!(
                     "C{id} changed since it was read for this promotion (a verdict given \
-                     again, its severity or kind corrected): promote again, to make its item \
-                     from what it is now"
+                     again, even the same one, its severity or kind corrected): promote again, \
+                     to make its item from what it is now"
                 )));
             }
             w.conn.execute(
@@ -1274,26 +1298,40 @@ fn insert_candidate(
         ],
     )?;
     let id = w.conn.last_insert_rowid();
+    let target = id.to_string();
     w.event(
         "round_candidate",
-        &id.to_string(),
+        &target,
         "create",
         None,
         None,
         Some(c.title.trim()),
     )?;
-    for f in &c.files {
-        add_ref(w.conn, id, "file", f.trim())?;
-    }
-    for t in &tags {
-        add_ref(w.conn, id, "tag", t)?;
-    }
-    for item in &c.cites {
-        add_ref(w.conn, id, "item", &item.to_string())?;
-    }
-    for other in &c.related {
-        if *other != id {
-            add_ref(w.conn, id, "candidate", &other.to_string())?;
+    // Each reference an event of its own, the field its kind in round_refs
+    // (as `not_same_as` given with a verdict): the create event keeps the
+    // title only. One given twice is recorded, and written, once.
+    let refs = c
+        .files
+        .iter()
+        .map(|f| ("file", f.trim().to_owned()))
+        .chain(tags.iter().map(|t| ("tag", t.clone())))
+        .chain(c.cites.iter().map(|i| ("item", i.to_string())))
+        .chain(
+            c.related
+                .iter()
+                .filter(|other| **other != id)
+                .map(|other| ("candidate", other.to_string())),
+        );
+    for (kind, value) in refs {
+        if add_ref(w.conn, id, kind, &value)? {
+            w.event(
+                "round_candidate",
+                &target,
+                "update",
+                Some(kind),
+                None,
+                Some(&value),
+            )?;
         }
     }
     Ok(id)
@@ -1322,8 +1360,10 @@ fn batches(conn: &Connection, round: i64) -> Result<Vec<Batch>> {
 }
 
 /// Whether `a` and `b` are the same candidate as far as its item goes:
-/// what it is made from and what the judge was asked about. All but the
-/// candidates that bear on it, which one added since adds to, and which
+/// what it is made from, what the judge was asked about, and its revision
+/// (no write on it in between, even one that left the fields as they
+/// were). All but the candidates that bear on it, which one added since
+/// adds to (its event is that one's, so the revision stays), and which
 /// only link (read under the lock when the item is made).
 fn same_for_item(a: &Candidate, b: &Candidate) -> bool {
     let strip = |c: &Candidate| Candidate {
