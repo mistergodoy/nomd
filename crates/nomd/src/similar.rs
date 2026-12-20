@@ -26,10 +26,9 @@
 //!
 //! A new decision is also checked against the project's objective
 //! (`Store::objective`, #668, the owner's request of 19/12/2026: where the
-//! project wants to go; every decision is checked against it before it is
-//! recorded, and one that diverges is the owner's to settle), in the same
-//! request. Read so from [`OBJECTIVE_MIN`], the decision is created and,
-//! in the same write, a question goes to the owner
+//! project wants to go; a decision that diverges from it is the owner's to
+//! settle), in the same request. Read so from [`OBJECTIVE_MIN`], the
+//! decision is created and, in the same write, a question goes to the owner
 //! ([`Found::objective_question`], [`create`]): a task waiting on them
 //! (`awaiting_owner`), linked to the decision, with three alternatives:
 //! keep the decision, discard it, or change the objective. Here the owner
@@ -44,9 +43,12 @@
 //! decision (`update_item`, `nomd update --kind decision`: [`retype`],
 //! review of aff91a9), against the objective alone: the item is already
 //! recorded, and an edited decision is not checked for what it
-//! contradicts. A decision promoted from a review round (`nomd round
-//! promote`, [`promote`]) is checked with the request that asks whether it
-//! is already recorded.
+//! contradicts. That update is refused when another write changed the
+//! item's text while the check read it, and a discarded item is not made a
+//! decision while the project has an objective: reopened, it would hold
+//! unchecked (review of 39a57ad). A decision promoted from a review round
+//! (`nomd round promote`, [`promote`]) is checked with the request that
+//! asks whether it is already recorded.
 //!
 //! Same switch as the kind judge (`NOMD_KIND_JUDGE`, `NOMD_KIND_JUDGE_MODEL`,
 //! `NOMD_KIND_JUDGE_URL`): Jev by default, with `TYPESAFE_API_KEY`; with
@@ -63,11 +65,18 @@
 //! (`nomd_core::objective_version`, shown with the objective), and one of
 //! another version than the objective's when the decision is written is
 //! refused, as Jev's reading of an objective that changed meanwhile is
-//! (review of fab0c21). With a judge, the agent's reading may come too: a
+//! (review of fab0c21), and so is a reading given when there is no
+//! objective as the decision is written (cleared since it was read: review
+//! of 39a57ad). With a judge, the agent's reading may come too: a
 //! divergence it reads goes to the owner even when Jev does not read one,
 //! and the question says what Jev read. A failure or a timeout never
-//! stops the creation, but for a decision while the project has an
-//! objective: unchecked, it is not recorded ([`objective_not_run`]).
+//! stops the creation, but for a decision while the judge was given an
+//! objective: not read against it, it is not recorded
+//! ([`objective_not_run`]), even if the objective is cleared meanwhile.
+//! No question or refusal says every decision is read against the
+//! objective before it is recorded (review of 39a57ad): with no judge, an
+//! import's and a promotion's go in with the question, and the owner reads
+//! them after.
 //!
 //! Asking both in one request was measured against asking each alone, on
 //! the requests the binary builds for this project's 216 live items, with
@@ -669,8 +678,8 @@ fn own_reading(
     };
     let now = nomd_core::objective_version(objective);
     Err(nomd_core::Error::Invalid(format!(
-        "{}: {why}, and a decision is checked against the objective as it is when it is \
-         recorded (#668). Read it against this one and {} with {}. The objective, version \
+        "{}: {why}, and a reading counts only against the objective as it is when the decision \
+         is recorded (#668). Read it against this one and {} with {}. The objective, version \
          {now}:\n{objective}",
         act.refused(),
         act.again(),
@@ -695,17 +704,59 @@ fn changed_while_checked(
          (#668). Try again: it is checked against the objective as it is now.",
         act.refused()
     );
-    if let Some(objective) = now
-        && let Some(why) = stale_reading(own, objective)
-    {
-        let version = nomd_core::objective_version(objective);
-        out.push_str(&format!(
-            " And {why}: read it against this one and give your reading again with {}. The \
-             objective, version {version}:\n{objective}",
-            give_reading(&version, via)
-        ));
+    match (now, own) {
+        (Some(objective), _) => {
+            if let Some(why) = stale_reading(own, objective) {
+                let version = nomd_core::objective_version(objective);
+                out.push_str(&format!(
+                    " And {why}: read it against this one and give your reading again with {}. \
+                     The objective, version {version}:\n{objective}",
+                    give_reading(&version, via)
+                ));
+            }
+        }
+        // Cleared: the agent's reading is of none there is now (review of
+        // 39a57ad).
+        (None, Some(own)) => out.push_str(&format!(
+            " And {}. {}.",
+            no_objective_now(own),
+            give_none(act, via)
+        )),
+        (None, None) => {}
     }
     nomd_core::Error::Invalid(out)
+}
+
+/// Why the agent's reading `own` does not count when the project has no
+/// objective as the decision is written (review of 39a57ad: one cleared
+/// after the agent read it let the decision through before its version
+/// was looked at): there is no objective it can be of.
+fn no_objective_now(own: &AgentReading) -> String {
+    let of = own
+        .version
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(|v| format!(" (version {})", v.chars().take(16).collect::<String>()))
+        .unwrap_or_default();
+    format!(
+        "you gave your reading of the decision against the project objective{of}, and the \
+         project has no objective now: a reading counts only against the objective it is of \
+         (#668)"
+    )
+}
+
+/// How to `act` again with no reading, when the project has no objective
+/// ([`no_objective_now`]).
+fn give_none(act: Act, via: Via) -> String {
+    let flags = match via {
+        Via::Mcp => "objective and objective_version",
+        Via::Cli => "--objective and --objective-version",
+    };
+    format!(
+        "With no objective there is nothing to read it against: {} without {flags}",
+        act.again()
+    )
 }
 
 /// What decision `title` takes from its check against `now`, the project
@@ -715,7 +766,10 @@ fn changed_while_checked(
 /// given it (`Some(None)`: there was none), and `found` what it read;
 /// `None` for one no judge was asked about. `own` is the agent's reading
 /// ([`AgentReading`]), refused when it is of another version than the
-/// objective's now.
+/// objective's now, and when there is no objective now (review of
+/// 39a57ad: cleared after the agent read it, the reading is of none there
+/// is; it was taken, the decision written, before its version was looked
+/// at).
 ///
 /// Checked by the judge: refused when the objective is no longer the one
 /// it read ([`changed_while_checked`]); asked when the judge read a
@@ -738,7 +792,18 @@ fn decide(
         return Err(changed_while_checked(own, now, act, via));
     }
     let Some(objective) = now else {
-        return Ok(None);
+        // No objective as it is written: a reading of one is of an
+        // objective cleared since (review of 39a57ad), refused before the
+        // write as a reading of another version is.
+        return match own {
+            Some(own) => Err(nomd_core::Error::Invalid(format!(
+                "{}: {}. {}.",
+                act.refused(),
+                no_objective_now(own),
+                give_none(act, via)
+            ))),
+            None => Ok(None),
+        };
     };
     let own = own_reading(own, objective, act, via)?;
     let by = match (read, found.diverges(), own) {
@@ -839,16 +904,15 @@ fn objective_question(id: i64, title: &str, objective: &str, by: Asker) -> Owner
     };
     // The import's was not checked: the owner reads it against the
     // objective, which the question does not say was done (review of
-    // aff91a9).
+    // aff91a9). Nor does any say that every decision is checked before it
+    // is recorded (review of 39a57ad): with no judge, an import and a
+    // promotion record it first, and the owner reads it after.
     let why = match by {
         Asker::Import | Asker::Round => {
             "A decision that diverges from the objective is the owner's to settle (#668), and \
              this one was not read against it: the owner reads it"
         }
-        _ => {
-            "Every new decision is checked against the objective, and one that diverges is the \
-             owner's to settle (#668)"
-        }
+        _ => "A decision that diverges from the objective is the owner's to settle (#668)",
     };
     OwnerQuestion {
         title: format!("Decision #{id} {heading}: {title}"),
@@ -913,10 +977,13 @@ pub fn not_run(kind: Kind, why: &str) -> String {
     format!("note: {what} did not run: {why}\n")
 }
 
-/// Why a decision is not created, or an item not made one (`act`), when
-/// its check did not run (`why`) and the project has an objective (#668):
-/// every decision is checked against the objective before it is recorded,
-/// so one that could not be is not.
+/// Why a decision is not created, or an item not made one, or a candidate
+/// not promoted (`act`), when its check did not run (`why`) and the
+/// project has an objective (#668): a decision that diverges from it is
+/// the owner's to settle, so one the judge could not read against it is
+/// not recorded. Not that every decision is checked before it is recorded
+/// (review of 39a57ad): with no judge, an import and a promotion record
+/// each one with a question to the owner, who reads it after.
 pub fn objective_not_run(why: &str, act: Act) -> String {
     let keep = match act {
         Act::Create => {
@@ -928,8 +995,9 @@ pub fn objective_not_run(why: &str, act: Act) -> String {
     };
     format!(
         "{}: the check of the decision did not run ({why}), and the project has an objective: \
-         every decision is checked against it before it is recorded (#668). Try again in a \
-         moment; if the check keeps failing, {keep}.",
+         a decision that diverges from it is the owner's to settle (#668), and one the judge \
+         could not read against it is not recorded. Try again in a moment; if the check keeps \
+         failing, {keep}.",
         act.refused()
     )
 }
@@ -943,10 +1011,10 @@ pub fn undeclared(objective: &str, act: Act, via: Via) -> String {
     let now = nomd_core::objective_version(objective);
     format!(
         "{}: no judge runs here to check the decision against the project objective (Jev, with \
-         TYPESAFE_API_KEY, and NOMD_KIND_JUDGE unset or jev), and every decision is checked \
-         against it before it is recorded (#668). Read it against the objective yourself and {} \
-         with {}: diverges records it with a question to the owner (a task awaiting_owner). The \
-         objective, version {now}:\n{objective}",
+         TYPESAFE_API_KEY, and NOMD_KIND_JUDGE unset or jev), and a decision that diverges from \
+         it is the owner's to settle (#668): with no judge, you read it. Read it against the \
+         objective yourself and {} with {}: diverges records it with a question to the owner (a \
+         task awaiting_owner). The objective, version {now}:\n{objective}",
         act.refused(),
         act.again(),
         give_reading(&now, via)
@@ -1051,9 +1119,11 @@ pub struct Retyped {
 }
 
 /// What `patch` makes of item `id`, when it makes it a decision: its kind
-/// another, and not discarded (a discarded decision does not hold), as
-/// [`Store::update_decision_with`] reads it in the write. `None` for any
-/// other update. Read under the lock, before the judge.
+/// another, and not discarded, as [`Store::update_decision_with`] reads it
+/// in the write. `None` for any other update, and for a discarded item:
+/// there is nothing to check, the write refuses to make it a decision
+/// while the project has an objective (review of 39a57ad). Read under the
+/// lock, before the judge.
 pub fn retyped(
     store: &Store,
     id: i64,
@@ -1086,10 +1156,11 @@ pub struct Retype {
 
 /// The judge's check of an item an update makes a decision ([`retyped`]),
 /// outside the lock, for [`retype`]. A check that did not run while the
-/// project has an objective refuses the update ([`objective_not_run`]):
-/// every decision is checked before it is recorded. Only the objective is
-/// asked about: the item is already recorded, and an edited decision is
-/// not checked for what it contradicts.
+/// project has an objective refuses the update ([`objective_not_run`]): a
+/// decision that diverges from it is the owner's to settle, and one not
+/// read against it is not made. Only the objective is asked about: the
+/// item is already recorded, and an edited decision is not checked for
+/// what it contradicts.
 pub fn retype_check(judge: Option<&dyn SimilarJudge>, item: Retyped) -> Result<Retype, String> {
     let (read, found) = match (judge, &item.objective) {
         (None, _) => (None, Found::default()),
@@ -1112,8 +1183,11 @@ pub fn retype_check(judge: Option<&dyn SimilarJudge>, item: Retyped) -> Result<R
 /// by [`Store::update_decision_with`], with [`decide`] against the
 /// objective read in the transaction. An item that became another kind
 /// meanwhile, so that the update now makes it a decision unchecked, is
-/// refused: try again. Returns whether anything changed and, when the
-/// decision went to the owner, the task and who asked.
+/// refused: try again. So is one whose title or body, as the update
+/// leaves it, another write changed while the check read it (review of
+/// 39a57ad: the decision would be written with a text the check did not
+/// read, a divergence in it unasked). Returns whether anything changed
+/// and, when the decision went to the owner, the task and who asked.
 pub fn retype(
     store: &mut Store,
     id: i64,
@@ -1123,7 +1197,8 @@ pub fn retype(
     via: Via,
 ) -> nomd_core::Result<(bool, Option<(i64, Asker)>)> {
     let mut by = None;
-    let (changed, task) = store.update_decision_with(id, patch, |now| {
+    let (title, body) = (patch.title.clone(), patch.body.clone());
+    let (changed, task) = store.update_decision_with(id, patch, |cur, now| {
         let Some(check) = check else {
             return Err(nomd_core::Error::Invalid(format!(
                 "not changed: item {id} changed while it was being updated, and the update now \
@@ -1131,6 +1206,20 @@ pub fn retype(
                  again."
             )));
         };
+        // The text the decision is written with, as this write reads it:
+        // the check's, or it was not checked.
+        let leaves = (
+            title.as_ref().unwrap_or(&cur.title),
+            body.as_ref().unwrap_or(&cur.body),
+        );
+        if leaves != (&check.item.title, &check.item.body) {
+            return Err(nomd_core::Error::Invalid(format!(
+                "not changed: another write changed the title or body of item {id} while it was \
+                 being checked against the project objective as a decision (#668): the check \
+                 read another text than the decision would have. Try again: it is checked as it \
+                 is now."
+            )));
+        }
         let read = check.read.as_ref().map(|r| r.as_deref());
         let ask = decide(
             &check.item.title,
@@ -1148,26 +1237,27 @@ pub fn retype(
 }
 
 /// Promotes review round candidate `read` as `item` once its check is over
-/// (#668: every new decision is checked against the objective before it is
-/// recorded, a promoted one too), as [`create`] writes a new decision:
-/// `found` is what the judge read of it (`judged`: a judge was asked; the
-/// objective it was given is the one in `found`), written by
-/// [`Store::promote_candidate_with`] with [`decide`] against the objective
-/// read in the transaction. Refused if the objective changed while the
-/// judge read it; with no judge, every decision goes to the owner
-/// ([`Asker::Round`]), as an import's does. Another kind is promoted as it
-/// always was. Returns what was made and, when the decision went to the
-/// owner, the task and who asked.
+/// (#668: a decision that diverges from the objective is the owner's to
+/// settle, a promoted one too), as [`create`] writes a new decision:
+/// `found` is what the judge read of it, and `read_by_judge` the objective
+/// the judge was given (`Some(None)`: there was none; `None`: no judge was
+/// asked), written by [`Store::promote_candidate_with`] with [`decide`]
+/// against the objective read in the transaction. Refused if the objective
+/// changed while the judge read it; with no judge, every decision goes to
+/// the owner ([`Asker::Round`]), as an import's does. A judge that did not
+/// answer while it was given an objective is the caller's to refuse
+/// ([`objective_not_run`]), by that objective, not one read again after
+/// (review of 39a57ad). Another kind is promoted as it always was. Returns
+/// what was made and, when the decision went to the owner, the task and
+/// who asked.
 pub fn promote(
     store: &mut Store,
     read: &nomd_core::rounds::Candidate,
     item: NewItem,
     found: &Found,
-    judged: bool,
+    read_by_judge: Option<Option<&str>>,
 ) -> nomd_core::Result<(nomd_core::rounds::Promoted, Option<(i64, Asker)>)> {
     let title = item.title.clone();
-    let objective = found.objective.as_ref().map(|(o, _)| o.as_str());
-    let read_by_judge = judged.then_some(objective);
     let mut by = None;
     let (made, task) = store.promote_candidate_with(read, item, |now| {
         let ask = decide(
@@ -2085,6 +2175,31 @@ mod tests {
             err.contains("objective changed") && !err.contains("your reading"),
             "{err}"
         );
+        // Review of 39a57ad: the objective cleared while Jev read B, with
+        // the agent's reading of B: refused, and the refusal says the
+        // reading is of no objective there is, to give none.
+        s.set_objective("").unwrap();
+        let err = create(
+            &mut s,
+            decision(),
+            &read(0.1, b),
+            Some(Some(b)),
+            Some(&of_b),
+            Via::Mcp,
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(
+            err.starts_with("not created: the project objective changed while the decision")
+                && err.contains(&format!(
+                    "And you gave your reading of the decision against the project objective \
+                     (version {vb}), and the project has no objective now"
+                ))
+                && err.ends_with("without objective and objective_version."),
+            "{err}"
+        );
+        s.set_objective(b).unwrap();
         assert_eq!(s.list_items(&Default::default()).unwrap().len(), before);
         for (act, refused, keep) in [
             (Act::Create, "not created", "record it once the check runs"),
@@ -2136,20 +2251,67 @@ mod tests {
 
     /// Review of aff91a9: the question about a decision an import brought
     /// with no judge does not say it was checked: the owner reads it.
+    /// Review of 39a57ad: no question nor refusal says every decision is
+    /// checked before it is recorded, which an import and a promotion with
+    /// no judge do not do: they record it, and the owner reads it after.
     #[test]
     fn an_imported_decision_is_not_said_to_be_checked() {
         let q = import_question("Never lose an upload.", "Uploads")(7);
         assert!(
-            !q.body.contains("Every new decision is checked")
-                && q.body
-                    .contains("this one was not read against it: the owner reads it"),
+            q.body
+                .contains("this one was not read against it: the owner reads it"),
             "{}",
             q.body
         );
-        let jev = objective_question(7, "Uploads", "Never lose an upload.", Asker::Jev(0.9));
+        let objective = "Never lose an upload.";
+        let mut texts: Vec<String> = [
+            Asker::Jev(0.9),
+            Asker::Agent(None),
+            Asker::Agent(Some(0.1)),
+            Asker::Import,
+            Asker::Round,
+        ]
+        .into_iter()
+        .flat_map(|by| {
+            let q = objective_question(7, "Uploads", objective, by);
+            [q.title, q.body, q.question]
+        })
+        .collect();
+        for act in [Act::Create, Act::Retype, Act::Promote] {
+            texts.push(objective_not_run("no answer in 10 s", act));
+            for via in [Via::Mcp, Via::Cli] {
+                texts.push(undeclared(objective, act, via));
+            }
+        }
+        let stale = AgentReading {
+            reading: OwnReading::Agrees,
+            version: None,
+        };
+        let refusals = [
+            own_reading(Some(&stale), objective, Act::Create, Via::Mcp)
+                .err()
+                .unwrap(),
+            changed_while_checked(Some(&stale), Some(objective), Act::Create, Via::Mcp),
+            changed_while_checked(Some(&stale), None, Act::Create, Via::Mcp),
+        ];
+        texts.extend(refusals.iter().map(ToString::to_string));
+        for t in &texts {
+            let t = t.to_lowercase();
+            assert!(
+                !t.contains("every decision is")
+                    && !t.contains("every new decision is")
+                    && !t.contains("before it is recorded"),
+                "{t}"
+            );
+        }
+        let jev = objective_question(7, "Uploads", objective, Asker::Jev(0.9));
         assert!(
+            jev.body.contains(
+                "A decision that diverges from the objective is the owner's to settle (#668): \
+                 the decision is recorded"
+            ),
+            "{}",
             jev.body
-                .contains("Every new decision is checked against the objective")
         );
     }
 
@@ -2173,11 +2335,19 @@ mod tests {
         };
         let agrees = of(OwnReading::Agrees, Some(&version));
         let diverges = of(OwnReading::Diverges, Some(&version));
-        // No objective: written alone, whatever the agent read.
+        // No objective: written alone with no reading; a reading is of an
+        // objective there is not (review of 39a57ad), refused.
         let unnamed = of(OwnReading::Diverges, None);
-        for own in [None, Some(&diverges), Some(&unnamed)] {
-            let made = create(&mut s, decision(), &none, None, own, Via::Mcp).unwrap();
-            assert!(made.asked.is_none());
+        let made = create(&mut s, decision(), &none, None, None, Via::Mcp).unwrap();
+        assert!(made.asked.is_none());
+        for own in [&diverges, &unnamed] {
+            assert!(
+                create(&mut s, decision(), &none, None, Some(own), Via::Mcp)
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("the project has no objective now")
+            );
         }
         s.set_objective(objective).unwrap();
         let before = s.list_items(&Default::default()).unwrap().len();
@@ -2278,6 +2448,40 @@ mod tests {
         assert!(create(&mut s, decision(), &none, None, Some(&now), Via::Mcp).is_ok());
         s.set_objective(objective).unwrap();
         assert!(create(&mut s, decision(), &none, None, Some(&agrees), Via::Mcp).is_ok());
+        // Review of 39a57ad: the objective cleared after the agent read it.
+        // Its reading, of the version before, is refused before the write,
+        // diverging or not, with how to give none; nothing written. With
+        // none, written alone.
+        s.set_objective("").unwrap();
+        let before = s.list_items(&Default::default()).unwrap().len();
+        for (via, without) in [
+            (
+                Via::Mcp,
+                "create the decision again without objective and objective_version.",
+            ),
+            (
+                Via::Cli,
+                "create the decision again without --objective and --objective-version.",
+            ),
+        ] {
+            for own in [&agrees, &diverges] {
+                let err = create(&mut s, decision(), &none, None, Some(own), via)
+                    .err()
+                    .unwrap()
+                    .to_string();
+                assert!(
+                    err.starts_with(&format!(
+                        "not created: you gave your reading of the decision against the project \
+                         objective (version {version}), and the project has no objective now"
+                    )) && err.ends_with(without),
+                    "{err}"
+                );
+            }
+        }
+        assert_eq!(s.list_items(&Default::default()).unwrap().len(), before);
+        let alone = create(&mut s, decision(), &none, None, None, Via::Mcp).unwrap();
+        assert!(alone.asked.is_none());
+        s.set_objective(objective).unwrap();
         let note = made.objective_note(Via::Cli);
         assert!(
             note.starts_with(&format!(
@@ -2488,9 +2692,105 @@ mod tests {
             .to_string();
         assert!(err.contains("changed while it was being updated"), "{err}");
         assert_eq!(kind(&s, n), Kind::Note);
-        // A discarded note made a decision does not hold: not checked.
+        // Review of 39a57ad, finding 1: another write changes the text the
+        // update keeps while Jev reads it (here the body; the title alike):
+        // refused, nothing changed, the agent's reading included. A text
+        // the update itself gives is the one checked: what another write
+        // put under it does not matter.
+        let objective = "Ship fast.";
+        let version = nomd_core::objective_version(objective);
+        let agrees = AgentReading {
+            reading: OwnReading::Agrees,
+            version: Some(version.clone()),
+        };
+        let n = note(&mut s, "Uploads are kept in memory");
+        let c = check(&s, n, Some(&low)).unwrap();
+        let rewrite = |s: &mut Store, patch: nomd_core::ItemPatch| {
+            assert!(s.update_item(n, patch).unwrap());
+        };
+        rewrite(
+            &mut s,
+            nomd_core::ItemPatch {
+                body: Some(Some("And dropped when the process stops.".into())),
+                ..Default::default()
+            },
+        );
+        let err = retype(&mut s, n, to_decision(), Some(&c), Some(&agrees), Via::Mcp)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            err.starts_with(&format!(
+                "not changed: another write changed the title or body of item {n} while it was \
+                 being checked against the project objective as a decision"
+            )),
+            "{err}"
+        );
+        assert_eq!(kind(&s, n), Kind::Note);
+        let retitled = || nomd_core::ItemPatch {
+            kind: Some(Kind::Decision),
+            title: Some("Uploads are kept on disk".into()),
+            body: Some(None),
+            ..Default::default()
+        };
+        let c = retype_check(
+            Some(&low),
+            retyped(&s, n, &retitled()).unwrap().expect("retyped"),
+        )
+        .unwrap();
+        rewrite(
+            &mut s,
+            nomd_core::ItemPatch {
+                title: Some("Uploads are kept in memory, then lost".into()),
+                ..Default::default()
+            },
+        );
+        let (changed, _) = retype(&mut s, n, retitled(), Some(&c), None, Via::Mcp).unwrap();
+        assert!(changed);
+        let made = s.get_item(n).unwrap();
+        assert_eq!(
+            (made.kind, made.title.as_str(), made.body),
+            (Kind::Decision, "Uploads are kept on disk", None)
+        );
+        // Review of 39a57ad, finding 2: a discarded note made a decision
+        // would not hold, and reopened would hold unchecked: while the
+        // project has an objective, refused (nothing to check, no judge
+        // asked), and checked once reopened.
+        let n = note(&mut s, "Uploads are mirrored to a second disk");
         s.set_status(n, nomd_core::Status::Discarded, None).unwrap();
         assert!(retyped(&s, n, &to_decision()).unwrap().is_none());
+        let err = retype(&mut s, n, to_decision(), None, Some(&agrees), Via::Mcp)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            err.starts_with(&format!(
+                "not changed: item {n} is discarded, and the project has an objective"
+            )) && err.ends_with("Reopen it first, and then make it a decision: it is checked then"),
+            "{err}"
+        );
+        assert_eq!(kind(&s, n), Kind::Note);
+        s.set_status(n, nomd_core::Status::Open, None).unwrap();
+        let c = check(&s, n, None).unwrap();
+        let diverges = AgentReading {
+            reading: OwnReading::Diverges,
+            version: Some(version),
+        };
+        let (_, asked) = retype(
+            &mut s,
+            n,
+            to_decision(),
+            Some(&c),
+            Some(&diverges),
+            Via::Mcp,
+        )
+        .unwrap();
+        assert_eq!(asked.map(|(_, by)| by), Some(Asker::Agent(None)));
+        assert_eq!(kind(&s, n), Kind::Decision);
+        // With no objective, nothing to check it against: made a decision.
+        s.set_objective("").unwrap();
+        let n = note(&mut s, "Uploads are compressed");
+        s.set_status(n, nomd_core::Status::Discarded, None).unwrap();
         let (changed, asked) = retype(&mut s, n, to_decision(), None, None, Via::Mcp).unwrap();
         assert!(changed && asked.is_none());
         assert_eq!(kind(&s, n), Kind::Decision);

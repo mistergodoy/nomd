@@ -58,7 +58,8 @@
 //! again finds that note and writes nothing.
 //!
 //! While the project has an objective, a decision is checked against it
-//! before it is written, as every new decision is (#668), by the check the
+//! before it is written (#668: one that diverges from it is the owner's to
+//! settle), by the check the
 //! caller gives ([`Store::import_entries_checked`]; `nomd import-md` gives
 //! its judge's, or, with no judge, one that puts every decision to the
 //! owner, the owner's answer of 20/12/2026): one the check asks about
@@ -893,14 +894,16 @@ impl Store {
             (None, _) => None,
             (Some(o), Some(check)) => check(o, &new.title, new.body.as_deref()).map_err(|why| {
                 stop(&format!(
-                    "its check against the project objective did not run ({why}), and every \
-                     decision is checked against it before it is recorded"
+                    "its check against the project objective did not run ({why}), and a \
+                     decision that diverges from the objective is the owner's to settle: one \
+                     not read against it is not imported"
                 ))
             })?,
             (Some(_), None) => {
                 return Err(stop(
-                    "nothing was given to check it against the project objective, and every \
-                     decision is checked against it before it is recorded",
+                    "nothing was given to check it against the project objective, and a \
+                     decision that diverges from the objective is the owner's to settle: one \
+                     not read against it is not imported",
                 ));
             }
         };
@@ -925,7 +928,8 @@ impl Store {
     }
 
     /// [`Store::import_entries`], each decision checked against the project
-    /// objective by `check` before it is written (#668: every decision is).
+    /// objective by `check` before it is written (#668: one that diverges
+    /// from it is the owner's to settle).
     /// A check that does not run, none given while there is an objective,
     /// or an objective that changes while one runs, stops the import there,
     /// an error: what came before stays, and importing the file again goes

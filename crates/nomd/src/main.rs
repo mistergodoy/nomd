@@ -522,8 +522,8 @@ enum Command {
     },
     /// Show the project objective (where it wants to go, its mission: read
     /// below the brief at the start of every session), with its version,
-    /// or replace it. Every new decision is checked against it; one that
-    /// diverges goes to the owner as a question.
+    /// or replace it. A new decision that diverges from it goes to the
+    /// owner as a question.
     Objective {
         /// The new objective.
         #[arg(long, conflicts_with_all = ["file", "clear"])]
@@ -1880,8 +1880,9 @@ fn dispatch(
                     }
                     found = f;
                 }
-                // Every decision is checked against the objective before it
-                // is recorded (#668): one that could not be is not.
+                // A decision that diverges from the objective is the
+                // owner's to settle (#668): one the judge could not read
+                // against it is not recorded.
                 Some(Err(e)) if matches!(read, Some(Some(_))) => {
                     anyhow::bail!("{}", similar::objective_not_run(&e, similar::Act::Create));
                 }
@@ -2646,7 +2647,8 @@ fn dispatch(
                     Some(o) => outln!("{o}\n(version {})", nomd_core::objective_version(&o)),
                     None => outln!(
                         "(no objective yet: nomd objective --set TEXT or --file PATH; where the \
-                         project wants to go, which every new decision is checked against)"
+                         project wants to go; a new decision that diverges from it goes to the \
+                         owner as a question)"
                     ),
                 },
             }

@@ -104,14 +104,15 @@ chave, a seleção é só mecânica.
   os próximos passos umas das outras; uma sessão numa branch lateral só
   assume os handoffs dessa branch. Um **brief do projeto** curto (o que é o
   projeto, a stack, onde fica cada coisa) abre toda sessão, e abaixo dele o
-  **objetivo**: aonde o projeto quer chegar, nas suas palavras. Toda decisão
-  nova (as do `import-md`, a nota que vira decisão e a decisão promovida de
-  uma rodada de revisão também) é conferida com ele antes de ser gravada,
-  e a que diverge vai para você como pergunta (uma tarefa esperando você,
-  com três respostas: manter a decisão, descartá-la ou mudar o objetivo);
-  a que não pôde ser conferida não é gravada. Sem juiz configurado, quem
-  confere é o agente (e o `import-md` e a promoção de rodada perguntam a
-  você sobre cada uma).
+  **objetivo**: aonde o projeto quer chegar, nas suas palavras. Uma decisão
+  nova que diverge dele vai para você como pergunta (uma tarefa esperando
+  você, com três respostas: manter a decisão, descartá-la ou mudar o
+  objetivo). O juiz lê cada decisão nova contra o objetivo antes de
+  gravá-la (as do `import-md`, a nota que vira decisão e a decisão
+  promovida de uma rodada de revisão também), e a que ele não pôde ler não
+  é gravada. Sem juiz configurado, quem lê é o agente; o `import-md` e a
+  promoção de rodada, onde nenhum agente lê cada uma, gravam toda decisão
+  com a pergunta, e você a lê depois.
 - **Busca** que funciona em português e em inglês: sem acentos, plurais
   reduzidos, radicais do Snowball, sobre o FTS5 do SQLite com BM25. Sem
   tokenizador próprio, então o arquivo abre em qualquer ferramenta de SQLite.
@@ -616,7 +617,7 @@ nomd focus upload retry              # esta worktree trabalha nesses assuntos
 nomd rule add "Rodar cargo test antes de todo commit" --always
 nomd handoff                         # handoffs pendentes: onde as sessões pararam
 nomd brief --set "..."               # o brief do projeto, lido por toda sessão
-nomd objective --set "..."           # aonde o projeto quer chegar: as decisões são conferidas com ele
+nomd objective --set "..."           # aonde o projeto quer chegar: decisão que diverge vai para você
 nomd handoff --summary "..." --next "..."   # grava o desta sessão (num terminal comum: numa sessão própria)
 ```
 

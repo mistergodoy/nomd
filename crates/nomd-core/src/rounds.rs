@@ -27,7 +27,9 @@
 //!   same write as any other, and the candidate keeps its id in that
 //!   transaction: a promotion run again, or cut midway, never makes an
 //!   item twice. A decision is checked against the project objective in
-//!   that write, as a new one is (#668, [`Store::promote_candidate_with`]).
+//!   that write, as a new one is (#668, [`Store::promote_candidate_with`]);
+//!   [`Store::promote_candidate`], with no check, refuses one while the
+//!   project has an objective.
 //!
 //! Isolation by construction (decision #434): the to-do list, the context,
 //! the search, the judges and the export read the items only, so a
@@ -1050,14 +1052,31 @@ impl Store {
     /// [`Candidate::revision`] moved on): the item would be made from a
     /// reading the check no longer stands behind. Read again, it is
     /// promoted as it is now.
+    ///
+    /// A decision, while the project has an objective (read in the write),
+    /// is refused, nothing written (#668, review of 39a57ad): nothing here
+    /// reads it against the objective, and a decision that diverges from
+    /// it is the owner's to settle. [`Store::promote_candidate_with`] takes
+    /// its check, as `Store::import_entries` stops at a decision it has
+    /// nothing to check with.
     pub fn promote_candidate(&mut self, read: &Candidate, item: NewItem) -> Result<Promoted> {
-        self.promote_with(read, item, None).map(|(p, _)| p)
+        let id = read.id;
+        self.promote_candidate_with(read, item, |now| match now {
+            None => Ok(None),
+            Some(_) => Err(Error::invalid(format!(
+                "C{id} not promoted: it is a decision, the project has an objective, and nothing \
+                 was given to check it against the objective (#668): a decision that diverges \
+                 from it is the owner's to settle, and one not read against it is not promoted \
+                 unread"
+            ))),
+        })
+        .map(|(p, _)| p)
     }
 
     /// [`Store::promote_candidate`], with what `decide` makes of the
-    /// project objective when the item is a decision (#668: every new
-    /// decision is checked against it before it is recorded, a promoted one
-    /// too), read in the transaction that writes, as
+    /// project objective when the item is a decision (#668: a decision
+    /// that diverges from it is the owner's to settle, a promoted one too),
+    /// read in the transaction that writes, as
     /// [`Store::create_decision_with`] reads it: an error refuses the
     /// promotion, nothing written; a question is put to the owner in the
     /// same write, a task waiting on them linked to the item, with its

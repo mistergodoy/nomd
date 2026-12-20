@@ -622,6 +622,62 @@ fn a_promotion_refused_under_the_lock_makes_nothing() {
     assert_eq!(items(&s), before);
 }
 
+/// #668, review of 39a57ad: `promote_candidate`, which takes no check,
+/// refuses a decision while the project has an objective (read in the
+/// write), nothing made; `promote_candidate_with` takes its check. Another
+/// kind, or a decision with no objective, is promoted as always.
+#[test]
+fn a_decision_promoted_with_no_check_is_refused_while_there_is_an_objective() {
+    let mut s = store();
+    let review = s.create_item(NewItem::new(Kind::Task, "Review")).unwrap();
+    let round = s.open_round(review, None, "o").unwrap();
+    let decision = |title: &str| NewCandidate {
+        kind: Some(Kind::Decision),
+        ..found(title)
+    };
+    let ids = s
+        .add_candidates(
+            round,
+            &[
+                decision("Uploads are dropped when the disk is full"),
+                found("Retry loop never ends"),
+                decision("Uploads are kept a week"),
+            ],
+            "f",
+        )
+        .unwrap();
+    for id in &ids {
+        verdict(&mut s, *id, Verdict::Confirmed);
+    }
+    s.set_objective("Never lose an upload.").unwrap();
+    let before = items(&s);
+    let m = invalid(promote(&mut s, ids[0]));
+    assert!(
+        m.starts_with(&format!(
+            "C{} not promoted: it is a decision, the project has an objective",
+            ids[0]
+        )),
+        "{m}"
+    );
+    assert_eq!(items(&s), before);
+    assert_eq!(s.candidate(ids[0]).unwrap().item_id, None);
+    // Another kind goes.
+    promote(&mut s, ids[1]).unwrap();
+    // With the check: what it makes of the objective decides.
+    let c = s.candidate(ids[0]).unwrap();
+    let item = s.promotion_item(&c).unwrap();
+    let (made, task) = s
+        .promote_candidate_with(&c, item, |now| {
+            assert_eq!(now, Some("Never lose an upload."));
+            Ok(None)
+        })
+        .unwrap();
+    assert!(task.is_none() && s.get_item(made.item).unwrap().kind == Kind::Decision);
+    // No objective: nothing to check it against.
+    s.set_objective("").unwrap();
+    promote(&mut s, ids[2]).unwrap();
+}
+
 /// Closeness among a round's candidates, read when asked: the same
 /// finding written twice is close; candidates that only share the code's
 /// words are listed, not read as alike.

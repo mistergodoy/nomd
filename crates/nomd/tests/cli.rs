@@ -1174,8 +1174,8 @@ fn a_decision_against_the_objective_goes_to_the_owner() {
 }
 
 /// #668: while the project has an objective, a decision whose check did
-/// not run is not recorded (every decision is checked against it before
-/// it is); other items are, as before. With no judge at all, the agent
+/// not run is not recorded (one that diverges from it is the owner's to
+/// settle); other items are, as before. With no judge at all, the agent
 /// checks it: refused without its reading (`--objective`), and recorded
 /// with a question to the owner when it reads a divergence.
 #[test]

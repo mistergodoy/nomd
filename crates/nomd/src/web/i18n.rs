@@ -218,14 +218,14 @@ pub fn pt(en: &str) -> Option<&'static str> {
              MCP <code>set_brief</code>."
         }
         "Objective" => "Objetivo",
-        "Where the project wants to go. Every new decision is checked against it; one that diverges goes to you as a question (Waiting on you)." => {
-            "Aonde o projeto quer chegar. Toda decisão nova é conferida com ele; a que diverge \
-             vai para você como pergunta (Esperando você)."
+        "Where the project wants to go. A new decision that diverges from it goes to you as a question (Waiting on you)." => {
+            "Aonde o projeto quer chegar. Uma decisão nova que diverge dele vai para você como \
+             pergunta (Esperando você)."
         }
-        "No objective yet: <code>nomd objective --set \"…\"</code> or the MCP tool <code>set_objective</code>. Where the project wants to go: every new decision is checked against it." => {
+        "No objective yet: <code>nomd objective --set \"…\"</code> or the MCP tool <code>set_objective</code>. Where the project wants to go: a new decision that diverges from it goes to you as a question." => {
             "Ainda não há objetivo: <code>nomd objective --set \"…\"</code> ou a ferramenta MCP \
-             <code>set_objective</code>. Aonde o projeto quer chegar: toda decisão nova é conferida \
-             com ele."
+             <code>set_objective</code>. Aonde o projeto quer chegar: uma decisão nova que diverge \
+             dele vai para você como pergunta."
         }
         "Always-on rules" => "Regras sempre ativas",
         "No always-on rule." => "Nenhuma regra sempre ativa.",

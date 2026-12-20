@@ -774,10 +774,24 @@ fn promote(store: &mut Store, round: i64, dry_run: bool) -> Result<()> {
             title: &item.title,
             body: item.body.as_deref(),
         };
+        let candidates = judge
+            .as_ref()
+            .map(|_| similar::candidates(&*store, &ask, None))
+            .transpose()?;
+        // For a decision the judge is asked about, the objective it is
+        // given (#668): what a check that fails is refused by, and what the
+        // write compares with the objective it reads (review of 39a57ad:
+        // not one read again after the judge, which may have been cleared
+        // meanwhile and let the decision through unchecked).
+        let read: Option<Option<String>> = candidates
+            .as_ref()
+            .filter(|_| item.kind == Kind::Decision)
+            .map(|c| c.objective.clone());
         let mut found = similar::Found::default();
         match judge
             .as_deref()
-            .map(|j| similar::check(&*store, j, &ask, None))
+            .zip(candidates)
+            .map(|(j, c)| similar::judge(j, &ask, c))
         {
             Some(Ok(f)) => {
                 let mut not_same = c.not_same_as.clone();
@@ -807,10 +821,11 @@ fn promote(store: &mut Store, round: i64, dry_run: bool) -> Result<()> {
                 }
                 found = f;
             }
-            // Every decision is checked against the objective before it is
-            // recorded (#668), a promoted one too: one that could not be
-            // waits, confirmed, for the next promote.
-            Some(Err(e)) if item.kind == Kind::Decision && store.objective()?.is_some() => {
+            // A decision that diverges from the objective is the owner's
+            // to settle (#668), a promoted one too: one the judge could not
+            // read against the objective it was given waits, confirmed, for
+            // the next promote.
+            Some(Err(e)) if matches!(read, Some(Some(_))) => {
                 outln!(
                     "C{} {}",
                     c.id,
@@ -827,7 +842,8 @@ fn promote(store: &mut Store, round: i64, dry_run: bool) -> Result<()> {
         // since (a verdict given again meanwhile), it is refused, and the
         // next promote makes it from what it is then. A decision is checked
         // against the objective in the same write (#668).
-        match similar::promote(store, c, item, &found, judge.is_some()) {
+        let read = read.as_ref().map(|r| r.as_deref());
+        match similar::promote(store, c, item, &found, read) {
             Ok((p, asked)) => {
                 let linked = if p.linked.is_empty() {
                     String::new()

@@ -60,6 +60,15 @@ fn failed(dir: &Path, db: &Path, args: &[&str], stdin: &str) -> String {
 
 /// A Jev that answers every request with `body`, keeping each request.
 fn judge(body: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
+    judge_then(body, || {})
+}
+
+/// [`judge`], with `meanwhile` run on each request before it answers: what
+/// another process does while Jev reads.
+fn judge_then(
+    body: &'static str,
+    meanwhile: impl Fn() + Send + 'static,
+) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/v1/systemone", listener.local_addr().unwrap());
     let got = Arc::new(Mutex::new(Vec::new()));
@@ -84,6 +93,7 @@ fn judge(body: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
             kept.lock()
                 .unwrap()
                 .push(String::from_utf8_lossy(&req).into_owned());
+            meanwhile();
             let mut stream = stream;
             let _ = write!(
                 stream,
@@ -391,6 +401,60 @@ fn a_decision_promoted_from_a_round_is_checked_against_the_objective() {
         ) && task.contains("status: awaiting_owner"),
         "{task}"
     );
+}
+
+/// Review of 39a57ad (#668): the owner clears the objective while Jev,
+/// asked about a promoted decision against it, fails to read it. The
+/// decision is not promoted: what refuses it is the objective Jev was
+/// given, not one read again after (cleared, it let the decision through
+/// unread). The next promote, with no objective, makes it.
+#[test]
+fn a_decision_jev_could_not_read_is_not_promoted_when_the_objective_is_cleared_meanwhile() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let d = dir.path();
+    ok(d, &db, &["init"]);
+    ok(d, &db, &["add", "Review the uploads"]);
+    ok(d, &db, &["objective", "--set", "Never lose an upload."]);
+    ok(d, &db, &["round", "open", "--for", "1"]);
+    ok_with(
+        d,
+        &db,
+        &["round", "add", "1"],
+        r#"{"title": "Uploads are dropped when the disk is full", "kind": "decision"}"#,
+        &[],
+    );
+    ok(d, &db, &["round", "verdict", "C1", "confirmed"]);
+    let cleared = db.clone();
+    let (url, asked) = judge_then(r#"{"answers": {}}"#, move || {
+        nomd_core::Store::open(&cleared, nomd_core::Actor::default())
+            .unwrap()
+            .set_objective("")
+            .unwrap();
+    });
+    let env = [
+        ("NOMD_KIND_JUDGE", "jev"),
+        ("NOMD_KIND_JUDGE_URL", url.as_str()),
+        ("TYPESAFE_API_KEY", "test-key"),
+    ];
+    let out = ok_with(d, &db, &["round", "promote", "1"], "", &env);
+    assert!(
+        asked.lock().unwrap()[0].contains("Never lose an upload."),
+        "Jev was given the objective"
+    );
+    assert!(
+        out.contains(
+            "C1 not promoted: the check of the decision did not run (Jev's answer has no \
+             'objective'), and the project has an objective"
+        ) && out.contains("promoted 0; 1 not"),
+        "{out}"
+    );
+    assert!(ok(d, &db, &["objective"]).starts_with("(no objective yet"));
+    let ls = ok(d, &db, &["ls", "--all"]);
+    assert!(!ls.contains("Uploads are dropped"), "{ls}");
+    // No objective now: Jev is not asked about one, and it is promoted.
+    let out = ok_with(d, &db, &["round", "promote", "1"], "", &env);
+    assert!(out.contains("C1 -> #2 decision"), "{out}");
 }
 
 /// Two reviewers, each its own process, asking at once: never the same

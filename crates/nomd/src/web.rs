@@ -970,8 +970,8 @@ fn start(store: &Store) -> Res {
                  <p class=\"note\">{}</p>",
                 text(&o),
                 t(
-                    "Where the project wants to go. Every new decision is checked against it; \
-                   one that diverges goes to you as a question (Waiting on you)."
+                    "Where the project wants to go. A new decision that diverges from it goes \
+                   to you as a question (Waiting on you)."
                 )
             );
         }
@@ -981,7 +981,7 @@ fn start(store: &Store) -> Res {
                 "<p class=\"empty\">{}</p>",
                 t("No objective yet: <code>nomd objective --set \"…\"</code> \
                    or the MCP tool <code>set_objective</code>. Where the project wants to go: \
-                   every new decision is checked against it.")
+                   a new decision that diverges from it goes to you as a question.")
             );
         }
     }
@@ -5738,11 +5738,17 @@ mod tests {
         let objective = body.find("A local memory for any harness.").unwrap();
         assert!(brief < objective, "{body}");
         assert!(objective < body.find("Answer in Portuguese").unwrap());
-        assert!(body.contains("Every new decision is checked against it"));
+        // Review of 39a57ad: not that every decision is checked, which an
+        // import with no judge does not do before it records one.
+        assert!(body.contains("A new decision that diverges from it goes to you as a question"));
+        assert!(!body.contains("Every new decision is checked"));
         assert!(!body.contains("No objective yet"));
         let pt = get(&s, "/pt/").body;
         assert!(pt.contains("<h3>Objetivo</h3>"), "{pt}");
-        assert!(pt.contains("Toda decisão nova é conferida com ele"), "{pt}");
+        assert!(
+            pt.contains("Uma decisão nova que diverge dele vai para você como pergunta"),
+            "{pt}"
+        );
     }
 
     #[test]

@@ -103,8 +103,8 @@ the selection is mechanical only.
   steps; a session on a side branch takes over only that branch's handoffs.
   A short **project brief** (what the project is, its stack, where
   things are) opens every session, and below it the **objective**: where
-  the project wants to go, in your words, which every new decision is
-  checked against (see Contradictions, below).
+  the project wants to go, in your words; a new decision that diverges
+  from it goes to you as a question (see Contradictions, below).
 - **Search** that works in Portuguese and English: accents removed, plurals
   folded, Snowball stems, over SQLite FTS5 with BM25. No custom tokenizer, so
   the file opens in any SQLite tool.
@@ -382,21 +382,24 @@ nomd context --prompt "fix the upload retry" # shows what the judge kept and dro
   it. Here you decide, not the agent: a decision Jev reads so from 0.6 is
   created together with a question to you, a task waiting on you (`nomd
   web` shows it under Waiting on you) with three answers: keep the
-  decision, discard it, or change the objective. A decision is never
-  recorded unchecked while there is an objective: if Jev does not answer,
-  or the objective changes while it reads, the decision is refused and
-  the agent tries again. With no judge configured at all, the agent
-  checks it: a decision is refused until the agent gives its own reading
-  against the objective (`--objective agrees|diverges`, `objective` in
-  `create_item`), and one it reads as diverging goes to you the same way.
-  The reading names the version of the objective it is of (shown with the
-  objective: `--objective-version`, `objective_version`), and one of a
-  version you have since rewritten is refused, with the objective as it is.
-  `nomd import-md` checks each decision it brings the same way (with no
-  judge, every one goes to you), and so do making an item a decision
-  (`nomd update --kind decision`, `update_item`) and promoting a decision
-  from a review round (`nomd round promote`; with no judge, every one goes
-  to you). Against an objective
+  decision, discard it, or change the objective. While there is an
+  objective, a decision Jev was asked about and could not read is not
+  recorded: if Jev does not answer, or the objective changes while it
+  reads (or the item's text, when one is made a decision), the decision
+  is refused and the agent tries again. With no judge configured at all,
+  the agent checks it: a decision is refused until the agent gives its own
+  reading against the objective (`--objective agrees|diverges`,
+  `objective` in `create_item`), and one it reads as diverging goes to you
+  the same way. The reading names the version of the objective it is of
+  (shown with the objective: `--objective-version`, `objective_version`),
+  and one of a version you have since rewritten, or cleared, is refused,
+  with the objective as it is. `nomd import-md` checks each decision it
+  brings the same way, and so do making an item a decision (`nomd update
+  --kind decision`, `update_item`; a discarded item is reopened first) and
+  promoting a decision from a review round (`nomd round promote`). With no
+  judge, an import and a promotion, where no agent reads each decision,
+  record every one with the question to you, and you read it after.
+  Against an objective
   written for the test, 12 decisions written to diverge from it came from
   0.64 in two runs (ten from 0.87); 12 written to agree with it, or to
   settle what it does not speak to, never passed 0.47; the 104 live
@@ -699,7 +702,7 @@ nomd focus upload retry              # this worktree works on these topics
 nomd rule add "Run cargo test before every commit" --always
 nomd handoff                         # pending handoffs: where sessions stopped
 nomd brief --set "..."               # the project brief read by every session
-nomd objective --set "..."           # where the project wants to go: decisions are checked against it
+nomd objective --set "..."           # where the project wants to go: a decision that diverges goes to you
 nomd handoff --summary "..." --next "..."   # record this session's (from a plain terminal: one of its own)
 ```
 

@@ -863,8 +863,8 @@ pub const CLI: &[Entry] = &[
     Entry {
         name: "objective",
         pt: "Mostra o objetivo do projeto (aonde ele quer chegar, a missão: lido abaixo do brief \
-             no início de toda sessão), com a versão dele, ou o substitui. Toda decisão nova é \
-             conferida com ele; a que diverge vai para o dono como pergunta",
+             no início de toda sessão), com a versão dele, ou o substitui. Uma decisão nova que \
+             diverge dele vai para o dono como pergunta",
         examples: &[
             ex(
                 "nomd objective",
@@ -1383,7 +1383,7 @@ pub const MCP: &[Entry] = &[
     Entry {
         name: "set_objective",
         pt: "Troca o objetivo do projeto (aonde ele quer chegar), lido abaixo do brief no início de \
-             toda sessão; toda decisão nova é conferida com ele",
+             toda sessão; uma decisão nova que diverge dele vai para o dono como pergunta",
         examples: &[ex(
             r#"{"text": "A memory for coding agents that any harness can use, local and private."}"#,
             "The whole objective, in the owner's words.",

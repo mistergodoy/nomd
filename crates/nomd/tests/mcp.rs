@@ -2351,6 +2351,126 @@ fn an_item_made_a_decision_against_an_objective_changed_since_is_not_changed() {
     assert_eq!(s.get_item(1).unwrap().kind, nomd_core::Kind::Note);
 }
 
+/// Review of 39a57ad (#668): another process rewrites the body of an item
+/// while Jev reads it as the decision an update_item makes it: not
+/// changed (the decision would hold a text Jev did not read), and the next
+/// call checks the text as it is.
+#[test]
+fn an_item_whose_text_changes_while_it_is_checked_is_not_made_a_decision() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    {
+        let mut s = Store::open(&db, Actor::default()).unwrap();
+        s.set_objective("Never lose an upload.").unwrap();
+        s.create_item(nomd_core::NewItem::new(
+            nomd_core::Kind::Note,
+            "Uploads are kept in memory",
+        ))
+        .unwrap();
+    }
+    let (url, arrivals, release) = serve_held(r#"{"answers": {"objective": {"noul": 0.1}}}"#);
+    let mut c = Client::spawn_with(
+        &db,
+        None,
+        &[
+            ("NOMD_KIND_JUDGE", "jev"),
+            ("NOMD_KIND_JUDGE_URL", &url),
+            ("TYPESAFE_API_KEY", "test-key"),
+        ],
+    );
+    c.initialize();
+    c.send(json!({
+        "jsonrpc": "2.0", "id": 902, "method": "tools/call",
+        "params": {"name": "update_item", "arguments": {"id": 1, "kind": "decision"}}
+    }));
+    let asked = arrivals
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the judge was not asked");
+    assert!(!asked.contains("dropped when the process stops"), "{asked}");
+    // Another process adds to the body while Jev reads the item.
+    let rewritten = "And dropped when the process stops.";
+    assert!(
+        Store::open(&db, Actor::default())
+            .unwrap()
+            .update_item(
+                1,
+                nomd_core::ItemPatch {
+                    body: Some(Some(rewritten.into())),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+    );
+    release.send(()).unwrap();
+    let resp = c.response(902);
+    let result = &resp["result"];
+    assert_eq!(result["isError"], json!(true), "{resp}");
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with(
+            "not changed: another write changed the title or body of item 1 while it was being \
+             checked against the project objective as a decision"
+        ),
+        "{text}"
+    );
+    // Again: Jev reads the body as it is now, and it is made a decision.
+    let out = c.ok("update_item", json!({"id": 1, "kind": "decision"}));
+    assert_eq!(out, "updated #1");
+    let again = arrivals
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the judge was not asked again");
+    assert!(again.contains(rewritten), "{again}");
+    c.close();
+    let s = Store::open(&db, Actor::default()).unwrap();
+    assert_eq!(s.get_item(1).unwrap().kind, nomd_core::Kind::Decision);
+}
+
+/// Review of 39a57ad (#668): the owner clears the objective after the
+/// agent read it. create_item with that reading is refused (it is of an
+/// objective there is not), nothing created, and without it the decision
+/// is created alone.
+#[test]
+fn a_reading_of_an_objective_cleared_since_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let objective = "Never lose an upload.";
+    Store::open(&db, Actor::default())
+        .unwrap()
+        .set_objective(objective)
+        .unwrap();
+    let version = nomd_core::objective_version(objective);
+    let mut c = Client::spawn(&db);
+    c.initialize();
+    Store::open(&db, Actor::default())
+        .unwrap()
+        .set_objective("")
+        .unwrap();
+    let refused = c.refused(
+        "create_item",
+        json!({
+            "kind": "decision",
+            "title": "Uploads are dropped after one failure",
+            "objective": "agrees",
+            "objective_version": version
+        }),
+    );
+    assert!(
+        refused.starts_with(&format!(
+            "not created: you gave your reading of the decision against the project objective \
+             (version {version}), and the project has no objective now"
+        )) && refused
+            .ends_with("create the decision again without objective and objective_version."),
+        "{refused}"
+    );
+    assert_eq!(c.ok("list_items", json!({})).trim(), "(nothing)");
+    let out = c.ok(
+        "create_item",
+        json!({"kind": "decision", "title": "Uploads are dropped after one failure"}),
+    );
+    assert_eq!(out, "created #1");
+    c.close();
+}
+
 /// #175: work may start from a show or a set_status, without a claim; both
 /// bring what a claim brings, once.
 #[test]

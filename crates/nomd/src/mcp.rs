@@ -1722,8 +1722,9 @@ impl Nomd {
                 }
                 found = f;
             }
-            // Every decision is checked against the objective before it is
-            // recorded (#668): one that could not be is not.
+            // A decision that diverges from the objective is the owner's to
+            // settle (#668): one the judge could not read against it is not
+            // recorded.
             Some(Err(e)) if matches!(read, Some(Some(_))) => {
                 return Err(crate::similar::objective_not_run(
                     &e,
@@ -2403,7 +2404,7 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Replace the project objective: where the project wants to go, its mission, read below the brief at the start of every session. Every new decision is checked against it; one that diverges goes to the owner as a question. The owner's to set: write it in their words."
+        description = "Replace the project objective: where the project wants to go, its mission, read below the brief at the start of every session. A new decision that diverges from it goes to the owner as a question. The owner's to set: write it in their words."
     )]
     fn set_objective(&self, Parameters(p): Parameters<SetObjective>) -> ToolResult {
         let changed = self.with(true, |s| s.set_objective(&p.text))?;

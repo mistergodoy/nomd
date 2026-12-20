@@ -1306,30 +1306,50 @@ impl Store {
     /// objective when `patch` makes item `id` a decision (#668, review of
     /// aff91a9: an item made a decision is a new decision, and is checked
     /// as one created is): its kind, as the transaction reads it, is
-    /// another and the patch's is decision, and the item is not discarded
-    /// (a discarded decision does not hold). The objective is read in the
+    /// another and the patch's is decision. The objective is read in the
     /// transaction that writes, as [`Store::create_decision_with`] reads
-    /// it: an error refuses the whole patch, nothing changed; a question is
-    /// put to the owner in the same write, a task waiting on them linked to
-    /// the item, with its priority and topics. `decide` is not called for a
-    /// patch that does not make the item a decision. The web's edit form
-    /// does not come here: its edits are the owner's, who would answer the
-    /// question. Returns whether anything changed and the question's task,
-    /// if any.
+    /// it, and `decide` is given it with the item as that transaction
+    /// reads it, before the patch (review of 39a57ad: what was checked may
+    /// have been rewritten since by another write): an error refuses the
+    /// whole patch, nothing changed; a question is put to the owner in the
+    /// same write, a task waiting on them linked to the item, with its
+    /// priority and topics. `decide` is not called for a patch that does
+    /// not make the item a decision.
+    ///
+    /// A discarded item is not made a decision while the project has an
+    /// objective (review of 39a57ad): discarded, the decision would not
+    /// hold, and nothing would check it when a status change reopens it, so
+    /// it would come to hold unchecked. Reopened first, it is made a
+    /// decision as any other item is, checked. With no objective there is
+    /// nothing to check it against, and it is made one.
+    ///
+    /// The web's edit form does not come here: its edits are the owner's,
+    /// who would answer the question. Returns whether anything changed and
+    /// the question's task, if any.
     pub fn update_decision_with<'a>(
         &mut self,
         id: i64,
         patch: ItemPatch,
-        decide: impl FnOnce(Option<&str>) -> Result<Option<AskOwner<'a>>>,
+        decide: impl FnOnce(&Item, Option<&str>) -> Result<Option<AskOwner<'a>>>,
     ) -> Result<(bool, Option<i64>)> {
         self.atomically(|s| {
             let cur = s.get_item(id)?;
-            let becomes = patch.kind == Some(Kind::Decision)
-                && cur.kind != Kind::Decision
-                && cur.status != Status::Discarded;
+            let becomes = patch.kind == Some(Kind::Decision) && cur.kind != Kind::Decision;
             let ask = if becomes {
                 let objective = s.objective()?;
-                decide(objective.as_deref())?
+                if cur.status == Status::Discarded {
+                    if objective.is_some() {
+                        return Err(Error::invalid(format!(
+                            "not changed: item {id} is discarded, and the project has an \
+                             objective (#668): a decision made of it would not hold, and \
+                             reopened it would hold with no check against the objective. Reopen \
+                             it first, and then make it a decision: it is checked then"
+                        )));
+                    }
+                    None
+                } else {
+                    decide(&cur, objective.as_deref())?
+                }
             } else {
                 None
             };
@@ -5757,9 +5777,10 @@ impl Store {
 
     /// The project's objective (#668): where it wants to go, its mission.
     /// Shown below the brief at the start of every session
-    /// ([`Store::project_text`]); every new decision is checked against it
-    /// (the judge of a creation, in the binary), and one read as diverging
-    /// goes to the owner as a question ([`Store::create_item_asking_owner`]).
+    /// ([`Store::project_text`]); a new decision read as diverging from it
+    /// (by the judge of a creation, in the binary, or by the agent with no
+    /// judge) goes to the owner as a question
+    /// ([`Store::create_item_asking_owner`]).
     pub fn objective(&self) -> Result<Option<String>> {
         meta_value(&self.conn, "objective")
     }
