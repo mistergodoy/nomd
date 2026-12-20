@@ -639,7 +639,9 @@ pub struct Created {
 /// for a decision no judge was asked about. A checked decision is written
 /// by [`Store::create_checked_decision`]: refused if the objective changed
 /// meanwhile, and with its question to the owner when the judge read it
-/// as diverging ([`Found::objective_question`]).
+/// as diverging ([`Found::objective_question`]). One no judge was asked
+/// about is written by [`Store::create_unchecked_decision`], which says
+/// whether there was an objective when it was written.
 pub fn create(
     store: &mut Store,
     new: NewItem,
@@ -655,12 +657,18 @@ pub fn create(
             unchecked: false,
         });
     }
-    let decision = new.kind == Kind::Decision;
-    let id = store.create_item(new)?;
+    // Whether a decision went unchecked is read in the transaction that
+    // writes it (review of 64f7f76): an objective cleared right after the
+    // write still held for it.
+    let (id, unchecked) = if new.kind == Kind::Decision {
+        store.create_unchecked_decision(new)?
+    } else {
+        (store.create_item(new)?, false)
+    };
     Ok(Created {
         id,
         asked: None,
-        unchecked: decision && store.objective()?.is_some(),
+        unchecked,
     })
 }
 

@@ -1002,6 +1002,20 @@ impl Store {
         })
     }
 
+    /// [`Store::create_item`] for a decision no judge checked against the
+    /// project objective (#668), with whether the project had an objective
+    /// when it was written: then it went unchecked against it, and the
+    /// caller says so. Written and read in one transaction (review of
+    /// 64f7f76): an objective another connection sets or clears just
+    /// before or just after the write is not what the answer says. Returns
+    /// the item's id and whether there was an objective.
+    pub fn create_unchecked_decision(&mut self, new: NewItem) -> Result<(i64, bool)> {
+        self.atomically(|s| {
+            let id = s.create_item(new)?;
+            Ok((id, s.objective()?.is_some()))
+        })
+    }
+
     /// Applies the fields set in `patch`, then its references and tags
     /// (removals first), in one transaction: a refusal anywhere leaves the
     /// item as it was (#253). Returns `false` when nothing changed. A field

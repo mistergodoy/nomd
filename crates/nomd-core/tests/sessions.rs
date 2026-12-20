@@ -1101,6 +1101,52 @@ fn the_objective_written_meanwhile_is_what_the_next_write_changes() {
     );
 }
 
+/// #668 (review of 64f7f76): whether a decision written with no judge
+/// went unchecked against the objective is read in the transaction that
+/// writes it: an objective another connection sets while the write waits
+/// on the lock is the one it was written under, and the import names the
+/// decision as unchecked; one cleared meanwhile is not.
+#[test]
+fn a_decision_written_unchecked_reads_the_objective_it_was_written_under() {
+    use nomd_core::import::{FileClass, parse};
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("state.db");
+    let other = |sql: &str, s: Store, write: fn(Store) -> (Store, bool)| {
+        let lock = rusqlite::Connection::open(&path).unwrap();
+        lock.execute_batch(&format!("BEGIN IMMEDIATE; {sql}"))
+            .unwrap();
+        let writer = std::thread::spawn(move || write(s));
+        // Long enough for the write to wait on the lock; its busy timeout
+        // is longer.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        lock.execute_batch("COMMIT").unwrap();
+        writer.join().unwrap()
+    };
+    let s = Store::open(&path, Actor::default()).unwrap();
+    let (s, unchecked) = other(
+        "INSERT INTO meta(key, value) VALUES ('objective', 'Never lose an upload.');",
+        s,
+        |mut s| {
+            let entries = parse(
+                FileClass::Sections(Kind::Decision),
+                "decisions",
+                "## Uploads are never retried\n\nThe client gives up.\n",
+            );
+            let r = s.import_entries("decisions.md", &entries).unwrap();
+            let unchecked = r.unchecked == [1];
+            (s, unchecked)
+        },
+    );
+    assert!(unchecked, "the objective set meanwhile is missed");
+    let (s, unchecked) = other("DELETE FROM meta WHERE key = 'objective';", s, |mut s| {
+        let new = NewItem::new(Kind::Decision, "Uploads go through the queue");
+        let (_, unchecked) = s.create_unchecked_decision(new).unwrap();
+        (s, unchecked)
+    });
+    assert!(!unchecked, "the objective cleared meanwhile is read");
+    assert_eq!(s.objective().unwrap(), None);
+}
+
 /// #668: a decision that diverges from the objective is created with
 /// its question to the owner, in one write.
 #[test]

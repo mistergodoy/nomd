@@ -58,7 +58,11 @@
 //! judge): one read as diverging comes in with a question to the owner,
 //! and the report names both. A check that does not run stops the import
 //! there, since the decision would come in unchecked; importing the file
-//! again goes on from it.
+//! again goes on from it. What the file checks before that decision (its
+//! checkboxes, entries before every section) closes all the same, and the
+//! refusal says what came of it. Without the check, a decision written
+//! while the project has an objective is named in the report as unchecked,
+//! read in the transaction that writes it.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -831,7 +835,10 @@ impl Store {
     /// an objective changed meanwhile, stops the import there, an error:
     /// what came before stays, and importing the file again goes on from
     /// it. Without `check`, one written while there is an objective is
-    /// told in `report.unchecked`.
+    /// told in `report.unchecked`: whether there is one is read in the
+    /// transaction that writes it ([`Store::create_unchecked_decision`]),
+    /// so an objective set meanwhile by another connection is not missed
+    /// (review of 64f7f76).
     fn import_decision(
         &mut self,
         new: NewItem,
@@ -839,14 +846,16 @@ impl Store {
         check: Option<&mut DecisionCheck<'_>>,
         report: &mut ImportReport,
     ) -> Result<i64> {
-        let objective = self.objective()?;
         let Some(check) = check else {
-            let id = self.create_item(new)?;
-            if objective.is_some() {
+            let (id, unchecked) = self.create_unchecked_decision(new)?;
+            if unchecked {
                 report.unchecked.push(id);
             }
             return Ok(id);
         };
+        // Read before the check, which waits on the network: the write
+        // refuses it if it changed meanwhile.
+        let objective = self.objective()?;
         let title = new.title.clone();
         let stop = |why: &str| {
             Error::invalid(format!(
@@ -938,7 +947,10 @@ impl Store {
                         new.parent_id = None;
                     }
                     let id = if *kind == Kind::Decision {
-                        self.import_decision(new, source, check.as_deref_mut(), &mut report)?
+                        match self.import_decision(new, source, check.as_deref_mut(), &mut report) {
+                            Ok(id) => id,
+                            Err(e) => return Err(self.stopped(source, to_close, report, e)),
+                        }
                     } else {
                         self.create_item(new)?
                     };
@@ -1013,11 +1025,23 @@ impl Store {
                 }
             }
         }
-        // Children first: a parent closes after what is under it. One
-        // that still waits (a checked task over an unchecked subtask)
-        // stays open and is told, and the rest closes (#278): the items
-        // are all written by now, so stopping here would leave the
-        // checked ones before it open.
+        self.close_all_checked(source, to_close, &mut report)?;
+        Ok(report)
+    }
+
+    /// Closes the items in `to_close`, written or found by an import of
+    /// `source` in the file's order, that the file checks as done. Children
+    /// first: a parent closes after what is under it. One that still waits
+    /// (a checked task over an unchecked subtask) stays open and is told in
+    /// `report`, and the rest closes (#278): the items are all written by
+    /// now, so stopping at one would leave the checked ones before it open.
+    fn close_all_checked(
+        &mut self,
+        source: &str,
+        to_close: Vec<i64>,
+        report: &mut ImportReport,
+    ) -> Result<()> {
+        let from = report.left_open.len();
         for id in to_close.into_iter().rev() {
             let item = self.get_item(id)?;
             if item.status.is_closed() {
@@ -1033,8 +1057,59 @@ impl Store {
             }
         }
         // In the file's order.
-        report.left_open.reverse();
-        Ok(report)
+        report.left_open[from..].reverse();
+        Ok(())
+    }
+
+    /// What an import of `source` that stops at a decision (`e`: its check
+    /// did not run, or the objective changed while it ran) returns, once
+    /// the items it wrote or found before it that the file checks
+    /// (`to_close`) are closed, as they would be at the end (review of
+    /// 64f7f76): what came before the decision is imported, and importing
+    /// the file again would stop at the decision again, leaving them open
+    /// for as long as its check fails. Every checkbox of a file is an entry
+    /// before its sections, so none of them waits on what the stop left out.
+    /// The refusal says what came of what was before it, which the report
+    /// would have said; another error (the database's) goes on as it is,
+    /// with nothing closed.
+    fn stopped(
+        &mut self,
+        source: &str,
+        to_close: Vec<i64>,
+        mut report: ImportReport,
+        e: Error,
+    ) -> Error {
+        let why = match e {
+            Error::Invalid(why) => why,
+            e => return e,
+        };
+        if let Err(closing) = self.close_all_checked(source, to_close, &mut report) {
+            return Error::invalid(format!(
+                "{why}. Closing what it checks before the decision failed too: {closing}"
+            ));
+        }
+        let mut before = Vec::new();
+        if report.closed > 0 {
+            before.push(format!("{} item(s) closed as checked", report.closed));
+        }
+        for l in &report.left_open {
+            before.push(format!("#{} checked but left open ({})", l.id, l.waits_on));
+        }
+        for (decision, task) in &report.asked {
+            before.push(format!(
+                "decision #{decision} diverges from the project objective: task #{task} waits \
+                 on the owner (awaiting_owner)"
+            ));
+        }
+        for id in &report.unchecked {
+            before.push(format!(
+                "decision #{id} not checked against the project objective"
+            ));
+        }
+        if before.is_empty() {
+            return Error::Invalid(why);
+        }
+        Error::invalid(format!("{why}. Before it: {}", before.join("; ")))
     }
 }
 
@@ -1302,6 +1377,79 @@ mod tests {
             .unwrap();
         assert_eq!((r.items, r.skipped, r.closed), (1, 0, 1), "{r:?}");
         assert_eq!((status(&s, 1), status(&s, 6)), (Open, Done));
+    }
+
+    /// #668 (review of 64f7f76): an import that stops at a decision whose
+    /// check did not run still closes what the file checks before it, and
+    /// says what came of it; importing again, once the check runs, goes on.
+    #[test]
+    fn an_import_stopped_at_a_decision_closes_what_it_checks_before_it() {
+        use crate::{Choice, OwnerQuestion};
+        let mut s = Store::open_in_memory(crate::Actor::default()).unwrap();
+        s.set_objective("A local memory for any harness.").unwrap();
+        let md = "- [x] Write the parser\n- [ ] Write the docs\n\n\
+                  ## Only Claude Code is supported\n\nCodex is refused.\n\n\
+                  ## Items live in SQLite\n\nOne file, no server.\n";
+        let entries = parse(FileClass::Sections(Kind::Decision), "decisions", md);
+        // The first decision diverges; the check of the second fails.
+        let mut calls = 0;
+        let mut failing = |_: &str, _: &str, _: Option<&str>| {
+            calls += 1;
+            if calls > 1 {
+                return Err("no answer in 10 s".to_owned());
+            }
+            let ask: AskOwner<'static> = Box::new(|id| OwnerQuestion {
+                title: format!("Decision #{id} diverges from the project objective"),
+                body: "What it says against the objective.".into(),
+                question: format!("Does #{id} hold?"),
+                choices: ["Keep it", "Discard it"]
+                    .map(|l| Choice {
+                        label: l.into(),
+                        text: None,
+                        wait: false,
+                    })
+                    .into(),
+            });
+            Ok(Some(ask))
+        };
+        let err = s
+            .import_entries_checked("decisions.md", &entries, Some(&mut failing))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(
+                "the decision \"Items live in SQLite\" was not imported, nor what follows it: its \
+                 check against the project objective did not run (no answer in 10 s)"
+            ),
+            "{err}"
+        );
+        assert!(
+            err.ends_with(
+                "Before it: 1 item(s) closed as checked; decision #3 diverges from the project \
+                 objective: task #4 waits on the owner (awaiting_owner)"
+            ),
+            "{err}"
+        );
+        let status = |s: &Store, id: i64| s.get_item(id).unwrap().status;
+        assert_eq!(
+            (1..=4).map(|id| status(&s, id)).collect::<Vec<_>>(),
+            [
+                Status::Done,
+                Status::Open,
+                Status::Open,
+                Status::AwaitingOwner
+            ]
+        );
+        assert_eq!(s.get_item(1).unwrap().title, "Write the parser");
+
+        // The check runs: the rest comes in, nothing closes twice.
+        let mut agreeing = |_: &str, _: &str, _: Option<&str>| Ok(None);
+        let r = s
+            .import_entries_checked("decisions.md", &entries, Some(&mut agreeing))
+            .unwrap();
+        assert_eq!((r.items, r.skipped, r.closed), (1, 3, 0), "{r:?}");
+        assert!(r.asked.is_empty(), "{r:?}");
+        assert_eq!(s.get_item(5).unwrap().title, "Items live in SQLite");
     }
 
     /// An ADR per file, as adr-tools writes them.
