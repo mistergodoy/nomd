@@ -445,9 +445,12 @@ pub fn import_md(
         outln!("(no markdown files)");
         return Ok(());
     }
-    // Each decision is checked against the project objective before it is
-    // written, as a new one is (#668), by the judge of a creation; with no
-    // judge, each one goes to the owner (the owner's answer of 20/12/2026).
+    // While the project has an objective, the judge of a creation reads
+    // each decision against it before it is written, as a new one (#668);
+    // with no judge, nothing reads it: each one is written with a question
+    // to the owner, who reads it after (the owner's answer of 20/12/2026;
+    // review of abed461: not that each one is checked before it is
+    // written).
     let judge = crate::similar::from_env();
     for file in files {
         let raw = std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;

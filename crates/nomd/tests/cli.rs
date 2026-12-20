@@ -1367,15 +1367,44 @@ fn an_item_made_a_decision_is_checked_against_the_objective() {
     let out = nomd(d, &db, &["update", "1", "--kind", "decision"]);
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
+    // The reading names the version of the item's text too (review of
+    // abed461), which the refusal shows with the text.
+    let item = nomd_core::item_version("Uploads are dropped when full", None);
     assert!(
         err.contains("not changed: no judge runs here")
             && err.contains(&format!(
-                "make it a decision again with --objective agrees or --objective diverges, and \
-                 --objective-version {version}"
+                "make it a decision again with --objective agrees or --objective diverges, \
+                 --objective-version {version} and --item-version {item}"
             ))
             && err.contains(&format!(
-                "The objective, version {version}:\nNever lose an upload."
+                "The objective, version {version}:\nNever lose an upload.\n\nThe item as the \
+                 update leaves it, version {item}:\nUploads are dropped when full"
             )),
+        "{err}"
+    );
+    assert!(ok(d, &db, &["show", "1"]).contains("kind: note"));
+    // Without --item-version: refused, nothing changed.
+    let out = nomd(
+        d,
+        &db,
+        &[
+            "update",
+            "1",
+            "--kind",
+            "decision",
+            "--objective",
+            "diverges",
+            "--objective-version",
+            &version,
+        ],
+    );
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains(
+            "not changed: your reading does not name the version of the item's title and body \
+             you read"
+        ) && err.contains(&format!("--item-version {item}")),
         "{err}"
     );
     assert!(ok(d, &db, &["show", "1"]).contains("kind: note"));
@@ -1391,6 +1420,8 @@ fn an_item_made_a_decision_is_checked_against_the_objective() {
             "diverges",
             "--objective-version",
             &version,
+            "--item-version",
+            &item,
         ],
     );
     assert!(

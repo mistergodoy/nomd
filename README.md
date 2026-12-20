@@ -395,10 +395,13 @@ nomd context --prompt "fix the upload retry" # shows what the judge kept and dro
   and one of a version you have since rewritten, or cleared, is refused,
   with the objective as it is. `nomd import-md` checks each decision it
   brings the same way, and so do making an item a decision (`nomd update
-  --kind decision`, `update_item`; a discarded item is reopened first) and
-  promoting a decision from a review round (`nomd round promote`). With no
-  judge, an import and a promotion, where no agent reads each decision,
-  record every one with the question to you, and you read it after.
+  --kind decision`, `update_item`; a discarded item is reopened first, and
+  the agent's reading names the version of the item's text too,
+  `--item-version`, `item_version`, refused once another write rewrites
+  it) and promoting a decision from a review round (`nomd round promote`).
+  With no judge, an import and a promotion, where no agent reads each
+  decision, record every one with the question to you, and you read it
+  after.
   Against an objective
   written for the test, 12 decisions written to diverge from it came from
   0.64 in two runs (ten from 0.87); 12 written to agree with it, or to

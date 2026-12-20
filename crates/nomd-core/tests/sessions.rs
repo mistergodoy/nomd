@@ -956,6 +956,25 @@ fn the_brief_is_one_text_with_its_history() {
     );
 }
 
+/// Review of abed461 (#668): the version of an item's title and body,
+/// which an agent's reading of an item an update makes a decision names:
+/// the start of a SHA-256 (stable across builds), each part trimmed, no
+/// body and an empty one alike, and another for any other text, a word
+/// moved from the title to the body included.
+#[test]
+fn an_items_text_has_a_version() {
+    use nomd_core::item_version;
+    assert_eq!(item_version("abc", None), "783701f7");
+    let v = item_version("Uploads", None);
+    assert_eq!(item_version(" Uploads ", Some("  ")), v);
+    assert_ne!(item_version("Uploads", Some("Kept a week.")), v);
+    assert_ne!(item_version("Uploads kept", None), v);
+    assert_ne!(
+        item_version("Uploads", Some("kept a week")),
+        item_version("Uploads kept", Some("a week"))
+    );
+}
+
 /// #668: the objective is a text of its own, with its history, shown
 /// below the brief at the start of a session, in the start's budget.
 #[test]

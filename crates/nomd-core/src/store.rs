@@ -111,6 +111,21 @@ pub fn objective_version(text: &str) -> String {
     hex
 }
 
+/// The version of an item's `title` and `body` (#668), as
+/// [`objective_version`] is the objective's: the first 8 hex digits of
+/// their SHA-256, each trimmed, with no body and an empty one alike. An
+/// agent's own reading of an item an update makes a decision names the
+/// version of the text it read, and is refused when another write changed
+/// it since (review of abed461: with no judge, the reading of a note
+/// rewritten before the update made a decision of a text the agent never
+/// read).
+pub fn item_version(title: &str, body: Option<&str>) -> String {
+    let text = format!("{}\n\n{}", title.trim(), body.unwrap_or("").trim());
+    let mut hex = crate::mdarchive::sha256_hex(text.as_bytes());
+    hex.truncate(8);
+    hex
+}
+
 /// A question put to the owner about an item being created, in the same
 /// write ([`Store::create_item_asking_owner`], #668).
 #[derive(Debug, Clone)]
@@ -1304,10 +1319,9 @@ impl Store {
     }
 
     /// [`Store::update_item`], with what `decide` makes of the project
-    /// objective when `patch` makes item `id` a decision (#668, review of
-    /// aff91a9: an item made a decision is a new decision, and is checked
-    /// as one created is): its kind, as the transaction reads it, is
-    /// another and the patch's is decision. The objective is read in the
+    /// objective when `patch` sets item `id`'s kind to decision (#668,
+    /// review of aff91a9: an item made a decision is a new decision, and is
+    /// checked as one created is). The objective is read in the
     /// transaction that writes, as [`Store::create_decision_with`] reads
     /// it, and `decide` is given it with the item as that transaction
     /// reads it, before the patch (review of 39a57ad: what was checked may
@@ -1315,14 +1329,22 @@ impl Store {
     /// whole patch, nothing changed; a question is put to the owner in the
     /// same write, a task waiting on them linked to the item, with its
     /// priority and topics. `decide` is not called for a patch that does
-    /// not make the item a decision.
+    /// not set the kind to decision.
+    ///
+    /// `decide` is called for an item that is a decision already too
+    /// (review of abed461: one another write made a decision while the
+    /// caller checked it as becoming one was patched with no word of the
+    /// check, its text included): the item it is given says so, and the
+    /// caller, which knows what it checked, tells whether the patch holds.
     ///
     /// A discarded item is not made a decision while the project has an
     /// objective (review of 39a57ad): discarded, the decision would not
     /// hold, and nothing would check it when a status change reopens it, so
     /// it would come to hold unchecked. Reopened first, it is made a
     /// decision as any other item is, checked. With no objective there is
-    /// nothing to check it against, and it is made one.
+    /// nothing to check it against, and `decide` is given none (review of
+    /// abed461: what it refuses there, such as an agent's reading of an
+    /// objective cleared since, is refused for a discarded item too).
     ///
     /// The web's edit form does not come here: its edits are the owner's,
     /// who would answer the question. Returns whether anything changed and
@@ -1335,22 +1357,18 @@ impl Store {
     ) -> Result<(bool, Option<i64>)> {
         self.atomically(|s| {
             let cur = s.get_item(id)?;
-            let becomes = patch.kind == Some(Kind::Decision) && cur.kind != Kind::Decision;
-            let ask = if becomes {
+            let ask = if patch.kind == Some(Kind::Decision) {
                 let objective = s.objective()?;
-                if cur.status == Status::Discarded {
-                    if objective.is_some() {
-                        return Err(Error::invalid(format!(
-                            "not changed: item {id} is discarded, and the project has an \
-                             objective (#668): a decision made of it would not hold, and \
-                             reopened it would hold with no check against the objective. Reopen \
-                             it first, and then make it a decision: it is checked then"
-                        )));
-                    }
-                    None
-                } else {
-                    decide(&cur, objective.as_deref())?
+                let becomes = cur.kind != Kind::Decision;
+                if becomes && cur.status == Status::Discarded && objective.is_some() {
+                    return Err(Error::invalid(format!(
+                        "not changed: item {id} is discarded, and the project has an objective \
+                         (#668): a decision made of it would not hold, and reopened it would \
+                         hold with no check against the objective. Reopen it first, and then \
+                         make it a decision: it is checked then"
+                    )));
                 }
+                decide(&cur, objective.as_deref())?
             } else {
                 None
             };

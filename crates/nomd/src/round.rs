@@ -774,24 +774,28 @@ fn promote(store: &mut Store, round: i64, dry_run: bool) -> Result<()> {
             title: &item.title,
             body: item.body.as_deref(),
         };
+        // A search that fails is this candidate's check failing, not the
+        // promote's (review of abed461: it stopped the whole promote,
+        // where before the check of each one failed and the candidates
+        // that are no decision went on).
         let candidates = judge
             .as_ref()
-            .map(|_| similar::candidates(&*store, &ask, None))
-            .transpose()?;
+            .map(|_| similar::candidates(&*store, &ask, None).map_err(|e| e.to_string()));
         // For a decision the judge is asked about, the objective it is
         // given (#668): what a check that fails is refused by, and what the
         // write compares with the objective it reads (review of 39a57ad:
         // not one read again after the judge, which may have been cleared
         // meanwhile and let the decision through unchecked).
-        let read: Option<Option<String>> = candidates
-            .as_ref()
-            .filter(|_| item.kind == Kind::Decision)
-            .map(|c| c.objective.clone());
+        let read: Option<Option<String>> = match &candidates {
+            Some(Ok(c)) if item.kind == Kind::Decision => Some(c.objective.clone()),
+            _ => None,
+        };
+        let searched = matches!(candidates, Some(Ok(_)));
         let mut found = similar::Found::default();
         match judge
             .as_deref()
             .zip(candidates)
-            .map(|(j, c)| similar::judge(j, &ask, c))
+            .map(|(j, c)| c.and_then(|c| similar::judge(j, &ask, c)))
         {
             Some(Ok(f)) => {
                 let mut not_same = c.not_same_as.clone();
@@ -834,6 +838,29 @@ fn promote(store: &mut Store, round: i64, dry_run: bool) -> Result<()> {
                 left += 1;
                 continue;
             }
+            // The search failed before the judge was given an objective: a
+            // decision waits, confirmed, while the project has one, as one
+            // the judge could not read does; with none, it goes as another
+            // kind does, and the write, which reads the objective again,
+            // puts it to the owner if one was set meanwhile (no judge read
+            // it).
+            Some(Err(e)) if !searched && item.kind == Kind::Decision => match store.objective() {
+                Ok(Some(_)) => {
+                    outln!(
+                        "C{} {}",
+                        c.id,
+                        similar::objective_not_run(&e, similar::Act::Promote)
+                    );
+                    left += 1;
+                    continue;
+                }
+                Ok(None) => out!("{}", similar::not_run(item.kind, &e)),
+                Err(why) => {
+                    outln!("C{} not promoted: {why}", c.id);
+                    left += 1;
+                    continue;
+                }
+            },
             Some(Err(e)) => out!("{}", similar::not_run(item.kind, &e)),
             None => {}
         }

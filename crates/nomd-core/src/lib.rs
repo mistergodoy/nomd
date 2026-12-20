@@ -41,5 +41,5 @@ pub use store::{
     Actor, Answered, AskOwner, BRIEF_MAX_CHARS, CHANGED_WHILE_READ, CallOrigin, Compaction,
     Interrupt, JudgedPriority, Kept, OBJECTIVE_MAX_CHARS, OpenedBy, Opener, OwnerQuestion,
     ReturnPriority, SessionKey, SessionSeen, Store, TodoView, WAIT_MARK, choice_line,
-    conversation_holder, objective_heading, objective_version, session_holder,
+    conversation_holder, item_version, objective_heading, objective_version, session_holder,
 };

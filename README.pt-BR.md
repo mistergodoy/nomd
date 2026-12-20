@@ -110,9 +110,11 @@ chave, a seleção é só mecânica.
   objetivo). O juiz lê cada decisão nova contra o objetivo antes de
   gravá-la (as do `import-md`, a nota que vira decisão e a decisão
   promovida de uma rodada de revisão também), e a que ele não pôde ler não
-  é gravada. Sem juiz configurado, quem lê é o agente; o `import-md` e a
-  promoção de rodada, onde nenhum agente lê cada uma, gravam toda decisão
-  com a pergunta, e você a lê depois.
+  é gravada. Sem juiz configurado, quem lê é o agente, e a leitura dele
+  nomeia a versão do objetivo que leu (e, na nota que vira decisão, a do
+  texto dela): objetivo ou nota reescritos depois recusam a leitura; o
+  `import-md` e a promoção de rodada, onde nenhum agente lê cada uma,
+  gravam toda decisão com a pergunta, e você a lê depois.
 - **Busca** que funciona em português e em inglês: sem acentos, plurais
   reduzidos, radicais do Snowball, sobre o FTS5 do SQLite com BM25. Sem
   tokenizador próprio, então o arquivo abre em qualquer ferramenta de SQLite.

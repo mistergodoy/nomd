@@ -776,15 +776,22 @@ struct UpdateArgs {
     #[arg(long)]
     reviewed: bool,
     /// Making an item a decision (--kind decision): your own reading of it
-    /// against the project objective, with --objective-version, as `nomd
-    /// add` takes it. Required when no judge runs and the project has an
-    /// objective (the refusal says so, with the objective); diverges makes
-    /// it a decision with a question to the owner, with a judge too.
+    /// against the project objective, with --objective-version and
+    /// --item-version, as `nomd add` takes it. Required when no judge runs
+    /// and the project has an objective (the refusal says so, with the
+    /// objective and the item's text); diverges makes it a decision with a
+    /// question to the owner, with a judge too.
     #[arg(long, value_enum, value_name = "READING")]
     objective: Option<similar::OwnReading>,
     /// With --objective: the version of the objective you read it against.
     #[arg(long, requires = "objective", value_name = "VERSION")]
     objective_version: Option<String>,
+    /// With --objective: the version of the item's title and body you read
+    /// (as the update leaves them), which the refusal shows with the text.
+    /// A reading of a text another write changed since is refused, with
+    /// the text as it is now.
+    #[arg(long, requires = "objective", value_name = "VERSION")]
+    item_version: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -1360,6 +1367,7 @@ fn update(store: &mut Store, a: UpdateArgs) -> Result<()> {
     let own = a.objective.map(|reading| similar::AgentReading {
         reading,
         version: a.objective_version,
+        item: a.item_version,
     });
     let check = similar::retyped(store, a.id, &patch)?
         .map(|r| similar::retype_check(similar::from_env().as_deref(), r))
@@ -1827,6 +1835,7 @@ fn dispatch(
             let own = objective.map(|reading| similar::AgentReading {
                 reading,
                 version: objective_version,
+                item: None,
             });
             let mut new = NewItem::new(kind, title);
             new.due = due;

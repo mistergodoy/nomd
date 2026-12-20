@@ -897,19 +897,23 @@ pub fn update(
 /// The agent's own reading of a decision against the project objective
 /// (#668, the owner's answer of 20/12/2026), as `create_item` and
 /// `update_item` take it: what a decision with no judge needs, with the
-/// version of the objective it is of (review of fab0c21). Empty values are
-/// none given.
+/// version of the objective it is of (review of fab0c21) and, on an update
+/// that makes an item a decision, the version of the item's text it read
+/// (`item`, review of abed461). Empty values are none given.
 fn agent_reading(
     objective: Option<&str>,
     version: Option<String>,
+    item: Option<String>,
 ) -> Result<Option<crate::similar::AgentReading>, String> {
+    let given = |v: Option<String>| v.filter(|v| !v.trim().is_empty());
     Ok(objective
         .filter(|o| !o.trim().is_empty())
         .map(str::parse::<crate::similar::OwnReading>)
         .transpose()?
         .map(|reading| crate::similar::AgentReading {
             reading,
-            version: version.filter(|v| !v.trim().is_empty()),
+            version: given(version),
+            item: given(item),
         }))
 }
 
@@ -1302,15 +1306,22 @@ pub struct UpdateItem {
     reviewed: bool,
     /// Making an item a decision (kind decision): your own reading of it
     /// against the project objective, agrees or diverges, with
-    /// objective_version, as create_item takes it. Required when no judge
-    /// runs and the project has an objective (the refusal says so, with
-    /// the objective); diverges makes it a decision with a question to the
-    /// owner (a task awaiting_owner), with a judge too.
+    /// objective_version and item_version, as create_item takes it.
+    /// Required when no judge runs and the project has an objective (the
+    /// refusal says so, with the objective and the item's text); diverges
+    /// makes it a decision with a question to the owner (a task
+    /// awaiting_owner), with a judge too.
     #[serde(default)]
     objective: Option<String>,
     /// With objective: the version of the objective you read it against.
     #[serde(default)]
     objective_version: Option<String>,
+    /// With objective: the version of the item's title and body you read
+    /// (as the update leaves them), which the refusal shows with the
+    /// text. A reading of a text another write changed since is refused,
+    /// with the text as it is now.
+    #[serde(default)]
+    item_version: Option<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -1694,7 +1705,7 @@ impl Nomd {
             Some(k) => parse::<Kind>(k)?,
             None => Kind::Task,
         };
-        let own = agent_reading(p.objective.as_deref(), p.objective_version)?;
+        let own = agent_reading(p.objective.as_deref(), p.objective_version, None)?;
         let mut new = NewItem::new(kind, p.title);
         new.body = p.body;
         new.priority = p.priority.unwrap_or(2);
@@ -1822,10 +1833,10 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Change fields of an item (due date and period included), add or remove file references, add or remove tags; or mark a recurring item reviewed, which moves its due date on (the other fields given, such as the body with what the review found, go in the same write). A title or body that now cites #N with no link gets the link suggested. An item made a decision is checked against the project objective as a new decision is: read as diverging, it goes to the owner as a task awaiting_owner; with no judge, it takes your own reading in objective (agrees or diverges), with objective_version."
+        description = "Change fields of an item (due date and period included), add or remove file references, add or remove tags; or mark a recurring item reviewed, which moves its due date on (the other fields given, such as the body with what the review found, go in the same write). A title or body that now cites #N with no link gets the link suggested. An item made a decision is checked against the project objective as a new decision is: read as diverging, it goes to the owner as a task awaiting_owner; with no judge, it takes your own reading in objective (agrees or diverges), with objective_version and item_version (the version of the item's title and body you read, which the refusal shows)."
     )]
     fn update_item(&self, Parameters(p): Parameters<UpdateItem>) -> ToolResult {
-        let own = agent_reading(p.objective.as_deref(), p.objective_version)?;
+        let own = agent_reading(p.objective.as_deref(), p.objective_version, p.item_version)?;
         let kind = p.kind.as_deref().map(parse::<Kind>).transpose()?;
         let parent_id = match (p.clear_parent, p.parent_id) {
             (true, Some(_)) => return Err("use either parent_id or clear_parent".into()),

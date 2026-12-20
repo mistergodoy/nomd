@@ -457,6 +457,78 @@ fn a_decision_jev_could_not_read_is_not_promoted_when_the_objective_is_cleared_m
     assert!(out.contains("C1 -> #2 decision"), "{out}");
 }
 
+/// Review of abed461 (#668): the search for a candidate's look-alikes
+/// fails (here the rules' index, which only a decision's search reads, is
+/// gone). That candidate's check failed, not the promote: the bug is
+/// promoted, and the decision waits, confirmed, while the project has an
+/// objective, as one Jev could not read does. With no objective, it is
+/// promoted with the note that the check did not run.
+#[test]
+fn a_search_that_fails_leaves_out_only_its_candidate() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let d = dir.path();
+    ok(d, &db, &["init"]);
+    ok(d, &db, &["add", "Review the uploads"]);
+    ok(d, &db, &["objective", "--set", "Never lose an upload."]);
+    ok(d, &db, &["round", "open", "--for", "1"]);
+    ok_with(
+        d,
+        &db,
+        &["round", "add", "1"],
+        r#"[
+          {"title": "Uploads are dropped when the disk is full", "kind": "decision"},
+          {"title": "Qwxzylo retry loop never ends", "kind": "bug"}
+        ]"#,
+        &[],
+    );
+    for c in ["C1", "C2"] {
+        ok(d, &db, &["round", "verdict", c, "confirmed"]);
+    }
+    nomd_core::Store::open(&db, nomd_core::Actor::default())
+        .unwrap()
+        .connection()
+        .execute_batch(
+            "DROP TRIGGER rules_fts_ai; DROP TRIGGER rules_fts_au;
+             DROP TABLE rules_fts;",
+        )
+        .unwrap();
+    let (url, asked) =
+        judge(r#"{"answers": {"same": {"choice": "none", "probabilities": {"none": 0.99}}}}"#);
+    let env = [
+        ("NOMD_KIND_JUDGE", "jev"),
+        ("NOMD_KIND_JUDGE_URL", url.as_str()),
+        ("TYPESAFE_API_KEY", "test-key"),
+    ];
+    let out = ok_with(d, &db, &["round", "promote", "1"], "", &env);
+    assert!(
+        out.contains("C1 not promoted: the check of the decision did not run (")
+            && out.contains("rules_fts")
+            && out.contains("and the project has an objective"),
+        "{out}"
+    );
+    assert!(out.contains("C2 -> #2 bug"), "{out}");
+    assert!(out.contains("promoted 1; 1 not"), "{out}");
+    assert!(
+        asked
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|r| !r.contains("Uploads are dropped")),
+        "Jev is not asked about the decision whose search failed"
+    );
+    // No objective: the decision goes, with the note.
+    ok(d, &db, &["objective", "--clear"]);
+    let out = ok_with(d, &db, &["round", "promote", "1"], "", &env);
+    assert!(
+        out.contains(
+            "note: the check for the same item already recorded, and for what the \
+                      decision diverges from or contradicts, did not run"
+        ) && out.contains("C1 -> #3 decision"),
+        "{out}"
+    );
+}
+
 /// Two reviewers, each its own process, asking at once: never the same
 /// batch.
 #[test]

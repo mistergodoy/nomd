@@ -57,13 +57,14 @@
 //! any session is, and the report names it (#279). Importing the file
 //! again finds that note and writes nothing.
 //!
-//! While the project has an objective, a decision is checked against it
-//! before it is written (#668: one that diverges from it is the owner's to
-//! settle), by the check the
-//! caller gives ([`Store::import_entries_checked`]; `nomd import-md` gives
-//! its judge's, or, with no judge, one that puts every decision to the
-//! owner, the owner's answer of 20/12/2026): one the check asks about
-//! comes in with a question to the owner, and the report names both. A
+//! While the project has an objective, a decision goes through the check
+//! the caller gives before it is written (#668: one that diverges from it
+//! is the owner's to settle; [`Store::import_entries_checked`]): `nomd
+//! import-md` gives its judge's, which reads it against the objective, or,
+//! with no judge, one that reads nothing and puts every decision to the
+//! owner, who reads it after (the owner's answer of 20/12/2026). One the
+//! check asks about comes in with a question to the owner, and the report
+//! names both. A
 //! check that does not run, or none given, stops the import there, since
 //! the decision would come in unchecked; importing the file again goes on
 //! from it. What the file checks before that decision (its checkboxes,
@@ -927,9 +928,11 @@ impl Store {
         self.import_entries_checked(source, entries, None)
     }
 
-    /// [`Store::import_entries`], each decision checked against the project
-    /// objective by `check` before it is written (#668: one that diverges
-    /// from it is the owner's to settle).
+    /// [`Store::import_entries`], each decision, while the project has an
+    /// objective, put through `check` before it is written (#668: one that
+    /// diverges from it is the owner's to settle): a judge reading it
+    /// against the objective, or one that reads nothing and asks the owner
+    /// about every decision.
     /// A check that does not run, none given while there is an objective,
     /// or an objective that changes while one runs, stops the import there,
     /// an error: what came before stays, and importing the file again goes
