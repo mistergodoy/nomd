@@ -44,6 +44,46 @@ fn items(s: &Store) -> i64 {
         .unwrap()
 }
 
+/// The time as the store writes it, by its clock.
+fn clock(s: &Store) -> String {
+    s.connection()
+        .query_row("SELECT strftime('%Y-%m-%dT%H:%M:%SZ','now')", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
+}
+
+/// Waits until the store's clock is past `at` (it keeps the second), so
+/// that a write from then on keeps another time. The tests never write a
+/// time themselves (review of 92cd504): that would be a write outside the
+/// store's, with no event, and not what the store does.
+fn after(s: &Store, at: &str) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while clock(s).as_str() <= at {
+        assert!(
+            std::time::Instant::now() < until,
+            "the clock stayed at {at}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// The field of each event written on candidate `id` after event `since`.
+fn fields_since(s: &Store, id: i64, since: i64) -> Vec<Option<String>> {
+    let mut stmt = s
+        .connection()
+        .prepare(
+            "SELECT field FROM events
+              WHERE target_type = 'round_candidate' AND target_id = ?1 AND id > ?2
+              ORDER BY id",
+        )
+        .unwrap();
+    stmt.query_map(rusqlite::params![id.to_string(), since], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
 /// Decision #434's point: nothing of a round reaches what reads the items
 /// (the to-do list, the search, the start of a session, a message's
 /// context, the export, what the judge of a new item is shown) until it is
@@ -681,20 +721,27 @@ fn the_same_verdict_again_refuses_a_promotion_read_before_it() {
     let round = s.open_round(review, None, "o").unwrap();
     let id = s.add_candidates(round, &[found("One")], "f").unwrap()[0];
     verdict(&mut s, id, Verdict::Confirmed);
-    let read = s.candidate(id).unwrap();
-    let item = s.promotion_item(&read).unwrap();
 
-    verdict(&mut s, id, Verdict::Confirmed);
-    // In the same second: the clock may have turned, and the time is not
-    // what this is about.
-    s.connection()
-        .execute(
-            "UPDATE round_candidates SET verdict_at = ?1 WHERE id = ?2",
-            rusqlite::params![read.verdict_at, id],
-        )
-        .unwrap();
-    let now = s.candidate(id).unwrap();
+    // In the same second as the reading, by the clock, not by a time the
+    // test writes (review of 92cd504). When the clock turned in between,
+    // the verdict's time moved too, and its event with the revision: that
+    // try proves nothing, and the next starts from a new reading, in the
+    // second that has just begun.
+    let (read, item, now) = (0..5)
+        .find_map(|_| {
+            let read = s.candidate(id).unwrap();
+            let item = s.promotion_item(&read).unwrap();
+            verdict(&mut s, id, Verdict::Confirmed);
+            let now = s.candidate(id).unwrap();
+            (now.verdict_at == read.verdict_at).then_some((read, item, now))
+        })
+        .expect("the same verdict again in the same second");
     assert!(now.revision > read.revision, "{now:?} after {read:?}");
+    assert_eq!(
+        fields_since(&s, id, read.revision),
+        [Some("verdict".to_owned())],
+        "the verdict's own event alone moved the revision on"
+    );
     assert_eq!(
         nomd_core::rounds::Candidate {
             revision: read.revision,
@@ -793,16 +840,12 @@ fn every_write_of_a_round_is_an_event() {
     s.give_verdict(ids[0], &v).unwrap();
     let at0 = s.candidate(ids[0]).unwrap().verdict_at.unwrap();
     // The same verdict again in another second: its time changes, and that
-    // is an event too (review of 6bcaf36).
-    let long_ago = "2000-01-01T00:00:00Z";
-    s.connection()
-        .execute(
-            "UPDATE round_candidates SET verdict_at = ?1 WHERE id = ?2",
-            rusqlite::params![long_ago, ids[0]],
-        )
-        .unwrap();
+    // is an event too (review of 6bcaf36). Another second by the clock,
+    // waited for, not a time the test writes (review of 92cd504).
+    after(&s, &at0);
     s.give_verdict(ids[0], &v).unwrap();
     let at1 = s.candidate(ids[0]).unwrap().verdict_at.unwrap();
+    assert!(at1 > at0, "{at1} after {at0}");
     verdict(&mut s, ids[1], Verdict::Refuted);
     let at2 = s.candidate(ids[1]).unwrap().verdict_at.unwrap();
     let made = promote(&mut s, ids[0]).unwrap().item;
@@ -954,7 +997,7 @@ fn every_write_of_a_round_is_an_event() {
                 c0,
                 upd,
                 Some("verdict_at"),
-                Some(long_ago),
+                Some(&at0),
                 Some(&at1),
                 "main"
             ),
