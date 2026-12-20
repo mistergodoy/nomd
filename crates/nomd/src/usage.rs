@@ -325,13 +325,13 @@ pub const CLI: &[Entry] = &[
             ),
             ex(
                 r#"nomd status 12 in_progress --reason "no test for empty input""#,
-                "Returns work from review, with what is missing: in progress to the main conversation that submitted it, while that one is open and the work waits on no other item; otherwise (a subagent's work, a conversation that is over, work that waits on another item) it is left open: in the to-do list, except where a worktree's focus has none of its topics (todo and start without an id there leave it out; the reply says which), or out of it while any task, bug or debt, neither done nor discarded, blocks it or is under it.",
-                "Devolve da revisão, com o que falta: em andamento para a conversa principal que enviou, enquanto ela está aberta e o trabalho não depende de outro item; senão (trabalho de subagente, conversa que acabou, trabalho que depende de outro item) fica aberto: na lista A Fazer, menos onde o foco de uma worktree não tem nenhum dos tópicos dele (o todo e o start sem id ali o deixam de fora; a resposta diz qual), ou fora dela enquanto uma task, bug ou debt, nem pronta nem descartada, o bloqueia ou está sob ele.",
+                "Returns work from review, with what is missing, from which Jev picks the priority of what is left (kept when no judge runs): in progress to the main conversation that submitted it, while that one is open and the work waits on no other item; otherwise (a subagent's work, a conversation that is over, work that waits on another item) it is left open: in the to-do list, except where a worktree's focus has none of its topics (todo and start without an id there leave it out; the reply says which), or out of it while any task, bug or debt, neither done nor discarded, blocks it or is under it.",
+                "Devolve da revisão, com o que falta, de onde o Jev escolhe a prioridade do que sobrou (mantida quando nenhum juiz roda): em andamento para a conversa principal que enviou, enquanto ela está aberta e o trabalho não depende de outro item; senão (trabalho de subagente, conversa que acabou, trabalho que depende de outro item) fica aberto: na lista A Fazer, menos onde o foco de uma worktree não tem nenhum dos tópicos dele (o todo e o start sem id ali o deixam de fora; a resposta diz qual), ou fora dela enquanto uma task, bug ou debt, nem pronta nem descartada, o bloqueia ou está sob ele.",
             ),
             ex(
                 r#"nomd status 12 open --reason "no test for empty input" --priority 3"#,
-                "Returns it with the priority of what is left, reassessed: the urgent part is often what was fixed. Recorded in the history with the reason; the current one keeps it.",
-                "Devolve com a prioridade do que sobrou, reavaliada: a parte urgente costuma ser a que foi corrigida. Fica no histórico com o motivo; a atual a mantém.",
+                "Returns it with your priority of what is left instead of Jev's: the urgent part is often what was fixed. Recorded in the history with the return, and who decided it.",
+                "Devolve com a sua prioridade do que sobrou no lugar da do Jev: a parte urgente costuma ser a que foi corrigida. Fica no histórico com a devolução, e quem decidiu.",
             ),
             ex(
                 r#"nomd status 12 awaiting_owner --reason "Which storage?" --choice "SQLite: one file" --choice "Postgres: a server""#,
@@ -1218,13 +1218,13 @@ pub const MCP: &[Entry] = &[
             ),
             ex(
                 r#"{"id": 12, "status": "in_progress", "reason": "no test for empty input"}"#,
-                "Returns work from review, with what is missing.",
-                "Devolve da revisão, com o que falta.",
+                "Returns work from review, with what is missing; Jev picks the priority of what is left from it.",
+                "Devolve da revisão, com o que falta; o Jev escolhe dele a prioridade do que sobrou.",
             ),
             ex(
                 r#"{"id": 12, "status": "in_progress", "reason": "no test for empty input", "priority": 3}"#,
-                "Returns it with the priority of what is left, reassessed: the urgent part is often what was fixed.",
-                "Devolve com a prioridade do que sobrou, reavaliada: a parte urgente costuma ser a que foi corrigida.",
+                "Returns it with your priority of what is left instead of Jev's: the urgent part is often what was fixed.",
+                "Devolve com a sua prioridade do que sobrou no lugar da do Jev: a parte urgente costuma ser a que foi corrigida.",
             ),
             ex(
                 r#"{"id": 12, "status": "awaiting_owner", "reason": "Which storage?", "choices": [{"label": "SQLite", "text": "one file"}, {"label": "Postgres", "text": "a server"}]}"#,

@@ -121,7 +121,8 @@ use nomd_core::session_log::{Call, CallVia, Change, Entry};
 use nomd_core::topics::Topic;
 use nomd_core::{
     Actor, Choice, Error, Event, Item, ItemDetail, ItemFilter, ItemPatch, Kind, LinkKind,
-    OwnerAnswer, RefKind, Rule, RuleTrigger, Session, Status, Store, images, render, secrets,
+    OwnerAnswer, PriorityBy, RefKind, ReturnPriority, ReturnedPriority, Rule, RuleTrigger, Session,
+    Status, Store, images, render, secrets,
 };
 
 use crate::output::outln;
@@ -2322,7 +2323,7 @@ fn item(store: &Store, id: i64, q: &Query, refused: Option<&Refused>) -> Res {
         t("History"),
         d.events.len()
     );
-    c.push_str(&event_table(&d.events, i.id));
+    c.push_str(&event_table(&d.events, i.id, &d.returns));
     c.push_str("</section>");
 
     Ok(layout(
@@ -3051,6 +3052,9 @@ fn status_change(w: &mut Store, id: i64, form: &Query) -> nomd_core::Result<()> 
             let kept = crate::mcp::kept(notes, form.get("no_notes").map(str::to_owned))?;
             w.finish_item(id, form.get("summary"), kept.as_ref())
         }
+        // The priority of what is left is the owner's pick (#691): one of
+        // the five, or "keep" for the one it has, a choice too. Jev picks
+        // it only when an agent returns the work without one.
         Status::InProgress | Status::Open if cur.status == Status::Review => {
             let priority = form
                 .get("priority")
@@ -3058,8 +3062,10 @@ fn status_change(w: &mut Store, id: i64, form: &Query) -> nomd_core::Result<()> 
                     p.parse::<u8>()
                         .map_err(|_| Error::Invalid(format!("the priority is 0 to 4, not {p:?}")))
                 })
-                .transpose()?;
-            w.return_review(id, to, reason, priority).map(drop)
+                .transpose()?
+                .unwrap_or(cur.priority);
+            w.return_review(id, to, reason, ReturnPriority::Given(priority))
+                .map(drop)
         }
         _ => w.set_status(id, to, reason),
     }
@@ -4436,7 +4442,7 @@ fn open_sessions_section(store: &Store, branch: Option<&str>) -> Res {
 /// item's links and references read it (#498): those events carry it in
 /// `events.target_id`, and a link's has no value before and after (it read
 /// ∅ → ∅), a file's only the bare value (without its kind).
-fn event_table(events: &[Event], item: i64) -> String {
+fn event_table(events: &[Event], item: i64, returns: &[(i64, ReturnedPriority)]) -> String {
     if events.is_empty() {
         return format!("<p class=\"empty\">{}</p>", t("No events."));
     }
@@ -4465,8 +4471,17 @@ fn event_table(events: &[Event], item: i64) -> String {
             ),
             None => format!("{} {}", esc(&e.target_type), esc(&e.action)),
         };
-        let changed = event_object(e, Some(item))
+        let mut changed = event_object(e, Some(item))
             .unwrap_or_else(|| change(e.old_value.as_deref(), e.new_value.as_deref()));
+        // A return from review says what it did to the priority, and who
+        // decided it (#691), with its status.
+        if let Some((_, r)) = returns.iter().find(|(event, _)| *event == e.id) {
+            let _ = write!(
+                changed,
+                " <span class=\"muted\">({})</span>",
+                return_said(r)
+            );
+        }
         let _ = write!(
             out,
             "<tr{reverted}><td class=\"when\">{}</td><td>{what}</td><td>{changed}</td><td>{}</td><td>{}</td></tr>",
@@ -4477,6 +4492,28 @@ fn event_table(events: &[Event], item: i64) -> String {
     }
     out.push_str("</tbody></table>");
     out
+}
+
+/// What a return from review did to the priority (#659), and who decided
+/// it (#691), as the history of an item's page says it with the return's
+/// status: `ReturnedPriority::said`, in the page's language; why no one
+/// decided stays as the return recorded it.
+fn return_said(r: &ReturnedPriority) -> String {
+    let change = if r.before == r.given {
+        tf("priority of what is left: P{} kept", &[&r.given])
+    } else {
+        tf(
+            "priority of what is left: P{} -> P{}",
+            &[&r.before, &r.given],
+        )
+    };
+    let by = match &r.by {
+        None | Some(PriorityBy::Kept(None)) => String::new(),
+        Some(PriorityBy::Given) => t(", given with the return").to_owned(),
+        Some(PriorityBy::Jev(p)) => tf(", Jev's pick ({})", &[&format!("{p:.2}")]),
+        Some(PriorityBy::Kept(Some(why))) => format!(": {}", esc(why)),
+    };
+    format!("{}{by}", esc(&change))
 }
 
 /// What a link, file or topic event is about (#498), from its

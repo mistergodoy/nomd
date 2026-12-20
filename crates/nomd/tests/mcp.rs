@@ -3288,6 +3288,19 @@ fn review_and_the_owners_answer_over_mcp() {
     b.close();
 }
 
+/// The answer of a return from review with no priority given, while no
+/// judge runs (the tests turn it off), without the line that says the
+/// priority stayed and why (#691), which it must end with: these tests
+/// check where the work went.
+fn went(r: &str) -> String {
+    const KEPT: &str = "\npriority P2 kept for what is left: no judge picked it (turned off by \
+                        NOMD_KIND_JUDGE=off); if what is left calls for another, update_item \
+                        with priority";
+    r.strip_suffix(KEPT)
+        .unwrap_or_else(|| panic!("no line on the priority kept: {r}"))
+        .to_owned()
+}
+
 /// #625 over MCP: work a subagent submitted, returned from review with
 /// in_progress while its session is open, goes to the to-do list, and the
 /// answer says why; the next start without an id, by the session's next
@@ -3348,7 +3361,7 @@ fn a_subagents_work_returned_from_review_goes_to_the_to_do_list() {
         json!({"id": 1, "status": "in_progress", "reason": "no test for empty input"}),
     );
     assert_eq!(
-        r,
+        went(&r),
         format!(
             "#1 returned from review -> open: in the to-do list (a subagent submitted it, \
              session-{main}/agent-a)"
@@ -3360,7 +3373,7 @@ fn a_subagents_work_returned_from_review_goes_to_the_to_do_list() {
         json!({"id": 2, "status": "in_progress", "reason": "no docs"}),
     );
     assert_eq!(
-        r,
+        went(&r),
         format!("#2 returned from review -> in_progress, claimed by session-{main}")
     );
     b.close();
@@ -3445,8 +3458,9 @@ fn a_return_from_review_takes_the_priority_over_mcp() {
     let r = b.ok("start", json!({"id": 1, "review": true}));
     assert!(
         r.contains(
-            "set_status in_progress with what is missing in reason and, in priority, that of what \
-             is left, reassessed: what was urgent is often what was fixed"
+            "Jev picks from that reason the priority of what is left (what was urgent is often \
+             what was fixed), and priority gives yours instead (with no judge, the current one \
+             stays unless you give it)"
         ),
         "{r}"
     );
@@ -3476,7 +3490,12 @@ fn a_return_from_review_takes_the_priority_over_mcp() {
     let lines: Vec<&str> = history.lines().collect();
     let status = lines
         .iter()
-        .position(|l| l.ends_with("status: review -> in_progress"))
+        .position(|l| {
+            l.ends_with(
+                "status: review -> in_progress  (priority of what is left: P1 -> P3, given with \
+                 the return)",
+            )
+        })
         .unwrap_or_else(|| panic!("{history}"));
     assert!(lines[status + 1].ends_with("priority: 1 -> 3"), "{history}");
     assert!(
@@ -3561,6 +3580,147 @@ fn a_return_from_review_takes_the_priority_over_mcp() {
     a.close();
 }
 
+/// #691 over MCP: work returned from review with no priority gets Jev's
+/// pick for what is left, said in the answer and at start; Jev reads the
+/// item, what was submitted, what is missing and the priority before. A
+/// return refused for a secret in its reason asks Jev nothing. Jev's pick
+/// of an item another write changed while it read is not taken: the
+/// priority stays, and the answer says why.
+#[test]
+fn jev_picks_the_priority_of_work_returned_over_mcp() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let mut s = Store::open(&db, Actor::default()).unwrap();
+    for title in ["Write the parser", "Write the lexer"] {
+        s.create_item(nomd_core::NewItem {
+            priority: 1,
+            ..nomd_core::NewItem::new(nomd_core::Kind::Task, title)
+        })
+        .unwrap();
+    }
+    s.set_review_kinds(&[nomd_core::Kind::Task]).unwrap();
+    let main = s.start_session(Some("cc-main")).unwrap();
+    s.start_session(Some("cc-r")).unwrap();
+    drop(s);
+    let mut a = Client::spawn_as(&db, Some("cc-main"));
+    a.initialize();
+    for id in [1, 2] {
+        a.ok("start", json!({"id": id}));
+        a.ok(
+            "set_status",
+            json!({"id": id, "status": "review", "summary": "Written (abc1234)", "no_notes": "x"}),
+        );
+    }
+    a.close();
+    let jev = |url: &str| {
+        let mut c = Client::spawn_with(
+            &db,
+            Some("cc-r"),
+            &[
+                ("NOMD_KIND_JUDGE", "jev"),
+                ("NOMD_KIND_JUDGE_URL", url),
+                ("TYPESAFE_API_KEY", "test-key"),
+            ],
+        );
+        c.initialize();
+        c
+    };
+
+    let (url, got) = serve_recorded(
+        r#"{"answers": {"priority": {"type": "choice", "choice": "P3",
+            "probabilities": {"P0": 0.01, "P1": 0.05, "P2": 0.2, "P3": 0.72, "P4": 0.02}}}}"#,
+    );
+    let mut b = jev(&url);
+    b.ok("start", json!({"id": 1, "review": true}));
+    let r = b.ok(
+        "set_status",
+        json!({"id": 1, "status": "in_progress", "reason": "no test for empty input"}),
+    );
+    assert_eq!(
+        r,
+        format!(
+            "#1 returned from review -> in_progress, claimed by session-{main}\npriority P1 -> \
+             P3, that of what is left: Jev's pick (0.72)"
+        )
+    );
+    let asked = got.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    let req: Value = serde_json::from_str(&asked[0]).unwrap();
+    let state = &req["state"];
+    assert_eq!(state["kind"], "task");
+    assert_eq!(state["title"], "Write the parser");
+    assert_eq!(state["missing"], "no test for empty input");
+    assert_eq!(state["priority_before"], "P1");
+    assert!(
+        state["submitted"]
+            .as_str()
+            .unwrap()
+            .contains("Written (abc1234)"),
+        "{state}"
+    );
+    assert_eq!(req["questions"]["priority"]["type"], "choice");
+    // A secret in the reason: refused, and nothing sent.
+    b.ok("start", json!({"id": 2, "review": true}));
+    let e = b.refused(
+        "set_status",
+        json!({"id": 2, "status": "in_progress",
+               "reason": "use ghp_0123456789abcdefghijABCDEFGHIJ012345"}),
+    );
+    assert!(e.contains("secret") || e.contains("token"), "{e}");
+    assert_eq!(got.lock().unwrap().len(), 1);
+    b.close();
+
+    // Changed while Jev read it: the priority stays.
+    let (url, arrivals, release) = serve_held(
+        r#"{"answers": {"priority": {"type": "choice", "choice": "P4",
+            "probabilities": {"P4": 0.9}}}}"#,
+    );
+    let mut b = jev(&url);
+    b.send(json!({
+        "jsonrpc": "2.0", "id": 900, "method": "tools/call",
+        "params": {"name": "set_status", "arguments": {
+            "id": 2, "status": "in_progress", "reason": "no error messages"
+        }}
+    }));
+    arrivals
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the judge was not asked");
+    Store::open(&db, Actor::default())
+        .unwrap()
+        .update_item(
+            2,
+            nomd_core::ItemPatch {
+                body: Some(Some("Hand-written, no generator.".into())),
+                ..nomd_core::ItemPatch::default()
+            },
+        )
+        .unwrap();
+    release.send(()).unwrap();
+    let resp = b.response(900);
+    let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.ends_with(
+            "\npriority P1 kept for what is left: Jev's pick was of the item as it was before \
+             another write changed it; if what is left calls for another, update_item with \
+             priority"
+        ),
+        "{resp}"
+    );
+    b.close();
+
+    let mut a = Client::spawn_as(&db, Some("cc-main"));
+    a.initialize();
+    let r = a.ok("start", json!({"id": 1}));
+    assert!(
+        r.starts_with(&format!(
+            "#1 -> in_progress, claimed by session-{main}\nreturned from review at P3, Jev's \
+             pick for what is left (0.72), P1 before the review\n\n"
+        )),
+        "{r}"
+    );
+    a.close();
+}
+
 /// #625 over MCP, from review: work returned that waits on other items
 /// (open blockers, open work under it, both on one item, several of each)
 /// says so, and that it stays out of the to-do list while any task, bug or
@@ -3637,10 +3797,10 @@ fn returned_work_that_waits_and_discarded_work_say_where_they_went() {
     b.initialize();
     let returned = |b: &mut Client, id: i64| {
         b.ok("start", json!({"id": id, "review": true}));
-        b.ok(
+        went(&b.ok(
             "set_status",
             json!({"id": id, "status": "in_progress", "reason": "no test for empty input"}),
-        )
+        ))
     };
     assert_eq!(
         returned(&mut b, 1),
@@ -3783,7 +3943,7 @@ fn returned_work_waits_while_the_list_sees_it_waiting() {
         json!({"id": 1, "status": "in_progress", "reason": "no test for empty input"}),
     );
     assert_eq!(
-        r,
+        went(&r),
         "#1 returned from review -> open: it waits on #2; open work under it: #2, #3, so it \
          stays out of the to-do list while any task, bug or debt, neither done nor discarded, \
          blocks it or is under it"
@@ -3868,7 +4028,8 @@ fn work_returned_to_a_conversation_that_is_over_or_with_open_is_in_the_to_do_lis
         json!({"id": 2, "status": "open", "reason": "no docs"}),
     );
     assert_eq!(
-        r, "#2 returned from review -> open: in the to-do list",
+        went(&r),
+        "#2 returned from review -> open: in the to-do list",
         "not back to session-{main}, though it is open"
     );
     b.ok("start", json!({"id": 3, "review": true}));
@@ -3877,7 +4038,7 @@ fn work_returned_to_a_conversation_that_is_over_or_with_open_is_in_the_to_do_lis
         json!({"id": 3, "status": "in_progress", "reason": "no examples"}),
     );
     assert_eq!(
-        r,
+        went(&r),
         format!("#3 returned from review -> in_progress, claimed by session-{main}")
     );
     b.close();
@@ -3900,7 +4061,7 @@ fn work_returned_to_a_conversation_that_is_over_or_with_open_is_in_the_to_do_lis
         json!({"id": 1, "status": "in_progress", "reason": "no test for empty input"}),
     );
     assert_eq!(
-        r,
+        went(&r),
         "#1 returned from review -> open: in the to-do list (the conversation that submitted \
          it is over)",
         "not back to session-{main}, which is over"
@@ -4010,10 +4171,10 @@ fn work_returned_out_of_a_worktrees_focus_says_so() {
     b.initialize();
     let returned = |b: &mut Client, id: i64, status: &str| {
         b.ok("start", json!({"id": id, "review": true}));
-        b.ok(
+        went(&b.ok(
             "set_status",
             json!({"id": id, "status": status, "reason": "no test for empty input"}),
-        )
+        ))
     };
     let subagent = format!("a subagent submitted it, session-{main}/agent-a");
     let leave = "where todo and start without an id leave it out (todo with all topics lists it)";

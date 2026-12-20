@@ -34,11 +34,12 @@ pub mod verify;
 pub use error::{Error, Result};
 pub use model::{
     Choice, Event, Item, ItemDetail, ItemFilter, ItemPatch, Kind, LinkInfo, LinkKind, NewItem,
-    OwnerAnswer, RefKind, Rule, RuleTrigger, SearchHit, Session, Status, Waiting,
+    OwnerAnswer, PriorityBy, RefKind, ReturnedPriority, Rule, RuleTrigger, SearchHit, Session,
+    Status, Waiting,
 };
 pub use store::{
-    Actor, Answered, AskOwner, BRIEF_MAX_CHARS, CallOrigin, Compaction, Interrupt, Kept,
-    OBJECTIVE_MAX_CHARS, OpenedBy, Opener, OwnerQuestion, ReturnedPriority, SessionKey,
-    SessionSeen, Store, TodoView, WAIT_MARK, choice_line, conversation_holder, objective_heading,
-    objective_version, session_holder,
+    Actor, Answered, AskOwner, BRIEF_MAX_CHARS, CHANGED_WHILE_READ, CallOrigin, Compaction,
+    Interrupt, JudgedPriority, Kept, OBJECTIVE_MAX_CHARS, OpenedBy, Opener, OwnerQuestion,
+    ReturnPriority, SessionKey, SessionSeen, Store, TodoView, WAIT_MARK, choice_line,
+    conversation_holder, objective_heading, objective_version, session_holder,
 };

@@ -3,8 +3,9 @@
 //! decision #591 chose them.
 
 use nomd_core::{
-    Actor, Choice, Error, ItemPatch, Kept, Kind, LinkKind, NewItem, OwnerAnswer, ReturnedPriority,
-    Status, Store, session_holder,
+    Actor, CHANGED_WHILE_READ, Choice, Error, ItemPatch, JudgedPriority, Kept, Kind, LinkKind,
+    NewItem, OwnerAnswer, PriorityBy, ReturnPriority, ReturnedPriority, Status, Store,
+    session_holder,
 };
 
 fn store() -> Store {
@@ -353,13 +354,13 @@ fn a_return_from_review_reassesses_the_priority() {
     let two = s.start_session(Some("two")).unwrap();
     s.start_review(Some(a), &session_holder(two)).unwrap();
 
-    let e = invalid(s.return_review(a, Status::Done, Some("x"), Some(3)));
+    let e = invalid(s.return_review(a, Status::Done, Some("x"), ReturnPriority::Given(3)));
     assert!(e.contains("to in_progress or open, not done"), "{e}");
-    let e = invalid(s.return_review(a, Status::Open, Some("x"), Some(5)));
+    let e = invalid(s.return_review(a, Status::Open, Some("x"), ReturnPriority::Given(5)));
     assert!(e.contains("out of range"), "{e}");
-    let e = invalid(s.return_review(a, Status::Open, None, Some(3)));
+    let e = invalid(s.return_review(a, Status::Open, None, ReturnPriority::Given(3)));
     assert!(e.contains("what the review found missing"), "{e}");
-    let e = invalid(s.return_review(b, Status::InProgress, Some("x"), Some(3)));
+    let e = invalid(s.return_review(b, Status::InProgress, Some("x"), ReturnPriority::Given(3)));
     assert!(e.contains("#2 is open, not in review"), "{e}");
     assert!(e.contains("update_item with priority"), "{e}");
     let i = s.get_item(a).unwrap();
@@ -375,11 +376,17 @@ fn a_return_from_review_reassesses_the_priority() {
     );
 
     let given = s
-        .return_review(a, Status::Open, Some("no test for empty input"), Some(3))
+        .return_review(
+            a,
+            Status::Open,
+            Some("no test for empty input"),
+            ReturnPriority::Given(3),
+        )
         .unwrap();
     let three_from_one = ReturnedPriority {
         before: 1,
         given: 3,
+        by: Some(PriorityBy::Given),
     };
     assert_eq!(given, three_from_one);
     let i = s.get_item(a).unwrap();
@@ -407,7 +414,10 @@ fn a_return_from_review_reassesses_the_priority() {
         .unwrap();
     assert_eq!(fields[..2], ["status", "priority"], "{fields:?}");
     assert!(fields.contains(&"review_note".to_owned()), "{fields:?}");
-    assert_eq!(s.returned_priority(a).unwrap(), Some(three_from_one));
+    assert_eq!(
+        s.returned_priority(a).unwrap(),
+        Some(three_from_one.clone())
+    );
     // The list reads it: the parser, P2, comes first now.
     assert_eq!(
         s.todo().unwrap().iter().map(|i| i.id).collect::<Vec<_>>(),
@@ -425,7 +435,10 @@ fn a_return_from_review_reassesses_the_priority() {
         .unwrap();
     };
     set(&mut s, 2);
-    assert_eq!(s.returned_priority(a).unwrap(), Some(three_from_one));
+    assert_eq!(
+        s.returned_priority(a).unwrap(),
+        Some(three_from_one.clone())
+    );
 
     // Submitted again and returned with the priority it has: kept, and
     // nothing recorded.
@@ -439,28 +452,34 @@ fn a_return_from_review_reassesses_the_priority() {
     let kept = ReturnedPriority {
         before: 2,
         given: 2,
+        by: Some(PriorityBy::Given),
     };
     assert_eq!(
-        s.return_review(a, Status::Open, Some("still no docs"), Some(2))
-            .unwrap(),
+        s.return_review(
+            a,
+            Status::Open,
+            Some("still no docs"),
+            ReturnPriority::Given(2)
+        )
+        .unwrap(),
         kept
     );
     let i = s.get_item(a).unwrap();
     assert_eq!((i.status, i.priority), (Status::Open, 2));
     assert_eq!(i.review_note.as_deref(), Some("still no docs"));
     assert_eq!(changes(&s, a, "priority").len(), 2);
-    assert_eq!(s.returned_priority(a).unwrap(), Some(kept));
+    assert_eq!(s.returned_priority(a).unwrap(), Some(kept.clone()));
     // Changed right after the return by the reviewer itself, the same
     // session in the same second, then by whoever takes the work up again,
     // and put back: what the return left.
     set(&mut s, 4);
-    assert_eq!(s.returned_priority(a).unwrap(), Some(kept));
+    assert_eq!(s.returned_priority(a).unwrap(), Some(kept.clone()));
     let four = s.start_session(Some("four")).unwrap();
     s.start_item(Some(a), &session_holder(four)).unwrap();
     set(&mut s, 3);
-    assert_eq!(s.returned_priority(a).unwrap(), Some(kept));
+    assert_eq!(s.returned_priority(a).unwrap(), Some(kept.clone()));
     set(&mut s, 2);
-    assert_eq!(s.returned_priority(a).unwrap(), Some(kept));
+    assert_eq!(s.returned_priority(a).unwrap(), Some(kept.clone()));
 }
 
 /// A branch discarded after a return does not make up the priority the
@@ -500,26 +519,31 @@ fn a_discarded_branch_does_not_change_the_priority_of_a_return() {
     let two = s.start_session(Some("two")).unwrap();
     let reviewer = session_holder(two);
     s.start_review(Some(a), &reviewer).unwrap();
-    s.return_review(a, Status::Open, Some("no docs"), Some(2))
+    s.return_review(a, Status::Open, Some("no docs"), ReturnPriority::Given(2))
         .unwrap();
     s.start_review(Some(b), &reviewer).unwrap();
-    s.return_review(b, Status::Open, Some("no docs"), Some(3))
+    s.return_review(b, Status::Open, Some("no docs"), ReturnPriority::Given(3))
         .unwrap();
     let kept = ReturnedPriority {
         before: 2,
         given: 2,
+        by: Some(PriorityBy::Given),
     };
     let three_from_two = ReturnedPriority {
         before: 2,
         given: 3,
+        by: Some(PriorityBy::Given),
     };
-    assert_eq!(s.returned_priority(a).unwrap(), Some(kept));
-    assert_eq!(s.returned_priority(b).unwrap(), Some(three_from_two));
+    assert_eq!(s.returned_priority(a).unwrap(), Some(kept.clone()));
+    assert_eq!(
+        s.returned_priority(b).unwrap(),
+        Some(three_from_two.clone())
+    );
 
     on(&mut s, "feat");
     set(&mut s, a, 4);
     set(&mut s, b, 4);
-    assert_eq!(s.returned_priority(a).unwrap(), Some(kept));
+    assert_eq!(s.returned_priority(a).unwrap(), Some(kept.clone()));
     on(&mut s, "main");
     let plan = s.discard_branch("feat").unwrap();
     assert!(plan.conflicts.is_empty(), "{:?}", plan.conflicts);
@@ -532,8 +556,11 @@ fn a_discarded_branch_does_not_change_the_priority_of_a_return() {
             .collect::<Vec<_>>(),
         ["2 -> 4", "4 -> 2"]
     );
-    assert_eq!(s.returned_priority(a).unwrap(), Some(kept));
-    assert_eq!(s.returned_priority(b).unwrap(), Some(three_from_two));
+    assert_eq!(s.returned_priority(a).unwrap(), Some(kept.clone()));
+    assert_eq!(
+        s.returned_priority(b).unwrap(),
+        Some(three_from_two.clone())
+    );
 
     // The return itself on a branch discarded: back in review, P3 again.
     let three = s.start_session(Some("three")).unwrap();
@@ -544,13 +571,19 @@ fn a_discarded_branch_does_not_change_the_priority_of_a_return() {
     s.set_session(Some(two));
     on(&mut s, "review");
     s.start_review(Some(b), &reviewer).unwrap();
-    s.return_review(b, Status::Open, Some("docs wrong"), Some(1))
-        .unwrap();
+    s.return_review(
+        b,
+        Status::Open,
+        Some("docs wrong"),
+        ReturnPriority::Given(1),
+    )
+    .unwrap();
     assert_eq!(
         s.returned_priority(b).unwrap(),
         Some(ReturnedPriority {
             before: 3,
             given: 1,
+            by: Some(PriorityBy::Given),
         })
     );
     on(&mut s, "main");
@@ -558,15 +591,24 @@ fn a_discarded_branch_does_not_change_the_priority_of_a_return() {
     assert!(plan.conflicts.is_empty(), "{:?}", plan.conflicts);
     let i = s.get_item(b).unwrap();
     assert_eq!((i.status, i.priority), (Status::Review, 3));
-    assert_eq!(s.returned_priority(b).unwrap(), Some(three_from_two));
+    assert_eq!(
+        s.returned_priority(b).unwrap(),
+        Some(three_from_two.clone())
+    );
 
     // A submission on a branch discarded: the discard puts back the work
     // in progress (review -> in_progress), which is not a return.
-    s.return_review(b, Status::Open, Some("docs wrong"), Some(1))
-        .unwrap();
+    s.return_review(
+        b,
+        Status::Open,
+        Some("docs wrong"),
+        ReturnPriority::Given(1),
+    )
+    .unwrap();
     let one_from_three = ReturnedPriority {
         before: 3,
         given: 1,
+        by: Some(PriorityBy::Given),
     };
     let four = s.start_session(Some("four")).unwrap();
     s.start_item(Some(b), &session_holder(four)).unwrap();
@@ -585,7 +627,10 @@ fn a_discarded_branch_does_not_change_the_priority_of_a_return() {
         changes(&s, b, "status").last().map(|c| c.0.as_str()),
         Some("review -> in_progress")
     );
-    assert_eq!(s.returned_priority(b).unwrap(), Some(one_from_three));
+    assert_eq!(
+        s.returned_priority(b).unwrap(),
+        Some(one_from_three.clone())
+    );
 }
 
 /// What a return did to the priority is what it recorded, in its own write
@@ -627,12 +672,17 @@ fn what_a_return_did_to_the_priority_is_what_it_recorded() {
         .unwrap();
     };
     s.start_review(Some(a), &reviewer).unwrap();
-    s.return_review(a, Status::Open, Some("no docs"), Some(2))
+    s.return_review(a, Status::Open, Some("no docs"), ReturnPriority::Given(2))
         .unwrap();
     set(&mut s, a, 4);
     s.start_review(Some(b), &reviewer).unwrap();
-    s.return_review(b, Status::Open, Some("no test for empty input"), Some(3))
-        .unwrap();
+    s.return_review(
+        b,
+        Status::Open,
+        Some("no test for empty input"),
+        ReturnPriority::Given(3),
+    )
+    .unwrap();
     set(&mut s, b, 2);
     assert_eq!(
         changes(&s, a, "priority"),
@@ -650,6 +700,7 @@ fn what_a_return_did_to_the_priority_is_what_it_recorded() {
         Some(ReturnedPriority {
             before: 2,
             given: 2,
+            by: Some(PriorityBy::Given),
         })
     );
     assert_eq!(
@@ -657,6 +708,7 @@ fn what_a_return_did_to_the_priority_is_what_it_recorded() {
         Some(ReturnedPriority {
             before: 1,
             given: 3,
+            by: Some(PriorityBy::Given),
         })
     );
     // Each return's record, under its status event.
@@ -720,9 +772,11 @@ fn what_a_return_did_to_the_priority_is_what_it_recorded() {
         }
         s.returned_priority(id).unwrap()
     };
+    // Recorded before schema 36: who decided it is not said.
     let kept = Some(ReturnedPriority {
         before: 1,
         given: 1,
+        by: None,
     });
     assert_eq!(recorded(&mut s, None), kept);
     assert_eq!(recorded(&mut s, Some((1, 1))), kept);
@@ -731,8 +785,230 @@ fn what_a_return_did_to_the_priority_is_what_it_recorded() {
         Some(ReturnedPriority {
             before: 1,
             given: 3,
+            by: None,
         })
     );
+}
+
+/// #691: what a return leaves to the priority, and who decided it. Jev's
+/// pick of the item as it is is written with the return; one of an item
+/// another write changed while Jev read it (its text, what was submitted,
+/// its priority) is not, and the priority stays, saying why; so does a
+/// return with no judge, with why, and one through `set_status`, with no
+/// word. Each is what `returned_priority` reads and what the history says
+/// with the return's status. A pick for an item that left review is
+/// refused, nothing changed. `return_check` gives the item only for a
+/// return the write would take: none for one not in review, refused
+/// without what is missing, with a secret or a line break in it, and for
+/// an item another session holds. The record keeps a probability only
+/// with Jev's pick and a reason only with a priority kept.
+#[test]
+fn jev_picks_the_priority_of_what_is_left_unless_it_is_given() {
+    let mut s = store();
+    let new = |title: &str, priority| NewItem {
+        priority,
+        ..NewItem::new(Kind::Task, title)
+    };
+    let ids: Vec<i64> = ["Lexer", "Parser", "Docs", "Tests", "Bench", "Fuzz"]
+        .into_iter()
+        .map(|t| s.create_item(new(t, 1)).unwrap())
+        .collect();
+    let one = s.start_session(Some("one")).unwrap();
+    for id in &ids {
+        s.start_item(Some(*id), &session_holder(one)).unwrap();
+        s.submit_review(*id, Some("written"), Some(&nothing()))
+            .unwrap();
+    }
+    s.end_session(None).unwrap();
+    let two = s.start_session(Some("two")).unwrap();
+    let reviewer = session_holder(two);
+    let pick = |s: &Store, id: i64, priority: u8| {
+        ReturnPriority::Judged(Box::new(JudgedPriority {
+            priority,
+            probability: 0.72,
+            read: s.get_item(id).unwrap(),
+        }))
+    };
+    let (lexer, parser, docs, tests, bench, fuzz) =
+        (ids[0], ids[1], ids[2], ids[3], ids[4], ids[5]);
+
+    // Checked before the judge reads it.
+    assert!(
+        s.return_check(lexer, Status::Done, Some("x"))
+            .unwrap()
+            .is_none()
+    );
+    s.start_review(Some(lexer), &reviewer).unwrap();
+    let e = invalid(s.return_check(lexer, Status::Open, Some("  ")));
+    assert!(e.contains("what the review found missing"), "{e}");
+    let e = invalid(s.return_check(lexer, Status::Open, Some("no\ntest")));
+    assert!(e.contains("line break"), "{e}");
+    let e = invalid(s.return_check(
+        lexer,
+        Status::Open,
+        Some("use ghp_0123456789abcdefghijABCDEFGHIJ012345"),
+    ));
+    assert!(e.contains("secret") || e.contains("token"), "{e}");
+    s.start_session(Some("three")).unwrap();
+    let e = invalid(s.return_check(lexer, Status::Open, Some("no test")));
+    assert!(e.contains(&format!("claimed by {reviewer}")), "{e}");
+    s.set_session(Some(two));
+    let read = s
+        .return_check(lexer, Status::Open, Some("no test"))
+        .unwrap()
+        .expect("a return");
+    assert_eq!((read.id, read.status), (lexer, Status::Review));
+
+    // Jev's pick, of the item as it is.
+    let p = pick(&s, lexer, 3);
+    let r = s
+        .return_review(lexer, Status::Open, Some("no test"), p)
+        .unwrap();
+    let jev = ReturnedPriority {
+        before: 1,
+        given: 3,
+        by: Some(PriorityBy::Jev(0.72)),
+    };
+    assert_eq!(r, jev);
+    assert_eq!(s.get_item(lexer).unwrap().priority, 3);
+    assert_eq!(s.returned_priority(lexer).unwrap(), Some(jev.clone()));
+    let shown =
+        nomd_core::render::detail_with(&s.show(lexer).unwrap(), nomd_core::render::History::Cut);
+    assert!(
+        shown.contains(
+            "status: review -> open  (priority of what is left: P1 -> P3, Jev's pick (0.72))\n"
+        ),
+        "{shown}"
+    );
+
+    // Picked while another write changed its body, or its priority: kept.
+    s.start_review(Some(parser), &reviewer).unwrap();
+    let p = pick(&s, parser, 4);
+    s.update_item(
+        parser,
+        ItemPatch {
+            body: Some(Some("Recursive descent.".into())),
+            ..ItemPatch::default()
+        },
+    )
+    .unwrap();
+    let r = s
+        .return_review(parser, Status::Open, Some("no errors"), p)
+        .unwrap();
+    let changed = ReturnedPriority {
+        before: 1,
+        given: 1,
+        by: Some(PriorityBy::Kept(Some(CHANGED_WHILE_READ.into()))),
+    };
+    assert_eq!(r, changed);
+    assert_eq!(s.get_item(parser).unwrap().priority, 1);
+    s.start_review(Some(docs), &reviewer).unwrap();
+    let p = pick(&s, docs, 4);
+    s.update_item(
+        docs,
+        ItemPatch {
+            priority: Some(2),
+            ..ItemPatch::default()
+        },
+    )
+    .unwrap();
+    let r = s
+        .return_review(docs, Status::Open, Some("no index"), p)
+        .unwrap();
+    assert_eq!((r.before, r.given), (2, 2));
+    assert_eq!(s.get_item(docs).unwrap().priority, 2);
+    assert_eq!(
+        s.returned_priority(docs).unwrap().unwrap().by,
+        Some(PriorityBy::Kept(Some(CHANGED_WHILE_READ.into())))
+    );
+
+    // No judge: kept, and why.
+    s.start_review(Some(tests), &reviewer).unwrap();
+    let why = "no judge picked it (TYPESAFE_API_KEY is not set)";
+    let r = s
+        .return_review(
+            tests,
+            Status::Open,
+            Some("no fuzzing"),
+            ReturnPriority::Kept(Some(why.into())),
+        )
+        .unwrap();
+    assert_eq!(r.by, Some(PriorityBy::Kept(Some(why.into()))));
+    let shown =
+        nomd_core::render::detail_with(&s.show(tests).unwrap(), nomd_core::render::History::Cut);
+    assert!(
+        shown.contains(&format!(
+            "status: review -> open  (priority of what is left: P1 kept: {why})\n"
+        )),
+        "{shown}"
+    );
+
+    // set_status: kept, no one said why.
+    s.start_review(Some(bench), &reviewer).unwrap();
+    s.set_status(bench, Status::Open, Some("no baseline"))
+        .unwrap();
+    assert_eq!(
+        s.returned_priority(bench).unwrap(),
+        Some(ReturnedPriority {
+            before: 1,
+            given: 1,
+            by: Some(PriorityBy::Kept(None)),
+        })
+    );
+
+    // A pick for an item that left review meanwhile: refused.
+    s.start_review(Some(fuzz), &reviewer).unwrap();
+    let p = pick(&s, fuzz, 4);
+    s.finish_item(fuzz, Some("read it"), None).unwrap();
+    let e = invalid(s.return_review(fuzz, Status::Open, Some("x"), p));
+    assert!(
+        e.contains("is done now, not in review: it left review while the judge read it"),
+        "{e}"
+    );
+    let i = s.get_item(fuzz).unwrap();
+    assert_eq!((i.status, i.priority), (Status::Done, 1));
+
+    // What the record keeps, and refuses.
+    let rows: Vec<(String, Option<f64>, Option<String>)> = s
+        .connection()
+        .prepare("SELECT x.decided_by, x.probability, x.why FROM review_returns x ORDER BY x.event")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        rows,
+        [
+            ("jev".to_owned(), Some(0.72), None),
+            ("kept".to_owned(), None, Some(CHANGED_WHILE_READ.to_owned())),
+            ("kept".to_owned(), None, Some(CHANGED_WHILE_READ.to_owned())),
+            ("kept".to_owned(), None, Some(why.to_owned())),
+            ("kept".to_owned(), None, None),
+        ]
+    );
+    for wrong in [
+        "('given', 0.5, NULL)",
+        "('kept', 0.5, NULL)",
+        "('jev', 1.5, NULL)",
+        "('jev', 0.5, 'why')",
+        "('given', NULL, 'why')",
+        "('kept', NULL, '  ')",
+        "('maybe', NULL, NULL)",
+    ] {
+        let e = s
+            .connection()
+            .execute(
+                &format!(
+                    "INSERT INTO review_returns(event, priority_before, priority_given, \
+                     decided_by, probability, why) VALUES (999999, 1, 1, {})",
+                    &wrong[1..wrong.len() - 1]
+                ),
+                [],
+            )
+            .unwrap_err();
+        assert!(e.to_string().contains("CHECK"), "{wrong}: {e}");
+    }
 }
 
 /// Returned work that waits on other items (#625, from review): open

@@ -539,6 +539,10 @@ pub fn pt(en: &str) -> Option<&'static str> {
         }
         "to the to-do list" => "para A Fazer",
         "Priority of what is left" => "Prioridade do que sobra",
+        "priority of what is left: P{} kept" => "prioridade do que sobra: P{} mantida",
+        "priority of what is left: P{} -> P{}" => "prioridade do que sobra: P{} -> P{}",
+        ", given with the return" => ", dada com a devolução",
+        ", Jev's pick ({})" => ", escolha do Jev ({})",
         "Reopen" => "Reabrir",
         "Discard" => "Descartar",
         "Release the claim" => "Soltar o claim",

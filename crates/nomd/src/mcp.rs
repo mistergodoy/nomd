@@ -150,8 +150,8 @@ use nomd_core::context::Piece;
 use nomd_core::session_log::{CallVia, NewCall};
 use nomd_core::topics::{NewTopic, TopicPatch};
 use nomd_core::{
-    Interrupt, ItemFilter, ItemPatch, Kept, Kind, LinkKind, NewItem, OpenedBy, RefKind,
-    ReturnedPriority, SessionKey, SessionSeen, Status, Store, render,
+    Interrupt, ItemFilter, ItemPatch, Kept, Kind, LinkKind, NewItem, OpenedBy, PriorityBy, RefKind,
+    ReturnPriority, ReturnedPriority, SessionKey, SessionSeen, Status, Store, render,
 };
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::{ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router};
@@ -1065,42 +1065,79 @@ pub fn returned_line(s: &Store, id: i64, to: Status) -> nomd_core::Result<String
     ))
 }
 
-/// The priority work just returned from review with one has (#659), said
-/// after [`returned_line`]: `\npriority P1 -> P3, that of what is left`,
-/// or `\npriority P2 kept for what is left` when the one given was the
-/// item's. From the values the return wrote, `p`: read again, the item may
+/// The priority work just returned from review has (#659), said after
+/// [`returned_line`]: `\npriority P1 -> P3, that of what is left`, or
+/// `\npriority P2 kept for what is left` when it stayed, and who decided
+/// it (#691): nothing more when it was given with the return, `: Jev's
+/// pick (0.72)` for Jev's, and why when no one decided (no judge, its
+/// failure), with the call that changes it, item `id`'s, as `via` makes
+/// it. From the values the return wrote, `p`: read again, the item may
 /// have a priority another write gave it since.
-pub fn priority_given_line(p: ReturnedPriority) -> String {
-    if p.before == p.given {
+pub fn priority_line(p: &ReturnedPriority, id: i64, via: Via) -> String {
+    let said = if p.before == p.given {
         format!("\npriority P{} kept for what is left", p.given)
     } else {
         format!(
             "\npriority P{} -> P{}, that of what is left",
             p.before, p.given
         )
+    };
+    match &p.by {
+        None | Some(PriorityBy::Given) | Some(PriorityBy::Kept(None)) => said,
+        Some(PriorityBy::Jev(probability)) => format!("{said}: Jev's pick ({probability:.2})"),
+        Some(PriorityBy::Kept(Some(why))) => {
+            format!(
+                "{said}: {why}; if what is left calls for another, {}",
+                set_priority(id, via)
+            )
+        }
+    }
+}
+
+/// The call that changes item `id`'s priority, as `via` makes it.
+fn set_priority(id: i64, via: Via) -> String {
+    match via {
+        Via::Mcp => "update_item with priority".to_owned(),
+        Via::Cli => format!("nomd update {id} --priority N"),
     }
 }
 
 /// What `start` says of work returned from review (#659), after its first
 /// line: the priority the return left, the one before it when the review
 /// changed it, the one now when it changed since, and to reassess it,
-/// since what was urgent is often what was fixed. Empty for work not
-/// returned (no `review_note`).
+/// since what was urgent is often what was fixed. Jev's pick (#691) is
+/// said as such, with no reminder: the owner asked for Jev to decide it
+/// because agents did not act on the reminder. Empty for work not returned
+/// (no `review_note`).
 pub fn returned_start_line(s: &Store, id: i64, via: Via) -> nomd_core::Result<String> {
     let i = s.get_item(id)?;
     if i.review_note.is_none() {
         return Ok(String::new());
     }
-    let set = match via {
-        Via::Mcp => "update_item with priority".to_owned(),
-        Via::Cli => format!("nomd update {id} --priority N"),
-    };
+    let set = set_priority(id, via);
     let now = i.priority;
     let p = s.returned_priority(id)?.unwrap_or(ReturnedPriority {
         before: now,
         given: now,
+        by: None,
     });
     let given = p.given;
+    let since = if now == given {
+        String::new()
+    } else {
+        format!(", P{now} now")
+    };
+    if let Some(PriorityBy::Jev(probability)) = p.by {
+        let before = if p.before == given {
+            "its priority before the review".to_owned()
+        } else {
+            format!("P{} before the review", p.before)
+        };
+        return Ok(format!(
+            "returned from review at P{given}, Jev's pick for what is left ({probability:.2}), \
+             {before}{since}\n"
+        ));
+    }
     if p.before == given && now == given {
         return Ok(format!(
             "returned from review at P{given}, its priority before the review: what was urgent \
@@ -1111,11 +1148,6 @@ pub fn returned_start_line(s: &Store, id: i64, via: Via) -> nomd_core::Result<St
         "its priority before the review".to_owned()
     } else {
         format!("P{} before the review", p.before)
-    };
-    let since = if now == given {
-        String::new()
-    } else {
-        format!(", P{now} now")
     };
     Ok(format!(
         "returned from review at P{given}, {before}{since}: reassess it if what is left calls \
@@ -1295,11 +1327,12 @@ pub struct SetStatus {
     #[serde(default)]
     reason: Option<String>,
     /// Returning work from review (in_progress or open), 0 (most urgent) to
-    /// 4: the priority of what is left. The urgent part is often fixed and
-    /// what is missing worth less (or more): reassess it; the current one
-    /// keeps it. Recorded in the history with the reason. Or, what is left
-    /// being a piece apart: approve it (done) and record the rest as a debt
-    /// with its own priority (create_item, linked).
+    /// 4: the priority of what is left, yours. Without it Jev picks it from
+    /// what is missing in reason, and with no judge the current one stays.
+    /// The urgent part is often fixed and what is missing worth less (or
+    /// more). Recorded in the history with the return, and who decided it.
+    /// Or, what is left being a piece apart: approve it (done) and record
+    /// the rest as a debt with its own priority (create_item, linked).
     #[serde(default)]
     priority: Option<u8>,
     /// Required for done and review on a task, bug or debt: what was done,
@@ -1843,7 +1876,7 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Move an item to open, in_progress, blocked (with reason), done (a task, bug or debt only from in_progress, with a summary of what was done and what it leaves to remember: the ids of the notes recorded from it in notes, or why there is nothing in no_notes) or discarded. review: done, waiting for another conversation to approve it (required where the project turned review on), with what done takes. Returning work from review (in_progress or open): what is missing in reason, and in priority that of what is left, reassessed. awaiting_owner: waits on a choice or go-ahead only the owner gives, the question in reason and the alternatives in choices; show them to the owner (in Claude Code, AskUserQuestion) and record the answer here with choice or answer. in_progress on an item no one holds also claims it for this session, with what claim brings. Refused on an item another session holds: its status is that session's."
+        description = "Move an item to open, in_progress, blocked (with reason), done (a task, bug or debt only from in_progress, with a summary of what was done and what it leaves to remember: the ids of the notes recorded from it in notes, or why there is nothing in no_notes) or discarded. review: done, waiting for another conversation to approve it (required where the project turned review on), with what done takes. Returning work from review (in_progress or open): what is missing in reason; Jev picks from it the priority of what is left, unless priority gives it (the current one stays when no judge runs). awaiting_owner: waits on a choice or go-ahead only the owner gives, the question in reason and the alternatives in choices; show them to the owner (in Claude Code, AskUserQuestion) and record the answer here with choice or answer. in_progress on an item no one holds also claims it for this session, with what claim brings. Refused on an item another session holds: its status is that session's."
     )]
     fn set_status(&self, Parameters(p): Parameters<SetStatus>) -> ToolResult {
         let status = parse::<Status>(&p.status)?;
@@ -1898,6 +1931,21 @@ impl Nomd {
                 "summary, notes and no_notes are only accepted with status done or review".into(),
             );
         }
+        // Work returned from review with no priority given: Jev picks that
+        // of what is left (#691), the return checked under the lock first
+        // (nothing goes to the judge for one the write would refuse), the
+        // judge outside it.
+        let judged = match (p.priority, &choice, &answer) {
+            (None, None, None) if matches!(status, Status::InProgress | Status::Open) => self
+                .with(false, |s| s.return_check(p.id, status, reason.as_deref()))?
+                .map(|item| {
+                    crate::priority_judge::decide_from_env(
+                        item,
+                        reason.as_deref().unwrap_or_default(),
+                    )
+                }),
+            _ => None,
+        };
         self.with(true, |s| {
             let before = s.get_item(p.id)?;
             let mut note = String::new();
@@ -1935,11 +1983,16 @@ impl Nomd {
                     done = format!("#{} -> awaiting_owner\n{}", p.id, OWNER_NEXT);
                 }
                 // Only out of review (#659): the store refuses it for an
-                // item that is not there, under its write lock.
-                _ if p.priority.is_some() => {
-                    let given = s.return_review(p.id, status, reason.as_deref(), p.priority)?;
+                // item that is not there, under its write lock. The
+                // priority given, or else Jev's pick (#691).
+                _ if p.priority.is_some() || judged.is_some() => {
+                    let how = match p.priority {
+                        Some(given) => ReturnPriority::Given(given),
+                        None => judged.clone().unwrap_or(ReturnPriority::Kept(None)),
+                    };
+                    let r = s.return_review(p.id, status, reason.as_deref(), how)?;
                     done = returned_line(s, p.id, status)?;
-                    done.push_str(&priority_given_line(given));
+                    done.push_str(&priority_line(&r, p.id, Via::Mcp));
                 }
                 _ if before.status == Status::AwaitingOwner
                     && (choice.is_some() || answer.is_some()) =>
@@ -2062,7 +2115,8 @@ impl Nomd {
                 "MCP start",
                 nomd_core::context::HINT_DONE,
             );
-            // Work returned from review: its priority, to reassess (#659).
+            // Work returned from review: its priority, Jev's pick or to
+            // reassess (#659, #691).
             let returned = returned_start_line(s, id, Via::Mcp)?;
             Ok(Self::with_hint(
                 format!("#{id} -> in_progress, claimed by {holder}\n{returned}\n{text}\n{related}")

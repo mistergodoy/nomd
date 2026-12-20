@@ -404,6 +404,14 @@ nomd context --prompt "fix the upload retry" # shows what the judge kept and dro
   0.64 in two runs (ten from 0.87); 12 written to agree with it, or to
   settle what it does not speak to, never passed 0.47; the 104 live
   decisions of this project, at most 0.50.
+- **The priority of work returned from review**: when a reviewer returns
+  a task, bug or debt without giving the priority of what is left, Jev
+  picks it, at the return, from the item, what the submission says was
+  done and what the review found missing (one of P0 to P4, whatever its
+  probability, which the reply and the history show). A priority the
+  reviewer gives, or you on the web page, is the decision instead. If Jev
+  fails or takes over 10 seconds, or the item changes while it reads, the
+  return is written all the same and the priority stays, saying why.
 
 ## Quick start (Claude Code)
 
@@ -783,16 +791,20 @@ Two statuses keep work from ending, or stalling, out of sight:
   leaves it out of `todo` and of `start` without an id there, and the
   reply names that focus). You approve or return from the CLI.
 
-  A return also takes the priority of what is left (`priority` in
-  `set_status`, `--priority` in `nomd status`): the urgent part is often
-  what was fixed, and what the review found missing may be worth less, so
-  work returned for ever narrower cases stops jumping the to-do list. The
-  reviewer is asked for it when the review starts; the current one keeps
-  it, and the change goes into the history with the return. `start` on
-  returned work says the priority the return left, the one before it when
-  the review changed it, and the one now when it changed since, to
-  reassess it again. When what is left is a piece apart, approve the item
-  and record the rest as a debt with its own priority.
+  A return also sets the priority of what is left: the urgent part is
+  often what was fixed, and what the review found missing may be worth
+  less, so work returned for ever narrower cases stops jumping the to-do
+  list. Jev, the judge, picks it from what the review found missing
+  (with `TYPESAFE_API_KEY`, as the other judges), unless the reviewer
+  gives one (`priority` in `set_status`, `--priority` in `nomd status`);
+  on the web page you pick it in the return form. Without a judge, or
+  when Jev fails, the current one stays and the reply says why. The
+  change goes into the history with the return, and who decided it.
+  `start` on returned work says the priority the return left (Jev's pick
+  as such), the one before it when the review changed it, and the one now
+  when it changed since; when no one decided it, to reassess it. When
+  what is left is a piece apart, approve the item and record the rest as
+  a debt with its own priority.
 
   ```sh
   nomd status 12 open --reason "no test for empty input" --priority 3

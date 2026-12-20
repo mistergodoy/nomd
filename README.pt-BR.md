@@ -686,17 +686,21 @@ Dois status evitam que trabalho termine, ou pare, fora de vista:
   deixa fora do `todo` e do `start` sem id ali, e a resposta diz esse
   foco). Você aprova ou devolve pela CLI.
 
-  A devolução também leva a prioridade do que sobrou (`priority` no
-  `set_status`, `--priority` no `nomd status`): a parte urgente costuma ser
-  a que foi corrigida, e o que a revisão achou faltando pode valer menos,
-  então o trabalho devolvido por casos cada vez mais estreitos para de
-  furar a fila A Fazer. O revisor é lembrado disso quando a revisão começa;
-  a prioridade atual a mantém, e a mudança fica no histórico com a
-  devolução. O `start` de um trabalho devolvido diz a prioridade que a
-  devolução deixou, a de antes quando a revisão a mudou, e a de agora
-  quando ela mudou depois, para ser reavaliada de novo. Quando o que
-  sobrou é um pedaço independente, aprove o item e registre o resto como
-  um débito com prioridade própria.
+  A devolução também define a prioridade do que sobrou: a parte urgente
+  costuma ser a que foi corrigida, e o que a revisão achou faltando pode
+  valer menos, então o trabalho devolvido por casos cada vez mais
+  estreitos para de furar a fila A Fazer. O Jev, o juiz, a escolhe a
+  partir do que a revisão achou faltando (com `TYPESAFE_API_KEY`, como os
+  outros juízes), a não ser que o revisor dê uma (`priority` no
+  `set_status`, `--priority` no `nomd status`); na página web você a
+  escolhe no formulário da devolução. Sem juiz, ou quando o Jev falha, a
+  atual fica e a resposta diz por quê. A mudança fica no histórico com a
+  devolução, e quem decidiu. O `start` de um trabalho devolvido diz a
+  prioridade que a devolução deixou (a escolha do Jev, como tal), a de
+  antes quando a revisão a mudou, e a de agora quando ela mudou depois;
+  quando ninguém decidiu, para ser reavaliada. Quando o que sobrou é um
+  pedaço independente, aprove o item e registre o resto como um débito
+  com prioridade própria.
 
   ```sh
   nomd status 12 open --reason "falta teste de entrada vazia" --priority 3

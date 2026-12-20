@@ -455,6 +455,61 @@ pub struct ItemDetail {
     pub refs: Vec<(RefKind, String)>,
     pub tags: Vec<String>,
     pub events: Vec<Event>,
+    /// What each return from review recorded of the priority (#659,
+    /// #691), by the id of its status event in `events`: the history says
+    /// it with that event. Returns recorded before schema 31 have none.
+    pub returns: Vec<(i64, ReturnedPriority)>,
+}
+
+/// The priority of work around its return from review (#659):
+/// [`crate::Store::return_review`] and [`crate::Store::returned_priority`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReturnedPriority {
+    /// The one the item had when the work came back, before the return.
+    pub before: u8,
+    /// The one the return left it with, that of what is left: `before`
+    /// when the review kept it.
+    pub given: u8,
+    /// Who decided it (#691); `None` for a return recorded before schema
+    /// 36, which did not say.
+    pub by: Option<PriorityBy>,
+}
+
+/// Who decided the priority a return from review left to what is left
+/// (#691): since the owner's change of 20/12/2026, Jev, the judge, unless
+/// whoever returns the work gives one.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PriorityBy {
+    /// Given with the return: by the reviewer (`priority` in `set_status`,
+    /// `--priority` in `nomd status`) or by the owner (`nomd web`).
+    Given,
+    /// Jev's pick, with the probability Jev gave it.
+    Jev(f64),
+    /// No one: the priority stayed, and why when the return knew it (no
+    /// judge, Jev's failure, the item changed while Jev read it).
+    Kept(Option<String>),
+}
+
+impl ReturnedPriority {
+    /// What the return did to the priority, as the history says it with
+    /// its status event: `priority of what is left: P1 -> P3, Jev's pick
+    /// (0.72)`, `priority of what is left: P2 kept, given with the
+    /// return`, `priority of what is left: P2 kept: no judge picked it
+    /// (...)`.
+    pub fn said(&self) -> String {
+        let change = if self.before == self.given {
+            format!("P{} kept", self.given)
+        } else {
+            format!("P{} -> P{}", self.before, self.given)
+        };
+        let by = match &self.by {
+            None | Some(PriorityBy::Kept(None)) => String::new(),
+            Some(PriorityBy::Given) => ", given with the return".to_owned(),
+            Some(PriorityBy::Jev(p)) => format!(", Jev's pick ({p:.2})"),
+            Some(PriorityBy::Kept(Some(why))) => format!(": {why}"),
+        };
+        format!("priority of what is left: {change}{by}")
+    }
 }
 
 /// A task, debt or bug that would be in the to-do list but waits on other

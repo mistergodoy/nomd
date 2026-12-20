@@ -2338,11 +2338,22 @@ fn work_leaving_review_from_the_cli_says_where_it_went() {
             ],
         )
     };
+    // No judge in the tests: the priority stays, and the answer says why
+    // (#691).
+    let kept = |id: &str| {
+        format!(
+            "\npriority P2 kept for what is left: no judge picked it (turned off by \
+             NOMD_KIND_JUDGE=off); if what is left calls for another, nomd update {id} --priority N"
+        )
+    };
     assert_eq!(
         back("1").trim_end(),
-        "#1 returned from review -> open: it waits on #4; open work under it: #4, #5, so it \
-         stays out of the to-do list while any task, bug or debt, neither done nor discarded, \
-         blocks it or is under it"
+        format!(
+            "#1 returned from review -> open: it waits on #4; open work under it: #4, #5, so it \
+             stays out of the to-do list while any task, bug or debt, neither done nor \
+             discarded, blocks it or is under it{}",
+            kept("1")
+        )
     );
     let todo = ok(d, &db, &["todo"]);
     assert!(
@@ -2382,8 +2393,11 @@ fn work_leaving_review_from_the_cli_says_where_it_went() {
     // Submitted at a terminal, no conversation to go back to.
     assert_eq!(
         back("3").trim_end(),
-        "#3 returned from review -> open: in the to-do list (submitted outside a \
-         conversation)"
+        format!(
+            "#3 returned from review -> open: in the to-do list (submitted outside a \
+             conversation){}",
+            kept("3")
+        )
     );
 }
 
@@ -2466,7 +2480,12 @@ fn a_return_from_review_takes_the_priority_from_the_cli() {
     let lines: Vec<&str> = history.lines().collect();
     let status = lines
         .iter()
-        .position(|l| l.ends_with("status: review -> open"))
+        .position(|l| {
+            l.ends_with(
+                "status: review -> open  (priority of what is left: P1 -> P3, given with the \
+                 return)",
+            )
+        })
         .unwrap_or_else(|| panic!("{history}"));
     assert!(lines[status + 1].ends_with("priority: 1 -> 3"), "{history}");
     assert!(
@@ -2542,4 +2561,143 @@ fn a_return_from_review_takes_the_priority_from_the_cli() {
         ),
         "{r}"
     );
+}
+
+/// #691 from the command line: work returned from review with no
+/// --priority gets Jev's pick for what is left, said in the answer, in the
+/// history with the return and at start, with no reminder to reassess it.
+/// When Jev fails the return is written all the same, the priority kept
+/// and why. A return the write would refuse (a secret in the reason) is
+/// refused before anything goes to Jev.
+#[test]
+fn jev_picks_the_priority_of_work_returned_from_the_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let (d, db) = (dir.path(), dir.path().join("state.db"));
+    ok(d, &db, &["init"]);
+    ok(d, &db, &["add", "Write the lexer", "-p", "1"]); // #1
+    ok(d, &db, &["add", "Write the parser", "-p", "1"]); // #2
+    ok(d, &db, &["review", "on", "task"]);
+    for id in ["1", "2"] {
+        ok(d, &db, &["start", id]);
+        let submit = [
+            "status",
+            id,
+            "review",
+            "--summary",
+            "written",
+            "--no-notes",
+            "x",
+        ];
+        ok(d, &db, &submit);
+    }
+    let with_jev = |url: &str, args: &[&str]| {
+        process::command(env!("CARGO_BIN_EXE_nomd"))
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env("NOMD_RELEVANCE", "off")
+            .env("NOMD_KIND_JUDGE", "jev")
+            .env("NOMD_KIND_JUDGE_URL", url)
+            .env("TYPESAFE_API_KEY", "test-key")
+            .env("NOMD_DB", &db)
+            .current_dir(d)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let said = |out: Output| {
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let url = serve_once(
+        r#"{"answers": {"priority": {"type": "choice", "choice": "P3",
+            "probabilities": {"P0": 0.01, "P1": 0.05, "P2": 0.2, "P3": 0.72, "P4": 0.02}}}}"#
+            .into(),
+    );
+    let r = said(with_jev(
+        &url,
+        &["status", "1", "open", "--reason", "no test for empty input"],
+    ));
+    assert_eq!(
+        r.trim_end(),
+        "#1 returned from review -> open: in the to-do list\npriority P1 -> P3, that of what is \
+         left: Jev's pick (0.72)"
+    );
+    let history = ok(d, &db, &["show", "1", "--history"]);
+    assert!(
+        history.contains(
+            "status: review -> open  (priority of what is left: P1 -> P3, Jev's pick (0.72))\n"
+        ),
+        "{history}"
+    );
+    let r = ok(d, &db, &["start", "1"]);
+    assert!(
+        r.contains(
+            "\nreturned from review at P3, Jev's pick for what is left (0.72), P1 before the \
+             review\n\n#1 Write the lexer\n"
+        ) && !r.contains("reassess"),
+        "{r}"
+    );
+
+    // A port nothing listens on: Jev fails, the return is written.
+    let gone = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}/v1/systemone", l.local_addr().unwrap())
+    };
+    let r = said(with_jev(
+        &gone,
+        &["status", "2", "open", "--reason", "no errors"],
+    ));
+    assert!(
+        r.starts_with(
+            "#2 returned from review -> open: in the to-do list\npriority P1 kept for what is \
+             left: Jev did not pick it (calling Jev: "
+        ) && r
+            .trim_end()
+            .ends_with("); if what is left calls for another, nomd update 2 --priority N"),
+        "{r}"
+    );
+    assert!(ok(d, &db, &["show", "2"]).contains("status: open   priority: P1"));
+
+    // Refused before the judge: a listener that never accepts sees no
+    // connection.
+    ok(d, &db, &["start", "2"]);
+    ok(
+        d,
+        &db,
+        &[
+            "status",
+            "2",
+            "review",
+            "--summary",
+            "errors",
+            "--no-notes",
+            "x",
+        ],
+    );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1/systemone", listener.local_addr().unwrap());
+    let out = with_jev(
+        &url,
+        &[
+            "status",
+            "2",
+            "open",
+            "--reason",
+            "use ghp_0123456789abcdefghijABCDEFGHIJ012345",
+        ],
+    );
+    assert!(!out.status.success());
+    let e = String::from_utf8_lossy(&out.stderr);
+    assert!(e.contains("secret") || e.contains("token"), "{e}");
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().map(drop).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "the judge was asked"
+    );
+    assert!(ok(d, &db, &["show", "2"]).contains("status: review   priority: P1"));
 }

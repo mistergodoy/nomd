@@ -13,7 +13,8 @@ use rusqlite::{Connection, OptionalExtension, Row, ToSql, TransactionBehavior, p
 
 use crate::model::{
     Choice, Event, Item, ItemDetail, ItemFilter, ItemPatch, Kind, LinkInfo, LinkKind, NewItem,
-    OwnerAnswer, RefKind, Rule, RuleTrigger, SearchHit, Session, Status, Waiting,
+    OwnerAnswer, PriorityBy, RefKind, ReturnedPriority, Rule, RuleTrigger, SearchHit, Session,
+    Status, Waiting,
 };
 use crate::search::{any_of, fts_query, search_body, search_text, terms};
 use crate::{Error, Result, db, secrets};
@@ -1599,46 +1600,81 @@ impl Store {
 
     /// Returns work from review (#553) to `status`, in_progress or open,
     /// with what the review found missing in `reason`, as
-    /// [`Store::set_status`] does, and with `priority`, that of what is
-    /// left (#659): the urgent part is often what was fixed, and what the
-    /// review found missing may be worth less (or more). Given, it is
-    /// written in the same write as the return, its change recorded in the
-    /// history right after the status; the current one keeps it, and none
-    /// leaves it as it was. Either way the return records both, the one it
-    /// found and the one it left, for [`Store::returned_priority`]
-    /// (`review_returns`). Returns the priority the item had and the one
-    /// the return left it with, as this write found and wrote them, not
-    /// read again after it: another write may have changed it since.
-    /// Refused for an item not in review: the priority otherwise changes
-    /// with [`Store::update_item`].
+    /// [`Store::set_status`] does, and with `priority`, what it leaves to
+    /// the priority of what is left (#659): the urgent part is often what
+    /// was fixed, and what the review found missing may be worth less (or
+    /// more). Since the owner's change of 20/12/2026 (#691) Jev, the
+    /// judge, picks it ([`ReturnPriority::Judged`]), unless whoever returns
+    /// the work gives one ([`ReturnPriority::Given`]); with neither
+    /// ([`ReturnPriority::Kept`]: no judge, its failure), the item keeps
+    /// the one it has. Jev's pick of an item another write changed while
+    /// it read ([`JudgedPriority::read_as`]) is not taken: the priority
+    /// stays, and the return says why ([`CHANGED_WHILE_READ`]).
+    ///
+    /// A new priority is written in the same write as the return, its
+    /// change recorded in the history right after the status. Either way
+    /// the return records the one it found, the one it left and who
+    /// decided it, for [`Store::returned_priority`] and the history
+    /// (`review_returns`). Returns them as this write found and wrote
+    /// them, not read again after it: another write may have changed the
+    /// priority since. Refused for an item not in review: the priority
+    /// otherwise changes with [`Store::update_item`].
     pub fn return_review(
         &mut self,
         id: i64,
         status: Status,
         reason: Option<&str>,
-        priority: Option<u8>,
+        priority: ReturnPriority,
     ) -> Result<ReturnedPriority> {
         if !matches!(status, Status::InProgress | Status::Open) {
             return Err(Error::invalid(format!(
                 "work returns from review to in_progress or open, not {status}"
             )));
         }
-        if let Some(p) = priority {
-            check_priority(p)?;
+        match &priority {
+            ReturnPriority::Given(p) => check_priority(*p)?,
+            ReturnPriority::Judged(j) => check_priority(j.priority)?,
+            ReturnPriority::Kept(_) => {}
         }
-        let (_, before) = self.change_status(
+        let (_, returned) = self.change_status(
             id,
             status,
             StatusChange {
                 reason,
-                priority,
+                priority: Some(priority),
                 ..StatusChange::default()
             },
         )?;
-        Ok(ReturnedPriority {
-            before,
-            given: priority.unwrap_or(before),
-        })
+        Ok(returned)
+    }
+
+    /// The item `id` when changing it to `status` with `reason` returns
+    /// work from review (#691): what the judge reads for the priority of
+    /// what is left, before [`Store::return_review`] writes, outside the
+    /// write lock. `None` when it is not a return (the item is not in
+    /// review, or `status` is neither in_progress nor open): the change is
+    /// any other. Refused, as the return would be, without what the review
+    /// found missing, with a reason of more than one line or with a secret
+    /// in it, and for an item another session holds: nothing goes to the
+    /// judge for a return that would not be written.
+    pub fn return_check(
+        &self,
+        id: i64,
+        status: Status,
+        reason: Option<&str>,
+    ) -> Result<Option<Item>> {
+        let cur = get_item(&self.conn, id)?;
+        if cur.status != Status::Review || !matches!(status, Status::InProgress | Status::Open) {
+            return Ok(None);
+        }
+        let reason = clean_opt(reason);
+        secrets::refuse_opt("the reason", reason)?;
+        match reason {
+            Some(r) => check_reason(r)?,
+            None => return Err(return_without_reason(id)),
+        }
+        held_elsewhere(&self.actor, &cur)?;
+        Ok(Some(cur))
     }
 
     /// The priority of item `id` around its last return from review
@@ -1663,31 +1699,33 @@ impl Store {
     /// nothing changed it since. No released nomd gave a priority with a
     /// return: the one some builds gave (16418dc to 28f5eb9, in the
     /// databases they were tested on) is that first change, and reads as
-    /// a change made after the return.
+    /// a change made after the return. Who decided it (#691) comes from
+    /// schema 36 on; before, `by` is `None`.
     pub fn returned_priority(&self, id: i64) -> Result<Option<ReturnedPriority>> {
-        type Row = (Option<u8>, Option<u8>, Option<String>);
-        let row: Option<Row> = self
+        let row = self
             .conn
             .query_row(
-                "SELECT x.priority_before, x.priority_given,
-                        (SELECT e.old_value FROM events e
-                          WHERE e.target_type = 'item' AND e.target_id = r.target_id
-                            AND e.field = 'priority' AND e.id > r.id
-                          ORDER BY e.id LIMIT 1)
-                   FROM events r LEFT JOIN review_returns x ON x.event = r.id
-                  WHERE r.target_type = 'item' AND r.target_id = ?1 AND r.field = 'status'
-                    AND r.old_value = 'review' AND r.new_value IN ('open', 'in_progress')
-                    AND r.reverted_at IS NULL AND coalesce(r.branch, '') NOT GLOB ?2
-                  ORDER BY r.id DESC LIMIT 1",
+                &format!(
+                    "SELECT {RETURN_COLUMNS},
+                            (SELECT e.old_value FROM events e
+                              WHERE e.target_type = 'item' AND e.target_id = r.target_id
+                                AND e.field = 'priority' AND e.id > r.id
+                              ORDER BY e.id LIMIT 1)
+                       FROM events r LEFT JOIN review_returns x ON x.event = r.id
+                      WHERE r.target_type = 'item' AND r.target_id = ?1 AND r.field = 'status'
+                        AND r.old_value = 'review' AND r.new_value IN ('open', 'in_progress')
+                        AND r.reverted_at IS NULL AND coalesce(r.branch, '') NOT GLOB ?2
+                      ORDER BY r.id DESC LIMIT 1"
+                ),
                 params![id.to_string(), format!("{}*", crate::branch::DISCARD)],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((returned_from_row(r)?, r.get::<_, Option<String>>(5)?)),
             )
             .optional()?;
-        let Some((found, given, was)) = row else {
+        let Some((recorded, was)) = row else {
             return Ok(None);
         };
-        if let (Some(before), Some(given)) = (found, given) {
-            return Ok(Some(ReturnedPriority { before, given }));
+        if recorded.is_some() {
+            return Ok(recorded);
         }
         let before = match was.and_then(|p| p.parse::<u8>().ok()) {
             Some(p) => p,
@@ -1696,7 +1734,31 @@ impl Store {
         Ok(Some(ReturnedPriority {
             before,
             given: before,
+            by: None,
         }))
+    }
+
+    /// What each return of item `id` from review recorded of the priority
+    /// (`review_returns`, #659, #691), by the id of its status event,
+    /// oldest first: the history says it with that event. Undone returns
+    /// too, as the history shows their events.
+    fn return_records(&self, id: i64) -> Result<Vec<(i64, ReturnedPriority)>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {RETURN_COLUMNS}, r.id
+               FROM events r JOIN review_returns x ON x.event = r.id
+              WHERE r.target_type = 'item' AND r.target_id = ?1 AND r.field = 'status'
+              ORDER BY r.id"
+        ))?;
+        let rows = stmt.query_map([id.to_string()], |r| {
+            Ok((r.get::<_, i64>(5)?, returned_from_row(r)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let (event, Some(returned)) = row? {
+                out.push((event, returned));
+            }
+        }
+        Ok(out)
     }
 
     /// Changes the status with what goes with it, in one write: see
@@ -1712,14 +1774,14 @@ impl Store {
         self.change_status(id, status, ch).map(|(s, _)| s)
     }
 
-    /// [`Store::apply_status`], with the priority the item had before
-    /// the write too, as the write found it.
+    /// [`Store::apply_status`], with what it did to the priority too, as
+    /// the write found and left it (who decided it only for a return).
     fn change_status(
         &mut self,
         id: i64,
         status: Status,
         ch: StatusChange<'_>,
-    ) -> Result<(Status, u8)> {
+    ) -> Result<(Status, ReturnedPriority)> {
         self.write(|w| w.change_status(id, status, ch))
     }
 
@@ -2885,6 +2947,7 @@ impl Store {
             refs,
             tags,
             events: self.item_events(id)?,
+            returns: self.return_records(id)?,
         })
     }
 
@@ -4250,6 +4313,31 @@ pub(crate) fn clean_opt(text: Option<&str>) -> Option<&str> {
     text.map(str::trim).filter(|t| !t.is_empty())
 }
 
+/// Refused when another session is working on `cur` (#224): its status is
+/// not changed from here. A subagent goes with its session; a person (no
+/// session) may. The owner's answer is the owner's, and does not ask.
+fn held_elsewhere(actor: &Actor, cur: &Item) -> Result<()> {
+    if let (Some(sid), Some(holder)) = (actor.session_id, cur.claimed_by.as_deref())
+        && holder.split('/').next() != Some(session_holder(sid).as_str())
+    {
+        let id = cur.id;
+        return Err(Error::invalid(format!(
+            "item {id} is claimed by {holder}: another session is working on it. \
+             Leave its status to that session, or, if it is gone, release the \
+             claim first (nomd release {id})"
+        )));
+    }
+    Ok(())
+}
+
+/// The message refusing a return from review without what is missing.
+fn return_without_reason(id: i64) -> Error {
+    Error::invalid(format!(
+        "#{id} is in review: to return it, say in reason what the review found missing; to \
+         approve it, set it done with a summary of what was checked"
+    ))
+}
+
 impl Writer<'_> {
     /// [`Store::link`] in the write's transaction.
     pub(crate) fn link(&self, src: i64, kind: LinkKind, dst: i64) -> Result<()> {
@@ -4325,7 +4413,7 @@ impl Writer<'_> {
         id: i64,
         status: Status,
         ch: StatusChange<'_>,
-    ) -> Result<(Status, u8)> {
+    ) -> Result<(Status, ReturnedPriority)> {
         let w = self;
         let reason = clean_opt(ch.reason);
         secrets::refuse_opt("the reason", reason)?;
@@ -4336,14 +4424,31 @@ impl Writer<'_> {
             cur.status == Status::Review && matches!(status, Status::InProgress | Status::Open);
         // The priority of what is left goes with a return (#659), read
         // here, under the write lock: the item may have left review.
-        if ch.priority.is_some() && !returning {
-            return Err(Error::invalid(format!(
-                "#{id} is {}, not in review: a priority goes with a status change only \
-                 returning work from review (in_progress or open, with what is missing in \
-                 reason); to change it otherwise, update_item with priority (nomd update \
-                 {id} --priority N)",
-                cur.status
-            )));
+        match &ch.priority {
+            Some(ReturnPriority::Given(_)) if !returning => {
+                return Err(Error::invalid(format!(
+                    "#{id} is {}, not in review: a priority goes with a status change only \
+                     returning work from review (in_progress or open, with what is missing in \
+                     reason); to change it otherwise, update_item with priority (nomd update \
+                     {id} --priority N)",
+                    cur.status
+                )));
+            }
+            // Checked in review, it left review meanwhile (#691): while
+            // Jev read it, or before the write.
+            Some(p) if !returning => {
+                let when = match p {
+                    ReturnPriority::Judged(_) => {
+                        "while the judge read it for the priority of what is left"
+                    }
+                    _ => "before the return was written",
+                };
+                return Err(Error::invalid(format!(
+                    "#{id} is {} now, not in review: it left review {when}; nothing changed",
+                    cur.status
+                )));
+            }
+            _ => {}
         }
         let wait = match (status.has_reason(), reason) {
             (true, Some(r)) => Some(r),
@@ -4373,10 +4478,7 @@ impl Writer<'_> {
             check_reason(r)?;
         }
         if returning && reason.is_none() {
-            return Err(Error::invalid(format!(
-                "#{id} is in review: to return it, say in reason what the review found \
-                 missing; to approve it, set it done with a summary of what was checked"
-            )));
+            return Err(return_without_reason(id));
         }
         let choices = if status == Status::AwaitingOwner {
             ch.choices.clone()
@@ -4439,18 +4541,8 @@ impl Writer<'_> {
         if status == Status::InProgress && cur.status != Status::InProgress {
             waiting_error(w.conn, id)?;
         }
-        // Another session is working on it (#224): its status is not
-        // changed from here. A subagent goes with its session; a person
-        // (no session) may. The owner's answer is the owner's.
-        if !ch.over_claim
-            && let (Some(sid), Some(holder)) = (w.actor.session_id, cur.claimed_by.as_deref())
-            && holder.split('/').next() != Some(session_holder(sid).as_str())
-        {
-            return Err(Error::invalid(format!(
-                "item {id} is claimed by {holder}: another session is working on it. \
-                 Leave its status to that session, or, if it is gone, release the \
-                 claim first (nomd release {id})"
-            )));
+        if !ch.over_claim {
+            held_elsewhere(w.actor, &cur)?;
         }
         let closed_at = match (cur.status.is_closed(), status.is_closed()) {
             (true, true) => "closed_at",
@@ -4497,7 +4589,21 @@ impl Writer<'_> {
             cur.review_note.as_deref()
         };
         let body = ch.body.as_deref().or(cur.body.as_deref());
-        let priority = ch.priority.unwrap_or(cur.priority);
+        // The priority of what is left, and who decided it (#691): given
+        // with the return, Jev's pick of the item as it is now, or kept.
+        let (priority, by) = match ch.priority {
+            Some(ReturnPriority::Given(p)) => (p, PriorityBy::Given),
+            Some(ReturnPriority::Judged(j)) if j.read_as(&cur) => {
+                (j.priority, PriorityBy::Jev(j.probability))
+            }
+            Some(ReturnPriority::Judged(_)) => (
+                cur.priority,
+                PriorityBy::Kept(Some(CHANGED_WHILE_READ.to_owned())),
+            ),
+            Some(ReturnPriority::Kept(why)) => (cur.priority, PriorityBy::Kept(why)),
+            None => (cur.priority, PriorityBy::Kept(None)),
+        };
+        check_priority(priority)?;
         // The mark of the owner's wait (#664) goes with the wait the
         // answer leaves, and off with any other change.
         let owner_wait = ch.owner_wait && status == Status::Blocked;
@@ -4577,11 +4683,26 @@ impl Writer<'_> {
         // history cannot tell its own change of the priority from one the
         // same actor makes right after it, and `returned_priority` reads
         // it here.
+        // Who decided it too (#691), with Jev's probability or why no one
+        // did.
         if returning {
+            let (decided_by, probability, why) = match &by {
+                PriorityBy::Given => ("given", None, None),
+                PriorityBy::Jev(p) => ("jev", Some(*p), None),
+                PriorityBy::Kept(why) => ("kept", None, why.as_deref()),
+            };
             w.conn.execute(
-                "INSERT INTO review_returns(event, priority_before, priority_given)
-                 VALUES (?1, ?2, ?3)",
-                params![w.conn.last_insert_rowid(), cur.priority, priority],
+                "INSERT INTO review_returns(event, priority_before, priority_given, decided_by,
+                                            probability, why)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    w.conn.last_insert_rowid(),
+                    cur.priority,
+                    priority,
+                    decided_by,
+                    probability,
+                    why
+                ],
             )?;
         }
         // The priority a return gives right after its status, in the
@@ -4609,7 +4730,14 @@ impl Writer<'_> {
         field("resolution", cur.resolution.as_deref(), resolution)?;
         field("review_note", cur.review_note.as_deref(), review_note)?;
         field("body", cur.body.as_deref(), body)?;
-        Ok((status, cur.priority))
+        Ok((
+            status,
+            ReturnedPriority {
+                before: cur.priority,
+                given: priority,
+                by: returning.then_some(by),
+            },
+        ))
     }
 }
 
@@ -4627,9 +4755,10 @@ pub(crate) struct StatusChange<'a> {
     pub(crate) choices: Option<String>,
     /// The new body; the item's stays without one.
     pub(crate) body: Option<String>,
-    /// The new priority, only returning work from review (#659); the
-    /// item's stays without one.
-    pub(crate) priority: Option<u8>,
+    /// What a return from review leaves to the priority (#659, #691):
+    /// only returning work; without it, a return keeps the item's, no one
+    /// having decided ([`ReturnPriority::Kept`] with no reason).
+    pub(crate) priority: Option<ReturnPriority>,
     pub(crate) claim: ClaimTo,
     /// The owner's answer: the claim of another session does not stop it.
     pub(crate) over_claim: bool,
@@ -4664,16 +4793,78 @@ pub struct Answered {
     pub waiting: Vec<i64>,
 }
 
-/// The priority of work around its return from review (#659):
-/// [`Store::return_review`] and [`Store::returned_priority`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ReturnedPriority {
-    /// The one the item had when the work came back, before the return.
-    pub before: u8,
-    /// The one the return left it with, that of what is left: `before`
-    /// when the review kept it.
-    pub given: u8,
+/// The priority a return from review leaves to what is left
+/// ([`Store::return_review`], #691).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ReturnPriority {
+    /// Given with the return by whoever returns it: the reviewer
+    /// (`priority`, `--priority`) or the owner (`nomd web`).
+    Given(u8),
+    /// Jev's pick, of the item as it read it (boxed: it holds the item).
+    Judged(Box<JudgedPriority>),
+    /// None: the item keeps the one it has, and why no one decided when
+    /// that is known (no judge, Jev's failure).
+    Kept(Option<String>),
 }
+
+/// Jev's pick of the priority of what is left (#691), and what it read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JudgedPriority {
+    pub priority: u8,
+    /// The probability Jev gave it.
+    pub probability: f64,
+    /// The item as the judge read it, before the return: a write that
+    /// changed its kind, title, body, resolution or priority while it read
+    /// makes the pick one of another item, and the return keeps the
+    /// priority ([`JudgedPriority::read_as`]).
+    pub read: Item,
+}
+
+impl JudgedPriority {
+    /// Whether the judge read `item` as it is now: its kind, title, body,
+    /// what was submitted (the resolution) and priority. A priority another
+    /// write gave it meanwhile is someone's decision the pick would undo.
+    pub fn read_as(&self, item: &Item) -> bool {
+        let r = &self.read;
+        (r.kind, &r.title, &r.body, &r.resolution, r.priority)
+            == (
+                item.kind,
+                &item.title,
+                &item.body,
+                &item.resolution,
+                item.priority,
+            )
+    }
+}
+
+/// The columns of `review_returns x` that [`returned_from_row`] reads,
+/// first in its query.
+const RETURN_COLUMNS: &str =
+    "x.priority_before, x.priority_given, x.decided_by, x.probability, x.why";
+
+/// A return's record ([`RETURN_COLUMNS`]); `None` without one (a `LEFT
+/// JOIN` that found no row). Who decided it is `None` in a row recorded
+/// before schema 36.
+fn returned_from_row(r: &Row<'_>) -> rusqlite::Result<Option<ReturnedPriority>> {
+    let (Some(before), Some(given)) = (r.get::<_, Option<u8>>(0)?, r.get::<_, Option<u8>>(1)?)
+    else {
+        return Ok(None);
+    };
+    let by = match r.get::<_, Option<String>>(2)?.as_deref() {
+        Some("given") => Some(PriorityBy::Given),
+        Some("jev") => Some(PriorityBy::Jev(
+            r.get::<_, Option<f64>>(3)?.unwrap_or_default(),
+        )),
+        Some("kept") => Some(PriorityBy::Kept(r.get(4)?)),
+        _ => None,
+    };
+    Ok(Some(ReturnedPriority { before, given, by }))
+}
+
+/// Why a return keeps the priority Jev picked: the item it read changed
+/// before the write ([`JudgedPriority::read_as`]).
+pub const CHANGED_WHILE_READ: &str =
+    "Jev's pick was of the item as it was before another write changed it";
 
 /// `a) label: text`, as an alternative is shown and recorded; one that
 /// defers the item says so ([`WAIT_MARK`], #595).

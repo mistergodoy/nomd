@@ -401,7 +401,15 @@ pub fn detail_with(d: &ItemDetail, history: History) -> String {
             (Some(f), _) => {
                 let old = value(e.old_value.as_deref());
                 let new = value(e.new_value.as_deref());
-                format!("{f}: {old} -> {new}")
+                // A return from review says what it did to the priority,
+                // and who decided it (#691), with its status.
+                let returned = d
+                    .returns
+                    .iter()
+                    .find(|(event, _)| *event == e.id)
+                    .map(|(_, r)| format!("  ({})", r.said()))
+                    .unwrap_or_default();
+                format!("{f}: {old} -> {new}{returned}")
             }
             (None, "item") => e.action.clone(),
             // The target, masked (#498): a reference's holds its value as

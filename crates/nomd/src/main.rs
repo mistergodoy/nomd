@@ -13,6 +13,7 @@ mod kind_judge;
 mod mcp;
 mod output;
 mod owners;
+mod priority_judge;
 mod relevance;
 mod round;
 mod session_dbs;
@@ -314,12 +315,14 @@ enum Command {
         #[arg(long)]
         reason: Option<String>,
         /// Returning work from review (`in_progress` or `open`, with
-        /// --reason), 0 (highest) to 4: the priority of what is left. The
-        /// urgent part is often fixed and what is missing worth less (or
-        /// more): reassess it; the current one keeps it. Recorded in the
-        /// history with the reason. Or, what is left being a piece apart:
-        /// approve the item (`done`) and record the rest as a debt with its
-        /// own priority (`nomd add --kind debt`, linked).
+        /// --reason), 0 (highest) to 4: the priority of what is left,
+        /// yours. Without it Jev picks it from what is missing in --reason,
+        /// and with no judge the current one stays. The urgent part is
+        /// often fixed and what is missing worth less (or more). Recorded
+        /// in the history with the return, and who decided it. Or, what is
+        /// left being a piece apart: approve the item (`done`) and record
+        /// the rest as a debt with its own priority (`nomd add --kind
+        /// debt`, linked).
         #[arg(short, long, value_parser = clap::value_parser!(u8).range(0..=4))]
         priority: Option<u8>,
         /// With `done` or `review`: what was done, fixed or implemented
@@ -1273,7 +1276,8 @@ fn start(
             Some(id) => store.start_item(Some(id), &holder)?,
             None => store.start_next(&holder, tags, all_tags, all_topics)?,
         };
-        // Work returned from review: its priority, to reassess (#659).
+        // Work returned from review: its priority, Jev's pick or to
+        // reassess (#659, #691).
         let returned = mcp::returned_start_line(store, id, Via::Cli)?;
         outln!("#{id} -> in_progress, claimed by {holder}\n{returned}");
         id
@@ -2287,12 +2291,23 @@ fn dispatch(
             } else if status == Status::AwaitingOwner {
                 let choices = with_waits(choices.iter().map(|c| choice_from_line(c)), &waits)?;
                 store.ask_owner(id, reason.as_deref().unwrap_or(""), &choices)?;
-            } else if priority.is_some() {
+            } else if let Some(how) = match priority {
                 // Only out of review (#659): the store refuses it for an
                 // item that is not there.
-                let given = store.return_review(id, status, reason.as_deref(), priority)?;
+                Some(given) => Some(nomd_core::ReturnPriority::Given(given)),
+                // Work returned from review with no priority given: Jev
+                // picks that of what is left (#691), the return checked
+                // first (nothing goes to the judge for one the write would
+                // refuse).
+                None => store
+                    .return_check(id, status, reason.as_deref())?
+                    .map(|item| {
+                        priority_judge::decide_from_env(item, reason.as_deref().unwrap_or_default())
+                    }),
+            } {
+                let r = store.return_review(id, status, reason.as_deref(), how)?;
                 done = mcp::returned_line(store, id, status)?;
-                done.push_str(&mcp::priority_given_line(given));
+                done.push_str(&mcp::priority_line(&r, id, Via::Cli));
             } else {
                 store.set_status(id, status, reason.as_deref())?;
                 if before.status == Status::Review {
