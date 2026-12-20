@@ -856,13 +856,26 @@ pub fn before_text(i: &nomd_core::Item) -> String {
 /// the fields as they were), and says what it did, as `via` names the
 /// calls: `update_item` and `nomd update` (#378) answer alike. `updated
 /// #N`, with the next due date when reviewed, or `#N: nothing changed`;
-/// then the note on what a new title or body cites with no link (#239).
-pub fn update(s: &mut Store, id: i64, patch: ItemPatch, via: Via) -> nomd_core::Result<String> {
+/// then, for an item the patch makes a decision, the note on its question
+/// to the owner, if it went to them, and the note on what a new title or
+/// body cites with no link (#239). An item made a decision is checked
+/// against the project objective as a new one is (#668, review of
+/// aff91a9): `check` is what [`crate::similar::retype_check`] made of it,
+/// `own` the agent's reading ([`crate::similar::retype`]).
+pub fn update(
+    s: &mut Store,
+    id: i64,
+    patch: ItemPatch,
+    check: Option<&crate::similar::Retype>,
+    own: Option<&crate::similar::AgentReading>,
+    via: Via,
+) -> nomd_core::Result<String> {
     let text_changed = patch.title.is_some() || patch.body.is_some();
     let reviewed = patch.reviewed;
     let old = s.get_item(id)?;
     let before = format!("{}\n{}", old.title, old.body.unwrap_or_default());
-    if !s.update_item(id, patch)? {
+    let (changed, asked) = crate::similar::retype(s, id, patch, check, own, via)?;
+    if !changed {
         return Ok(format!("#{id}: nothing changed"));
     }
     let new = s.get_item(id)?;
@@ -870,6 +883,7 @@ pub fn update(s: &mut Store, id: i64, patch: ItemPatch, via: Via) -> nomd_core::
         Some(next) => format!("updated #{id}: reviewed, next due {next}"),
         None => format!("updated #{id}"),
     };
+    let asked = crate::similar::Created { id, asked }.objective_note(via);
     // A text that now cites #N with no link (#239).
     let note = if text_changed {
         let after = format!("{}\n{}", new.title, new.body.as_deref().unwrap_or_default());
@@ -877,7 +891,26 @@ pub fn update(s: &mut Store, id: i64, patch: ItemPatch, via: Via) -> nomd_core::
     } else {
         String::new()
     };
-    Ok(format!("{head}\n{note}").trim_end().to_owned())
+    Ok(format!("{head}\n{asked}{note}").trim_end().to_owned())
+}
+
+/// The agent's own reading of a decision against the project objective
+/// (#668, the owner's answer of 20/12/2026), as `create_item` and
+/// `update_item` take it: what a decision with no judge needs, with the
+/// version of the objective it is of (review of fab0c21). Empty values are
+/// none given.
+fn agent_reading(
+    objective: Option<&str>,
+    version: Option<String>,
+) -> Result<Option<crate::similar::AgentReading>, String> {
+    Ok(objective
+        .filter(|o| !o.trim().is_empty())
+        .map(str::parse::<crate::similar::OwnReading>)
+        .transpose()?
+        .map(|reading| crate::similar::AgentReading {
+            reading,
+            version: version.filter(|v| !v.trim().is_empty()),
+        }))
 }
 
 /// The refusal of an update_item with no field to change (#379), naming
@@ -1235,6 +1268,17 @@ pub struct UpdateItem {
     /// body with what the review found) go in the same write.
     #[serde(default)]
     reviewed: bool,
+    /// Making an item a decision (kind decision): your own reading of it
+    /// against the project objective, agrees or diverges, with
+    /// objective_version, as create_item takes it. Required when no judge
+    /// runs and the project has an objective (the refusal says so, with
+    /// the objective); diverges makes it a decision with a question to the
+    /// owner (a task awaiting_owner), with a judge too.
+    #[serde(default)]
+    objective: Option<String>,
+    /// With objective: the version of the objective you read it against.
+    #[serde(default)]
+    objective_version: Option<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -1617,19 +1661,7 @@ impl Nomd {
             Some(k) => parse::<Kind>(k)?,
             None => Kind::Task,
         };
-        // The agent's own reading against the objective (#668, the owner's
-        // answer of 20/12/2026): what a decision with no judge needs, with
-        // the version of the objective it is of (review of fab0c21).
-        let own = p
-            .objective
-            .as_deref()
-            .filter(|o| !o.trim().is_empty())
-            .map(str::parse::<crate::similar::OwnReading>)
-            .transpose()?
-            .map(|reading| crate::similar::AgentReading {
-                reading,
-                version: p.objective_version.filter(|v| !v.trim().is_empty()),
-            });
+        let own = agent_reading(p.objective.as_deref(), p.objective_version)?;
         let mut new = NewItem::new(kind, p.title);
         new.body = p.body;
         new.priority = p.priority.unwrap_or(2);
@@ -1693,7 +1725,10 @@ impl Nomd {
             // Every decision is checked against the objective before it is
             // recorded (#668): one that could not be is not.
             Some(Err(e)) if matches!(read, Some(Some(_))) => {
-                return Err(crate::similar::objective_not_run(&e));
+                return Err(crate::similar::objective_not_run(
+                    &e,
+                    crate::similar::Act::Create,
+                ));
             }
             Some(Err(e)) => warn = crate::similar::not_run(kind, &e),
             None => {}
@@ -1753,9 +1788,10 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Change fields of an item (due date and period included), add or remove file references, add or remove tags; or mark a recurring item reviewed, which moves its due date on (the other fields given, such as the body with what the review found, go in the same write). A title or body that now cites #N with no link gets the link suggested."
+        description = "Change fields of an item (due date and period included), add or remove file references, add or remove tags; or mark a recurring item reviewed, which moves its due date on (the other fields given, such as the body with what the review found, go in the same write). A title or body that now cites #N with no link gets the link suggested. An item made a decision is checked against the project objective as a new decision is: read as diverging, it goes to the owner as a task awaiting_owner; with no judge, it takes your own reading in objective (agrees or diverges), with objective_version."
     )]
     fn update_item(&self, Parameters(p): Parameters<UpdateItem>) -> ToolResult {
+        let own = agent_reading(p.objective.as_deref(), p.objective_version)?;
         let kind = p.kind.as_deref().map(parse::<Kind>).transpose()?;
         let parent_id = match (p.clear_parent, p.parent_id) {
             (true, Some(_)) => return Err("use either parent_id or clear_parent".into()),
@@ -1793,7 +1829,16 @@ impl Nomd {
         if patch.is_empty() {
             return Err(NOTHING_TO_CHANGE.into());
         }
-        self.with(true, |s| update(s, p.id, patch, Via::Mcp))
+        // An item made a decision is checked against the objective as a
+        // new one is (#668, review of aff91a9): what the check reads under
+        // the lock, the judge outside it.
+        let retyped = self.with(false, |s| crate::similar::retyped(s, p.id, &patch))?;
+        let check = retyped
+            .map(|r| crate::similar::retype_check(crate::similar::from_env().as_deref(), r))
+            .transpose()?;
+        self.with(true, |s| {
+            update(s, p.id, patch, check.as_ref(), own.as_ref(), Via::Mcp)
+        })
     }
 
     #[tool(

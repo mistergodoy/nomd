@@ -247,6 +247,11 @@ pub const CLI: &[Entry] = &[
                 "A recurring item reviewed, with what the review found, in the same write.",
                 "Um item recorrente revisado, com o que a revisão achou, na mesma escrita.",
             ),
+            ex(
+                "nomd update 9 --kind decision --objective agrees --objective-version 1a2b3c4d",
+                "A note made a decision is checked against the objective as a new one is: with no judge, your reading of it and the version of the objective you read (diverges asks the owner).",
+                "Uma nota que vira decisão é conferida contra o objetivo como uma nova: sem juiz, sua leitura dela e a versão do objetivo que você leu (diverges pergunta ao dono).",
+            ),
         ],
     },
     Entry {
@@ -1133,6 +1138,11 @@ pub const MCP: &[Entry] = &[
                 r#"{"id": 2, "reviewed": true, "body": "Reviewed on 12/13: all current."}"#,
                 "Reviewed, with what the review found: both in one write.",
                 "Revisado, com o que a revisão achou: os dois numa escrita só.",
+            ),
+            ex(
+                r#"{"id": 9, "kind": "decision", "objective": "diverges", "objective_version": "1a2b3c4d"}"#,
+                "A note made a decision is checked against the objective as a new one is: with no judge, your reading of it and the version of the objective you read. diverges makes it a decision with a question to the owner.",
+                "Uma nota que vira decisão é conferida contra o objetivo como uma nova: sem juiz, sua leitura dela e a versão do objetivo que você leu. diverges a faz decisão com uma pergunta ao dono.",
             ),
         ],
     },

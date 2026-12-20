@@ -393,7 +393,10 @@ nomd context --prompt "fix the upload retry" # shows what the judge kept and dro
   objective: `--objective-version`, `objective_version`), and one of a
   version you have since rewritten is refused, with the objective as it is.
   `nomd import-md` checks each decision it brings the same way (with no
-  judge, every one goes to you). Against an objective
+  judge, every one goes to you), and so do making an item a decision
+  (`nomd update --kind decision`, `update_item`) and promoting a decision
+  from a review round (`nomd round promote`; with no judge, every one goes
+  to you). Against an objective
   written for the test, 12 decisions written to diverge from it came from
   0.64 in two runs (ten from 0.87); 12 written to agree with it, or to
   settle what it does not speak to, never passed 0.47; the 104 live

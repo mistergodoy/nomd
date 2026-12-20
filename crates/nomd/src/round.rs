@@ -156,7 +156,11 @@ pub enum RoundCommand {
     /// promoted from the round are not counted); one it reads so is left
     /// out, with what to do. One whose verdict was given again while it
     /// was promoted is left out too, and the next promote makes it as it
-    /// is then. With --dry-run, nothing is written and no one is asked:
+    /// is then. A decision, while the project has an objective, is checked
+    /// against it as a new one is: Jev reading a divergence puts it to the
+    /// owner (a task awaiting_owner), Jev not answering leaves it out, and
+    /// with no judge every decision goes to the owner, as an import's does.
+    /// With --dry-run, nothing is written and no one is asked:
     /// what each would become, what its creation would refuse, and the
     /// candidates close to it in words.
     Promote {
@@ -803,15 +807,28 @@ fn promote(store: &mut Store, round: i64, dry_run: bool) -> Result<()> {
                 }
                 found = f;
             }
+            // Every decision is checked against the objective before it is
+            // recorded (#668), a promoted one too: one that could not be
+            // waits, confirmed, for the next promote.
+            Some(Err(e)) if item.kind == Kind::Decision && store.objective()?.is_some() => {
+                outln!(
+                    "C{} {}",
+                    c.id,
+                    similar::objective_not_run(&e, similar::Act::Promote)
+                );
+                left += 1;
+                continue;
+            }
             Some(Err(e)) => out!("{}", similar::not_run(item.kind, &e)),
             None => {}
         }
         let (kind, priority, title) = (item.kind, item.priority, item.title.clone());
         // The candidate as read when its item was made and judged: changed
         // since (a verdict given again meanwhile), it is refused, and the
-        // next promote makes it from what it is then.
-        match store.promote_candidate(c, item) {
-            Ok(p) => {
+        // next promote makes it from what it is then. A decision is checked
+        // against the objective in the same write (#668).
+        match similar::promote(store, c, item, &found, judge.is_some()) {
+            Ok((p, asked)) => {
                 let linked = if p.linked.is_empty() {
                     String::new()
                 } else {
@@ -824,12 +841,17 @@ fn promote(store: &mut Store, round: i64, dry_run: bool) -> Result<()> {
                     p.item,
                     one_line(&title)
                 );
+                let asked = similar::Created { id: p.item, asked };
+                out!("{}", asked.objective_note(Via::Cli));
                 out!("{}", found.links(p.item, Via::Cli));
                 siblings.push(p.item);
                 made += 1;
             }
             Err(e) => {
-                outln!("C{} not promoted: {e}", c.id);
+                // The objective's refusal names itself: not twice.
+                let e = e.to_string();
+                let why = e.strip_prefix("not promoted: ").unwrap_or(&e);
+                outln!("C{} not promoted: {why}", c.id);
                 left += 1;
             }
         }

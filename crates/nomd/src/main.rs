@@ -772,6 +772,16 @@ struct UpdateArgs {
     /// same write as the rest (the body with what the review found).
     #[arg(long)]
     reviewed: bool,
+    /// Making an item a decision (--kind decision): your own reading of it
+    /// against the project objective, with --objective-version, as `nomd
+    /// add` takes it. Required when no judge runs and the project has an
+    /// objective (the refusal says so, with the objective); diverges makes
+    /// it a decision with a question to the owner, with a judge too.
+    #[arg(long, value_enum, value_name = "READING")]
+    objective: Option<similar::OwnReading>,
+    /// With --objective: the version of the objective you read it against.
+    #[arg(long, requires = "objective", value_name = "VERSION")]
+    objective_version: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -1341,7 +1351,20 @@ fn update(store: &mut Store, a: UpdateArgs) -> Result<()> {
     if patch.is_empty() {
         bail!("give what changes: `nomd update --help` lists the options");
     }
-    outln!("{}", mcp::update(store, a.id, patch, Via::Cli)?);
+    // An item made a decision is checked against the objective as a new
+    // one is (#668, review of aff91a9), with the agent's reading.
+    let own = a.objective.map(|reading| similar::AgentReading {
+        reading,
+        version: a.objective_version,
+    });
+    let check = similar::retyped(store, a.id, &patch)?
+        .map(|r| similar::retype_check(similar::from_env().as_deref(), r))
+        .transpose()
+        .map_err(anyhow::Error::msg)?;
+    outln!(
+        "{}",
+        mcp::update(store, a.id, patch, check.as_ref(), own.as_ref(), Via::Cli)?
+    );
     Ok(())
 }
 
@@ -1860,7 +1883,7 @@ fn dispatch(
                 // Every decision is checked against the objective before it
                 // is recorded (#668): one that could not be is not.
                 Some(Err(e)) if matches!(read, Some(Some(_))) => {
-                    anyhow::bail!("{}", similar::objective_not_run(&e));
+                    anyhow::bail!("{}", similar::objective_not_run(&e, similar::Act::Create));
                 }
                 Some(Err(e)) => warn = similar::not_run(kind, &e),
                 None => {}

@@ -26,7 +26,8 @@
 //!   cites and between promoted candidates. The item is created by the
 //!   same write as any other, and the candidate keeps its id in that
 //!   transaction: a promotion run again, or cut midway, never makes an
-//!   item twice.
+//!   item twice. A decision is checked against the project objective in
+//!   that write, as a new one is (#668, [`Store::promote_candidate_with`]).
 //!
 //! Isolation by construction (decision #434): the to-do list, the context,
 //! the search, the judges and the export read the items only, so a
@@ -67,7 +68,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
 
 use crate::model::str_enum;
 use crate::store::{NOW, Writer, clean_opt, clean_title, get_item, link_id};
-use crate::{Error, Kind, LinkKind, NewItem, RefKind, Result, Store, secrets};
+use crate::{AskOwner, Error, Kind, LinkKind, NewItem, RefKind, Result, Store, secrets};
 
 str_enum!(
     /// How bad a finding is, as its reviewer read it: the priority of the
@@ -1050,9 +1051,47 @@ impl Store {
     /// reading the check no longer stands behind. Read again, it is
     /// promoted as it is now.
     pub fn promote_candidate(&mut self, read: &Candidate, item: NewItem) -> Result<Promoted> {
+        self.promote_with(read, item, None).map(|(p, _)| p)
+    }
+
+    /// [`Store::promote_candidate`], with what `decide` makes of the
+    /// project objective when the item is a decision (#668: every new
+    /// decision is checked against it before it is recorded, a promoted one
+    /// too), read in the transaction that writes, as
+    /// [`Store::create_decision_with`] reads it: an error refuses the
+    /// promotion, nothing written; a question is put to the owner in the
+    /// same write, a task waiting on them linked to the item, with its
+    /// priority and topics. `decide` is not called for another kind.
+    /// Returns what was made and the question's task, if any.
+    pub fn promote_candidate_with<'a>(
+        &mut self,
+        read: &Candidate,
+        item: NewItem,
+        decide: impl FnOnce(Option<&str>) -> Result<Option<AskOwner<'a>>>,
+    ) -> Result<(Promoted, Option<i64>)> {
+        if item.kind != Kind::Decision {
+            return self.promote_with(read, item, None);
+        }
+        self.atomically(|s| {
+            let objective = s.objective()?;
+            let ask = decide(objective.as_deref())?;
+            s.promote_with(read, item, ask)
+        })
+    }
+
+    /// What [`Store::promote_candidate_with`] writes: the promotion, and
+    /// `ask` put to the owner about the item in the same write.
+    fn promote_with(
+        &mut self,
+        read: &Candidate,
+        item: NewItem,
+        ask: Option<AskOwner<'_>>,
+    ) -> Result<(Promoted, Option<i64>)> {
         let id = read.id;
         check_promotable(self.connection(), read)?;
         let mut linked = Vec::new();
+        let mut task = None;
+        let (priority, tags) = (item.priority, item.tags.clone());
         let made = self.create_item_with(item, |w, made| {
             // Again under the lock: another promotion, or another verdict,
             // may have come since.
@@ -1101,9 +1140,12 @@ impl Store {
                     linked.push(dst);
                 }
             }
+            if let Some(ask) = ask {
+                task = Some(w.put_owner_question(made, priority, tags, ask(made))?);
+            }
             Ok(())
         })?;
-        Ok(Promoted { item: made, linked })
+        Ok((Promoted { item: made, linked }, task))
     }
 
     /// The text of a note that sums round `id` up: what it looked at, the

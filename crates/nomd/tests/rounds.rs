@@ -298,6 +298,101 @@ fn a_round_from_the_command_line_asks_the_judge_only_at_the_promotion() {
     assert!(ok(&["round", "ls"]).starts_with("round 1 for #2 (closed "));
 }
 
+/// #668: a decision promoted from a round is checked against the project
+/// objective as a new one is: with no judge, every one goes to the owner;
+/// Jev reading a divergence puts it to them; Jev not answering leaves it
+/// out, confirmed, for the next promote. Another kind is promoted as
+/// always.
+#[test]
+fn a_decision_promoted_from_a_round_is_checked_against_the_objective() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let d = dir.path();
+    ok(d, &db, &["init"]);
+    ok(d, &db, &["add", "Review the uploads"]);
+    ok(d, &db, &["objective", "--set", "Never lose an upload."]);
+    ok(d, &db, &["round", "open", "--for", "1"]);
+    ok_with(
+        d,
+        &db,
+        &["round", "add", "1"],
+        r#"[
+          {"title": "Uploads are dropped when the disk is full", "kind": "decision"},
+          {"title": "Qwxzylo retry loop never ends", "kind": "bug"},
+          {"title": "Uploads skip the checksum", "kind": "decision"},
+          {"title": "Uploads wait for the night", "kind": "decision"}
+        ]"#,
+        &[],
+    );
+    for c in ["C1", "C2", "C3", "C4"] {
+        ok(d, &db, &["round", "verdict", c, "confirmed"]);
+    }
+    // Jev does not answer the objective: the decisions wait, the bug goes.
+    let (url, _) = judge(r#"{"answers": {}}"#);
+    let jev = |url: &str| -> Vec<(String, String)> {
+        vec![
+            ("NOMD_KIND_JUDGE".into(), "jev".into()),
+            ("NOMD_KIND_JUDGE_URL".into(), url.into()),
+            ("TYPESAFE_API_KEY".into(), "test-key".into()),
+        ]
+    };
+    let env = jev(&url);
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let out = ok_with(d, &db, &["round", "promote", "1"], "", &env);
+    assert!(
+        out.contains(
+            "C1 not promoted: the check of the decision did not run (Jev's answer has no \
+             'objective'), and the project has an objective"
+        ) && out
+            .contains("the candidate stays confirmed, and a promote once the check runs makes it"),
+        "{out}"
+    );
+    assert!(out.contains("C2 -> #2 bug"), "{out}");
+    // Jev reads a divergence: promoted with the question to the owner.
+    let (url, _) = judge(
+        r#"{"answers": {"same": {"choice": "none", "probabilities": {"none": 0.99}},
+            "objective": {"noul": 0.9}}}"#,
+    );
+    let env = jev(&url);
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let out = ok_with(d, &db, &["round", "promote", "1"], "", &env);
+    assert!(
+        out.contains("C1 -> #3 decision")
+            && out.contains(
+                "note: Jev reads decision #3 as diverging from the project objective (0.90): the \
+                 owner settles it. Task #4 waits on them (awaiting_owner)"
+            ),
+        "{out}"
+    );
+    assert!(ok(d, &db, &["show", "4"]).contains("status: awaiting_owner"));
+    assert!(
+        out.contains("C3 -> #5 decision") && out.contains("C4 -> #7 decision"),
+        "{out}"
+    );
+    // No judge: every decision goes to the owner, as an import's does.
+    ok_with(
+        d,
+        &db,
+        &["round", "add", "1"],
+        r#"{"title": "Uploads are kept a week", "kind": "decision"}"#,
+        &[],
+    );
+    ok(d, &db, &["round", "verdict", "C5", "confirmed"]);
+    let out = ok(d, &db, &["round", "promote", "1"]);
+    assert!(
+        out.contains("C5 -> #9 decision")
+            && out.contains("note: decision #9 was not checked against the project objective"),
+        "{out}"
+    );
+    let task = ok(d, &db, &["show", "10"]);
+    assert!(
+        task.contains(
+            "was promoted from a review round with no check against the project objective"
+        ) && task.contains("status: awaiting_owner"),
+        "{task}"
+    );
+}
+
 /// Two reviewers, each its own process, asking at once: never the same
 /// batch.
 #[test]

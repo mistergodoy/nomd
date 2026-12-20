@@ -1242,38 +1242,8 @@ impl Store {
         let mut task = 0;
         let (priority, tags) = (new.priority, new.tags.clone());
         let id = self.create_item_with(new, |w, id| {
-            let q = ask(id);
-            check_choices(&q.choices)?;
-            let title = clean_title(&q.title)?;
-            let body = clean_opt(Some(&q.body));
-            secrets::refuse("the title", title)?;
-            secrets::refuse_opt("the body", body)?;
-            let mut asking = NewItem::new(Kind::Task, title);
-            asking.priority = priority;
-            asking.tags = tags;
-            task = w.insert_item(&asking, title, body, None)?;
-            w.conn.execute(
-                "INSERT INTO links(src_id, dst_id, kind) VALUES (?1, ?2, ?3)",
-                params![task, id, LinkKind::Related],
-            )?;
-            w.event(
-                "link",
-                &link_id(task, LinkKind::Related, id),
-                "create",
-                None,
-                None,
-                None,
-            )?;
-            w.change_status(
-                task,
-                Status::AwaitingOwner,
-                StatusChange {
-                    reason: Some(&q.question),
-                    choices: Choice::stored(&q.choices),
-                    ..StatusChange::default()
-                },
-            )
-            .map(drop)
+            task = w.put_owner_question(id, priority, tags, ask(id))?;
+            Ok(())
         })?;
         Ok((id, task))
     }
@@ -1329,6 +1299,54 @@ impl Store {
                     .map(|(id, task)| (id, Some(task))),
                 None => s.create_item(new).map(|id| (id, None)),
             }
+        })
+    }
+
+    /// [`Store::update_item`], with what `decide` makes of the project
+    /// objective when `patch` makes item `id` a decision (#668, review of
+    /// aff91a9: an item made a decision is a new decision, and is checked
+    /// as one created is): its kind, as the transaction reads it, is
+    /// another and the patch's is decision, and the item is not discarded
+    /// (a discarded decision does not hold). The objective is read in the
+    /// transaction that writes, as [`Store::create_decision_with`] reads
+    /// it: an error refuses the whole patch, nothing changed; a question is
+    /// put to the owner in the same write, a task waiting on them linked to
+    /// the item, with its priority and topics. `decide` is not called for a
+    /// patch that does not make the item a decision. The web's edit form
+    /// does not come here: its edits are the owner's, who would answer the
+    /// question. Returns whether anything changed and the question's task,
+    /// if any.
+    pub fn update_decision_with<'a>(
+        &mut self,
+        id: i64,
+        patch: ItemPatch,
+        decide: impl FnOnce(Option<&str>) -> Result<Option<AskOwner<'a>>>,
+    ) -> Result<(bool, Option<i64>)> {
+        self.atomically(|s| {
+            let cur = s.get_item(id)?;
+            let becomes = patch.kind == Some(Kind::Decision)
+                && cur.kind != Kind::Decision
+                && cur.status != Status::Discarded;
+            let ask = if becomes {
+                let objective = s.objective()?;
+                decide(objective.as_deref())?
+            } else {
+                None
+            };
+            let changed = s.update_item(id, patch)?;
+            let Some(ask) = ask else {
+                return Ok((changed, None));
+            };
+            let task = s.write(|w| {
+                let item = get_item(w.conn, id)?;
+                let tags: Vec<String> = w
+                    .conn
+                    .prepare("SELECT name FROM tags WHERE item_id = ?1 ORDER BY name")?
+                    .query_map([id], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                w.put_owner_question(id, item.priority, tags, ask(id))
+            })?;
+            Ok((changed, Some(task)))
         })
     }
 
@@ -3314,6 +3332,50 @@ impl Writer<'_> {
             self.add_tag(id, tag)?;
         }
         Ok(id)
+    }
+
+    /// Puts question `q` about item `id` to the owner (#668): a task that
+    /// waits on them (`awaiting_owner`, its reason the question, its
+    /// alternatives the choices), with `priority` and `tags`, linked to the
+    /// item as related. Returns the task's id.
+    pub(crate) fn put_owner_question(
+        &self,
+        id: i64,
+        priority: u8,
+        tags: Vec<String>,
+        q: OwnerQuestion,
+    ) -> Result<i64> {
+        check_choices(&q.choices)?;
+        let title = clean_title(&q.title)?;
+        let body = clean_opt(Some(&q.body));
+        secrets::refuse("the title", title)?;
+        secrets::refuse_opt("the body", body)?;
+        let mut asking = NewItem::new(Kind::Task, title);
+        asking.priority = priority;
+        asking.tags = tags;
+        let task = self.insert_item(&asking, title, body, None)?;
+        self.conn.execute(
+            "INSERT INTO links(src_id, dst_id, kind) VALUES (?1, ?2, ?3)",
+            params![task, id, LinkKind::Related],
+        )?;
+        self.event(
+            "link",
+            &link_id(task, LinkKind::Related, id),
+            "create",
+            None,
+            None,
+            None,
+        )?;
+        self.change_status(
+            task,
+            Status::AwaitingOwner,
+            StatusChange {
+                reason: Some(&q.question),
+                choices: Choice::stored(&q.choices),
+                ..StatusChange::default()
+            },
+        )?;
+        Ok(task)
     }
 
     pub(crate) fn event(

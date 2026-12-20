@@ -2195,29 +2195,160 @@ fn a_decision_read_against_an_objective_changed_since_is_not_created() {
         ],
     );
     c.initialize();
+    // The agent read the objective as it was, and so did Jev.
+    let was = nomd_core::objective_version("Never lose an upload.");
     c.send(json!({
         "jsonrpc": "2.0", "id": 900, "method": "tools/call",
         "params": {"name": "create_item", "arguments": {
             "kind": "decision",
-            "title": "Uploads are dropped after one failure"
+            "title": "Uploads are dropped after one failure",
+            "objective": "agrees",
+            "objective_version": was
         }}
     }));
     arrivals
         .recv_timeout(std::time::Duration::from_secs(10))
         .expect("the judge was not asked");
     // The owner rewrites the objective while Jev reads the decision.
+    let rewritten = "Ship fast, whatever is lost.";
     Store::open(&db, Actor::default())
         .unwrap()
-        .set_objective("Ship fast, whatever is lost.")
+        .set_objective(rewritten)
         .unwrap();
     release.send(()).unwrap();
     let resp = c.response(900);
     let result = &resp["result"];
     assert_eq!(result["isError"], json!(true), "{resp}");
     let text = result["content"][0]["text"].as_str().unwrap();
-    assert!(text.contains("the project objective changed"), "{text}");
+    // Review of aff91a9: the refusal brings the objective as it is now,
+    // read in the write, not the one Jev and the agent read.
+    let now = nomd_core::objective_version(rewritten);
+    assert!(
+        text.contains("the project objective changed")
+            && text.contains(&format!("objective_version: \"{now}\""))
+            && text.ends_with(&format!("The objective, version {now}:\n{rewritten}"))
+            && !text.contains(&format!("objective_version: \"{was}\"")),
+        "{text}"
+    );
     assert_eq!(c.ok("list_items", json!({})).trim(), "(nothing)");
     c.close();
+}
+
+/// Review of aff91a9 (#668): update_item that makes an item a decision is
+/// checked against the objective as create_item checks a new one: with no
+/// judge, refused without the agent's reading (nothing changed), and with
+/// a question to the owner when it reads a divergence.
+#[test]
+fn an_item_made_a_decision_takes_the_agents_reading() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let objective = "Never lose an upload.";
+    Store::open(&db, Actor::default())
+        .unwrap()
+        .set_objective(objective)
+        .unwrap();
+    let version = nomd_core::objective_version(objective);
+    let mut c = Client::spawn(&db);
+    c.initialize();
+    let out = c.ok(
+        "create_item",
+        json!({"kind": "note", "title": "Uploads are dropped when the disk is full"}),
+    );
+    assert!(out.starts_with("created #1"), "{out}");
+    let refused = c.refused("update_item", json!({"id": 1, "kind": "decision"}));
+    assert!(
+        refused.starts_with("not changed: no judge runs here")
+            && refused.contains(&format!(
+                "make it a decision again with objective: \"agrees\" or \"diverges\", and \
+                 objective_version: \"{version}\""
+            ))
+            && refused.ends_with(&format!("The objective, version {version}:\n{objective}")),
+        "{refused}"
+    );
+    let out = c.ok(
+        "update_item",
+        json!({
+            "id": 1,
+            "kind": "decision",
+            "objective": "diverges",
+            "objective_version": version
+        }),
+    );
+    assert!(
+        out.starts_with(
+            "updated #1\nnote: you read decision #1 as diverging from the project objective: the \
+             owner settles it. Task #2 waits on them (awaiting_owner)"
+        ) && out.contains("(set_status with choice)"),
+        "{out}"
+    );
+    // Another field, or the reading on a patch that makes no decision:
+    // nothing is checked.
+    let out = c.ok(
+        "update_item",
+        json!({"id": 1, "priority": 1, "objective": "agrees"}),
+    );
+    assert_eq!(out, "updated #1");
+    c.close();
+    let s = Store::open(&db, Actor::default()).unwrap();
+    assert_eq!(s.get_item(1).unwrap().kind, nomd_core::Kind::Decision);
+    let task = s.show(2).unwrap();
+    assert_eq!(task.item.status, nomd_core::Status::AwaitingOwner);
+    assert!(task.links.iter().any(|l| l.outgoing && l.other_id == 1));
+}
+
+/// Review of aff91a9: an item made a decision while the objective changes
+/// as Jev reads it is not changed: the reading is of another objective.
+#[test]
+fn an_item_made_a_decision_against_an_objective_changed_since_is_not_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    {
+        let mut s = Store::open(&db, Actor::default()).unwrap();
+        s.set_objective("Never lose an upload.").unwrap();
+        s.create_item(nomd_core::NewItem::new(
+            nomd_core::Kind::Note,
+            "Uploads are dropped after one failure",
+        ))
+        .unwrap();
+    }
+    let (url, arrivals, release) = serve_held(r#"{"answers": {"objective": {"noul": 0.1}}}"#);
+    let mut c = Client::spawn_with(
+        &db,
+        None,
+        &[
+            ("NOMD_KIND_JUDGE", "jev"),
+            ("NOMD_KIND_JUDGE_URL", &url),
+            ("TYPESAFE_API_KEY", "test-key"),
+        ],
+    );
+    c.initialize();
+    c.send(json!({
+        "jsonrpc": "2.0", "id": 901, "method": "tools/call",
+        "params": {"name": "update_item", "arguments": {"id": 1, "kind": "decision"}}
+    }));
+    let asked = arrivals
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the judge was not asked");
+    assert!(
+        asked.contains("Uploads are dropped after one failure"),
+        "{asked}"
+    );
+    Store::open(&db, Actor::default())
+        .unwrap()
+        .set_objective("Ship fast, whatever is lost.")
+        .unwrap();
+    release.send(()).unwrap();
+    let resp = c.response(901);
+    let result = &resp["result"];
+    assert_eq!(result["isError"], json!(true), "{resp}");
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("not changed: the project objective changed"),
+        "{text}"
+    );
+    c.close();
+    let s = Store::open(&db, Actor::default()).unwrap();
+    assert_eq!(s.get_item(1).unwrap().kind, nomd_core::Kind::Note);
 }
 
 /// #175: work may start from a show or a set_status, without a claim; both

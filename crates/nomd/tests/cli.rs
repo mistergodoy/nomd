@@ -1343,6 +1343,106 @@ fn a_decision_unchecked_against_the_objective_is_not_recorded() {
     assert!(out.status.success());
 }
 
+/// Review of aff91a9 (#668): `nomd update --kind decision` checks the item
+/// against the objective as `add` checks a new decision: with no judge,
+/// refused without the agent's reading, and asked when it reads a
+/// divergence; with Jev, asked when Jev reads one, and refused when the
+/// check does not run. Nothing changes when it is refused.
+#[test]
+fn an_item_made_a_decision_is_checked_against_the_objective() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let d = dir.path();
+    ok(d, &db, &["init"]);
+    ok(d, &db, &["objective", "--set", "Never lose an upload."]);
+    let version = nomd_core::objective_version("Never lose an upload.");
+    assert_eq!(
+        ok(
+            d,
+            &db,
+            &["add", "Uploads are dropped when full", "-k", "note"]
+        ),
+        "created #1\n"
+    );
+    let out = nomd(d, &db, &["update", "1", "--kind", "decision"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("not changed: no judge runs here")
+            && err.contains(&format!(
+                "make it a decision again with --objective agrees or --objective diverges, and \
+                 --objective-version {version}"
+            ))
+            && err.contains(&format!(
+                "The objective, version {version}:\nNever lose an upload."
+            )),
+        "{err}"
+    );
+    assert!(ok(d, &db, &["show", "1"]).contains("kind: note"));
+    let said = ok(
+        d,
+        &db,
+        &[
+            "update",
+            "1",
+            "--kind",
+            "decision",
+            "--objective",
+            "diverges",
+            "--objective-version",
+            &version,
+        ],
+    );
+    assert!(
+        said.starts_with(
+            "updated #1\nnote: you read decision #1 as diverging from the project objective: \
+             the owner settles it. Task #2 waits on them (awaiting_owner)"
+        ) && said.contains("(nomd answer 2 <letter>)"),
+        "{said}"
+    );
+    let shown = ok(d, &db, &["show", "2"]);
+    assert!(shown.contains("status: awaiting_owner"), "{shown}");
+    assert!(ok(d, &db, &["show", "1"]).contains("kind: decision"));
+    // With Jev: what it reads decides, as for a new decision.
+    let judged = |body: &str, args: &[&str]| {
+        let url = serve_always(body.into());
+        process::command(env!("CARGO_BIN_EXE_nomd"))
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env("NOMD_RELEVANCE", "off")
+            .env("NOMD_KIND_JUDGE", "jev")
+            .env("NOMD_KIND_JUDGE_URL", &url)
+            .env("TYPESAFE_API_KEY", "test-key")
+            .env("NOMD_DB", &db)
+            .current_dir(d)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    ok(d, &db, &["add", "Uploads skip the retry", "-k", "note"]);
+    let out = judged(
+        r#"{"answers": {"objective": {"noul": 0.88}}}"#,
+        &["update", "3", "--kind", "decision"],
+    );
+    assert!(out.status.success());
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        said.starts_with(
+            "updated #3\nnote: Jev reads decision #3 as diverging from the project objective \
+             (0.88)"
+        ),
+        "{said}"
+    );
+    ok(d, &db, &["add", "Uploads wait for the night", "-k", "note"]);
+    let out = judged(r#"{"answers": {}}"#, &["update", "5", "--kind", "decision"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("not changed: the check of the decision did not run"),
+        "{err}"
+    );
+    assert!(ok(d, &db, &["show", "5"]).contains("kind: note"));
+}
+
 /// #668: `import-md` checks each decision it brings against the objective
 /// before it writes it, as `add` does; a check that does not run stops
 /// the import there, and importing again goes on from it. With no judge,
