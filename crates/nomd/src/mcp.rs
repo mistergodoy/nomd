@@ -1173,12 +1173,18 @@ pub struct CreateItem {
     #[serde(default, deserialize_with = "flex::ids")]
     not_same_as: Vec<i64>,
     /// A decision: your own reading of it against the project objective,
-    /// agrees or diverges. Required when no judge runs and the project
-    /// has an objective (the refusal says so, with the objective);
-    /// diverges creates it with a question to the owner (a task
-    /// awaiting_owner), with a judge too.
+    /// agrees or diverges, with objective_version. Required when no judge
+    /// runs and the project has an objective (the refusal says so, with
+    /// the objective); diverges creates it with a question to the owner (a
+    /// task awaiting_owner), with a judge too.
     #[serde(default)]
     objective: Option<String>,
+    /// With objective: the version of the objective you read it against,
+    /// as the start of the session, todo or the refusal shows it ("Objective,
+    /// version ..."). A reading of another version (the objective changed
+    /// since) is refused, with the objective as it is now.
+    #[serde(default)]
+    objective_version: Option<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -1604,7 +1610,7 @@ pub struct SetRuleActive {
 #[tool_router]
 impl Nomd {
     #[tool(
-        description = "Create an item: task, debt (tech debt), decision, note or bug. Search first: an item of the same kind already about the subject is complemented (update_item), not recorded twice. A judge checks it: when it reads the item as the same thing as one already recorded, it is not created and the answer names that one (not_same_as overrides, after looking). After creating, it may read it otherwise and say so in a note: another kind, another item inside it (a decision in a task, a bug in a note) to record apart, its main topic missing from tags, or items it bears on or cites as #N with no link, with the link to make; a decision also gets the decisions, notes and rules it diverges from or contradicts, with what to do. The agent decides; but a decision read as diverging from the project objective goes to the owner, as a task awaiting_owner. With no judge, a decision while the project has an objective takes your own reading of it in objective (agrees or diverges)."
+        description = "Create an item: task, debt (tech debt), decision, note or bug. Search first: an item of the same kind already about the subject is complemented (update_item), not recorded twice. A judge checks it: when it reads the item as the same thing as one already recorded, it is not created and the answer names that one (not_same_as overrides, after looking). After creating, it may read it otherwise and say so in a note: another kind, another item inside it (a decision in a task, a bug in a note) to record apart, its main topic missing from tags, or items it bears on or cites as #N with no link, with the link to make; a decision also gets the decisions, notes and rules it diverges from or contradicts, with what to do. The agent decides; but a decision read as diverging from the project objective goes to the owner, as a task awaiting_owner. With no judge, a decision while the project has an objective takes your own reading of it in objective (agrees or diverges), with objective_version: the version of the objective you read."
     )]
     fn create_item(&self, Parameters(p): Parameters<CreateItem>) -> ToolResult {
         let kind = match &p.kind {
@@ -1612,13 +1618,18 @@ impl Nomd {
             None => Kind::Task,
         };
         // The agent's own reading against the objective (#668, the owner's
-        // answer of 20/12/2026): what a decision with no judge needs.
+        // answer of 20/12/2026): what a decision with no judge needs, with
+        // the version of the objective it is of (review of fab0c21).
         let own = p
             .objective
             .as_deref()
             .filter(|o| !o.trim().is_empty())
             .map(str::parse::<crate::similar::OwnReading>)
-            .transpose()?;
+            .transpose()?
+            .map(|reading| crate::similar::AgentReading {
+                reading,
+                version: p.objective_version.filter(|v| !v.trim().is_empty()),
+            });
         let mut new = NewItem::new(kind, p.title);
         new.body = p.body;
         new.priority = p.priority.unwrap_or(2);
@@ -1696,7 +1707,7 @@ impl Nomd {
                 new,
                 &found,
                 read.as_ref().map(|r| r.as_deref()),
-                own,
+                own.as_ref(),
                 Via::Mcp,
             )?;
             let id = created.id;

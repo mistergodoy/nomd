@@ -1108,7 +1108,14 @@ fn a_decision_against_the_objective_goes_to_the_owner() {
         ok(d, &db, &["objective", "--set", objective]),
         "objective updated\n"
     );
-    assert_eq!(ok(d, &db, &["objective"]), format!("{objective}\n"));
+    // Shown with its version, which a reading of a decision names.
+    assert_eq!(
+        ok(d, &db, &["objective"]),
+        format!(
+            "{objective}\n(version {})\n",
+            nomd_core::objective_version(objective)
+        )
+    );
     let url = serve_always(r#"{"answers": {"objective": {"noul": 0.88}}}"#.into());
     let run = |args: &[&str]| {
         process::command(env!("CARGO_BIN_EXE_nomd"))
@@ -1217,12 +1224,73 @@ fn a_decision_unchecked_against_the_objective_is_not_recorded() {
     );
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
+    let version = nomd_core::objective_version("Never lose an upload.");
+    let again =
+        format!("--objective agrees or --objective diverges, and --objective-version {version}");
     assert!(
         err.contains("not created: no judge runs here")
-            && err.contains("--objective agrees, or --objective diverges")
-            && err.contains("The objective:\nNever lose an upload."),
+            && err.contains(&again)
+            && err.contains(&format!(
+                "The objective, version {version}:\nNever lose an upload."
+            )),
         "{err}"
     );
+    // A reading with no version, or of another version (the objective
+    // changed since it was read): refused, with the objective as it is.
+    let out = nomd(
+        d,
+        &db,
+        &[
+            "add",
+            "Uploads are never retried",
+            "-k",
+            "decision",
+            "--objective",
+            "diverges",
+        ],
+    );
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("does not name the version of the objective you read") && err.contains(&again),
+        "{err}"
+    );
+    let out = nomd(
+        d,
+        &db,
+        &[
+            "add",
+            "Uploads are never retried",
+            "-k",
+            "decision",
+            "--objective",
+            "agrees",
+            "--objective-version",
+            "0badc0de",
+        ],
+    );
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains(&format!(
+            "is of its version 0badc0de, and the objective is version {version} now"
+        )),
+        "{err}"
+    );
+    // A version with no reading is not taken.
+    let out = nomd(
+        d,
+        &db,
+        &[
+            "add",
+            "Uploads are never retried",
+            "-k",
+            "decision",
+            "--objective-version",
+            &version,
+        ],
+    );
+    assert!(!out.status.success());
     assert_eq!(ok(d, &db, &["ls", "-k", "decision"]).trim(), "(nothing)");
     // Read as diverging: recorded with the question to the owner.
     let said = ok(
@@ -1235,6 +1303,8 @@ fn a_decision_unchecked_against_the_objective_is_not_recorded() {
             "decision",
             "--objective",
             "diverges",
+            "--objective-version",
+            &version,
         ],
     );
     assert!(
@@ -1256,6 +1326,8 @@ fn a_decision_unchecked_against_the_objective_is_not_recorded() {
             "decision",
             "--objective",
             "agrees",
+            "--objective-version",
+            &version,
         ],
     );
     assert_eq!(said, "created #4\n");

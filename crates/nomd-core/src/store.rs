@@ -86,11 +86,29 @@ pub const BRIEF_MAX_CHARS: usize = 2000;
 /// tokens at most).
 pub const OBJECTIVE_MAX_CHARS: usize = 1000;
 
-/// What opens the objective below the brief, at the start of a session
-/// and in `todo` ([`Store::project_text`]): it says what the objective is
-/// for, so an agent with no judge to check a decision knows what to do.
-pub const OBJECTIVE_HEADING: &str = "Objective (where the project is going; a new decision that \
-diverges from it goes to the owner as a question):";
+/// What opens `objective` below the brief, at the start of a session and
+/// in `todo` ([`Store::project_text`]): its version ([`objective_version`]),
+/// which the reading of a decision against it names, and what it is for,
+/// so an agent with no judge to check a decision knows what to do.
+pub fn objective_heading(objective: &str) -> String {
+    format!(
+        "Objective, version {} (where the project is going; a new decision that diverges from it \
+         goes to the owner as a question):",
+        objective_version(objective)
+    )
+}
+
+/// The version of the objective `text` (#668): the first 8 hex digits of
+/// its SHA-256. An agent's own reading of a decision against the
+/// objective names the version it read, and is refused when the objective
+/// is no longer that one: the reading is of another objective (review of
+/// fab0c21). Equal texts have one version: an objective changed and then
+/// changed back still takes a reading of it.
+pub fn objective_version(text: &str) -> String {
+    let mut hex = crate::mdarchive::sha256_hex(text.trim().as_bytes());
+    hex.truncate(8);
+    hex
+}
 
 /// A question put to the owner about an item being created, in the same
 /// write ([`Store::create_item_asking_owner`], #668).
@@ -3144,7 +3162,7 @@ fn meta_value(conn: &Connection, key: &str) -> Result<Option<String>> {
         .optional()?)
 }
 
-/// The brief and, below it, the objective under [`OBJECTIVE_HEADING`]
+/// The brief and, below it, the objective under [`objective_heading`]
 /// (#668), as the start of a session and `todo` show them: one text, the
 /// `project` piece. `None` when there is neither.
 pub(crate) fn project_text(conn: &Connection) -> Result<Option<String>> {
@@ -3153,7 +3171,8 @@ pub(crate) fn project_text(conn: &Connection) -> Result<Option<String>> {
         return Ok(brief);
     };
     let above = brief.map(|b| format!("{b}\n\n")).unwrap_or_default();
-    Ok(Some(format!("{above}{OBJECTIVE_HEADING}\n{objective}")))
+    let heading = objective_heading(&objective);
+    Ok(Some(format!("{above}{heading}\n{objective}")))
 }
 
 /// Tokens the start of a session reads whole from what was recorded: the
@@ -5684,7 +5703,7 @@ impl Store {
     }
 
     /// The brief and the objective as the start of a session shows them:
-    /// the brief, then the objective under [`OBJECTIVE_HEADING`]. `None`
+    /// the brief, then the objective under [`objective_heading`]. `None`
     /// when there is neither.
     pub fn project_text(&self) -> Result<Option<String>> {
         project_text(&self.conn)

@@ -1939,7 +1939,7 @@ fn a_decision_that_diverges_from_the_objective_goes_to_the_owner() {
     assert!(
         todo.starts_with(&format!(
             "project:\n{}\n{objective}\n",
-            nomd_core::OBJECTIVE_HEADING
+            nomd_core::objective_heading(objective)
         )),
         "{todo}"
     );
@@ -2040,25 +2040,39 @@ fn a_decision_unchecked_against_the_objective_is_not_created() {
 /// #668 (the owner's answer of 20/12/2026): with no judge, a decision
 /// while the project has an objective takes the agent's own reading in
 /// `objective`: refused without it, with the objective to read it
-/// against; `diverges` creates it with a question to the owner.
+/// against; `diverges` creates it with a question to the owner. The
+/// reading names the version of the objective it is of
+/// (`objective_version`, which todo shows): one of a version the owner
+/// rewrote since is refused (review of fab0c21).
 #[test]
 fn a_decision_no_judge_checked_takes_the_agents_reading() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("state.db");
+    let objective = "Never lose an upload.";
     Store::open(&db, Actor::default())
         .unwrap()
-        .set_objective("Never lose an upload.")
+        .set_objective(objective)
         .unwrap();
+    let version = nomd_core::objective_version(objective);
     let mut c = Client::spawn(&db);
     c.initialize();
+    let todo = c.ok("todo", json!({}));
+    assert!(
+        todo.contains(&format!("Objective, version {version} (")),
+        "{todo}"
+    );
     let refused = c.refused(
         "create_item",
         json!({"kind": "decision", "title": "Uploads are never retried"}),
     );
+    let again =
+        format!("with objective: \"agrees\" or \"diverges\", and objective_version: \"{version}\"");
     assert!(
         refused.contains("not created: no judge runs here")
-            && refused.contains("with objective: \"agrees\", or objective: \"diverges\"")
-            && refused.contains("The objective:\nNever lose an upload."),
+            && refused.contains(&again)
+            && refused.contains(&format!(
+                "The objective, version {version}:\nNever lose an upload."
+            )),
         "{refused}"
     );
     let wrong = c.refused(
@@ -2066,13 +2080,28 @@ fn a_decision_no_judge_checked_takes_the_agents_reading() {
         json!({"kind": "decision", "title": "Uploads are never retried", "objective": "maybe"}),
     );
     assert!(wrong.contains("agrees or diverges"), "{wrong}");
+    // A reading that names no version of the objective: refused.
+    let unnamed = c.refused(
+        "create_item",
+        json!({
+            "kind": "decision",
+            "title": "Uploads are never retried",
+            "objective": "agrees"
+        }),
+    );
+    assert!(
+        unnamed.contains("does not name the version of the objective you read")
+            && unnamed.contains(&again),
+        "{unnamed}"
+    );
     assert_eq!(c.ok("list_items", json!({})).trim(), "(nothing)");
     let out = c.ok(
         "create_item",
         json!({
             "kind": "decision",
             "title": "Uploads are never retried",
-            "objective": "diverges"
+            "objective": "diverges",
+            "objective_version": version
         }),
     );
     assert!(
@@ -2087,15 +2116,62 @@ fn a_decision_no_judge_checked_takes_the_agents_reading() {
         json!({
             "kind": "decision",
             "title": "Failed uploads are kept",
-            "objective": "agrees"
+            "objective": "agrees",
+            "objective_version": version
         }),
     );
     assert_eq!(out, "created #3");
+    // The owner rewrites the objective after the agent read it: its
+    // agreement, of the version before, is not taken (the decision could
+    // diverge from the new one), and the refusal brings the new one.
+    let rewritten = "Ship fast, whatever is lost.";
+    Store::open(&db, Actor::default())
+        .unwrap()
+        .set_objective(rewritten)
+        .unwrap();
+    let now = nomd_core::objective_version(rewritten);
+    let stale = c.refused(
+        "create_item",
+        json!({
+            "kind": "decision",
+            "title": "Uploads are retried forever",
+            "objective": "agrees",
+            "objective_version": version
+        }),
+    );
+    assert!(
+        stale.contains(&format!(
+            "is of its version {version}, and the objective is version {now} now: it changed \
+             since you read it"
+        )) && stale.ends_with(&format!("The objective, version {now}:\n{rewritten}")),
+        "{stale}"
+    );
+    let out = c.ok(
+        "create_item",
+        json!({
+            "kind": "decision",
+            "title": "Uploads are retried forever",
+            "objective": "diverges",
+            "objective_version": now
+        }),
+    );
+    assert!(
+        out.starts_with("created #4\nnote: you read decision #4"),
+        "{out}"
+    );
     c.close();
     let s = Store::open(&db, Actor::default()).unwrap();
     let task = s.show(2).unwrap();
     assert_eq!(task.item.status, nomd_core::Status::AwaitingOwner);
     assert!(task.links.iter().any(|l| l.outgoing && l.other_id == 1));
+    assert!(
+        s.show(5)
+            .unwrap()
+            .item
+            .body
+            .unwrap_or_default()
+            .contains(&format!("Objective:\n{rewritten}"))
+    );
 }
 
 /// #668: a decision read against an objective that changed before its

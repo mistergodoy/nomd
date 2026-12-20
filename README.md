@@ -389,6 +389,9 @@ nomd context --prompt "fix the upload retry" # shows what the judge kept and dro
   checks it: a decision is refused until the agent gives its own reading
   against the objective (`--objective agrees|diverges`, `objective` in
   `create_item`), and one it reads as diverging goes to you the same way.
+  The reading names the version of the objective it is of (shown with the
+  objective: `--objective-version`, `objective_version`), and one of a
+  version you have since rewritten is refused, with the objective as it is.
   `nomd import-md` checks each decision it brings the same way (with no
   judge, every one goes to you). Against an objective
   written for the test, 12 decisions written to diverge from it came from

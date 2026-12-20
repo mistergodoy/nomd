@@ -961,7 +961,7 @@ fn the_brief_is_one_text_with_its_history() {
 #[test]
 fn the_objective_comes_below_the_brief() {
     use nomd_core::context::{DEFAULT_COUNTER, START_BUDGET};
-    use nomd_core::{OBJECTIVE_HEADING, OBJECTIVE_MAX_CHARS};
+    use nomd_core::{OBJECTIVE_MAX_CHARS, objective_heading, objective_version};
     let mut s = store();
     assert_eq!(s.objective().unwrap(), None);
     assert_eq!(s.project_text().unwrap(), None);
@@ -970,15 +970,23 @@ fn the_objective_comes_below_the_brief() {
         !s.set_objective("  Local memory for any agent. ").unwrap(),
         "same text"
     );
-    // Alone, it is the whole project text, under its heading.
+    // Alone, it is the whole project text, under its heading, which names
+    // its version (the start of its SHA-256: stable across builds).
+    let heading = objective_heading("Local memory for any agent.");
+    assert_eq!(objective_version(" abc "), "ba7816bf");
+    let version = objective_version("Local memory for any agent.");
+    assert!(
+        heading.starts_with(&format!("Objective, version {version} (")),
+        "{heading}"
+    );
     assert_eq!(
         s.project_text().unwrap().as_deref(),
-        Some(format!("{OBJECTIVE_HEADING}\nLocal memory for any agent.").as_str())
+        Some(format!("{heading}\nLocal memory for any agent.").as_str())
     );
     s.set_brief("A tracker for agents.").unwrap();
     assert_eq!(
         s.project_text().unwrap().unwrap(),
-        format!("A tracker for agents.\n\n{OBJECTIVE_HEADING}\nLocal memory for any agent.")
+        format!("A tracker for agents.\n\n{heading}\nLocal memory for any agent.")
     );
     let text = s
         .context_start(START_BUDGET, &DEFAULT_COUNTER)
@@ -987,7 +995,7 @@ fn the_objective_comes_below_the_brief() {
     let brief = text.find("## project\nA tracker for agents.").unwrap();
     let objective = text.find("Local memory for any agent.").unwrap();
     assert!(brief < objective, "{text}");
-    assert!(text.contains(OBJECTIVE_HEADING), "{text}");
+    assert!(text.contains(&heading), "{text}");
     // The brief alone reads as before.
     let mut b = store();
     b.set_brief("A tracker for agents.").unwrap();

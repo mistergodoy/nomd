@@ -38,7 +38,7 @@ pub use model::{
 };
 pub use store::{
     Actor, Answered, AskOwner, BRIEF_MAX_CHARS, CallOrigin, Compaction, Interrupt, Kept,
-    OBJECTIVE_HEADING, OBJECTIVE_MAX_CHARS, OpenedBy, Opener, OwnerQuestion, ReturnedPriority,
-    SessionKey, SessionSeen, Store, TodoView, WAIT_MARK, choice_line, conversation_holder,
-    session_holder,
+    OBJECTIVE_MAX_CHARS, OpenedBy, Opener, OwnerQuestion, ReturnedPriority, SessionKey,
+    SessionSeen, Store, TodoView, WAIT_MARK, choice_line, conversation_holder, objective_heading,
+    objective_version, session_holder,
 };

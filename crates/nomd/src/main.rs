@@ -121,11 +121,18 @@ enum Command {
         #[arg(long = "not-same-as")]
         not_same_as: Vec<i64>,
         /// A decision: your own reading of it against the project
-        /// objective. Required when no judge runs and the project has an
-        /// objective (the refusal says so, with the objective); diverges
-        /// creates it with a question to the owner, with a judge too.
+        /// objective, with --objective-version. Required when no judge
+        /// runs and the project has an objective (the refusal says so,
+        /// with the objective); diverges creates it with a question to the
+        /// owner, with a judge too.
         #[arg(long, value_enum, value_name = "READING")]
         objective: Option<similar::OwnReading>,
+        /// With --objective: the version of the objective you read it
+        /// against, as `nomd objective`, the start of the session or the
+        /// refusal shows it. A reading of another version (the objective
+        /// changed since) is refused, with the objective as it is now.
+        #[arg(long, requires = "objective", value_name = "VERSION")]
+        objective_version: Option<String>,
     },
     /// The live items whose text (title, body, resolution) cites `#N` with
     /// no link, each with what it cites (#240): to review what was written
@@ -514,9 +521,9 @@ enum Command {
         clear: bool,
     },
     /// Show the project objective (where it wants to go, its mission: read
-    /// below the brief at the start of every session), or replace it. Every
-    /// new decision is checked against it; one that diverges goes to the
-    /// owner as a question.
+    /// below the brief at the start of every session), with its version,
+    /// or replace it. Every new decision is checked against it; one that
+    /// diverges goes to the owner as a question.
     Objective {
         /// The new objective.
         #[arg(long, conflicts_with_all = ["file", "clear"])]
@@ -1786,7 +1793,14 @@ fn dispatch(
             every,
             not_same_as,
             objective,
+            objective_version,
         } => {
+            // The agent's reading against the objective (#668), with the
+            // version of the objective it is of (review of fab0c21).
+            let own = objective.map(|reading| similar::AgentReading {
+                reading,
+                version: objective_version,
+            });
             let mut new = NewItem::new(kind, title);
             new.due = due;
             new.every = every;
@@ -1860,7 +1874,7 @@ fn dispatch(
                 new,
                 &found,
                 read.as_ref().map(|r| r.as_deref()),
-                objective,
+                own.as_ref(),
                 Via::Cli,
             )?;
             let id = created.id;
@@ -2604,7 +2618,9 @@ fn dispatch(
                     }
                 }
                 None => match store.objective()? {
-                    Some(o) => outln!("{o}"),
+                    // With its version, which a reading of a decision
+                    // against it names (`add --objective-version`, #668).
+                    Some(o) => outln!("{o}\n(version {})", nomd_core::objective_version(&o)),
                     None => outln!(
                         "(no objective yet: nomd objective --set TEXT or --file PATH; where the \
                          project wants to go, which every new decision is checked against)"

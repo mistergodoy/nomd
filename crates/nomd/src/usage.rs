@@ -90,9 +90,9 @@ pub const CLI: &[Entry] = &[
                 "O juiz leu como o #12; conferido, não é o mesmo: cria assim mesmo.",
             ),
             ex(
-                r#"nomd add "Uploads go through a queue" -k decision --objective agrees"#,
-                "No judge runs and the project has an objective: your reading of the decision against it (diverges asks the owner).",
-                "Sem juiz e com objetivo no projeto: sua leitura da decisão contra ele (diverges pergunta ao dono).",
+                r#"nomd add "Uploads go through a queue" -k decision --objective agrees --objective-version 1a2b3c4d"#,
+                "No judge runs and the project has an objective: your reading of the decision against it, and the version of the objective you read (diverges asks the owner).",
+                "Sem juiz e com objetivo no projeto: sua leitura da decisão contra ele e a versão do objetivo que você leu (diverges pergunta ao dono).",
             ),
         ],
     },
@@ -858,10 +858,14 @@ pub const CLI: &[Entry] = &[
     Entry {
         name: "objective",
         pt: "Mostra o objetivo do projeto (aonde ele quer chegar, a missão: lido abaixo do brief \
-             no início de toda sessão) ou o substitui. Toda decisão nova é conferida com ele; a que \
-             diverge vai para o dono como pergunta",
+             no início de toda sessão), com a versão dele, ou o substitui. Toda decisão nova é \
+             conferida com ele; a que diverge vai para o dono como pergunta",
         examples: &[
-            ex("nomd objective", "Show it.", "Mostra o objetivo."),
+            ex(
+                "nomd objective",
+                "Show it, with its version.",
+                "Mostra o objetivo, com a versão.",
+            ),
             ex(
                 r#"nomd objective --set "A memory for coding agents that any harness can use, local and private""#,
                 "Set it, in the owner's words.",
@@ -1095,9 +1099,9 @@ pub const MCP: &[Entry] = &[
                 "Recusado como o mesmo que o #12; conferido, não é: cria assim mesmo.",
             ),
             ex(
-                r#"{"title": "Only Claude Code is supported", "kind": "decision", "objective": "diverges"}"#,
-                "No judge runs and the project has an objective: your reading of the decision against it. diverges records it with a question to the owner.",
-                "Sem juiz e com objetivo no projeto: sua leitura da decisão contra ele. diverges grava com uma pergunta ao dono.",
+                r#"{"title": "Only Claude Code is supported", "kind": "decision", "objective": "diverges", "objective_version": "1a2b3c4d"}"#,
+                "No judge runs and the project has an objective: your reading of the decision against it, and the version of the objective you read. diverges records it with a question to the owner.",
+                "Sem juiz e com objetivo no projeto: sua leitura da decisão contra ele e a versão do objetivo que você leu. diverges grava com uma pergunta ao dono.",
             ),
         ],
     },
