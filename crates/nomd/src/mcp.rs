@@ -645,7 +645,7 @@ impl Nomd {
     /// The decisions and notes the work on item `id` needs (#97), as
     /// `claim` lists them, recorded as brought by `via`; empty when there
     /// is none or they could not be worked out (the call stands anyway).
-    fn related(store: &Store, id: i64, via: &str) -> String {
+    fn related(store: &mut Store, id: i64, via: &str) -> String {
         let judge = crate::relevance::from_env();
         store
             .context_related(
@@ -670,7 +670,7 @@ impl Nomd {
 
     /// The one-line hint `piece` (#221), the first time in this
     /// conversation; empty after that.
-    fn hint(store: &Store, piece: Piece, via: &str, text: &str) -> String {
+    fn hint(store: &mut Store, piece: Piece, via: &str, text: &str) -> String {
         store
             .hint_once(piece, via, text, &nomd_core::context::DEFAULT_COUNTER)
             .ok()

@@ -720,7 +720,7 @@ fn a_handoff_rewritten_after_it_was_read_is_given_again() {
 #[test]
 fn a_resume_brings_a_handoff_rewritten_after_the_start_again() {
     use nomd_core::context::{DEFAULT_COUNTER, START_BUDGET};
-    let resume = |s: &Store| {
+    let resume = |s: &mut Store| {
         s.context_resume(START_BUDGET, &DEFAULT_COUNTER)
             .unwrap()
             .text
@@ -732,20 +732,20 @@ fn a_resume_brings_a_handoff_rewritten_after_the_start_again() {
     let c = s.actor().session_id.unwrap();
 
     // Unchanged: the conversation has it, the resume does not repeat it.
-    assert!(!resume(&s).contains("did A"));
+    assert!(!resume(&mut s).contains("did A"));
 
     // A, still open, writes it again; C is resumed.
     s.set_session(Some(a));
     s.record_session("did A and more", "do A3").unwrap();
     s.set_session(Some(c));
-    let text = resume(&s);
+    let text = resume(&mut s);
     assert!(
         text.contains("did A and more") && text.contains("do A3"),
         "{text}"
     );
     assert!(s.handoff_given(a).unwrap());
     // Given now: the next resume does not repeat it.
-    assert!(!resume(&s).contains("did A"));
+    assert!(!resume(&mut s).contains("did A"));
 
     // C records its own and takes A's over.
     s.record_session("did C", "do C2").unwrap();

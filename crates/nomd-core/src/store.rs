@@ -511,8 +511,9 @@ impl Store {
     /// the one the connection reads in it, and the next write of the store
     /// undoes it before it begins, or is refused. A write that goes around
     /// the Store's (the record of a tool call, what the hooks note of a
-    /// session) asks first too (`Store::check_atomic`, review of
-    /// 94dcce8), before it reads what decides it (review of 55f359a):
+    /// session, what is recorded as given to the conversation: a context,
+    /// a text, review of edfadf8) asks first too (`Store::check_atomic`,
+    /// review of 94dcce8), before it reads what decides it (review of 55f359a):
     /// refused while the transaction is doomed and, stranded, it undoes it
     /// before it reads and writes, or is refused; it never writes, and
     /// says it wrote, in what is undone after it, nor writes what it read
@@ -733,7 +734,9 @@ impl Store {
     /// Every write that goes around the Store's write path, made with the
     /// connection directly (the record of a tool call, what the hooks note
     /// of a session, the reads counted, the parts of an archived file
-    /// read), asks here before it writes (review of 94dcce8): otherwise it
+    /// read, the contexts and texts recorded as given, a compaction taken,
+    /// the search index rebuilt),
+    /// asks here before it writes (review of 94dcce8): otherwise it
     /// would write in the transaction doomed or stranded, say it wrote, and
     /// be undone with it. And before it reads what decides the write
     /// (review of 55f359a): a read in a transaction stranded sees what the
@@ -967,8 +970,11 @@ impl Store {
 
     /// Recomputes every search column and rebuilds the FTS indexes.
     /// Happens on its own when the normalization version changes; this
-    /// forces it (repair).
+    /// forces it (repair). Its own transaction, around the Store's: a
+    /// transaction left stranded is undone first (`Store::check_atomic`),
+    /// not left to refuse its `BEGIN`.
     pub fn reindex(&mut self) -> Result<()> {
+        self.check_atomic()?;
         crate::search::reindex(&mut self.conn)
     }
 
@@ -5471,8 +5477,11 @@ impl Store {
     /// number of processes may take the same compaction, at the same time
     /// or one after another: the epoch advances for the first only. One
     /// taken before is known without the write lock: a token, once in,
-    /// never leaves.
+    /// never leaves. What it reads first decides the write: read with
+    /// nothing stranded (`Store::check_atomic`, review of edfadf8), not
+    /// a session or a token that the next write of the store undoes.
     pub fn take_compaction(&mut self, external_id: &str, token: &str) -> Result<Compaction> {
+        self.check_atomic()?;
         let Some(id) = self
             .conn
             .query_row(
@@ -6730,6 +6739,84 @@ mod tests {
         assert_eq!(s.get_item(id).unwrap().title, "Parser");
         let main = Some("main".to_owned());
         assert_eq!(bases(&s), (main.clone(), main));
+        takes_the_write_lock(&other).unwrap();
+    }
+
+    /// What is recorded as given to the conversation asks `check_atomic`
+    /// before it reads too (review of edfadf8): after a transaction left
+    /// stranded, a text, a hint, a context and a compaction go by what the
+    /// database has, and stay. Before, `record_text` read the epoch a
+    /// `reset_context` in the transaction moved, wrote in it and said it
+    /// recorded the text, which the next write undid; `hint_once` found
+    /// the hint recorded in it and gave none; the start context and the
+    /// compaction read in it and were refused at their own `BEGIN`, as was
+    /// the search index rebuilt.
+    #[test]
+    fn what_is_given_asks_before_it_reads() {
+        use crate::context::{DEFAULT_COUNTER, Piece};
+        let (_dir, mut s, _id, other) = store_and_other();
+        let session = s.start_session(Some("conversation")).unwrap();
+        s.set_session(Some(session));
+        let epoch = s.context_epoch().unwrap();
+        let refusals = Arc::new(AtomicUsize::new(0));
+        refuse_rollbacks(&mut s, true, false, &refusals);
+        let given = |piece: Piece| -> Vec<i64> {
+            other
+                .prepare("SELECT epoch FROM injections WHERE piece = ?1 ORDER BY id")
+                .unwrap()
+                .query_map([piece], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+
+        strand(&mut s, &refusals, Store::reset_context);
+        assert_eq!(s.context_epoch().unwrap(), epoch + 1, "in it");
+        s.record_text(
+            "stop",
+            Piece::Stop,
+            Some("Stop"),
+            "Hand off.",
+            &DEFAULT_COUNTER,
+        )
+        .unwrap();
+        assert!(s.connection().is_autocommit(), "undone first");
+        assert_eq!(given(Piece::Stop), [epoch]);
+
+        let hint = |s: &mut Store| {
+            s.hint_once(Piece::HintStart, "MCP show", "Start it.", &DEFAULT_COUNTER)
+                .unwrap()
+        };
+        strand(&mut s, &refusals, |s| {
+            assert!(hint(s).is_some());
+            Ok(())
+        });
+        assert_eq!(hint(&mut s).as_deref(), Some("Start it."));
+        assert!(s.connection().is_autocommit(), "undone first");
+        assert_eq!(given(Piece::HintStart), [epoch]);
+        assert_eq!(hint(&mut s), None, "given once");
+
+        strand(&mut s, &refusals, Store::reset_context);
+        let start = s.context_start(4000, &DEFAULT_COUNTER).unwrap();
+        assert!(!start.text.is_empty());
+        assert!(s.connection().is_autocommit(), "undone first");
+        assert_eq!(given(Piece::Guide), [epoch]);
+
+        strand(&mut s, &refusals, Store::reset_context);
+        let taken = s.take_compaction("conversation", "compaction-1").unwrap();
+        assert!(matches!(taken, Compaction::Opened), "{taken:?}");
+        let committed: i64 = other
+            .query_row(
+                "SELECT context_epoch FROM sessions WHERE id = ?1",
+                [session],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(committed, epoch + 1);
+
+        strand(&mut s, &refusals, Store::reset_context);
+        s.reindex().unwrap();
+        assert!(s.connection().is_autocommit(), "undone first");
         takes_the_write_lock(&other).unwrap();
     }
 }

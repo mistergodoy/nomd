@@ -2870,7 +2870,7 @@ fn install_handoff_skill(root: &Path) -> Result<()> {
 
 /// `nomd context --prompt ... --judge compare`: the mechanical selection,
 /// then what each judge keeps of the entries sent to it, and its time.
-fn compare_judges(store: &Store, prompt: &str, cwd: &Path, budget: usize) -> Result<()> {
+fn compare_judges(store: &mut Store, prompt: &str, cwd: &Path, budget: usize) -> Result<()> {
     use nomd_core::context::DEFAULT_COUNTER;
     use std::time::Instant;
     let changed = git::changed_files(cwd);

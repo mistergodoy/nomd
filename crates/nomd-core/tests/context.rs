@@ -40,7 +40,7 @@ fn item(s: &mut Store, kind: Kind, title: &str, body: Option<&str>, files: &[&st
     s.create_item(n).unwrap()
 }
 
-fn prompt(s: &Store, text: &str) -> String {
+fn prompt(s: &mut Store, text: &str) -> String {
     s.context_prompt(text, &[], PROMPT_BUDGET, &DEFAULT_COUNTER)
         .unwrap()
         .text
@@ -136,7 +136,7 @@ fn start_brings_rules_handoff_and_work_in_progress_once() {
 
     // A title line does not count as given: a message about the item
     // still brings its body.
-    let p = prompt(&s, &format!("continue #{wip}"));
+    let p = prompt(&mut s, &format!("continue #{wip}"));
     assert!(p.contains("writes settings.local.json"), "{p}");
 
     // A resume in the same epoch: nothing is repeated, the title lines
@@ -366,7 +366,7 @@ fn prompt_selects_by_citation_path_and_text() {
     // Created before the session: not by it.
     s.ensure_session().unwrap();
     let t = prompt(
-        &s,
+        &mut s,
         &format!("see #{cited}; change store.rs for the sessão em worktrees"),
     );
     assert!(
@@ -488,7 +488,7 @@ fn blockers_and_parent_come_along() {
 
     // Created before the session: not by it.
     s.ensure_session().unwrap();
-    let t = prompt(&s, &format!("work on #{child}"));
+    let t = prompt(&mut s, &format!("work on #{child}"));
     assert!(t.contains("Epic: hooks"), "{t}");
     assert!(t.contains("Decide session linking"), "{t}");
 }
@@ -500,8 +500,8 @@ fn prompt_dedupes_until_the_item_changes_or_context_resets() {
     // Created before the session: not by it.
     s.start_session(Some("a")).unwrap();
     let q = format!("#{id}");
-    assert!(prompt(&s, &q).contains("Budget overflow"));
-    assert_eq!(prompt(&s, &q), "", "already injected");
+    assert!(prompt(&mut s, &q).contains("Budget overflow"));
+    assert_eq!(prompt(&mut s, &q), "", "already injected");
 
     // Changed by this session alone (#81): the agent made the change.
     age_injections(&s);
@@ -514,7 +514,7 @@ fn prompt_dedupes_until_the_item_changes_or_context_resets() {
         },
     )
     .unwrap();
-    assert_eq!(prompt(&s, &q), "", "own change: not again");
+    assert_eq!(prompt(&mut s, &q), "", "own change: not again");
 
     // Changed by another session: injected again, then deduped.
     s.start_session(Some("b")).unwrap();
@@ -528,13 +528,13 @@ fn prompt_dedupes_until_the_item_changes_or_context_resets() {
     .unwrap();
     s.start_session(Some("a")).unwrap();
     assert!(
-        prompt(&s, &q).contains("now with a body"),
+        prompt(&mut s, &q).contains("now with a body"),
         "changed: injected again"
     );
-    assert_eq!(prompt(&s, &q), "");
+    assert_eq!(prompt(&mut s, &q), "");
 
     s.reset_context().unwrap();
-    assert!(prompt(&s, &q).contains("Budget overflow"), "new epoch");
+    assert!(prompt(&mut s, &q).contains("Budget overflow"), "new epoch");
 }
 
 #[test]
@@ -549,7 +549,7 @@ fn what_the_session_created_is_not_given_back_to_it() {
         &[],
     );
     let q = format!("#{mine}");
-    assert_eq!(prompt(&s, &q), "", "the agent wrote it");
+    assert_eq!(prompt(&mut s, &q), "", "the agent wrote it");
 
     // Another session changes it: the agent no longer knows it as it is.
     s.start_session(Some("b")).unwrap();
@@ -562,14 +562,17 @@ fn what_the_session_created_is_not_given_back_to_it() {
     )
     .unwrap();
     s.start_session(Some("a")).unwrap();
-    assert!(prompt(&s, &q).contains("unless noise passes 50%"));
+    assert!(prompt(&mut s, &q).contains("unless noise passes 50%"));
 
     // A compaction after the creation loses it too.
     let other = item(&mut s, Kind::Note, "Pilot started on Sunday", None, &[]);
     let q = format!("#{other}");
-    assert_eq!(prompt(&s, &q), "");
+    assert_eq!(prompt(&mut s, &q), "");
     s.reset_context().unwrap();
-    assert!(prompt(&s, &q).contains("Pilot started"), "after compaction");
+    assert!(
+        prompt(&mut s, &q).contains("Pilot started"),
+        "after compaction"
+    );
 }
 
 #[test]
@@ -579,7 +582,7 @@ fn a_rule_the_session_wrote_is_not_given_back_to_it() {
     let r = s
         .create_rule("project", "Commit without asking once CI is green", true)
         .unwrap();
-    let t = prompt(&s, "next step");
+    let t = prompt(&mut s, "next step");
     assert!(
         !t.contains("Commit without asking"),
         "the agent wrote it: {t}"
@@ -590,7 +593,7 @@ fn a_rule_the_session_wrote_is_not_given_back_to_it() {
     s.set_rule_active(r, false).unwrap();
     s.set_rule_active(r, true).unwrap();
     s.start_session(Some("a")).unwrap();
-    let t = prompt(&s, "next step");
+    let t = prompt(&mut s, "next step");
     assert!(t.contains("Commit without asking"), "changed by b: {t}");
 
     // Switched on by this session: it knows the rule as it is.
@@ -603,7 +606,7 @@ fn a_rule_the_session_wrote_is_not_given_back_to_it() {
             [],
         )
         .unwrap();
-    let t = prompt(&s, "next step");
+    let t = prompt(&mut s, "next step");
     assert!(
         !t.contains("Commit without asking"),
         "switched on here: {t}"
@@ -611,7 +614,7 @@ fn a_rule_the_session_wrote_is_not_given_back_to_it() {
 
     // A compaction after the write brings it back.
     s.reset_context().unwrap();
-    let t = prompt(&s, "next step");
+    let t = prompt(&mut s, "next step");
     assert!(t.contains("Commit without asking"), "after compaction: {t}");
 }
 
@@ -645,9 +648,12 @@ fn one_common_word_is_not_enough() {
     item(&mut s, Kind::Note, "Migração do banco para WAL", None, &[]);
     // Created before the session: not by it.
     s.ensure_session().unwrap();
-    let t = prompt(&s, "qual o estado do banco de testes e da documentação?");
+    let t = prompt(
+        &mut s,
+        "qual o estado do banco de testes e da documentação?",
+    );
     assert_eq!(t, "", "only 'banco' matches");
-    let t = prompt(&s, "o banco está em WAL?");
+    let t = prompt(&mut s, "o banco está em WAL?");
     assert!(t.contains("Migração"), "{t}");
 }
 
@@ -670,7 +676,7 @@ fn one_name_in_the_title_is_enough() {
     );
     // Created before the session: not by it.
     s.ensure_session().unwrap();
-    let t = prompt(&s, "vamos trocar o banco para postgresql?");
+    let t = prompt(&mut s, "vamos trocar o banco para postgresql?");
     assert!(t.contains("não PostgreSQL"), "name in the title: {t}");
     assert!(!t.contains("README"), "name only in the body: {t}");
 }
@@ -720,13 +726,13 @@ fn closed_work_does_not_set_the_bar_of_the_text_match() {
             &[],
         );
         // No session yet: nothing is recorded as given.
-        let t = prompt(&s, ask);
+        let t = prompt(&mut s, ask);
         assert!(t.contains("backoff queue fails"), "{t}");
         assert!(!t.contains("Transfers resume"), "far below the bug: {t}");
 
         close(&mut s, bug);
         s.ensure_session().unwrap();
-        let t = prompt(&s, ask);
+        let t = prompt(&mut s, ask);
         assert!(!t.contains("backoff queue fails"), "{t}");
         assert!(
             t.contains("Transfers resume"),
@@ -832,7 +838,7 @@ fn priority_and_work_in_progress_do_not_lift_an_item_past_the_threshold() {
     assert!(!ctx.text.contains("Upload retry of chunks"), "{}", ctx.text);
     assert!(!ctx.text.contains("chunk size"), "{}", ctx.text);
     assert_eq!(judge.asked.borrow()[0].2, [format!("#{best}")]);
-    let t = prompt(&s, ask);
+    let t = prompt(&mut s, ask);
     assert!(!t.contains("Upload retry of chunks"), "no judge: {t}");
 
     // The text match is there, below the threshold: with the diff it adds
@@ -885,9 +891,9 @@ fn without_a_session_nothing_is_recorded() {
     let mut s = store();
     let id = item(&mut s, Kind::Task, "Anything", None, &[]);
     let q = format!("#{id}");
-    assert!(prompt(&s, &q).contains("Anything"));
+    assert!(prompt(&mut s, &q).contains("Anything"));
     assert!(
-        prompt(&s, &q).contains("Anything"),
+        prompt(&mut s, &q).contains("Anything"),
         "no dedupe without session"
     );
     let n: i64 = s
@@ -1242,7 +1248,7 @@ fn a_weak_entry_the_conversation_has_brings_no_blocker_or_parent() {
     };
 
     // The judge answers on the note alone and keeps it.
-    let (s, parent, blocker, note) = setup();
+    let (mut s, parent, blocker, note) = setup();
     let judge = FakeJudge::new(&[format!("#{note}")], false);
     let ctx = s
         .context_prompt_with(ask, &[], PROMPT_BUDGET, &DEFAULT_COUNTER, Some(&judge))
@@ -1277,7 +1283,7 @@ fn a_weak_entry_the_conversation_has_brings_no_blocker_or_parent() {
     // No judge, or one that failed: the mechanical selection.
     let failing = FakeJudge::new(&[], true);
     for judge in [None, Some(&failing as &dyn RelevanceJudge)] {
-        let (s, parent, blocker, _) = setup();
+        let (mut s, parent, blocker, _) = setup();
         let ctx = s
             .context_prompt_with(ask, &[], PROMPT_BUDGET, &DEFAULT_COUNTER, judge)
             .unwrap();
@@ -1456,7 +1462,7 @@ fn start_tells_the_time_and_how_long_things_have_been_so() {
     assert!(!t.contains("Write it up"), "{t}");
 
     // A decision brought by a message says when it was recorded.
-    let p = prompt(&s, &format!("is #{decision} still right?"));
+    let p = prompt(&mut s, &format!("is #{decision} still right?"));
     assert!(p.contains("Jev is the judge  (recorded 20"), "{p}");
 }
 
@@ -1528,7 +1534,7 @@ fn an_item_the_conversation_has_comes_as_its_changes_until_a_compaction() {
     s.start_session(Some("b")).unwrap();
     done(&mut s, id).unwrap();
     s.start_session(Some("a")).unwrap();
-    let p = prompt(&s, &format!("is #{id} done?"));
+    let p = prompt(&mut s, &format!("is #{id} done?"));
     assert!(p.contains("changed since you got it"), "{p}");
     // From what the full show gave, not from an older version.
     assert!(p.contains("status: in_progress -> done"), "{p}");
@@ -1569,10 +1575,10 @@ fn a_change_in_the_same_second_as_the_delivery_is_not_lost() {
     s.start_session(Some("b")).unwrap();
     done(&mut s, id).unwrap();
     s.start_session(Some("a")).unwrap();
-    let p = prompt(&s, &format!("is #{id} done?"));
+    let p = prompt(&mut s, &format!("is #{id} done?"));
     assert!(p.contains("in_progress -> done"), "{p}");
     // Nothing since: not again.
-    let p = prompt(&s, &format!("and #{id}?"));
+    let p = prompt(&mut s, &format!("and #{id}?"));
     assert!(!p.contains(&format!("#{id} Retry")), "{p}");
 
     // Written before a compaction in the same second: it comes back;
@@ -1580,7 +1586,7 @@ fn a_change_in_the_same_second_as_the_delivery_is_not_lost() {
     let before = item(&mut s, Kind::Note, "Written before", None, &[]);
     s.reset_context().unwrap();
     let after = item(&mut s, Kind::Note, "Written after", None, &[]);
-    let p = prompt(&s, &format!("about #{before} and #{after}"));
+    let p = prompt(&mut s, &format!("about #{before} and #{after}"));
     assert!(p.contains("Written before"), "{p}");
     assert!(!p.contains("Written after"), "{p}");
 }
@@ -1794,7 +1800,7 @@ fn the_start_stays_under_claude_codes_limit_and_leaves_out_whole_pieces() {
 
     // The user's next message brings a rule the start left out.
     let (n, _) = outside[0];
-    let p = prompt(&s, "go on");
+    let p = prompt(&mut s, "go on");
     assert!(p.contains(&format!("Rule {n}: ")), "{p}");
 }
 
@@ -1842,12 +1848,12 @@ fn the_start_measures_as_its_harness_does() {
             .unwrap();
     }
     s.start_session(Some("a")).unwrap();
-    let start = |s: &Store, limit| {
+    let start = |s: &mut Store, limit| {
         s.context_start_within(false, START_BUDGET, START_CHARS, limit, &DEFAULT_COUNTER)
             .unwrap()
             .text
     };
-    let claude = start(&s, HookLimit::ClaudeCode);
+    let claude = start(&mut s, HookLimit::ClaudeCode);
     assert!(utf16_len(&claude) <= START_CHARS, "{claude}");
     assert!(claude.len() > 10_000, "{} bytes", claude.len());
     assert!(
@@ -1856,7 +1862,7 @@ fn the_start_measures_as_its_harness_does() {
     );
     // Another conversation, given nothing yet.
     s.start_session(Some("b")).unwrap();
-    let codex = start(&s, HookLimit::Codex);
+    let codex = start(&mut s, HookLimit::Codex);
     assert!(codex.len() <= START_CHARS, "{} bytes", codex.len());
     assert!(
         codex.contains("under the 2,500 tokens Codex passes on in full"),
@@ -1930,21 +1936,21 @@ fn a_path_rule_comes_for_files_committed_but_not_pushed() {
     .unwrap();
     s.create_rule("migrations/**", "Never edit a pushed migration", false)
         .unwrap();
-    let ask = |s: &Store| {
+    let ask = |s: &mut Store| {
         s.context_prompt("go on", &[], PROMPT_BUDGET, &DEFAULT_COUNTER)
             .unwrap()
             .text
     };
-    assert!(!ask(&s).contains("Never edit a pushed migration"));
+    assert!(!ask(&mut s).contains("Never edit a pushed migration"));
 
     std::fs::create_dir(work.join("migrations")).unwrap();
     std::fs::write(work.join("migrations").join("0002.sql"), "-- x").unwrap();
     git(&work, &["add", "."]);
     git(&work, &["commit", "-q", "-m", "migration"]);
     // Committed, clean worktree, not pushed: the rule still comes.
-    assert!(ask(&s).contains("Never edit a pushed migration"));
+    assert!(ask(&mut s).contains("Never edit a pushed migration"));
     git(&work, &["push", "-q"]);
-    assert!(!ask(&s).contains("Never edit a pushed migration"));
+    assert!(!ask(&mut s).contains("Never edit a pushed migration"));
 }
 
 /// #174: a body is never cut. Up to `BODY_MAX_CHARS` it comes whole; past
@@ -1959,7 +1965,7 @@ fn a_body_comes_whole_or_not_at_all() {
     let m = item(&mut s, Kind::Task, "Medium body", Some(&medium), &[]);
     let l = item(&mut s, Kind::Task, "Long body", Some(&long), &[]);
     s.start_session(Some("a")).unwrap();
-    let t = prompt(&s, &format!("look at #{m} and #{l}"));
+    let t = prompt(&mut s, &format!("look at #{m} and #{l}"));
     assert!(t.contains("end of the medium body"), "{t}");
     assert!(!t.contains(" …"), "{t}");
     let chars = long.chars().count();
@@ -2015,17 +2021,17 @@ fn a_rule_comes_with_its_words_and_its_commands() {
         "prepara as novas releases",
         "sobe a versão para 0.4.0 e publica",
     ] {
-        let t = prompt(&s, m);
+        let t = prompt(&mut s, m);
         assert!(t.contains("Release notes summarize"), "{m}: {t}");
     }
     // A phrase needs its words in order; a message about something else
     // does not bring it.
     for m in ["a versão nova do parser", "corrige o parser"] {
-        assert!(!prompt(&s, m).contains("Release notes"), "{m}");
+        assert!(!prompt(&mut s, m).contains("Release notes"), "{m}");
     }
     // Recorded in a session, with the signal that brought it.
     s.start_session(Some("cmd")).unwrap();
-    assert!(prompt(&s, "cria a release 0.4.0").contains("Release notes"));
+    assert!(prompt(&mut s, "cria a release 0.4.0").contains("Release notes"));
     let signals: String = s
         .connection()
         .query_row(
@@ -2038,7 +2044,7 @@ fn a_rule_comes_with_its_words_and_its_commands() {
     s.reset_context().unwrap();
 
     // Commands: once per conversation.
-    let command = |s: &Store, c: &str| {
+    let command = |s: &mut Store, c: &str| {
         s.context_command(
             c,
             Shell::Bash,
@@ -2048,18 +2054,22 @@ fn a_rule_comes_with_its_words_and_its_commands() {
         .unwrap()
         .text
     };
-    assert_eq!(command(&s, "git status"), "");
-    let t = command(&s, "cd repo && git tag -a v0.4.0 -m 'v0.4.0'");
+    assert_eq!(command(&mut s, "git status"), "");
+    let t = command(&mut s, "cd repo && git tag -a v0.4.0 -m 'v0.4.0'");
     assert!(
         t.starts_with("nomd: project rules for the command you are about to run:"),
         "{t}"
     );
     assert!(t.contains(&format!("R{r} (project): Release notes")), "{t}");
     assert!(!t.contains("Parser errors"), "{t}");
-    assert_eq!(command(&s, "git tag v0.4.1"), "", "the conversation has it");
+    assert_eq!(
+        command(&mut s, "git tag v0.4.1"),
+        "",
+        "the conversation has it"
+    );
     // A new context epoch (a compaction) brings it again.
     s.reset_context().unwrap();
-    assert!(command(&s, "GH_TOKEN=\"x y\" gh release create v0.4.0").contains("Release notes"));
+    assert!(command(&mut s, "GH_TOKEN=\"x y\" gh release create v0.4.0").contains("Release notes"));
 }
 
 /// #251: a rule that does not fit is named by its id, scope and the start
@@ -2161,19 +2171,19 @@ fn a_rule_that_does_not_fit_is_named_by_its_start() {
         .create_rule_with("project", &text(2), false, &[Command("git tag*".into())])
         .unwrap();
     s.start_session(Some("two")).unwrap();
-    let command = |s: &Store| {
+    let command = |s: &mut Store| {
         s.context_command("git tag v1", Shell::Bash, COMMAND_BUDGET, &DEFAULT_COUNTER)
             .unwrap()
             .text
     };
-    let t = command(&s);
+    let t = command(&mut s);
     assert!(t.contains(&format!("R{a} (project): {}", text(1))), "{t}");
     assert!(
         t.contains(&format!("R{b} (project): Tag rule 2: check")),
         "{t}"
     );
     assert!(!t.contains(&text(2)), "{t}");
-    let t = command(&s);
+    let t = command(&mut s);
     assert!(t.contains(&format!("R{b} (project): {}", text(2))), "{t}");
     assert!(!t.contains(&format!("R{a} ")), "{t}");
 }

@@ -108,7 +108,7 @@ fn candidates_stay_out_of_everything_that_reads_the_items() {
         )
         .unwrap();
     s.start_session(Some("cc-1")).unwrap();
-    let hidden = |s: &Store| {
+    let hidden = |s: &mut Store| {
         let todo = s.todo().unwrap();
         assert!(todo.iter().all(|i| !i.title.contains(word)));
         assert!(s.search(word, 20).unwrap().is_empty());
@@ -142,9 +142,9 @@ fn candidates_stay_out_of_everything_that_reads_the_items() {
         assert!(!prompt.contains(word), "{prompt}");
         assert!(!nomd_core::export::export(s).unwrap().contains(word));
     };
-    hidden(&s);
+    hidden(&mut s);
     verdict(&mut s, ids[0], Verdict::Confirmed);
-    hidden(&s);
+    hidden(&mut s);
 
     let made = promote(&mut s, ids[0]).unwrap().item;
     assert_eq!(s.search(word, 20).unwrap()[0].item.id, made);

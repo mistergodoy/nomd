@@ -5996,7 +5996,7 @@ mod tests {
             assert_eq!(piece_label("a piece of another version"), generic);
         }
         // The hints a show and a start bring, as the page shows them.
-        let s = store();
+        let mut s = store();
         let sid = s.actor().session_id.unwrap();
         let start = "To work on it: start 1.";
         s.hint_once(Piece::HintStart, "MCP show", start, &DEFAULT_COUNTER)

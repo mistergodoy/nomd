@@ -1140,6 +1140,10 @@ impl<'a> Builder<'a> {
         if let Some((session, epoch)) = self.session {
             // Nothing is given once the caller gave up (#314).
             crate::store::check_interrupt(self.interrupt.as_ref())?;
+            // A write around the Store's: each context asked
+            // `Store::check_atomic` before it read anything (review of
+            // edfadf8), so nothing it chose was read in a transaction left
+            // stranded, which this one's `BEGIN` would only have refused.
             let tx = self.conn.unchecked_transaction()?;
             for r in &self.records {
                 insert(
@@ -1235,8 +1239,15 @@ impl Store {
     /// `start`, `prompt`, `pulled`, `stop` or `compact`; `piece` says what it is; `via` what brought it
     /// (else the one set by [`Store::set_context_via`]). No-op without a
     /// session.
+    ///
+    /// A write around the Store's: it asks `Store::check_atomic` before it
+    /// reads the epoch and the last event it records the text with (review
+    /// of edfadf8). In a transaction left stranded (a `reset_context` in
+    /// it, its `ROLLBACK` failed) it read the epoch that transaction moved,
+    /// wrote in it and said it recorded the text, which the next write of
+    /// the store undid.
     pub fn record_text(
-        &self,
+        &mut self,
         origin: &str,
         piece: Piece,
         via: Option<&str>,
@@ -1247,6 +1258,7 @@ impl Store {
             return Ok(());
         };
         self.check_interrupt()?;
+        self.check_atomic()?;
         let record = Record {
             target: None,
             piece: Some(piece),
@@ -1915,15 +1927,21 @@ impl Store {
     /// A one-line hint (#221) the first time in this conversation (its
     /// current epoch) that `piece` comes up: `Some(text)`, recorded as
     /// pulled text with its tokens; `None` once it was given, or without a
-    /// session (nothing to tell repeats apart).
+    /// session (nothing to tell repeats apart). Whether it was given decides
+    /// the write: read with nothing stranded (`Store::check_atomic`, as
+    /// [`Store::record_text`]).
     pub fn hint_once(
-        &self,
+        &mut self,
         piece: Piece,
         via: &str,
         text: &str,
         counter: &dyn TokenCounter,
     ) -> Result<Option<String>> {
-        if self.actor().session_id.is_none() || self.text_given(piece)? {
+        if self.actor().session_id.is_none() {
+            return Ok(None);
+        }
+        self.check_atomic()?;
+        if self.text_given(piece)? {
             return Ok(None);
         }
         self.record_text("pulled", piece, Some(via), text, counter)?;
@@ -2275,7 +2293,7 @@ impl Store {
 
     /// Context for the start of a session (SessionStart hook), within
     /// `START_CHARS` (Claude Code's measure).
-    pub fn context_start(&self, budget: usize, counter: &dyn TokenCounter) -> Result<Context> {
+    pub fn context_start(&mut self, budget: usize, counter: &dyn TokenCounter) -> Result<Context> {
         self.start_context(true, budget, START_CHARS, HookLimit::ClaudeCode, counter)
     }
 
@@ -2284,7 +2302,7 @@ impl Store {
     /// is recorded and new comes (rules, handoffs, items in progress), not
     /// the guide, the brief, the open sessions or the to-do lines. Empty
     /// when nothing is new.
-    pub fn context_resume(&self, budget: usize, counter: &dyn TokenCounter) -> Result<Context> {
+    pub fn context_resume(&mut self, budget: usize, counter: &dyn TokenCounter) -> Result<Context> {
         self.start_context(false, budget, START_CHARS, HookLimit::ClaudeCode, counter)
     }
 
@@ -2293,7 +2311,7 @@ impl Store {
     /// characters: the start hook keeps room for its own notes (#244), and
     /// measures as the harness that runs it does (#649).
     pub fn context_start_within(
-        &self,
+        &mut self,
         resume: bool,
         budget: usize,
         chars: usize,
@@ -2304,13 +2322,16 @@ impl Store {
     }
 
     fn start_context(
-        &self,
+        &mut self,
         full: bool,
         budget: usize,
         chars: usize,
         limit: HookLimit,
         counter: &dyn TokenCounter,
     ) -> Result<Context> {
+        // What it reads decides what it records as given (review of
+        // edfadf8): nothing stranded is read.
+        self.check_atomic()?;
         let mark = self.event_mark()?;
         let preamble = if full {
             START_PREAMBLE
@@ -2457,12 +2478,13 @@ impl Store {
     /// it before the command runs. Recorded as a message's context, via the
     /// hook (`set_context_via`).
     pub fn context_command(
-        &self,
+        &mut self,
         command: &str,
         shell: Shell,
         budget: usize,
         counter: &dyn TokenCounter,
     ) -> Result<Context> {
+        self.check_atomic()?;
         let mark = self.event_mark()?;
         let rules: Vec<Rule> = self
             .list_rules(false)?
@@ -2491,7 +2513,7 @@ impl Store {
     }
 
     pub fn context_prompt(
-        &self,
+        &mut self,
         prompt: &str,
         changed: &[String],
         budget: usize,
@@ -2504,13 +2526,14 @@ impl Store {
     /// entries only weak signals brought (see the module doc). If the judge
     /// fails, the mechanical selection stands and `judge_error` says why.
     pub fn context_prompt_with(
-        &self,
+        &mut self,
         prompt: &str,
         changed: &[String],
         budget: usize,
         counter: &dyn TokenCounter,
         judge: Option<&dyn RelevanceJudge>,
     ) -> Result<Context> {
+        self.check_atomic()?;
         // Masked before anything reads it (#389), whoever calls: the judge
         // gets `[secret: <kind>]`, never the key, and the selection is made
         // from the message the hook sees (it masks before it records), so
@@ -2901,7 +2924,7 @@ impl Store {
     /// claimed (MCP `claim`, #97): title lines under one heading, or an
     /// empty context when there is none (see the module doc).
     pub fn context_claim(
-        &self,
+        &mut self,
         id: i64,
         counter: &dyn TokenCounter,
         judge: Option<&dyn RelevanceJudge>,
@@ -2925,12 +2948,13 @@ impl Store {
     /// [`Store::context_claim`] for whatever brought it (`via`: `MCP
     /// claim`, `MCP show`, `MCP set_status`), recorded under that name.
     pub fn context_related(
-        &self,
+        &mut self,
         id: i64,
         via: &str,
         counter: &dyn TokenCounter,
         judge: Option<&dyn RelevanceJudge>,
     ) -> Result<Context> {
+        self.check_atomic()?;
         let mark = self.event_mark()?;
         let conn = self.connection();
         let item = self.get_item(id)?;
