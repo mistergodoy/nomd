@@ -755,14 +755,23 @@ fn a_session_with_an_id_before_0030_was_opened_by_claude_codes_hooks() {
 
 /// #664: 0033 marks what the owner told to wait before the mark existed,
 /// when the reason was the mark and the wait the item has is the one their
-/// answer left: its last change of status an answer to a question
-/// (`awaiting_owner -> blocked`, not undone), and its reason the one that
-/// answer wrote. Not one blocked by hand with a reason that reads the same,
-/// nor one whose answer a branch discard undid, nor (review of ace351b) one
-/// whose reason changed since to a wait from outside that starts with the
-/// same words, nor one blocked again by hand with the owner's words after
-/// it moved on. One a branch discard put back as the answer left it is.
-/// The marked ones are released.
+/// answer left. The answer is told by its write (review of ebf6e58): in one
+/// write, from awaiting_owner to blocked, the question replaced by the
+/// reason, and its section (`Owner's answer (<date>, <via>) to: <question>`,
+/// the alternative marked `[keeps it waiting]`) appended to the body; and no
+/// change of the status or the reason since, other than one undone or a
+/// branch discard.
+///
+/// Not marked: one blocked by hand with a reason that reads the same, from
+/// in progress or (review of ebf6e58) from awaiting_owner; one whose answer
+/// a branch discard undid; one whose reason changed since to a wait from
+/// outside that starts with the same words (review of ace351b), or (review
+/// of ebf6e58) to another and back to the owner's words; one blocked again
+/// by hand with the owner's words after it moved on; one blocked by hand
+/// whose body was written right after, with an older answer in it; one
+/// whose status, reason and body were not one write. Marked: the answer as
+/// it was written, over a body with trailing whitespace, and one a branch
+/// discard put back as the answer left it. The marked ones are released.
 #[test]
 fn what_the_owner_told_to_wait_before_0033_waits_for_their_go_ahead() {
     let tmp = tempfile::tempdir().unwrap();
@@ -770,6 +779,11 @@ fn what_the_owner_told_to_wait_before_0033_waits_for_their_go_ahead() {
     let conn = old_database(&path, 32);
     let why = "the owner chose to wait (2026-12-14): wait: until you release it";
     let outside = "the owner chose to wait (2026-12-14): supplier approval";
+    // What an answer appends to the body, after a blank line.
+    let said = "Owner's answer (2026-12-14, web) to: Now?\n\
+                b) wait: until you release it [keeps it waiting]";
+    let answered = format!("Context.\n\n{said}");
+    let later = format!("{said}\n\nmore context");
     conn.execute(
         "INSERT INTO items(id, kind, title, search_title, status, blocked_reason)
          VALUES (2, 'task', 'told', 'told', 'blocked', ?1),
@@ -778,29 +792,39 @@ fn what_the_owner_told_to_wait_before_0033_waits_for_their_go_ahead() {
                 (5, 'task', 'outside', 'outside', 'blocked', 'the lawyer'),
                 (6, 'task', 'reason changed', 'reason changed', 'blocked', ?2),
                 (7, 'task', 'put back', 'put back', 'blocked', ?1),
-                (8, 'task', 'again by hand', 'again by hand', 'blocked', ?1)",
+                (8, 'task', 'again by hand', 'again by hand', 'blocked', ?1),
+                (9, 'task', 'asked, by hand', 'asked, by hand', 'blocked', ?1),
+                (10, 'task', 'and back', 'and back', 'blocked', ?1),
+                (11, 'task', 'body apart', 'body apart', 'blocked', ?1),
+                (12, 'task', 'not one write', 'not one write', 'blocked', ?1)",
         [why, outside],
     )
     .unwrap();
-    // As an answer writes them: the status, then the reason.
+    // As an answer writes them: the status, the reason, the alternatives
+    // taken off, then the body.
     conn.execute(
         "INSERT INTO events(target_type, target_id, action, field, old_value, new_value,
                             branch, reverted_at)
          VALUES ('item', '2', 'update', 'status', 'awaiting_owner', 'blocked', 'main', NULL),
                 ('item', '2', 'update', 'blocked_reason', 'Now?', ?1, 'main', NULL),
+                ('item', '2', 'update', 'choices', 'a\tnow\nb\twait', NULL, 'main', NULL),
+                ('item', '2', 'update', 'body', 'Context.\n  ', ?3, 'main', NULL),
                 ('item', '3', 'update', 'status', 'in_progress', 'blocked', 'main', NULL),
                 ('item', '3', 'update', 'blocked_reason', NULL, ?1, 'main', NULL),
                 ('item', '4', 'update', 'status', 'awaiting_owner', 'blocked', 'main',
                  '2026-12-15T00:00:00Z'),
                 ('item', '4', 'update', 'blocked_reason', 'Now?', ?1, 'main',
                  '2026-12-15T00:00:00Z'),
+                ('item', '4', 'update', 'body', NULL, ?4, 'main', '2026-12-15T00:00:00Z'),
                 ('item', '5', 'update', 'status', 'awaiting_owner', 'blocked', 'main', NULL),
                 ('item', '5', 'update', 'blocked_reason', 'Now?', 'the lawyer', 'main', NULL),
                 ('item', '6', 'update', 'status', 'awaiting_owner', 'blocked', 'main', NULL),
                 ('item', '6', 'update', 'blocked_reason', 'Now?', ?1, 'main', NULL),
+                ('item', '6', 'update', 'body', NULL, ?4, 'main', NULL),
                 ('item', '6', 'update', 'blocked_reason', ?1, ?2, 'main', NULL),
                 ('item', '7', 'update', 'status', 'awaiting_owner', 'blocked', 'main', NULL),
                 ('item', '7', 'update', 'blocked_reason', 'Now?', ?1, 'main', NULL),
+                ('item', '7', 'update', 'body', NULL, ?4, 'main', NULL),
                 ('item', '7', 'update', 'status', 'blocked', 'open', 'feat',
                  '2026-12-15T00:00:00Z'),
                 ('item', '7', 'update', 'blocked_reason', ?1, NULL, 'feat',
@@ -809,11 +833,27 @@ fn what_the_owner_told_to_wait_before_0033_waits_for_their_go_ahead() {
                 ('item', '7', 'update', 'blocked_reason', NULL, ?1, 'discard:feat', NULL),
                 ('item', '8', 'update', 'status', 'awaiting_owner', 'blocked', 'main', NULL),
                 ('item', '8', 'update', 'blocked_reason', 'Now?', ?1, 'main', NULL),
+                ('item', '8', 'update', 'body', NULL, ?4, 'main', NULL),
                 ('item', '8', 'update', 'status', 'blocked', 'open', 'main', NULL),
                 ('item', '8', 'update', 'blocked_reason', ?1, NULL, 'main', NULL),
                 ('item', '8', 'update', 'status', 'open', 'blocked', 'main', NULL),
-                ('item', '8', 'update', 'blocked_reason', NULL, ?1, 'main', NULL)",
-        [why, outside],
+                ('item', '8', 'update', 'blocked_reason', NULL, ?1, 'main', NULL),
+                ('item', '9', 'update', 'status', 'awaiting_owner', 'blocked', 'main', NULL),
+                ('item', '9', 'update', 'blocked_reason', 'Now?', ?1, 'main', NULL),
+                ('item', '9', 'update', 'choices', 'a\tnow\nb\twait', NULL, 'main', NULL),
+                ('item', '10', 'update', 'status', 'awaiting_owner', 'blocked', 'main', NULL),
+                ('item', '10', 'update', 'blocked_reason', 'Now?', ?1, 'main', NULL),
+                ('item', '10', 'update', 'body', NULL, ?4, 'main', NULL),
+                ('item', '10', 'update', 'blocked_reason', ?1, 'the lawyer', 'main', NULL),
+                ('item', '10', 'update', 'blocked_reason', 'the lawyer', ?1, 'main', NULL),
+                ('item', '11', 'update', 'status', 'awaiting_owner', 'blocked', 'main', NULL),
+                ('item', '11', 'update', 'blocked_reason', 'Now?', ?1, 'main', NULL),
+                ('item', '11', 'update', 'body', ?4, ?5, 'main', NULL),
+                ('item', '12', 'update', 'status', 'awaiting_owner', 'blocked', 'main', NULL),
+                ('item', '12', 'update', 'blocked_reason', 'Now?', ?1, 'main', NULL),
+                ('item', '1', 'update', 'title', 'kept', 'kept on', 'main', NULL),
+                ('item', '12', 'update', 'body', NULL, ?4, 'main', NULL)",
+        rusqlite::params![why, outside, answered, said, later],
     )
     .unwrap();
     drop(conn);
@@ -823,7 +863,7 @@ fn what_the_owner_told_to_wait_before_0033_waits_for_their_go_ahead() {
     let mut told: Vec<i64> = s.owner_waits().unwrap().iter().map(|i| i.id).collect();
     told.sort_unstable();
     assert_eq!(told, [2, 7]);
-    let marked: Vec<i64> = (1..=8)
+    let marked: Vec<i64> = (1..=12)
         .filter(|&id| s.get_item(id).unwrap().owner_wait)
         .collect();
     assert_eq!(marked, [2, 7]);
