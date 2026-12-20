@@ -207,11 +207,14 @@ fn two_connections_creating_a_database_migrate_it_once() {
 /// the one its last step reached and the fingerprint of what it left. A
 /// creation leaves none.
 fn migrating(path: &Path) -> Option<String> {
+    meta(path, "migrating")
+}
+
+/// The value of `key` in `meta` of the database at `path`.
+fn meta(path: &Path, key: &str) -> Option<String> {
     Connection::open(path)
         .unwrap()
-        .query_row("SELECT value FROM meta WHERE key = 'migrating'", [], |r| {
-            r.get(0)
-        })
+        .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
         .optional()
         .unwrap()
 }
@@ -224,11 +227,20 @@ fn migrating(path: &Path) -> Option<String> {
 /// older binary of that version wrote to meanwhile ("written where it
 /// stopped"), without moving the version on, is copied before it goes on,
 /// with what that binary wrote: the creation's mark at the version took
-/// it for one being created, and the item went without a copy.
+/// it for one being created, and the item went without a copy. Builds of
+/// before the mark of a migration left that mark of a creation where they
+/// stopped (`creating` in `meta`, "stopped by an earlier build"): it is
+/// nothing to keep, and goes with the open that goes on. Taken for data,
+/// it got that database a copy, and stayed in it once it was done.
 #[test]
 fn a_creation_stopped_midway_has_nothing_to_copy() {
     let tmp = tempfile::tempdir().unwrap();
-    for (name, written) in [("stopped", false), ("written where it stopped", true)] {
+    for (name, written, marked) in [
+        ("stopped", false, false),
+        ("written where it stopped", true, false),
+        ("stopped by an earlier build", false, true),
+        ("written where an earlier build stopped", true, true),
+    ] {
         let path = tmp.path().join(name).join("state.db");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         // 0032 creates `rounds`: with the table already there the creation
@@ -248,6 +260,10 @@ fn a_creation_stopped_midway_has_nothing_to_copy() {
 
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch("DROP TABLE rounds").unwrap();
+        if marked {
+            conn.execute("INSERT INTO meta(key, value) VALUES ('creating', '31')", [])
+                .unwrap();
+        }
         if written {
             conn.execute(
                 "INSERT INTO items(kind, title, search_title) VALUES ('task', 'kept', 'kept')",
@@ -259,6 +275,11 @@ fn a_creation_stopped_midway_has_nothing_to_copy() {
         drop(db::open(&path).unwrap());
         assert_eq!(version(&path), db::schema_version(), "{name}");
         assert_eq!(migrating(&path), None, "{name}: the creation is done");
+        assert_eq!(
+            meta(&path, "creating"),
+            None,
+            "{name}: no earlier mark left"
+        );
         let pre = pre_migration_backups(&path);
         if written {
             assert_eq!(pre.len(), 1, "{name}: {pre:?}");

@@ -474,7 +474,9 @@ pub fn check_version(conn: &Connection) -> Result<()> {
 /// there is. One an older binary moved on or wrote to in between is copied
 /// as it is then, whatever copy came before (#476). The connection that
 /// took the last step itself, with no commit of another one since
-/// (`PRAGMA data_version`), goes on without looking. In each step, what
+/// (`PRAGMA data_version`), goes on without looking. The mark of a
+/// creation that builds of before `MIGRATING` left (`CREATING`) is
+/// nothing to keep, and goes with the first step. In each step, what
 /// the released SQL of that migration does not handle comes before it, in
 /// the same transaction (`before_migration`).
 ///
@@ -633,6 +635,16 @@ fn migrate_steps(conn: &mut Connection, patience: Patience) -> Result<()> {
 /// migration, and copied.
 const MIGRATING: &str = "migrating";
 
+/// The key of `meta` that builds of this code before [`MIGRATING`], never
+/// released, wrote in each step of a creation (#476): the version it
+/// reached, taken away when it was done. One stopped midway left it, in a
+/// database with nothing else but what the migrations put in. It is
+/// nothing to keep (`nothing_to_keep`): taken for data, it got that
+/// database a copy it did not need. Each step of this binary takes it away
+/// (`migration_reached`): the version it gives is behind from then on, and
+/// left at the end it would stay in the database for good.
+const CREATING: &str = "creating";
+
 /// Whether the database at `found` has something to keep, read under a
 /// step's lock by a connection that did not leave it so itself (#476,
 /// [`MIGRATING`]). Backed up first when the copy from where the migration
@@ -672,8 +684,11 @@ fn migration_mark(conn: &Connection) -> Result<Option<String>> {
 /// Marks that this binary's migration reached `version` ([`MIGRATING`]),
 /// with the fingerprint of what the database holds, in the transaction of
 /// the step; only in a database with something to keep (`keep`). At
-/// `supported` the migration is done, and the mark goes.
+/// `supported` the migration is done, and the mark goes. The mark of a
+/// creation by an earlier build ([`CREATING`]) goes in any step (`meta`
+/// comes with the first one).
 fn migration_reached(conn: &Connection, version: i64, supported: i64, keep: bool) -> Result<()> {
+    conn.execute("DELETE FROM meta WHERE key = ?1", [CREATING])?;
     if version >= supported {
         conn.execute("DELETE FROM meta WHERE key = ?1", [MIGRATING])?;
         return Ok(());
@@ -700,8 +715,9 @@ fn data_version(conn: &Connection) -> Result<i64> {
 /// new one (#476): no row in its tables but the topic they create, which
 /// any change to the topics moves on from (`topics_version` past 1, and an
 /// event), and in `meta` that version at 1, the search index's
-/// (`search_version`) and the mark of a migration ([`MIGRATING`]). The
-/// search index is built from the rest (`data_tables`).
+/// (`search_version`), the mark of a migration ([`MIGRATING`]) and that of
+/// a creation by an earlier build ([`CREATING`]). The search index is
+/// built from the rest (`data_tables`).
 ///
 /// A creation under way, another connection's, or stopped: the version
 /// alone does not tell it from an old database at that version, and under
@@ -713,9 +729,9 @@ fn nothing_to_keep(conn: &Connection) -> Result<bool> {
             "topics" => continue,
             "meta" => conn.query_row(
                 "SELECT EXISTS (SELECT 1 FROM meta
-                  WHERE key NOT IN ('search_version', ?1)
+                  WHERE key NOT IN ('search_version', ?1, ?2)
                     AND NOT (key = 'topics_version' AND value = '1'))",
-                [MIGRATING],
+                [MIGRATING, CREATING],
                 |r| r.get(0),
             )?,
             _ => conn.query_row(
@@ -1273,9 +1289,10 @@ mod tests {
     }
 
     /// A database fresh at any version holds nothing to keep, with the
-    /// search index built and the mark of a migration too; an item, the
-    /// brief, a change to the topics or a session is something to keep
-    /// (#476).
+    /// search index built and the mark of a migration too, and with the
+    /// mark of a creation an earlier build stopped there ([`CREATING`]),
+    /// which taken for data got it a copy; an item, the brief, a change to
+    /// the topics or a session is something to keep (#476).
     #[test]
     fn only_what_the_migrations_put_in_is_nothing_to_keep() {
         for version in 0..MIGRATIONS.len() {
@@ -1284,6 +1301,14 @@ mod tests {
                 conn.execute_batch(sql).unwrap();
             }
             assert!(nothing_to_keep(&conn).unwrap(), "v{version}");
+            if has_table(&conn, "meta").unwrap() {
+                conn.execute(
+                    "INSERT INTO meta(key, value) VALUES (?1, ?2)",
+                    rusqlite::params![CREATING, version.to_string()],
+                )
+                .unwrap();
+                assert!(nothing_to_keep(&conn).unwrap(), "v{version}, {CREATING}");
+            }
         }
         let fresh = || {
             let conn = open_in_memory().unwrap();
@@ -1312,6 +1337,34 @@ mod tests {
             let conn = fresh();
             conn.execute_batch(sql).unwrap();
             assert!(!nothing_to_keep(&conn).unwrap(), "{what}");
+        }
+    }
+
+    /// The mark of a creation by an earlier build ([`CREATING`]) goes with
+    /// any step of this binary, with something to keep or not, the last one
+    /// included: before, it stayed in the database once the migration was
+    /// done (#476).
+    #[test]
+    fn a_step_takes_away_the_mark_of_an_earlier_build() {
+        let supported = schema_version();
+        for (version, keep) in [(10, false), (10, true), (supported, false)] {
+            let conn = open_in_memory().unwrap();
+            conn.execute("INSERT INTO meta(key, value) VALUES (?1, '9')", [CREATING])
+                .unwrap();
+            migration_reached(&conn, version, supported, keep).unwrap();
+            let left: bool = conn
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM meta WHERE key = ?1)",
+                    [CREATING],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(!left, "v{version}, keep {keep}");
+            assert_eq!(
+                migration_mark(&conn).unwrap().is_some(),
+                keep,
+                "v{version}, keep {keep}"
+            );
         }
     }
 
