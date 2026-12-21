@@ -1965,6 +1965,73 @@ fn a_start_recorded_in_a_transaction_that_fails_records_nothing() {
     assert!(!p.contains(GUIDE), "{p}");
 }
 
+/// #707: the message hook told the conversation its start did not come,
+/// and a start recorded its context as given after that. What it recorded
+/// counts as given ([`Store::guide_given`], which keeps the next message
+/// from telling again), but not for `todo` until `todo` brings the start
+/// ([`Store::start_owed`], [`Given::NotByStart`]): Claude Code holds such a
+/// start back to a later turn. Only after the notice, and only once.
+#[test]
+fn a_start_recorded_after_the_notice_is_owed_until_todo_brings_it() {
+    use nomd_core::context::{Given, Piece};
+    let mut s = store();
+    s.set_brief("A parser for config files.").unwrap();
+    s.start_session(Some("old")).unwrap();
+    s.record_session("did the parser", "write the hooks")
+        .unwrap();
+    let old = s.actor().session_id.unwrap();
+    s.end_session(None).unwrap();
+
+    // Without the notice, what the start recorded is given, for all.
+    s.start_session(Some("a")).unwrap();
+    s.context_start(START_BUDGET, &DEFAULT_COUNTER).unwrap();
+    assert!(!s.start_owed().unwrap());
+    assert!(s.text_given_by(Piece::Guide, Given::All).unwrap());
+    assert!(s.handoff_given_by(old, Given::All).unwrap());
+
+    // The notice, then a start.
+    s.start_session(Some("b")).unwrap();
+    s.record_text(
+        "prompt",
+        Piece::MissedStart,
+        None,
+        "nomd: ...",
+        &DEFAULT_COUNTER,
+    )
+    .unwrap();
+    assert!(s.start_owed().unwrap());
+    let t = s
+        .context_start(START_BUDGET, &DEFAULT_COUNTER)
+        .unwrap()
+        .text;
+    assert!(t.contains("write the hooks"), "{t}");
+    assert!(s.guide_given().unwrap() && s.brief_given().unwrap());
+    assert!(s.handoff_given(old).unwrap());
+    assert!(s.start_owed().unwrap());
+    for piece in [Piece::Guide, Piece::Project] {
+        assert!(
+            !s.text_given_by(piece, Given::NotByStart).unwrap(),
+            "{piece}"
+        );
+    }
+    assert!(!s.handoff_given_by(old, Given::NotByStart).unwrap());
+
+    // `todo` brings them, recorded as pulled: owed no more.
+    s.record_text(
+        "pulled",
+        Piece::Guide,
+        Some("MCP todo"),
+        GUIDE,
+        &DEFAULT_COUNTER,
+    )
+    .unwrap();
+    assert!(!s.start_owed().unwrap());
+
+    // A new window owes nothing: it has no notice.
+    s.reset_context().unwrap();
+    assert!(!s.start_owed().unwrap());
+}
+
 /// #649: the start measures itself as the harness that runs the hook
 /// does. Codex counts bytes of UTF-8 (its tokens are a quarter of them):
 /// rules in accented Portuguese and in Chinese, which take two and three

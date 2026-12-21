@@ -3047,6 +3047,63 @@ fn a_message_waits_for_each_start_of_its_session_still_running() {
     assert!(start_marks("73").is_empty(), "{:?}", start_marks("73"));
 }
 
+/// #707: a start the message hook did not find running (it had not made
+/// its mark yet when the message looked, or makes none: no folder of the
+/// user) gets to record its context after the message told the
+/// conversation it did not come. Claude Code would hold it back to a later
+/// turn: it gives nothing and records nothing as given, so `todo`, where
+/// the notice sent the agent, brings the start as it is then; nor does it
+/// give its notes, and it leaves the message's turn open. A resume after
+/// the notice, which the notice is not about, gives its start whole, and
+/// no message tells again.
+#[test]
+fn a_start_that_finds_the_notice_given_gives_nothing() {
+    let p = Compacting::new();
+    // Work gone quiet: each start's verify notes it.
+    ok(p.path(), &p.db, &["add", "Quiet work"]);
+    ok(p.path(), &p.db, &["status", "1", "in_progress"]);
+    rusqlite::Connection::open(&p.db)
+        .unwrap()
+        .execute_batch("UPDATE items SET updated_at = '2020-01-01T00:00:00Z' WHERE id = 1")
+        .unwrap();
+    // The message first: no start is running yet.
+    let message = context_of(&p.run("prompt", json!({"prompt": "hello"})));
+    assert!(
+        message.contains(MISSED) && message.contains(ALWAYS),
+        "{message}"
+    );
+
+    let late = p.run("session-start", json!({"source": "startup"}));
+    let err = String::from_utf8_lossy(&late.stderr);
+    assert!(err.contains("[stale work]"), "said on stderr: {err}");
+    assert_eq!(context_of(&late), "", "nothing at all");
+    assert_eq!(p.guides("s"), 0, "not given: todo brings it");
+    let logged: String = rusqlite::Connection::open(&p.db)
+        .unwrap()
+        .query_row(
+            "SELECT c.args FROM calls c JOIN sessions s ON s.id = c.session_id
+              WHERE s.external_id = 's' AND c.name LIKE 'SessionStart%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        logged.starts_with("late:") && logged.contains("told"),
+        "{logged}"
+    );
+    assert!(p.turn_open("s"), "the message's turn stays open");
+    assert!(start_marks("73").is_empty(), "{:?}", start_marks("73"));
+
+    let resumed = context_of(&p.run("session-start", json!({"source": "resume"})));
+    assert!(
+        resumed.contains(BRIEF) && resumed.contains("[stale work]"),
+        "{resumed}"
+    );
+    assert_eq!(p.guides("s"), 1);
+    let next = context_of(&p.run("prompt", json!({"prompt": "go on"})));
+    assert!(!next.contains(MISSED), "{next}");
+}
+
 /// #449: the nomd the agent runs (`CLAUDE_CODE_SESSION_ID`) takes its
 /// conversation's compactions too: after one no hook took, an item the
 /// conversation got before comes whole again, not as unchanged.

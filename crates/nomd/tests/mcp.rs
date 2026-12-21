@@ -1214,6 +1214,61 @@ fn todo_brings_the_guide_the_start_did_not_give() {
     );
 }
 
+/// #707: the message hook told the conversation its start did not come,
+/// and a start recorded its context as given after that (one that began
+/// before the notice and got to the database after it; here, a resume of
+/// a conversation told so before). Claude Code holds such a start back to
+/// a later turn: `todo`, where the notice sends the agent, brings the
+/// guide, the brief and the handoffs whatever the start recorded, recorded
+/// as pulled; the next `todo` says they are in the conversation.
+#[test]
+fn todo_after_the_notice_brings_what_a_start_recorded_as_given() {
+    use nomd_core::context::{DEFAULT_COUNTER, Piece, START_BUDGET};
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    install_start_hook(dir.path());
+    let mut s = Store::open(&db, Actor::default()).unwrap();
+    s.set_brief("A parser for config files. Rust.").unwrap();
+    s.start_session(Some("cc-old")).unwrap();
+    s.record_session("did the parser", "write the hooks")
+        .unwrap();
+    let old = s.actor().session_id.unwrap();
+    s.end_session(None).unwrap();
+    // The message hook's notice, then the start, recorded.
+    s.start_session(Some("cc-new")).unwrap();
+    s.record_text(
+        "prompt",
+        Piece::MissedStart,
+        None,
+        "nomd: the start did not reach this conversation",
+        &DEFAULT_COUNTER,
+    )
+    .unwrap();
+    let start = s.context_start(START_BUDGET, &DEFAULT_COUNTER).unwrap();
+    assert!(start.text.starts_with(GUIDE), "{}", start.text);
+    assert!(s.guide_given().unwrap());
+    drop(s);
+
+    let mut c = Client::spawn_as(&db, Some("cc-new"));
+    c.initialize();
+    let todo = c.ok("todo", json!({}));
+    assert!(todo.starts_with(GUIDE), "{todo}");
+    assert!(todo.contains("A parser for config files"), "{todo}");
+    assert!(todo.contains("write the hooks"), "{todo}");
+    assert!(!todo.contains("already in this conversation"), "{todo}");
+    let again = c.ok("todo", json!({}));
+    assert!(!again.contains(GUIDE), "once: {again}");
+    assert!(
+        again.contains("project: the brief, already in this conversation"),
+        "{again}"
+    );
+    assert!(
+        again.contains(&format!("session {old}: already in this conversation")),
+        "{again}"
+    );
+    c.close();
+}
+
 /// nomd's PreToolUse hook, as Claude Code runs it before the nomd tool call
 /// `call` of session `session`, made by subagent `agent` or by the main
 /// conversation.

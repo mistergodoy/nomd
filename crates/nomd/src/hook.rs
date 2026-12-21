@@ -30,7 +30,11 @@
 //!   which Claude Code would hold back to the next turn, and `todo` brings
 //!   it then; nor does it leave closed the turn that message opened. One
 //!   that gives records its context and its notes as given in one
-//!   transaction, or nothing: never a guide recorded and not written.
+//!   transaction, or nothing: never a guide recorded and not written. Nor
+//!   does it record anything, or give it, if it finds there that a message
+//!   it was not waited for by (no mark, or not made yet) already said the
+//!   start did not come ([`TOLD_START`], #707): the message tells it in a
+//!   transaction too, so of the two only the first counts.
 //! - `prompt` (UserPromptSubmit): injects what the message points at. A
 //!   broken database blocks the message (exit 2) instead of letting the
 //!   agent work without its memory; input the hook cannot read does not
@@ -50,7 +54,9 @@
 //!   has not decided by then is waited for no more and gives nothing. When
 //!   the start never reached the conversation (the SessionStart hook
 //!   failed, timed out or was waited for no more), it says so once and
-//!   sends the agent to `todo` ([`missed_start`], #257). The relevance
+//!   sends the agent to `todo` ([`missed_start`], #257), which then
+//!   brings the start whatever a start recorded as given after the notice
+//!   (`Store::start_owed`, #707). The relevance
 //!   judge answers within the hook's limit, whatever came before it
 //!   (`relevance::deadline`), its time counted when it is asked; with too
 //!   little left then, the message goes without it, said on stderr
@@ -934,6 +940,17 @@ fn handle(
                 if let Some(token) = &compaction {
                     store.take_compaction(session, token)?;
                 }
+                // Whether the conversation had been told its start did not
+                // come before this start got here (#707): a resumed one may
+                // have been, by a message of an earlier run (as one whose
+                // start does not say what it is). A new session (startup,
+                // clear, Codex's fork) or a compaction's new window was told
+                // so, if at all, while this start ran, however long it took
+                // to get here.
+                let told_before = !matches!(
+                    input.source.as_deref(),
+                    Some("startup" | "clear" | "fork" | "compact")
+                ) && store.text_given(Piece::MissedStart)?;
                 commits = note(&mut store, None, true)?.0;
                 // First: it closes dead sessions, whose drafts become handoffs
                 // this start then shows. What it writes is signed by no session:
@@ -969,47 +986,81 @@ fn handle(
                 // and `todo` brings the start as it is then.
                 gate("start-decides", true);
                 let decided = start.as_ref().map_or(Decided::Give, StartMark::decide);
-                if decided != Decided::Give {
+                // Recorded as given in one transaction (#700): the context
+                // and the notes after it, or nothing, if any of it fails;
+                // and nothing goes out then either. A start that recorded
+                // its guide and never wrote it would keep the next message
+                // from saying it did not come.
+                let text = if decided == Decided::Give {
+                    store.atomically(|store| {
+                        // The message hook found no start running (this one
+                        // had no mark, or had not made it yet) and told the
+                        // conversation it did not come, sending it to `todo`
+                        // (#707): late as one it waited for no more. In the
+                        // same transaction as what it records, and the
+                        // message hook tells it in one too: either this
+                        // start records its guide first, and the message
+                        // does not tell, or the message tells first, and
+                        // this start records nothing as given, which `todo`
+                        // then brings as it is.
+                        if !told_before && store.text_given(Piece::MissedStart)? {
+                            // That message opened its turn before it told,
+                            // maybe before this start closed it above.
+                            if !compact {
+                                store.set_turn_open(true)?;
+                            }
+                            return Ok(None);
+                        }
+                        let mut text = store
+                            .context_start_within(
+                                again,
+                                START_BUDGET,
+                                chars,
+                                limit,
+                                &DEFAULT_COUNTER,
+                            )?
+                            .text;
+                        if !attention.is_empty() {
+                            let mut more = String::new();
+                            if text.is_empty() {
+                                more.push_str("nomd:\n");
+                            }
+                            more.push_str(&attention);
+                            store.record_text(
+                                "start",
+                                Piece::Verify,
+                                None,
+                                &more,
+                                &DEFAULT_COUNTER,
+                            )?;
+                            text.push_str(&more);
+                        }
+                        Ok(Some(text))
+                    })?
+                } else {
                     // The message that waited for it no more opened its
                     // turn, maybe before this start closed it above.
                     if decided == Decided::Late && !compact {
                         store.set_turn_open(true)?;
                     }
+                    None
+                };
+                let Some(text) = text else {
                     if !attention.is_empty() {
                         eprintln!(
                             "nomd: this start gave nothing, so not this either:\n{attention}"
                         );
                     }
                     args = Some(
-                        if decided == Decided::Late {
-                            LATE_START
-                        } else {
-                            UNDECIDED_START
+                        match decided {
+                            Decided::Late => LATE_START,
+                            Decided::Failed => UNDECIDED_START,
+                            Decided::Give => TOLD_START,
                         }
                         .to_owned(),
                     );
                     break 'hook Ok(None);
-                }
-                // Recorded as given in one transaction (#700): the context
-                // and the notes after it, or nothing, if any of it fails;
-                // and nothing goes out then either. A start that recorded
-                // its guide and never wrote it would keep the next message
-                // from saying it did not come.
-                let text = store.atomically(|store| {
-                    let mut text = store
-                        .context_start_within(again, START_BUDGET, chars, limit, &DEFAULT_COUNTER)?
-                        .text;
-                    if !attention.is_empty() {
-                        let mut more = String::new();
-                        if text.is_empty() {
-                            more.push_str("nomd:\n");
-                        }
-                        more.push_str(&attention);
-                        store.record_text("start", Piece::Verify, None, &more, &DEFAULT_COUNTER)?;
-                        text.push_str(&more);
-                    }
-                    Ok(text)
-                })?;
+                };
                 Ok(context_output(event, &text))
             }
             Event::Prompt => {
@@ -1073,17 +1124,25 @@ fn handle(
                         );
                         None
                     }
-                    None => missed_start(&store, &cwd, harness)?,
+                    // Read and recorded in one transaction (#707): a start
+                    // that records its guide between the two would count as
+                    // given what the notice says did not come. A start that
+                    // gets to record its context after the notice finds it
+                    // there and records nothing.
+                    None => store.atomically(|store| {
+                        let missed = missed_start(store, &cwd, harness)?;
+                        if let Some(line) = missed {
+                            store.record_text(
+                                "prompt",
+                                Piece::MissedStart,
+                                None,
+                                line,
+                                &DEFAULT_COUNTER,
+                            )?;
+                        }
+                        Ok(missed)
+                    })?,
                 };
-                if let Some(line) = missed {
-                    store.record_text(
-                        "prompt",
-                        Piece::MissedStart,
-                        None,
-                        line,
-                        &DEFAULT_COUNTER,
-                    )?;
-                }
                 let judge = crate::relevance::from_env_by(judge_by);
                 let ctx = store.context_prompt_with(
                     &prompt,
@@ -1253,6 +1312,13 @@ start).\n";
 const LATE_START: &str = "late: the message hook waited for this start no more, so it was not \
 built, nor its notes given (Claude Code would have given them a turn late)";
 
+/// What the session's log says of a start that found, when it would record
+/// its context, that the message hook had told the conversation it did not
+/// come (#707): it found no start running to wait for. Built for no one,
+/// as a late one.
+const TOLD_START: &str = "late: the message hook found no start running and told the \
+conversation this start did not come, so it was not built, nor its notes given";
+
 /// What the session's log says of a start whose decision could not be
 /// made (#700, `session_dbs::Decided::Failed`, said on stderr): it gives
 /// nothing either.
@@ -1380,9 +1446,16 @@ fn gate_open(name: &str) -> bool {
 /// otherwise; without the start hook nothing was meant to start the
 /// conversation, and the MCP server's instructions are the guide itself.
 /// A start waited for no more does not build its context ([`LATE_START`]):
-/// it would come a turn late. The guide then is given only by a start
-/// that ended before this hook asks, or by `todo`.
-fn missed_start(store: &Store, cwd: &Path, harness: Harness) -> Result<Option<&'static str>> {
+/// it would come a turn late. Nor does one this hook did not find running,
+/// that gets to record its context after the notice ([`TOLD_START`],
+/// #707). The guide then is given only by a start that ended before this
+/// hook asks, or by `todo`, which until then does not count what a start
+/// recorded as given (`Store::start_owed`).
+fn missed_start(
+    store: &Store,
+    cwd: &Path,
+    harness: Harness,
+) -> nomd_core::Result<Option<&'static str>> {
     if store.guide_given()? || store.text_given(Piece::MissedStart)? {
         return Ok(None);
     }

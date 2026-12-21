@@ -67,7 +67,12 @@
 //! `always` rules come with the message's context, as always. A start
 //! that the message hook waited for no more, before it decided to give its
 //! context, gives none of them either (#700, the hook's): it would reach
-//! the conversation a turn late.
+//! the conversation a turn late; so does one that finds, when it would
+//! record its context, that the message hook already said it did not come
+//! (#707). Until `todo` brings them after that notice
+//! (`Store::start_owed`), what a start recorded as given in the epoch does
+//! not count for `todo` ([`Given::NotByStart`]): it may not be in the
+//! conversation yet.
 //!
 //! Claude Code passes a hook's text on whole up to 10,000 characters;
 //! past that the agent gets a file path and the first 2,000 characters,
@@ -575,6 +580,19 @@ crate::model::str_enum!(
         HintReview => "hint-review",
     }
 );
+
+/// What counts as given to a conversation, of what was recorded so in its
+/// current epoch ([`Store::text_given_by`], [`Store::handoff_given_by`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Given {
+    /// All of it.
+    All,
+    /// All but what a start recorded (`injections.origin = 'start'`): the
+    /// conversation was told its start did not come, and a start that
+    /// recorded its context after that may reach it a turn late, or not
+    /// before `todo` is called ([`Store::start_owed`], #707).
+    NotByStart,
+}
 
 /// An entry the relevance judge decides on: `key` is `#12` for an item,
 /// `R3` for a rule.
@@ -1955,6 +1973,11 @@ impl Store {
     /// Whether this conversation got the piece of text `piece` in its
     /// current epoch (`false` without a session).
     pub fn text_given(&self, piece: Piece) -> Result<bool> {
+        self.text_given_by(piece, Given::All)
+    }
+
+    /// [`Store::text_given`], counting only what `given` says.
+    pub fn text_given_by(&self, piece: Piece, given: Given) -> Result<bool> {
         let Some(id) = self.actor().session_id else {
             return Ok(false);
         };
@@ -1962,10 +1985,27 @@ impl Store {
             "SELECT EXISTS (SELECT 1 FROM injections
                              WHERE session_id = ?1 AND target_type = 'text' AND piece = ?2
                                AND title_only = 0 AND agent IS ?3
-                               AND epoch = (SELECT context_epoch FROM sessions WHERE id = ?1))",
-            params![id, piece, self.actor().agent],
+                               AND epoch = (SELECT context_epoch FROM sessions WHERE id = ?1)
+                               AND (?4 = 0 OR origin <> 'start'))",
+            params![id, piece, self.actor().agent, given == Given::NotByStart],
             |r| r.get(0),
         )?)
+    }
+
+    /// Whether this conversation was told in its current epoch that its
+    /// start did not come ([`Piece::MissedStart`], the message hook's
+    /// notice) and `todo` has not brought the start since: no guide pulled.
+    /// What a start recorded as given in this epoch was then recorded
+    /// while, or after, the message hook said it did not come, and Claude
+    /// Code holds such a start back to a later turn (#707): the guide, the
+    /// brief and the handoffs it recorded may not be in the conversation
+    /// when `todo`, where the notice sends the agent, is called. `todo`
+    /// then brings them whatever a start recorded ([`Given::NotByStart`]),
+    /// once: what it brings it records as pulled. Only the main
+    /// conversation is told: a subagent's never is.
+    pub fn start_owed(&self) -> Result<bool> {
+        Ok(self.text_given(Piece::MissedStart)?
+            && !self.text_given_by(Piece::Guide, Given::NotByStart)?)
     }
 
     /// A one-line hint (#221) the first time in this conversation (its
@@ -1998,6 +2038,11 @@ impl Store {
     /// model's rewrite of a draft handoff is the version that was given
     /// (#333): not given again, and taken over by recording.
     pub fn handoff_given(&self, id: i64) -> Result<bool> {
+        self.handoff_given_by(id, Given::All)
+    }
+
+    /// [`Store::handoff_given`], counting only what `given` says.
+    pub fn handoff_given_by(&self, id: i64, given: Given) -> Result<bool> {
         let Some(session) = self.actor().session_id else {
             return Ok(false);
         };
@@ -2009,10 +2054,11 @@ impl Store {
                                  WHERE j.session_id = ?1 AND j.target_type = 'session'
                                    AND j.target_id = ?2 AND j.title_only = 0 AND j.agent IS ?3
                                    AND j.epoch = (SELECT context_epoch FROM sessions WHERE id = ?1)
+                                   AND (?4 = 0 OR j.origin <> 'start')
                                    AND {})",
                 crate::store::handoff_seen("j", "?2")
             ),
-            params![session, id, self.actor().agent],
+            params![session, id, self.actor().agent, given == Given::NotByStart],
             |r| r.get(0),
         )?)
     }
