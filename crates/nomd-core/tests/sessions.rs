@@ -2055,20 +2055,15 @@ fn a_side_branch_takes_over_only_its_own_handoffs() {
     assert!(s.discard_plan("spike").is_err(), "already discarded");
 }
 
-/// Whether the start text `t` has session `id`'s handoff whole, once and
-/// not named as left out (`Some(true)`), or names it as left out and gives
-/// no part of it: neither its heading line nor the start of what it did
-/// or of what comes next (`Some(false)`). Never cut, nor both (#244):
-/// `None` otherwise.
+/// Whether the start text `t` has session `id`'s handoff whole and once
+/// (`Some(true)`), or gives no part of it: neither its heading line nor
+/// the start of what it did or of what comes next (`Some(false)`). Never
+/// cut, nor both (#244): `None` otherwise. Which ones it names as left out
+/// is [`named_left_out`]'s.
 fn handoff_at_start(s: &Store, t: &str, id: i64) -> Option<bool> {
     let h = s.get_session(id).unwrap().unwrap();
     let (summary, next) = (h.summary.unwrap(), h.next_step.unwrap());
     let whole = format!("done: {summary}\nnext: {next}\n");
-    let named = t.lines().any(|l| {
-        l.strip_prefix("- pending handoffs of session(s) ")
-            .and_then(|l| l.split_once(':'))
-            .is_some_and(|(ids, _)| ids.split(", ").any(|n| n == id.to_string()))
-    });
     let head = |text: &str| text.chars().take(24).collect::<String>();
     let part = [
         format!("session {id} ("),
@@ -2077,11 +2072,36 @@ fn handoff_at_start(s: &Store, t: &str, id: i64) -> Option<bool> {
     ]
     .iter()
     .any(|p| t.contains(p.as_str()));
-    match (t.matches(whole.as_str()).count(), named, part) {
-        (1, false, true) => Some(true),
-        (0, true, false) => Some(false),
+    match (t.matches(whole.as_str()).count(), part) {
+        (1, true) => Some(true),
+        (0, false) => Some(false),
         _ => None,
     }
+}
+
+/// Every id the start text `t` names as a pending handoff left out, in
+/// order, and how many more its closing line says there are past them
+/// (#244, #437): `([], 0)` with no such line. Two such lines, or one that
+/// does not read so, fail.
+fn named_left_out(t: &str) -> (Vec<i64>, usize) {
+    let lines: Vec<&str> = t
+        .lines()
+        .filter_map(|l| l.strip_prefix("- pending handoffs of session(s) "))
+        .collect();
+    let [line] = lines.as_slice() else {
+        assert!(lines.is_empty(), "one line at most: {t}");
+        return (Vec::new(), 0);
+    };
+    let list = line.strip_suffix(": call todo for them").expect(t);
+    let (ids, more) = match list.split_once(" and ") {
+        Some((ids, more)) => {
+            let more = more.strip_suffix(" more").expect(t);
+            (ids, more.parse().expect(t))
+        }
+        None => (list, 0),
+    };
+    let ids = ids.split(", ").map(|n| n.parse().expect(t)).collect();
+    (ids, more)
 }
 
 /// What the start text `t` had placed when the turn of session `id`'s
@@ -2102,14 +2122,17 @@ fn placed_before(s: &Store, t: &str, id: i64) -> String {
         .to_owned()
 }
 
-/// The start text `t` gives each of the pending handoffs `ids` whole but
-/// those in `out`, and names exactly these as left out, giving no part of
-/// them: each would have taken the text past `START_CHARS` where its turn
-/// came. Only those it gave count as given, so `todo` brings the others
-/// (#244, #437).
+/// The start text `t` gives each of the pending handoffs `ids` (all of
+/// them, newest first, as the start places them) whole but those in `out`,
+/// and gives no part of these: each would have taken the text past
+/// `START_CHARS` where its turn came. Its closing line names exactly the
+/// first `LEFT_OUT_IDS` of `out`, in that order, and counts the rest: no
+/// id more, none less, no other count (the review of a1300ec). Only those
+/// it gave count as given, so `todo` brings the others (#244, #437).
 fn start_leaves_out_exactly(s: &Store, t: &str, ids: &[i64], out: &[i64]) {
-    use nomd_core::context::{START_CHARS, utf16_len};
+    use nomd_core::context::{LEFT_OUT_IDS, START_CHARS, utf16_len};
     assert!(utf16_len(t) <= START_CHARS, "{} characters", utf16_len(t));
+    assert_eq!(pending(s), ids, "every pending handoff, in order");
     for &id in ids {
         let left = out.contains(&id);
         assert_eq!(
@@ -2125,6 +2148,14 @@ fn start_leaves_out_exactly(s: &Store, t: &str, ids: &[i64], out: &[i64]) {
             assert!(would > START_CHARS, "session {id} fits: {would}: {t}");
         }
     }
+    let left: Vec<i64> = ids.iter().copied().filter(|id| out.contains(id)).collect();
+    assert_eq!(left, out, "left out, in the start's order");
+    let named = out.len().min(LEFT_OUT_IDS);
+    assert_eq!(
+        named_left_out(t),
+        (out[..named].to_vec(), out.len() - named),
+        "named and counted as left out: {t}"
+    );
 }
 
 /// Each of `ids` is pending again: neither taken over nor closed, with
@@ -2258,6 +2289,96 @@ fn a_discard_puts_back_handoffs_past_the_budget_even_alone() {
     // not counted as given; A, short, still fits and comes whole.
     let t = start(&mut s, "d");
     start_leaves_out_exactly(&s, &t, &[e, c, a], &[c]);
+    // The review of a1300ec: the check is exact. An id more (one that is
+    // no session), or a count where there is none, fails it.
+    let line = format!("- pending handoffs of session(s) {c}");
+    for wrong in [
+        t.replace(&line, &format!("{line}, 999")),
+        t.replace(&line, &format!("{line}, {a}")),
+        t.replace(&line, &format!("{line} and 1 more")),
+    ] {
+        assert!(misnamed(&s, &wrong, &[e, c, a], &[c]), "{wrong}");
+    }
+}
+
+/// Whether [`start_leaves_out_exactly`] fails on the start text `t`.
+fn misnamed(s: &Store, t: &str, ids: &[i64], out: &[i64]) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        start_leaves_out_exactly(s, t, ids, out)
+    }))
+    .is_err()
+}
+
+/// #345, the review of a1300ec: ten long handoffs of main, closed on feat
+/// and put back by its discard. The start gives the newest whole and
+/// leaves the nine others out whole: it names the first eight
+/// (`LEFT_OUT_IDS`, the number the guide says) and says there is one
+/// more; `todo` brings them all (none counts as given). The check of what
+/// it names is exact: an id more, one fewer, two swapped or another count
+/// fails it.
+#[test]
+fn a_discard_of_many_handoffs_names_the_first_left_out_and_counts_the_rest() {
+    use nomd_core::context::LEFT_OUT_IDS;
+    let mut s = store();
+    s.set_base_branch("main").unwrap();
+    let mut closed = Vec::new();
+    for n in 1..=10 {
+        let what = format!("H{n:02}");
+        s.set_location(Some("main".into()), Some("/repo".into()));
+        start(&mut s, &what);
+        let id = s
+            .record_session(
+                &format!("{what}: did a long piece on main. ").repeat(140),
+                &format!("Go on with {what}"),
+            )
+            .unwrap();
+        s.set_location(Some("feat".into()), Some("/wt/feat".into()));
+        s.start_session(Some("feat")).unwrap();
+        s.close_handoff(id).unwrap();
+        closed.push(id);
+    }
+    let b = s.record_session("Tried on feat", "Drop feat").unwrap();
+    s.close_handoff(b).unwrap();
+    assert_eq!(pending(&s), Vec::<i64>::new());
+
+    s.set_location(Some("main".into()), Some("/repo".into()));
+    assert_eq!(s.discard_branch("feat").unwrap().handoffs, closed);
+    put_back(&s, &closed, "feat");
+    let ids: Vec<i64> = closed.iter().rev().copied().collect();
+
+    let t = start(&mut s, "n");
+    let out = &ids[1..];
+    assert_eq!(out.len(), LEFT_OUT_IDS + 1);
+    start_leaves_out_exactly(&s, &t, &ids, out);
+    let named: Vec<String> = out[..LEFT_OUT_IDS].iter().map(i64::to_string).collect();
+    let line = format!(
+        "- pending handoffs of session(s) {} and 1 more: call todo for them\n",
+        named.join(", ")
+    );
+    assert!(t.contains(&line), "{line:?} in {t}");
+
+    let (first, second) = (out[0], out[1]);
+    let head = |a: i64, b: i64| format!("session(s) {a}, {b}, ");
+    for wrong in [
+        t.replace(&line, &line.replacen(" and", ", 999 and", 1)),
+        t.replace(
+            &line,
+            &line.replacen(" and", &format!(", {} and", out[LEFT_OUT_IDS]), 1),
+        ),
+        t.replace(
+            &line,
+            &line.replacen(&head(first, second), &format!("session(s) {first}, "), 1),
+        ),
+        t.replace(
+            &line,
+            &line.replacen(&head(first, second), &head(second, first), 1),
+        ),
+        t.replace(&line, &line.replacen("1 more", "2 more", 1)),
+        t.replace(&line, &line.replacen(" and 1 more", "", 1)),
+    ] {
+        assert_ne!(wrong, t);
+        assert!(misnamed(&s, &wrong, &ids, out), "{wrong}");
+    }
 }
 
 /// #345, the review of 790048c: the discard puts back every handoff from

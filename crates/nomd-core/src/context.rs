@@ -78,7 +78,9 @@
 //! still does not fit (a pending handoff, an `always` rule, even the
 //! brief) is left out whole, never cut: it is not recorded, so nothing
 //! counts it as given, and the closing lines, which always fit in the room
-//! kept for them (`START_TAIL_CHARS`), name it and where it is: `todo`
+//! kept for them (`START_TAIL_CHARS`), name it and where it is (by id, the
+//! first `LEFT_OUT_IDS` of a kind, then how many more: a discard may put
+//! back any number of handoffs, #345): `todo`
 //! brings the brief and the handoffs this conversation was not given, and
 //! the next message brings the `always` rules it was not given.
 //!
@@ -370,8 +372,13 @@ pub const START_CHARS: usize = 9_500;
 /// title lines that did not fit are measured from the titles and kept on
 /// top of it (#310).
 const START_TAIL_CHARS: usize = 700;
-/// Ids the start names per kind of what it left out, at most.
-const LEFT_OUT_IDS: usize = 8;
+/// Ids the start names per kind of what it left out, at most; past that
+/// the closing lines say how many more (#345), and [`GUIDE`] says so with
+/// this number. They stay in `START_TAIL_CHARS` however many were left
+/// out: a branch's discard puts back any number of handoffs, even past
+/// `START_BUDGET`. Nothing is lost: `todo` brings every handoff the
+/// conversation was not given, and `list_rules` every rule.
+pub const LEFT_OUT_IDS: usize = 8;
 
 /// A text's length as Claude Code measures it: JavaScript's, in UTF-16
 /// units (a character outside the BMP counts two).
@@ -1338,7 +1345,7 @@ refuses one a judge reads as the same thing.
 - The brief, the objective and the pending handoffs share a budget of 3500 tokens, checked \
 when they are written (a discarded branch puts back, even past it, the other branches' handoffs \
 it closed): keep a handoff to what the next session needs. What the start cannot fit is left \
-out whole and named at its end, for `todo`.
+out whole; its end names up to 8 of a kind, for `todo`.
 - `show` an item for its body and dates (one this conversation already has comes as what \
 changed since; `full` for all of it); add `history` for each change: when, branch, session, \
 and the value before and after.
@@ -2365,8 +2372,9 @@ impl Store {
         // put back, which may pass it, #345), the rest is short. Only the
         // harness's limit holds it (#244, #649): a piece past it is left
         // out whole, never cut, and not recorded, so nothing counts it as
-        // given; the closing lines name it and where it is. The title lines
-        // come after it all: they give way first.
+        // given; the closing lines name it (the first `LEFT_OUT_IDS` of a
+        // kind, then how many more) and where it is. The title lines come
+        // after it all: they give way first.
         b.budget = usize::MAX;
         b.chars_max =
             chars.saturating_sub(START_TAIL_CHARS + limit.len(&titles_cut_note(&all_cut)));

@@ -1,6 +1,6 @@
 use nomd_core::context::{
-    CharRatio, DEFAULT_COUNTER, GUIDE, HookLimit, PROMPT_BUDGET, RelevanceAsk, RelevanceJudge,
-    START_BUDGET, START_CHARS, Shell, TokenCounter, utf16_len,
+    CharRatio, DEFAULT_COUNTER, GUIDE, HookLimit, LEFT_OUT_IDS, PROMPT_BUDGET, RelevanceAsk,
+    RelevanceJudge, START_BUDGET, START_CHARS, Shell, TokenCounter, utf16_len,
 };
 use nomd_core::{Actor, ItemPatch, Kind, LinkKind, NewItem, RefKind, Status, Store};
 
@@ -1418,15 +1418,21 @@ fn the_guide_states_the_start_budget() {
 /// #345, the review of 790048c: a branch's discard puts back the other
 /// branches' handoffs it closed even past the budget, and the start leaves
 /// out whole, named, what it cannot fit. The guide says so, and no longer
-/// that what is recorded comes whole.
+/// that what is recorded comes whole. The review of a1300ec: it names the
+/// first `LEFT_OUT_IDS` of each kind and counts the rest, and the guide
+/// says that, with the number the closing lines use.
 #[test]
 fn the_guide_says_what_the_start_leaves_out() {
     assert!(!GUIDE.contains("comes whole"), "{GUIDE}");
     for part in [
-        "a discarded branch puts back, even past it, the other branches' handoffs it closed",
-        "What the start cannot fit is left out whole and named at its end, for `todo`.",
+        "a discarded branch puts back, even past it, the other branches' handoffs it closed"
+            .to_owned(),
+        format!(
+            "What the start cannot fit is left out whole; its end names up to {LEFT_OUT_IDS} of \
+             a kind, for `todo`."
+        ),
     ] {
-        assert!(GUIDE.contains(part), "{part:?} in {GUIDE}");
+        assert!(GUIDE.contains(&part), "{part:?} in {GUIDE}");
     }
 }
 
