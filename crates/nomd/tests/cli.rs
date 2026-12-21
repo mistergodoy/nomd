@@ -1456,7 +1456,11 @@ fn an_item_made_a_decision_is_checked_against_the_objective() {
     assert!(!ok(d, &db, &["show", "1"]).contains("Then dropped."));
     // Review of 4455366: with the agent's reading of it as diverging, the
     // refusal does not send it to an edit, which would write it with no
-    // question, but to the owner first; nothing changed.
+    // question, but to the owner first; nothing changed. Review of
+    // 1c9799a: task #2, linked to the decision and waiting on the owner,
+    // asks about making it one, not about this change, which it does not
+    // spare a question of its own; and the decision is shown whole
+    // (--full), the tasks linked to it with their status.
     let dropped = nomd_core::item_version("Uploads are dropped when full", Some("Then dropped."));
     let out = nomd(
         d,
@@ -1485,17 +1489,32 @@ fn an_item_made_a_decision_is_checked_against_the_objective() {
                  the owner's to settle, and an edit of the decision (nomd update without --kind) \
                  is neither checked against the objective nor put to them"
             )
-            && err.contains("(nomd show 1)")
+            && err.contains(
+                "Look at the decision as it is now, whole, with its links (nomd show 1 --full)."
+            )
+            && err.contains(
+                "If it diverges, or would with your change, put it to them before you change it, \
+                 unless a task linked to it already waits on them about this same change: one \
+                 waiting on them about another change, or one only related to the decision, does \
+                 not ask about yours."
+            )
             && err.contains("(nomd add --kind task)")
             && err.contains("(nomd link 1 related <that task>)")
             && err.contains(
                 "(nomd status <that task> awaiting_owner --reason <the question> --choice <each \
                  alternative>)"
             )
+            && !err.contains("no task waiting on the owner is linked to it")
             && !err.contains("update it without"),
         "{err}"
     );
-    assert!(!ok(d, &db, &["show", "1"]).contains("Then dropped."));
+    let whole = ok(d, &db, &["show", "1", "--full"]);
+    assert!(
+        !whole.contains("Then dropped.")
+            && whole.contains("#2 task")
+            && whole.contains("(awaiting_owner)"),
+        "{whole}"
+    );
     // Without --kind, an edit, as the refusal with no reading says (not
     // checked, #673).
     ok(d, &db, &["update", "1", "-b", "Then dropped."]);

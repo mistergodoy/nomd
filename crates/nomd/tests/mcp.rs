@@ -2432,12 +2432,49 @@ fn an_item_whose_text_changes_while_it_is_checked_is_not_made_a_decision() {
     assert_eq!(s.get_item(1).unwrap().kind, nomd_core::Kind::Decision);
 }
 
+/// Whether an update_item refusal of item `id` sends what `who` read as
+/// diverging from the objective to the owner first, with the MCP calls,
+/// and does not offer the edit (#668): review of 4455366, the edit wrote
+/// it with no question; review of 1c9799a, the decision shown whole (a
+/// show of an item already got brings only what changed since, not its
+/// links), and a task waiting on the owner spares the question only when
+/// it asks about that same change.
+fn asks_owner_first(text: &str, id: i64, who: &str) -> bool {
+    text.contains(&format!(
+        "{who} read what the update makes of it as diverging from the objective: that is the \
+         owner's to settle, and an edit of the decision (an update without kind) is neither \
+         checked against the objective nor put to them, so do not change it with one. Look at \
+         the decision as it is now, whole, with its links (show {{\"id\": {id}, \"full\": true}})."
+    )) && text.contains(
+        "If it diverges, or would with your change, put it to them before you change it, unless \
+         a task linked to it already waits on them about this same change: one waiting on them \
+         about another change, or one only related to the decision, does not ask about yours.",
+    ) && text.contains("a task (create_item with kind task)")
+        && text.contains(&format!(
+            r#"(link {{"src": {id}, "kind": "related", "dst": <that task>}})"#
+        ))
+        && text.contains(
+            "(set_status awaiting_owner, the question in reason and the alternatives in choices)",
+        )
+        && text.ends_with(
+            "with the alternatives: keep the decision as it is, change it so, or change the \
+             objective. Change the decision as they answer.",
+        )
+        && !text.contains("update it without")
+        && !text.contains("no task waiting on the owner is linked to it")
+}
+
 /// Review of abed461 (#668), finding 1: another process makes a note a
 /// decision while Jev reads it as the decision an update_item makes it,
 /// with a body Jev reads as diverging. The update is refused: its body is
 /// not written over that decision with no question to the owner (the
 /// transaction saw a decision already and let the patch through
 /// unchecked).
+///
+/// Review of 1c9799a, finding 3: the refusal was checked only for how it
+/// begins, so it would pass with the guidance to the owner lost or the
+/// edit offered again. It sends what Jev read as diverging to the owner
+/// first, and does not offer the edit.
 #[test]
 fn an_item_another_write_makes_a_decision_while_it_is_checked_is_not_overwritten() {
     let dir = tempfile::tempdir().unwrap();
@@ -2495,7 +2532,7 @@ fn an_item_another_write_makes_a_decision_while_it_is_checked_is_not_overwritten
         text.starts_with(
             "not changed: another write made item 1 a decision while this update was checking \
              it against the project objective as one (#668)"
-        ),
+        ) && asks_owner_first(text, 1, "Jev (0.90)"),
         "{text}"
     );
     c.close();
@@ -2675,6 +2712,16 @@ fn a_discarded_note_is_not_made_a_decision_with_no_objective_either() {
 /// the change to the owner first, a task linked to it waiting on them,
 /// which the agent can follow. Read as agreeing, the refusal says to edit
 /// it, and the edit goes through.
+///
+/// Review of 1c9799a, findings 1 and 2: the other process also put another
+/// change of the decision to the owner (a task linked to it, waiting on
+/// them). The refusal told to ask only when no task waiting on the owner
+/// was linked, so the agent's change was left with no question of its
+/// own; and it said to show the decision, which, already got in this
+/// conversation, comes as only what changed since, without the title and
+/// status of the task linked. Now a task about another change does not
+/// spare the question, and the show is whole: the agent sees the task is
+/// about another change and puts its own to the owner, two tasks waiting.
 #[test]
 fn a_note_another_write_made_a_decision_before_the_update_is_not_overwritten() {
     let dir = tempfile::tempdir().unwrap();
@@ -2688,8 +2735,10 @@ fn a_note_another_write_made_a_decision_before_the_update_is_not_overwritten() {
             .unwrap();
     }
     let version = nomd_core::objective_version(objective);
-    let mut c = Client::spawn(&db);
+    // A conversation: what it already got comes as what changed since.
+    let mut c = Client::spawn_as(&db, Some("conv-668"));
     c.initialize();
+    assert!(c.ok("show", json!({"id": 1})).contains("kind: note"));
     // The agent reads it with the body it gives: the refusal brings the
     // text and its version.
     let diverging = "Then deleted, whatever was asked.";
@@ -2703,11 +2752,14 @@ fn a_note_another_write_made_a_decision_before_the_update_is_not_overwritten() {
             && refused.contains(&format!("item_version: \"{item}\"")),
         "{refused}"
     );
-    // Another process makes it a decision before the agent's update.
-    assert!(
-        Store::open(&db, Actor::default())
-            .unwrap()
-            .update_item(
+    // Another process makes it a decision before the agent's update, and
+    // puts another change of it to the owner: a task linked to it, waiting
+    // on them.
+    let other = "Decision 1, uploads kept two weeks instead of one";
+    {
+        let mut s = Store::open(&db, Actor::default()).unwrap();
+        assert!(
+            s.update_item(
                 1,
                 nomd_core::ItemPatch {
                     kind: Some(nomd_core::Kind::Decision),
@@ -2715,7 +2767,22 @@ fn a_note_another_write_made_a_decision_before_the_update_is_not_overwritten() {
                 },
             )
             .unwrap()
-    );
+        );
+        let task = s
+            .create_item(nomd_core::NewItem::new(nomd_core::Kind::Task, other))
+            .unwrap();
+        assert_eq!(task, 2);
+        s.link(1, nomd_core::LinkKind::Related, task).unwrap();
+        s.ask_owner(
+            task,
+            "Uploads kept two weeks: does decision 1 change so?",
+            &[
+                nomd_core::Choice::new("keep", None),
+                nomd_core::Choice::new("two weeks", None),
+            ],
+        )
+        .unwrap();
+    }
     let refused = c.refused(
         "update_item",
         json!({
@@ -2731,32 +2798,31 @@ fn a_note_another_write_made_a_decision_before_the_update_is_not_overwritten() {
         refused.starts_with(
             "not changed: item 1 is a decision already, and the update says it makes it one \
              (#668): another write may have made it one since you read it"
-        ) && refused.contains(
-            "You read what the update makes of it as diverging from the objective: that is the \
-             owner's to settle, and an edit of the decision (an update without kind) is neither \
-             checked against the objective nor put to them, so do not change it with one. Look \
-             at the decision as it is now (show 1)."
-        ) && refused.contains("a task (create_item with kind task)")
-            && refused.contains(r#"(link {"src": 1, "kind": "related", "dst": <that task>})"#)
-            && refused.contains(
-                "(set_status awaiting_owner, the question in reason and the alternatives in \
-                 choices)"
-            )
-            && refused.ends_with("Change the decision as they answer.")
-            && !refused.contains("update it without"),
+        ) && asks_owner_first(&refused, 1, "You"),
         "{refused}"
     );
     {
         let s = Store::open(&db, Actor::default()).unwrap();
         let kept = s.get_item(1).unwrap();
         assert_eq!((kept.kind, kept.body), (nomd_core::Kind::Decision, None));
-        assert_eq!(s.list_items(&Default::default()).unwrap().len(), 1);
+        assert_eq!(s.list_items(&Default::default()).unwrap().len(), 2);
     }
-    // What it says: the decision looked at, and the change put to the
-    // owner before it is written.
+    // A show without full, of an item this conversation already got,
+    // brings what changed since: not what the task linked is about nor
+    // that it waits on the owner (finding 2).
+    let changed = c.ok("show", json!({"id": 1}));
     assert!(
-        c.ok("show", json!({"id": 1, "full": true}))
-            .contains("kind: decision")
+        !changed.contains(other) && !changed.contains("awaiting_owner"),
+        "{changed}"
+    );
+    // What it says: the decision looked at whole, the task linked to it
+    // about another change (it does not ask about this one), and the change
+    // put to the owner before it is written.
+    let whole = c.ok("show", json!({"id": 1, "full": true}));
+    assert!(
+        whole.contains("kind: decision")
+            && whole.contains(&format!("this related #2 task: {other} (awaiting_owner)")),
+        "{whole}"
     );
     let out = c.ok(
         "create_item",
@@ -2766,12 +2832,12 @@ fn a_note_another_write_made_a_decision_before_the_update_is_not_overwritten() {
             "body": format!("The change meant: {diverging}")
         }),
     );
-    assert!(out.starts_with("created #2"), "{out}");
-    c.ok("link", json!({"src": 1, "kind": "related", "dst": 2}));
+    assert!(out.starts_with("created #3"), "{out}");
+    c.ok("link", json!({"src": 1, "kind": "related", "dst": 3}));
     c.ok(
         "set_status",
         json!({
-            "id": 2,
+            "id": 3,
             "status": "awaiting_owner",
             "reason": "Uploads deleted after a week: does decision 1 change so?",
             "choices": [
@@ -2783,11 +2849,13 @@ fn a_note_another_write_made_a_decision_before_the_update_is_not_overwritten() {
     );
     {
         let s = Store::open(&db, Actor::default()).unwrap();
-        assert_eq!(
-            s.get_item(2).unwrap().status,
-            nomd_core::Status::AwaitingOwner
-        );
-        assert!(s.show(1).unwrap().links.iter().any(|l| l.other_id == 2));
+        for task in [2, 3] {
+            assert_eq!(
+                s.get_item(task).unwrap().status,
+                nomd_core::Status::AwaitingOwner
+            );
+            assert!(s.show(1).unwrap().links.iter().any(|l| l.other_id == task));
+        }
         assert_eq!(s.get_item(1).unwrap().body, None);
     }
     // Read as agreeing, the refusal says to edit it, and the edit goes
