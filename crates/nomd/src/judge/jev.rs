@@ -10,10 +10,10 @@
 //! - `NOMD_JUDGE_MODEL`: the model (default `jev-latest`).
 //! - `NOMD_JUDGE_URL`: the endpoint (default the System One API; tests).
 
+use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
-use nomd_core::draft::cut;
-use nomd_core::secrets::mask;
+use nomd_core::secrets::{MASK_PREFIX, mask_cut};
 use nomd_core::topics::{TopicJudge, Verdict};
 use serde_json::{Map, Value, json};
 
@@ -209,18 +209,42 @@ fn post_waiting(
                 return Err("TypeSafe refused the key (401): check TYPESAFE_API_KEY".to_owned());
             }
             // What the API said, in one line, with its secrets masked
-            // before the cut (#691): an error's body may echo the request,
+            // (#691): an error's body may echo the request, the key with it,
             // and the callers keep the error (a return's history, a note).
+            // The key, which reads as no secret of a known shape, goes
+            // first, from the whole body; then the start of what is left is
+            // masked, never all of a body of any size (the review of
+            // 7c6645a: masking it all held the return past its time).
             _ => {
-                let tail = cut(&mask(text.trim()), 200);
+                let tail = mask_cut(&without_key(text.trim(), key), ERROR_CHARS);
                 return Err(format!("Jev answered {status}: {tail}"));
             }
         }
     }
 }
 
+/// How many characters of an error's body go into the error.
+const ERROR_CHARS: usize = 200;
+
+/// The shortest key [`without_key`] takes out: one shorter is no real key
+/// (a test's), and taking it out would mask every word it is part of.
+const KEY_MIN: usize = 8;
+
+/// `text` with the TypeSafe key in it replaced by a mask (#691, the review
+/// of 7c6645a): a server's error that echoes the request echoes the key,
+/// which the detector does not read as a secret (it has no known shape,
+/// and may not look random enough). For what Jev answered, before it is
+/// kept or shown.
+pub(crate) fn without_key<'a>(text: &'a str, key: &str) -> Cow<'a, str> {
+    let key = key.trim();
+    if key.chars().count() < KEY_MIN || !text.contains(key) {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(text.replace(key, &format!("{MASK_PREFIX}the TypeSafe API key]")))
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -265,7 +289,11 @@ mod tests {
     }
 
     /// Serves one HTTP response; the thread returns the request it got.
-    fn serve(status: &'static str, body: String) -> (String, std::thread::JoinHandle<String>) {
+    /// Also the priority judge's tests'.
+    pub(crate) fn serve(
+        status: &'static str,
+        body: String,
+    ) -> (String, std::thread::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1/systemone", listener.local_addr().unwrap());
         let handle = std::thread::spawn(move || {
@@ -495,5 +523,81 @@ mod tests {
         server.join().unwrap();
         assert!(!e.contains("ghp_"), "{e}");
         assert!(e.ends_with(" [secret: …"), "{e}");
+    }
+
+    /// #691, the review of 7c6645a: an error that echoes the request
+    /// echoes the key it was sent with, which has no shape the detector
+    /// knows: it is taken out of the whole body, before the cut.
+    #[test]
+    fn an_error_that_echoes_the_key_does_not_hold_it() {
+        const KEY: &str = "tsk-riverstone-meadowlark-quartz-91";
+        assert!(
+            nomd_core::secrets::scan(KEY).is_empty(),
+            "the detector does not read it as a secret"
+        );
+        let (url, server) = serve(
+            "500 Internal Server Error",
+            format!(
+                "{{\"error\": \"upstream failed\",\n \"headers\": {{\"authorization\": \"Bearer \
+                 {KEY}\"}}}}"
+            ),
+        );
+        let e = post(&url, KEY, &json!({}), Duration::from_secs(10)).unwrap_err();
+        server.join().unwrap();
+        assert_eq!(
+            e,
+            "Jev answered 500: {\"error\": \"upstream failed\", \"headers\": {\"authorization\": \
+             \"Bearer [secret: the TypeSafe API key]\"}}"
+        );
+        // Past the cut too: taken out of the whole body first.
+        let (url, server) = serve(
+            "500 Internal Server Error",
+            format!("{} {KEY} {KEY}", "x".repeat(190)),
+        );
+        let e = post(&url, KEY, &json!({}), Duration::from_secs(10)).unwrap_err();
+        server.join().unwrap();
+        assert!(!e.contains("riverstone"), "{e}");
+        assert!(e.ends_with(" [secret: …"), "{e}");
+        // Through a judge, with the key it was configured with.
+        let (url, server) = serve("503 Service Unavailable", format!("no quota for {KEY}"));
+        let judge = Jev {
+            key: KEY.into(),
+            model: DEFAULT_MODEL.into(),
+            url,
+        };
+        let e = judge.judge(&pool(), "x", "y").unwrap_err();
+        server.join().unwrap();
+        assert_eq!(
+            e,
+            "Jev answered 503: no quota for [secret: the TypeSafe API key]"
+        );
+        // A key too short to be a real one is not taken out of every word
+        // it is part of; text without the key comes back as it is.
+        assert_eq!(without_key("a key and a kit", "k"), "a key and a kit");
+        assert!(matches!(
+            without_key("nothing of it here", KEY),
+            Cow::Borrowed(_)
+        ));
+    }
+
+    /// #691, the review of 7c6645a: of an error page of any size only the
+    /// start is masked, so the error comes in time (masking all of a page
+    /// of many assignments held the return past its time limit).
+    #[test]
+    fn a_huge_error_page_is_masked_in_time() {
+        // Under ureq's limit of 10 MB for a body read whole.
+        let page = "password=hunter22 ".repeat(400_000);
+        let (url, server) = serve("500 Internal Server Error", page);
+        let start = Instant::now();
+        let e = post(&url, "k", &json!({}), Duration::from_secs(30)).unwrap_err();
+        let took = start.elapsed();
+        server.join().unwrap();
+        assert!(took < Duration::from_secs(5), "{took:?}");
+        assert!(!e.contains("hunter22"), "{e}");
+        assert!(
+            e.starts_with("Jev answered 500: password=[secret: ") && e.ends_with('…'),
+            "{e}"
+        );
+        assert_eq!(e.chars().count(), "Jev answered 500: ".len() + 201, "{e}");
     }
 }

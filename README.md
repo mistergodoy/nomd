@@ -418,7 +418,8 @@ nomd context --prompt "fix the upload retry" # shows what the judge kept and dro
   priority stays, saying why. If someone else returned the item and it
   was submitted again while Jev read it, the return is refused: what the
   review found missing was of the submission before. A key an older item
-  still holds goes to Jev masked.
+  still holds goes to Jev masked, and why the priority stayed never shows
+  a key, your TypeSafe one included, even when Jev's error echoes it.
 
 ## Quick start (Claude Code)
 

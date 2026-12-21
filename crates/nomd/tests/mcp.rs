@@ -4237,6 +4237,167 @@ fn a_return_over_mcp_sends_no_secret_and_is_of_the_submission_jev_read() {
     b.close();
 }
 
+/// #691, the review of 7c6645a, over MCP: a password in JSON, in quotes
+/// after a name in quotes, does not go to Jev for want of a digit; the key
+/// TypeSafe was called with, echoed by its error (it has no shape the
+/// detector knows), is neither in the answer nor in why the priority
+/// stayed; and an error page of any size is masked only at its start, so
+/// the return comes in time.
+#[test]
+fn a_return_over_mcp_keeps_no_quoted_password_nor_the_typesafe_key() {
+    const KEY: &str = "tsk-riverstone-meadowlark-quartz-91";
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let mut s = Store::open(&db, Actor::default()).unwrap();
+    for title in ["Wire the config", "Write the parser", "Write the docs"] {
+        s.create_item(nomd_core::NewItem {
+            priority: 1,
+            ..nomd_core::NewItem::new(nomd_core::Kind::Task, title)
+        })
+        .unwrap();
+    }
+    // Recorded before nomd read it as a secret.
+    s.connection()
+        .execute(
+            "UPDATE items SET body = ?1 WHERE id = 1",
+            [r#"The config: {"password":"riverstone"}"#],
+        )
+        .unwrap();
+    s.set_review_kinds(&[nomd_core::Kind::Task]).unwrap();
+    s.start_session(Some("cc-main")).unwrap();
+    s.start_session(Some("cc-r")).unwrap();
+    drop(s);
+    let mut a = Client::spawn_as(&db, Some("cc-main"));
+    a.initialize();
+    for id in 1..=3 {
+        a.ok("start", json!({"id": id}));
+        a.ok(
+            "set_status",
+            json!({"id": id, "status": "review", "summary": "Written (abc1234)", "no_notes": "x"}),
+        );
+    }
+    a.close();
+    let jev = |url: &str| {
+        let mut c = Client::spawn_with(
+            &db,
+            Some("cc-r"),
+            &[
+                ("NOMD_KIND_JUDGE", "jev"),
+                ("NOMD_KIND_JUDGE_URL", url),
+                ("TYPESAFE_API_KEY", KEY),
+            ],
+        );
+        c.initialize();
+        c
+    };
+
+    // The password in JSON goes masked.
+    let (url, got) = serve_recorded(
+        r#"{"answers": {"priority": {"type": "choice", "choice": "P2",
+            "probabilities": {"P2": 0.6}}}}"#,
+    );
+    let mut b = jev(&url);
+    b.ok("start", json!({"id": 1, "review": true}));
+    b.ok(
+        "set_status",
+        json!({"id": 1, "status": "open", "reason": "no test for the config"}),
+    );
+    let asked = got.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(!asked[0].contains("riverstone"), "{}", asked[0]);
+    let req: Value = serde_json::from_str(&asked[0]).unwrap();
+    assert_eq!(
+        req["state"]["body"],
+        "The config: {\"password\":\"[secret: a password or token assigned to a name]\"}"
+    );
+    b.close();
+
+    // An error that echoes the request's headers, the key with them.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1/systemone", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let stream = listener.accept().unwrap().0;
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let (mut auth, mut length) = (String::new(), 0);
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let lower = line.to_ascii_lowercase();
+            if let Some(v) = lower.strip_prefix("content-length:") {
+                length = v.trim().parse().unwrap();
+            }
+            if lower.starts_with("authorization:") {
+                auth = line.trim().to_owned();
+            }
+            if line == "\r\n" {
+                break;
+            }
+        }
+        reader.read_exact(&mut vec![0; length]).unwrap();
+        let body = format!("{{\"error\": \"upstream failed\", \"echo\": \"{auth}\"}}");
+        let _ = write!(
+            &stream,
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+    });
+    let mut b = jev(&url);
+    b.ok("start", json!({"id": 2, "review": true}));
+    let r = b.ok(
+        "set_status",
+        json!({"id": 2, "status": "open", "reason": "no error messages"}),
+    );
+    assert!(!r.contains("riverstone"), "{r}");
+    let why = "Jev did not pick it (Jev answered 500: {\"error\": \"upstream failed\", \"echo\": \
+               \"authorization: Bearer [secret: the TypeSafe API key]\"})";
+    assert!(
+        r.to_ascii_lowercase().contains(&why.to_ascii_lowercase()),
+        "{r}"
+    );
+    let history = b.ok("show", json!({"id": 2, "history": true, "full": true}));
+    assert!(!history.contains("riverstone"), "{history}");
+    assert!(
+        history.contains("[secret: the TypeSafe API key]"),
+        "{history}"
+    );
+    b.close();
+
+    // An error page of many assignments: in time, masked, cut.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1/systemone", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let stream = listener.accept().unwrap().0;
+        read_request(&stream);
+        let body = "password=hunter22 ".repeat(400_000);
+        let _ = write!(
+            &stream,
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+    });
+    let mut b = jev(&url);
+    b.ok("start", json!({"id": 3, "review": true}));
+    let start = std::time::Instant::now();
+    let r = b.ok(
+        "set_status",
+        json!({"id": 3, "status": "open", "reason": "no index"}),
+    );
+    let took = start.elapsed();
+    assert!(took < std::time::Duration::from_secs(8), "{took:?}");
+    assert!(!r.contains("hunter22"), "{r}");
+    assert!(
+        r.contains(
+            "\npriority P1 kept for what is left: Jev did not pick it (Jev answered 500: \
+                    password=[secret: "
+        ) && r.contains("…); if what is left calls for another, update_item with priority"),
+        "{r}"
+    );
+    b.close();
+}
+
 /// #625 over MCP, from review: work returned that waits on other items
 /// (open blockers, open work under it, both on one item, several of each)
 /// says so, and that it stays out of the to-do list while any task, bug or

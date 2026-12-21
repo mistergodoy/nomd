@@ -60,12 +60,13 @@
 //! answer without it, or with one out of that range, is Jev's failure
 //! (the priority stays), never a pick with a probability nomd made up.
 //! Why the priority stayed is kept in one line, masked: a failure may
-//! quote what the judge answered.
+//! quote what the judge answered, the key it was called with included,
+//! which is taken out (`jev::without_key`); of an answer of any size, only
+//! the start is read (`secrets::mask_cut`).
 
 use std::time::Duration;
 
-use nomd_core::draft::cut;
-use nomd_core::secrets::mask;
+use nomd_core::secrets::{mask, mask_cut};
 use nomd_core::{Item, JudgedPriority, ReturnPriority};
 use serde_json::{Map, Value, json};
 
@@ -150,13 +151,14 @@ pub fn from_env() -> Result<Box<dyn PriorityJudge>, String> {
 /// one gives it (#691): `judge`'s pick, of the item as it read it; or,
 /// with no judge (`Err`, why) or when it fails, the priority kept, and
 /// why: one line, masked and cut, since a failure may quote what the
-/// judge answered.
+/// judge answered, of any size: only its start is masked
+/// ([`mask_cut`]).
 pub fn decide(
     judge: Result<&dyn PriorityJudge, &str>,
     item: Item,
     missing: &str,
 ) -> ReturnPriority {
-    let why = |what: &str, e: &str| Some(format!("{what} ({})", cut(&mask(e), ERROR_CHARS)));
+    let why = |what: &str, e: &str| Some(format!("{what} ({})", mask_cut(e, ERROR_CHARS)));
     match judge {
         Err(e) => ReturnPriority::Kept(why("no judge picked it", e)),
         Ok(judge) => match judge.pick(&item, missing) {
@@ -190,7 +192,8 @@ impl PriorityJudge for Jev {
             &request(&self.model, item, missing),
             TIMEOUT,
         )?;
-        parse(&answer)
+        // What Jev answered, which a failure quotes, may hold the key too.
+        parse(&answer).map_err(|e| jev::without_key(&e, &self.key).into_owned())
     }
 }
 
@@ -393,6 +396,16 @@ mod tests {
             request("m", &item(), "x")["state"]["body"],
             "Retry with backoff."
         );
+        // #691, the review of 7c6645a: a password in JSON, with no digit,
+        // in quotes after a name in quotes, goes masked too.
+        let mut json = item();
+        json.body = Some(r#"The config: {"password":"riverstone"}"#.into());
+        let req = request("m", &json, "x");
+        assert!(!req.to_string().contains("riverstone"), "{req}");
+        assert_eq!(
+            req["state"]["body"],
+            r#"The config: {"password":"[secret: a password or token assigned to a name]"}"#
+        );
     }
 
     struct Fake(Result<(u8, f64), String>);
@@ -460,5 +473,60 @@ mod tests {
             panic!("kept")
         };
         assert!(!why.contains(KEY), "{why}");
+    }
+
+    /// #691, the review of 7c6645a: of a failure of any size only the start
+    /// is masked (masking all of it held the return past its time), and
+    /// what is kept is the start, masked and cut.
+    #[test]
+    fn why_a_huge_failure_kept_it_is_read_only_at_its_start() {
+        let failed = Fake(Err("password=hunter22 ".repeat(1_000_000)));
+        let start = std::time::Instant::now();
+        let ReturnPriority::Kept(Some(why)) = decide(Ok(&failed), item(), "x") else {
+            panic!("kept")
+        };
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(!why.contains("hunter22"), "{why}");
+        assert!(
+            why.starts_with("Jev did not pick it (password=[secret: ") && why.ends_with("…)"),
+            "{why}"
+        );
+    }
+
+    /// #691, the review of 7c6645a: what Jev answered may quote the key the
+    /// judge was configured with (no shape the detector knows): a failure
+    /// that quotes it, an error's body or an answer that is no pick, does
+    /// not hold it.
+    #[test]
+    fn a_failure_does_not_hold_the_judges_key() {
+        const KEY: &str = "tsk-riverstone-meadowlark-quartz-91";
+        let judge = |url: String| Jev {
+            key: KEY.into(),
+            model: JEV_MODEL.into(),
+            url,
+        };
+        let (url, server) =
+            crate::judge::jev::tests::serve("500 Internal Server Error", format!("bad key {KEY}"));
+        let e = judge(url).pick(&item(), "x").unwrap_err();
+        server.join().unwrap();
+        assert_eq!(
+            e,
+            "Jev answered 500: bad key [secret: the TypeSafe API key]"
+        );
+        let (url, server) = crate::judge::jev::tests::serve(
+            "200 OK",
+            format!(r#"{{"answers": {{"priority": {{"choice": "{KEY}"}}}}}}"#),
+        );
+        let e = judge(url).pick(&item(), "x").unwrap_err();
+        let req = server.join().unwrap();
+        assert!(req.contains(KEY), "the key was sent: {req}");
+        assert_eq!(
+            e,
+            "Jev chose an unknown priority \"[secret: the TypeSafe API key]\""
+        );
     }
 }

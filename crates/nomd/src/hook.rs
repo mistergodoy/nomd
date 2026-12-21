@@ -1157,7 +1157,7 @@ const JUDGE_ERROR_CHARS: usize = 300;
 /// stderr and mark the entries (`judge_failed`), which `nomd stats`
 /// counts. The reason is masked (#169) and kept to one line.
 fn judge_failed(error: &str) -> String {
-    let reason = nomd_core::draft::cut(&nomd_core::secrets::mask(error), JUDGE_ERROR_CHARS);
+    let reason = nomd_core::secrets::mask_cut(error, JUDGE_ERROR_CHARS);
     format!(
         "nomd: the relevance judge failed on this message ({reason}), so nothing was left out: \
          what only a text match or a changed file brought went in unfiltered. Tell the user: \

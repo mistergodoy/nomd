@@ -700,7 +700,8 @@ Dois status evitam que trabalho termine, ou pare, fora de vista:
   outra pessoa devolveu o item e ele foi submetido de novo enquanto o Jev
   lia, a devolução é recusada: o que a revisão achou faltando era da
   submissão anterior. Uma chave que um item antigo ainda guarde vai ao Jev
-  mascarada. A mudança fica no histórico com a devolução, e quem decidiu. O `start` de um trabalho devolvido diz a
+  mascarada, e o porquê de a prioridade ter ficado nunca mostra uma chave,
+  nem a sua da TypeSafe, mesmo quando o erro do Jev a repete. A mudança fica no histórico com a devolução, e quem decidiu. O `start` de um trabalho devolvido diz a
   prioridade que a devolução deixou (a escolha do Jev, como tal), a de
   antes quando a revisão a mudou, e a de agora quando ela mudou depois;
   quando ninguém decidiu, para ser reavaliada. Quando o que sobrou é um

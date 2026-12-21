@@ -5023,13 +5023,16 @@ fn submission(conn: &Connection, id: i64) -> Result<i64> {
     )?)
 }
 
+/// The most characters [`kept_why`] keeps.
+const KEPT_WHY_CHARS: usize = 500;
+
 /// Why a return kept the priority, as the record keeps it (#691): one
 /// line, with its secrets masked (it may quote what the judge answered,
-/// or an error with a key in it); `None` when nothing is left.
+/// or an error with a key in it), cut, and only its start read (the
+/// review of 7c6645a: masking a text of any size takes longer than the
+/// text); `None` when nothing is left.
 fn kept_why(why: &str) -> Option<String> {
-    let why = crate::render::one_line(&secrets::mask(why))
-        .trim()
-        .to_owned();
+    let why = secrets::mask_cut(why, KEPT_WHY_CHARS);
     (!why.is_empty()).then_some(why)
 }
 

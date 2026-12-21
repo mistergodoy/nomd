@@ -1201,6 +1201,79 @@ fn a_return_decided_outside_the_lock_is_of_the_submission_it_checked() {
     assert!(shown.contains(&format!("P2 kept: {kept})\n")), "{shown}");
 }
 
+/// #691, the review of 7c6645a: why a priority stayed, of any size (a
+/// judge's failure that quotes a whole error page), is kept masked, in one
+/// line and cut, and only its start is read: masking all of a text of many
+/// assignments took longer than the return may wait. A password in JSON,
+/// with no digit, is masked too.
+#[test]
+fn why_a_priority_stayed_is_read_only_at_its_start() {
+    let mut s = store();
+    let ids: Vec<i64> = ["Bench", "Fuzz"]
+        .into_iter()
+        .map(|t| s.create_item(NewItem::new(Kind::Task, t)).unwrap())
+        .collect();
+    let one = s.start_session(Some("one")).unwrap();
+    for id in &ids {
+        s.start_item(Some(*id), &session_holder(one)).unwrap();
+        s.submit_review(*id, Some("written"), Some(&nothing()))
+            .unwrap();
+    }
+    s.end_session(None).unwrap();
+    let two = s.start_session(Some("two")).unwrap();
+    let reviewer = session_holder(two);
+
+    s.start_review(Some(ids[0]), &reviewer).unwrap();
+    let why = format!(
+        "Jev did not pick it ({})",
+        "password=hunter22 ".repeat(1_000_000)
+    );
+    let start = std::time::Instant::now();
+    let r = s
+        .return_review(
+            ids[0],
+            Status::Open,
+            Some("no baseline"),
+            ReturnPriority::Kept(Some(why)),
+        )
+        .unwrap();
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        start.elapsed()
+    );
+    let Some(PriorityBy::Kept(Some(kept))) = &r.by else {
+        panic!("{r:?}")
+    };
+    assert!(
+        kept.starts_with("Jev did not pick it (password=[secret: ")
+            && kept.ends_with('…')
+            && kept.chars().count() == 501
+            && !kept.contains("hunter22"),
+        "{kept}"
+    );
+
+    s.start_review(Some(ids[1]), &reviewer).unwrap();
+    let r = s
+        .return_review(
+            ids[1],
+            Status::Open,
+            Some("no corpus"),
+            ReturnPriority::Kept(Some(
+                r#"Jev did not pick it (Jev answered 500: {"password":"riverstone"})"#.into(),
+            )),
+        )
+        .unwrap();
+    assert_eq!(
+        r.by,
+        Some(PriorityBy::Kept(Some(
+            "Jev did not pick it (Jev answered 500: {\"password\":\"[secret: a password or \
+             token assigned to a name]\"})"
+                .into()
+        )))
+    );
+}
+
 /// Returned work that waits on other items (#625, from review): open
 /// blockers, or open work under it, or both, leave it open and out of the
 /// to-do list, a subagent's work as the main conversation's (whose session

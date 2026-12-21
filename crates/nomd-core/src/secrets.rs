@@ -14,7 +14,9 @@
 //! - **mask** ([`mask`]): text nomd captures and cannot send back (the
 //!   user's message, the injected context, the automatic handoff, the
 //!   values of the history, an imported markdown file). The secret is
-//!   replaced by `[secret: <kind>]`.
+//!   replaced by `[secret: <kind>]`. Of a text of any size from outside
+//!   kept only in part (a server's error page), [`mask_cut`] reads only the
+//!   start.
 //!
 //! `nomd verify` looks for secrets in what an older nomd already stored.
 //!
@@ -43,7 +45,10 @@
 //!   up to the closing quote, spaces included; out of quotes, up to the next
 //!   space or quote, parentheses and commas included. With `=` any real
 //!   value counts; with `:`, which prose uses too ("token: 3500", "senha:
-//!   pede"), the value needs letters and digits and 8 characters or more.
+//!   pede"), the value needs letters and digits and 8 characters or more,
+//!   but a value in quotes counts as with `=` when its name is in quotes
+//!   too (`{"password":"…"}`, JSON, a dict) or it is one word (`password:
+//!   "…"`, YAML): that is a literal, not prose (#691).
 //!   Out of quotes, code and prose are not a value (#283): a path, or a
 //!   call, an index or a generic type that takes the whole value
 //!   (`req.header(…)`, `os.environ[…]`, `input.password`, `std::env::var`,
@@ -195,6 +200,39 @@ pub fn mask_opt(text: Option<&str>) -> Option<Cow<'_, str>> {
     text.map(mask)
 }
 
+/// How many characters past the cut [`mask_cut`] reads: room for a secret
+/// that starts before the cut to be read whole (a PEM private key of 2048
+/// bits is some 1700; a value in quotes, or a private key, cut at the end of
+/// what is read is masked up to that end).
+const CUT_MARGIN: usize = 2000;
+
+/// The first `max` characters of `text` in one line, with its secrets
+/// masked whole: [`crate::draft::cut`] of [`mask`], reading only 2000
+/// characters past the cut (`CUT_MARGIN`; #691, the review of 7c6645a).
+/// For a text of any size from outside, as a server's error page: the
+/// detector's cost grows faster than the text (with many assignments, each
+/// looks back at what was found), and masking all of it to keep 200
+/// characters held a return past its time limit. What is read ends before
+/// a delimiter, so no word, and no key of one word, is cut in two.
+pub fn mask_cut(text: &str, max: usize) -> String {
+    crate::draft::cut(&mask(head(text, max.saturating_add(CUT_MARGIN))), max)
+}
+
+/// The start of `text` up to `chars` characters, ended before the last
+/// delimiter in them (a word cut there may no longer read as the key it
+/// was), or at `chars` when there is none; the whole text when it is no
+/// longer.
+fn head(text: &str, chars: usize) -> &str {
+    let Some((end, _)) = text.char_indices().nth(chars) else {
+        return text;
+    };
+    let read = &text[..end];
+    if text[end..].starts_with(is_delim) {
+        return read;
+    }
+    read.rfind(is_delim).map_or(read, |at| &read[..at])
+}
+
 /// [`mask`] for a value written after `fields` fields, each ended by a
 /// `:`, as an event's target names a reference (`N:kind:value`) or a topic
 /// (`N:topic`) (#498). The value is masked apart from the fields before
@@ -339,6 +377,7 @@ fn assignments(text: &str, toks: &[(usize, &str)], i: usize) -> Vec<(usize, usiz
                 sep: rest.as_bytes()[0],
                 amp: at > 0,
                 spaced: false,
+                quoted_name: false,
             };
             found.extend(value_span(text, after));
         }
@@ -370,6 +409,8 @@ fn assignment_spaced(text: &str, toks: &[(usize, &str)], i: usize) -> Option<(us
                 sep: s.as_bytes()[0],
                 amp: false,
                 spaced: before.contains([' ', '\t']) && rest.starts_with([' ', '\t']),
+                // The quote that closes the name: `"password":`.
+                quoted_name: before.starts_with(['"', '\'']),
             };
             return value_span(text, after);
         }
@@ -392,13 +433,14 @@ fn pairs(t: &str) -> impl Iterator<Item = (usize, &str)> {
 /// Where a value starts: the byte `at` of the text just after the separator
 /// `sep`; `amp`, in a pair further on in a word, whose value ends at the
 /// next `&`; `spaced`, with spaces on both sides of the separator (`token =
-/// …`, not `token=…`).
+/// …`, not `token=…`); `quoted_name`, after a name in quotes (`"token":`).
 #[derive(Clone, Copy)]
 struct Value {
     at: usize,
     sep: u8,
     amp: bool,
     spaced: bool,
+    quoted_name: bool,
 }
 
 /// The byte range of the value that starts at `after`, if it is a real
@@ -428,7 +470,16 @@ fn value_span(text: &str, after: Value) -> Option<(usize, usize)> {
     if !quoted && known(v).is_none() && expression(v, after.sep, after.spaced) {
         return None;
     }
-    let real = if after.sep == b'=' {
+    // In quotes after `:`, a value whose name is in quotes too
+    // (`{"password":"riverstone"}`) or of one word (`password:
+    // "riverstone"`) is a literal, not prose: it counts as after `=`
+    // (#691, the review of 7c6645a: it went to Jev as it was). A PEM
+    // header that [`private_keys`] did not read as a key is still talk
+    // about the format (`"private_key": "-----BEGIN …\x"`).
+    let literal = quoted
+        && (after.quoted_name || !v.contains(char::is_whitespace))
+        && !v.starts_with("-----BEGIN ");
+    let real = if after.sep == b'=' || literal {
         v.chars().count() >= 4
     } else {
         v.chars().count() >= 8
@@ -1941,6 +1992,92 @@ mod tests {
         ] {
             assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
         }
+    }
+
+    /// #691, the review of 7c6645a: a value in quotes after `:` is a
+    /// literal when its name is in quotes too (JSON, a dict) or it is one
+    /// word (YAML), and counts as after `=`: `{"password":"riverstone"}`
+    /// went to Jev as it was, for want of a digit.
+    #[test]
+    fn a_literal_in_quotes_after_a_colon_is_a_value() {
+        let a = "[secret: a password or token assigned to a name]";
+        for (text, want) in [
+            (
+                r#"{"password":"riverstone"}"#,
+                format!(r#"{{"password":"{a}"}}"#),
+            ),
+            (
+                r#"{"password": "correct horse battery", "user": "bob"}"#,
+                format!(r#"{{"password": "{a}", "user": "bob"}}"#),
+            ),
+            ("{'api_key': 'riverstone'}", format!("{{'api_key': '{a}'}}")),
+            (r#"password: "riverstone""#, format!(r#"password: "{a}""#)),
+            ("senha:'riverstone'", format!("senha:'{a}'")),
+        ] {
+            assert_eq!(mask(text), want, "{text}");
+            assert!(refuse("the body", text).is_err(), "{text}");
+        }
+        for text in [
+            // Prose in quotes, the name out of them: letters and digits.
+            r#"secret: "the reason why""#,
+            r#"a senha: "mesa azul""#,
+            // Too short, a placeholder, nothing of its own.
+            r#"{"token":"abc"}"#,
+            r#"{"password": "<from the vault>"}"#,
+            r#"{"token": "$GITHUB_TOKEN"}"#,
+            r#"{"password": ""}"#,
+            // A name that is no secret's.
+            r#"{"tokens":"riverstone"}"#,
+        ] {
+            assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
+        }
+    }
+
+    /// #691, the review of 7c6645a: [`mask_cut`] masks a key across the
+    /// cut whole, and reads only the start of a text of any size, ended
+    /// before a delimiter: with many assignments the detector's cost grows
+    /// faster than the text, and masking a whole error page to keep 200
+    /// characters of it held a return past its time limit.
+    #[test]
+    fn mask_cut_reads_only_the_start() {
+        // A key across the cut: masked whole, then cut.
+        let text = format!("{} {GH} and more", "x".repeat(190));
+        let cut = mask_cut(&text, 200);
+        assert!(!cut.contains("ghp_"), "{cut}");
+        assert!(cut.ends_with(" [secret: …"), "{cut}");
+        // Short: as cut of mask, in one line.
+        assert_eq!(
+            mask_cut("bad\n  password=hunter22  ", 200),
+            "bad password=[secret: a password or token assigned to a name]"
+        );
+        assert_eq!(mask_cut("", 200), "");
+        // What is read ends before a delimiter: no word cut in two.
+        assert_eq!(head("abc def ghi", 6), "abc");
+        assert_eq!(head("abc def ghi", 7), "abc def");
+        assert_eq!(head("abc def", 7), "abc def");
+        assert_eq!(head("abcdefghij", 4), "abcd");
+        assert_eq!(head("çãoçãoção x", 9), "çãoçãoção");
+        // A key at the end of what is read is not cut into a piece that no
+        // longer reads as one: the word goes, or stays whole.
+        let edge = format!("{} {GH}", "y".repeat(CUT_MARGIN + 200 - 10));
+        assert_eq!(head(&edge, CUT_MARGIN + 200), "y".repeat(CUT_MARGIN + 190));
+        // A page of a million assignments: only the start is read, so it
+        // takes no longer than a short one (masking it all took minutes).
+        let page = "password=hunter22 ".repeat(1_000_000);
+        let start = std::time::Instant::now();
+        let cut = mask_cut(&page, 200);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(!cut.contains("hunter22"), "{cut}");
+        assert!(
+            cut.starts_with("password=[secret: a password or token assigned to a name] ")
+                && cut.ends_with('…')
+                && cut.chars().count() == 201,
+            "{cut}"
+        );
     }
 
     #[test]
