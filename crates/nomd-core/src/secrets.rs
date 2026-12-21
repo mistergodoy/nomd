@@ -46,11 +46,13 @@
 //!   up to the closing quote, spaces included, also when it starts on the
 //!   next line (`"password":\n  "…"`; past a blank line only after a name in
 //!   quotes or a `=`, not after a label of prose); out of quotes, up to the
-//!   next space or quote, parentheses and commas included; backticks too,
-//!   but those that close the code span of markdown it is in, and out of
-//!   quotes those that open one (a span ends with its block: a blank line,
-//!   a heading, a list item, a nested quote...; none is in a fence of
-//!   code). With `=` any
+//!   next space or quote, parentheses and commas included, but not into the
+//!   next word that assigns to a secret name (`password=…,token=…` holds
+//!   two); backticks too, but those that close the code span of markdown it
+//!   is in, and out of quotes those that open one (a span ends with its
+//!   block, as CommonMark lays them out: a blank line, a heading, a list
+//!   item, a nested quote...; none is in code, in a fence or indented 4
+//!   columns). With `=` any
 //!   real value counts; with `:`, which prose uses too ("token: 3500",
 //!   "senha: pede"), the value needs letters and digits and 8 characters or
 //!   more, but a value in quotes counts as with `=` when its name is in
@@ -142,12 +144,27 @@ fn scan_with(text: &str, braces: &Braces<'_>) -> Vec<Secret> {
     // a search by halves, its log, with a private key at each value).
     let pem: HashSet<usize> = found.iter().map(|s| s.start).collect();
     let toks = tokens(text);
+    // The pairs of the words that assign to a secret name ([`named_pairs`]),
+    // read once: the word, where the pair starts in it and where its
+    // separator is in the pair. A value out of quotes ends before the next
+    // of these words ([`extent`]).
+    let named: Vec<(usize, usize, usize)> = toks
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, tok))| tok.contains(['=', ':']))
+        .flat_map(|(i, &(_, tok))| named_pairs(tok).map(move |(at, sep_at)| (i, at, sep_at)))
+        .collect();
+    let mut assigning: Vec<usize> = named.iter().map(|&(i, _, _)| toks[i].0).collect();
+    assigning.dedup();
+    let mut pairs = named.as_slice();
     for i in 0..toks.len() {
         let (pos, tok) = toks[i];
         let before = found.len();
+        let (own, rest) = pairs.split_at(pairs.partition_point(|&(word, _, _)| word == i));
+        pairs = rest;
         // A private key as the value keeps its kind and its block: the
         // string of `"private_key": "-----BEGIN …"` is whole now (#360).
-        for (start, end) in assignments(text, &toks, i, braces) {
+        for (start, end) in assignments(text, &toks, i, braces, own, &assigning) {
             if pem.contains(&start) {
                 continue;
             }
@@ -606,42 +623,40 @@ fn adjacent(gap: &str) -> bool {
 
 /// The values of `name=value` or `name: value` starting at token `i`
 /// whose name sounds secret and whose value is real: in a word, each of its
-/// pairs (#498: `?password=…&token=…` holds two).
+/// pairs (#498: `?password=…&token=…` holds two), given in `named` as
+/// [`named_pairs`] tells them, after the index of the word. `assigning`:
+/// where the words that assign to a secret name start ([`Value`]).
 fn assignments(
     text: &str,
     toks: &[(usize, &str)],
     i: usize,
     braces: &Braces<'_>,
+    named: &[(usize, usize, usize)],
+    assigning: &[usize],
 ) -> Vec<(usize, usize)> {
     let (pos, tok) = toks[i];
     // `key=value` or `key:value` in one token, in any of its pairs.
     if tok.contains(['=', ':']) {
-        let mut found = Vec::new();
-        for (at, pair) in pairs(tok) {
-            let Some(sep_at) = pair.find(['=', ':']) else {
-                continue;
-            };
-            let (key, rest) = pair.split_at(sep_at);
-            // `token::decode` is a path, not a value (#283).
-            if key.is_empty() || !secret_name(key) || rest.starts_with("::") {
-                continue;
-            }
-            // The value is read in the text, past the end of the token
-            // (#360); a pair further on ends at its `&`.
-            let after = Value {
-                at: pos + at + sep_at + 1,
-                sep: rest.as_bytes()[0],
-                amp: at > 0,
-                spaced: false,
-                quoted_name: false,
-                name: (at == 0).then_some(pos),
-                capitalized: at == 0 && capitalized(key),
-            };
-            found.extend(value_span(text, after, braces));
-        }
-        return found;
+        return named
+            .iter()
+            .filter_map(|&(_, at, sep_at)| {
+                // The value is read in the text, past the end of the token
+                // (#360); a pair further on ends at its `&`.
+                let after = Value {
+                    at: pos + at + sep_at + 1,
+                    sep: tok.as_bytes()[at + sep_at],
+                    amp: at > 0,
+                    spaced: false,
+                    quoted_name: false,
+                    name: (at == 0).then_some(pos),
+                    capitalized: at == 0 && capitalized(&tok[..sep_at]),
+                    assigning,
+                };
+                value_span(text, after, braces)
+            })
+            .collect();
     }
-    assignment_spaced(text, toks, i, braces)
+    assignment_spaced(text, toks, i, braces, assigning)
         .into_iter()
         .collect()
 }
@@ -653,6 +668,7 @@ fn assignment_spaced(
     toks: &[(usize, &str)],
     i: usize,
     braces: &Braces<'_>,
+    assigning: &[usize],
 ) -> Option<(usize, usize)> {
     let (pos, tok) = toks[i];
     if secret_name(tok) {
@@ -678,6 +694,7 @@ fn assignment_spaced(
                 quoted_name: before.starts_with(['"', '\'']),
                 name: Some(pos),
                 capitalized: capitalized(tok),
+                assigning,
             };
             return value_span(text, after, braces);
         }
@@ -697,6 +714,17 @@ fn pairs(t: &str) -> impl Iterator<Item = (usize, &str)> {
     }))
 }
 
+/// The pairs of the word `tok` ([`pairs`]) whose name sounds secret: where
+/// each starts in the word, and where its separator is in the pair, a `=`
+/// or a `:` (not that of a path: `token::decode` is none, #283).
+fn named_pairs(tok: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
+    pairs(tok).filter_map(|(at, pair)| {
+        let sep_at = pair.find(['=', ':'])?;
+        let (key, rest) = pair.split_at(sep_at);
+        (!key.is_empty() && secret_name(key) && !rest.starts_with("::")).then_some((at, sep_at))
+    })
+}
+
 /// Where a value starts: the byte `at` of the text just after the separator
 /// `sep`; `amp`, in a pair further on in a word, whose value ends at the
 /// next `&`; `spaced`, with spaces on both sides of the separator (`token =
@@ -704,9 +732,12 @@ fn pairs(t: &str) -> impl Iterator<Item = (usize, &str)> {
 /// `name`, the byte where a name out of quotes starts, whose place
 /// ([`key_at`]) is read only when a value in quotes after `:` asks it, none
 /// in a pair further on in a word; `capitalized`, after a name written as
-/// the first word of a sentence ([`capitalized`]).
+/// the first word of a sentence ([`capitalized`]); `assigning`, where the
+/// words of the text that assign to a secret name start (a pair of
+/// [`named_pairs`]), in order, which a value out of quotes does not reach
+/// ([`extent`]).
 #[derive(Clone, Copy)]
-struct Value {
+struct Value<'a> {
     at: usize,
     sep: u8,
     amp: bool,
@@ -714,6 +745,7 @@ struct Value {
     quoted_name: bool,
     name: Option<usize>,
     capitalized: bool,
+    assigning: &'a [usize],
 }
 
 /// Where a name out of quotes stands, which tells a literal in quotes after
@@ -824,11 +856,11 @@ impl<'a> Braces<'a> {
 /// - not in a string: in quotes opened after a space or a delimiter (not an
 ///   apostrophe, after a letter), up to the closing quote not escaped with
 ///   `\` or the end of the line. Out of braces it is a quote of prose, which
-///   may be stray: a quote that reads as opening one (after no letter or
-///   digit, before one) does not close it, and opens another; and if it
-///   does not close, at the end of its line, at that quote or where a code
-///   span opens in it, the braces in it count, from where they are (more
-///   open, never fewer: `say "hi {user: bob, password: "…"}`). A string's
+///   may be stray: a quote that reads as opening one ([`opens`]) does not
+///   close it, and opens another; and if it does not close, at the end of
+///   its line, at that quote or where a code span opens in it, the braces in
+///   it count, from where they are (more open, never fewer: `say "hi {user:
+///   bob, password: "…"}`). A string's
 ///   backticks are its own, but for the run that closes the code span it is
 ///   in, which ends it, and out of braces a run that opens one (the review
 ///   of c050453: in a mapping in flow, two backticks in a string ended it,
@@ -950,9 +982,7 @@ fn depths(text: &str) -> Read {
                     (Some(_), _) if escaped => escaped = false,
                     (Some(_), '\\') => escaped = true,
                     (Some(q), _) if c == q => {
-                        let opening = held.is_some()
-                            && !prev.is_alphanumeric()
-                            && chars.peek().is_some_and(|&(_, n)| n.is_alphanumeric());
+                        let opening = held.is_some() && opens(prev, chars.peek().map(|&(_, n)| n));
                         if opening {
                             count.release(held.take());
                             held = (count.now() == 0).then(Vec::new);
@@ -996,6 +1026,25 @@ fn depths(text: &str) -> Read {
         depths: count.depths,
         spans,
     }
+}
+
+/// Whether a quote between the characters `prev` and `next` (none at the
+/// end of the text) reads as opening a string rather than closing one, in a
+/// quote of prose ([`depths`]): before a character that is no space, after
+/// a space, or after no letter or digit before one, or after a `:`, a `=`,
+/// a `,`, a `(` or a `[`, which a value follows. The review of a1dd8d1: only
+/// a letter or a digit after it opened one, and of `say "{user: bob,
+/// password: "!…"}` the quote before a password that starts with a sign
+/// closed the quote of prose, whose `{` was dropped, and the password of
+/// letters went as prose. A quote before a space or at the end closes one,
+/// and so does one after another sign before a sign (`Type "{", then …`).
+fn opens(prev: char, next: Option<char>) -> bool {
+    let Some(next) = next.filter(|n| !n.is_whitespace()) else {
+        return false;
+    };
+    prev.is_whitespace()
+        || (!prev.is_alphanumeric()
+            && (next.is_alphanumeric() || matches!(prev, ':' | '=' | ',' | '(' | '[')))
 }
 
 /// A code span open, as [`depths`] reads it: where its run of backticks
@@ -1057,32 +1106,10 @@ impl Count {
 
 /// Where the runs of backticks of `text` start that a run as long follows
 /// in their block, in order: those that open a code span of markdown, as
-/// CommonMark has it ([`depths`]). A run is read whole. The blocks are read
-/// line by line ([`block_line`]), as CommonMark lays them out:
-/// - a paragraph goes on with a line of text, also one with fewer `>` (a
-///   lazy line, which leaves its quote open) or less indented than the list
-///   item it is in;
-/// - a line of only spaces and tabs ends it, as [`depths`] reads one; so
-///   does a heading, a thematic break, the line under a heading of setext
-///   or a row of a table, each a block alone;
-/// - a quote that starts, or one nested in it (more `>` than the block has:
-///   the review of a131fd3, where a nested quote closed a span opened in the
-///   quote around it, and the false span took the `{` of a mapping from a
-///   password after it), and a line with fewer `>` that is not text, out of
-///   the quote;
-/// - a list item, but one that may not interrupt a paragraph does not
-///   start a block in it: a number other than 1, or a marker with no text
-///   after it (the review of a131fd3: `2.` in a paragraph ended a span that
-///   went on in it, and the backtick that closed it fell in a value).
-///   Where a list item is open and the line is less indented than its text,
-///   the line starts another item, whatever its number;
-/// - a fence of code: the lines up to the fence that closes it (of its
-///   character, as long or longer, with nothing after it) are code, and
-///   their backticks are none of a span (the review of a131fd3: in an
-///   example of INI in a fence, the backticks of two passwords in quotes
-///   read as a span, and the second password ended at the one closing it).
-///   Not closed, it goes on to the end of the text, or of its quote.
-///   Assumed: the end of a list item does not end a fence in it.
+/// CommonMark has it ([`depths`]). A run is read whole. The blocks are those
+/// of text, where a span may be (a paragraph, a heading, a row of a table),
+/// read line by line as CommonMark lays them out ([`Blocks`]); a line of
+/// code, in a fence or indented, is in none, and its backticks open nothing.
 ///
 /// The review of 8b1eecf: a backtick none closed in a heading of `#` and the
 /// one of a contraction in a mapping on the next line were read as a span,
@@ -1093,62 +1120,11 @@ impl Count {
 fn closed_runs(text: &str) -> Vec<usize> {
     // Each run: where it starts, how long it is, and its block.
     let mut runs: Vec<(usize, usize, usize)> = Vec::new();
-    let mut block = 0;
-    // The `>` of the block open, which its lazy lines leave as they are.
-    let mut quotes = 0;
-    // A paragraph is open: a line of text goes on with it.
-    let mut para = false;
-    // The column where the text of each list item open starts, the
-    // outermost first.
-    let mut items: Vec<usize> = Vec::new();
-    // The fence of code open: its character, how long, and its `>`.
-    let mut fence: Option<(char, usize, usize)> = None;
+    let mut blocks = Blocks::default();
     for (start, line) in lines(text) {
-        let (kind, q, indent) = block_line(line);
-        if let Some((ch, len, fq)) = fence {
-            if q >= fq {
-                if matches!(kind, Line::Fence { ch: c, len: n, bare: true } if c == ch && n >= len)
-                {
-                    fence = None;
-                }
-                continue;
-            }
-            fence = None;
-        }
-        let goes = para
-            && q <= quotes
-            && match kind {
-                Line::Text => true,
-                Line::Item { one, text, .. } => {
-                    q == quotes && !(one && text) && items.last().is_none_or(|&c| indent >= c)
-                }
-                _ => false,
-            };
-        if !goes {
-            block += 1;
-            if q != quotes {
-                items.clear();
-            } else if kind != Line::Blank {
-                while items.last().is_some_and(|&c| indent < c) {
-                    items.pop();
-                }
-            }
-            quotes = q;
-            para = match kind {
-                Line::Blank | Line::Alone => false,
-                Line::Underline => !para,
-                Line::Fence { ch, len, .. } => {
-                    fence = Some((ch, len, q));
-                    para = false;
-                    continue;
-                }
-                Line::Item { content, text, .. } => {
-                    items.push(content);
-                    text
-                }
-                Line::Text => true,
-            };
-        }
+        let Some(block) = blocks.line(line) else {
+            continue;
+        };
         let mut chars = line.char_indices().peekable();
         while let Some((i, c)) = chars.next() {
             if c == '`' {
@@ -1192,102 +1168,330 @@ fn lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
     })
 }
 
-/// What a line is to the blocks of markdown, read alone ([`block_line`]);
-/// what it does to them depends on the lines before ([`closed_runs`]).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Line {
-    /// Only spaces and tabs.
-    Blank,
-    /// A block of one line: a heading of `#`, a thematic break, a row of a
-    /// table.
-    Alone,
-    /// Only `=`, or one or two `-`, then spaces and tabs: under a paragraph,
-    /// the line under a heading of setext (a block alone); else text.
-    Underline,
-    /// A fence of code: its character (a backtick or a tilde), how many,
-    /// and whether only spaces and tabs follow them (so it may close one).
-    Fence { ch: char, len: usize, bare: bool },
-    /// A list item: the column where its text starts, whether its marker is
-    /// a bullet or the number 1, and whether text follows it. Only then may
-    /// it interrupt a paragraph.
-    Item {
-        content: usize,
-        one: bool,
-        text: bool,
-    },
-    /// Anything else.
-    Text,
+/// The blocks of markdown open where a text is read, line by line
+/// ([`Blocks::line`]), as CommonMark lays them out, after its reference
+/// implementation, cmark (#691). A line goes on with the containers open,
+/// in order: a quote, with its `>` after up to three columns; a list item,
+/// indented as deep as its text, or blank once it holds something. Past
+/// them it may open others, then start a block in the last; a paragraph
+/// goes on with a line of text in its containers, or with a lazy one, which
+/// goes on with fewer of them and leaves the rest open (`> a` then `b`).
+/// Columns count a tab up to the next multiple of 4. Not the reader the
+/// readers of a markdown file's structure share ([`crate::markdown::Fences`],
+/// #565), which by design tracks no paragraph and takes no quote for a
+/// container: what ends a code span is the end of its paragraph.
+/// - Indented 4 columns or more past its containers, a line starts no block
+///   (the review of a1dd8d1: a fence of backticks so indented was read as
+///   one, and the false fence took the span around the `}` of a mapping,
+///   whose password of letters went as prose): in a paragraph, open or
+///   lazy, it goes on with it; else it is code, as the lines after it that
+///   are blank or as indented.
+/// - A fence of code (three backticks or more with no backtick after them on
+///   the line, or three tildes or more, after up to three columns) holds the
+///   lines after it up to the one that closes it in the same containers (of
+///   its character, as long or longer, after up to three columns, with only
+///   spaces and tabs after it; the review of a1dd8d1: `> ~~~` in a fence
+///   opened out of any quote closed it, and two passwords after it made a
+///   span), to the end of those containers or of the text. Its lines are
+///   code, and its own too.
+/// - A quote, a heading of `#`, a fence, a thematic break and a row of a
+///   table (`|` first) interrupt a paragraph; so does a list item, but in the
+///   containers of the paragraph (the line goes on with all of them) only
+///   as a bullet or the number 1, with text after its marker (the review of
+///   a131fd3: `2.` in a paragraph ended a span that went on in it). A lazy
+///   line is read in the containers it goes on with, where no paragraph is
+///   open, so any item starts a block there: CommonMark's example of a
+///   delimiter that changes (`1. foo`, `2. bar`, `3) baz`) starts a list at
+///   `3)`, where the paragraph `bar` would take the line as lazy, and cmark
+///   reads a quote alike (`> > a` then `> 2. b`: a list in the outer quote;
+///   the review of a1dd8d1 read it by the letter of the rule, a lazy line).
+/// - The line under a paragraph in its containers that is only `=`, or only
+///   `-`, makes it a heading of setext and ends it.
+///
+/// Simpler than cmark: a block of HTML is read as a paragraph, and a row of
+/// a table as a block alone, with no row of `-` asked under the first.
+#[derive(Default)]
+struct Blocks {
+    /// The containers open, the outermost first.
+    open: Vec<Container>,
+    /// The block of lines open in the last of them.
+    leaf: Leaf,
+    /// The number of the last block of text started.
+    block: usize,
 }
 
-/// What `line` is to the blocks of markdown ([`Line`]), how many `>` of a
-/// quote start it (each after spaces and tabs, and the space or tab after
-/// it its own), and how indented it is past them. Read past both
-/// (CommonMark takes up to three spaces before most blocks, but in a list
-/// an item nested in another is indented as deep as the text of the
-/// other): a heading is one to six `#`, then a space, a tab or the end of
-/// the line; a fence of code, three backticks or more, with none after
-/// them, or three tildes or more; a thematic break, three or more of one of
-/// `-`, `*` and `_`, with spaces and tabs; a row of a table, `|` first; a
-/// list item, `-`, `+` or `*`, or one to nine digits and `.` or `)`, then a
-/// space, a tab or the end of the line, its text past up to four spaces
-/// after the marker (more, and the text is code that starts one past it).
-fn block_line(line: &str) -> (Line, usize, usize) {
-    let mut t = line;
-    let mut quotes = 0;
-    while let Some(rest) = t.trim_start_matches([' ', '\t']).strip_prefix('>') {
-        quotes += 1;
-        t = rest.strip_prefix([' ', '\t']).unwrap_or(rest);
+/// A container of markdown ([`Blocks`]).
+#[derive(Clone, Copy)]
+enum Container {
+    /// A quote: its lines start with `>`.
+    Quote,
+    /// A list item: how many columns its lines take before its text, and
+    /// whether it holds anything yet (one opened empty ends at a blank line).
+    Item { width: usize, filled: bool },
+}
+
+/// The block of lines open in the last container ([`Blocks`]).
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Leaf {
+    #[default]
+    None,
+    Paragraph,
+    /// A fence of code: its character and how many.
+    Fence {
+        ch: u8,
+        len: usize,
+    },
+    /// Code indented 4 columns.
+    Indented,
+}
+
+/// A block a line starts past the containers it opens, but a paragraph
+/// ([`Blocks::line`]).
+#[derive(Clone, Copy)]
+enum Start {
+    /// A block of text of one line: a heading of `#`, a row of a table.
+    Alone,
+    /// A thematic break, or the line under a heading of setext: the end of
+    /// the paragraph, with no text.
+    End,
+    Fence {
+        ch: u8,
+        len: usize,
+    },
+    Indented,
+}
+
+impl Blocks {
+    /// Reads the next line of the text (cmark's `S_process_line`): the
+    /// number of the block of text it is in, if it is in one (a paragraph,
+    /// a heading of `#`, a row of a table); `None` for a blank line, a line
+    /// of code (in a fence, its own included, or indented), a thematic break
+    /// and the line under a heading of setext.
+    fn line(&mut self, line: &str) -> Option<usize> {
+        let mut at = Cursor {
+            line: line.as_bytes(),
+            off: 0,
+            col: 0,
+        };
+        let mut matched = 0;
+        for container in &mut self.open {
+            let (first, indent) = at.nonspace();
+            let blank = first == at.line.len();
+            match container {
+                Container::Quote if indent <= 3 && at.line.get(first) == Some(&b'>') => {
+                    at.quote(indent);
+                }
+                Container::Item { width, filled } if indent >= *width => {
+                    at.advance(*width);
+                    *filled |= !blank;
+                }
+                Container::Item { filled: true, .. } if blank => at.advance(indent),
+                _ => break,
+            }
+            matched += 1;
+        }
+        let all = matched == self.open.len();
+        let (first, indent) = at.nonspace();
+        let blank = first == at.line.len();
+        if all {
+            match self.leaf {
+                Leaf::Fence { ch, len } => {
+                    let rest = &at.line[first..];
+                    let run = lead(rest, ch);
+                    if indent <= 3 && run >= len && spaces_only(&rest[run..]) {
+                        self.leaf = Leaf::None;
+                    }
+                    return None;
+                }
+                Leaf::Indented if indent >= 4 || blank => return None,
+                _ => {}
+            }
+        }
+        // The paragraph goes on in its containers, unless a block starts.
+        let paragraph = all && self.leaf == Leaf::Paragraph && !blank;
+        let mut opened: Vec<Container> = Vec::new();
+        let start = loop {
+            let (first, indent) = at.nonspace();
+            let rest = &at.line[first..];
+            if indent >= 4 {
+                // Code, but where a paragraph may take it as a lazy line.
+                let lazy = opened.is_empty() && self.leaf == Leaf::Paragraph;
+                break (!lazy && !rest.is_empty()).then_some(Start::Indented);
+            }
+            let Some(&c) = rest.first() else {
+                break None;
+            };
+            if c == b'>' {
+                at.quote(indent);
+                opened.push(Container::Quote);
+                continue;
+            }
+            // In the paragraph's containers, under it.
+            let under = paragraph && opened.is_empty();
+            let hashes = lead(rest, b'#');
+            if (1..=6).contains(&hashes) && apart(&rest[hashes..]) {
+                break Some(Start::Alone);
+            }
+            if matches!(c, b'`' | b'~') {
+                let len = lead(rest, c);
+                if len >= 3 && (c == b'~' || !rest[len..].contains(&b'`')) {
+                    break Some(Start::Fence { ch: c, len });
+                }
+            }
+            let underline = matches!(c, b'=' | b'-') && spaces_only(&rest[lead(rest, c)..]);
+            let thematic = matches!(c, b'*' | b'-' | b'_')
+                && rest.iter().all(|&b| matches!(b, b' ' | b'\t') || b == c)
+                && rest.iter().filter(|&&b| b == c).count() >= 3;
+            if (under && underline) || thematic {
+                break Some(Start::End);
+            }
+            if c == b'|' {
+                break Some(Start::Alone);
+            }
+            let Some((width, one)) = marker(rest) else {
+                break None;
+            };
+            let text = !spaces_only(&rest[width..]);
+            if under && !(one && text) {
+                break None;
+            }
+            // The text of the item starts past one to four spaces after
+            // its marker; more, or none before the end of the line, and it
+            // starts one past the marker.
+            at.advance(indent + width);
+            let mut past = at;
+            let mut spaces = 0;
+            while spaces <= 5 && matches!(past.line.get(past.off), Some(b' ' | b'\t')) {
+                past.advance(1);
+                spaces += 1;
+            }
+            let pad = if (1..5).contains(&spaces) && text {
+                at = past;
+                spaces
+            } else {
+                at.advance(1);
+                1
+            };
+            opened.push(Container::Item {
+                width: indent + width + pad,
+                filled: text,
+            });
+        };
+        if opened.is_empty()
+            && start.is_none()
+            && !blank
+            && self.leaf == Leaf::Paragraph
+            && !paragraph
+        {
+            // A lazy line: the paragraph goes on, and the containers it
+            // does not go on with stay open.
+            return Some(self.block);
+        }
+        let goes_on = paragraph && opened.is_empty() && start.is_none();
+        self.open.truncate(matched);
+        self.open.extend(opened);
+        let (leaf, text) = match start {
+            Some(Start::Alone) => (Leaf::None, true),
+            Some(Start::End) => (Leaf::None, false),
+            Some(Start::Fence { ch, len }) => (Leaf::Fence { ch, len }, false),
+            Some(Start::Indented) => (Leaf::Indented, false),
+            None if at.nonspace().0 == at.line.len() => (Leaf::None, false),
+            None => (Leaf::Paragraph, true),
+        };
+        self.leaf = leaf;
+        if text && !goes_on {
+            self.block += 1;
+        }
+        text.then_some(self.block)
     }
-    let indent = t.len() - t.trim_start_matches([' ', '\t']).len();
-    let t = &t[indent..];
-    let at = |kind| (kind, quotes, indent);
-    let Some(first) = t.chars().next() else {
-        return at(Line::Blank);
-    };
-    // After the first `n` bytes, a space, a tab or the end of the line.
-    let apart = |n: usize| t[n..].is_empty() || t[n..].starts_with([' ', '\t']);
-    let blank = |s: &str| s.trim_matches([' ', '\t']).is_empty();
-    let lead = |c: char| t.len() - t.trim_start_matches(c).len();
-    let hashes = lead('#');
-    if (1..=6).contains(&hashes) && apart(hashes) {
-        return at(Line::Alone);
+}
+
+/// Where a line of markdown is read ([`Blocks::line`]): the byte, and the
+/// column there, which a tab moves to the next multiple of 4; a tab may be
+/// taken in part (the space after a `>`), so the column may be inside it.
+#[derive(Clone, Copy)]
+struct Cursor<'a> {
+    line: &'a [u8],
+    off: usize,
+    col: usize,
+}
+
+impl Cursor<'_> {
+    /// The first byte from here on that is not a space or a tab, and how
+    /// many columns come before it.
+    fn nonspace(&self) -> (usize, usize) {
+        let mut at = self.off;
+        let mut col = self.col;
+        while let Some(&b) = self.line.get(at) {
+            match b {
+                b' ' => col += 1,
+                b'\t' => col += 4 - col % 4,
+                _ => break,
+            }
+            at += 1;
+        }
+        (at, col - self.col)
     }
-    for ch in ['`', '~'] {
-        let len = lead(ch);
-        if len >= 3 && (ch == '~' || !t[len..].contains('`')) {
-            let bare = blank(&t[len..]);
-            return at(Line::Fence { ch, len, bare });
+
+    /// Moves on `n` columns, over spaces, tabs and the ASCII of a marker:
+    /// a tab wider than what is left of them is taken in part.
+    fn advance(&mut self, mut n: usize) {
+        while n > 0 {
+            let Some(&b) = self.line.get(self.off) else {
+                break;
+            };
+            let width = if b == b'\t' { 4 - self.col % 4 } else { 1 };
+            let step = width.min(n);
+            self.col += step;
+            n -= step;
+            if step == width {
+                self.off += 1;
+            }
         }
     }
-    let only = t.chars().all(|c| c == first || c == ' ' || c == '\t');
-    if (matches!(first, '-' | '*' | '_') && only && t.matches(first).count() >= 3) || first == '|' {
-        return at(Line::Alone);
+
+    /// Past the `>` of a quote after `indent` columns, and the space or tab
+    /// after it, if any (one column of it).
+    fn quote(&mut self, indent: usize) {
+        self.advance(indent + 1);
+        if matches!(self.line.get(self.off), Some(b' ' | b'\t')) {
+            self.advance(1);
+        }
     }
-    if matches!(first, '=' | '-') && blank(&t[lead(first)..]) {
-        return at(Line::Underline);
-    }
-    let digits = t.len() - t.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-    let marker = if matches!(first, '-' | '+' | '*') {
-        Some((1, true))
-    } else if (1..=9).contains(&digits) && t[digits..].starts_with(['.', ')']) {
-        Some((digits + 1, t[..digits].parse::<u32>() == Ok(1)))
-    } else {
-        None
+}
+
+/// How many bytes `c` starts `s` with.
+fn lead(s: &[u8], c: u8) -> usize {
+    s.iter().take_while(|&&b| b == c).count()
+}
+
+/// Whether `s` is empty or starts with a space or a tab.
+fn apart(s: &[u8]) -> bool {
+    s.first().is_none_or(|b| matches!(b, b' ' | b'\t'))
+}
+
+/// Whether `s` holds only spaces and tabs.
+fn spaces_only(s: &[u8]) -> bool {
+    s.iter().all(|b| matches!(b, b' ' | b'\t'))
+}
+
+/// The marker of a list item that starts `s`, if one does: how many bytes
+/// it takes, and whether it is a bullet or the number 1. A bullet is `-`,
+/// `+` or `*`; a number, one to nine digits and `.` or `)`; then a space, a
+/// tab or the end of the line.
+fn marker(s: &[u8]) -> Option<(usize, bool)> {
+    let digits = s.iter().take_while(|b| b.is_ascii_digit()).count();
+    let (width, one) = match *s.first()? {
+        b'-' | b'+' | b'*' => (1, true),
+        _ if (1..=9).contains(&digits) && matches!(s.get(digits), Some(b'.' | b')')) => {
+            let number = s[..digits]
+                .iter()
+                .fold(0u32, |n, b| n * 10 + u32::from(b - b'0'));
+            (digits + 1, number == 1)
+        }
+        _ => return None,
     };
-    if let Some((width, one)) = marker
-        && apart(width)
-    {
-        let after = &t[width..];
-        let spaces = after.len() - after.trim_start_matches([' ', '\t']).len();
-        let text = !blank(after);
-        let pad = if text && spaces <= 4 { spaces } else { 1 };
-        return at(Line::Item {
-            content: indent + width + pad,
-            one,
-            text,
-        });
-    }
-    at(Line::Text)
+    apart(&s[width..]).then_some((width, one))
 }
 
 /// The byte where the line of byte `at` of `text` starts.
@@ -1358,7 +1562,7 @@ fn form_label(v: &str) -> bool {
 /// 2a26637: a line of prose was refused for it).
 fn literal_by_line(
     text: &str,
-    after: Value,
+    after: Value<'_>,
     body: usize,
     end: usize,
     quote: char,
@@ -1378,12 +1582,12 @@ fn literal_by_line(
 
 /// The byte range of the value that starts at `after`, if it is a real
 /// secret.
-fn value_span(text: &str, after: Value, braces: &Braces<'_>) -> Option<(usize, usize)> {
+fn value_span(text: &str, after: Value<'_>, braces: &Braces<'_>) -> Option<(usize, usize)> {
     // A blank line ends a label's value in prose, not one of code: after a
     // name in quotes (JSON takes any space between `:` and the value) or a
     // `=` (an argument of Python across lines).
     let paragraphs = after.quoted_name || after.sep == b'=';
-    let (start, end, quote) = extent(text, after.at, after.amp, paragraphs, braces)?;
+    let (start, end, quote) = extent(text, after, paragraphs, braces)?;
     let quoted = quote.is_some();
     let raw = &text[start..end];
     let v = if quoted { raw.trim() } else { trim_value(raw) };
@@ -1435,18 +1639,25 @@ fn value_span(text: &str, after: Value, braces: &Braces<'_>) -> Option<(usize, u
     real.then_some(span).flatten()
 }
 
-/// Where the value after a separator at byte `at` of `text` lies, as a byte
-/// range, and the quote it is in, if any (#360). Past spaces, a string in
-/// quotes runs to its closing quote (one escaped with `\` does not close
+/// Where the value that starts `after` its separator lies in `text`, as a
+/// byte range, and the quote it is in, if any (#360). Past spaces, a string
+/// in quotes runs to its closing quote (one escaped with `\` does not close
 /// it) or the end of the line, so a password with spaces is whole; it may
 /// start on the next line, as JSON laid out with the value apart
 /// (`"password":\n  "…"`, the review of 396484c), but not past a blank line,
 /// in the next paragraph (the review of 2a26637), unless `paragraphs` (code,
 /// where a blank line ends nothing: the review of e8c3a09). Else the value
 /// runs to the next space or quote, across the parentheses, commas and
-/// other delimiters that end a word in [`tokens`] (`abc(def`); in a pair
-/// further on in a word (`amp`), to the next `&` too. A mask an older nomd
-/// left at its start does not end it at its spaces. `None` when no value of
+/// other delimiters that end a word in [`tokens`] (`abc(def`), but not into
+/// the next word that assigns to a secret name ([`Value`]'s `assigning`): it
+/// ends before it, and before the backticks right before it
+/// (`password=hunter22,token=…` holds two values). The review of a1dd8d1:
+/// in a fence, where backticks open no span, a line of many `senha:` with a
+/// password of letters, each after a backtick, read the rest of the line at
+/// each, which cost the square of its length, as commas and parentheses
+/// did between such words (#695). In a pair further on in a word (`amp`),
+/// it ends at the next `&` too. A mask an older nomd left at its start does
+/// not end it at its spaces, nor at such a word. `None` when no value of
 /// its own follows: a delimiter, a new line not followed by a string, the
 /// end of the text.
 ///
@@ -1466,13 +1677,12 @@ fn value_span(text: &str, after: Value, braces: &Braces<'_>) -> Option<(usize, u
 /// it, its start, then code.
 fn extent(
     text: &str,
-    at: usize,
-    amp: bool,
+    after: Value<'_>,
     paragraphs: bool,
     braces: &Braces<'_>,
 ) -> Option<(usize, usize, Option<char>)> {
     let spaces = |s: &str| s.len() - s.trim_start_matches([' ', '\t']).len();
-    let mut start = at + spaces(&text[at..]);
+    let mut start = after.at + spaces(&text[after.at..]);
     let rest = &text[start..];
     let next = if !rest.starts_with(['\n', '\r']) {
         None
@@ -1505,25 +1715,33 @@ fn extent(
             .map_or(text.len(), |(i, _)| body + i);
         return Some((body, end, Some(first)));
     }
-    let from = if rest.starts_with(MASK_PREFIX) {
-        rest.find(']').map_or(rest.len(), |i| i + 1)
+    let (from, cut) = if rest.starts_with(MASK_PREFIX) {
+        (rest.find(']').map_or(rest.len(), |i| i + 1), text.len())
     } else if is_delim(first) {
         return None;
     } else {
-        0
+        // Before the next word that assigns to a secret name, and the
+        // backticks right before it: past the start, which is no backtick.
+        let next = after.assigning.partition_point(|&word| word <= start);
+        let cut = after
+            .assigning
+            .get(next)
+            .map(|&word| text[..word].trim_end_matches('`').len());
+        (0, cut.unwrap_or(text.len()))
     };
-    let end = rest[from..]
+    let from = start + from;
+    let end = text[from..cut.max(from)]
         .char_indices()
         .find(|&(i, c)| {
             c.is_whitespace()
                 || matches!(c, '"' | '\'')
-                || (amp && c == '&')
+                || (after.amp && c == '&')
                 || (c == '`' && {
-                    let at = start + from + i;
+                    let at = from + i;
                     closes(start, at) || braces.code_opens(at)
                 })
         })
-        .map_or(text.len(), |(i, _)| start + from + i);
+        .map_or(cut.max(from), |(i, _)| from + i);
     Some((start, end, None))
 }
 
@@ -3709,14 +3927,16 @@ mod tests {
         assert_eq!(closed_runs("a `b\n> c` d"), Vec::<usize>::new());
         assert_eq!(closed_runs("> a `b\n>\n> c` d"), Vec::<usize>::new());
         assert_eq!(closed_runs("```x``` y"), vec![0]);
-        assert_eq!(block_line("```x``` y"), (Line::Text, 0, 0));
-        assert_eq!(block_line("#5 fixed"), (Line::Text, 0, 0));
-        assert_eq!(block_line("####### x"), (Line::Text, 0, 0));
-        let item = |content, one, text| Line::Item { content, one, text };
-        assert_eq!(block_line("2026. The"), (item(6, false, true), 0, 0));
-        assert_eq!(block_line("*emphasis*"), (Line::Text, 0, 0));
-        assert_eq!(block_line(">> - x"), (item(2, true, true), 2, 0));
-        assert_eq!(block_line(" > "), (Line::Blank, 1, 0));
+        // Text, not a block that starts: no heading, no item.
+        assert_eq!(closed_runs("a `b\n#5 c` d"), vec![2]);
+        assert_eq!(closed_runs("a `b\n####### c` d"), vec![2]);
+        assert_eq!(closed_runs("a `b\n*emphasis* c` d"), vec![2]);
+        // An item numbered 2026, whose text starts at column 6.
+        assert_eq!(closed_runs("a `b\n2026. c` d"), vec![2]);
+        assert_eq!(closed_runs("2026. a `b\n      c` d"), vec![8]);
+        assert_eq!(closed_runs("2026. a `b\n     c` d"), vec![8]);
+        assert_eq!(closed_runs(">> - a `b\n>>   c` d"), vec![7]);
+        assert_eq!(closed_runs("> a `b\n > \n> c` d"), Vec::<usize>::new());
     }
 
     /// #691, the review of 8b1eecf: a value in quotes ended at the first
@@ -3980,6 +4200,207 @@ mod tests {
             assert_eq!(found.len(), times * each, "{unit}");
             assert!(took < std::time::Duration::from_secs(5), "{unit}: {took:?}");
         }
+    }
+
+    /// #691, the review of a1dd8d1: a fence of backticks was read after any
+    /// indentation, though 4 columns make a line code (or text, in a
+    /// paragraph): the false fence took the span around the `}` of a mapping
+    /// on the next line, whose password of letters went as prose. Indented 4
+    /// columns or more past its containers (a tab up to the next multiple of
+    /// 4), a line starts no block.
+    #[test]
+    fn a_line_indented_four_columns_starts_no_block() {
+        let a = "[secret: a password or token assigned to a name]";
+        let entry = "{user: bob, note: `}`, password: \"riverstone\"}";
+        let masked = format!("{{user: bob, note: `}}`, password: \"{a}\"}}");
+        for before in [
+            "    ```\n",
+            "Notes:\n    ```\n",
+            "\t```\n",
+            "  \t~~~\n",
+            "- a\n\n      ```\n",
+        ] {
+            let text = format!("{before}{entry}");
+            assert_eq!(mask(&text), format!("{before}{masked}"), "{text:?}");
+            assert!(refuse("the body", &text).is_err(), "{text:?}");
+        }
+        // Code, or text: its backticks pair with none after it.
+        assert_eq!(closed_runs("    ```\na `b` c"), vec![10]);
+        assert_eq!(closed_runs("\t```\na `b` c"), vec![7]);
+        assert_eq!(closed_runs("x\n    ```\na `b` c"), vec![12]);
+        // Code indented: no span in it, as in a fence.
+        assert_eq!(closed_runs("    a `b` c\n    d"), Vec::<usize>::new());
+        assert_eq!(closed_runs("x\n\n    a `b` c"), Vec::<usize>::new());
+        // But in a paragraph, open or lazy, it is text.
+        assert_eq!(closed_runs("x `a\n    b` c"), vec![2]);
+        assert_eq!(closed_runs("> x `a\n      b` c"), vec![4]);
+        // Up to three columns, or in a list item up to three past the column
+        // of its text, a fence is one.
+        assert_eq!(closed_runs("   ```\na `b` c"), Vec::<usize>::new());
+        assert_eq!(
+            closed_runs("- a\n\n    ```\n  b `c` d"),
+            Vec::<usize>::new()
+        );
+    }
+
+    /// #691, the review of a1dd8d1: a fence closed at a line with more `>`
+    /// than it had, or indented 4 columns: `> ~~~` in a fence opened out of
+    /// any quote closed it, and the backticks of two passwords in quotes
+    /// after it made a span, which ended the second at the one that closed
+    /// it, the rest shown. A fence closes only in its own containers, after
+    /// up to three columns; a line in it with more `>` is code.
+    #[test]
+    fn a_fence_closes_only_in_its_containers() {
+        let a = "[secret: a password or token assigned to a name]";
+        let ini = "password = \"ab`cdefgh\"\nsecret = \"xy`zwvuts\"";
+        let masked = format!("password = \"{a}\"\nsecret = \"{a}\"");
+        for (before, after) in [
+            ("~~~\n> ~~~\n", "\n~~~"),
+            ("```\n> ```\n", "\n```"),
+            ("~~~\n    ~~~\n", "\n~~~"),
+        ] {
+            let text = format!("{before}{ini}{after}");
+            assert_eq!(mask(&text), format!("{before}{masked}{after}"), "{text:?}");
+            assert!(refuse("the body", &text).is_err(), "{text:?}");
+        }
+        for prefix in ["> ", "  "] {
+            let open = if prefix == "> " { "> ~~~" } else { "- ~~~" };
+            let prefixed = |v: &str| v.replace('\n', &format!("\n{prefix}"));
+            let text = format!(
+                "{open}\n{prefix}> ~~~\n{prefix}{}\n{prefix}~~~",
+                prefixed(ini)
+            );
+            let want = format!(
+                "{open}\n{prefix}> ~~~\n{prefix}{}\n{prefix}~~~",
+                prefixed(&masked)
+            );
+            assert_eq!(mask(&text), want, "{text:?}");
+        }
+        assert_eq!(closed_runs("~~~\n> ~~~\na `b\nc` d"), Vec::<usize>::new());
+        assert_eq!(closed_runs("~~~\n> ~~~\n~~~\na `b` c"), vec![16]);
+        // Out of its containers, the fence ends with them.
+        assert_eq!(closed_runs("> ~~~\n> a\nb `c` d"), vec![12]);
+    }
+
+    /// #691, the review of a1dd8d1: in a quote of prose, a quote opened a
+    /// string only before a letter or a digit: of `say "{user: bob,
+    /// password: "!…"}` the quote before a password that starts with a sign
+    /// closed the quote of prose, its `{` was dropped, and the password of
+    /// letters went as prose. A quote opens one before any character that is
+    /// no space, after a space or a sign a value follows ([`opens`]).
+    #[test]
+    fn a_quote_before_a_sign_opens_a_string() {
+        let a = "[secret: a password or token assigned to a name]";
+        for (text, want) in [
+            (
+                "say \"{user: bob, password: \"!riverstone\"}",
+                format!("say \"{{user: bob, password: \"{a}\"}}"),
+            ),
+            (
+                "say \"{user: bob, password:\"#riverstone\"}",
+                format!("say \"{{user: bob, password:\"{a}\"}}"),
+            ),
+            (
+                "say \"{user: bob, password: \"-river stone\", port: 5432}",
+                format!("say \"{{user: bob, password: \"{a}\", port: 5432}}"),
+            ),
+        ] {
+            assert_eq!(mask(text), want, "{text:?}");
+            assert!(refuse("the body", text).is_err(), "{text:?}");
+        }
+        // Before a space, or after another sign before a sign, it closes one.
+        for text in [
+            "Type \"{\", then the user, password: \"Required\"",
+            "Type \"{ \" and then the user, password: \"Required\"",
+        ] {
+            assert!(scan(text).is_empty(), "{text:?}: {:?}", scan(text));
+            assert!(refuse("the title", text).is_ok(), "{text:?}");
+        }
+        assert!(opens(' ', Some('!')));
+        assert!(opens(':', Some('#')));
+        assert!(opens('(', Some('a')));
+        assert!(!opens('{', Some(',')));
+        assert!(!opens(' ', Some(' ')));
+        assert!(!opens('a', Some('b')));
+        assert!(!opens(' ', None));
+    }
+
+    /// #691, the review of a1dd8d1: in a fence, where backticks open no
+    /// span, a value out of quotes read on past each backtick to the end of
+    /// its word: a line of many `senha:` with a password of letters, each
+    /// after a backtick, read the rest of the line at each, which cost the
+    /// square of its length; commas and parentheses between such words did
+    /// so too (#695). A value out of quotes ends before the next word that
+    /// assigns to a secret name, and the backticks right before it.
+    #[test]
+    fn a_value_out_of_quotes_ends_before_the_next_word_that_assigns() {
+        let a = "[secret: a password or token assigned to a name]";
+        for (text, want) in [
+            (
+                "password=hunter22,token=riverstone1 x",
+                format!("password={a},token={a} x"),
+            ),
+            (
+                "~~~\npassword=hunter22`token=riverstone x\n~~~",
+                format!("~~~\npassword={a}`token={a} x\n~~~"),
+            ),
+            (
+                "~~~\nsenha:abcd1234``x?api_key=riverstone x\n~~~",
+                format!("~~~\nsenha:{a}``x?api_key={a} x\n~~~"),
+            ),
+            // A word that assigns nothing secret is still the value's.
+            ("password=ab`cd,efgh x", format!("password={a} x")),
+            ("password=ab,user=bob x", format!("password={a} x")),
+        ] {
+            assert_eq!(mask(text), want, "{text:?}");
+        }
+        // Each unit, the secrets in it, written 20 thousand times on a line
+        // in a fence. Measured in a debug build: of `` `senha:abcdefgh ``, 2.5,
+        // 5 and 10 thousand took 5 s, 16 s and 65 s before, as long with
+        // commas or parentheses in place of the backticks; 40 thousand of
+        // each take some 1 s now.
+        for (unit, each) in [
+            ("`senha:abcdefgh", 0),
+            ("`senha:abcdefgh`x", 0),
+            ("`password=hunter22", 1),
+            ("senha:abcdefgh,", 0),
+            ("senha:abcdefgh(", 0),
+            ("senha:abcdefgh,x?", 0),
+            ("password=hunter22,", 1),
+        ] {
+            let times = 20_000;
+            let text = format!("~~~\n{}\n~~~", unit.repeat(times));
+            let start = std::time::Instant::now();
+            let found = scan(&text);
+            let took = start.elapsed();
+            assert_eq!(found.len(), times * each, "{unit}");
+            assert!(took < std::time::Duration::from_secs(5), "{unit}: {took:?}");
+        }
+    }
+
+    /// #691, the review of a1dd8d1, which asked for `> 2. c` after `> > a`
+    /// to go on with the paragraph of the nested quote, as a lazy line that
+    /// `2.` may not interrupt. A lazy line is read in the containers it goes
+    /// on with, where no paragraph is open, so any list item starts a block
+    /// there: as CommonMark's example of a delimiter that changes (`1. foo`,
+    /// `2. bar`, `3) baz`) has a list start at `3)`, and as cmark reads a
+    /// quote too. What starts no block goes on with the paragraph as a lazy
+    /// line: text, a line of `=`, or of two `-`, a line indented 4 columns.
+    #[test]
+    fn a_lazy_line_is_read_in_the_containers_it_goes_on_with() {
+        assert_eq!(closed_runs("> > a `b\n> 2. c` d"), Vec::<usize>::new());
+        assert_eq!(
+            closed_runs("1. foo\n2. bar `a\n3) baz` b"),
+            Vec::<usize>::new()
+        );
+        assert_eq!(closed_runs("- a `b\n2. c` d"), Vec::<usize>::new());
+        // In the containers of the paragraph, `2.` goes on with it.
+        assert_eq!(closed_runs("> > a `b\n> > 2. c` d"), vec![6]);
+        // Lazy lines.
+        assert_eq!(closed_runs("> > a `b\n> c` d"), vec![6]);
+        assert_eq!(closed_runs("> > a `b\n> ===\n> > c` d"), vec![6]);
+        assert_eq!(closed_runs("> > a `b\n>       c` d"), vec![6]);
+        assert_eq!(closed_runs("- a `b\n--\nc` d"), vec![4]);
     }
 
     /// #691, the review of df63ddd: at each value found, the private keys
