@@ -242,11 +242,12 @@ const KEY_KIND: &str = "the TypeSafe API key";
 /// A short key is masked too, inside the words it is part of (the review
 /// of 396484c: it was left as it was): what is around it in them is the
 /// server's text, not the key. But one of fewer than 4 characters only
-/// where it stands apart, not between letters or digits: so short, it is in
-/// the server's words by chance, and masked in each of them (one letter, at
-/// each time it is written) the error is masks before the cut (the review
-/// of e8c3a09; `secrets::mask_cut_with`). An empty key, or one of spaces
-/// only, masks nothing more.
+/// where it stands apart, not between letters or digits (the `n` of a line
+/// break the JSON writes `\n` is none: the review of df63ddd): so short,
+/// it is in the server's words by chance, and masked in each of them (one
+/// letter, at each time it is written) the error is masks before the cut
+/// (the review of e8c3a09; `secrets::mask_cut_with`). An empty key, or one
+/// of spaces only, masks nothing more.
 pub(crate) fn shown(text: &str, key: &str, max: usize) -> String {
     mask_cut_with(text, max, key.trim(), KEY_KIND)
 }
@@ -732,6 +733,29 @@ pub(crate) mod tests {
         let e = post(&url, "", &json!({}), Duration::from_secs(10)).unwrap_err();
         server.join().unwrap();
         assert_eq!(e, "Jev answered 500: a value is missing");
+    }
+
+    /// #691, the review of df63ddd: a key of 1 to 3 characters right after a
+    /// line break that the JSON of an error writes `\n` was seen after the
+    /// `n`, inside a word, and went in the error as it was. After an escape
+    /// of JSON it stands apart.
+    #[test]
+    fn a_short_key_after_an_escaped_line_break_is_masked() {
+        let k = "[secret: the TypeSafe API key]";
+        for key in ["k9", "abc", "x"] {
+            let (url, server) = serve(
+                "500 Internal Server Error",
+                json!({"error": format!("bad key:\n{key}"), "auth": format!("\t{key}")})
+                    .to_string(),
+            );
+            let e = post(&url, key, &json!({}), Duration::from_secs(10)).unwrap_err();
+            server.join().unwrap();
+            assert_eq!(
+                e,
+                format!(r#"Jev answered 500: {{"error":"bad key:\n{k}","auth":"\t{k}"}}"#),
+                "{key}"
+            );
+        }
     }
 
     /// #691, the review of 7c6645a: of an error page of any size only the

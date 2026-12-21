@@ -53,8 +53,10 @@
 //!   (`{"password":"…"}`, JSON, a dict) or it ends the entry of a key: the
 //!   line of a name that starts it (`password: "…"`, YAML, a comment after
 //!   it included, `#1 …` too; on the next line, indented deeper), or an
-//!   entry in braces left open, on its line or one before, counted out of
-//!   strings and of markdown's code (`{user: bob, password: "…"}`). That is
+//!   entry in braces left open, after the `{` or a `,` or starting a line in
+//!   them, opened on its line or one before, counted out of strings, of
+//!   comments in them and of markdown's code (`{user: bob, password: "…"}`,
+//!   `{user: bob,\n password: "…", port: 5432}`). That is
 //!   a literal, not prose (#691), unlike a word in quotes after a label in a
 //!   sentence, or a label of a form after a name written as a sentence
 //!   starts (`Password: "Required"`).
@@ -120,25 +122,29 @@ const NOT_SECRET_PREFIXES: &[&str] = &["toolu_", "srvtoolu_", "msg_", "req_", "a
 
 /// Every secret in `text`, in order, without overlaps.
 pub fn scan(text: &str) -> Vec<Secret> {
+    scan_with(text, &Braces::new(text))
+}
+
+/// [`scan`] with where braces stand open in `text` read in `braces`, which
+/// reads them only when a name asks ([`key_at`]).
+fn scan_with(text: &str, braces: &Braces<'_>) -> Vec<Secret> {
     let mut found = Vec::new();
     private_keys(text, &mut found);
+    // Where the private keys start, in order: found before the words, apart
+    // from what the words add (the review of df63ddd: looking for one in
+    // all that was found, at each value, made a text of many secrets cost
+    // the square of their number).
+    let pem: Vec<usize> = found.iter().map(|s| s.start).collect();
     let toks = tokens(text);
-    let braces = Braces::new(text);
     for i in 0..toks.len() {
         let (pos, tok) = toks[i];
         let before = found.len();
         // A private key as the value keeps its kind and its block: the
         // string of `"private_key": "-----BEGIN …"` is whole now (#360).
-        let key_at = |start| {
-            found
-                .iter()
-                .any(|s| s.start == start && s.kind == PRIVATE_KEY)
-        };
-        let assigned: Vec<_> = assignments(text, &toks, i, &braces)
-            .into_iter()
-            .filter(|&(s, _)| !key_at(s))
-            .collect();
-        for (start, end) in assigned {
+        for (start, end) in assignments(text, &toks, i, braces) {
+            if pem.binary_search(&start).is_ok() {
+                continue;
+            }
             // A key of a known format keeps its kind:
             // `GITHUB_TOKEN=[secret: a GitHub token]`.
             let kind = known(&text[start..end]).unwrap_or("a password or token assigned to a name");
@@ -255,11 +261,13 @@ pub fn mask_cut(text: &str, max: usize) -> String {
 /// an error that echoes the request in JSON doubles a `\` of it (the review
 /// of e8c3a09: the echo of a key with one went as it was). A value of fewer
 /// than 4 characters (`APART_BELOW`) is masked only where it stands apart,
-/// not between letters or digits: so short, it is in the text's own words
-/// by chance, and masked in each of them (one letter, at each time it is
-/// written) the error would be made of masks before the cut, its use lost
-/// (the same review). Longer, it is masked inside words too. An empty
-/// `value` masks nothing more.
+/// not between letters or digits, but for the one that ends an escape of
+/// JSON before it, as the `n` of `\n` (`stands_apart`; the review of
+/// df63ddd): so short, it is in the text's own words by chance, and masked
+/// in each of them (one letter, at each time it is written) the error would
+/// be made of masks before the cut, its use lost (the review of e8c3a09).
+/// Longer, it is masked inside words too. An empty `value` masks nothing
+/// more.
 pub fn mask_cut_with(text: &str, max: usize, value: &str, kind: &'static str) -> String {
     let (read, cut) = head(text, max.saturating_add(CUT_MARGIN));
     let mut found = scan(read);
@@ -289,16 +297,36 @@ pub fn mask_cut_with(text: &str, max: usize, value: &str, kind: &'static str) ->
 const APART_BELOW: usize = 4;
 
 /// Whether bytes `start` to `end` of `text` stand apart: not right after
-/// nor right before a letter or a digit.
+/// nor right before a letter or a digit. The letter or digit that ends an
+/// escape of JSON (`\n`, `\t`, `\u00e7`) is the escape's, not a word's (the
+/// review of df63ddd: after a line break written `\n`, a short key was seen
+/// after its `n` and went as it was).
 fn stands_apart(text: &str, start: usize, end: usize) -> bool {
-    !text[..start]
-        .chars()
-        .next_back()
-        .is_some_and(char::is_alphanumeric)
+    let before = &text[..start];
+    (ends_escape(before)
+        || !before
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric))
         && !text[end..]
             .chars()
             .next()
             .is_some_and(char::is_alphanumeric)
+}
+
+/// Whether `text` ends with an escape of JSON written with a letter or with
+/// digits: `\n`, `\r`, `\t`, `\b`, `\f` or `\u` and four hex digits, after
+/// one or more backslashes, as [`escape`] reads them (a JSON string inside
+/// another doubles them).
+fn ends_escape(text: &str) -> bool {
+    let b = text.as_bytes();
+    let slash_at = |at: usize| at > 0 && b[at - 1] == b'\\';
+    let n = b.len();
+    (n >= 2 && matches!(b[n - 1], b'n' | b'r' | b't' | b'b' | b'f') && slash_at(n - 1))
+        || (n >= 6
+            && b[n - 5] == b'u'
+            && b[n - 4..].iter().all(u8::is_ascii_hexdigit)
+            && slash_at(n - 5))
 }
 
 /// How `value` may be written in a text, each once: as it is, and as JSON
@@ -615,11 +643,13 @@ enum Key {
     /// After other words: a label in a sentence.
     Prose,
     /// Starting its line, as the key of a YAML mapping: before it, only
-    /// spaces, tabs and a list's `-` or `*`.
+    /// spaces, tabs and a list's `-` or `*`; not in braces left open.
     Block,
     /// In braces left open ([`Braces`]), right after the `{` or a `,`: a
     /// YAML mapping in flow, an object of JS or Ruby (`{user: bob,
-    /// password: "…"}`), also one opened on a line before.
+    /// password: "…"}`), also one opened on a line before; or starting a
+    /// line in them, an entry of a mapping in flow laid out on many lines
+    /// (`{user: bob,\n password: "…", port: 5432}`).
     Flow,
 }
 
@@ -629,21 +659,29 @@ enum Key {
 /// a long line of many names costs what reading it once does (the review of
 /// e8c3a09: going back to the start of the line at each one made it
 /// quadratic).
+///
+/// A name that starts its line in braces left open is an entry of them,
+/// not a key of YAML's block (the review of df63ddd: read as one first,
+/// another field after its value on the line failed the end of its entry,
+/// and a password of letters went to Jev as it was).
 fn key_at(text: &str, at: usize, braces: &Braces<'_>) -> Key {
     let lead = text[..at].trim_end_matches([' ', '\t']);
     let line = lead.trim_end_matches([' ', '\t', '-', '*']);
-    if line.is_empty() || line.ends_with(['\n', '\r']) {
-        Key::Block
-    } else if lead.ends_with(['{', ',']) && braces.open_at(at) {
+    let starts_line = line.is_empty() || line.ends_with(['\n', '\r']);
+    if (starts_line || lead.ends_with(['{', ','])) && braces.open_at(at) {
         Key::Flow
+    } else if starts_line {
+        Key::Block
     } else {
         Key::Prose
     }
 }
 
 /// Where braces stand open in a text (#691, the review of e8c3a09): read
-/// once, in one pass, the first time a name right after a `{` or a `,` asks
-/// ([`key_at`]), so a text of many names costs what reading it once does.
+/// once, in one pass, the first time a name that may be an entry of them
+/// asks (right after a `{` or a `,`, or starting its line: [`key_at`]), so
+/// a text of many names costs what reading it once does. A value after `=`
+/// never asks (the review of df63ddd).
 struct Braces<'a> {
     text: &'a str,
     depths: OnceCell<Vec<(usize, u32)>>,
@@ -673,53 +711,89 @@ impl<'a> Braces<'a> {
 /// - not in a string: in quotes opened after a space or a delimiter (not an
 ///   apostrophe, after a letter), up to the closing quote not escaped with
 ///   `\`, a backtick or the end of the line, as [`extent`] reads a value;
-/// - in a code span of markdown (between backticks, on one line), only
-///   those opened in it, for the names in it;
+/// - not in a comment, in braces left open: from a `#` or a `//` at the
+///   start of a line or after a space or a tab to the end of the line, as
+///   YAML and JS read them (the review of df63ddd: a `}` in a comment closed
+///   the mapping, and a password after it went as prose);
+/// - in a code span of markdown, only those opened in it, for the names in
+///   it. It opens with a run of backticks and closes with a run as long, as
+///   CommonMark has it, on its line (the review of df63ddd: two backticks
+///   around a `{` were read as two spans, empty, and the `{` between them as
+///   prose, which made a label in a sentence on the next line a key);
 /// - out of one, those opened on the lines before too, but not past a blank
 ///   line, in the next paragraph.
+///
+/// Out of braces a `#` starts nothing: in prose it is a reference (`#12
+/// {user: bob, …}`), and the braces after it are a mapping's.
 fn depths(text: &str) -> Vec<(usize, u32)> {
     let mut out = Vec::new();
     let mut outer = 0u32;
-    let mut code: Option<u32> = None;
+    // The code span open: the backticks that opened it, and the braces
+    // opened in it.
+    let mut code: Option<(usize, u32)> = None;
+    let open = |code: Option<(usize, u32)>, outer| code.map_or(outer, |(_, depth)| depth);
     let mut string: Option<char> = None;
+    let mut comment = false;
     let mut escaped = false;
     let mut prev = ' ';
     // The line so far holds only spaces and tabs, after a line break.
     let mut blank = false;
     let mut chars = text.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
-        let before = code.unwrap_or(outer);
+        let before = open(code, outer);
         match c {
             // `\r\n` is one line break, at its `\n`.
             '\r' if chars.peek().is_some_and(|&(_, n)| n == '\n') => continue,
             '\n' | '\r' => {
                 string = None;
                 code = None;
+                comment = false;
                 if blank {
                     outer = 0;
                 }
                 blank = true;
             }
             ' ' | '\t' => {}
+            '`' if string.is_some() && escaped => escaped = false,
+            '`' => {
+                blank = false;
+                let mut run = 1;
+                while chars.next_if(|&(_, n)| n == '`').is_some() {
+                    run += 1;
+                }
+                if code.is_some_and(|(opened, _)| opened == run) {
+                    code = None;
+                    string = None;
+                    comment = false;
+                } else if string.is_some() {
+                    string = None;
+                } else if !comment && code.is_none() {
+                    code = Some((run, 0));
+                }
+            }
             _ => {
                 blank = false;
                 match (string, c) {
+                    _ if comment => {}
                     (Some(_), _) if escaped => escaped = false,
                     (Some(_), '\\') => escaped = true,
                     (Some(q), _) if c == q => string = None,
-                    (Some(_), '`') => {
-                        string = None;
-                        code = None;
-                    }
                     (Some(_), _) => {}
-                    (None, '`') => code = if code.is_some() { None } else { Some(0) },
                     (None, '"' | '\'') if !prev.is_alphanumeric() => {
                         string = Some(c);
                         escaped = false;
                     }
+                    (None, '#') if before > 0 && prev.is_whitespace() => comment = true,
+                    (None, '/')
+                        if before > 0
+                            && prev.is_whitespace()
+                            && chars.peek().is_some_and(|&(_, n)| n == '/') =>
+                    {
+                        comment = true
+                    }
                     (None, '{' | '}') => {
                         let depth = match code.as_mut() {
-                            Some(depth) => depth,
+                            Some((_, depth)) => depth,
                             None => &mut outer,
                         };
                         *depth = if c == '{' {
@@ -733,7 +807,7 @@ fn depths(text: &str) -> Vec<(usize, u32)> {
             }
         }
         prev = c;
-        let now = code.unwrap_or(outer);
+        let now = open(code, outer);
         if now != before {
             out.push((i, now));
         }
@@ -868,11 +942,14 @@ fn value_span(text: &str, after: Value, braces: &Braces<'_>) -> Option<(usize, u
     // is what the line tells, not the value (the review of 396484c;
     // [`literal_by_line`]). A PEM header that [`private_keys`] did not read
     // as a key is still talk about the format (`"private_key": "-----BEGIN
-    // …\x"`).
-    let literal = quote.is_some_and(|q| {
-        (after.quoted_name || literal_by_line(text, after, start, end, q, v, braces))
-            && !v.starts_with("-----BEGIN ")
-    });
+    // …\x"`). After `=` any value in quotes counts already: where its name
+    // stands is not read (the review of df63ddd: it was, and the braces of
+    // the whole text with it).
+    let literal = after.sep == b':'
+        && quote.is_some_and(|q| {
+            (after.quoted_name || literal_by_line(text, after, start, end, q, v, braces))
+                && !v.starts_with("-----BEGIN ")
+        });
     let real = if after.sep == b'=' || literal {
         v.chars().count() >= 4
     } else {
@@ -2800,6 +2877,172 @@ mod tests {
         }
     }
 
+    /// #691, the review of df63ddd: a name that starts a line of a mapping
+    /// in flow laid out on many lines was read as a key of YAML's block
+    /// before what was open around it, and with another field after its
+    /// value on the line the `,` failed the end of the entry: a password of
+    /// letters went to Jev as it was. Starting a line in braces left open,
+    /// it is an entry of them.
+    #[test]
+    fn a_name_that_starts_a_line_in_open_braces_is_an_entry_of_them() {
+        let a = "[secret: a password or token assigned to a name]";
+        for (text, want) in [
+            (
+                "{\n  user: bob,\n  password: \"riverstone\", host: db\n}",
+                format!("{{\n  user: bob,\n  password: \"{a}\", host: db\n}}"),
+            ),
+            (
+                "{user: bob,\n password: \"riverstone\", port: 5432}",
+                format!("{{user: bob,\n password: \"{a}\", port: 5432}}"),
+            ),
+            (
+                "login({\r\n  senha: 'mesa azul' , porta: 5432 })",
+                format!("login({{\r\n  senha: '{a}' , porta: 5432 }})"),
+            ),
+            (
+                "- {\n  - token: \"riverstone\"}",
+                format!("- {{\n  - token: \"{a}\"}}"),
+            ),
+            // In braces it is code, not a line of a form.
+            (
+                "{\n  Password: \"Required\", User: bob\n}",
+                format!("{{\n  Password: \"{a}\", User: bob\n}}"),
+            ),
+        ] {
+            assert_eq!(mask(text), want, "{text:?}");
+            assert!(refuse("the body", text).is_err(), "{text:?}");
+        }
+        for text in [
+            // Not in braces, or in braces closed before or left open past a
+            // blank line: the sentence goes on after the value.
+            "password: \"expired\", then the refresh",
+            "{user: bob}\npassword: \"expired\", then the refresh",
+            "Set {a, b\n\npassword: \"expired\", then the refresh",
+            "Set {a, b\r\n\r\nPassword: \"Required\"",
+        ] {
+            assert!(scan(text).is_empty(), "{text:?}: {:?}", scan(text));
+            assert!(refuse("the title", text).is_ok(), "{text:?}");
+        }
+    }
+
+    /// #691, the review of df63ddd: a `}` in a comment of YAML closed the
+    /// mapping left open, and a password after it went as prose; and a `{`
+    /// in a code span of two backticks was read as prose between two empty
+    /// spans, which made a label in a sentence after it a key. In braces
+    /// left open a comment runs to the end of its line, its braces none; a
+    /// code span closes at a run of backticks as long as the one that
+    /// opened it.
+    #[test]
+    fn comments_in_braces_and_code_spans_of_many_backticks() {
+        let a = "[secret: a password or token assigned to a name]";
+        for (text, want) in [
+            (
+                "{ # closes with }\n  user: bob, password: \"riverstone\" }",
+                format!("{{ # closes with }}\n  user: bob, password: \"{a}\" }}"),
+            ),
+            (
+                "{user: bob, # a } here\n host: db, password: \"riverstone\"}",
+                format!("{{user: bob, # a }} here\n host: db, password: \"{a}\"}}"),
+            ),
+            (
+                "{\n  user: bob, // see }\n  host: db, password: \"riverstone\"\n}",
+                format!("{{\n  user: bob, // see }}\n  host: db, password: \"{a}\"\n}}"),
+            ),
+            (
+                "{\t#}\n user: bob, password: \"riverstone\"}",
+                format!("{{\t#}}\n user: bob, password: \"{a}\"}}"),
+            ),
+            // Out of braces a `#` is a reference of prose, and the braces
+            // after it a mapping's.
+            (
+                "see #12: {user: bob, password: \"riverstone\"}",
+                format!("see #12: {{user: bob, password: \"{a}\"}}"),
+            ),
+            // A code span of two backticks, a single one in it.
+            (
+                "Use ``{user: bob, password: \"riverstone\"}`` there",
+                format!("Use ``{{user: bob, password: \"{a}\"}}`` there"),
+            ),
+            (
+                "Use ``{note: `x`, password: \"riverstone\"}`` there",
+                format!("Use ``{{note: `x`, password: \"{a}\"}}`` there"),
+            ),
+            // A comment in braces in a code span ends at the run that closes it.
+            (
+                "Use `{a, # }` and {user: bob, password: \"riverstone\"}",
+                format!("Use `{{a, # }}` and {{user: bob, password: \"{a}\"}}"),
+            ),
+        ] {
+            assert_eq!(mask(text), want, "{text:?}");
+            assert!(refuse("the body", text).is_err(), "{text:?}");
+        }
+        for text in [
+            // A `{` in a code span of two backticks, on the line before a
+            // label in a sentence or on its line.
+            "Write ``{`` to open it,\nthe user, password: \"Required\"",
+            "Press ``{`` to open the form, password: \"Required\"",
+            "Press `` `{` `` to open the form, password: \"Required\"",
+            "In ``{a, `b` `` and the rest, password: \"Required\"",
+            "In ```{a``` and the rest, password: \"Required\"",
+            // In a string or after no space, a `#` or `//` is no comment:
+            // the `}` after it closes the braces.
+            "{note: \"a # b\"} and the user, password: \"Required\"",
+            "{color: x#1} and the user, password: \"Required\"",
+            "{url: http://x/} and the user, password: \"Required\"",
+        ] {
+            assert!(scan(text).is_empty(), "{text:?}: {:?}", scan(text));
+            assert!(refuse("the title", text).is_ok(), "{text:?}");
+        }
+    }
+
+    /// #691, the review of df63ddd: a value in quotes after `=` still read
+    /// where its name stood, and the braces of the whole text with it,
+    /// though after `=` any value in quotes counts. Only a value in quotes
+    /// after `:` reads them.
+    #[test]
+    fn a_value_after_an_equals_sign_does_not_read_the_braces() {
+        for text in [
+            "{a, token = \"hunter22\"}",
+            "f(x, {y}, password=\"riverstone\")",
+            "{\n  secret = 'blue sky'\n}",
+            "{user=bob, api_key=\"abcd\"}",
+        ] {
+            let braces = Braces::new(text);
+            assert!(!scan_with(text, &braces).is_empty(), "{text:?}");
+            assert!(braces.depths.get().is_none(), "{text:?}");
+        }
+        let text = "{user: bob, password: \"riverstone\"}";
+        let braces = Braces::new(text);
+        assert_eq!(scan_with(text, &braces).len(), 1);
+        assert!(braces.depths.get().is_some());
+    }
+
+    /// #691, the review of df63ddd: at each value found, the private keys
+    /// were looked for in all that was found before it: a text of many
+    /// secrets (a `{` and many lines with a field and a password in quotes)
+    /// cost the square of their number. The time test before had only texts
+    /// with none. Measured in a debug build: 40 thousand took 6.5 s before
+    /// and 60 thousand 11.4 s (the square growing); 80 thousand take some
+    /// 2.5 s now.
+    #[test]
+    fn many_secrets_are_found_in_linear_time() {
+        for unit in [
+            "  user: bob, password: \"riverstone\",\n",
+            "  password: \"riverstone\", port: 5432\n",
+            "password=hunter22 ",
+            "\"token\": \"riverstone\", ",
+        ] {
+            let text = format!("{{\n{}}}", unit.repeat(80_000));
+            let start = std::time::Instant::now();
+            assert_eq!(scan(&text).len(), 80_000, "{unit:?}");
+            let took = start.elapsed();
+            assert!(
+                took < std::time::Duration::from_secs(10),
+                "{unit:?}: {took:?}"
+            );
+        }
+    }
+
     /// #691, the review of 7c6645a: [`mask_cut`] masks a key across the
     /// cut whole, and reads only the start of a text of any size, ended
     /// before a delimiter: with many assignments the detector's cost grows
@@ -2981,6 +3224,43 @@ mod tests {
             with("bad password=hunter22", ""),
             "bad password=[secret: a password or token assigned to a name]"
         );
+    }
+
+    /// #691, the review of df63ddd: a value of fewer than 4 characters
+    /// right after a line break that JSON writes `\n` was seen after the
+    /// `n`, a letter, and went as it was. The letter or the digit that ends
+    /// an escape of JSON is the escape's: after it the value stands apart.
+    #[test]
+    fn a_short_value_after_an_escape_of_json_stands_apart() {
+        const KIND: &str = "the key";
+        let k = "[secret: the key]";
+        let with = |t: &str, v: &str| mask_cut_with(t, 200, v, KIND);
+        for (value, text, want) in [
+            (
+                "k9",
+                r#"{"detail": "bad key:\nk9"}"#,
+                format!(r#"{{"detail": "bad key:\n{k}"}}"#),
+            ),
+            ("abc", r#""a\r\nabc""#, format!(r#""a\r\n{k}""#)),
+            (
+                "k9",
+                r#""\tk9, \bk9, \fk9""#,
+                format!(r#""\t{k}, \b{k}, \f{k}""#),
+            ),
+            ("k9", r#""ç\u00e7k9""#, format!(r#""ç\u00e7{k}""#)),
+            ("k9", r#""\u00BFk9""#, format!(r#""\u00BF{k}""#)),
+            // A JSON string inside another doubles the backslash.
+            ("k9", r#""line\\nk9""#, format!(r#""line\\n{k}""#)),
+        ] {
+            assert_eq!(with(text, value), want, "{text}");
+        }
+        // Still not inside a word: a letter that ends no escape, or one
+        // after the value.
+        for text in [r"ank9", r"\nk9x", r"\u00ek9", r"\xk9", r"nk9"] {
+            assert_eq!(with(text, "k9"), text, "{text}");
+        }
+        assert!(ends_escape(r"\n") && ends_escape(r"a\\t") && ends_escape(r"\u001b"));
+        assert!(!ends_escape("n") && !ends_escape(r"\u01b") && !ends_escape(r"\x"));
     }
 
     #[test]

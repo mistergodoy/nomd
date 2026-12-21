@@ -446,6 +446,29 @@ mod tests {
             req["state"]["title"],
             r#"The password: "Required" label is not translated"#
         );
+        // #691, the review of df63ddd: nor a password of letters that starts
+        // a line of a mapping in flow laid out on many lines, another field
+        // after it, nor one after a comment in braces that holds a `}`.
+        let mut flow = item();
+        flow.title = "{user: bob,\n password: \"riverstone\", port: 5432}".into();
+        flow.body = Some(
+            "{ # closes with }\n  user: bob, senha: 'mesa azul' }\nUse ``{`` to open it,\n\
+             the user, password: \"Required\""
+                .into(),
+        );
+        let req = request("m", &flow, "x");
+        let sent = req.to_string();
+        assert!(!sent.contains("riverstone"), "{sent}");
+        assert!(!sent.contains("mesa azul"), "{sent}");
+        // A label in a sentence after a `{` in a code span of two backticks
+        // goes as it is.
+        assert!(
+            req["state"]["body"]
+                .as_str()
+                .unwrap()
+                .ends_with("the user, password: \"Required\""),
+            "{sent}"
+        );
     }
 
     struct Fake(Result<(u8, f64), String>);
