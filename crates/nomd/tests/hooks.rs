@@ -2756,103 +2756,221 @@ fn a_compaction_whose_mark_cannot_be_made_opens_its_window_at_its_start() {
     assert_eq!(p.epoch(), 1);
 }
 
-/// #700: Claude Code's desktop app sends a session's first message on
-/// after waiting about 5 s for its start, which may still be running. The
-/// message waits for it (its mark in nomd's folder of the user): the start
-/// that ends meanwhile was given, and nothing says it did not come. A mark
-/// older than the hooks' time limit, left by a start Claude Code killed,
-/// is not waited for.
-#[test]
-fn a_message_waits_for_its_sessions_start_still_running() {
-    use std::time::{Duration, Instant, SystemTime};
-    let p = Compacting::new();
-    let state = state_dir();
-    let state_env = [("NOMD_STATE_DIR", state.to_str().unwrap())];
-    // A start of session "s" ("73" in hex) running: here, one that gets to
-    // its work a moment after the message.
-    let mark = state.join("sessions").join("73").join("start");
-    std::fs::create_dir_all(mark.parent().unwrap()).unwrap();
-    std::fs::write(&mark, "0").unwrap();
-    let delay = Duration::from_millis(1500);
-    let (message, took, start) = std::thread::scope(|s| {
-        let message = s.spawn(|| {
-            let from = Instant::now();
-            let hello = json!({"prompt": "hello"});
-            let out = p.run_on_env(&p.db, "s", "prompt", &hello, &state_env);
-            (out, from.elapsed())
-        });
-        std::thread::sleep(delay);
-        let start = context_of(&p.run("session-start", json!({"source": "startup"})));
-        let (out, took) = message.join().unwrap();
-        (context_of(&out), took, start)
-    });
-    assert!(start.contains(BRIEF), "{start}");
-    assert!(took >= delay, "it waited for the start: {took:?}");
-    assert!(!message.contains(MISSED), "{message}");
-    assert!(!mark.exists(), "the start's mark goes with it");
+/// #700: the folder where a start and its message hook stop for the test
+/// (`NOMD_TEST_GATES`), at the points where they meet: the file `name` says
+/// one got to point `name`; `name.go` lets it on. Which one gets where
+/// first is then the test's to say, not the clock's.
+struct Gates(tempfile::TempDir);
 
-    // Session "k" ("6b"): a mark left by a start killed a minute ago.
-    let mark = state.join("sessions").join("6b").join("start");
-    std::fs::create_dir_all(mark.parent().unwrap()).unwrap();
-    let file = std::fs::File::create(&mark).unwrap();
-    file.set_modified(SystemTime::now() - Duration::from_secs(60))
-        .unwrap();
-    drop(file);
-    let from = Instant::now();
-    let killed = context_of(&p.run_on(&p.db, "k", "prompt", &json!({"prompt": "hello"})));
-    assert!(
-        from.elapsed() < Duration::from_secs(5),
-        "{:?}",
-        from.elapsed()
-    );
-    assert!(killed.contains(MISSED), "{killed}");
+impl Gates {
+    fn new() -> Self {
+        Gates(tempfile::tempdir().unwrap())
+    }
+
+    /// The environment that makes a hook stop at them.
+    fn env(&self) -> (&'static str, &str) {
+        ("NOMD_TEST_GATES", self.0.path().to_str().unwrap())
+    }
+
+    /// Whether a hook got to point `name`.
+    fn was_reached(&self, name: &str) -> bool {
+        self.0.path().join(name).exists()
+    }
+
+    /// Waits until a hook gets to point `name`.
+    fn reached(&self, name: &str) {
+        let from = std::time::Instant::now();
+        while !self.was_reached(name) {
+            assert!(
+                from.elapsed() < std::time::Duration::from_secs(60),
+                "no hook got to {name}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// Lets on the hook at point `name`, or that will get there.
+    fn open(&self, name: &str) {
+        std::fs::write(self.0.path().join(format!("{name}.go")), "").unwrap();
+    }
 }
 
-/// #700: a start that ends after its session's message already said it
-/// did not come (the message waited its most, or the start got to its work
-/// late) would reach the conversation a turn late, telling what was so
-/// before that turn: it builds nothing and records nothing as given, so
-/// `todo`, where the message sent the agent, brings it as it is then. A
-/// start that begins after such a notice (a resume) is whole.
+impl Compacting {
+    /// Hook `event` of Claude Code session `session` on `state.db`, started
+    /// and left running, its input written, with more environment.
+    fn spawn(
+        &self,
+        session: &str,
+        event: &str,
+        extra: &Value,
+        env: &[(&str, &str)],
+    ) -> std::process::Child {
+        let cwd = self.path().to_str().unwrap();
+        let mut input = json!({"session_id": session, "cwd": cwd});
+        for (k, v) in extra.as_object().unwrap() {
+            input[k] = v.clone();
+        }
+        let mut cmd = nomd_cmd();
+        cmd.env_remove("CLAUDE_CODE_SESSION_ID");
+        cmd.env_remove("CLAUDE_PROJECT_DIR");
+        cmd.env("NOMD_SUMMARY", "off");
+        cmd.env("NOMD_RELEVANCE", "off");
+        cmd.env("NOMD_KIND_JUDGE", "off");
+        cmd.env("NOMD_DB", &self.db);
+        cmd.env("USERPROFILE", cwd);
+        cmd.env("HOME", cwd);
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd
+            .args(["hook", event])
+            .current_dir(self.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        child
+    }
+
+    /// Whether a turn of session `session` is open.
+    fn turn_open(&self, session: &str) -> bool {
+        rusqlite::Connection::open(&self.db)
+            .unwrap()
+            .query_row(
+                "SELECT turn_open FROM sessions WHERE external_id = ?1",
+                [session],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    /// How many times session `session`'s conversation was given the guide.
+    fn guides(&self, session: &str) -> i64 {
+        rusqlite::Connection::open(&self.db)
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM injections i JOIN sessions s ON s.id = i.session_id
+                  WHERE s.external_id = ?1 AND i.piece = 'guide'",
+                [session],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+}
+
+/// The marks of the starts of the session whose id is `hex` in hex, in
+/// this thread's folder of the user (#700): `start.<id>`, `giving.<id>`,
+/// `late.<id>`. The notes of its databases are not among them.
+fn start_marks(hex: &str) -> Vec<String> {
+    let dir = state_dir().join("sessions").join(hex);
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains('.'))
+        .collect();
+    names.sort();
+    names
+}
+
+/// #700: Claude Code's desktop app sends a session's first message on
+/// after waiting about 5 s for its start, which may still be running, and
+/// a start that ends after the message's hook is held back to the next
+/// turn. The message waits for it (its mark in nomd's folder of the user)
+/// until the start has written its output: here the start is held after
+/// it wrote it, and the message is still waiting; it ends after the start,
+/// and nothing says the start did not come. The message's turn stays open:
+/// the start closed the turn before. A mark older than the hooks' time
+/// limit, left by a start Claude Code killed, is not waited for, and goes.
 #[test]
-fn a_start_that_ends_after_the_message_said_it_did_not_come_builds_nothing() {
-    use std::time::Duration;
+fn a_message_waits_until_its_sessions_start_has_given_its_context() {
+    use std::io::BufRead as _;
     let p = Compacting::new();
-    let state = state_dir();
-    let state_env = [("NOMD_STATE_DIR", state.to_str().unwrap())];
-    let conn = rusqlite::Connection::open(&p.db).unwrap();
-    conn.execute("INSERT INTO sessions(external_id) VALUES ('s')", [])
+    let gates = Gates::new();
+    let env = [gates.env()];
+    let mut start = p.spawn("s", "session-start", &json!({"source": "startup"}), &env);
+    gates.reached("start-decides");
+    let message = p.spawn("s", "prompt", &json!({"prompt": "hello"}), &env);
+    gates.reached("message-waits");
+    gates.open("start-decides");
+    gates.reached("start-ends");
+    // The start's output is out, its mark still there.
+    let mut line = String::new();
+    std::io::BufReader::new(start.stdout.take().unwrap())
+        .read_line(&mut line)
         .unwrap();
-    // The start begins with the database busy. Meanwhile the message says
-    // the start did not come: written here, where the lock is held.
-    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
-    let late = std::thread::scope(|s| {
-        let start = s.spawn(|| {
-            let startup = json!({"source": "startup"});
-            p.run_on_env(&p.db, "s", "session-start", &startup, &state_env)
-        });
-        std::thread::sleep(Duration::from_millis(1500));
-        conn.execute_batch(
-            "INSERT INTO injections(session_id, origin, target_type, target_id, epoch, piece, text)
-             SELECT id, 'prompt', 'text', 0, 0, 'missed start', 'did not reach this conversation'
-               FROM sessions WHERE external_id = 's';
-             COMMIT",
-        )
+    let given: Value = serde_json::from_str(&line).unwrap();
+    assert!(context(&given).contains(BRIEF), "{line}");
+    assert_eq!(start_marks("73").len(), 1, "{:?}", start_marks("73"));
+    let mut message = message;
+    assert!(
+        message.try_wait().unwrap().is_none(),
+        "the message waits for the start's end"
+    );
+    gates.open("start-ends");
+    let start = start.wait_with_output().unwrap();
+    assert!(
+        start.status.success(),
+        "{}",
+        String::from_utf8_lossy(&start.stderr)
+    );
+    let message = context_of(&message.wait_with_output().unwrap());
+    assert!(!message.contains(MISSED), "{message}");
+    assert!(start_marks("73").is_empty(), "{:?}", start_marks("73"));
+    assert!(p.turn_open("s"));
+
+    // Session "k" ("6b"): a mark left by a start killed a minute ago.
+    let dir = state_dir().join("sessions").join("6b");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = std::fs::File::create(dir.join("start.999999")).unwrap();
+    file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60))
         .unwrap();
-        start.join().unwrap()
-    });
-    let late = context_of(&late);
+    drop(file);
+    let gates = Gates::new();
+    let killed = p.spawn("k", "prompt", &json!({"prompt": "hello"}), &[gates.env()]);
+    let killed = context_of(&killed.wait_with_output().unwrap());
+    assert!(!gates.was_reached("message-waits"));
+    assert!(killed.contains(MISSED), "{killed}");
+    assert!(start_marks("6b").is_empty(), "{:?}", start_marks("6b"));
+}
+
+/// #700: a start the message waited for no more (here the message stops
+/// waiting while the start is held before it decides whether it gives its
+/// context) gives nothing: the message said it did not come, and the start,
+/// held back by Claude Code to the next turn, would say what was so before
+/// that turn. It records nothing as given, so `todo`, where the message
+/// sent the agent, brings it as it is then; and it leaves open the turn
+/// the message opened. A start right after (a resume), in the same second
+/// as the notice, is whole: it decides by its own mark, not by the clock.
+#[test]
+fn a_start_the_message_waited_for_no_more_gives_nothing_and_leaves_the_turn() {
+    let p = Compacting::new();
+    let gates = Gates::new();
+    let env = [gates.env()];
+    let start = p.spawn("s", "session-start", &json!({"source": "startup"}), &env);
+    gates.reached("start-decides");
+    let message = p.spawn("s", "prompt", &json!({"prompt": "hello"}), &env);
+    gates.reached("message-waits");
+    gates.open("message-gives-up");
+    let message = context_of(&message.wait_with_output().unwrap());
+    assert!(message.contains(MISSED), "{message}");
+    assert!(p.turn_open("s"));
+
+    gates.open("start-ends");
+    gates.open("start-decides");
+    let late = context_of(&start.wait_with_output().unwrap());
     assert!(!late.contains(BRIEF) && !late.contains(ALWAYS), "{late}");
-    let guides: i64 = conn
-        .query_row(
-            "SELECT count(*) FROM injections i JOIN sessions s ON s.id = i.session_id
-              WHERE s.external_id = 's' AND i.piece = 'guide'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(guides, 0, "not given: todo brings it");
-    let logged: String = conn
+    assert_eq!(p.guides("s"), 0, "not given: todo brings it");
+    let logged: String = rusqlite::Connection::open(&p.db)
+        .unwrap()
         .query_row(
             "SELECT c.args FROM calls c JOIN sessions s ON s.id = c.session_id
               WHERE s.external_id = 's' AND c.name LIKE 'SessionStart%'",
@@ -2861,11 +2979,39 @@ fn a_start_that_ends_after_the_message_said_it_did_not_come_builds_nothing() {
         )
         .unwrap();
     assert!(logged.starts_with("late:"), "{logged}");
+    assert!(p.turn_open("s"), "the message's turn stays open");
+    assert!(start_marks("73").is_empty(), "{:?}", start_marks("73"));
 
-    // A start that begins after the notice, in a later second.
-    std::thread::sleep(Duration::from_millis(1100));
     let resumed = context_of(&p.run("session-start", json!({"source": "resume"})));
     assert!(resumed.contains(BRIEF), "{resumed}");
+    assert_eq!(p.guides("s"), 1);
+}
+
+/// #700: starts of a session that overlap each have their mark: one that
+/// ends does not take the other's, and the message waits for the one still
+/// running.
+#[test]
+fn a_message_waits_for_each_start_of_its_session_still_running() {
+    let p = Compacting::new();
+    let gates = Gates::new();
+    let env = [gates.env()];
+    let first = p.spawn("s", "session-start", &json!({"source": "startup"}), &env);
+    gates.reached("start-decides");
+    let second = context_of(&p.run("session-start", json!({"source": "resume"})));
+    assert!(second.contains(BRIEF), "{second}");
+    let marks = start_marks("73");
+    assert!(
+        marks.len() == 1 && marks[0].starts_with("start."),
+        "the first's stays: {marks:?}"
+    );
+    let message = p.spawn("s", "prompt", &json!({"prompt": "hello"}), &env);
+    gates.reached("message-waits");
+    gates.open("start-ends");
+    gates.open("start-decides");
+    context_of(&first.wait_with_output().unwrap());
+    let message = context_of(&message.wait_with_output().unwrap());
+    assert!(!message.contains(MISSED), "{message}");
+    assert!(start_marks("73").is_empty(), "{:?}", start_marks("73"));
 }
 
 /// #449: the nomd the agent runs (`CLAUDE_CODE_SESSION_ID`) takes its

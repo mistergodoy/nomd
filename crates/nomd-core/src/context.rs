@@ -65,8 +65,9 @@
 //! hook opened the session) has given none of them (#257): the message
 //! hook says so once per epoch and sends the agent to `todo`, and the
 //! `always` rules come with the message's context, as always. A start
-//! that ends after that notice (#700, `Store::text_given_since`) gives
-//! none of them either: it would reach the conversation a turn late.
+//! that the message hook waited for no more, before it decided to give its
+//! context, gives none of them either (#700, the hook's): it would reach
+//! the conversation a turn late.
 //!
 //! Claude Code passes a hook's text on whole up to 10,000 characters;
 //! past that the agent gets a file path and the first 2,000 characters,
@@ -1930,19 +1931,6 @@ impl Store {
     /// Whether this conversation got the piece of text `piece` in its
     /// current epoch (`false` without a session).
     pub fn text_given(&self, piece: Piece) -> Result<bool> {
-        self.text_given_from(piece, None)
-    }
-
-    /// [`Store::text_given`], recorded at `since` or later, in whole
-    /// seconds since the Unix epoch (UTC, as `injections.at` keeps them):
-    /// what another hook gave the conversation while the one asking ran
-    /// (#700: the message hook's notice that the start did not come, while
-    /// the start still ran).
-    pub fn text_given_since(&self, piece: Piece, since: i64) -> Result<bool> {
-        self.text_given_from(piece, Some(since))
-    }
-
-    fn text_given_from(&self, piece: Piece, since: Option<i64>) -> Result<bool> {
         let Some(id) = self.actor().session_id else {
             return Ok(false);
         };
@@ -1950,10 +1938,8 @@ impl Store {
             "SELECT EXISTS (SELECT 1 FROM injections
                              WHERE session_id = ?1 AND target_type = 'text' AND piece = ?2
                                AND title_only = 0 AND agent IS ?3
-                               AND epoch = (SELECT context_epoch FROM sessions WHERE id = ?1)
-                               AND (?4 IS NULL
-                                    OR at >= strftime('%Y-%m-%dT%H:%M:%SZ', ?4, 'unixepoch')))",
-            params![id, piece, self.actor().agent, since],
+                               AND epoch = (SELECT context_epoch FROM sessions WHERE id = ?1))",
+            params![id, piece, self.actor().agent],
             |r| r.get(0),
         )?)
     }

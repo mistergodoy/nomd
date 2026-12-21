@@ -2236,8 +2236,8 @@ impl Nomd {
             let mut out = String::new();
             let counter = &nomd_core::context::DEFAULT_COUNTER;
             // A start that never reached this conversation (the SessionStart
-            // hook failed or timed out, or ended after the message hook said
-            // it did not come and built nothing, #700) did not give the guide the
+            // hook failed or timed out, or the message hook waited for it no
+            // more and it built nothing, #700) did not give the guide the
             // instructions point to (#257): it comes here, once. A
             // subagent's conversation gets the subagent's.
             if pointer && !s.guide_given()? {
