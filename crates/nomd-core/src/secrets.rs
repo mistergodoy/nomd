@@ -47,8 +47,10 @@
 //!   next line (`"password":\n  "…"`; past a blank line only after a name in
 //!   quotes or a `=`, not after a label of prose); out of quotes, up to the
 //!   next space or quote, parentheses and commas included; backticks too,
-//!   but those that close the code span of markdown it is in (a span ends
-//!   with its block: a blank line, a heading, a list item...). With `=` any
+//!   but those that close the code span of markdown it is in, and out of
+//!   quotes those that open one (a span ends with its block: a blank line,
+//!   a heading, a list item, a nested quote...; none is in a fence of
+//!   code). With `=` any
 //!   real value counts; with `:`, which prose uses too ("token: 3500",
 //!   "senha: pede"), the value needs letters and digits and 8 characters or
 //!   more, but a value in quotes counts as with `=` when its name is in
@@ -281,7 +283,6 @@ pub fn mask_cut_with(text: &str, max: usize, value: &str, kind: &'static str) ->
         for spelling in spellings(value) {
             found.extend(
                 occurrences(read, &spelling)
-                    .into_iter()
                     .map(|at| (at, at + spelling.len()))
                     .filter(|&(start, end)| !apart || stands_apart(read, start, end))
                     .map(|(start, end)| Secret { start, end, kind }),
@@ -309,10 +310,14 @@ const APART_BELOW: usize = 4;
 /// Knuth, Morris and Pratt find a word (the review of 8b1eecf: a search from
 /// each character on read the whole value again at each, and a long value
 /// of one letter repeated, in a text twice as long, cost the square of its
-/// length). A match starts and ends between characters: the first byte of
-/// `pat` starts one, and its last ends one. `pat` is not empty.
-fn occurrences(text: &str, pat: &str) -> Vec<usize> {
-    let (text, pat) = (text.as_bytes(), pat.as_bytes());
+/// length). Each is given as it is found, so what the caller drops is never
+/// kept (the review of a131fd3: all were kept before the filter of
+/// [`stands_apart`], and a value of one character in a long word only of
+/// it kept a number for each of its bytes). A match starts and ends between
+/// characters: the first byte of `pat` starts one, and its last ends one.
+/// `pat` is not empty.
+fn occurrences<'a>(text: &'a str, pat: &'a str) -> Occurrences<'a> {
+    let pat = pat.as_bytes();
     // For each prefix of `pat`, the longest of its own proper prefixes that
     // ends it too: where a match goes on from after a mismatch.
     let mut border = vec![0; pat.len()];
@@ -326,21 +331,47 @@ fn occurrences(text: &str, pat: &str) -> Vec<usize> {
         }
         border[i] = k;
     }
-    let mut out = Vec::new();
-    let mut k = 0;
-    for (i, &b) in text.iter().enumerate() {
-        while k > 0 && b != pat[k] {
-            k = border[k - 1];
-        }
-        if b == pat[k] {
-            k += 1;
-        }
-        if k == pat.len() {
-            out.push(i + 1 - k);
-            k = border[k - 1];
-        }
+    Occurrences {
+        text: text.as_bytes(),
+        pat,
+        border,
+        at: 0,
+        k: 0,
     }
-    out
+}
+
+/// The search of [`occurrences`], which reads the text only as far as the
+/// next match asked for.
+struct Occurrences<'a> {
+    text: &'a [u8],
+    pat: &'a [u8],
+    border: Vec<usize>,
+    /// How many bytes of the text were read.
+    at: usize,
+    /// How many bytes of `pat` match the text right before `at`.
+    k: usize,
+}
+
+impl Iterator for Occurrences<'_> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        let (pat, border) = (self.pat, &self.border);
+        while let Some(&b) = self.text.get(self.at) {
+            self.at += 1;
+            while self.k > 0 && b != pat[self.k] {
+                self.k = border[self.k - 1];
+            }
+            if b == pat[self.k] {
+                self.k += 1;
+            }
+            if self.k == pat.len() {
+                self.k = border[self.k - 1];
+                return Some(self.at - pat.len());
+            }
+        }
+        None
+    }
 }
 
 /// Whether bytes `start` to `end` of `text` stand apart: not right after
@@ -742,9 +773,10 @@ struct Read {
     /// The bytes where how many braces stand open changes, each with how
     /// many from it on.
     depths: Vec<(usize, u32)>,
-    /// The code spans, in order: where the code of each starts (past the run
-    /// of backticks that opens it) and where the run that closes it starts.
-    spans: Vec<(usize, usize)>,
+    /// The code spans, in order: where the run of backticks that opens each
+    /// starts, where its code starts (past that run) and where the run that
+    /// closes it starts.
+    spans: Vec<(usize, usize, usize)>,
 }
 
 impl<'a> Braces<'a> {
@@ -770,9 +802,17 @@ impl<'a> Braces<'a> {
     /// `at` is in, if it is in one; the run itself counts as in it.
     fn code_closes(&self, at: usize) -> Option<usize> {
         let spans = &self.read().spans;
-        let i = spans.partition_point(|&(code, _)| code <= at);
-        let (_, close) = *spans.get(i.checked_sub(1)?)?;
+        let i = spans.partition_point(|&(_, code, _)| code <= at);
+        let (_, _, close) = *spans.get(i.checked_sub(1)?)?;
         (at <= close).then_some(close)
+    }
+
+    /// Whether a run of backticks that opens a code span starts at byte `at`.
+    fn code_opens(&self, at: usize) -> bool {
+        let spans = &self.read().spans;
+        spans
+            .binary_search_by_key(&at, |&(open, _, _)| open)
+            .is_ok()
     }
 }
 
@@ -783,14 +823,20 @@ impl<'a> Braces<'a> {
 /// before a label in a sentence made it a key):
 /// - not in a string: in quotes opened after a space or a delimiter (not an
 ///   apostrophe, after a letter), up to the closing quote not escaped with
-///   `\` or the end of the line. Out of braces, a run of backticks ends it
-///   too, and the braces after it count (more open, never fewer; [`extent`]
-///   reads a value on past a run that does not close the code span it is
-///   in); in braces left open, the string's own backticks are its (the
-///   review of c050453: two backticks in a string of a mapping in flow ended
-///   it, the `}` after them in it closed the mapping, and a password of
-///   letters on the next line went as prose); a run that closes the code
-///   span it is in ends it still;
+///   `\` or the end of the line. Out of braces it is a quote of prose, which
+///   may be stray: a quote that reads as opening one (after no letter or
+///   digit, before one) does not close it, and opens another; and if it
+///   does not close, at the end of its line, at that quote or where a code
+///   span opens in it, the braces in it count, from where they are (more
+///   open, never fewer: `say "hi {user: bob, password: "…"}`). A string's
+///   backticks are its own, but for the run that closes the code span it is
+///   in, which ends it, and out of braces a run that opens one (the review
+///   of c050453: in a mapping in flow, two backticks in a string ended it,
+///   the `}` after them in it closed the mapping, and a password of letters
+///   on the next line went as prose; the review of a131fd3: out of braces a
+///   backtick that opens and closes nothing ended it, and a `{` in a quote
+///   of prose after one stood open on the next line, where a label of a form
+///   after a comma was refused as an entry);
 /// - not in a comment, in braces left open: from a `#` or a `//` at the
 ///   start of a line or after a space or a tab to the end of the line, as
 ///   YAML and JS read them (the review of df63ddd: a `}` in a comment closed
@@ -804,14 +850,16 @@ impl<'a> Braces<'a> {
 ///   c050453: the end of the line closed the span, the run that closed it on
 ///   the next line opened another, and a `{` between them stood open past
 ///   it, which made a label of a form a key). A run that none follows is
-///   backticks, not code, and changes nothing of the braces: those opened
-///   after it count as any other, past its line too (the review of 8b1eecf:
-///   they closed with its line, as those of a span left open by mistake, and
-///   with a backtick of a contraction in a mapping in flow, a mapping opened
-///   in it on that line closed the outer one at its `}` on the next line,
-///   and a password of letters after it went as prose). Assumed: after a
-///   span left open by mistake (`` See `{a ``), the `{` stands open on the
-///   next line as written, and a label of a form there reads as an entry;
+///   backticks, not code, and changes nothing, of the braces or of the
+///   strings: those opened after it count as any other, past its line too
+///   (the review of 8b1eecf: they closed with its line, as those of a span
+///   left open by mistake, and with a backtick of a contraction in a
+///   mapping in flow, a mapping opened in it on that line closed the outer
+///   one at its `}` on the next line, and a password of letters after it
+///   went as prose). Assumed: after a span left open by mistake (`` See `{a
+///   ``), or in a quote of prose left open at the end of its line (`He typed
+///   "{`), the `{` stands open on the next line as written, and a label of a
+///   form there reads as an entry;
 /// - out of one, those opened on the lines before too, but not past a blank
 ///   line, in the next paragraph.
 ///
@@ -821,14 +869,16 @@ fn depths(text: &str) -> Read {
     let closed = closed_runs(text);
     // The next of `closed` that may be where the text is read.
     let mut next_closed = 0;
-    let mut depths = Vec::new();
+    let mut count = Count {
+        outer: 0,
+        code: None,
+        depths: Vec::new(),
+    };
     let mut spans = Vec::new();
-    let mut outer = 0u32;
-    // The code span open: the backticks that opened it, the braces opened in
-    // it, and where its code starts.
-    let mut code: Option<(usize, u32, usize)> = None;
-    let open = |code: Option<(usize, u32, usize)>, outer| code.map_or(outer, |(_, depth, _)| depth);
     let mut string: Option<char> = None;
+    // Of a string opened out of braces, a quote of prose that may be stray:
+    // the braces in it, each with its byte, which count if it does not close.
+    let mut held: Option<Vec<(usize, char)>> = None;
     let mut comment = false;
     let mut escaped = false;
     let mut prev = ' ';
@@ -836,19 +886,21 @@ fn depths(text: &str) -> Read {
     let mut blank = false;
     let mut chars = text.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
-        let before = open(code, outer);
+        let before = count.now();
         match c {
             // `\r\n` is one line break, at its `\n`.
             '\r' if chars.peek().is_some_and(|&(_, n)| n == '\n') => continue,
             '\n' | '\r' => {
-                string = None;
+                if string.take().is_some() {
+                    count.release(held.take());
+                }
                 comment = false;
                 // A blank line ends the paragraph, and what is open in it; a
                 // code span goes on across a line break, and closes in its
                 // block before it ([`closed_runs`]).
                 if blank {
-                    outer = 0;
-                    code = None;
+                    count.outer = 0;
+                    count.code = None;
                 }
                 blank = true;
             }
@@ -862,19 +914,33 @@ fn depths(text: &str) -> Read {
                 while closed.get(next_closed).is_some_and(|&at| at < i) {
                     next_closed += 1;
                 }
-                if let Some((_, _, from)) = code.filter(|&(opened, _, _)| opened == run) {
-                    spans.push((from, i));
-                    code = None;
+                // In a string, escaped or in braces left open, a run is the
+                // string's own, even one that would open a code span.
+                let owned = string.is_some() && (escaped || before > 0);
+                if let Some(code) = count.code.filter(|code| code.run == run) {
+                    spans.push((code.open, code.from, i));
+                    count.code = None;
                     string = None;
+                    held = None;
                     comment = false;
-                } else if string.is_some() && (escaped || before > 0) {
-                    // The string's own: escaped, or in braces left open.
-                    escaped = false;
-                } else {
-                    string = None;
-                    if !comment && code.is_none() && closed.get(next_closed) == Some(&i) {
-                        code = Some((run, 0, i + run));
+                } else if !owned
+                    && !comment
+                    && count.code.is_none()
+                    && closed.get(next_closed) == Some(&i)
+                {
+                    if string.take().is_some() {
+                        count.release(held.take());
                     }
+                    count.code = Some(Code {
+                        open: i,
+                        run,
+                        from: i + run,
+                        depth: 0,
+                    });
+                } else {
+                    // Any other run is characters as any other: of the
+                    // string it is in, and of nothing else.
+                    escaped = false;
                 }
             }
             _ => {
@@ -883,11 +949,28 @@ fn depths(text: &str) -> Read {
                     _ if comment => {}
                     (Some(_), _) if escaped => escaped = false,
                     (Some(_), '\\') => escaped = true,
-                    (Some(q), _) if c == q => string = None,
+                    (Some(q), _) if c == q => {
+                        let opening = held.is_some()
+                            && !prev.is_alphanumeric()
+                            && chars.peek().is_some_and(|&(_, n)| n.is_alphanumeric());
+                        if opening {
+                            count.release(held.take());
+                            held = (count.now() == 0).then(Vec::new);
+                        } else {
+                            string = None;
+                            held = None;
+                        }
+                    }
+                    (Some(_), '{' | '}') => {
+                        if let Some(held) = held.as_mut() {
+                            held.push((i, c));
+                        }
+                    }
                     (Some(_), _) => {}
                     (None, '"' | '\'') if !prev.is_alphanumeric() => {
                         string = Some(c);
                         escaped = false;
+                        held = (before == 0).then(Vec::new);
                     }
                     (None, '#') if before > 0 && prev.is_whitespace() => comment = true,
                     (None, '/')
@@ -897,59 +980,174 @@ fn depths(text: &str) -> Read {
                     {
                         comment = true
                     }
-                    (None, '{' | '}') => {
-                        let depth = match code.as_mut() {
-                            Some((_, depth, _)) => depth,
-                            None => &mut outer,
-                        };
-                        *depth = if c == '{' {
-                            depth.saturating_add(1)
-                        } else {
-                            depth.saturating_sub(1)
-                        };
-                    }
+                    (None, '{' | '}') => count.brace(i, c),
                     (None, _) => {}
                 }
             }
         }
         prev = c;
-        let now = open(code, outer);
-        if now != before {
-            depths.push((i, now));
+        count.mark(i);
+    }
+    // The end of the text ends a string as the end of its line does.
+    if string.is_some() {
+        count.release(held);
+    }
+    Read {
+        depths: count.depths,
+        spans,
+    }
+}
+
+/// A code span open, as [`depths`] reads it: where its run of backticks
+/// starts, how long the run is, where its code starts, and how many braces
+/// opened in it stand open.
+#[derive(Clone, Copy)]
+struct Code {
+    open: usize,
+    run: usize,
+    from: usize,
+    depth: u32,
+}
+
+/// The braces open as [`depths`] reads them: out of code, and in the code
+/// span open; and where how many stand open changed.
+struct Count {
+    outer: u32,
+    code: Option<Code>,
+    depths: Vec<(usize, u32)>,
+}
+
+impl Count {
+    /// How many stand open where the text is read.
+    fn now(&self) -> u32 {
+        self.code.map_or(self.outer, |code| code.depth)
+    }
+
+    /// Counts the brace `c` (`{` or `}`) at byte `at`.
+    fn brace(&mut self, at: usize, c: char) {
+        let depth = match self.code.as_mut() {
+            Some(code) => &mut code.depth,
+            None => &mut self.outer,
+        };
+        *depth = if c == '{' {
+            depth.saturating_add(1)
+        } else {
+            depth.saturating_sub(1)
+        };
+        self.mark(at);
+    }
+
+    /// Counts the braces `held` in a quote of prose that did not close,
+    /// each from where it is: no change was marked since it opened, so they
+    /// come in order.
+    fn release(&mut self, held: Option<Vec<(usize, char)>>) {
+        for (at, c) in held.into_iter().flatten() {
+            self.brace(at, c);
         }
     }
-    Read { depths, spans }
+
+    /// Marks how many stand open from byte `at` on, if it changed.
+    fn mark(&mut self, at: usize) {
+        let now = self.now();
+        if self.depths.last().map_or(0, |&(_, d)| d) != now {
+            self.depths.push((at, now));
+        }
+    }
 }
 
 /// Where the runs of backticks of `text` start that a run as long follows
 /// in their block, in order: those that open a code span of markdown, as
-/// CommonMark has it ([`depths`]). A run is read whole. A block ends at a
-/// line of only spaces and tabs, as [`depths`] reads one, and where a line
-/// starts another ([`block_line`]): a heading, a fence of code, a thematic
-/// break, the line under a heading of setext or a row of a table, each a
-/// block alone, or a list item or a quote; the lines of a quote go on with
-/// its block, as a line after it that starts none (the review of 8b1eecf:
-/// a backtick none closed in a heading of `#` and the one of a contraction
-/// in a mapping on the next line were read as a span, which took the braces
-/// of the mapping from the names after it, and a password of letters went
-/// as prose). In one pass and one back over the runs, keeping for each
-/// length the block of the last run seen, so no block costs what those
-/// before it held.
+/// CommonMark has it ([`depths`]). A run is read whole. The blocks are read
+/// line by line ([`block_line`]), as CommonMark lays them out:
+/// - a paragraph goes on with a line of text, also one with fewer `>` (a
+///   lazy line, which leaves its quote open) or less indented than the list
+///   item it is in;
+/// - a line of only spaces and tabs ends it, as [`depths`] reads one; so
+///   does a heading, a thematic break, the line under a heading of setext
+///   or a row of a table, each a block alone;
+/// - a quote that starts, or one nested in it (more `>` than the block has:
+///   the review of a131fd3, where a nested quote closed a span opened in the
+///   quote around it, and the false span took the `{` of a mapping from a
+///   password after it), and a line with fewer `>` that is not text, out of
+///   the quote;
+/// - a list item, but one that may not interrupt a paragraph does not
+///   start a block in it: a number other than 1, or a marker with no text
+///   after it (the review of a131fd3: `2.` in a paragraph ended a span that
+///   went on in it, and the backtick that closed it fell in a value).
+///   Where a list item is open and the line is less indented than its text,
+///   the line starts another item, whatever its number;
+/// - a fence of code: the lines up to the fence that closes it (of its
+///   character, as long or longer, with nothing after it) are code, and
+///   their backticks are none of a span (the review of a131fd3: in an
+///   example of INI in a fence, the backticks of two passwords in quotes
+///   read as a span, and the second password ended at the one closing it).
+///   Not closed, it goes on to the end of the text, or of its quote.
+///   Assumed: the end of a list item does not end a fence in it.
+///
+/// The review of 8b1eecf: a backtick none closed in a heading of `#` and the
+/// one of a contraction in a mapping on the next line were read as a span,
+/// which took the braces of the mapping from the names after it, and a
+/// password of letters went as prose. In one pass and one back over the
+/// runs, keeping for each length the block of the last run seen, so no block
+/// costs what those before it held.
 fn closed_runs(text: &str) -> Vec<usize> {
     // Each run: where it starts, how long it is, and its block.
     let mut runs: Vec<(usize, usize, usize)> = Vec::new();
     let mut block = 0;
-    // The line before is in a quote.
-    let mut quoted = false;
+    // The `>` of the block open, which its lazy lines leave as they are.
+    let mut quotes = 0;
+    // A paragraph is open: a line of text goes on with it.
+    let mut para = false;
+    // The column where the text of each list item open starts, the
+    // outermost first.
+    let mut items: Vec<usize> = Vec::new();
+    // The fence of code open: its character, how long, and its `>`.
+    let mut fence: Option<(char, usize, usize)> = None;
     for (start, line) in lines(text) {
-        let (mut kind, quote) = block_line(line);
-        // A quote starts a block after a line in none.
-        if quote && !quoted && kind == Line::Goes {
-            kind = Line::Starts;
+        let (kind, q, indent) = block_line(line);
+        if let Some((ch, len, fq)) = fence {
+            if q >= fq {
+                if matches!(kind, Line::Fence { ch: c, len: n, bare: true } if c == ch && n >= len)
+                {
+                    fence = None;
+                }
+                continue;
+            }
+            fence = None;
         }
-        quoted = quote && kind != Line::Blank;
-        if kind != Line::Goes {
+        let goes = para
+            && q <= quotes
+            && match kind {
+                Line::Text => true,
+                Line::Item { one, text, .. } => {
+                    q == quotes && !(one && text) && items.last().is_none_or(|&c| indent >= c)
+                }
+                _ => false,
+            };
+        if !goes {
             block += 1;
+            if q != quotes {
+                items.clear();
+            } else if kind != Line::Blank {
+                while items.last().is_some_and(|&c| indent < c) {
+                    items.pop();
+                }
+            }
+            quotes = q;
+            para = match kind {
+                Line::Blank | Line::Alone => false,
+                Line::Underline => !para,
+                Line::Fence { ch, len, .. } => {
+                    fence = Some((ch, len, q));
+                    para = false;
+                    continue;
+                }
+                Line::Item { content, text, .. } => {
+                    items.push(content);
+                    text
+                }
+                Line::Text => true,
+            };
         }
         let mut chars = line.char_indices().peekable();
         while let Some((i, c)) = chars.next() {
@@ -960,9 +1158,6 @@ fn closed_runs(text: &str) -> Vec<usize> {
                 }
                 runs.push((start + i, run, block));
             }
-        }
-        if kind == Line::Alone {
-            block += 1;
         }
     }
     let mut later: HashMap<usize, usize> = HashMap::new();
@@ -997,63 +1192,102 @@ fn lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
     })
 }
 
-/// What a line is to the blocks of markdown ([`block_line`]).
+/// What a line is to the blocks of markdown, read alone ([`block_line`]);
+/// what it does to them depends on the lines before ([`closed_runs`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Line {
-    /// Only spaces and tabs: it ends the block before it.
+    /// Only spaces and tabs.
     Blank,
-    /// A block of one line: it ends the block before it, and the next line
-    /// starts another.
+    /// A block of one line: a heading of `#`, a thematic break, a row of a
+    /// table.
     Alone,
-    /// The start of a block, which ends the one before it.
-    Starts,
-    /// Anything else: it goes on with the block before it.
-    Goes,
+    /// Only `=`, or one or two `-`, then spaces and tabs: under a paragraph,
+    /// the line under a heading of setext (a block alone); else text.
+    Underline,
+    /// A fence of code: its character (a backtick or a tilde), how many,
+    /// and whether only spaces and tabs follow them (so it may close one).
+    Fence { ch: char, len: usize, bare: bool },
+    /// A list item: the column where its text starts, whether its marker is
+    /// a bullet or the number 1, and whether text follows it. Only then may
+    /// it interrupt a paragraph.
+    Item {
+        content: usize,
+        one: bool,
+        text: bool,
+    },
+    /// Anything else.
+    Text,
 }
 
-/// What `line` is to the blocks of markdown ([`Line`]), and whether it is
-/// in a quote (`>` first, one or more), read after any spaces and tabs
-/// (CommonMark takes up to three before most of them, but in a list an item
-/// nested in another is indented as deep as the text of the other) and
-/// after the `>` of a quote: a block alone is a heading (one to six `#`,
-/// then a space, a tab or the end of the line), a fence of code (three
-/// backticks or more, with none after them, or three tildes or more), a
-/// thematic break or the line under a heading of setext (only one of `-`,
-/// `*`, `_` and `=`, with spaces and tabs) and a row of a table (`|`
-/// first); a list item (`-`, `+` or `*`, or one to nine digits and `.` or
-/// `)`, then a space, a tab or the end of the line) starts a block. Where a
-/// quote starts one is told by the line before ([`closed_runs`]).
-fn block_line(line: &str) -> (Line, bool) {
-    let mut t = line.trim_start_matches([' ', '\t']);
-    let mut quote = false;
-    while let Some(rest) = t.strip_prefix('>') {
-        quote = true;
-        t = rest.trim_start_matches([' ', '\t']);
+/// What `line` is to the blocks of markdown ([`Line`]), how many `>` of a
+/// quote start it (each after spaces and tabs, and the space or tab after
+/// it its own), and how indented it is past them. Read past both
+/// (CommonMark takes up to three spaces before most blocks, but in a list
+/// an item nested in another is indented as deep as the text of the
+/// other): a heading is one to six `#`, then a space, a tab or the end of
+/// the line; a fence of code, three backticks or more, with none after
+/// them, or three tildes or more; a thematic break, three or more of one of
+/// `-`, `*` and `_`, with spaces and tabs; a row of a table, `|` first; a
+/// list item, `-`, `+` or `*`, or one to nine digits and `.` or `)`, then a
+/// space, a tab or the end of the line, its text past up to four spaces
+/// after the marker (more, and the text is code that starts one past it).
+fn block_line(line: &str) -> (Line, usize, usize) {
+    let mut t = line;
+    let mut quotes = 0;
+    while let Some(rest) = t.trim_start_matches([' ', '\t']).strip_prefix('>') {
+        quotes += 1;
+        t = rest.strip_prefix([' ', '\t']).unwrap_or(rest);
     }
+    let indent = t.len() - t.trim_start_matches([' ', '\t']).len();
+    let t = &t[indent..];
+    let at = |kind| (kind, quotes, indent);
     let Some(first) = t.chars().next() else {
-        return (Line::Blank, quote);
+        return at(Line::Blank);
     };
     // After the first `n` bytes, a space, a tab or the end of the line.
     let apart = |n: usize| t[n..].is_empty() || t[n..].starts_with([' ', '\t']);
+    let blank = |s: &str| s.trim_matches([' ', '\t']).is_empty();
     let lead = |c: char| t.len() - t.trim_start_matches(c).len();
-    let (hashes, ticks) = (lead('#'), lead('`'));
-    let heading = (1..=6).contains(&hashes) && apart(hashes);
-    let fence = (ticks >= 3 && !t[ticks..].contains('`')) || lead('~') >= 3;
-    let rule = matches!(first, '-' | '*' | '_' | '=')
-        && t.chars().all(|c| c == first || c == ' ' || c == '\t');
-    if heading || fence || rule || first == '|' {
-        return (Line::Alone, quote);
+    let hashes = lead('#');
+    if (1..=6).contains(&hashes) && apart(hashes) {
+        return at(Line::Alone);
+    }
+    for ch in ['`', '~'] {
+        let len = lead(ch);
+        if len >= 3 && (ch == '~' || !t[len..].contains('`')) {
+            let bare = blank(&t[len..]);
+            return at(Line::Fence { ch, len, bare });
+        }
+    }
+    let only = t.chars().all(|c| c == first || c == ' ' || c == '\t');
+    if (matches!(first, '-' | '*' | '_') && only && t.matches(first).count() >= 3) || first == '|' {
+        return at(Line::Alone);
+    }
+    if matches!(first, '=' | '-') && blank(&t[lead(first)..]) {
+        return at(Line::Underline);
     }
     let digits = t.len() - t.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-    let bullet = matches!(first, '-' | '+' | '*') && apart(1);
-    let number =
-        (1..=9).contains(&digits) && t[digits..].starts_with(['.', ')']) && apart(digits + 1);
-    let kind = if bullet || number {
-        Line::Starts
+    let marker = if matches!(first, '-' | '+' | '*') {
+        Some((1, true))
+    } else if (1..=9).contains(&digits) && t[digits..].starts_with(['.', ')']) {
+        Some((digits + 1, t[..digits].parse::<u32>() == Ok(1)))
     } else {
-        Line::Goes
+        None
     };
-    (kind, quote)
+    if let Some((width, one)) = marker
+        && apart(width)
+    {
+        let after = &t[width..];
+        let spaces = after.len() - after.trim_start_matches([' ', '\t']).len();
+        let text = !blank(after);
+        let pad = if text && spaces <= 4 { spaces } else { 1 };
+        return at(Line::Item {
+            content: indent + width + pad,
+            one,
+            text,
+        });
+    }
+    at(Line::Text)
 }
 
 /// The byte where the line of byte `at` of `text` starts.
@@ -1216,12 +1450,20 @@ fn value_span(text: &str, after: Value, braces: &Braces<'_>) -> Option<(usize, u
 /// its own follows: a delimiter, a new line not followed by a string, the
 /// end of the text.
 ///
-/// In quotes or not, a backtick ends the value only in the run that closes
-/// the code span of markdown the value is in, read in `braces`
+/// In quotes or not, a backtick ends the value in the run that closes the
+/// code span of markdown the value is in, read in `braces`
 /// ([`Braces::code_closes`], asked only when one is met): the end of the
-/// code, as in `` `password="…"` `` left open. Any other is the value's own
-/// (the review of 8b1eecf: the first one ended it, and of a password of
-/// JSON with one in it only what came before it was masked, the rest shown).
+/// code, as in `` `password="…"` `` left open. Out of quotes and of a span,
+/// also in a run that opens one ([`Braces::code_opens`]): code starts
+/// there, as CommonMark reads it, and a value of prose ends (the review of
+/// a131fd3: read on past it, each value out of a span between runs that
+/// pair read to the end of its word, and a word of many assignments with a
+/// backtick between each cost the square of its length). Any other run is
+/// the value's own (the review of 8b1eecf: the first one ended it, and of a
+/// password of JSON with one in it only what came before it was masked, the
+/// rest shown). Assumed: a password written out of quotes and of code with
+/// two backticks in it (`password=ab`cd`ef`) is read as CommonMark reads
+/// it, its start, then code.
 fn extent(
     text: &str,
     at: usize,
@@ -1276,7 +1518,10 @@ fn extent(
             c.is_whitespace()
                 || matches!(c, '"' | '\'')
                 || (amp && c == '&')
-                || (c == '`' && closes(start, start + from + i))
+                || (c == '`' && {
+                    let at = start + from + i;
+                    closes(start, at) || braces.code_opens(at)
+                })
         })
         .map_or(text.len(), |(i, _)| start + from + i);
     Some((start, end, None))
@@ -3464,13 +3709,14 @@ mod tests {
         assert_eq!(closed_runs("a `b\n> c` d"), Vec::<usize>::new());
         assert_eq!(closed_runs("> a `b\n>\n> c` d"), Vec::<usize>::new());
         assert_eq!(closed_runs("```x``` y"), vec![0]);
-        assert_eq!(block_line("```x``` y"), (Line::Goes, false));
-        assert_eq!(block_line("#5 fixed"), (Line::Goes, false));
-        assert_eq!(block_line("####### x"), (Line::Goes, false));
-        assert_eq!(block_line("2026. The"), (Line::Starts, false));
-        assert_eq!(block_line("*emphasis*"), (Line::Goes, false));
-        assert_eq!(block_line(">> - x"), (Line::Starts, true));
-        assert_eq!(block_line(" > "), (Line::Blank, true));
+        assert_eq!(block_line("```x``` y"), (Line::Text, 0, 0));
+        assert_eq!(block_line("#5 fixed"), (Line::Text, 0, 0));
+        assert_eq!(block_line("####### x"), (Line::Text, 0, 0));
+        let item = |content, one, text| Line::Item { content, one, text };
+        assert_eq!(block_line("2026. The"), (item(6, false, true), 0, 0));
+        assert_eq!(block_line("*emphasis*"), (Line::Text, 0, 0));
+        assert_eq!(block_line(">> - x"), (item(2, true, true), 2, 0));
+        assert_eq!(block_line(" > "), (Line::Blank, 1, 0));
     }
 
     /// #691, the review of 8b1eecf: a value in quotes ended at the first
@@ -3529,6 +3775,211 @@ mod tests {
             mask_cut(&text, 100),
             "see [secret: a word too long to check]"
         );
+    }
+
+    /// #691, the review of a131fd3: a quote nested in another went on with
+    /// the block of the one around it, and a backtick in it closed a code
+    /// span opened in the quote around it: the false span took the `{` of a
+    /// mapping, and a password of letters in quotes after it went as prose.
+    /// A nested quote starts a block; a line with fewer `>` goes on with it
+    /// as a lazy line, but for one that starts a block.
+    #[test]
+    fn a_nested_quote_starts_a_block() {
+        let a = "[secret: a password or token assigned to a name]";
+        for (text, want) in [
+            (
+                "> it`s {user: bob,\n> > it`s ok, password: \"riverstone\", port: 5432}",
+                format!("> it`s {{user: bob,\n> > it`s ok, password: \"{a}\", port: 5432}}"),
+            ),
+            (
+                "> see `notes {user: bob,\n>> and` more, password: \"riverstone\", port: 5432}",
+                format!("> see `notes {{user: bob,\n>> and` more, password: \"{a}\", port: 5432}}"),
+            ),
+        ] {
+            assert_eq!(mask(text), want, "{text:?}");
+            assert!(refuse("the body", text).is_err(), "{text:?}");
+        }
+        assert_eq!(closed_runs("> a `b\n> > c` d"), Vec::<usize>::new());
+        assert_eq!(closed_runs("> a `b\n>> c` d"), Vec::<usize>::new());
+        // Fewer `>`: a lazy line of the nested quote, in its paragraph.
+        assert_eq!(closed_runs("> > a `b\n> c` d"), vec![6]);
+        assert_eq!(closed_runs("> > a `b\nc` d"), vec![6]);
+        assert_eq!(closed_runs("> > a `b\n> c\n> > d` e"), vec![6]);
+        // But not one that starts a block: it is out of the nested quote.
+        assert_eq!(closed_runs("> > a `b\n> - c` d"), Vec::<usize>::new());
+    }
+
+    /// #691, the review of a131fd3: the backticks in a fence of code still
+    /// made code spans: in an example of INI in a fence, with two passwords
+    /// in quotes, each with a backtick, the two read as a span, and the
+    /// second password ended at the one that closed it, the rest of it shown.
+    /// The lines of a fence are code, up to the fence that closes it (of its
+    /// character, as long or longer, with nothing after it), the end of the
+    /// text or the end of its quote.
+    #[test]
+    fn backticks_in_a_fence_of_code_are_code() {
+        let a = "[secret: a password or token assigned to a name]";
+        let ini = "password = \"ab`cdefgh\"\nsecret = \"xy`zwvuts\"";
+        let masked = format!("password = \"{a}\"\nsecret = \"{a}\"");
+        for (before, after) in [
+            ("```ini\n", "\n```\n"),
+            ("~~~\n", "\n~~~"),
+            // Not closed by a fence shorter, nor by one with text after it.
+            ("````\na\n```\n", "\n````"),
+            ("```\n``` x\n", "\n```"),
+            // Not closed at all: to the end of the text.
+            ("Example:\n\n```\n", ""),
+        ] {
+            let text = format!("{before}{ini}{after}");
+            assert_eq!(mask(&text), format!("{before}{masked}{after}"), "{text:?}");
+            assert!(refuse("the body", &text).is_err(), "{text:?}");
+        }
+        let text = format!("> ```\n> {}\n> ```", ini.replace('\n', "\n> "));
+        let want = format!("> ```\n> {}\n> ```", masked.replace('\n', "\n> "));
+        assert_eq!(mask(&text), want);
+        let text = "~~~\npassword=ab`cdefgh\ntoken=xy`zwvuts\n~~~";
+        assert_eq!(mask(text), format!("~~~\npassword={a}\ntoken={a}\n~~~"));
+        // Past the fence, a span is a span again.
+        for text in [
+            "```\nx = 1\n```\nUse `password=\"` then type it",
+            "> ```\n> x\nUse `password=\"` then type it",
+        ] {
+            assert!(scan(text).is_empty(), "{text:?}: {:?}", scan(text));
+            assert!(refuse("the title", text).is_ok(), "{text:?}");
+        }
+        assert_eq!(closed_runs("```\na `b\nc` d\n```"), Vec::<usize>::new());
+        assert_eq!(closed_runs("```\na\n```\nb `c` d"), vec![12]);
+        assert_eq!(closed_runs("> ```\n> a `b\nc `d` e"), vec![15]);
+    }
+
+    /// #691, the review of a131fd3: a list item numbered from 2 started a
+    /// block in a paragraph, which CommonMark does not have (an item
+    /// interrupts one only as a bullet or numbered 1, and with text after
+    /// its marker): a code span that went on in a line starting with `2.`
+    /// was not read, and the backtick that closed it fell in the value of a
+    /// placeholder assigned to a password, which was refused. In a list, a
+    /// line less indented than the text of the item is another item,
+    /// whatever its number.
+    #[test]
+    fn an_item_that_may_not_interrupt_a_paragraph_goes_on_with_it() {
+        for text in [
+            "The demo uses `db:\n2. password=changeme` by default.",
+            "The demo uses `db: x,\n10) password=example` by default.",
+            "Set `user: bob,\n*\npassword=changeme` first.",
+        ] {
+            assert!(scan(text).is_empty(), "{text:?}: {:?}", scan(text));
+            assert!(refuse("the body", text).is_ok(), "{text:?}");
+        }
+        // In a paragraph: a number other than 1, or a marker with no text
+        // after it, goes on with it; a bullet or 1 with text after it starts
+        // a block.
+        assert_eq!(closed_runs("a `b\n2. c` d"), vec![2]);
+        assert_eq!(closed_runs("a `b\n*\nc` d"), vec![2]);
+        assert_eq!(closed_runs("a `b\n1.\nc` d"), vec![2]);
+        assert_eq!(closed_runs("> a `b\n> 3. c` d"), vec![4]);
+        assert_eq!(closed_runs("a `b\n1. c` d"), Vec::<usize>::new());
+        assert_eq!(closed_runs("a `b\n* c` d"), Vec::<usize>::new());
+        // In a list: less indented than the item's text, another item; as
+        // indented, the item's paragraph goes on.
+        assert_eq!(closed_runs("1. a `b\n2. c` d"), Vec::<usize>::new());
+        assert_eq!(closed_runs("- a `b\n7) c` d"), Vec::<usize>::new());
+        assert_eq!(closed_runs("- a\n  - b `c\n  2. d` e"), Vec::<usize>::new());
+        assert_eq!(closed_runs("1. a `b\n   2. c` d"), vec![5]);
+        // A lazy line of the item's paragraph goes on with it.
+        assert_eq!(closed_runs("- a `b\nc` d"), vec![4]);
+    }
+
+    /// #691, the review of a131fd3: out of braces a backtick that opened
+    /// and closed nothing still ended a string: a `{` in a quote of prose
+    /// after one stood open on the next line, and a label of a form after a
+    /// comma there was refused as an entry. Such a backtick is the string's,
+    /// as any character. A quote of prose that does not close (at the end of
+    /// its line or of the text, at a quote that reads as opening one, or
+    /// where a code span opens in it) was stray: the braces in it count, so a
+    /// mapping after a stray quote is still read as one.
+    #[test]
+    fn a_backtick_that_opens_no_span_leaves_a_string_open() {
+        let a = "[secret: a password or token assigned to a name]";
+        for text in [
+            "Type \"it`s {\" to open it,\nthen the user, password: \"Required\"",
+            "Type \"don`t press {\" here, then the user, password: \"Required\"",
+            "Type 'it`s {' to open it,\nthen the user, password: \"Required\"",
+        ] {
+            assert!(scan(text).is_empty(), "{text:?}: {:?}", scan(text));
+            assert!(refuse("the title", text).is_ok(), "{text:?}");
+        }
+        for (text, want) in [
+            (
+                "say \"hi {user: bob, password: \"riverstone\"}",
+                format!("say \"hi {{user: bob, password: \"{a}\"}}"),
+            ),
+            (
+                "say \"hi `{user: bob, password:\"riverstone\"}",
+                format!("say \"hi `{{user: bob, password:\"{a}\"}}"),
+            ),
+            (
+                "say \"hi `{user: bob,\n password: \"riverstone\", port: 5432}",
+                format!("say \"hi `{{user: bob,\n password: \"{a}\", port: 5432}}"),
+            ),
+            (
+                "say \"hi {user: bob, password: 'riverstone'}",
+                format!("say \"hi {{user: bob, password: '{a}'}}"),
+            ),
+            (
+                "say \"hi {user: bob, `x`, password: \"riverstone\"}",
+                format!("say \"hi {{user: bob, `x`, password: \"{a}\"}}"),
+            ),
+        ] {
+            assert_eq!(mask(text), want, "{text:?}");
+            assert!(refuse("the body", text).is_err(), "{text:?}");
+        }
+        // Assumed: a `{` in a quote of prose left open at the end of its line
+        // stands open on the next, and a label of a form there is refused.
+        let text = "He typed \"{\nthen the user, password: \"Required\"";
+        assert!(refuse("the title", text).is_err(), "{text:?}");
+    }
+
+    /// #691, the review of a131fd3: out of a code span, a value out of
+    /// quotes read on past a run that opens one, to the end of its word: in
+    /// a word of many assignments with a backtick between each, each value
+    /// out of a span between runs that pair read the rest of the word, which
+    /// cost the square of its length (the commit before stopped at the next
+    /// backtick). It ends where a span opens, as CommonMark has code start
+    /// there; a run that opens none is still its own.
+    #[test]
+    fn a_value_out_of_code_ends_where_a_span_opens() {
+        let a = "[secret: a password or token assigned to a name]";
+        for (text, want) in [
+            (
+                "password=hunter22`code` here",
+                format!("password={a}`code` here"),
+            ),
+            (
+                "Use token=hunter22``{`` there",
+                format!("Use token={a}``{{`` there"),
+            ),
+            ("password=ab`cdefgh x", format!("password={a} x")),
+        ] {
+            assert_eq!(mask(text), want, "{text:?}");
+        }
+        // Each unit, and how many secrets in it. Measured in a debug build:
+        // of `token=$TOKEN` and a backtick, 2.5 and 10 thousand took 1.5 s
+        // and 16 s before; of `senha:abcdefgh` and one, 2.4 s and 41 s; 80
+        // thousand of each take some 2.2 s now, 20 thousand half a second.
+        for (unit, each) in [
+            ("password=hunter22`", 1),
+            ("?password=hunter22`", 1),
+            ("token=$TOKEN`", 0),
+            ("senha:abcdefgh`", 0),
+        ] {
+            let times = 20_000;
+            let text = unit.repeat(times);
+            let start = std::time::Instant::now();
+            let found = scan(&text);
+            let took = start.elapsed();
+            assert_eq!(found.len(), times * each, "{unit}");
+            assert!(took < std::time::Duration::from_secs(5), "{unit}: {took:?}");
+        }
     }
 
     /// #691, the review of df63ddd: at each value found, the private keys
@@ -3838,12 +4289,40 @@ mod tests {
         for text in [r"\nnnx", "annn", r"\xnn"] {
             assert_eq!(with(text, "nn"), text, "{text}");
         }
-        assert_eq!(occurrences("aaaa", "aa"), [0, 1, 2]);
-        assert_eq!(occurrences("çççx", "çç"), [0, 2]);
-        assert_eq!(occurrences("abc", "x"), Vec::<usize>::new());
-        assert_eq!(occurrences("abababcab", "abab"), [0, 2]);
-        assert_eq!(occurrences("aabaaab", "aab"), [0, 4]);
-        assert_eq!(occurrences("ab", "abc"), Vec::<usize>::new());
+        let all = |t, p| occurrences(t, p).collect::<Vec<_>>();
+        assert_eq!(all("aaaa", "aa"), [0, 1, 2]);
+        assert_eq!(all("çççx", "çç"), [0, 2]);
+        assert_eq!(all("abc", "x"), Vec::<usize>::new());
+        assert_eq!(all("abababcab", "abab"), [0, 2]);
+        assert_eq!(all("aabaaab", "aab"), [0, 4]);
+        assert_eq!(all("ab", "abc"), Vec::<usize>::new());
+    }
+
+    /// #691, the review of a131fd3: every place the value starts was kept
+    /// before the filter of where it stands apart, and a value of one
+    /// character in a long word only of it kept a number for each byte. Each
+    /// is given as found: the text is read only as far as the match asked.
+    #[test]
+    fn the_places_of_a_value_are_given_as_found() {
+        let text = "a".repeat(1_000_000);
+        let mut found = occurrences(&text, "a");
+        assert_eq!(found.next(), Some(0));
+        assert_eq!(found.at, 1);
+        assert_eq!(found.next(), Some(1));
+        assert_eq!(found.at, 2);
+        let mut found = occurrences("xxabxab", "ab");
+        assert_eq!(found.next(), Some(2));
+        assert_eq!(found.at, 4);
+        assert_eq!(found.next(), Some(5));
+        assert_eq!((found.next(), found.at), (None, 7));
+        // In a word only of it, a value of one character never stands apart:
+        // nothing is masked, and nothing of it kept.
+        let word = format!("see {} there", "k".repeat(100_000));
+        assert_eq!(mask_cut_with(&word, 200_000, "k", "the key"), word);
+        assert_eq!(
+            mask_cut_with("see k there", 200, "k", "the key"),
+            "see [secret: the key] there"
+        );
     }
 
     /// #691, the review of 8b1eecf: the value was looked for from each
