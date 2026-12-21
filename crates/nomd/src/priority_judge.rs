@@ -56,9 +56,11 @@
 //! resolution), what the review found missing, and its priority, each
 //! with its secrets masked (`[secret: <kind>]`): an item recorded before
 //! nomd refused them may still hold a key, and the reason, refused with
-//! one, is masked too. Jev's pick needs its probability, from 0 to 1: an
-//! answer without it, or with one out of that range, is Jev's failure
-//! (the priority stays), never a pick with a probability nomd made up.
+//! one, is masked too. Jev's pick is one of the five priorities as they
+//! were offered (`P0` to `P4`, not `P03`), and needs its probability, from
+//! 0 to 1: an answer without it, or with one out of that range, is Jev's
+//! failure (the priority stays), never a pick with a probability nomd made
+//! up.
 //! Why the priority stayed is kept in one line, masked: a failure may
 //! quote what the judge answered, the key it was called with included,
 //! which is masked with the secrets around it (`jev::shown`), a choice that
@@ -229,10 +231,15 @@ const CHOICE_CHARS: usize = 100;
 /// of 0 to 1 (which the record refuses), the answer is no pick: a
 /// probability is never made up, nor one Jev gave cut to fit.
 ///
-/// A choice that is no priority is quoted in the error masked first, the
-/// `key` the judge was called with included ([`jev::shown`]), and only then
-/// in quotes: quoted first, its own quotes come escaped (`\"`), and a
-/// password in them no longer reads as one (#691, the review of 396484c).
+/// The choice is one of the five priorities Jev was offered, spelled as
+/// they were (`P0` to `P4`, spaces around it aside): not `P03` nor `P+3`,
+/// which a number's parse took (#691, the review of 2a26637). So what an
+/// error says after it quotes only the priority as offered, never what Jev
+/// spelled, which may hold the key. A choice that is no priority is quoted
+/// in the error masked first, the `key` the judge was called with included
+/// ([`jev::shown`]), and only then in quotes: quoted first, its own quotes
+/// come escaped (`\"`), and a password in them no longer reads as one (the
+/// review of 396484c).
 fn parse(answer: &Value, key: &str) -> Result<(u8, f64), String> {
     let q = answer
         .get("answers")
@@ -242,22 +249,22 @@ fn parse(answer: &Value, key: &str) -> Result<(u8, f64), String> {
     let choice = q["choice"]
         .as_str()
         .ok_or("Jev's answer has no choice for priority")?;
-    let priority = choice
-        .trim()
-        .strip_prefix('P')
-        .and_then(|n| n.parse::<u8>().ok())
-        .filter(|p| *p <= 4)
+    let (priority, level) = (0u8..)
+        .zip(LEVELS)
+        .find(|(_, (level, _))| *level == choice.trim())
+        .map(|(priority, (level, _))| (priority, level))
         .ok_or_else(|| {
             let shown = jev::shown(choice, key, CHOICE_CHARS);
             format!("Jev chose an unknown priority {shown:?}")
         })?;
     let p = q["probabilities"][choice]
         .as_f64()
+        .or_else(|| q["probabilities"][level].as_f64())
         .or_else(|| q["confidence"].as_f64())
-        .ok_or_else(|| format!("Jev's answer has no probability for {choice:?}"))?;
+        .ok_or_else(|| format!("Jev's answer has no probability for {level:?}"))?;
     if !(0.0..=1.0).contains(&p) {
         return Err(format!(
-            "Jev gave {choice:?} a probability of {p}, out of 0 to 1"
+            "Jev gave {level:?} a probability of {p}, out of 0 to 1"
         ));
     }
     Ok((priority, p))
@@ -347,10 +354,16 @@ mod tests {
         assert_eq!(parse(&answer("P2", json!(0)), KEY).unwrap(), (2, 0.0));
         let confidence = json!({"answers": {"priority": {"choice": "P2", "confidence": 0.5}}});
         assert_eq!(parse(&confidence, KEY).unwrap(), (2, 0.5));
-        for bad in ["P5", "3", "high", ""] {
+        for bad in ["P5", "3", "high", "", "p3", "P 3"] {
             let e = parse(&answer(bad, json!(0.9)), KEY).unwrap_err();
             assert!(e.contains("unknown priority"), "{bad}: {e}");
         }
+        // Spaces around the choice aside, its probability under it or under
+        // the priority as offered.
+        assert_eq!(parse(&answer(" P3\n", json!(0.6)), KEY).unwrap(), (3, 0.6));
+        let spaced = json!({"answers": {"priority": {"choice": " P1 ",
+            "probabilities": {"P1": 0.4}}}});
+        assert_eq!(parse(&spaced, KEY).unwrap(), (1, 0.4));
         assert!(parse(&json!({"answers": {}}), KEY).is_err());
         assert!(parse(&json!({}), KEY).is_err());
         for missing in [
@@ -576,20 +589,38 @@ mod tests {
             "Jev chose an unknown priority \"password=[secret: a password or token assigned to \
              a name]\""
         );
-        // A key too short to mask is never sent: why the priority stayed
-        // says so, and no request was made to echo it.
+        // A short key of an endpoint of one's own is sent (the review of
+        // 2a26637: it was refused), and masked in what echoes it, in why
+        // the priority stayed too.
+        let (url, server) = crate::judge::jev::tests::serve(
+            "500 Internal Server Error",
+            "bad key abc1 (abc1)".into(),
+        );
         let short = Jev {
-            key: "abc1234".into(),
+            key: "abc1".into(),
             model: JEV_MODEL.into(),
-            url: "http://127.0.0.1:9/unused".into(),
+            url,
         };
         let ReturnPriority::Kept(Some(why)) = decide(Ok(&short), item(), "x") else {
             panic!("kept")
         };
-        assert!(
-            why.starts_with("Jev did not pick it (TYPESAFE_API_KEY has fewer than 8 characters"),
-            "{why}"
+        assert!(server.join().unwrap().contains("Bearer abc1\r\n"));
+        assert_eq!(
+            why,
+            "Jev did not pick it (Jev answered 500: bad key [secret: the TypeSafe API key] \
+             ([secret: the TypeSafe API key]))"
         );
+        let (url, server) = crate::judge::jev::tests::serve(
+            "200 OK",
+            r#"{"answers": {"priority": {"choice": "P3", "probabilities": {"P3": 0.7}}}}"#.into(),
+        );
+        let short = Jev {
+            key: "abc1".into(),
+            model: JEV_MODEL.into(),
+            url,
+        };
+        assert_eq!(short.pick(&item(), "x").unwrap(), (3, 0.7));
+        server.join().unwrap();
     }
 
     /// #691, the review of 396484c: a choice that is no priority was put in
@@ -628,5 +659,50 @@ mod tests {
         // A choice of any size is read only at its start, in one line.
         let e = parse(&answer(&"high ".repeat(100_000)), KEY).unwrap_err();
         assert!(e.chars().count() < 150 && e.ends_with("…\""), "{e}");
+    }
+
+    /// #691, the review of 2a26637: a priority with zeros or a `+` before
+    /// its number passed the parse, and the error of a probability missing
+    /// or out of range quoted the choice as Jev spelled it, the key in it
+    /// if it held it. Only the five priorities as offered are a choice, and
+    /// what follows quotes the priority as offered.
+    #[test]
+    fn a_priority_spelled_otherwise_is_no_choice() {
+        // A key of a server of one's own may be digits only.
+        const KEY: &str = "00000000";
+        for choice in ["P03", "P+3", "P000000003", "P0000000000004"] {
+            for p in [json!(null), json!(0.9), json!(7)] {
+                let answer = json!({"answers": {"priority": {"choice": choice,
+                    "probabilities": {choice: p}}}});
+                let e = parse(&answer, KEY).unwrap_err();
+                assert!(
+                    e.starts_with("Jev chose an unknown priority \""),
+                    "{choice}: {e}"
+                );
+                assert!(!e.contains(KEY), "{choice}: {e}");
+                let ReturnPriority::Kept(Some(why)) = decide(Ok(&Fake(Err(e))), item(), "x") else {
+                    panic!("kept")
+                };
+                assert!(!why.contains(KEY), "{choice}: {why}");
+            }
+        }
+        assert_eq!(
+            parse(
+                &json!({"answers": {"priority": {"choice": "P000000003"}}}),
+                KEY
+            )
+            .unwrap_err(),
+            "Jev chose an unknown priority \"P[secret: the TypeSafe API key]3\""
+        );
+        // The errors after the choice quote the priority as offered.
+        let spaced = |p: Value| json!({"answers": {"priority": {"choice": "  P2 ", "probabilities": {"  P2 ": p}}}});
+        assert_eq!(
+            parse(&spaced(json!(null)), KEY).unwrap_err(),
+            "Jev's answer has no probability for \"P2\""
+        );
+        assert_eq!(
+            parse(&spaced(json!(3)), KEY).unwrap_err(),
+            "Jev gave \"P2\" a probability of 3, out of 0 to 1"
+        );
     }
 }

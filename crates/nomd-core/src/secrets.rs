@@ -44,14 +44,18 @@
 //!   (a query string, a form body: `?api_key=…`, `user=bob&password=…`),
 //!   whose value ends at the next `&`. The value is whole (#360): in quotes,
 //!   up to the closing quote, spaces included, also when it starts on the
-//!   next line (`"password":\n  "…"`); out of quotes, up to the next
-//!   space or quote, parentheses and commas included. With `=` any real
-//!   value counts; with `:`, which prose uses too ("token: 3500", "senha:
-//!   pede"), the value needs letters and digits and 8 characters or more,
-//!   but a value in quotes counts as with `=` when its name is in quotes
-//!   too (`{"password":"…"}`, JSON, a dict) or the line is only the name
-//!   and the value (`password: "…"`, YAML): that is a literal, not prose
-//!   (#691), unlike a word in quotes after a label in a sentence.
+//!   next line (`"password":\n  "…"`, not past a blank line); out of quotes,
+//!   up to the next space or quote, parentheses and commas included. With
+//!   `=` any real value counts; with `:`, which prose uses too ("token:
+//!   3500", "senha: pede"), the value needs letters and digits and 8
+//!   characters or more, but a value in quotes counts as with `=` when its
+//!   name is in quotes too (`{"password":"…"}`, JSON, a dict) or it ends the
+//!   entry of a key: the line of a name that starts it (`password: "…"`,
+//!   YAML, a comment after it included; on the next line, indented deeper),
+//!   or an entry in braces (`{user: bob, password: "…"}`). That is a
+//!   literal, not prose (#691), unlike a word in quotes after a label in a
+//!   sentence, or a label of a form after a name written as a sentence
+//!   starts (`Password: "Required"`).
 //!   Out of quotes, code and prose are not a value (#283): a path, or a
 //!   call, an index or a generic type that takes the whole value
 //!   (`req.header(…)`, `os.environ[…]`, `input.password`, `std::env::var`,
@@ -450,7 +454,12 @@ fn assignments(text: &str, toks: &[(usize, &str)], i: usize) -> Vec<(usize, usiz
                 amp: at > 0,
                 spaced: false,
                 quoted_name: false,
-                line_start: at == 0 && starts_line(text, pos),
+                key: if at == 0 {
+                    key_at(text, pos)
+                } else {
+                    Key::Prose
+                },
+                capitalized: at == 0 && capitalized(key),
             };
             found.extend(value_span(text, after));
         }
@@ -484,7 +493,8 @@ fn assignment_spaced(text: &str, toks: &[(usize, &str)], i: usize) -> Option<(us
                 spaced: before.contains([' ', '\t']) && rest.starts_with([' ', '\t']),
                 // The quote that closes the name: `"password":`.
                 quoted_name: before.starts_with(['"', '\'']),
-                line_start: starts_line(text, pos),
+                key: key_at(text, pos),
+                capitalized: capitalized(tok),
             };
             return value_span(text, after);
         }
@@ -508,7 +518,8 @@ fn pairs(t: &str) -> impl Iterator<Item = (usize, &str)> {
 /// `sep`; `amp`, in a pair further on in a word, whose value ends at the
 /// next `&`; `spaced`, with spaces on both sides of the separator (`token =
 /// …`, not `token=…`); `quoted_name`, after a name in quotes (`"token":`);
-/// `line_start`, after a name that starts its line ([`starts_line`]).
+/// `key`, where the name stands on its line ([`key_at`]); `capitalized`,
+/// after a name written as the first word of a sentence ([`capitalized`]).
 #[derive(Clone, Copy)]
 struct Value {
     at: usize,
@@ -516,27 +527,116 @@ struct Value {
     amp: bool,
     spaced: bool,
     quoted_name: bool,
-    line_start: bool,
+    key: Key,
+    capitalized: bool,
 }
 
-/// Whether the name at byte `at` of `text` starts its line, as the key of a
-/// YAML mapping does: before it on its line, only spaces, tabs, a list's
-/// `-` or `*`, or a mapping's `{`.
-fn starts_line(text: &str, at: usize) -> bool {
-    let before = &text[..at];
-    before
-        .rfind(|c: char| !matches!(c, ' ' | '\t' | '-' | '*' | '{'))
-        .is_none_or(|i| before[i..].starts_with(['\n', '\r']))
+/// Where a name out of quotes stands on its line, which tells a literal in
+/// quotes after it from a word in quotes after a label in a sentence (#691).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Key {
+    /// After other words: a label in a sentence.
+    Prose,
+    /// Starting its line, as the key of a YAML mapping: before it, only
+    /// spaces, tabs and a list's `-` or `*`.
+    Block,
+    /// In braces opened on its line and not closed, right after the `{` or
+    /// a `,`: a YAML mapping in flow, an object of JS or Ruby (`{user: bob,
+    /// password: "…"}`).
+    Flow,
+}
+
+/// Where the name at byte `at` of `text` stands on its line ([`Key`]).
+fn key_at(text: &str, at: usize) -> Key {
+    let line = &text[line_start(text, at)..at];
+    let lead = line.trim_end_matches([' ', '\t']);
+    if lead.chars().all(|c| matches!(c, ' ' | '\t' | '-' | '*')) {
+        Key::Block
+    } else if lead.ends_with(['{', ',']) && line.matches('{').count() > line.matches('}').count() {
+        Key::Flow
+    } else {
+        Key::Prose
+    }
+}
+
+/// The byte where the line of byte `at` of `text` starts.
+fn line_start(text: &str, at: usize) -> usize {
+    text[..at].rfind(['\n', '\r']).map_or(0, |i| i + 1)
+}
+
+/// The spaces and tabs that start the line of byte `at` of `text`.
+fn indent(text: &str, at: usize) -> usize {
+    let line = &text[line_start(text, at)..];
+    line.len() - line.trim_start_matches([' ', '\t']).len()
 }
 
 /// Whether the value in quotes that ends at byte `end` of `text` (its
-/// closing quote, or where it stops without one) ends its line, as a YAML
-/// value does: after it, only spaces, tabs, a `,` or a `}`.
-fn ends_line(text: &str, end: usize, quote: char) -> bool {
+/// closing quote, or where it stops without one) ends the entry of a name
+/// at `key`: the line, as a YAML value does (after it, only spaces, tabs,
+/// `,` and `}`, then the end of the line or a comment, `# …` or `// …`
+/// after a space, but not `#12`, the reference prose writes); in braces, a
+/// `,` or a `}` too, before another entry (the review of 2a26637: both
+/// went to Jev as they were).
+fn ends_entry(text: &str, end: usize, quote: char, key: Key) -> bool {
     let rest = &text[end..];
     let rest = rest.strip_prefix(quote).unwrap_or(rest);
-    rest.find(|c: char| !matches!(c, ' ' | '\t' | ',' | '}'))
-        .is_none_or(|i| rest[i..].starts_with(['\n', '\r']))
+    if key == Key::Flow && rest.trim_start_matches([' ', '\t']).starts_with([',', '}']) {
+        return true;
+    }
+    let tail = rest.trim_start_matches([' ', '\t', ',', '}']);
+    let spaced = rest[..rest.len() - tail.len()].ends_with([' ', '\t']);
+    let comment = tail.starts_with("//")
+        || tail
+            .strip_prefix('#')
+            .is_some_and(|c| !c.starts_with(|c: char| c.is_ascii_digit()));
+    tail.is_empty() || tail.starts_with(['\n', '\r']) || (spaced && comment)
+}
+
+/// Whether `name` is written as the first word of a sentence: a capital,
+/// then lower case letters (`Password`, `Senha`; not `password`,
+/// `PASSWORD` or `Db_password`).
+fn capitalized(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(char::is_uppercase)
+        && !chars.as_str().is_empty()
+        && chars.all(char::is_lowercase)
+}
+
+/// Whether `v` reads as a label of a form or a screen: words of letters,
+/// the first one capitalized, maybe ended by `.`, `?`, `!`, `…` or `:`
+/// (`Required`, `Forgot your password?`, `Mostrar senha`).
+fn form_label(v: &str) -> bool {
+    let words = v.trim_end_matches(['.', '?', '!', '…', ':']);
+    words.chars().next().is_some_and(char::is_uppercase)
+        && words
+            .chars()
+            .all(|c| c.is_alphabetic() || matches!(c, ' ' | '\'' | '-'))
+}
+
+/// Whether the value in quotes `v`, from byte `body` to byte `end` of
+/// `text`, after a name out of quotes, is a literal by its line (#691): its
+/// name stands as a key ([`Key::Block`], [`Key::Flow`]) and it ends the
+/// entry ([`ends_entry`]); on the line after its name, it is indented
+/// deeper, as YAML has it (a line after a label, as prose lays it out, is
+/// not; nor one past a blank line, which [`extent`] does not cross). Not a
+/// label of a form after a name as a sentence starts (`Password:
+/// "Required"`, the review of 2a26637: a line of prose was refused for it).
+fn literal_by_line(
+    text: &str,
+    after: Value,
+    body: usize,
+    end: usize,
+    quote: char,
+    v: &str,
+) -> bool {
+    let next_line = text[after.at..body].contains(['\n', '\r']);
+    if after.key == Key::Prose
+        || (next_line && indent(text, body) <= indent(text, after.at))
+        || !ends_entry(text, end, quote, after.key)
+    {
+        return false;
+    }
+    !(after.key == Key::Block && after.capitalized && form_label(v))
 }
 
 /// The byte range of the value that starts at `after`, if it is a real
@@ -570,14 +670,15 @@ fn value_span(text: &str, after: Value) -> Option<(usize, usize)> {
     // In quotes after `:`, a value whose name is in quotes too
     // (`{"password":"riverstone"}`) is a literal, not prose: it counts as
     // after `=` (#691, the review of 7c6645a: it went to Jev as it was). So
-    // is one on a line of its own with its name, as in YAML (`password:
-    // "correct horse"`), spaces and all; not a word in quotes after a
-    // label in a sentence (`the password: "Required" field`), which is
-    // what the line tells, not the value (the review of 396484c). A PEM
-    // header that [`private_keys`] did not read as a key is still talk
-    // about the format (`"private_key": "-----BEGIN …\x"`).
+    // is one that ends the entry of a key, as in YAML (`password:
+    // "correct horse"`, spaces and all) or in braces; not a word in quotes
+    // after a label in a sentence (`the password: "Required" field`), which
+    // is what the line tells, not the value (the review of 396484c;
+    // [`literal_by_line`]). A PEM header that [`private_keys`] did not read
+    // as a key is still talk about the format (`"private_key": "-----BEGIN
+    // …\x"`).
     let literal = quote.is_some_and(|q| {
-        (after.quoted_name || (after.line_start && ends_line(text, end, q)))
+        (after.quoted_name || literal_by_line(text, after, start, end, q, v))
             && !v.starts_with("-----BEGIN ")
     });
     let real = if after.sep == b'=' || literal {
@@ -596,18 +697,25 @@ fn value_span(text: &str, after: Value) -> Option<(usize, usize)> {
 /// it), a backtick (the end of markdown's code) or the end of the line, so
 /// a password with spaces is whole; it may start on the next line, as JSON
 /// laid out with the value apart (`"password":\n  "…"`, the review of
-/// 396484c). Else the value runs to the next space or quote, across the
+/// 396484c), but not past a blank line, in the next paragraph (the review
+/// of 2a26637). Else the value runs to the next space or quote, across the
 /// parentheses, commas and other delimiters that end a word in [`tokens`]
 /// (`abc(def`); in a pair further on in a word (`amp`), to the next `&` too.
 /// A mask an older nomd left at its start does not end it at its spaces.
 /// `None` when no value of its own follows: a delimiter, a new line not
 /// followed by a string, the end of the text.
 fn extent(text: &str, at: usize, amp: bool) -> Option<(usize, usize, Option<char>)> {
-    let rest = &text[at..];
-    let mut start = at + rest.len() - rest.trim_start_matches([' ', '\t']).len();
-    let past = rest.trim_start();
-    if past.starts_with(['"', '\'']) {
-        start = text.len() - past.len();
+    let spaces = |s: &str| s.len() - s.trim_start_matches([' ', '\t']).len();
+    let mut start = at + spaces(&text[at..]);
+    let rest = &text[start..];
+    if let Some(next) = rest
+        .strip_prefix("\r\n")
+        .or_else(|| rest.strip_prefix(['\n', '\r']))
+    {
+        let string = text.len() - next.len() + spaces(next);
+        if text[string..].starts_with(['"', '\'']) {
+            start = string;
+        }
     }
     let rest = &text[start..];
     let first = rest.chars().next()?;
@@ -2215,6 +2323,119 @@ mod tests {
             "{\"password\":\n  null}",
         ] {
             assert!(scan(text).is_empty(), "{text:?}: {:?}", scan(text));
+        }
+    }
+
+    /// #691, the review of 2a26637: a YAML password in quotes of letters
+    /// only with a comment after it, or with another entry in braces before
+    /// or after it, failed the check of the end of the line and went to Jev
+    /// as it was. The entry ends at the comment, and in braces at the `,`
+    /// or the `}`.
+    #[test]
+    fn a_literal_ends_its_entry_at_a_comment_or_in_braces() {
+        let a = "[secret: a password or token assigned to a name]";
+        for (text, want) in [
+            (
+                "db:\n  password: \"riverstone\" # the main one\n  user: bob",
+                format!("db:\n  password: \"{a}\" # the main one\n  user: bob"),
+            ),
+            ("senha: 'mesa azul'\t#", format!("senha: '{a}'\t#")),
+            (
+                "  token: \"riverstone\", // dev only",
+                format!("  token: \"{a}\", // dev only"),
+            ),
+            (
+                "{password: \"riverstone\", user: bob}",
+                format!("{{password: \"{a}\", user: bob}}"),
+            ),
+            (
+                "db: {user: bob, password: \"riverstone\"}",
+                format!("db: {{user: bob, password: \"{a}\"}}"),
+            ),
+            (
+                "- { user: bob,  api_key: 'blue sky' , port: 5432 } # x",
+                format!("- {{ user: bob,  api_key: '{a}' , port: 5432 }} # x"),
+            ),
+            (
+                "login({ password: \"riverstone\" })",
+                format!("login({{ password: \"{a}\" }})"),
+            ),
+            (
+                "{ user: bob,\n  password: \"riverstone\" }",
+                format!("{{ user: bob,\n  password: \"{a}\" }}"),
+            ),
+            (
+                "{ password: \"riverstone\"\n, user: bob }",
+                format!("{{ password: \"{a}\"\n, user: bob }}"),
+            ),
+        ] {
+            assert_eq!(mask(text), want, "{text:?}");
+            assert!(refuse("the body", text).is_err(), "{text:?}");
+        }
+        for text in [
+            // The sentence goes on after the value.
+            "token: \"expired\", then the refresh",
+            "token: \"expired\" #123 after the refresh",
+            "token: \"expired\"#later",
+            // Not in braces: a label in a sentence after a comma.
+            "Fill in the user, password: \"Required\"",
+            // Braces closed before the name.
+            "{user: bob} and the password: \"riverstone\"",
+            // The sentence goes on after the entry in braces.
+            "see {the password: \"riverstone\" field}",
+        ] {
+            assert!(scan(text).is_empty(), "{text:?}: {:?}", scan(text));
+            assert!(refuse("the title", text).is_ok(), "{text:?}");
+        }
+    }
+
+    /// #691, the review of 2a26637: a line of prose that starts with the
+    /// label of a password and has only a label of a form in quotes after
+    /// it read as YAML and was refused; so was one with the label in quotes
+    /// past a blank line, in the next paragraph. A label of a form after a
+    /// name written as a sentence starts is not a literal; the string is
+    /// not read past a blank line, and on the next line it is a YAML value
+    /// only indented deeper than its name.
+    #[test]
+    fn a_label_of_a_form_on_a_line_of_prose_is_not_a_literal() {
+        for text in [
+            "The login form shows:\nPassword: \"Required\"\nUser: \"Required\"",
+            "- Senha: \"Obrigatório\"",
+            "Password: \"Forgot your password?\"",
+            "Senha: 'Mostrar senha'",
+            "Token: \"Expired\" # after a day",
+            // The label past a blank line, in the next paragraph.
+            "senha:\n\n\"mesa azul\"",
+            "Senha:\n\n\"Obrigatório\" aparece em inglês",
+            "The form:\n  password:\r\n\r\n  \"Required\"\n",
+            // On the next line, not indented deeper than the name.
+            "senha:\n\"mesa azul\"",
+            "  password:\n  \"Required\"",
+        ] {
+            assert!(scan(text).is_empty(), "{text:?}: {:?}", scan(text));
+            assert!(refuse("the title", text).is_ok(), "{text:?}");
+        }
+        let a = "[secret: a password or token assigned to a name]";
+        for (text, want) in [
+            // A key as configuration writes it, or a value no label is.
+            ("password: \"Required\"", format!("password: \"{a}\"")),
+            ("PASSWORD: \"Riverstone\"", format!("PASSWORD: \"{a}\"")),
+            ("Password: \"riverstone\"", format!("Password: \"{a}\"")),
+            ("Password: \"Hunter&Pass\"", format!("Password: \"{a}\"")),
+            // In braces, or its name in quotes: code, not prose.
+            ("{Password: \"Required\"}", format!("{{Password: \"{a}\"}}")),
+            (
+                "\"Password\": \"Required\"",
+                format!("\"Password\": \"{a}\""),
+            ),
+            // On the next line, indented deeper, as YAML has it.
+            (
+                "db:\n  senha:\n    \"mesa azul\"",
+                format!("db:\n  senha:\n    \"{a}\""),
+            ),
+        ] {
+            assert_eq!(mask(text), want, "{text:?}");
+            assert!(refuse("the body", text).is_err(), "{text:?}");
         }
     }
 

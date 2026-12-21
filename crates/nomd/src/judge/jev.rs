@@ -157,9 +157,10 @@ const RETRY_WAIT: Duration = Duration::from_secs(1);
 /// wait, more than the wait itself is left. The message hook relies on
 /// it: Claude Code kills the hook at its own limit (#265).
 ///
-/// A key of fewer than 8 characters is refused before any request (#691,
-/// [`KEY_MIN`]); an error keeps what the API answered with the key masked
-/// ([`shown`]).
+/// The key goes as it is, whatever its length: an endpoint of one's own
+/// (`NOMD_JUDGE_URL` and the like) may take one TypeSafe would not (#691,
+/// the review of 2a26637). An error keeps what the API answered with the
+/// key masked wherever it is, also inside a word ([`shown`]).
 pub(crate) fn post(url: &str, key: &str, body: &Value, timeout: Duration) -> Result<Value, String> {
     post_waiting(url, key, body, timeout, RETRY_WAIT)
 }
@@ -172,12 +173,6 @@ fn post_waiting(
     timeout: Duration,
     retry_wait: Duration,
 ) -> Result<Value, String> {
-    if key.trim().chars().count() < KEY_MIN {
-        return Err(format!(
-            "TYPESAFE_API_KEY has fewer than {KEY_MIN} characters: no TypeSafe key is that \
-             short, so it was not sent (check it)"
-        ));
-    }
     let deadline = Instant::now() + timeout;
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
@@ -232,12 +227,6 @@ fn post_waiting(
 /// How many characters of an error's body go into the error.
 const ERROR_CHARS: usize = 200;
 
-/// The shortest key [`post`] sends (#691, the review of 396484c): no
-/// TypeSafe key is that short, and one shorter could not be masked in what
-/// the server echoes without masking every word it is part of, so it is
-/// refused before any request, and nothing can echo it.
-const KEY_MIN: usize = 8;
-
 /// What a masked TypeSafe key becomes: `[secret: the TypeSafe API key]`.
 const KEY_KIND: &str = "the TypeSafe API key";
 
@@ -248,7 +237,10 @@ const KEY_KIND: &str = "the TypeSafe API key";
 /// of 7c6645a). It is masked in the text as it came, with the secrets
 /// around it, so a password that starts with it is masked whole (the
 /// review of 396484c); and only the start of a text of any size is read
-/// (masking all of it held a return past its time).
+/// (masking all of it held a return past its time). A short key is masked
+/// too, inside the words it is part of (the review of 396484c: it was
+/// left as it was): what is around it in them is the server's text, not
+/// the key.
 pub(crate) fn shown(text: &str, key: &str, max: usize) -> String {
     mask_cut_with(text, max, key.trim(), KEY_KIND)
 }
@@ -619,45 +611,50 @@ pub(crate) mod tests {
         }
     }
 
-    /// #691, the review of 396484c: a key too short to be masked in what
-    /// the server echoes without masking every word it is part of was sent,
-    /// and an error that echoed it held it. It is refused before any
-    /// request: nothing was sent, so nothing can echo it.
+    /// #691, the review of 2a26637: a key of fewer than 8 characters was
+    /// refused before any request, by every judge, and an endpoint of one's
+    /// own that took a shorter one stopped judging. Any key is sent; one
+    /// that an error echoes is masked wherever it is, a short one too,
+    /// inside the words it is part of (the review of 396484c: it was left as
+    /// it was).
     #[test]
-    fn a_key_too_short_to_mask_is_not_sent() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/v1/systemone", listener.local_addr().unwrap());
-        listener.set_nonblocking(true).unwrap();
-        for key in ["k", "abc1234", "  short  ", ""] {
-            let e = post(&url, key, &json!({}), Duration::from_secs(5)).unwrap_err();
+    fn a_short_key_is_sent_and_masked_where_it_is_echoed() {
+        for key in ["k9", "abc1234", "x"] {
+            let (url, server) = serve(
+                "500 Internal Server Error",
+                format!("bad key {key}, as in Bearer {key}{key}!"),
+            );
+            let e = post(&url, key, &json!({}), Duration::from_secs(10)).unwrap_err();
+            let req = server.join().unwrap();
+            assert!(req.contains(&format!("Bearer {key}\r\n")), "{key}: {req}");
+            let k = "[secret: the TypeSafe API key]";
             assert_eq!(
                 e,
-                "TYPESAFE_API_KEY has fewer than 8 characters: no TypeSafe key is that short, so \
-                 it was not sent (check it)",
-                "{key:?}"
+                format!("Jev answered 500: bad key {k}, as in Bearer {k}{k}!"),
+                "{key}"
             );
         }
-        assert!(listener.accept().is_err(), "no request was made");
+        // Inside a word of the server's: what is around it stays.
+        assert_eq!(
+            shown("tokenabc1234ok", "abc1234", 200),
+            "token[secret: the TypeSafe API key]ok"
+        );
+        // Through a judge of one's own endpoint, which answers.
+        let (url, server) = serve(
+            "200 OK",
+            r#"{"answers": {"same_as": {"choice": "(none)", "probabilities": {"(none)": 0.9}},
+                "close_0": {"noul": 0.1}, "close_1": {"noul": 0.8}}}"#
+                .into(),
+        );
         let judge = Jev {
-            key: "abc1234".into(),
+            key: "abc".into(),
             model: DEFAULT_MODEL.into(),
             url,
         };
-        assert!(
-            judge
-                .judge(&pool(), "x", "y")
-                .unwrap_err()
-                .starts_with("TYPESAFE_API_KEY has fewer than 8 characters")
-        );
-        assert!(listener.accept().is_err(), "no request was made");
-        // 8 characters are a key: sent, and masked in what echoes it.
-        let (url, server) = serve("500 Internal Server Error", "bad key abcd1234".into());
-        let e = post(&url, "abcd1234", &json!({}), Duration::from_secs(10)).unwrap_err();
-        assert!(server.join().unwrap().contains("Bearer abcd1234"));
-        assert_eq!(
-            e,
-            "Jev answered 500: bad key [secret: the TypeSafe API key]"
-        );
+        let verdict = judge.judge(&pool(), "x", "y").unwrap();
+        assert!(server.join().unwrap().contains("Bearer abc\r\n"));
+        assert_eq!(verdict.same_as, None);
+        assert_eq!(verdict.close, ["hooks"]);
     }
 
     /// #691, the review of 7c6645a: of an error page of any size only the

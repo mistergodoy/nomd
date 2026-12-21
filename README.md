@@ -307,9 +307,7 @@ nomd context --prompt "fix the upload retry" # shows what the judge kept and dro
   over 14 messages; without a judge, all 118 entries it read were
   candidates. `NOMD_RELEVANCE=claude` uses Haiku through the Claude Code CLI
   instead (3 to 6 seconds a message, and looser: 29 unneeded entries), and
-  `NOMD_RELEVANCE=off` turns the judge off. A value of fewer than 8
-  characters is no TypeSafe key: nomd does not send it, and the judges say
-  so.
+  `NOMD_RELEVANCE=off` turns the judge off.
 - **What leaves the machine**: the user's message, the newest handoff, and
   the title and first 400 characters of each candidate entry, to
   `api.typesafe.ai`. Nothing else from the database, and nothing when no
