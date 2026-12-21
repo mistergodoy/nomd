@@ -119,8 +119,8 @@
 //!   Nothing measures them here: the start of a session reads every
 //!   pending handoff whole, and one past the harness's limit is left out
 //!   whole and named (the first
-//!   [`LEFT_OUT_IDS`](crate::context::LEFT_OUT_IDS), then how many more),
-//!   for `todo` to bring ([`context`](crate::context)).
+//!   [`LEFT_OUT_IDS`](crate::context::LEFT_OUT_IDS), then how many more,
+//!   if any), for `todo` to bring ([`context`](crate::context)).
 //!   Until enough are closed or taken over, a `record_session` or
 //!   `set_brief` that leaves the start past the budget is refused, as
 //!   always, and names the pending handoffs to close. A handoff closed on

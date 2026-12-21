@@ -79,10 +79,10 @@
 //! brief) is left out whole, never cut: it is not recorded, so nothing
 //! counts it as given, and the closing lines, which always fit in the room
 //! kept for them (`START_TAIL_CHARS`), name it and where it is (by id, the
-//! first `LEFT_OUT_IDS` of a kind, then how many more: a discard may put
-//! back any number of handoffs, #345): `todo`
-//! brings the brief and the handoffs this conversation was not given, and
-//! the next message brings the `always` rules it was not given.
+//! first `LEFT_OUT_IDS` of a kind, then how many more, if any: a discard
+//! may put back any number of handoffs, #345): `todo` brings the brief
+//! and the handoffs this conversation was not given, and the next message
+//! brings the `always` rules it was not given.
 //!
 //! # Each prompt (`Store::context_prompt`, `PROMPT_BUDGET`)
 //!
@@ -373,8 +373,8 @@ pub const START_CHARS: usize = 9_500;
 /// top of it (#310).
 const START_TAIL_CHARS: usize = 700;
 /// Ids the start names per kind of what it left out, at most; past that
-/// the closing lines say how many more (#345), and [`GUIDE`] says so with
-/// this number. They stay in `START_TAIL_CHARS` however many were left
+/// the closing lines say how many more (#345; with none past it, no
+/// count), and [`GUIDE`] says so with this number. They stay in `START_TAIL_CHARS` however many were left
 /// out: a branch's discard puts back any number of handoffs, even past
 /// `START_BUDGET`. Nothing is lost: `todo` brings every handoff the
 /// conversation was not given, and `list_rules` every rule.
@@ -1857,7 +1857,8 @@ impl LeftOut {
 }
 
 /// `R3, R5, R8` (with `prefix` `R`): the first `LEFT_OUT_IDS`, then how
-/// many more.
+/// many more if there are any (no "and 0 more" when it names them all, the
+/// review of ce390c6 on #345).
 fn id_list(prefix: &str, ids: &[i64]) -> String {
     let mut out = ids
         .iter()
