@@ -866,11 +866,18 @@ impl<'a> Braces<'a> {
 /// - not in a string: in quotes opened after a space or a delimiter (not an
 ///   apostrophe, after a letter), up to the closing quote not escaped with
 ///   `\` or the end of the line. Out of braces it is a quote of prose, which
-///   may be stray: a quote that reads as opening one ([`opens`]) does not
-///   close it, and opens another; and if it does not close, at the end of
-///   its line, at that quote or where a code span opens in it, the braces in
-///   it count, from where they are (more open, never fewer: `say "hi {user:
-///   bob, password: "…"}`). A string's
+///   may be stray, and the braces in it count, from where they are (more
+///   open, never fewer): a quote that reads as opening one ([`opens`]) does
+///   not close it, and opens another; if it closes, or the code span it is
+///   in does, those it left open close with it (`Type "{", then …`), and if
+///   it does not, at the end of its line, at that quote or where a code span
+///   opens in it, they stand open past it (`say "hi {user: bob, password:
+///   "…"}`). The review of 1c4741f: those of a quote of prose that closed
+///   were dropped, and of `The log printed "{password: '…'}", before` the
+///   mapping in it was not read as one, nor the one after a quote that read
+///   as opening one and held it up to an apostrophe that closed it
+///   (`'Config: ', followed by {password: "…"} isn't`): their passwords of
+///   letters went as prose. A string's
 ///   backticks are its own, but for the run that closes the code span it is
 ///   in, which ends it, and out of braces a run that opens one (the review
 ///   of c050453: in a mapping in flow, two backticks in a string ended it,
@@ -919,7 +926,8 @@ fn depths(text: &str) -> Read {
     let mut spans = Vec::new();
     let mut string: Option<char> = None;
     // Of a string opened out of braces, a quote of prose that may be stray:
-    // the braces in it, each with its byte, which count if it does not close.
+    // the braces in it, each with its byte, which count in it, and past it
+    // if it does not close.
     let mut held: Option<Vec<(usize, char)>> = None;
     let mut comment = false;
     let mut escaped = false;
@@ -963,10 +971,12 @@ fn depths(text: &str) -> Read {
                 // string's own, even one that would open a code span.
                 let owned = string.is_some() && (escaped || before > 0);
                 if let Some(code) = count.code.filter(|code| code.run == run) {
+                    // The braces of a quote of prose in the span close with
+                    // it, as all opened in it.
+                    count.release(held.take());
                     spans.push((code.open, code.from, i));
                     count.code = None;
                     string = None;
-                    held = None;
                     comment = false;
                 } else if !owned
                     && !comment
@@ -997,7 +1007,8 @@ fn depths(text: &str) -> Read {
                     (Some(q), _) if c == q => {
                         let next = chars.peek().map(|&(_, n)| n);
                         // Each brace held is read here once: the quote of
-                        // prose lets them go, or drops them.
+                        // prose lets them stand open past it, or closes
+                        // those it left open.
                         let opening = held
                             .as_deref()
                             .is_some_and(|held| opens(prev, sign, next, stands_open(held)));
@@ -1006,7 +1017,9 @@ fn depths(text: &str) -> Read {
                             held = (count.now() == 0).then(Vec::new);
                         } else {
                             string = None;
-                            held = None;
+                            if let Some(held) = held.take() {
+                                count.close(held, i);
+                            }
                         }
                     }
                     (Some(_), '{' | '}') => {
@@ -1055,25 +1068,27 @@ fn depths(text: &str) -> Read {
 /// end of the text) reads as opening a string rather than closing one, in a
 /// quote of prose ([`depths`]), with `sign` the last character before it on
 /// its line that is no space or tab, and `open` whether a `{` of the quote
-/// of prose stands open: in a mapping in it, after a `:`, a `=`, a `,`, a
-/// `(` or a `[` there, which a value follows, before any character but a
-/// line break; else before a character that is no space, after a space, or
-/// after no letter or digit before one. The review of a1dd8d1: only a
-/// letter or a digit after it opened one, and of `say "{user: bob,
-/// password: "!…"}` the quote before a password that starts with a sign
-/// closed the quote of prose, whose `{` was dropped, and the password of
-/// letters went as prose; the review of 27c7322: so did the quote of
-/// `password: " !…"`, before a space. The review of 2fdbee7: the sign
-/// counted out of a mapping too, and of `the 'Config: ' {password: "…"}
-/// but isn't` the quote after `: ` stood open past the mapping, which it
-/// held, and dropped it at the apostrophe of `isn't`, which closed it: the
-/// password of letters went as prose. A quote at the end of its line closes
-/// one, and so do one before a space after no such sign or out of a
-/// mapping, and one after another sign before a sign (`Type "{", then …`,
-/// `Type "{ " and …`, `the 'Config:'. {…}`). Assumed: a quote of prose that
-/// ends in such a sign and a space in a mapping (`He typed "{a: " and
-/// left`) is read as opening a string at its last quote, and its `{` stands
-/// open.
+/// of prose stands open: before a letter or a digit, after no letter or
+/// digit; in a mapping in it, also after a `:`, a `=`, a `,`, a `(` or a
+/// `[` there, which a value follows, before any character but a line break,
+/// and after a space before a sign. The review of a1dd8d1: only a letter or
+/// a digit after it opened one, and of `say "{user: bob, password: "!…"}`
+/// the quote before a password that starts with a sign closed the quote of
+/// prose, whose `{` was dropped, and the password of letters went as prose;
+/// the review of 27c7322: so did the quote of `password: " !…"`, before a
+/// space. The review of 2fdbee7: the sign counted out of a mapping too, and
+/// of `the 'Config: ' {password: "…"} but isn't` the quote after `: ` stood
+/// open past the mapping, which it held, and dropped it at the apostrophe of
+/// `isn't`, which closed it: the password of letters went as prose. The
+/// review of 1c4741f: so did the quote after a space before a sign, out of
+/// a mapping (`'Config: ', followed by {…} isn't`). A quote at the end of
+/// its line closes one, and so do one before a space after no such sign or
+/// out of a mapping, one after another sign before a sign and one out of a
+/// mapping before a sign (`Type "{", then …`, `Type "{ " and …`,
+/// `the 'Config:'. {…}`, `the 'Config: ', then {…}`). Assumed: a quote of
+/// prose that ends in such a sign and a space in a mapping
+/// (`He typed "{a: " and left`) is read as opening a string at its last
+/// quote, and its `{` stands open.
 fn opens(prev: char, sign: char, next: Option<char>, open: bool) -> bool {
     let Some(next) = next.filter(|n| !matches!(n, '\n' | '\r')) else {
         return false;
@@ -1082,7 +1097,10 @@ fn opens(prev: char, sign: char, next: Option<char>, open: bool) -> bool {
     if next.is_whitespace() {
         return value;
     }
-    prev.is_whitespace() || (!prev.is_alphanumeric() && (next.is_alphanumeric() || value))
+    if next.is_alphanumeric() {
+        return !prev.is_alphanumeric();
+    }
+    value || (open && prev.is_whitespace())
 }
 
 /// Whether a `{` stands open after the braces `held`, in order, of a quote
@@ -1137,13 +1155,24 @@ impl Count {
         self.mark(at);
     }
 
-    /// Counts the braces `held` in a quote of prose that did not close,
-    /// each from where it is: no change was marked since it opened, so they
-    /// come in order.
+    /// Counts the braces `held` in a quote of prose, each from where it is:
+    /// no change was marked since it opened, so they come in order.
     fn release(&mut self, held: Option<Vec<(usize, char)>>) {
         for (at, c) in held.into_iter().flatten() {
             self.brace(at, c);
         }
+    }
+
+    /// Counts the braces `held` in a quote of prose that closed at byte
+    /// `at`, and closes there those left open: it opened where none stood
+    /// open, and they stand open only in it ([`depths`]).
+    fn close(&mut self, held: Vec<(usize, char)>, at: usize) {
+        self.release(Some(held));
+        match self.code.as_mut() {
+            Some(code) => code.depth = 0,
+            None => self.outer = 0,
+        }
+        self.mark(at);
     }
 
     /// Marks how many stand open from byte `at` on, if it changed.
@@ -4446,7 +4475,7 @@ mod tests {
             assert!(scan(text).is_empty(), "{text:?}: {:?}", scan(text));
             assert!(refuse("the title", text).is_ok(), "{text:?}");
         }
-        assert!(opens(' ', 'a', Some('!'), false));
+        assert!(opens(' ', 'a', Some('!'), true));
         assert!(opens(':', ':', Some('#'), true));
         assert!(opens('(', '(', Some('a'), false));
         assert!(!opens('{', '{', Some(','), true));
@@ -4738,6 +4767,71 @@ mod tests {
         assert!(!stands_open(&[(0, '{'), (1, '}')]));
         assert!(!stands_open(&[(0, '}'), (1, '}'), (2, '{'), (3, '}')]));
         assert!(stands_open(&[(0, '}'), (1, '{'), (2, '{'), (3, '}')]));
+    }
+
+    /// #691, the review of 1c4741f: in a quote of prose, a quote after a
+    /// space before a sign opened a string out of a mapping too, and of
+    /// `The 'Config: ', followed by {password: "…", port: 5432} isn't
+    /// active` the quote after `: ` stood open past the mapping, held its
+    /// braces and dropped them at the apostrophe of `isn't`, which closed
+    /// it: the password of letters went as prose. The test before had the
+    /// space and the sign after the quote apart, not together. Out of a
+    /// mapping in the quote of prose, such a quote closes it ([`opens`]),
+    /// and the mapping after it stands open past an apostrophe in it.
+    #[test]
+    fn a_quote_after_a_space_before_a_sign_out_of_a_mapping_closes_a_quote_of_prose() {
+        let a = "[secret: a password or token assigned to a name]";
+        for text in [
+            "The 'Config: ', followed by {password: \"riverstone\", port: 5432} isn't active",
+            "The 'Config: '. Then {password: \"riverstone\", port: 5432} isn't active",
+            "The 'Config: '; then {password: \"riverstone\", port: 5432} isn't active",
+            "The ('Config: ') with {password: \"riverstone\", port: 5432} isn't active",
+            "The 'Config: ', followed by {user: bob, it's on, password: \"riverstone\"}",
+            "The \"Config: \", then {password: 'riverstone', port: 5432} on the 5\" screen",
+            "The \"user= \", then {password: 'riverstone', port: 5432} on the 5\" screen",
+            "The \"Config: \", then {user: bob, the 5\" one, password: 'riverstone'}",
+        ] {
+            assert_eq!(mask(text), text.replace("riverstone", a), "{text:?}");
+            assert!(refuse("the body", text).is_err(), "{text:?}");
+        }
+        assert!(!opens(' ', ':', Some(','), false));
+        assert!(!opens(' ', 'a', Some('!'), false));
+        assert!(opens(' ', ':', Some(','), true));
+        assert!(opens(' ', 'a', Some('b'), false));
+    }
+
+    /// #691, the review of 1c4741f: the braces of a quote of prose that
+    /// closed were dropped, and of `The log printed "{password: '…'}",
+    /// before restarting` the mapping in it was not read as one: the
+    /// password of letters went as prose, whatever came after the quote.
+    /// They count in it, from where they are, and those it left open close
+    /// with it ([`depths`]): a label of a form after it is no entry.
+    #[test]
+    fn the_braces_of_a_quote_of_prose_count_in_it() {
+        let a = "[secret: a password or token assigned to a name]";
+        for text in [
+            "The log printed \"{password: 'riverstone'}\", before restarting",
+            "The log printed \"{password: 'riverstone'}\" before restarting",
+            "The log printed '{password: \"riverstone\"}'. Then it stopped",
+            "He wrote \"{user: bob, password: 'river stone', port: 5432}\" twice",
+            // In a code span, closed in it or with it.
+            "see `\"{password: 'riverstone'}\"` here",
+            "see `\"{password: 'riverstone'}` here",
+        ] {
+            let want = text.replace("riverstone", a).replace("river stone", a);
+            assert_eq!(mask(text), want, "{text:?}");
+            assert!(refuse("the body", text).is_err(), "{text:?}");
+        }
+        for text in [
+            "Type \"{\" or \"}\", then the user, password: \"Required\"",
+            "Type '{', then the user, password: \"Required\"",
+            "see `\"{` then, password: \"Required\"",
+        ] {
+            assert!(scan(text).is_empty(), "{text:?}: {:?}", scan(text));
+            assert!(refuse("the title", text).is_ok(), "{text:?}");
+        }
+        assert_eq!(depths("a \"{b}\" c").depths, vec![(3, 1), (5, 0)]);
+        assert_eq!(depths("a \"{b\" c").depths, vec![(3, 1), (5, 0)]);
     }
 
     /// #691, the review of df63ddd: at each value found, the private keys
