@@ -996,7 +996,11 @@ fn depths(text: &str) -> Read {
                     (Some(_), '\\') => escaped = true,
                     (Some(q), _) if c == q => {
                         let next = chars.peek().map(|&(_, n)| n);
-                        let opening = held.is_some() && opens(prev, sign, next);
+                        // Each brace held is read here once: the quote of
+                        // prose lets them go, or drops them.
+                        let opening = held
+                            .as_deref()
+                            .is_some_and(|held| opens(prev, sign, next, stands_open(held)));
                         if opening {
                             count.release(held.take());
                             held = (count.now() == 0).then(Vec::new);
@@ -1050,28 +1054,48 @@ fn depths(text: &str) -> Read {
 /// Whether a quote between the characters `prev` and `next` (none at the
 /// end of the text) reads as opening a string rather than closing one, in a
 /// quote of prose ([`depths`]), with `sign` the last character before it on
-/// its line that is no space or tab: after a `:`, a `=`, a `,`, a `(` or a
-/// `[` there, which a value follows, before any character but a line break;
-/// else before a character that is no space, after a space, or after no
-/// letter or digit before one. The review of a1dd8d1: only a letter or a
-/// digit after it opened one, and of `say "{user: bob, password: "!…"}` the
-/// quote before a password that starts with a sign closed the quote of
-/// prose, whose `{` was dropped, and the password of letters went as prose;
-/// the review of 27c7322: so did the quote of `password: " !…"`, before a
-/// space. A quote at the end of its line closes one, and so do one before a
-/// space after no such sign and one after another sign before a sign (`Type
-/// "{", then …`, `Type "{ " and …`). Assumed: a quote of prose that ends in
-/// such a sign and a space (`He typed "{a: " and left`) is read as opening
-/// a string at its last quote, and its `{` stands open.
-fn opens(prev: char, sign: char, next: Option<char>) -> bool {
+/// its line that is no space or tab, and `open` whether a `{` of the quote
+/// of prose stands open: in a mapping in it, after a `:`, a `=`, a `,`, a
+/// `(` or a `[` there, which a value follows, before any character but a
+/// line break; else before a character that is no space, after a space, or
+/// after no letter or digit before one. The review of a1dd8d1: only a
+/// letter or a digit after it opened one, and of `say "{user: bob,
+/// password: "!…"}` the quote before a password that starts with a sign
+/// closed the quote of prose, whose `{` was dropped, and the password of
+/// letters went as prose; the review of 27c7322: so did the quote of
+/// `password: " !…"`, before a space. The review of 2fdbee7: the sign
+/// counted out of a mapping too, and of `the 'Config: ' {password: "…"}
+/// but isn't` the quote after `: ` stood open past the mapping, which it
+/// held, and dropped it at the apostrophe of `isn't`, which closed it: the
+/// password of letters went as prose. A quote at the end of its line closes
+/// one, and so do one before a space after no such sign or out of a
+/// mapping, and one after another sign before a sign (`Type "{", then …`,
+/// `Type "{ " and …`, `the 'Config:'. {…}`). Assumed: a quote of prose that
+/// ends in such a sign and a space in a mapping (`He typed "{a: " and
+/// left`) is read as opening a string at its last quote, and its `{` stands
+/// open.
+fn opens(prev: char, sign: char, next: Option<char>, open: bool) -> bool {
     let Some(next) = next.filter(|n| !matches!(n, '\n' | '\r')) else {
         return false;
     };
-    let value = matches!(sign, ':' | '=' | ',' | '(' | '[');
+    let value = open && matches!(sign, ':' | '=' | ',' | '(' | '[');
     if next.is_whitespace() {
         return value;
     }
     prev.is_whitespace() || (!prev.is_alphanumeric() && (next.is_alphanumeric() || value))
+}
+
+/// Whether a `{` stands open after the braces `held`, in order, of a quote
+/// of prose ([`depths`]), counted from none open.
+fn stands_open(held: &[(usize, char)]) -> bool {
+    let depth = held.iter().fold(0usize, |depth, &(_, c)| {
+        if c == '{' {
+            depth + 1
+        } else {
+            depth.saturating_sub(1)
+        }
+    });
+    depth > 0
 }
 
 /// A code span open, as [`depths`] reads it: where its run of backticks
@@ -1241,6 +1265,12 @@ fn lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
 struct Blocks {
     /// The containers open, the outermost first.
     open: Vec<Container>,
+    /// From which of them on all are list items that hold something: a line
+    /// blank with no column left past the containers before goes on with
+    /// them all at once, as with each, and changes none ([`Blocks::line`]).
+    /// Any index from which that holds will do: the lower, the fewer are
+    /// visited one by one.
+    filled_from: usize,
     /// The block of lines open in the last of them.
     leaf: Leaf,
     /// The number of the last block of text started.
@@ -1307,10 +1337,26 @@ impl Blocks {
                 .rposition(|&b| !matches!(b, b' ' | b'\t') && b != c);
             (c, last)
         });
+        let count = self.open.len();
         let mut matched = 0;
+        // Of the containers, the first where the line is blank with no
+        // column left: from it on, one goes on with the line only as an item
+        // that holds something, and takes nothing of it. Before it, each that
+        // goes on takes a column of the line at least.
+        let mut bare = None;
         for container in &mut self.open {
             let (first, indent) = at.nonspace();
             let blank = first == at.line.len();
+            if blank && indent == 0 {
+                if matched >= self.filled_from {
+                    // Not visited one by one (the review of 2fdbee7: many
+                    // items one in the other and as many blank lines after
+                    // them cost the square of their number).
+                    matched = count;
+                    break;
+                }
+                bare.get_or_insert(matched);
+            }
             match container {
                 Container::Quote if indent <= 3 && at.line.get(first) == Some(&b'>') => {
                     at.quote(indent);
@@ -1324,7 +1370,12 @@ impl Blocks {
             }
             matched += 1;
         }
-        let all = matched == self.open.len();
+        // Those that went on past `bare` hold something; those that did not
+        // close with the line, a blank one, which no paragraph takes as lazy.
+        if let Some(bare) = bare {
+            self.filled_from = self.filled_from.min(bare);
+        }
+        let all = matched == count;
         let (first, indent) = at.nonspace();
         let blank = first == at.line.len();
         if all {
@@ -1425,6 +1476,11 @@ impl Blocks {
         }
         let goes_on = paragraph && opened.is_empty() && start.is_none();
         self.open.truncate(matched);
+        self.filled_from = self.filled_from.min(matched);
+        let held = |c: &Container| matches!(c, Container::Item { filled: true, .. });
+        if let Some(last) = opened.iter().rposition(|c| !held(c)) {
+            self.filled_from = matched + last + 1;
+        }
         self.open.extend(opened);
         let empty = at.nonspace().0 == at.line.len();
         let (leaf, text) = match start {
@@ -4390,13 +4446,13 @@ mod tests {
             assert!(scan(text).is_empty(), "{text:?}: {:?}", scan(text));
             assert!(refuse("the title", text).is_ok(), "{text:?}");
         }
-        assert!(opens(' ', 'a', Some('!')));
-        assert!(opens(':', ':', Some('#')));
-        assert!(opens('(', '(', Some('a')));
-        assert!(!opens('{', '{', Some(',')));
-        assert!(!opens(' ', 'a', Some(' ')));
-        assert!(!opens('a', 'a', Some('b')));
-        assert!(!opens(' ', 'a', None));
+        assert!(opens(' ', 'a', Some('!'), false));
+        assert!(opens(':', ':', Some('#'), true));
+        assert!(opens('(', '(', Some('a'), false));
+        assert!(!opens('{', '{', Some(','), true));
+        assert!(!opens(' ', 'a', Some(' '), true));
+        assert!(!opens('a', 'a', Some('b'), true));
+        assert!(!opens(' ', 'a', None, true));
     }
 
     /// #691, the review of a1dd8d1: in a fence, where backticks open no
@@ -4576,6 +4632,40 @@ mod tests {
         assert_eq!(closed_runs("- - -\na `b` c"), vec![8]);
     }
 
+    /// #691, the review of 2fdbee7: a blank line went on with each item
+    /// that holds something one by one, and many items one in the other,
+    /// then as many blank lines, cost the square of their number (8
+    /// thousand of each took 3.3 s in a debug build, and take some 40 ms
+    /// now). Past where the line is blank with no column left, the items
+    /// that hold something go on with it at once ([`Blocks`]).
+    #[test]
+    fn many_blank_lines_after_many_containers_take_linear_time() {
+        let times = 20_000;
+        for text in [
+            format!("{}a `b`\n{}c `d`", "1. ".repeat(times), "\n".repeat(times)),
+            format!(
+                "> {}a `b`\n{}> c `d`",
+                "- ".repeat(times),
+                ">\n".repeat(times)
+            ),
+            format!("{}\n{}a `b`", "1. ".repeat(times), " \n".repeat(times)),
+            format!("{}~~~\n{}a `b`", "- ".repeat(times), "\n".repeat(times)),
+        ] {
+            let start = std::time::Instant::now();
+            let runs = closed_runs(&text);
+            let took = start.elapsed();
+            assert!(!runs.is_empty(), "{runs:?}");
+            assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+        }
+        // Read as before: the blank lines go on in the items that hold
+        // something, and close one that holds nothing, and those after it.
+        assert_eq!(closed_runs("- a `b\n\n  c` d"), Vec::<usize>::new());
+        assert_eq!(closed_runs("> - a `b\n>\n> - c` d"), Vec::<usize>::new());
+        assert_eq!(closed_runs("- - a\n\n    b `c` d"), vec![13]);
+        assert_eq!(closed_runs("- \n\n  a `b`"), vec![8]);
+        assert_eq!(closed_runs("- - \n\n  a `b`"), vec![10]);
+    }
+
     /// #691, the review of 27c7322: in a quote of prose, a quote before a
     /// space closed it, even after a sign a value follows: of `say "{user:
     /// bob, password: " !…"}`, a password in quotes with a space first, the
@@ -4601,11 +4691,53 @@ mod tests {
         // Not after another sign: the quote of prose closes.
         let text = "Type \"{ \" and then the user, password: \"Required\"";
         assert!(refuse("the title", text).is_ok(), "{text:?}");
-        assert!(opens(' ', ':', Some(' ')));
-        assert!(opens(',', ',', Some('\t')));
-        assert!(!opens(' ', '{', Some(' ')));
-        assert!(!opens(' ', ':', Some('\n')));
-        assert!(!opens(' ', ':', None));
+        assert!(opens(' ', ':', Some(' '), true));
+        assert!(opens(',', ',', Some('\t'), true));
+        assert!(!opens(' ', '{', Some(' '), true));
+        assert!(!opens(' ', ':', Some('\n'), true));
+        assert!(!opens(' ', ':', None, true));
+    }
+
+    /// #691, the review of 2fdbee7: the sign before a quote counted out of
+    /// a mapping too, and of `the 'Config: ' {password: "…", port: 5432}
+    /// but isn't active` the quote after `: ` stood open past the mapping,
+    /// held its braces and dropped them at the apostrophe of `isn't`, which
+    /// closed it: the password of letters went as prose. So it did after `:`
+    /// with no space, before a sign (`'Config:'.`) and after `=` or `(`. Out
+    /// of a mapping in the quote of prose, that quote closes it ([`opens`]).
+    #[test]
+    fn a_quote_after_a_sign_out_of_a_mapping_closes_a_quote_of_prose() {
+        let a = "[secret: a password or token assigned to a name]";
+        for (quoted, prose) in [
+            ("'Config: '", "but isn't active"),
+            ("'Config:'", "but isn't active"),
+            ("'Config:',", "but isn't active"),
+            ("'Config:'.", "but isn't active"),
+            ("'user=' or", "it isn't active"),
+            ("'(' and", "it isn't active"),
+        ] {
+            let text = format!("The {quoted} {{password: \"riverstone\", port: 5432}} {prose}");
+            let want = format!("The {quoted} {{password: \"{a}\", port: 5432}} {prose}");
+            assert_eq!(mask(&text), want, "{text:?}");
+            assert!(refuse("the body", &text).is_err(), "{text:?}");
+        }
+        // In double quotes, closed by the inches of `5"`.
+        let text = "The \"Config: \" {password: 'riverstone', port: 5432} on the 5\" screen";
+        let want = format!("The \"Config: \" {{password: '{a}', port: 5432}} on the 5\" screen");
+        assert_eq!(mask(text), want, "{text:?}");
+        // In a mapping in it, the quote after the sign opens a string, as
+        // before, also once the braces before it closed and opened again.
+        let text = "say \"{a: {b: 1}, password: \" riverstone\"}";
+        assert_eq!(
+            mask(text),
+            format!("say \"{{a: {{b: 1}}, password: \" {a}\"}}")
+        );
+        assert!(!opens(' ', ':', Some(' '), false));
+        assert!(!opens(':', ':', Some(' '), false));
+        assert!(!opens(':', ':', Some('.'), false));
+        assert!(!stands_open(&[(0, '{'), (1, '}')]));
+        assert!(!stands_open(&[(0, '}'), (1, '}'), (2, '{'), (3, '}')]));
+        assert!(stands_open(&[(0, '}'), (1, '{'), (2, '{'), (3, '}')]));
     }
 
     /// #691, the review of df63ddd: at each value found, the private keys
