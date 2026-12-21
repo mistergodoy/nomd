@@ -342,11 +342,11 @@ impl Via {
         }
     }
 
-    /// The call that shows item `id` whole, its links included, even if the
-    /// conversation already got it: without `full`, such an item comes as
-    /// only what changed since (#493), with no word of what it was linked
-    /// to before.
-    pub fn show_full(self, id: i64) -> String {
+    /// The call that shows item `id` (an id, or a placeholder such as
+    /// `<that task>`) whole, its links included, even if the conversation
+    /// already got it: without `full`, such an item comes as only what
+    /// changed since (#493), with no word of what it was linked to before.
+    pub fn show_full(self, id: impl std::fmt::Display) -> String {
         match self {
             Via::Mcp => format!("show {{\"id\": {id}, \"full\": true}}"),
             Via::Cli => format!("nomd show {id} --full"),
@@ -1403,6 +1403,14 @@ const EDIT_UNCHECKED: &str = "An edit is not checked against the project objecti
 /// ([`Via::show_full`]): a show of an item the conversation already got
 /// brings only what changed since, not the tasks it was linked to before,
 /// the question there may already be among them.
+///
+/// Review of 1d18ed2: the decision's links show each task by its title and
+/// status only, and two tasks with one title (the question Jev or an agent
+/// puts is titled for the decision, not for the change) may ask opposite
+/// things: a question about another change would be taken for the one
+/// about this change, and the divergence written with none of its own. So
+/// whether a linked task asks about this same change is read in its
+/// question, each one opened whole before deciding, not in its title.
 fn owner_first(id: i64, who: &str, via: Via) -> String {
     let (edit, wait) = match via {
         Via::Mcp => (
@@ -1421,12 +1429,16 @@ fn owner_first(id: i64, who: &str, via: Via) -> String {
          objective nor put to them, so do not change it with one. Look at the decision as it is \
          now, whole, with its links ({}). If it diverges, or would with your change, put it to \
          them before you change it, unless a task linked to it already waits on them about this \
-         same change: one waiting on them about another change, or one only related to the \
-         decision, does not ask about yours. Put it as a task ({}) that says what diverges and \
-         the change you meant, linked to the decision ({}) and moved to awaiting_owner ({wait}), \
-         with the alternatives: keep the decision as it is, change it so, or change the \
-         objective. Change the decision as they answer.",
+         same change. What such a task asks is in its question, not in the title and status the \
+         decision's links show: two tasks with one title may ask opposite things. Open each task \
+         linked to it that waits on them whole ({}) and read its question (asks the owner) and \
+         alternatives before you decide: one whose question is about another change, or one not \
+         waiting on them, does not ask about yours. Put it as a task ({}) that says what \
+         diverges and the change you meant, linked to the decision ({}) and moved to \
+         awaiting_owner ({wait}), with the alternatives: keep the decision as it is, change it \
+         so, or change the objective. Change the decision as they answer.",
         via.show_full(id),
+        via.show_full("<that task>"),
         via.create(Kind::Task),
         via.link(id, "related", "<that task>"),
     )
@@ -3205,54 +3217,49 @@ mod tests {
         // of 1c9799a: the decision shown whole (a show of an item already
         // got brings only what changed since, not its links), and a task
         // waiting on the owner spares the question only when it is about
-        // that same change, not whenever one is linked.
-        let asks_owner_first = |err: &str, n: i64, who: &str, via: Via| {
-            let calls = match via {
-                Via::Mcp => [
-                    "an edit of the decision (an update without kind) is neither checked against \
-                     the objective nor put to them, so do not change it with one"
-                        .to_owned(),
-                    format!(
-                        "Look at the decision as it is now, whole, with its links (show {{\"id\": \
-                         {n}, \"full\": true}})."
-                    ),
-                    "a task (create_item with kind task)".to_owned(),
-                    format!("(link {{\"src\": {n}, \"kind\": \"related\", \"dst\": <that task>}})"),
-                    "(set_status awaiting_owner, the question in reason and the alternatives in \
-                     choices)"
-                        .to_owned(),
-                ],
-                Via::Cli => [
-                    "an edit of the decision (nomd update without --kind) is neither checked \
-                     against the objective nor put to them, so do not change it with one"
-                        .to_owned(),
-                    format!(
-                        "Look at the decision as it is now, whole, with its links (nomd show {n} \
-                         --full)."
-                    ),
-                    "a task (nomd add --kind task)".to_owned(),
-                    format!("(nomd link {n} related <that task>)"),
-                    "(nomd status <that task> awaiting_owner --reason <the question> --choice \
-                     <each alternative>)"
-                        .to_owned(),
-                ],
+        // that same change, not whenever one is linked. Review of 1d18ed2:
+        // whether it is about that same change is read in its question, each
+        // task opened whole (the decision's links show only its title and
+        // status, and two with one title may ask opposite things); and the
+        // refusal is compared whole, so that another wording offering the
+        // edit, or the guidance lost, does not pass.
+        let owner_first_text = |n: i64, who: &str, via: Via| {
+            let (edit, show, task_show, create, link, wait) = match via {
+                Via::Mcp => (
+                    "an update without kind".to_owned(),
+                    format!("show {{\"id\": {n}, \"full\": true}}"),
+                    "show {\"id\": <that task>, \"full\": true}",
+                    "create_item with kind task",
+                    format!("link {{\"src\": {n}, \"kind\": \"related\", \"dst\": <that task>}}"),
+                    "set_status awaiting_owner, the question in reason and the alternatives in \
+                     choices",
+                ),
+                Via::Cli => (
+                    "nomd update without --kind".to_owned(),
+                    format!("nomd show {n} --full"),
+                    "nomd show <that task> --full",
+                    "nomd add --kind task",
+                    format!("nomd link {n} related <that task>"),
+                    "nomd status <that task> awaiting_owner --reason <the question> --choice \
+                     <each alternative>",
+                ),
             };
-            err.contains(&format!(
+            format!(
                 "{who} read what the update makes of it as diverging from the objective: that is \
-                 the owner's to settle"
-            )) && calls.iter().all(|c| err.contains(c.as_str()))
-                && err.contains(
-                    "If it diverges, or would with your change, put it to them before you change \
-                     it, unless a task linked to it already waits on them about this same change: \
-                     one waiting on them about another change, or one only related to the \
-                     decision, does not ask about yours.",
-                )
-                && !err.contains("no task waiting on the owner is linked to it")
-                && err.ends_with(
-                    "keep the decision as it is, change it so, or change the objective. Change \
-                     the decision as they answer.",
-                )
-                && !err.contains("update it without")
+                 the owner's to settle, and an edit of the decision ({edit}) is neither checked \
+                 against the objective nor put to them, so do not change it with one. Look at the \
+                 decision as it is now, whole, with its links ({show}). If it diverges, or would \
+                 with your change, put it to them before you change it, unless a task linked to \
+                 it already waits on them about this same change. What such a task asks is in its \
+                 question, not in the title and status the decision's links show: two tasks with \
+                 one title may ask opposite things. Open each task linked to it that waits on \
+                 them whole ({task_show}) and read its question (asks the owner) and alternatives \
+                 before you decide: one whose question is about another change, or one not \
+                 waiting on them, does not ask about yours. Put it as a task ({create}) that says \
+                 what diverges and the change you meant, linked to the decision ({link}) and \
+                 moved to awaiting_owner ({wait}), with the alternatives: keep the decision as it \
+                 is, change it so, or change the objective. Change the decision as they answer."
+            )
         };
         // Review of abed461, finding 1: another write makes the note a
         // decision while Jev reads it as becoming one, and the update gives
@@ -3311,21 +3318,20 @@ mod tests {
                 .err()
                 .unwrap()
                 .to_string();
-            assert!(
-                err.starts_with(&format!(
-                    "not changed: another write made item {n} a decision while this update was \
-                     checking it against the project objective as one (#668)"
-                )),
-                "{err}"
+            let head = format!(
+                "not changed: another write made item {n} a decision while this update was \
+                 checking it against the project objective as one (#668), and what the update \
+                 gives would be written over that decision with no word of the check."
             );
             // With no reading of its own, the agent is told an edit is not
             // checked, and where a change it reads as diverging goes.
             let look = "Look at the decision as it is now before you change it.";
-            match who {
-                Some(who) => assert!(asks_owner_first(&err, n, who, via), "{err}"),
-                None if own.is_some() => assert!(err.ends_with(look), "{err}"),
-                None => assert!(err.ends_with(&format!("{look} {EDIT_UNCHECKED}")), "{err}"),
-            }
+            let then = match who {
+                Some(who) => owner_first_text(n, who, via),
+                None if own.is_some() => look.to_owned(),
+                None => format!("{look} {EDIT_UNCHECKED}"),
+            };
+            assert_eq!(err, format!("{head} {then}"));
         }
         let kept = s.get_item(n).unwrap();
         assert_eq!((kept.kind, kept.body), (Kind::Decision, None));
@@ -3396,7 +3402,16 @@ mod tests {
                         && !err.contains("here it would count for nothing"),
                     "{err}"
                 ),
-                None => assert!(asks_owner_first(&err, n, "You", via), "{err}"),
+                None => assert_eq!(
+                    err,
+                    format!(
+                        "not changed: item {n} is a decision already, and the update says it \
+                         makes it one (#668): another write may have made it one since you read \
+                         it, and what the update gives would be written over that decision with \
+                         no check against the project objective. {}",
+                        owner_first_text(n, "You", via)
+                    )
+                ),
             }
         }
         let kept = s.get_item(n).unwrap();

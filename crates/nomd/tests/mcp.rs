@@ -2432,36 +2432,38 @@ fn an_item_whose_text_changes_while_it_is_checked_is_not_made_a_decision() {
     assert_eq!(s.get_item(1).unwrap().kind, nomd_core::Kind::Decision);
 }
 
-/// Whether an update_item refusal of item `id` sends what `who` read as
-/// diverging from the objective to the owner first, with the MCP calls,
-/// and does not offer the edit (#668): review of 4455366, the edit wrote
+/// What an update_item refusal of item `id` says after its first sentence
+/// when `who` read what the update makes of it as diverging from the
+/// objective (#668): the change goes to the owner first, with the MCP
+/// calls, and the edit is not offered. Review of 4455366, the edit wrote
 /// it with no question; review of 1c9799a, the decision shown whole (a
 /// show of an item already got brings only what changed since, not its
 /// links), and a task waiting on the owner spares the question only when
-/// it asks about that same change.
-fn asks_owner_first(text: &str, id: i64, who: &str) -> bool {
-    text.contains(&format!(
+/// it asks about that same change; review of 1d18ed2, what a linked task
+/// asks is read in its question, each one opened whole (the decision's
+/// links show only title and status, and two with one title may ask
+/// opposite things). The tests compare the refusal whole with it: one
+/// that kept these words and added another offering the edit would pass a
+/// check of fragments.
+fn owner_first_text(id: i64, who: &str) -> String {
+    format!(
         "{who} read what the update makes of it as diverging from the objective: that is the \
          owner's to settle, and an edit of the decision (an update without kind) is neither \
          checked against the objective nor put to them, so do not change it with one. Look at \
-         the decision as it is now, whole, with its links (show {{\"id\": {id}, \"full\": true}})."
-    )) && text.contains(
-        "If it diverges, or would with your change, put it to them before you change it, unless \
-         a task linked to it already waits on them about this same change: one waiting on them \
-         about another change, or one only related to the decision, does not ask about yours.",
-    ) && text.contains("a task (create_item with kind task)")
-        && text.contains(&format!(
-            r#"(link {{"src": {id}, "kind": "related", "dst": <that task>}})"#
-        ))
-        && text.contains(
-            "(set_status awaiting_owner, the question in reason and the alternatives in choices)",
-        )
-        && text.ends_with(
-            "with the alternatives: keep the decision as it is, change it so, or change the \
-             objective. Change the decision as they answer.",
-        )
-        && !text.contains("update it without")
-        && !text.contains("no task waiting on the owner is linked to it")
+         the decision as it is now, whole, with its links (show {{\"id\": {id}, \"full\": \
+         true}}). If it diverges, or would with your change, put it to them before you change \
+         it, unless a task linked to it already waits on them about this same change. What such \
+         a task asks is in its question, not in the title and status the decision's links show: \
+         two tasks with one title may ask opposite things. Open each task linked to it that \
+         waits on them whole (show {{\"id\": <that task>, \"full\": true}}) and read its \
+         question (asks the owner) and alternatives before you decide: one whose question is \
+         about another change, or one not waiting on them, does not ask about yours. Put it as a \
+         task (create_item with kind task) that says what diverges and the change you meant, \
+         linked to the decision (link {{\"src\": {id}, \"kind\": \"related\", \"dst\": <that \
+         task>}}) and moved to awaiting_owner (set_status awaiting_owner, the question in reason \
+         and the alternatives in choices), with the alternatives: keep the decision as it is, \
+         change it so, or change the objective. Change the decision as they answer."
+    )
 }
 
 /// Review of abed461 (#668), finding 1: another process makes a note a
@@ -2475,6 +2477,9 @@ fn asks_owner_first(text: &str, id: i64, who: &str) -> bool {
 /// begins, so it would pass with the guidance to the owner lost or the
 /// edit offered again. It sends what Jev read as diverging to the owner
 /// first, and does not offer the edit.
+///
+/// Review of 1d18ed2, finding 2: the check of fragments would pass a
+/// refusal that added another wording offering the edit: compared whole.
 #[test]
 fn an_item_another_write_makes_a_decision_while_it_is_checked_is_not_overwritten() {
     let dir = tempfile::tempdir().unwrap();
@@ -2528,12 +2533,14 @@ fn an_item_another_write_makes_a_decision_while_it_is_checked_is_not_overwritten
     let result = &resp["result"];
     assert_eq!(result["isError"], json!(true), "{resp}");
     let text = result["content"][0]["text"].as_str().unwrap();
-    assert!(
-        text.starts_with(
+    assert_eq!(
+        text,
+        format!(
             "not changed: another write made item 1 a decision while this update was checking \
-             it against the project objective as one (#668)"
-        ) && asks_owner_first(text, 1, "Jev (0.90)"),
-        "{text}"
+             it against the project objective as one (#668), and what the update gives would \
+             be written over that decision with no word of the check. {}",
+            owner_first_text(1, "Jev (0.90)")
+        )
     );
     c.close();
     let s = Store::open(&db, Actor::default()).unwrap();
@@ -2722,6 +2729,15 @@ fn a_discarded_note_is_not_made_a_decision_with_no_objective_either() {
 /// status of the task linked. Now a task about another change does not
 /// spare the question, and the show is whole: the agent sees the task is
 /// about another change and puts its own to the owner, two tasks waiting.
+///
+/// Review of 1d18ed2, findings 1 and 2: the decision's links show a task
+/// by its title and status, and the task the other process linked has the
+/// very title the agent's would have, with the opposite question: by the
+/// show of the decision alone it would be taken for the question about
+/// this change. The refusal says to open each such task whole and read
+/// its question; the task's show brings it, the decision's does not, and
+/// the agent puts its own change to the owner. The refusal is compared
+/// whole.
 #[test]
 fn a_note_another_write_made_a_decision_before_the_update_is_not_overwritten() {
     let dir = tempfile::tempdir().unwrap();
@@ -2754,8 +2770,10 @@ fn a_note_another_write_made_a_decision_before_the_update_is_not_overwritten() {
     );
     // Another process makes it a decision before the agent's update, and
     // puts another change of it to the owner: a task linked to it, waiting
-    // on them.
-    let other = "Decision 1, uploads kept two weeks instead of one";
+    // on them, with the title the agent's will have and the opposite
+    // question (kept forever, not deleted).
+    let same_title = "Decision 1 diverges from the objective";
+    let other = "Uploads kept forever: does decision 1 change so?";
     {
         let mut s = Store::open(&db, Actor::default()).unwrap();
         assert!(
@@ -2769,16 +2787,16 @@ fn a_note_another_write_made_a_decision_before_the_update_is_not_overwritten() {
             .unwrap()
         );
         let task = s
-            .create_item(nomd_core::NewItem::new(nomd_core::Kind::Task, other))
+            .create_item(nomd_core::NewItem::new(nomd_core::Kind::Task, same_title))
             .unwrap();
         assert_eq!(task, 2);
         s.link(1, nomd_core::LinkKind::Related, task).unwrap();
         s.ask_owner(
             task,
-            "Uploads kept two weeks: does decision 1 change so?",
+            other,
             &[
                 nomd_core::Choice::new("keep", None),
-                nomd_core::Choice::new("two weeks", None),
+                nomd_core::Choice::new("kept forever", None),
             ],
         )
         .unwrap();
@@ -2794,12 +2812,15 @@ fn a_note_another_write_made_a_decision_before_the_update_is_not_overwritten() {
             "item_version": item
         }),
     );
-    assert!(
-        refused.starts_with(
+    assert_eq!(
+        refused,
+        format!(
             "not changed: item 1 is a decision already, and the update says it makes it one \
-             (#668): another write may have made it one since you read it"
-        ) && asks_owner_first(&refused, 1, "You"),
-        "{refused}"
+             (#668): another write may have made it one since you read it, and what the update \
+             gives would be written over that decision with no check against the project \
+             objective. {}",
+            owner_first_text(1, "You")
+        )
     );
     {
         let s = Store::open(&db, Actor::default()).unwrap();
@@ -2809,37 +2830,51 @@ fn a_note_another_write_made_a_decision_before_the_update_is_not_overwritten() {
     }
     // A show without full, of an item this conversation already got,
     // brings what changed since: not what the task linked is about nor
-    // that it waits on the owner (finding 2).
+    // that it waits on the owner (finding 2 of 1c9799a).
     let changed = c.ok("show", json!({"id": 1}));
     assert!(
-        !changed.contains(other) && !changed.contains("awaiting_owner"),
+        !changed.contains(same_title) && !changed.contains("awaiting_owner"),
         "{changed}"
     );
-    // What it says: the decision looked at whole, the task linked to it
-    // about another change (it does not ask about this one), and the change
-    // put to the owner before it is written.
+    // The decision looked at whole: the task linked to it waiting on the
+    // owner, by its title and status, the title the agent's would have,
+    // and not its question (finding 1 of 1d18ed2).
     let whole = c.ok("show", json!({"id": 1, "full": true}));
     assert!(
         whole.contains("kind: decision")
-            && whole.contains(&format!("this related #2 task: {other} (awaiting_owner)")),
+            && whole.contains(&format!(
+                "this related #2 task: {same_title} (awaiting_owner)"
+            ))
+            && !whole.contains(other),
         "{whole}"
+    );
+    // The task opened whole, as the refusal says: its question is about
+    // another change (kept forever), not this one (deleted after a week),
+    // so it does not spare the question.
+    let task = c.ok("show", json!({"id": 2, "full": true}));
+    assert!(
+        task.contains(&format!("asks the owner: {other}"))
+            && task.contains("kept forever")
+            && !task.contains("deleted"),
+        "{task}"
     );
     let out = c.ok(
         "create_item",
         json!({
             "kind": "task",
-            "title": "Decision 1, uploads deleted after a week, diverges from the objective",
+            "title": same_title,
             "body": format!("The change meant: {diverging}")
         }),
     );
     assert!(out.starts_with("created #3"), "{out}");
     c.ok("link", json!({"src": 1, "kind": "related", "dst": 3}));
+    let mine = "Uploads deleted after a week: does decision 1 change so?";
     c.ok(
         "set_status",
         json!({
             "id": 3,
             "status": "awaiting_owner",
-            "reason": "Uploads deleted after a week: does decision 1 change so?",
+            "reason": mine,
             "choices": [
                 "keep: the decision as it is",
                 "change it so: deleted after a week",
@@ -2858,6 +2893,30 @@ fn a_note_another_write_made_a_decision_before_the_update_is_not_overwritten() {
         }
         assert_eq!(s.get_item(1).unwrap().body, None);
     }
+    // Two tasks with one title wait on the owner, linked to the decision:
+    // its show tells them apart only by number; each one's question, in
+    // its own show, says which change it asks about.
+    let whole = c.ok("show", json!({"id": 1, "full": true}));
+    for task in [2, 3] {
+        assert!(
+            whole.contains(&format!(
+                "this related #{task} task: {same_title} (awaiting_owner)"
+            )) && !whole.contains(other)
+                && !whole.contains(mine),
+            "{whole}"
+        );
+    }
+    let mut asks = |id: i64| {
+        let shown = c.ok("show", json!({"id": id, "full": true}));
+        shown
+            .lines()
+            .find_map(|l| l.strip_prefix("asks the owner: "))
+            .map(str::to_owned)
+    };
+    assert_eq!(
+        (asks(2), asks(3)),
+        (Some(other.to_owned()), Some(mine.to_owned()))
+    );
     // Read as agreeing, the refusal says to edit it, and the edit goes
     // through, as any other (an edit is not checked, #673).
     let cold = "Then moved to cold storage.";

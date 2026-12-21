@@ -1481,39 +1481,49 @@ fn an_item_made_a_decision_is_checked_against_the_objective() {
         ],
     );
     assert!(!out.status.success());
+    // Review of 1d18ed2: compared whole (a check of fragments would pass a
+    // refusal that added another wording offering the edit), and it says
+    // to read each linked task's question, which its title and status in
+    // the decision's links do not tell.
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        err.contains("not changed: item 1 is a decision already")
-            && err.contains(
-                "You read what the update makes of it as diverging from the objective: that is \
-                 the owner's to settle, and an edit of the decision (nomd update without --kind) \
-                 is neither checked against the objective nor put to them"
-            )
-            && err.contains(
-                "Look at the decision as it is now, whole, with its links (nomd show 1 --full)."
-            )
-            && err.contains(
-                "If it diverges, or would with your change, put it to them before you change it, \
-                 unless a task linked to it already waits on them about this same change: one \
-                 waiting on them about another change, or one only related to the decision, does \
-                 not ask about yours."
-            )
-            && err.contains("(nomd add --kind task)")
-            && err.contains("(nomd link 1 related <that task>)")
-            && err.contains(
-                "(nomd status <that task> awaiting_owner --reason <the question> --choice <each \
-                 alternative>)"
-            )
-            && !err.contains("no task waiting on the owner is linked to it")
-            && !err.contains("update it without"),
-        "{err}"
+    assert_eq!(
+        err.trim_end(),
+        "nomd: not changed: item 1 is a decision already, and the update says it makes it one \
+         (#668): another write may have made it one since you read it, and what the update gives \
+         would be written over that decision with no check against the project objective. You \
+         read what the update makes of it as diverging from the objective: that is the owner's \
+         to settle, and an edit of the decision (nomd update without --kind) is neither checked \
+         against the objective nor put to them, so do not change it with one. Look at the \
+         decision as it is now, whole, with its links (nomd show 1 --full). If it diverges, or \
+         would with your change, put it to them before you change it, unless a task linked to it \
+         already waits on them about this same change. What such a task asks is in its question, \
+         not in the title and status the decision's links show: two tasks with one title may ask \
+         opposite things. Open each task linked to it that waits on them whole (nomd show <that \
+         task> --full) and read its question (asks the owner) and alternatives before you \
+         decide: one whose question is about another change, or one not waiting on them, does \
+         not ask about yours. Put it as a task (nomd add --kind task) that says what diverges \
+         and the change you meant, linked to the decision (nomd link 1 related <that task>) and \
+         moved to awaiting_owner (nomd status <that task> awaiting_owner --reason <the question> \
+         --choice <each alternative>), with the alternatives: keep the decision as it is, change \
+         it so, or change the objective. Change the decision as they answer."
     );
     let whole = ok(d, &db, &["show", "1", "--full"]);
     assert!(
         !whole.contains("Then dropped.")
             && whole.contains("#2 task")
-            && whole.contains("(awaiting_owner)"),
+            && whole.contains("(awaiting_owner)")
+            && !whole.contains("asks the owner"),
         "{whole}"
+    );
+    // Task #2 opened whole, as the refusal says: its question is about
+    // making decision 1 one, read as diverging, not about this change.
+    let task = ok(d, &db, &["show", "2", "--full"]);
+    assert!(
+        task.contains(
+            "asks the owner: Decision #1 diverges from the project objective (the agent's \
+             reading): does it hold, or does the objective change?"
+        ) && !task.contains("Then dropped."),
+        "{task}"
     );
     // Without --kind, an edit, as the refusal with no reading says (not
     // checked, #673).
