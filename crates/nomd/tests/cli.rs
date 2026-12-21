@@ -2731,4 +2731,19 @@ fn jev_picks_the_priority_of_work_returned_from_the_cli() {
         "the judge was asked"
     );
     assert!(ok(d, &db, &["show", "2"]).contains("status: review   priority: P1"));
+
+    // A bare choice, with no probability (the review of 919dece): Jev's
+    // failure, the priority kept, never P4 with a made-up 0.00.
+    let url = serve_once(r#"{"answers": {"priority": {"type": "choice", "choice": "P4"}}}"#.into());
+    let r = said(with_jev(
+        &url,
+        &["status", "2", "open", "--reason", "no recovery"],
+    ));
+    assert_eq!(
+        r.trim_end(),
+        "#2 returned from review -> open: in the to-do list\npriority P1 kept for what is left: \
+         Jev did not pick it (Jev's answer has no probability for \"P4\"); if what is left calls \
+         for another, nomd update 2 --priority N"
+    );
+    assert!(ok(d, &db, &["show", "2"]).contains("status: open   priority: P1"));
 }

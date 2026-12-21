@@ -3949,6 +3949,205 @@ fn jev_picks_the_priority_of_work_returned_over_mcp() {
     a.close();
 }
 
+/// #691 over MCP, the review of 919dece. An item recorded before nomd
+/// refused secrets goes to Jev with its key masked. An error from Jev that
+/// echoes a key keeps the priority, and why, masked in the answer and the
+/// history. A bare choice, with no probability, is Jev's failure: the
+/// priority stays, never a pick with a probability made up. A return whose
+/// item was returned by someone else and submitted again while Jev read it
+/// (the same text, resolution and priority) is refused, nothing changed.
+#[test]
+fn a_return_over_mcp_sends_no_secret_and_is_of_the_submission_jev_read() {
+    const KEY: &str = "ghp_0123456789abcdefghijABCDEFGHIJ012345";
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let mut s = Store::open(&db, Actor::default()).unwrap();
+    for title in [
+        "Rotate the deploy key",
+        "Write the parser",
+        "Write the lexer",
+        "Write the docs",
+    ] {
+        s.create_item(nomd_core::NewItem {
+            priority: 1,
+            ..nomd_core::NewItem::new(nomd_core::Kind::Task, title)
+        })
+        .unwrap();
+    }
+    // Recorded before nomd refused secrets.
+    s.connection()
+        .execute(
+            "UPDATE items SET body = ?1 WHERE id = 1",
+            [format!("The old one was {KEY}")],
+        )
+        .unwrap();
+    s.set_review_kinds(&[nomd_core::Kind::Task]).unwrap();
+    let main = s.start_session(Some("cc-main")).unwrap();
+    s.start_session(Some("cc-r")).unwrap();
+    drop(s);
+    let mut a = Client::spawn_as(&db, Some("cc-main"));
+    a.initialize();
+    for id in 1..=4 {
+        a.ok("start", json!({"id": id}));
+        a.ok(
+            "set_status",
+            json!({"id": id, "status": "review", "summary": "Written (abc1234)", "no_notes": "x"}),
+        );
+    }
+    a.close();
+    let jev = |url: &str| {
+        let mut c = Client::spawn_with(
+            &db,
+            Some("cc-r"),
+            &[
+                ("NOMD_KIND_JUDGE", "jev"),
+                ("NOMD_KIND_JUDGE_URL", url),
+                ("TYPESAFE_API_KEY", "test-key"),
+            ],
+        );
+        c.initialize();
+        c
+    };
+
+    // The key in the body goes masked.
+    let (url, got) = serve_recorded(
+        r#"{"answers": {"priority": {"type": "choice", "choice": "P3",
+            "probabilities": {"P3": 0.7}}}}"#,
+    );
+    let mut b = jev(&url);
+    b.ok("start", json!({"id": 1, "review": true}));
+    let r = b.ok(
+        "set_status",
+        json!({"id": 1, "status": "open", "reason": "no test for the rotation"}),
+    );
+    assert!(
+        r.ends_with("\npriority P1 -> P3, that of what is left: Jev's pick (0.70)"),
+        "{r}"
+    );
+    let asked = got.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(!asked[0].contains("ghp_"), "{}", asked[0]);
+    let req: Value = serde_json::from_str(&asked[0]).unwrap();
+    assert_eq!(
+        req["state"]["body"],
+        "The old one was [secret: a GitHub token]"
+    );
+    b.close();
+
+    // An error that echoes a key: kept, and why, masked.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1/systemone", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let stream = listener.accept().unwrap().0;
+        read_request(&stream);
+        let body = format!("{{\"detail\": \"bad input:\n{KEY}\"}}");
+        let _ = write!(
+            &stream,
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+    });
+    let mut b = jev(&url);
+    b.ok("start", json!({"id": 2, "review": true}));
+    let r = b.ok(
+        "set_status",
+        json!({"id": 2, "status": "open", "reason": "no error messages"}),
+    );
+    let why = "Jev did not pick it (Jev answered 500: {\"detail\": \"bad input: [secret: a GitHub \
+               token]\"})";
+    assert!(
+        r.ends_with(&format!(
+            "\npriority P1 kept for what is left: {why}; if what is left calls for another, \
+             update_item with priority"
+        )),
+        "{r}"
+    );
+    let history = b.ok("show", json!({"id": 2, "history": true, "full": true}));
+    assert!(!history.contains("ghp_"), "{history}");
+    assert!(
+        history.contains(&format!(
+            "status: review -> open  (priority of what is left: P1 kept: {why})"
+        )),
+        "{history}"
+    );
+    b.close();
+
+    // A bare choice: kept, no probability made up.
+    let (url, _) =
+        serve_recorded(r#"{"answers": {"priority": {"type": "choice", "choice": "P4"}}}"#);
+    let mut b = jev(&url);
+    b.ok("start", json!({"id": 3, "review": true}));
+    let r = b.ok(
+        "set_status",
+        json!({"id": 3, "status": "open", "reason": "no recovery"}),
+    );
+    assert!(
+        r.ends_with(
+            "\npriority P1 kept for what is left: Jev did not pick it (Jev's answer has no \
+             probability for \"P4\"); if what is left calls for another, update_item with priority"
+        ),
+        "{r}"
+    );
+    assert!(
+        b.ok("show", json!({"id": 3, "full": true}))
+            .contains("status: open   priority: P1")
+    );
+    b.close();
+
+    // Returned by someone else and submitted again while Jev read it.
+    let (url, arrivals, release) = serve_held(
+        r#"{"answers": {"priority": {"type": "choice", "choice": "P4",
+            "probabilities": {"P4": 0.9}}}}"#,
+    );
+    let mut b = jev(&url);
+    b.ok("start", json!({"id": 4, "review": true}));
+    b.send(json!({
+        "jsonrpc": "2.0", "id": 900, "method": "tools/call",
+        "params": {"name": "set_status", "arguments": {
+            "id": 4, "status": "open", "reason": "no index"
+        }}
+    }));
+    arrivals
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the judge was not asked");
+    let mut other = Store::open(&db, Actor::default()).unwrap();
+    let read = other.get_item(4).unwrap();
+    other
+        .set_status(4, nomd_core::Status::Open, Some("no tests"))
+        .unwrap();
+    other.set_session(Some(main));
+    other
+        .start_item(Some(4), &nomd_core::session_holder(main))
+        .unwrap();
+    other
+        .submit_review(
+            4,
+            Some("Written (abc1234)"),
+            Some(&nomd_core::Kept::Nothing("x".into())),
+        )
+        .unwrap();
+    let again = other.get_item(4).unwrap();
+    assert_eq!(
+        (&again.body, &again.resolution, again.priority, again.status),
+        (&read.body, &read.resolution, read.priority, read.status)
+    );
+    drop(other);
+    release.send(()).unwrap();
+    let resp = b.response(900);
+    assert_eq!(resp["result"]["isError"], json!(true), "{resp}");
+    let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("#4 left review and was submitted again after this return was checked")
+            && text.contains("nothing changed"),
+        "{resp}"
+    );
+    let shown = b.ok("show", json!({"id": 4, "full": true}));
+    assert!(shown.contains("status: review   priority: P1"), "{shown}");
+    assert!(!shown.contains("no index"), "{shown}");
+    b.close();
+}
+
 /// #625 over MCP, from review: work returned that waits on other items
 /// (open blockers, open work under it, both on one item, several of each)
 /// says so, and that it stays out of the to-do list while any task, bug or

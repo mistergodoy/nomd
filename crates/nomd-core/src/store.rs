@@ -1587,6 +1587,33 @@ impl Store {
     /// neither done nor discarded; done, discarded, or made a decision or
     /// note, it no longer holds it, both relations intact.
     pub fn set_status(&mut self, id: i64, status: Status, reason: Option<&str>) -> Result<()> {
+        self.set_status_with(id, status, reason, false)
+    }
+
+    /// [`Store::set_status`] for a change [`Store::return_check`] found is
+    /// no return from review (#691): refused, nothing changed, when the
+    /// write finds the item in review, submitted after the check. Taken as
+    /// a return, it would go back without the judge's pick for the
+    /// priority of what is left and without a word on why; checked again,
+    /// it goes to the judge.
+    pub fn set_status_not_returning(
+        &mut self,
+        id: i64,
+        status: Status,
+        reason: Option<&str>,
+    ) -> Result<()> {
+        self.set_status_with(id, status, reason, true)
+    }
+
+    /// [`Store::set_status`], or [`Store::set_status_not_returning`] with
+    /// `not_returning`.
+    fn set_status_with(
+        &mut self,
+        id: i64,
+        status: Status,
+        reason: Option<&str>,
+        not_returning: bool,
+    ) -> Result<()> {
         let cur = get_item(&self.conn, id)?;
         if status == Status::Done && cur.kind.is_work() {
             return Err(Error::invalid(
@@ -1610,6 +1637,7 @@ impl Store {
             status,
             StatusChange {
                 reason,
+                not_returning,
                 ..StatusChange::default()
             },
         )
@@ -1637,12 +1665,53 @@ impl Store {
     /// them, not read again after it: another write may have changed the
     /// priority since. Refused for an item not in review: the priority
     /// otherwise changes with [`Store::update_item`].
+    ///
+    /// For a return decided outside the write lock (the judge's read),
+    /// [`Store::return_checked`], which also refuses it for a submission
+    /// other than the one checked.
     pub fn return_review(
         &mut self,
         id: i64,
         status: Status,
         reason: Option<&str>,
         priority: ReturnPriority,
+    ) -> Result<ReturnedPriority> {
+        self.return_of(id, status, reason, priority, None)
+    }
+
+    /// [`Store::return_review`] of the return `check` read
+    /// ([`Store::return_check`]) before the judge picked the priority of
+    /// what is left (#691), outside the write lock: refused, nothing
+    /// changed, when the item is not in the submission it read any more.
+    /// While the judge read it, another reviewer may have returned it and
+    /// its author submitted it again, with the same text and priority:
+    /// what this review found missing is of the submission before, and
+    /// would return the new one with it.
+    pub fn return_checked(
+        &mut self,
+        check: &ReturnCheck,
+        status: Status,
+        reason: Option<&str>,
+        priority: ReturnPriority,
+    ) -> Result<ReturnedPriority> {
+        self.return_of(
+            check.item.id,
+            status,
+            reason,
+            priority,
+            Some(check.submission),
+        )
+    }
+
+    /// [`Store::return_review`], of `submission` when it is given
+    /// ([`Store::return_checked`]).
+    fn return_of(
+        &mut self,
+        id: i64,
+        status: Status,
+        reason: Option<&str>,
+        priority: ReturnPriority,
+        submission: Option<i64>,
     ) -> Result<ReturnedPriority> {
         if !matches!(status, Status::InProgress | Status::Open) {
             return Err(Error::invalid(format!(
@@ -1660,27 +1729,35 @@ impl Store {
             StatusChange {
                 reason,
                 priority: Some(priority),
+                submission,
                 ..StatusChange::default()
             },
         )?;
         Ok(returned)
     }
 
-    /// The item `id` when changing it to `status` with `reason` returns
-    /// work from review (#691): what the judge reads for the priority of
-    /// what is left, before [`Store::return_review`] writes, outside the
+    /// The return changing item `id` to `status` with `reason` makes of
+    /// work in review (#691): the item as it is, what the judge reads for
+    /// the priority of what is left, and the submission it returns, for
+    /// [`Store::return_checked`] to write after the judge, outside the
     /// write lock. `None` when it is not a return (the item is not in
     /// review, or `status` is neither in_progress nor open): the change is
-    /// any other. Refused, as the return would be, without what the review
-    /// found missing, with a reason of more than one line or with a secret
-    /// in it, and for an item another session holds: nothing goes to the
-    /// judge for a return that would not be written.
+    /// any other, made with [`Store::set_status_not_returning`]. Refused,
+    /// as the return would be, without what the review found missing, with
+    /// a reason of more than one line or with a secret in it, and for an
+    /// item another session holds: nothing goes to the judge for a return
+    /// that would not be written.
     pub fn return_check(
         &self,
         id: i64,
         status: Status,
         reason: Option<&str>,
-    ) -> Result<Option<Item>> {
+    ) -> Result<Option<ReturnCheck>> {
+        // The submission before the item, outside a transaction: a
+        // submission made between the two reads leaves the older one,
+        // which the write refuses, never the newer one with the item
+        // before it.
+        let submission = submission(&self.conn, id)?;
         let cur = get_item(&self.conn, id)?;
         if cur.status != Status::Review || !matches!(status, Status::InProgress | Status::Open) {
             return Ok(None);
@@ -1692,7 +1769,10 @@ impl Store {
             None => return Err(return_without_reason(id)),
         }
         held_elsewhere(&self.actor, &cur)?;
-        Ok(Some(cur))
+        Ok(Some(ReturnCheck {
+            submission,
+            item: cur,
+        }))
     }
 
     /// The priority of item `id` around its last return from review
@@ -4468,6 +4548,30 @@ impl Writer<'_> {
             }
             _ => {}
         }
+        // In review again, but not in the submission the return was
+        // checked on (#691): returned by someone else and submitted again
+        // while the judge read it.
+        if let Some(checked) = ch.submission
+            && returning
+            && submission(w.conn, id)? != checked
+        {
+            return Err(Error::invalid(format!(
+                "#{id} left review and was submitted again after this return was checked (while \
+                 the judge read it for the priority of what is left): what this review found \
+                 missing is of the submission before; nothing changed. Review the new one, and \
+                 return it if something is still missing"
+            )));
+        }
+        // Checked as no return, it is one now (#691): submitted after the
+        // check, it would go back without the judge.
+        if ch.not_returning && returning {
+            return Err(Error::invalid(format!(
+                "#{id} was submitted for review after this change was checked: it would return \
+                 it from review without the judge's pick for the priority of what is left; \
+                 nothing changed. Try again: returning it from review takes what the review \
+                 found missing in reason"
+            )));
+        }
         let wait = match (status.has_reason(), reason) {
             (true, Some(r)) => Some(r),
             (true, None) if status == Status::Blocked => {
@@ -4618,7 +4722,12 @@ impl Writer<'_> {
                 cur.priority,
                 PriorityBy::Kept(Some(CHANGED_WHILE_READ.to_owned())),
             ),
-            Some(ReturnPriority::Kept(why)) => (cur.priority, PriorityBy::Kept(why)),
+            // Why, as the history keeps it: one line, its secrets masked
+            // (it may quote a judge's error, and the judge's answer).
+            Some(ReturnPriority::Kept(why)) => (
+                cur.priority,
+                PriorityBy::Kept(why.as_deref().and_then(kept_why)),
+            ),
             None => (cur.priority, PriorityBy::Kept(None)),
         };
         check_priority(priority)?;
@@ -4777,6 +4886,12 @@ pub(crate) struct StatusChange<'a> {
     /// only returning work; without it, a return keeps the item's, no one
     /// having decided ([`ReturnPriority::Kept`] with no reason).
     pub(crate) priority: Option<ReturnPriority>,
+    /// The submission a return was checked on ([`Store::return_checked`],
+    /// #691): refused for an item submitted again since.
+    pub(crate) submission: Option<i64>,
+    /// Checked as no return from review ([`Store::set_status_not_returning`],
+    /// #691): refused for an item that is in review now.
+    pub(crate) not_returning: bool,
     pub(crate) claim: ClaimTo,
     /// The owner's answer: the claim of another session does not stop it.
     pub(crate) over_claim: bool,
@@ -4821,8 +4936,20 @@ pub enum ReturnPriority {
     /// Jev's pick, of the item as it read it (boxed: it holds the item).
     Judged(Box<JudgedPriority>),
     /// None: the item keeps the one it has, and why no one decided when
-    /// that is known (no judge, Jev's failure).
+    /// that is known (no judge, Jev's failure). Recorded in one line, its
+    /// secrets masked: it may quote what the judge answered.
     Kept(Option<String>),
+}
+
+/// A return from review checked before the judge reads it
+/// ([`Store::return_check`], #691).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReturnCheck {
+    /// The item as the check read it, in review: what the judge reads.
+    pub item: Item,
+    /// The submission it returns: the event of the item's last change of
+    /// status, the one that put it in review ([`submission`]).
+    submission: i64,
 }
 
 /// Jev's pick of the priority of what is left (#691), and what it read.
@@ -4870,9 +4997,8 @@ fn returned_from_row(r: &Row<'_>) -> rusqlite::Result<Option<ReturnedPriority>> 
     };
     let by = match r.get::<_, Option<String>>(2)?.as_deref() {
         Some("given") => Some(PriorityBy::Given),
-        Some("jev") => Some(PriorityBy::Jev(
-            r.get::<_, Option<f64>>(3)?.unwrap_or_default(),
-        )),
+        // Jev's pick always has its probability (the CHECK of schema 36).
+        Some("jev") => Some(PriorityBy::Jev(r.get::<_, f64>(3)?)),
         Some("kept") => Some(PriorityBy::Kept(r.get(4)?)),
         _ => None,
     };
@@ -4883,6 +5009,29 @@ fn returned_from_row(r: &Row<'_>) -> rusqlite::Result<Option<ReturnedPriority>> 
 /// before the write ([`JudgedPriority::read_as`]).
 pub const CHANGED_WHILE_READ: &str =
     "Jev's pick was of the item as it was before another write changed it";
+
+/// The submission item `id` is in (#691, [`ReturnCheck`]): the event of
+/// its last change of status, the one that put it in review while it is
+/// there; 0 with none. Any status change makes another: returned and
+/// submitted again, the same text and priority are another submission.
+fn submission(conn: &Connection, id: i64) -> Result<i64> {
+    Ok(conn.query_row(
+        "SELECT COALESCE(MAX(id), 0) FROM events
+          WHERE target_type = 'item' AND target_id = ?1 AND field = 'status'",
+        [id.to_string()],
+        |r| r.get(0),
+    )?)
+}
+
+/// Why a return kept the priority, as the record keeps it (#691): one
+/// line, with its secrets masked (it may quote what the judge answered,
+/// or an error with a key in it); `None` when nothing is left.
+fn kept_why(why: &str) -> Option<String> {
+    let why = crate::render::one_line(&secrets::mask(why))
+        .trim()
+        .to_owned();
+    (!why.is_empty()).then_some(why)
+}
 
 /// `a) label: text`, as an alternative is shown and recorded; one that
 /// defers the item says so ([`WAIT_MARK`], #595).

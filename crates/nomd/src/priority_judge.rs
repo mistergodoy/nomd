@@ -41,14 +41,31 @@
 //! with a secret, or an item another session holds, is refused without a
 //! request. The call runs outside the store's lock, as the other judges'.
 //!
+//! The return Jev's pick goes with is the one checked: written with
+//! `Store::return_checked`, it is refused when the item was returned by
+//! someone else and submitted again while Jev read it, even with the same
+//! text and priority (what this review found missing is of the submission
+//! before). A change the check found is no return is made with
+//! `Store::set_status_not_returning`, refused when the item was submitted
+//! for review since: it would go back without Jev.
+//!
 //! Same switch as the kind judge and the check of what is already recorded
 //! (`NOMD_KIND_JUDGE`, `NOMD_KIND_JUDGE_MODEL`, `NOMD_KIND_JUDGE_URL`):
 //! Jev by default, with `TYPESAFE_API_KEY`. What goes out: the item's
 //! kind, title and whole body, what the submission says was done (its
-//! resolution), what the review found missing, and its priority.
+//! resolution), what the review found missing, and its priority, each
+//! with its secrets masked (`[secret: <kind>]`): an item recorded before
+//! nomd refused them may still hold a key, and the reason, refused with
+//! one, is masked too. Jev's pick needs its probability, from 0 to 1: an
+//! answer without it, or with one out of that range, is Jev's failure
+//! (the priority stays), never a pick with a probability nomd made up.
+//! Why the priority stayed is kept in one line, masked: a failure may
+//! quote what the judge answered.
 
 use std::time::Duration;
 
+use nomd_core::draft::cut;
+use nomd_core::secrets::mask;
 use nomd_core::{Item, JudgedPriority, ReturnPriority};
 use serde_json::{Map, Value, json};
 
@@ -58,6 +75,8 @@ const JEV_URL: &str = "https://api.typesafe.ai/v1/systemone";
 const JEV_MODEL: &str = "jev-latest";
 /// How long the return waits for Jev, as the check of a new item does.
 pub const TIMEOUT: Duration = Duration::from_secs(10);
+/// How much of Jev's failure the return keeps in why the priority stayed.
+const ERROR_CHARS: usize = 300;
 
 /// What Jev is asked.
 const QUESTION: &str = "The state is a piece of work of a software project (a task, bug or \
@@ -130,21 +149,23 @@ pub fn from_env() -> Result<Box<dyn PriorityJudge>, String> {
 /// What a return of `item` with `missing` leaves to the priority when no
 /// one gives it (#691): `judge`'s pick, of the item as it read it; or,
 /// with no judge (`Err`, why) or when it fails, the priority kept, and
-/// why.
+/// why: one line, masked and cut, since a failure may quote what the
+/// judge answered.
 pub fn decide(
     judge: Result<&dyn PriorityJudge, &str>,
     item: Item,
     missing: &str,
 ) -> ReturnPriority {
+    let why = |what: &str, e: &str| Some(format!("{what} ({})", cut(&mask(e), ERROR_CHARS)));
     match judge {
-        Err(why) => ReturnPriority::Kept(Some(format!("no judge picked it ({why})"))),
+        Err(e) => ReturnPriority::Kept(why("no judge picked it", e)),
         Ok(judge) => match judge.pick(&item, missing) {
             Ok((priority, probability)) => ReturnPriority::Judged(Box::new(JudgedPriority {
                 priority,
                 probability,
                 read: item,
             })),
-            Err(e) => ReturnPriority::Kept(Some(format!("Jev did not pick it ({e})"))),
+            Err(e) => ReturnPriority::Kept(why("Jev did not pick it", &e)),
         },
     }
 }
@@ -174,7 +195,8 @@ impl PriorityJudge for Jev {
 }
 
 /// One `choice` question over the five priorities, each with what it
-/// means; the item, what was done and what is missing in the state.
+/// means; the item, what was done and what is missing in the state, each
+/// text with its secrets masked.
 fn request(model: &str, item: &Item, missing: &str) -> Value {
     let criteria: Map<String, Value> = LEVELS
         .iter()
@@ -184,10 +206,10 @@ fn request(model: &str, item: &Item, missing: &str) -> Value {
         "model": model,
         "state": {
             "kind": item.kind.as_str(),
-            "title": item.title,
-            "body": item.body.as_deref().unwrap_or(""),
-            "submitted": item.resolution.as_deref().unwrap_or(""),
-            "missing": missing.trim(),
+            "title": mask(&item.title),
+            "body": mask(item.body.as_deref().unwrap_or("")),
+            "submitted": mask(item.resolution.as_deref().unwrap_or("")),
+            "missing": mask(missing.trim()),
             "priority_before": format!("P{}", item.priority),
         },
         "questions": {
@@ -196,8 +218,10 @@ fn request(model: &str, item: &Item, missing: &str) -> Value {
     })
 }
 
-/// Jev's choice, as a priority, and its probability (0 to 1: the record
-/// refuses any other).
+/// Jev's choice, as a priority, and its probability: from the choice's
+/// `probabilities`, or else its `confidence`. Without one, or with one out
+/// of 0 to 1 (which the record refuses), the answer is no pick: a
+/// probability is never made up, nor one Jev gave cut to fit.
 fn parse(answer: &Value) -> Result<(u8, f64), String> {
     let q = answer
         .get("answers")
@@ -216,8 +240,12 @@ fn parse(answer: &Value) -> Result<(u8, f64), String> {
     let p = q["probabilities"][choice]
         .as_f64()
         .or_else(|| q["confidence"].as_f64())
-        .unwrap_or(0.0)
-        .clamp(0.0, 1.0);
+        .ok_or_else(|| format!("Jev's answer has no probability for {choice:?}"))?;
+    if !(0.0..=1.0).contains(&p) {
+        return Err(format!(
+            "Jev gave {choice:?} a probability of {p}, out of 0 to 1"
+        ));
+    }
     Ok((priority, p))
 }
 
@@ -287,8 +315,11 @@ mod tests {
     }
 
     /// The choice is the pick whatever its probability; one that is no
-    /// priority, or an answer without the question, is an error, and a
-    /// probability past 1 is read as 1.
+    /// priority, or an answer without the question, is an error. So is
+    /// one without a probability for the choice (only a choice, or the
+    /// probabilities of others), or with one out of 0 to 1: neither made
+    /// up nor cut to fit (#691, the review of 919dece: a bare `P4` turned
+    /// P1 into P4 with an invented 0.00).
     #[test]
     fn reads_the_choice_and_its_probability() {
         let answer = |choice: &str, p: Value| {
@@ -297,7 +328,8 @@ mod tests {
         };
         assert_eq!(parse(&answer("P3", json!(0.72))).unwrap(), (3, 0.72));
         assert_eq!(parse(&answer("P0", json!(0.21))).unwrap(), (0, 0.21));
-        assert_eq!(parse(&answer("P4", json!(1.0000001))).unwrap(), (4, 1.0));
+        assert_eq!(parse(&answer("P4", json!(1))).unwrap(), (4, 1.0));
+        assert_eq!(parse(&answer("P2", json!(0))).unwrap(), (2, 0.0));
         let confidence = json!({"answers": {"priority": {"choice": "P2", "confidence": 0.5}}});
         assert_eq!(parse(&confidence).unwrap(), (2, 0.5));
         for bad in ["P5", "3", "high", ""] {
@@ -306,6 +338,61 @@ mod tests {
         }
         assert!(parse(&json!({"answers": {}})).is_err());
         assert!(parse(&json!({})).is_err());
+        for missing in [
+            json!({"answers": {"priority": {"type": "choice", "choice": "P4"}}}),
+            json!({"answers": {"priority": {"choice": "P4", "probabilities": {"P1": 0.9}}}}),
+            json!({"answers": {"priority": {"choice": "P4", "probabilities": {"P4": "high"}}}}),
+            json!({"answers": {"priority": {"choice": "P4", "confidence": null}}}),
+        ] {
+            let e = parse(&missing).unwrap_err();
+            assert_eq!(e, "Jev's answer has no probability for \"P4\"", "{missing}");
+        }
+        for out in [json!(1.0000001), json!(1.5), json!(-0.1), json!(72)] {
+            let e = parse(&answer("P4", out.clone())).unwrap_err();
+            assert!(e.contains("out of 0 to 1"), "{out}: {e}");
+        }
+        let confidence = json!({"answers": {"priority": {"choice": "P2", "confidence": 1.2}}});
+        assert!(parse(&confidence).unwrap_err().contains("out of 0 to 1"));
+    }
+
+    /// #691, the review of 919dece: an item recorded before nomd refused
+    /// secrets may hold one in its title, body or resolution, and none goes
+    /// to Jev: each text goes masked, the rest of it as it is.
+    #[test]
+    fn secrets_go_to_jev_masked() {
+        const KEY: &str = "ghp_0123456789abcdefghijABCDEFGHIJ012345";
+        let mut legacy = item();
+        legacy.title = format!("Rotate {KEY}");
+        legacy.body = Some(format!("The old one:\npassword=hunter22 and {KEY}"));
+        legacy.resolution = Some(format!("Rotated {KEY} (abc1234)"));
+        let req = request("jev-latest", &legacy, "no test for password=hunter22");
+        let sent = req.to_string();
+        assert!(!sent.contains(KEY), "{sent}");
+        assert!(!sent.contains("hunter22"), "{sent}");
+        let state = &req["state"];
+        assert_eq!(state["title"], "Rotate [secret: a GitHub token]");
+        let body = state["body"].as_str().unwrap();
+        assert!(
+            body.starts_with("The old one:\npassword=[secret: ")
+                && body.ends_with(" and [secret: a GitHub token]"),
+            "{body}"
+        );
+        assert_eq!(
+            state["submitted"],
+            "Rotated [secret: a GitHub token] (abc1234)"
+        );
+        assert!(
+            state["missing"]
+                .as_str()
+                .unwrap()
+                .starts_with("no test for password=[secret: "),
+            "{state}"
+        );
+        // Text with no secret goes as it is.
+        assert_eq!(
+            request("m", &item(), "x")["state"]["body"],
+            "Retry with backoff."
+        );
     }
 
     struct Fake(Result<(u8, f64), String>);
@@ -340,5 +427,38 @@ mod tests {
             decide(Ok(&failed), item(), "x"),
             ReturnPriority::Kept(Some("Jev did not pick it (calling Jev: timed out)".into()))
         );
+    }
+
+    /// #691, the review of 919dece: a failure that quotes what the judge
+    /// answered (an HTTP error's body, which may echo a key) is kept
+    /// masked, in one line, and cut, the key masked whole before the cut.
+    #[test]
+    fn why_a_failure_kept_it_is_masked_in_one_line() {
+        const KEY: &str = "ghp_0123456789abcdefghijABCDEFGHIJ012345";
+        let failed = Fake(Err(format!(
+            "Jev answered 500: {{\"detail\": \"bad\n input {KEY}\"}}"
+        )));
+        let ReturnPriority::Kept(Some(why)) = decide(Ok(&failed), item(), "x") else {
+            panic!("kept")
+        };
+        assert_eq!(
+            why,
+            "Jev did not pick it (Jev answered 500: {\"detail\": \"bad input [secret: a GitHub \
+             token]\"})"
+        );
+        let long = Fake(Err(format!("{} {KEY}", "x".repeat(ERROR_CHARS - 10))));
+        let ReturnPriority::Kept(Some(why)) = decide(Ok(&long), item(), "x") else {
+            panic!("kept")
+        };
+        assert!(!why.contains("ghp_"), "{why}");
+        assert!(why.ends_with(" [secret: …)"), "{why}");
+        let ReturnPriority::Kept(Some(why)) = decide(
+            Err(&format!("NOMD_KIND_JUDGE={KEY}: only Jev")),
+            item(),
+            "x",
+        ) else {
+            panic!("kept")
+        };
+        assert!(!why.contains(KEY), "{why}");
     }
 }

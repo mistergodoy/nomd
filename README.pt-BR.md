@@ -695,9 +695,12 @@ Dois status evitam que trabalho termine, ou pare, fora de vista:
   partir do que a revisão achou faltando (com `TYPESAFE_API_KEY`, como os
   outros juízes), a não ser que o revisor dê uma (`priority` no
   `set_status`, `--priority` no `nomd status`); na página web você a
-  escolhe no formulário da devolução. Sem juiz, ou quando o Jev falha, a
-  atual fica e a resposta diz por quê. A mudança fica no histórico com a
-  devolução, e quem decidiu. O `start` de um trabalho devolvido diz a
+  escolhe no formulário da devolução. Sem juiz, ou quando o Jev falha ou
+  responde sem probabilidade, a atual fica e a resposta diz por quê. Se
+  outra pessoa devolveu o item e ele foi submetido de novo enquanto o Jev
+  lia, a devolução é recusada: o que a revisão achou faltando era da
+  submissão anterior. Uma chave que um item antigo ainda guarde vai ao Jev
+  mascarada. A mudança fica no histórico com a devolução, e quem decidiu. O `start` de um trabalho devolvido diz a
   prioridade que a devolução deixou (a escolha do Jev, como tal), a de
   antes quando a revisão a mudou, e a de agora quando ela mudou depois;
   quando ninguém decidiu, para ser reavaliada. Quando o que sobrou é um

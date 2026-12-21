@@ -12,6 +12,8 @@
 
 use std::time::{Duration, Instant};
 
+use nomd_core::draft::cut;
+use nomd_core::secrets::mask;
 use nomd_core::topics::{TopicJudge, Verdict};
 use serde_json::{Map, Value, json};
 
@@ -206,8 +208,11 @@ fn post_waiting(
             401 => {
                 return Err("TypeSafe refused the key (401): check TYPESAFE_API_KEY".to_owned());
             }
+            // What the API said, in one line, with its secrets masked
+            // before the cut (#691): an error's body may echo the request,
+            // and the callers keep the error (a return's history, a note).
             _ => {
-                let tail: String = text.trim().chars().take(200).collect();
+                let tail = cut(&mask(text.trim()), 200);
                 return Err(format!("Jev answered {status}: {tail}"));
             }
         }
@@ -462,5 +467,33 @@ mod tests {
         // No existing topic: nothing to compare, no call.
         let none = jev("http://127.0.0.1:9/unused".into());
         assert_eq!(none.judge(&[], "x", "y").unwrap(), Verdict::default());
+    }
+
+    /// #691, the review of 919dece: an error's body (which may echo the
+    /// request) goes into the error in one line, its secrets masked whole
+    /// before the cut, since callers keep it (a return's history, a note).
+    #[test]
+    fn an_errors_body_is_masked_in_one_line() {
+        const KEY: &str = "ghp_0123456789abcdefghijABCDEFGHIJ012345";
+        let (url, server) = serve(
+            "500 Internal Server Error",
+            format!("{{\"detail\": \"bad\\n\",\n \"input\": \"{KEY}\"}}"),
+        );
+        let e = post(&url, "k", &json!({}), Duration::from_secs(10)).unwrap_err();
+        server.join().unwrap();
+        assert_eq!(
+            e,
+            "Jev answered 500: {\"detail\": \"bad\\n\", \"input\": \"[secret: a GitHub token]\"}"
+        );
+        // A key across the cut is masked whole, not cut into a piece
+        // that no longer reads as one.
+        let (url, server) = serve(
+            "500 Internal Server Error",
+            format!("{} {KEY}", "x".repeat(190)),
+        );
+        let e = post(&url, "k", &json!({}), Duration::from_secs(10)).unwrap_err();
+        server.join().unwrap();
+        assert!(!e.contains("ghp_"), "{e}");
+        assert!(e.ends_with(" [secret: …"), "{e}");
     }
 }

@@ -1945,15 +1945,16 @@ impl Nomd {
         // Work returned from review with no priority given: Jev picks that
         // of what is left (#691), the return checked under the lock first
         // (nothing goes to the judge for one the write would refuse), the
-        // judge outside it.
+        // judge outside it. The write is of the submission checked.
         let judged = match (p.priority, &choice, &answer) {
             (None, None, None) if matches!(status, Status::InProgress | Status::Open) => self
                 .with(false, |s| s.return_check(p.id, status, reason.as_deref()))?
-                .map(|item| {
-                    crate::priority_judge::decide_from_env(
-                        item,
+                .map(|check| {
+                    let how = crate::priority_judge::decide_from_env(
+                        check.item.clone(),
                         reason.as_deref().unwrap_or_default(),
-                    )
+                    );
+                    (check, how)
                 }),
             _ => None,
         };
@@ -1995,13 +1996,21 @@ impl Nomd {
                 }
                 // Only out of review (#659): the store refuses it for an
                 // item that is not there, under its write lock. The
-                // priority given, or else Jev's pick (#691).
+                // priority given, or else Jev's pick (#691), of the
+                // submission checked.
                 _ if p.priority.is_some() || judged.is_some() => {
-                    let how = match p.priority {
-                        Some(given) => ReturnPriority::Given(given),
-                        None => judged.clone().unwrap_or(ReturnPriority::Kept(None)),
+                    let r = match (p.priority, &judged) {
+                        (Some(given), _) => s.return_review(
+                            p.id,
+                            status,
+                            reason.as_deref(),
+                            ReturnPriority::Given(given),
+                        )?,
+                        (None, Some((check, how))) => {
+                            s.return_checked(check, status, reason.as_deref(), how.clone())?
+                        }
+                        (None, None) => unreachable!("guarded: a priority given or Jev's pick"),
                     };
-                    let r = s.return_review(p.id, status, reason.as_deref(), how)?;
                     done = returned_line(s, p.id, status)?;
                     done.push_str(&priority_line(&r, p.id, Via::Mcp));
                 }
@@ -2030,8 +2039,10 @@ impl Nomd {
                         p.id, before.status
                     )));
                 }
+                // Checked as no return (#691): submitted for review since,
+                // it is refused, not returned without Jev.
                 _ => {
-                    s.set_status(p.id, status, reason.as_deref())?;
+                    s.set_status_not_returning(p.id, status, reason.as_deref())?;
                     if before.status == Status::Review {
                         done = returned_line(s, p.id, status)?;
                     }

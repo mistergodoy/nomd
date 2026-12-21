@@ -857,12 +857,12 @@ fn jev_picks_the_priority_of_what_is_left_unless_it_is_given() {
         .return_check(lexer, Status::Open, Some("no test"))
         .unwrap()
         .expect("a return");
-    assert_eq!((read.id, read.status), (lexer, Status::Review));
+    assert_eq!((read.item.id, read.item.status), (lexer, Status::Review));
 
-    // Jev's pick, of the item as it is.
+    // Jev's pick, of the item as it is, in the submission checked.
     let p = pick(&s, lexer, 3);
     let r = s
-        .return_review(lexer, Status::Open, Some("no test"), p)
+        .return_checked(&read, Status::Open, Some("no test"), p)
         .unwrap();
     let jev = ReturnedPriority {
         before: 1,
@@ -987,14 +987,23 @@ fn jev_picks_the_priority_of_what_is_left_unless_it_is_given() {
             ("kept".to_owned(), None, None),
         ]
     );
+    // A probability only with Jev's pick, which always has one, and a
+    // reason only with a priority kept: a row that says no one decided
+    // (NULL, as before schema 36) has neither (the review of 919dece:
+    // `decided_by = 'jev'` is NULL there, and a NULL CHECK passes).
     for wrong in [
         "('given', 0.5, NULL)",
         "('kept', 0.5, NULL)",
         "('jev', 1.5, NULL)",
+        "('jev', -0.1, NULL)",
         "('jev', 0.5, 'why')",
+        "('jev', NULL, NULL)",
         "('given', NULL, 'why')",
         "('kept', NULL, '  ')",
         "('maybe', NULL, NULL)",
+        "(NULL, 0.5, NULL)",
+        "(NULL, NULL, 'why')",
+        "(NULL, 0.5, 'why')",
     ] {
         let e = s
             .connection()
@@ -1009,6 +1018,187 @@ fn jev_picks_the_priority_of_what_is_left_unless_it_is_given() {
             .unwrap_err();
         assert!(e.to_string().contains("CHECK"), "{wrong}: {e}");
     }
+    for (event, right) in [
+        "(NULL, NULL, NULL)",
+        "('given', NULL, NULL)",
+        "('kept', NULL, NULL)",
+        "('kept', NULL, 'no judge')",
+        "('jev', 0, NULL)",
+        "('jev', 1, NULL)",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        s.connection()
+            .execute(
+                &format!(
+                    "INSERT INTO review_returns(event, priority_before, priority_given, \
+                     decided_by, probability, why) VALUES ({}, 1, 1, {})",
+                    999_000 + event,
+                    &right[1..right.len() - 1]
+                ),
+                [],
+            )
+            .unwrap_or_else(|e| panic!("{right}: {e}"));
+    }
+}
+
+/// #691, the review of 919dece: a return decided outside the write lock
+/// (the judge's read) is of the submission it checked. Returned by another
+/// reviewer and submitted again while the judge read it, with the same
+/// text, resolution and priority, the item is another submission: the
+/// return is refused, Jev's pick and Jev's failure alike, and nothing
+/// changes (the new submission stays in review, with no review note and
+/// no return of its own). A change the check found is no return
+/// (`set_status_not_returning`) is refused for an item submitted since,
+/// instead of returning it without the judge; for an item still out of
+/// review it is any change. Why a priority stayed is kept in one line,
+/// its secrets masked, as the return says it and the history shows it.
+#[test]
+fn a_return_decided_outside_the_lock_is_of_the_submission_it_checked() {
+    let mut s = store();
+    let ids: Vec<i64> = ["Lexer", "Parser", "Docs", "Bench"]
+        .into_iter()
+        .map(|t| task(&mut s, t))
+        .collect();
+    let (lexer, parser, docs, bench) = (ids[0], ids[1], ids[2], ids[3]);
+    let one = s.start_session(Some("one")).unwrap();
+    for id in [lexer, parser, bench] {
+        s.start_item(Some(id), &session_holder(one)).unwrap();
+        s.submit_review(id, Some("written"), Some(&nothing()))
+            .unwrap();
+    }
+    s.start_item(Some(docs), &session_holder(one)).unwrap();
+    let two = s.start_session(Some("two")).unwrap();
+    let reviewer = session_holder(two);
+    let returns = |s: &Store| -> i64 {
+        s.connection()
+            .query_row("SELECT count(*) FROM review_returns", [], |r| r.get(0))
+            .unwrap()
+    };
+
+    // Checked; meanwhile someone else returns it and its author submits
+    // it again, the same in every field Jev read.
+    for (id, how) in [
+        (
+            lexer,
+            ReturnPriority::Judged(Box::new(JudgedPriority {
+                priority: 4,
+                probability: 0.9,
+                read: s.get_item(lexer).unwrap(),
+            })),
+        ),
+        (
+            parser,
+            ReturnPriority::Kept(Some("Jev did not pick it (calling Jev: timed out)".into())),
+        ),
+    ] {
+        s.set_session(Some(two));
+        s.start_review(Some(id), &reviewer).unwrap();
+        let check = s
+            .return_check(id, Status::Open, Some("no test"))
+            .unwrap()
+            .expect("a return");
+        let read = s.get_item(id).unwrap();
+        s.set_session(None);
+        s.set_status(id, Status::Open, Some("no docs")).unwrap();
+        s.set_session(Some(one));
+        s.start_item(Some(id), &session_holder(one)).unwrap();
+        s.submit_review(id, Some("written"), Some(&nothing()))
+            .unwrap();
+        let again = s.get_item(id).unwrap();
+        assert_eq!(
+            (&again.title, &again.body, &again.resolution, again.priority),
+            (&read.title, &read.body, &read.resolution, read.priority)
+        );
+        let before = returns(&s);
+        s.set_session(Some(two));
+        let e = invalid(s.return_checked(&check, Status::Open, Some("no test"), how));
+        assert!(
+            e.contains(&format!(
+                "#{id} left review and was submitted again after this return was checked"
+            )) && e.contains("nothing changed"),
+            "{e}"
+        );
+        let i = s.get_item(id).unwrap();
+        assert_eq!(
+            (i.status, i.priority, i.review_note, i.claimed_by),
+            (Status::Review, read.priority, None, None)
+        );
+        assert_eq!(returns(&s), before);
+    }
+
+    // Checked as no return, then submitted: refused, nothing changed.
+    assert!(
+        s.return_check(docs, Status::Open, Some("x"))
+            .unwrap()
+            .is_none()
+    );
+    s.set_session(Some(one));
+    s.submit_review(docs, Some("written"), Some(&nothing()))
+        .unwrap();
+    s.set_session(None);
+    let before = returns(&s);
+    let e = invalid(s.set_status_not_returning(docs, Status::Open, Some("no index")));
+    assert!(
+        e.contains(&format!(
+            "#{docs} was submitted for review after this change was checked"
+        )) && e.contains("nothing changed"),
+        "{e}"
+    );
+    let i = s.get_item(docs).unwrap();
+    assert_eq!((i.status, i.review_note), (Status::Review, None));
+    assert_eq!(returns(&s), before);
+    // Out of review, it is any change.
+    let free = task(&mut s, "Fuzz");
+    s.set_status_not_returning(free, Status::Blocked, Some("a fuzzer"))
+        .unwrap();
+    s.set_status_not_returning(free, Status::Open, None)
+        .unwrap();
+    assert_eq!(s.get_item(free).unwrap().status, Status::Open);
+
+    // Why it stayed: one line, masked.
+    s.set_session(Some(two));
+    s.start_review(Some(bench), &reviewer).unwrap();
+    let check = s
+        .return_check(bench, Status::Open, Some("no baseline"))
+        .unwrap()
+        .expect("a return");
+    let why = "Jev did not pick it (Jev answered 500: echo\n password=hunter22 and \
+               ghp_0123456789abcdefghijABCDEFGHIJ012345)";
+    let r = s
+        .return_checked(
+            &check,
+            Status::Open,
+            Some("no baseline"),
+            ReturnPriority::Kept(Some(why.into())),
+        )
+        .unwrap();
+    let Some(PriorityBy::Kept(Some(kept))) = &r.by else {
+        panic!("{r:?}")
+    };
+    assert!(
+        kept.starts_with("Jev did not pick it (Jev answered 500: echo password=[secret: ")
+            && kept.ends_with(" and [secret: a GitHub token])"),
+        "{kept}"
+    );
+    assert_eq!(s.returned_priority(bench).unwrap(), Some(r.clone()));
+    let recorded: String = s
+        .connection()
+        .query_row(
+            "SELECT why FROM review_returns ORDER BY event DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(&recorded, kept);
+    let shown =
+        nomd_core::render::detail_with(&s.show(bench).unwrap(), nomd_core::render::History::Cut);
+    assert!(
+        !shown.contains("hunter22") && !shown.contains("ghp_"),
+        "{shown}"
+    );
+    assert!(shown.contains(&format!("P2 kept: {kept})\n")), "{shown}");
 }
 
 /// Returned work that waits on other items (#625, from review): open

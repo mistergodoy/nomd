@@ -413,8 +413,12 @@ nomd context --prompt "fix the upload retry" # shows what the judge kept and dro
   done and what the review found missing (one of P0 to P4, whatever its
   probability, which the reply and the history show). A priority the
   reviewer gives, or you on the web page, is the decision instead. If Jev
-  fails or takes over 10 seconds, or the item changes while it reads, the
-  return is written all the same and the priority stays, saying why.
+  fails, takes over 10 seconds or answers without a probability, or the
+  item changes while it reads, the return is written all the same and the
+  priority stays, saying why. If someone else returned the item and it
+  was submitted again while Jev read it, the return is refused: what the
+  review found missing was of the submission before. A key an older item
+  still holds goes to Jev masked.
 
 ## Quick start (Claude Code)
 
@@ -801,8 +805,9 @@ Two statuses keep work from ending, or stalling, out of sight:
   (with `TYPESAFE_API_KEY`, as the other judges), unless the reviewer
   gives one (`priority` in `set_status`, `--priority` in `nomd status`);
   on the web page you pick it in the return form. Without a judge, or
-  when Jev fails, the current one stays and the reply says why. The
-  change goes into the history with the return, and who decided it.
+  when Jev fails or answers without a probability, the current one stays
+  and the reply says why. The change goes into the history with the
+  return, and who decided it.
   `start` on returned work says the priority the return left (Jev's pick
   as such), the one before it when the review changed it, and the one now
   when it changed since; when no one decided it, to reassess it. When

@@ -2300,25 +2300,27 @@ fn dispatch(
             } else if status == Status::AwaitingOwner {
                 let choices = with_waits(choices.iter().map(|c| choice_from_line(c)), &waits)?;
                 store.ask_owner(id, reason.as_deref().unwrap_or(""), &choices)?;
-            } else if let Some(how) = match priority {
+            } else if let Some(given) = priority {
                 // Only out of review (#659): the store refuses it for an
                 // item that is not there.
-                Some(given) => Some(nomd_core::ReturnPriority::Given(given)),
-                // Work returned from review with no priority given: Jev
-                // picks that of what is left (#691), the return checked
-                // first (nothing goes to the judge for one the write would
-                // refuse).
-                None => store
-                    .return_check(id, status, reason.as_deref())?
-                    .map(|item| {
-                        priority_judge::decide_from_env(item, reason.as_deref().unwrap_or_default())
-                    }),
-            } {
+                let how = nomd_core::ReturnPriority::Given(given);
                 let r = store.return_review(id, status, reason.as_deref(), how)?;
                 done = mcp::returned_line(store, id, status)?;
                 done.push_str(&mcp::priority_line(&r, id, Via::Cli));
+            } else if let Some(check) = store.return_check(id, status, reason.as_deref())? {
+                // Work returned from review with no priority given: Jev
+                // picks that of what is left (#691), the return checked
+                // first (nothing goes to the judge for one the write would
+                // refuse), and written for the submission checked.
+                let missing = reason.as_deref().unwrap_or_default();
+                let how = priority_judge::decide_from_env(check.item.clone(), missing);
+                let r = store.return_checked(&check, status, reason.as_deref(), how)?;
+                done = mcp::returned_line(store, id, status)?;
+                done.push_str(&mcp::priority_line(&r, id, Via::Cli));
             } else {
-                store.set_status(id, status, reason.as_deref())?;
+                // Checked as no return (#691): submitted for review since,
+                // it is refused, not returned without Jev.
+                store.set_status_not_returning(id, status, reason.as_deref())?;
                 if before.status == Status::Review {
                     done = mcp::returned_line(store, id, status)?;
                 }
