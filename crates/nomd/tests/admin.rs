@@ -84,44 +84,12 @@ fn discard_a_branch_from_the_cli() {
     );
 }
 
-/// #345: a discard that would take the start of a session past its budget
-/// with the handoffs it puts back is refused; the plan says so first.
+/// #345, the owner's answer (20/12/2026): a discard puts back every handoff
+/// from elsewhere the branch closed, even when they take the start of a
+/// session past its budget, alone too: the plan lists them, and `--yes`
+/// applies it.
 #[test]
-fn a_discard_past_the_start_budget_is_refused_from_the_cli() {
-    let tmp = repo();
-    let d = tmp.path();
-    let long = "Did a long piece of A on main. ".repeat(170);
-    ok(
-        d,
-        &["handoff", "--summary", &long, "--next", "Go on with A"],
-    );
-    git(d, &["checkout", "-q", "-b", "feat"]);
-    ok(d, &["handoff", "--close", "1"]);
-    let feat = "Tried B on feat, at length. ".repeat(100);
-    ok(d, &["handoff", "--summary", &feat, "--next", "Drop feat"]);
-
-    git(d, &["checkout", "-q", "main"]);
-    let plan = ok(d, &["branch", "discard", "feat"]);
-    assert!(
-        plan.contains("refused: discarding feat") && plan.contains("session 2 on feat"),
-        "{plan}"
-    );
-    assert!(plan.contains("--yes is refused"), "{plan}");
-    let out = run(d, &["branch", "discard", "feat", "--yes"]);
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success());
-    assert!(err.contains("nomd handoff --close SESSION"), "{err}");
-    assert!(ok(d, &["branch", "ls"]).contains("active"));
-
-    ok(d, &["handoff", "--close", "2"]);
-    ok(d, &["branch", "discard", "feat", "--yes"]);
-    assert!(ok(d, &["handoff"]).contains("Go on with A"));
-}
-
-/// #345: when the handoffs a discard puts back do not fit even alone, the
-/// plan says that no close makes room, not to close handoffs until they fit.
-#[test]
-fn a_discard_whose_handoffs_never_fit_says_so_from_the_cli() {
+fn a_discard_puts_back_its_handoffs_past_the_start_budget_from_the_cli() {
     let tmp = repo();
     let d = tmp.path();
     let long = |what: &str| format!("Did a long piece of {what} on main. ").repeat(140);
@@ -152,21 +120,24 @@ fn a_discard_whose_handoffs_never_fit_says_so_from_the_cli() {
     git(d, &["checkout", "-q", "main"]);
     let plan = ok(d, &["branch", "discard", "feat"]);
     assert!(
-        plan.contains("refused: discarding feat")
-            && plan.contains("no handoff closed nor brief shortened makes room"),
+        plan.contains(
+            "handoffs pending again (taken over or closed on feat):\n  session 1\n  session 2\n"
+        ),
         "{plan}"
     );
     assert!(
-        plan.contains("--yes is refused, and no close makes room"),
+        plan.contains("nothing changed yet: nomd branch discard feat --yes applies it"),
         "{plan}"
     );
-    let out = run(d, &["branch", "discard", "feat", "--yes"]);
-    assert!(!out.status.success());
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("feat stays active"),
-        "{out:?}"
-    );
-    assert!(ok(d, &["branch", "ls"]).contains("active"));
+    assert!(!plan.contains("refused"), "{plan}");
+
+    let done = ok(d, &["branch", "discard", "feat", "--yes"]);
+    assert!(done.contains("feat: discarded"), "{done}");
+    assert!(ok(d, &["branch", "ls"]).contains("discarded"));
+    let pending = ok(d, &["handoff"]);
+    for next in ["Go on with A", "Go on with C", "Drop feat"] {
+        assert!(pending.contains(next), "{next:?} in {pending}");
+    }
 }
 
 #[test]

@@ -2055,12 +2055,36 @@ fn a_side_branch_takes_over_only_its_own_handoffs() {
     assert!(s.discard_plan("spike").is_err(), "already discarded");
 }
 
-/// #345: the handoffs a discard puts back as pending are held to the start
-/// budget as `record_session` is (#172): past it, the discard is refused,
-/// with nothing written, naming the pending handoffs to close first, the
-/// branch's own among them.
+/// Whether the start text `t` has session `id`'s handoff whole
+/// (`Some(true)`) or names it as left out (`Some(false)`): one or the
+/// other, never cut nor both (#244). `None` otherwise.
+fn handoff_at_start(s: &Store, t: &str, id: i64) -> Option<bool> {
+    let h = s.get_session(id).unwrap().unwrap();
+    let whole = format!(
+        "done: {}\nnext: {}\n",
+        h.summary.unwrap(),
+        h.next_step.unwrap()
+    );
+    let named = t.lines().any(|l| {
+        l.strip_prefix("- pending handoffs of session(s) ")
+            .and_then(|l| l.split_once(':'))
+            .is_some_and(|(ids, _)| ids.split(", ").any(|n| n == id.to_string()))
+    });
+    match (t.contains(&whole), named) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ => None,
+    }
+}
+
+/// #345, the owner's answer (20/12/2026): the start budget is a guide, not
+/// a ceiling on a discard. Every handoff from elsewhere the branch closed is
+/// pending again, even past it; the start reads each whole or names it as
+/// left out. The budget still holds where someone chooses what to write:
+/// `record_session` and `set_brief` are refused until enough are closed.
 #[test]
-fn a_discard_that_takes_the_start_past_its_budget_is_refused() {
+fn a_discard_puts_back_its_handoffs_even_past_the_start_budget() {
+    use nomd_core::context::{START_CHARS, utf16_len};
     let mut s = store();
     s.set_base_branch("main").unwrap();
     start(&mut s, "a");
@@ -2080,162 +2104,56 @@ fn a_discard_that_takes_the_start_past_its_budget_is_refused() {
         .record_session(&"Tried B on feat, at length. ".repeat(100), "Drop feat")
         .unwrap();
     assert_eq!(pending(&s), vec![b]);
+    let before = start_tokens(&s);
+    assert!(before <= 3500, "{before}");
 
-    // Putting A back would take the start past the budget: the plan says
-    // so, and the discard is refused.
+    // The plan and the discard put A back, past the budget.
     s.set_location(Some("main".into()), Some("/repo".into()));
-    let plan = s.discard_plan("feat").unwrap();
-    assert_eq!(plan.handoffs, [a]);
-    let over = plan.over_budget.clone().expect("past the budget");
-    assert!(over.now <= 3500 && over.after > 3500, "{over:?}");
-    assert_eq!(over.pending.len(), 1);
-    assert_eq!(over.pending[0].session, b);
-    assert_eq!(over.pending[0].branch.as_deref(), Some("feat"));
-    let why = plan.refusal().unwrap();
-    let err = s.discard_branch("feat").unwrap_err().to_string();
-    assert_eq!(err, why);
-    for part in [
-        format!("the handoff of session {a}"),
-        "past the 3500".to_owned(),
-        "close_handoff".to_owned(),
-        format!("session {b} on feat"),
-        "whose work this discard reverts".to_owned(),
-        "discard again".to_owned(),
-    ] {
-        assert!(err.contains(&part), "{part:?} in {err}");
-    }
-    assert_eq!(pending(&s), vec![b], "nothing changed");
-    assert!(s.get_session(a).unwrap().unwrap().taken_over_at.is_some());
-    assert!(s.discard_plan("feat").is_ok(), "still active");
-
-    // Closing feat's own handoff is enough: A is pending again, and a
-    // short handoff fits.
-    s.close_handoff(b).unwrap();
-    assert_eq!(s.discard_plan("feat").unwrap().over_budget, None);
-    s.discard_branch("feat").unwrap();
-    assert_eq!(pending(&s), vec![a]);
-    start(&mut s, "c");
-    s.start_session(Some("d")).unwrap();
-    s.record_session("short", "nothing").unwrap();
-}
-
-/// #345: only a discard that takes the start past its budget is refused.
-/// A start already past it (written before #172) does not stop one.
-#[test]
-fn a_start_already_past_its_budget_does_not_stop_a_discard() {
-    let mut s = store();
-    s.set_base_branch("main").unwrap();
-    start(&mut s, "a");
-    let a = s.record_session("Did A on main", "Do B").unwrap();
-    s.start_session(Some("z")).unwrap();
-    let z = s.record_session("Did Z on main", "Do Y").unwrap();
-
-    s.set_location(Some("feat".into()), Some("/wt/feat".into()));
-    start(&mut s, "b");
-    s.close_handoff(a).unwrap();
-    s.record_session("Tried on feat", "Drop feat").unwrap();
-
-    // Z's handoff grows past the budget behind the write path's back.
-    let long = "An old handoff from before the budget. ".repeat(250);
-    s.connection()
-        .execute(
-            "UPDATE sessions SET summary = ?1 WHERE id = ?2",
-            rusqlite::params![long, z],
-        )
-        .unwrap();
-    s.set_location(Some("main".into()), Some("/repo".into()));
-    let plan = s.discard_plan("feat").unwrap();
-    assert_eq!(plan.handoffs, [a]);
-    assert_eq!(plan.over_budget, None);
-    assert_eq!(plan.refusal(), None);
-    s.discard_branch("feat").unwrap();
-    assert!(pending(&s).contains(&a));
-}
-
-/// Tokens the handoff of session `id` takes at the start of a session.
-fn handoff_tokens(s: &Store, id: i64) -> usize {
-    use nomd_core::context::{DEFAULT_COUNTER, TokenCounter};
-    DEFAULT_COUNTER.tokens(&nomd_core::render::handoff(
-        &s.get_session(id).unwrap().unwrap(),
-    ))
-}
-
-/// `taken_over` events of session `id`'s handoff on `branch`, and how many
-/// of them are not reverted.
-fn take_over_events(s: &Store, id: i64, branch: &str) -> (i64, i64) {
-    s.connection()
-        .query_row(
-            "SELECT count(*), count(*) - count(reverted_at) FROM events
-              WHERE target_type = 'session' AND target_id = ?1
-                AND field = 'taken_over' AND branch = ?2",
-            rusqlite::params![id.to_string(), branch],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap()
-}
-
-/// #345, from the review: a handoff closed on the branch, written again by
-/// its session (pending again, #211) and closed there again has two
-/// `taken_over` events on the branch. The discard puts it back, and counts
-/// it, once: counted twice, it would refuse a discard that fits.
-#[test]
-fn a_handoff_closed_twice_on_the_branch_is_put_back_once() {
-    let mut s = store();
-    s.set_base_branch("main").unwrap();
-    start(&mut s, "a");
-    let a = s
-        .record_session(
-            &"Did a long piece of A on main. ".repeat(140),
-            "Go on with A",
-        )
-        .unwrap();
-
-    s.set_location(Some("feat".into()), Some("/wt/feat".into()));
-    start(&mut s, "b");
-    s.close_handoff(a).unwrap();
-    let b = s
-        .record_session(&"Tried B on feat, at length. ".repeat(60), "Drop feat")
-        .unwrap();
-
-    // A's session writes its handoff again, on main: pending again.
-    s.set_location(Some("main".into()), Some("/repo".into()));
-    s.start_session(Some("a")).unwrap();
-    s.record_session(
-        &"Did a longer piece of A on main. ".repeat(135),
-        "Go on with A, again",
-    )
-    .unwrap();
-    assert_eq!(pending(&s), vec![b, a]);
-
-    // Closed again on feat.
-    s.set_location(Some("feat".into()), Some("/wt/feat".into()));
-    s.start_session(Some("b")).unwrap();
-    s.close_handoff(a).unwrap();
-    assert_eq!(pending(&s), vec![b]);
-    assert_eq!(take_over_events(&s, a, "feat"), (2, 2));
-
-    // Once fits; twice would not.
-    let (now, back) = (handoff_tokens(&s, b), handoff_tokens(&s, a));
-    assert!(now + back <= 3500 && now + 2 * back > 3500, "{now} {back}");
-
-    s.set_location(Some("main".into()), Some("/repo".into()));
-    let plan = s.discard_plan("feat").unwrap();
-    assert_eq!(plan.handoffs, [a], "put back once");
-    assert_eq!(plan.over_budget, None, "counted once, it fits");
+    assert_eq!(s.discard_plan("feat").unwrap().handoffs, [a]);
     let done = s.discard_branch("feat").unwrap();
     assert_eq!(done.handoffs, [a]);
     assert_eq!(pending(&s), vec![b, a]);
-    // Both closes reverted, one put back.
-    assert_eq!(take_over_events(&s, a, "feat"), (2, 0));
-    assert_eq!(take_over_events(&s, a, "discard:feat"), (1, 1));
+    assert!(s.get_session(a).unwrap().unwrap().taken_over_at.is_none());
+    let after = start_tokens(&s);
+    assert!(after > 3500, "{before} -> {after}");
+    assert!(s.discard_plan("feat").is_err(), "discarded");
+
+    // The next start reads each whole, or names it as left out.
+    let t = start(&mut s, "c");
+    assert!(utf16_len(&t) <= START_CHARS, "{} characters", utf16_len(&t));
+    for id in [a, b] {
+        assert!(handoff_at_start(&s, &t, id).is_some(), "session {id}: {t}");
+    }
+
+    // A session that got neither records its own: refused, as a brief is,
+    // naming the handoffs to close.
+    s.start_session(Some("d")).unwrap();
+    let err = s
+        .record_session("short", "nothing")
+        .unwrap_err()
+        .to_string();
+    for part in [
+        "past the 3500".to_owned(),
+        "close_handoff".to_owned(),
+        format!("session {a}"),
+        format!("session {b}"),
+    ] {
+        assert!(err.contains(&part), "{part:?} in {err}");
+    }
+    assert!(s.set_brief("A short brief.").is_err());
+    // Closing feat's own, whose work the discard reverted, makes room.
+    s.close_handoff(b).unwrap();
+    s.record_session("short", "nothing").unwrap();
 }
 
-/// #345, from the review: when the handoffs a discard puts back take the
-/// start past its budget even alone, no handoff closed nor brief shortened
-/// makes room. The error says so, and that the branch stays active,
-/// instead of naming handoffs to close that would not do.
+/// #345, the owner's answer: handoffs put back that take the start past
+/// its budget even alone, with nothing pending to close and no brief, are
+/// put back too (refused, the discard could never be applied). The start
+/// leaves out whole what does not fit under the harness's limit, named
+/// for `todo`.
 #[test]
-fn a_discard_whose_handoffs_do_not_fit_even_alone_says_no_close_makes_room() {
+fn a_discard_puts_back_handoffs_past_the_budget_even_alone() {
+    use nomd_core::context::{START_CHARS, utf16_len};
     let mut s = store();
     s.set_base_branch("main").unwrap();
     start(&mut s, "a");
@@ -2261,111 +2179,82 @@ fn a_discard_whose_handoffs_do_not_fit_even_alone_says_no_close_makes_room() {
     s.start_session(Some("b")).unwrap();
     s.close_handoff(c).unwrap();
     let b = s.record_session("Tried on feat", "Drop feat").unwrap();
-    assert_eq!(pending(&s), vec![b]);
+    // feat's own closed too: nothing pending, no brief.
+    s.close_handoff(b).unwrap();
+    assert_eq!(pending(&s), Vec::<i64>::new());
+    assert_eq!(start_tokens(&s), 0);
 
     s.set_location(Some("main".into()), Some("/repo".into()));
-    let plan = s.discard_plan("feat").unwrap();
-    assert_eq!(plan.handoffs, [a, c]);
-    let over = plan.over_budget.clone().expect("past the budget");
-    assert_eq!(over.back, handoff_tokens(&s, a) + handoff_tokens(&s, c));
-    assert!(over.back > 3500 && over.never_fits(), "{over:?}");
-    let why = plan.refusal().unwrap();
-    let err = s.discard_branch("feat").unwrap_err().to_string();
-    assert_eq!(err, why);
-    for part in [
-        format!("the handoffs of sessions {a}, {c}"),
-        format!("They take {} tokens by themselves", over.back),
-        "no handoff closed nor brief shortened makes room".to_owned(),
-        "this discard cannot be applied, and feat stays active".to_owned(),
-        "`nomd branch merged feat`".to_owned(),
-    ] {
-        assert!(err.contains(&part), "{part:?} in {err}");
-    }
-    assert!(
-        !err.contains("close_handoff") && !err.contains("discard again"),
-        "{err}"
-    );
+    assert_eq!(s.discard_plan("feat").unwrap().handoffs, [a, c]);
+    s.discard_branch("feat").unwrap();
+    assert_eq!(pending(&s), vec![c, a]);
+    assert!(start_tokens(&s) > 3500, "{}", start_tokens(&s));
 
-    // Indeed: with feat's handoff closed and no brief, it is still refused.
-    s.close_handoff(b).unwrap();
-    let plan = s.discard_plan("feat").unwrap();
-    let over = plan.over_budget.expect("still past the budget");
-    assert!(over.now == 0 && over.never_fits(), "{over:?}");
-    assert!(s.discard_branch("feat").is_err());
-    assert!(s.discard_plan("feat").is_ok(), "still active");
+    // Together they do not fit under the harness's limit: one is left out
+    // whole, named, and not counted as given; the other comes whole.
+    let t = start(&mut s, "d");
+    assert!(utf16_len(&t) <= START_CHARS, "{} characters", utf16_len(&t));
+    let at = [a, c].map(|id| handoff_at_start(&s, &t, id));
+    assert!(at.iter().all(Option::is_some), "{at:?}: {t}");
+    assert!(at.contains(&Some(false)), "one left out: {t}");
+    for (id, whole) in [a, c].into_iter().zip(at) {
+        assert_eq!(s.handoff_given(id).unwrap(), whole == Some(true), "{id}");
+    }
 }
 
-/// The handoffs of `the_handoffs_to_close_are_closed_from_another_branch`:
-/// A from main closed on feat, feat's own B, short, and M from main,
-/// pending (its session never got B). Putting A back takes the start past
-/// its budget; closing M makes room, closing B does not.
-fn closed_on_feat_and_pending_on_main() -> (Store, i64, i64, i64) {
+/// `taken_over` events of session `id`'s handoff on `branch`, and how many
+/// of them are not reverted.
+fn take_over_events(s: &Store, id: i64, branch: &str) -> (i64, i64) {
+    s.connection()
+        .query_row(
+            "SELECT count(*), count(*) - count(reverted_at) FROM events
+              WHERE target_type = 'session' AND target_id = ?1
+                AND field = 'taken_over' AND branch = ?2",
+            rusqlite::params![id.to_string(), branch],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+}
+
+/// #345, from the review: a handoff closed on the branch, written again by
+/// its session (pending again, #211) and closed there again has two
+/// `taken_over` events on the branch. The discard puts it back once, with
+/// one event, and marks both closes reverted.
+#[test]
+fn a_handoff_closed_twice_on_the_branch_is_put_back_once() {
     let mut s = store();
     s.set_base_branch("main").unwrap();
     start(&mut s, "a");
-    let a = s
-        .record_session(
-            &"Did a long piece of A on main. ".repeat(140),
-            "Go on with A",
-        )
-        .unwrap();
+    let a = s.record_session("Did A on main", "Go on with A").unwrap();
+
     s.set_location(Some("feat".into()), Some("/wt/feat".into()));
     start(&mut s, "b");
     s.close_handoff(a).unwrap();
-    let b = s.record_session("Tried on feat", "Drop feat").unwrap();
+    let b = s.record_session("Tried B on feat", "Drop feat").unwrap();
+
+    // A's session writes its handoff again, on main: pending again.
     s.set_location(Some("main".into()), Some("/repo".into()));
-    s.start_session(Some("m")).unwrap();
-    let m = s
-        .record_session(&"Did M on main, at length. ".repeat(130), "Go on with M")
+    s.start_session(Some("a")).unwrap();
+    s.record_session("Did more of A on main", "Go on with A, again")
         .unwrap();
-    assert_eq!(pending(&s), vec![m, b]);
-    let (a_t, b_t, m_t) = (
-        handoff_tokens(&s, a),
-        handoff_tokens(&s, b),
-        handoff_tokens(&s, m),
-    );
-    assert!(b_t + m_t + a_t > 3500, "refused");
-    assert!(m_t + a_t > 3500 && b_t + a_t <= 3500, "{a_t} {b_t} {m_t}");
-    (s, a, b, m)
-}
+    assert_eq!(pending(&s), vec![b, a]);
 
-/// #345, from the review: a pending handoff from elsewhere closed on the
-/// branch being discarded is one more the discard puts back (`plan` cannot
-/// tell that close from the branch's work), so the error says to close the
-/// handoffs it names from another branch.
-#[test]
-fn the_handoffs_to_close_are_closed_from_another_branch() {
-    let (mut s, a, b, m) = closed_on_feat_and_pending_on_main();
-    let err = s.discard_branch("feat").unwrap_err().to_string();
-    for part in [
-        format!("session {b} on feat"),
-        format!("session {m} on main"),
-        "from a branch other than feat".to_owned(),
-        "closed on feat, a handoff from elsewhere is put back too".to_owned(),
-        "then discard again".to_owned(),
-    ] {
-        assert!(err.contains(&part), "{part:?} in {err}");
-    }
-
-    // Closed on feat, M is put back too: still refused.
+    // Closed again on feat.
     s.set_location(Some("feat".into()), Some("/wt/feat".into()));
     s.start_session(Some("b")).unwrap();
-    s.close_handoff(m).unwrap();
+    s.close_handoff(a).unwrap();
+    assert_eq!(pending(&s), vec![b]);
+    assert_eq!(take_over_events(&s, a, "feat"), (2, 2));
+
     s.set_location(Some("main".into()), Some("/repo".into()));
     let plan = s.discard_plan("feat").unwrap();
-    assert_eq!(plan.handoffs, [a, m]);
-    assert!(plan.over_budget.is_some());
-    assert!(s.discard_branch("feat").is_err());
-
-    // Closed from main, as the error says, it makes room.
-    let (mut s, a, b, m) = closed_on_feat_and_pending_on_main();
-    s.start_session(Some("d")).unwrap();
-    s.close_handoff(m).unwrap();
-    let plan = s.discard_plan("feat").unwrap();
-    assert_eq!(plan.handoffs, [a]);
-    assert_eq!(plan.over_budget, None);
-    s.discard_branch("feat").unwrap();
+    assert_eq!(plan.handoffs, [a], "put back once");
+    let done = s.discard_branch("feat").unwrap();
+    assert_eq!(done.handoffs, [a]);
     assert_eq!(pending(&s), vec![b, a]);
+    // Both closes reverted, one put back.
+    assert_eq!(take_over_events(&s, a, "feat"), (2, 0));
+    assert_eq!(take_over_events(&s, a, "discard:feat"), (1, 1));
 }
 
 #[test]
