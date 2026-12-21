@@ -83,6 +83,7 @@
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet};
 
 use crate::{Error, Result};
 
@@ -130,11 +131,12 @@ pub fn scan(text: &str) -> Vec<Secret> {
 fn scan_with(text: &str, braces: &Braces<'_>) -> Vec<Secret> {
     let mut found = Vec::new();
     private_keys(text, &mut found);
-    // Where the private keys start, in order: found before the words, apart
-    // from what the words add (the review of df63ddd: looking for one in
-    // all that was found, at each value, made a text of many secrets cost
-    // the square of their number).
-    let pem: Vec<usize> = found.iter().map(|s| s.start).collect();
+    // Where the private keys start: found before the words, apart from what
+    // the words add, in a set that answers at once (the review of df63ddd:
+    // looking for one in all that was found, at each value, made a text of
+    // many secrets cost the square of their number; the review of c050453:
+    // a search by halves, its log, with a private key at each value).
+    let pem: HashSet<usize> = found.iter().map(|s| s.start).collect();
     let toks = tokens(text);
     for i in 0..toks.len() {
         let (pos, tok) = toks[i];
@@ -142,7 +144,7 @@ fn scan_with(text: &str, braces: &Braces<'_>) -> Vec<Secret> {
         // A private key as the value keeps its kind and its block: the
         // string of `"private_key": "-----BEGIN …"` is whole now (#360).
         for (start, end) in assignments(text, &toks, i, braces) {
-            if pem.binary_search(&start).is_ok() {
+            if pem.contains(&start) {
                 continue;
             }
             // A key of a known format keeps its kind:
@@ -266,8 +268,9 @@ pub fn mask_cut(text: &str, max: usize) -> String {
 /// df63ddd): so short, it is in the text's own words by chance, and masked
 /// in each of them (one letter, at each time it is written) the error would
 /// be made of masks before the cut, its use lost (the review of e8c3a09).
-/// Longer, it is masked inside words too. An empty `value` masks nothing
-/// more.
+/// Longer, it is masked inside words too. It is looked for at every byte it
+/// starts at, where two overlap too (`occurrences`: of `\nnn`, `nn` is the
+/// one after the escape). An empty `value` masks nothing more.
 pub fn mask_cut_with(text: &str, max: usize, value: &str, kind: &'static str) -> String {
     let (read, cut) = head(text, max.saturating_add(CUT_MARGIN));
     let mut found = scan(read);
@@ -275,8 +278,8 @@ pub fn mask_cut_with(text: &str, max: usize, value: &str, kind: &'static str) ->
         let apart = value.chars().count() < APART_BELOW;
         for spelling in spellings(value) {
             found.extend(
-                read.match_indices(spelling.as_str())
-                    .map(|(at, s)| (at, at + s.len()))
+                occurrences(read, &spelling)
+                    .map(|at| (at, at + spelling.len()))
                     .filter(|&(start, end)| !apart || stands_apart(read, start, end))
                     .map(|(start, end)| Secret { start, end, kind }),
             );
@@ -295,6 +298,20 @@ pub fn mask_cut_with(text: &str, max: usize, value: &str, kind: &'static str) ->
 /// Below how many characters [`mask_cut_with`] masks its value only where
 /// it stands apart ([`stands_apart`]).
 const APART_BELOW: usize = 4;
+
+/// Where `pat` starts in `text`, each time, those that overlap included (the
+/// review of c050453: `match_indices` skips them, and of `\nnn` the value
+/// `nn` was seen only at the `n` of the escape, which does not stand apart,
+/// never at the one after it). `pat` is not empty.
+fn occurrences<'a>(text: &'a str, pat: &'a str) -> impl Iterator<Item = usize> + 'a {
+    let mut from = 0;
+    std::iter::from_fn(move || {
+        let at = from + text.get(from..)?.find(pat)?;
+        // On to the next character, not past the match.
+        from = at + text[at..].chars().next().map_or(1, char::len_utf8);
+        Some(at)
+    })
+}
 
 /// Whether bytes `start` to `end` of `text` stand apart: not right after
 /// nor right before a letter or a digit. The letter or digit that ends an
@@ -710,22 +727,38 @@ impl<'a> Braces<'a> {
 /// label in a sentence made it a key):
 /// - not in a string: in quotes opened after a space or a delimiter (not an
 ///   apostrophe, after a letter), up to the closing quote not escaped with
-///   `\`, a backtick or the end of the line, as [`extent`] reads a value;
+///   `\` or the end of the line. Out of braces, a run of backticks ends it
+///   too, as [`extent`] reads a value; in braces left open, the string's
+///   own backticks are its (the review of c050453: two backticks in a
+///   string of a mapping in flow ended it, the `}` after them in it closed
+///   the mapping, and a password of letters on the next line went as
+///   prose); a run that closes the code span it is in ends it still;
 /// - not in a comment, in braces left open: from a `#` or a `//` at the
 ///   start of a line or after a space or a tab to the end of the line, as
 ///   YAML and JS read them (the review of df63ddd: a `}` in a comment closed
 ///   the mapping, and a password after it went as prose);
 /// - in a code span of markdown, only those opened in it, for the names in
-///   it. It opens with a run of backticks and closes with a run as long, as
-///   CommonMark has it, on its line (the review of df63ddd: two backticks
+///   it. As CommonMark has it, a run of backticks opens one when a run as
+///   long follows it in its paragraph ([`closed_runs`]), and that run
+///   closes it, across line breaks (the review of df63ddd: two backticks
 ///   around a `{` were read as two spans, empty, and the `{` between them as
-///   prose, which made a label in a sentence on the next line a key);
+///   prose, which made a label in a sentence on the next line a key; the
+///   review of c050453: the end of the line closed the span, the run that
+///   closed it on the next line opened another, and a `{` between them
+///   stood open past it, which made a label of a form a key). A run that
+///   none follows is backticks, not code: it does not take the rest of the
+///   paragraph, nor of its line, from the braces around it; the braces
+///   opened after it on its line close with the line, as those of a span
+///   left open by mistake (`` See `{a ``);
 /// - out of one, those opened on the lines before too, but not past a blank
 ///   line, in the next paragraph.
 ///
 /// Out of braces a `#` starts nothing: in prose it is a reference (`#12
 /// {user: bob, …}`), and the braces after it are a mapping's.
 fn depths(text: &str) -> Vec<(usize, u32)> {
+    let closed = closed_runs(text);
+    // The next of `closed` that may be where the text is read.
+    let mut next_closed = 0;
     let mut out = Vec::new();
     let mut outer = 0u32;
     // The code span open: the backticks that opened it, and the braces
@@ -738,6 +771,10 @@ fn depths(text: &str) -> Vec<(usize, u32)> {
     let mut prev = ' ';
     // The line so far holds only spaces and tabs, after a line break.
     let mut blank = false;
+    // The fewest braces open out of code at a run of backticks on this line
+    // that no run closes: the line ends with no more open than that, the
+    // braces opened after the run closing with it.
+    let mut loose: Option<u32> = None;
     let mut chars = text.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
         let before = open(code, outer);
@@ -746,29 +783,44 @@ fn depths(text: &str) -> Vec<(usize, u32)> {
             '\r' if chars.peek().is_some_and(|&(_, n)| n == '\n') => continue,
             '\n' | '\r' => {
                 string = None;
-                code = None;
                 comment = false;
+                if let Some(at) = loose.take() {
+                    outer = outer.min(at);
+                }
+                // A blank line ends the paragraph, and what is open in it; a
+                // code span goes on across a line break.
                 if blank {
                     outer = 0;
+                    code = None;
                 }
                 blank = true;
             }
             ' ' | '\t' => {}
-            '`' if string.is_some() && escaped => escaped = false,
             '`' => {
                 blank = false;
                 let mut run = 1;
                 while chars.next_if(|&(_, n)| n == '`').is_some() {
                     run += 1;
                 }
+                while closed.get(next_closed).is_some_and(|&at| at < i) {
+                    next_closed += 1;
+                }
                 if code.is_some_and(|(opened, _)| opened == run) {
                     code = None;
                     string = None;
                     comment = false;
-                } else if string.is_some() {
+                } else if string.is_some() && (escaped || before > 0) {
+                    // The string's own: escaped, or in braces left open.
+                    escaped = false;
+                } else {
                     string = None;
-                } else if !comment && code.is_none() {
-                    code = Some((run, 0));
+                    if !comment && code.is_none() {
+                        if closed.get(next_closed) == Some(&i) {
+                            code = Some((run, 0));
+                        } else {
+                            loose = Some(loose.map_or(outer, |at| at.min(outer)));
+                        }
+                    }
                 }
             }
             _ => {
@@ -812,6 +864,51 @@ fn depths(text: &str) -> Vec<(usize, u32)> {
             out.push((i, now));
         }
     }
+    out
+}
+
+/// Where the runs of backticks of `text` start that a run as long follows
+/// in their paragraph, in order: those that open a code span of markdown, as
+/// CommonMark has it ([`depths`]). Runs and paragraphs are read as
+/// [`depths`] reads them: a run whole, and a line of only spaces and tabs
+/// between two line breaks ends a paragraph. In one pass and one back over
+/// the runs, keeping for each length the paragraph of the last run seen, so
+/// no paragraph costs what those before it held.
+fn closed_runs(text: &str) -> Vec<usize> {
+    // Each run: where it starts, how long it is, and its paragraph.
+    let mut runs: Vec<(usize, usize, usize)> = Vec::new();
+    let mut paragraph = 0;
+    let mut blank = false;
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '\r' if chars.peek().is_some_and(|&(_, n)| n == '\n') => {}
+            '\n' | '\r' => {
+                if blank {
+                    paragraph += 1;
+                }
+                blank = true;
+            }
+            ' ' | '\t' => {}
+            '`' => {
+                blank = false;
+                let mut run = 1;
+                while chars.next_if(|&(_, n)| n == '`').is_some() {
+                    run += 1;
+                }
+                runs.push((i, run, paragraph));
+            }
+            _ => blank = false,
+        }
+    }
+    let mut later: HashMap<usize, usize> = HashMap::new();
+    let mut out = Vec::new();
+    for &(at, run, paragraph) in runs.iter().rev() {
+        if later.insert(run, paragraph) == Some(paragraph) {
+            out.push(at);
+        }
+    }
+    out.reverse();
     out
 }
 
@@ -2782,7 +2879,8 @@ mod tests {
             "{user: bob}\nFill in the user, password: \"Required\"",
             "Set {a, b\n\nFill in the user, password: \"Required\"",
             "Set {a, b\r\n  \r\nFill in the user, password: \"Required\"",
-            // A code span closes at the end of its line, with its braces.
+            // A backtick that none closes: the braces opened after it close
+            // with its line, as a code span left open by mistake.
             "See `{a\nFill in the user, password: \"Required\"",
         ] {
             assert!(scan(text).is_empty(), "{text:?}: {:?}", scan(text));
@@ -3017,24 +3115,152 @@ mod tests {
         assert!(braces.depths.get().is_some());
     }
 
+    /// #691, the review of c050453: two backticks in a string of a mapping
+    /// in flow ended the string, and the `}` after them, in it, closed the
+    /// mapping: on the next line a password of letters went as prose (the
+    /// commit before masked it). In braces left open a string's backticks
+    /// are its own; out of braces a run still ends it, as [`extent`] reads
+    /// a value, and the braces after it count.
+    #[test]
+    fn backticks_in_a_string_in_braces_are_its_own() {
+        let a = "[secret: a password or token assigned to a name]";
+        for (text, want) in [
+            (
+                "{note: \"a``}\",\n password: \"riverstone\", port: 5432}",
+                format!("{{note: \"a``}}\",\n password: \"{a}\", port: 5432}}"),
+            ),
+            (
+                "{note: \"a``}\",\n user: bob, password: \"riverstone\"}",
+                format!("{{note: \"a``}}\",\n user: bob, password: \"{a}\"}}"),
+            ),
+            (
+                "{note: 'a`}', user: bob,\n password: \"riverstone\", port: 5432}",
+                format!("{{note: 'a`}}', user: bob,\n password: \"{a}\", port: 5432}}"),
+            ),
+            (
+                "{\n  note: \"```}\",\n  password: \"riverstone\", port: 5432\n}",
+                format!("{{\n  note: \"```}}\",\n  password: \"{a}\", port: 5432\n}}"),
+            ),
+            // A run as long further on in the paragraph, in a string too.
+            (
+                "{note: \"a``}\",\n password: \"riverstone\", hint: \"``\"}",
+                format!("{{note: \"a``}}\",\n password: \"{a}\", hint: \"``\"}}"),
+            ),
+            // Out of braces a run ends the string: the `{` after it opens.
+            (
+                "say \"hi `{user: bob, password: \"riverstone\"}",
+                format!("say \"hi `{{user: bob, password: \"{a}\"}}"),
+            ),
+        ] {
+            assert_eq!(mask(text), want, "{text:?}");
+            assert!(refuse("the body", text).is_err(), "{text:?}");
+        }
+    }
+
+    /// #691, the review of c050453: the end of a line closed a code span
+    /// before the run that closes it, which on the next line opened
+    /// another: a `{` in the span on that line stood open past it, and a
+    /// label of a form below was refused as a key. A code span goes on
+    /// across line breaks to the run as long that closes it in its
+    /// paragraph; a run that none follows there is backticks, not code, and
+    /// takes nothing from the braces around it.
+    #[test]
+    fn a_code_span_goes_on_across_line_breaks() {
+        let a = "[secret: a password or token assigned to a name]";
+        for text in [
+            "See ``a\n{`` and\nPassword: \"Required\"",
+            "Type `a\n{` then\nPassword: \"Required\"",
+            "Use ``x\r\n{`` to open it, and the user, password: \"Required\"",
+            // The run that would close it is past a blank line: no span,
+            // and the blank line ends the brace.
+            "Use ``{\n\n`` and\nPassword: \"Required\"",
+        ] {
+            assert!(scan(text).is_empty(), "{text:?}: {:?}", scan(text));
+            assert!(refuse("the title", text).is_ok(), "{text:?}");
+        }
+        for (text, want) in [
+            // A mapping in a span laid out on two lines.
+            (
+                "Use ``{user: bob,\npassword: \"riverstone\", port: 5432}`` there",
+                format!("Use ``{{user: bob,\npassword: \"{a}\", port: 5432}}`` there"),
+            ),
+            // A backtick that none follows is no span, on its line or after.
+            (
+                "{user: bob, note: it`s, password: \"riverstone\"}",
+                format!("{{user: bob, note: it`s, password: \"{a}\"}}"),
+            ),
+            (
+                "{user: bob, it`s\n password: \"riverstone\", port: 5432}",
+                format!("{{user: bob, it`s\n password: \"{a}\", port: 5432}}"),
+            ),
+            // Those opened after it close with its line, not those before.
+            (
+                "{\n user: bob, it`s {x\n password: \"riverstone\", port: 5432}",
+                format!("{{\n user: bob, it`s {{x\n password: \"{a}\", port: 5432}}"),
+            ),
+        ] {
+            assert_eq!(mask(text), want, "{text:?}");
+            assert!(refuse("the body", text).is_err(), "{text:?}");
+        }
+        // Runs whole, matched by length in their paragraph: `b`'s; not the
+        // two of two backticks, a blank line between them.
+        assert_eq!(closed_runs("a `b` ``c\n\n`` d ``` `"), vec![2]);
+        assert_eq!(closed_runs("``a\r\n \r\n``"), Vec::<usize>::new());
+        assert_eq!(closed_runs("``a\r\nb``"), vec![0]);
+    }
+
     /// #691, the review of df63ddd: at each value found, the private keys
     /// were looked for in all that was found before it: a text of many
     /// secrets (a `{` and many lines with a field and a password in quotes)
     /// cost the square of their number. The time test before had only texts
     /// with none. Measured in a debug build: 40 thousand took 6.5 s before
     /// and 60 thousand 11.4 s (the square growing); 80 thousand take some
-    /// 2.5 s now.
+    /// 2.5 s now. The review of c050453: nor did it have private keys, each
+    /// looked for at a value (by halves then, at once now), with an
+    /// assignment after it; nor code spans of many lines. 40 thousand of
+    /// those with a private key take some 3 s (the line is longer).
     #[test]
     fn many_secrets_are_found_in_linear_time() {
-        for unit in [
-            "  user: bob, password: \"riverstone\",\n",
-            "  password: \"riverstone\", port: 5432\n",
-            "password=hunter22 ",
-            "\"token\": \"riverstone\", ",
+        let pem = "-----BEGIN PRIVATE KEY-----\\nMIIEvAIBADANSyntheticKeyMaterial0\\n\
+                   -----END PRIVATE KEY-----\\n";
+        // Each unit, the secrets in it, and how many times it is written.
+        for (unit, each, times) in [
+            (
+                "  user: bob, password: \"riverstone\",\n".to_owned(),
+                1,
+                80_000,
+            ),
+            (
+                "  password: \"riverstone\", port: 5432\n".to_owned(),
+                1,
+                80_000,
+            ),
+            ("password=hunter22 ".to_owned(), 1, 80_000),
+            ("\"token\": \"riverstone\", ".to_owned(), 1, 80_000),
+            (
+                format!("  \"private_key\": \"{pem}\", password=hunter22,\n"),
+                2,
+                40_000,
+            ),
+            (
+                format!("{}token=hunter22\n", pem.replace("\\n", "\n")),
+                2,
+                40_000,
+            ),
+            (
+                "  ``{x,\n  password: \"riverstone\", port: 5432}``\n".to_owned(),
+                1,
+                80_000,
+            ),
         ] {
-            let text = format!("{{\n{}}}", unit.repeat(80_000));
+            let text = format!("{{\n{}}}", unit.repeat(times));
             let start = std::time::Instant::now();
-            assert_eq!(scan(&text).len(), 80_000, "{unit:?}");
+            let found = scan(&text);
+            assert_eq!(found.len(), times * each, "{unit:?}");
+            if unit.contains("-----BEGIN") {
+                let keys = found.iter().filter(|s| s.kind == PRIVATE_KEY).count();
+                assert_eq!(keys, times, "{unit:?}");
+            }
             let took = start.elapsed();
             assert!(
                 took < std::time::Duration::from_secs(10),
@@ -3261,6 +3487,38 @@ mod tests {
         }
         assert!(ends_escape(r"\n") && ends_escape(r"a\\t") && ends_escape(r"\u001b"));
         assert!(!ends_escape("n") && !ends_escape(r"\u01b") && !ends_escape(r"\x"));
+    }
+
+    /// #691, the review of c050453: of `\nnn`, `match_indices` gave the
+    /// value `nn` only at the `n` of the escape, where it does not stand
+    /// apart, and skipped the one after it, which went as it was. Every
+    /// byte it starts at is looked at, where two overlap too.
+    #[test]
+    fn a_short_value_is_looked_for_where_two_overlap() {
+        const KIND: &str = "the key";
+        let k = "[secret: the key]";
+        let with = |t: &str, v: &str| mask_cut_with(t, 200, v, KIND);
+        for (value, text, want) in [
+            (
+                "nn",
+                r#"{"detail": "bad key:\nnn"}"#,
+                format!(r#"{{"detail": "bad key:\n{k}"}}"#),
+            ),
+            ("nnn", r#""a\r\nnnn""#, format!(r#""a\r\n{k}""#)),
+            ("tt", r#""\ttt, \\ttt""#, format!(r#""\t{k}, \\t{k}""#)),
+            ("bb", r#""\bbb""#, format!(r#""\b{k}""#)),
+            // Not only after an escape: the first one is inside a word.
+            ("a-a", "ba-a-a here", format!("ba-{k} here")),
+        ] {
+            assert_eq!(with(text, value), want, "{text}");
+        }
+        // Inside a word it is still not masked.
+        for text in [r"\nnnx", "annn", r"\xnn"] {
+            assert_eq!(with(text, "nn"), text, "{text}");
+        }
+        assert_eq!(occurrences("aaaa", "aa").collect::<Vec<_>>(), [0, 1, 2]);
+        assert_eq!(occurrences("çççx", "çç").collect::<Vec<_>>(), [0, 2]);
+        assert_eq!(occurrences("abc", "x").count(), 0);
     }
 
     #[test]

@@ -456,10 +456,14 @@ mod tests {
              the user, password: \"Required\""
                 .into(),
         );
+        // #691, the review of c050453: nor one on the line after a string of
+        // the mapping with backticks and a `}` in it.
+        flow.resolution = Some("{note: \"a``}\",\n user: bob, password: \"stonewall\"}".into());
         let req = request("m", &flow, "x");
         let sent = req.to_string();
         assert!(!sent.contains("riverstone"), "{sent}");
         assert!(!sent.contains("mesa azul"), "{sent}");
+        assert!(!sent.contains("stonewall"), "{sent}");
         // A label in a sentence after a `{` in a code span of two backticks
         // goes as it is.
         assert!(

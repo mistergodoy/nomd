@@ -742,7 +742,9 @@ pub(crate) mod tests {
     #[test]
     fn a_short_key_after_an_escaped_line_break_is_masked() {
         let k = "[secret: the TypeSafe API key]";
-        for key in ["k9", "abc", "x"] {
+        // #691, the review of c050453: `nn` after the `n` of `\n`, and `tt`
+        // after the `t` of `\t`, overlap the escape's letter.
+        for key in ["k9", "abc", "x", "nn", "tt"] {
             let (url, server) = serve(
                 "500 Internal Server Error",
                 json!({"error": format!("bad key:\n{key}"), "auth": format!("\t{key}")})
