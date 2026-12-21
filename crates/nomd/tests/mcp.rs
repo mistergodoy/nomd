@@ -2599,14 +2599,15 @@ fn a_reading_of_a_note_rewritten_since_does_not_make_it_a_decision() {
     c.close();
 }
 
-/// Review of abed461 (#668), finding 2: the agent reads a discarded note
-/// against the objective, the owner clears the objective, and the agent
-/// makes the note a decision with that reading. Refused (a reading of an
-/// objective there is not), nothing changed: before, it was converted
-/// unchecked, and with the objective set again and the note reopened the
-/// decision held with no check.
+/// Review of fc18780 (#668), finding 2: with no objective, a discarded
+/// note is not made a decision either, with the agent's reading of an
+/// objective cleared since (review of abed461) or without one. Before, it
+/// was made a discarded decision with no check, and once the objective was
+/// set again the status change that reopened it made it hold with no check
+/// nor question. Nothing changed: reopened, it is a note still, which a
+/// conversion checks.
 #[test]
-fn a_reading_of_an_objective_cleared_since_does_not_make_a_discarded_note_a_decision() {
+fn a_discarded_note_is_not_made_a_decision_with_no_objective_either() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("state.db");
     let objective = "Never lose an upload.";
@@ -2625,32 +2626,120 @@ fn a_reading_of_an_objective_cleared_since_does_not_make_a_discarded_note_a_deci
     let version = nomd_core::objective_version(objective);
     let mut c = Client::spawn(&db);
     c.initialize();
+    let read = json!({
+        "id": 1,
+        "kind": "decision",
+        "objective": "agrees",
+        "objective_version": version,
+        "item_version": nomd_core::item_version(title, None)
+    });
+    for args in [read, json!({"id": 1, "kind": "decision"})] {
+        let refused = c.refused("update_item", args);
+        assert!(
+            refused.starts_with("not changed: item 1 is discarded (#668)")
+                && refused
+                    .ends_with("Reopen it first, and then make it a decision: it is checked then"),
+            "{refused}"
+        );
+    }
+    // The objective set again and the note reopened: a note still, and
+    // made a decision it is checked (with no judge, the agent's reading).
+    {
+        let mut s = Store::open(&db, Actor::default()).unwrap();
+        s.set_objective(objective).unwrap();
+        s.set_status(1, nomd_core::Status::Open, None).unwrap();
+        assert_eq!(s.get_item(1).unwrap().kind, nomd_core::Kind::Note);
+    }
+    let refused = c.refused("update_item", json!({"id": 1, "kind": "decision"}));
+    assert!(
+        refused.starts_with("not changed: no judge runs here"),
+        "{refused}"
+    );
+    c.close();
+    let s = Store::open(&db, Actor::default()).unwrap();
+    assert_eq!(s.get_item(1).unwrap().kind, nomd_core::Kind::Note);
+    assert_eq!(s.list_items(&Default::default()).unwrap().len(), 1);
+}
+
+/// Review of fc18780 (#668), finding 1: with no judge, the agent reads a
+/// note against the objective, another process makes it a decision before
+/// the agent's update reads it, and the agent makes it a decision with a
+/// new body and its reading of it as diverging. Refused, nothing changed,
+/// no question: before, the update went through as an edit of that
+/// decision, the body written over it, the reading's versions not looked
+/// at and its divergence not put to the owner. Without the kind, an edit.
+#[test]
+fn a_note_another_write_made_a_decision_before_the_update_is_not_overwritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let objective = "Never lose an upload.";
+    let title = "Uploads are kept a week";
+    {
+        let mut s = Store::open(&db, Actor::default()).unwrap();
+        s.set_objective(objective).unwrap();
+        s.create_item(nomd_core::NewItem::new(nomd_core::Kind::Note, title))
+            .unwrap();
+    }
+    let version = nomd_core::objective_version(objective);
+    let mut c = Client::spawn(&db);
+    c.initialize();
+    // The agent reads it with the body it gives: the refusal brings the
+    // text and its version.
+    let diverging = "Then deleted, whatever was asked.";
+    let item = nomd_core::item_version(title, Some(diverging));
+    let refused = c.refused(
+        "update_item",
+        json!({"id": 1, "kind": "decision", "body": diverging}),
+    );
+    assert!(
+        refused.starts_with("not changed: no judge runs here")
+            && refused.contains(&format!("item_version: \"{item}\"")),
+        "{refused}"
+    );
+    // Another process makes it a decision before the agent's update.
+    assert!(
+        Store::open(&db, Actor::default())
+            .unwrap()
+            .update_item(
+                1,
+                nomd_core::ItemPatch {
+                    kind: Some(nomd_core::Kind::Decision),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+    );
     let refused = c.refused(
         "update_item",
         json!({
             "id": 1,
             "kind": "decision",
-            "objective": "agrees",
+            "body": diverging,
+            "objective": "diverges",
             "objective_version": version,
-            "item_version": nomd_core::item_version(title, None)
+            "item_version": item
         }),
     );
     assert!(
-        refused.starts_with(&format!(
-            "not changed: you gave your reading of the decision against the project objective \
-             (version {version}), and the project has no objective now"
-        )) && refused.ends_with(
-            "make it a decision again without objective, objective_version and item_version."
-        ),
+        refused.starts_with(
+            "not changed: item 1 is a decision already, and the update says it makes it one \
+             (#668): another write may have made it one since you read it"
+        ) && refused.contains("here it would count for nothing")
+            && refused.ends_with(
+                "update it without kind, objective, objective_version and item_version."
+            ),
         "{refused}"
     );
+    {
+        let s = Store::open(&db, Actor::default()).unwrap();
+        let kept = s.get_item(1).unwrap();
+        assert_eq!((kept.kind, kept.body), (nomd_core::Kind::Decision, None));
+        assert_eq!(s.list_items(&Default::default()).unwrap().len(), 1);
+    }
+    // Without the kind, an edit of the decision, as any other.
+    let out = c.ok("update_item", json!({"id": 1, "body": diverging}));
+    assert_eq!(out, "updated #1");
     c.close();
-    // The objective set again and the note reopened: a note still, which
-    // a conversion checks.
-    let mut s = Store::open(&db, Actor::default()).unwrap();
-    s.set_objective(objective).unwrap();
-    s.set_status(1, nomd_core::Status::Open, None).unwrap();
-    assert_eq!(s.get_item(1).unwrap().kind, nomd_core::Kind::Note);
 }
 
 /// Review of 39a57ad (#668): the owner clears the objective after the

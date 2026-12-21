@@ -1334,17 +1334,18 @@ impl Store {
     /// `decide` is called for an item that is a decision already too
     /// (review of abed461: one another write made a decision while the
     /// caller checked it as becoming one was patched with no word of the
-    /// check, its text included): the item it is given says so, and the
-    /// caller, which knows what it checked, tells whether the patch holds.
+    /// check, its text included; review of fc18780: one another write made
+    /// a decision before the caller read it was patched as an edit, the
+    /// agent's reading of it as becoming one taken by nothing): the item it
+    /// is given says so, and the caller, which knows what it checked and
+    /// what the patch says, tells whether the patch holds.
     ///
-    /// A discarded item is not made a decision while the project has an
-    /// objective (review of 39a57ad): discarded, the decision would not
+    /// A discarded item is not made a decision (review of 39a57ad, and of
+    /// fc18780 with no objective too): discarded, the decision would not
     /// hold, and nothing would check it when a status change reopens it, so
-    /// it would come to hold unchecked. Reopened first, it is made a
-    /// decision as any other item is, checked. With no objective there is
-    /// nothing to check it against, and `decide` is given none (review of
-    /// abed461: what it refuses there, such as an agent's reading of an
-    /// objective cleared since, is refused for a discarded item too).
+    /// it would come to hold unchecked, against the objective as it is then
+    /// (one set after the change, when there was none, included). Reopened
+    /// first, it is made a decision as any other item is, checked.
     ///
     /// The web's edit form does not come here: its edits are the owner's,
     /// who would answer the question. Returns whether anything changed and
@@ -1359,13 +1360,12 @@ impl Store {
             let cur = s.get_item(id)?;
             let ask = if patch.kind == Some(Kind::Decision) {
                 let objective = s.objective()?;
-                let becomes = cur.kind != Kind::Decision;
-                if becomes && cur.status == Status::Discarded && objective.is_some() {
+                if cur.kind != Kind::Decision && cur.status == Status::Discarded {
                     return Err(Error::invalid(format!(
-                        "not changed: item {id} is discarded, and the project has an objective \
-                         (#668): a decision made of it would not hold, and reopened it would \
-                         hold with no check against the objective. Reopen it first, and then \
-                         make it a decision: it is checked then"
+                        "not changed: item {id} is discarded (#668): a decision made of it would \
+                         not hold, and reopened it would hold with no check against the project \
+                         objective as it is then. Reopen it first, and then make it a decision: \
+                         it is checked then"
                     )));
                 }
                 decide(&cur, objective.as_deref())?

@@ -1434,6 +1434,24 @@ fn an_item_made_a_decision_is_checked_against_the_objective() {
     let shown = ok(d, &db, &["show", "2"]);
     assert!(shown.contains("status: awaiting_owner"), "{shown}");
     assert!(ok(d, &db, &["show", "1"]).contains("kind: decision"));
+    // Review of fc18780: --kind decision on an item that is a decision
+    // already (another write may have made it one since it was read) is
+    // refused, nothing changed; without --kind, an edit.
+    let out = nomd(
+        d,
+        &db,
+        &["update", "1", "--kind", "decision", "-b", "Then dropped."],
+    );
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("not changed: item 1 is a decision already")
+            && err.contains("update it without --kind."),
+        "{err}"
+    );
+    assert!(!ok(d, &db, &["show", "1"]).contains("Then dropped."));
+    ok(d, &db, &["update", "1", "-b", "Then dropped."]);
+    assert!(ok(d, &db, &["show", "1"]).contains("Then dropped."));
     // With Jev: what it reads decides, as for a new decision.
     let judged = |body: &str, args: &[&str]| {
         let url = serve_always(body.into());

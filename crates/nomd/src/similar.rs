@@ -45,10 +45,15 @@
 //! recorded, and an edited decision is not checked for what it
 //! contradicts. That update is refused when another write changed the
 //! item's text while the check read it, and a discarded item is not made a
-//! decision while the project has an objective: reopened, it would hold
-//! unchecked (review of 39a57ad). It is refused too when another write made
-//! the item a decision while it was checked (review of abed461: the update
-//! would write its text over that decision with no word of the check). A
+//! decision: reopened, it would hold unchecked (review of 39a57ad; review
+//! of fc18780: with no objective too, since one set before it is reopened
+//! would not check it). It is refused too when another write made the item
+//! a decision while it was checked (review of abed461: the update would
+//! write its text over that decision with no word of the check), and when
+//! the item is a decision already as the update begins: the update says it
+//! makes the item one, and another write may have made it one since it was
+//! read (review of fc18780: the update was an edit, its text written over
+//! that decision and the agent's reading of it taken by nothing). A
 //! decision promoted from a review round
 //! (`nomd round promote`, [`promote`]) is checked with the request that
 //! asks whether it is already recorded.
@@ -70,12 +75,12 @@
 //! refused, as Jev's reading of an objective that changed meanwhile is
 //! (review of fab0c21), and so is a reading given when there is no
 //! objective as the decision is written (cleared since it was read: review
-//! of 39a57ad), a discarded item's included (review of abed461). On an
-//! update that makes an item a decision, the reading names the version of
-//! the item's text it read too (`nomd_core::item_version`, which the
-//! refusals show with the text), and is refused when another write changed
-//! the text since (review of abed461: with no judge, nothing else read the
-//! text the decision is made with). With a judge, the agent's reading may
+//! of 39a57ad). On an update that makes an item a decision, the reading
+//! names the version of the item's text it read too
+//! (`nomd_core::item_version`, which the refusals show with the text), and
+//! is refused when another write changed the text since (review of
+//! abed461: with no judge, nothing else read the text the decision is made
+//! with). With a judge, the agent's reading may
 //! come too: a divergence it reads goes to the owner even when Jev does
 //! not read one, and the question says what Jev read. A failure or a
 //! timeout never stops the creation, but for a decision while the judge
@@ -1245,10 +1250,9 @@ pub struct Retyped {
     pub objective: Option<String>,
     /// The item was discarded when the update began: the judge is not
     /// asked about it ([`retype_check`]), since the write refuses to make
-    /// it a decision while the project has an objective, and with none
-    /// there is nothing to read it against. It still goes through
-    /// [`decide`] in the write (review of abed461: an agent's reading of
-    /// an objective cleared since converted it).
+    /// a discarded item a decision (review of 39a57ad; review of fc18780:
+    /// with no objective too), and refuses one reopened meanwhile
+    /// ([`retype`]: the judge was not asked about it).
     pub discarded: bool,
 }
 
@@ -1310,6 +1314,37 @@ pub fn retype_check(judge: Option<&dyn SimilarJudge>, item: Retyped) -> Result<R
     Ok(Retype { item, read, found })
 }
 
+/// Why an update that says it makes item `id` a decision (kind decision)
+/// is refused when the item is one already as the update begins (#668,
+/// review of fc18780): another write may have made it one since the
+/// caller read it, checked with the text it had then, and the update,
+/// which would be an edit of that decision (not checked against the
+/// objective, #673), would write what it gives over it with no check, and
+/// with no word that the conversion it asked for did not happen: the
+/// agent's reading of it as becoming one (`with_reading`) counted for
+/// nothing, its versions not looked at and its divergence not asked
+/// about. An edit of a decision does not give the kind.
+fn already_a_decision(id: i64, with_reading: bool, via: Via) -> String {
+    let without = match (via, with_reading) {
+        (Via::Mcp, false) => "kind",
+        (Via::Mcp, true) => "kind, objective, objective_version and item_version",
+        (Via::Cli, false) => "--kind",
+        (Via::Cli, true) => "--kind, --objective, --objective-version and --item-version",
+    };
+    let reading = if with_reading {
+        " Your reading of it against the project objective counts only on an update that makes \
+         an item a decision: here it would count for nothing."
+    } else {
+        ""
+    };
+    format!(
+        "not changed: item {id} is a decision already, and the update says it makes it one \
+         (#668): another write may have made it one since you read it, and what the update gives \
+         would be written over that decision with no check against the project objective.\
+         {reading} Look at the decision as it is now; to change it, update it without {without}."
+    )
+}
+
 /// Applies `patch` to item `id` once the check of what it makes a
 /// decision is over (#668, review of aff91a9: `nomd update --kind
 /// decision` and `update_item` made an open note a decision with no check,
@@ -1326,10 +1361,13 @@ pub fn retype_check(judge: Option<&dyn SimilarJudge>, item: Retyped) -> Result<R
 /// began and reopened since (the judge was not asked about it). So is one
 /// another write made a decision while the check read it (review of
 /// abed461: the update no longer made it one, and what it gives, its text
-/// included, was written over that decision with no word of the check).
-/// The agent's reading names the version of the text the update leaves
-/// ([`Text`]). Returns whether anything changed and, when the decision
-/// went to the owner, the task and who asked.
+/// included, was written over that decision with no word of the check),
+/// and one that was a decision already as the update began
+/// ([`already_a_decision`], review of fc18780: another write may have
+/// made it one before, and the update was an edit, the agent's reading
+/// taken by nothing). The agent's reading names the version of the text
+/// the update leaves ([`Text`]). Returns whether anything changed and,
+/// when the decision went to the owner, the task and who asked.
 pub fn retype(
     store: &mut Store,
     id: i64,
@@ -1342,9 +1380,15 @@ pub fn retype(
     let (title, body) = (patch.title.clone(), patch.body.clone());
     let (changed, task) = store.update_decision_with(id, patch, |cur, now| {
         let check = match (check, cur.kind == Kind::Decision) {
-            // A decision when the update began: an edit, which is not
-            // checked against the objective (#673).
-            (None, true) => return Ok(None),
+            // A decision when the update began, which says it makes it
+            // one (review of fc18780).
+            (None, true) => {
+                return Err(nomd_core::Error::Invalid(already_a_decision(
+                    id,
+                    own.is_some(),
+                    via,
+                )));
+            }
             (None, false) => {
                 return Err(nomd_core::Error::Invalid(format!(
                     "not changed: item {id} changed while it was being updated, and the update \
@@ -3088,11 +3132,68 @@ mod tests {
         let kept = s.get_item(n).unwrap();
         assert_eq!((kept.kind, kept.body), (Kind::Decision, None));
         assert_eq!(s.list_items(&Default::default()).unwrap().len(), tasks);
+        // Review of fc18780, finding 1: another write makes the note a
+        // decision before the update reads it (no check: a decision
+        // already), and the update, with a body and the agent's reading of
+        // it as diverging, says it makes it one: refused, with or without
+        // the reading, nothing written and no question (it went through as
+        // an edit, the body over the decision and the reading taken by
+        // nothing). Without the kind, an edit, not checked (#673).
+        let month = "Uploads are kept a month";
+        let n = note(&mut s, month);
+        assert!(s.update_item(n, to_decision()).unwrap());
+        assert!(retyped(&s, n, &with_body()).unwrap().is_none());
+        let tasks = s.list_items(&Default::default()).unwrap().len();
+        let diverges = AgentReading {
+            reading: OwnReading::Diverges,
+            version: Some(version.clone()),
+            item: Some(nomd_core::item_version(
+                month,
+                Some("Then deleted, whatever was asked."),
+            )),
+        };
+        for (via, own, without) in [
+            (
+                Via::Mcp,
+                Some(&diverges),
+                "update it without kind, objective, objective_version and item_version.",
+            ),
+            (
+                Via::Cli,
+                Some(&diverges),
+                "update it without --kind, --objective, --objective-version and --item-version.",
+            ),
+            (Via::Mcp, None, "update it without kind."),
+            (Via::Cli, None, "update it without --kind."),
+        ] {
+            let err = retype(&mut s, n, with_body(), None, own, via)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(
+                err.starts_with(&format!(
+                    "not changed: item {n} is a decision already, and the update says it makes \
+                     it one (#668)"
+                )) && err.ends_with(without)
+                    && err.contains("here it would count for nothing") == own.is_some(),
+                "{err}"
+            );
+        }
+        let kept = s.get_item(n).unwrap();
+        assert_eq!((kept.kind, kept.body), (Kind::Decision, None));
+        assert_eq!(s.list_items(&Default::default()).unwrap().len(), tasks);
+        let edit = nomd_core::ItemPatch {
+            kind: None,
+            ..with_body()
+        };
+        assert!(retyped(&s, n, &edit).unwrap().is_none());
+        let (changed, asked) = retype(&mut s, n, edit, None, None, Via::Mcp).unwrap();
+        assert!(changed && asked.is_none());
         // Review of 39a57ad, finding 2: a discarded note made a decision
-        // would not hold, and reopened would hold unchecked: while the
-        // project has an objective, refused (no judge asked: one that fails
-        // refuses nothing here), and checked once reopened; reopened while
-        // the update ran, refused (it was not asked about).
+        // would not hold, and reopened would hold unchecked: refused (no
+        // judge asked: one that fails refuses nothing here), and checked
+        // once reopened; reopened while the update ran, refused (it was not
+        // asked about).
         let mirrored = "Uploads are mirrored to a second disk";
         let n = note(&mut s, mirrored);
         s.set_status(n, nomd_core::Status::Discarded, None).unwrap();
@@ -3103,9 +3204,9 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(
-            err.starts_with(&format!(
-                "not changed: item {n} is discarded, and the project has an objective"
-            )) && err.ends_with("Reopen it first, and then make it a decision: it is checked then"),
+            err.starts_with(&format!("not changed: item {n} is discarded (#668)"))
+                && err
+                    .ends_with("Reopen it first, and then make it a decision: it is checked then"),
             "{err}"
         );
         assert_eq!(kind(&s, n), Kind::Note);
@@ -3136,12 +3237,12 @@ mod tests {
         .unwrap();
         assert_eq!(asked.map(|(_, by)| by), Some(Asker::Agent(None)));
         assert_eq!(kind(&s, n), Kind::Decision);
-        // With no objective, nothing to check it against: made a decision.
-        // Review of abed461, finding 2: but the agent's reading of the
-        // objective it read before the owner cleared it is refused, a
-        // discarded note's too (it was taken, the note converted, and the
-        // objective set again and the note reopened, the decision held
-        // unchecked); nothing changed. Without the reading, made one.
+        // With no objective, nothing to check it against. Review of
+        // fc18780, finding 2: a discarded note is not made a decision with
+        // no objective either, with the agent's reading or without (made
+        // one, the objective set again and the decision reopened, it held
+        // with no check); nothing changed, and reopened it is a note still,
+        // which a conversion checks.
         s.set_objective("").unwrap();
         let compressed = "Uploads are compressed";
         let n = note(&mut s, compressed);
@@ -3151,6 +3252,32 @@ mod tests {
             version: Some(version.clone()),
             item: Some(nomd_core::item_version(compressed, None)),
         };
+        let c = check(&s, n, None).unwrap();
+        for own in [Some(&read_before), None] {
+            let err = retype(&mut s, n, to_decision(), Some(&c), own, Via::Mcp)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(
+                err.starts_with(&format!("not changed: item {n} is discarded (#668)")),
+                "{err}"
+            );
+        }
+        assert_eq!(kind(&s, n), Kind::Note);
+        s.set_objective(objective).unwrap();
+        s.set_status(n, nomd_core::Status::Open, None).unwrap();
+        assert_eq!(kind(&s, n), Kind::Note);
+        let c = check(&s, n, None).unwrap();
+        let err = retype(&mut s, n, to_decision(), Some(&c), None, Via::Mcp)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.starts_with("not changed: no judge runs here"), "{err}");
+        assert_eq!(kind(&s, n), Kind::Note);
+        // Review of abed461, finding 2: the agent's reading of the
+        // objective it read before the owner cleared it is refused, nothing
+        // changed; without the reading, made a decision (an open note).
+        s.set_objective("").unwrap();
         let c = check(&s, n, None).unwrap();
         for (via, without) in [
             (
