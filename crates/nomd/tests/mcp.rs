@@ -2456,14 +2456,33 @@ fn owner_first_text(id: i64, who: &str) -> String {
          a task asks is in its question, not in the title and status the decision's links show: \
          two tasks with one title may ask opposite things. Open each task linked to it that \
          waits on them whole (show {{\"id\": <that task>, \"full\": true}}) and read its \
-         question (asks the owner) and alternatives before you decide: one whose question is \
-         about another change, or one not waiting on them, does not ask about yours. Put it as a \
-         task (create_item with kind task) that says what diverges and the change you meant, \
-         linked to the decision (link {{\"src\": {id}, \"kind\": \"related\", \"dst\": <that \
-         task>}}) and moved to awaiting_owner (set_status awaiting_owner, the question in reason \
-         and the alternatives in choices), with the alternatives: keep the decision as it is, \
-         change it so, or change the objective. Change the decision as they answer."
+         question (asks the owner), its alternatives and its body before you decide: such a task \
+         asks about your change only if they say that change, what you meant to write. The \
+         question the project puts when a decision is recorded or made one (Decision #{id} ...: \
+         does it hold, or does the objective change?) asks whether the decision as it was then \
+         holds, not about a change of it made after; nor does one about another change, or one \
+         not waiting on them, ask about yours. Unless you can confirm that one asks about your \
+         change, put yours to them: a task (create_item with kind task) that says what diverges \
+         and the change you meant, linked to the decision (link {{\"src\": {id}, \"kind\": \
+         \"related\", \"dst\": <that task>}}) and moved to awaiting_owner (set_status \
+         awaiting_owner, the question in reason and the alternatives in choices), with the \
+         alternatives: keep the decision as it is, change it so, or change the objective. Change \
+         the decision as they answer."
     )
+}
+
+/// The lines a whole show of a task waiting on the owner gives for what it
+/// asks (review of a8bebc8, finding 2): the question and each alternative,
+/// in order, as `a) label: text`. A test compares this whole block, so
+/// that a show that lost the alternatives fails even when the question
+/// repeats their words.
+fn asks_block(question: &str, choices: &[&str]) -> String {
+    let mut out = format!("asks the owner: {question}\n");
+    for (n, c) in choices.iter().enumerate() {
+        let letter = char::from(b'a' + u8::try_from(n).unwrap());
+        out.push_str(&format!("  {letter}) {c}\n"));
+    }
+    out
 }
 
 /// Review of abed461 (#668), finding 1: another process makes a note a
@@ -2738,6 +2757,11 @@ fn a_discarded_note_is_not_made_a_decision_with_no_objective_either() {
 /// its question; the task's show brings it, the decision's does not, and
 /// the agent puts its own change to the owner. The refusal is compared
 /// whole.
+///
+/// Review of a8bebc8, finding 2: the task's show was checked for the
+/// question and for words the question has too, so it passed with the
+/// alternatives lost: they are in other words now, and the whole block
+/// (question and each alternative) is compared.
 #[test]
 fn a_note_another_write_made_a_decision_before_the_update_is_not_overwritten() {
     let dir = tempfile::tempdir().unwrap();
@@ -2791,12 +2815,15 @@ fn a_note_another_write_made_a_decision_before_the_update_is_not_overwritten() {
             .unwrap();
         assert_eq!(task, 2);
         s.link(1, nomd_core::LinkKind::Related, task).unwrap();
+        // Alternatives in words the question does not have (review of
+        // a8bebc8, finding 2: "kept forever" was in both, so a show that
+        // lost the alternatives passed).
         s.ask_owner(
             task,
             other,
             &[
-                nomd_core::Choice::new("keep", None),
-                nomd_core::Choice::new("kept forever", None),
+                nomd_core::Choice::new("Keep the decision", Some("a week, as recorded".into())),
+                nomd_core::Choice::new("Change it so", Some("no upload is ever removed".into())),
             ],
         )
         .unwrap();
@@ -2848,14 +2875,19 @@ fn a_note_another_write_made_a_decision_before_the_update_is_not_overwritten() {
             && !whole.contains(other),
         "{whole}"
     );
-    // The task opened whole, as the refusal says: its question is about
-    // another change (kept forever), not this one (deleted after a week),
-    // so it does not spare the question.
+    // The task opened whole, as the refusal says: its question and its
+    // alternatives, the whole block (review of a8bebc8, finding 2), are
+    // about another change (kept forever), not this one (deleted after a
+    // week), so it does not spare the question.
     let task = c.ok("show", json!({"id": 2, "full": true}));
     assert!(
-        task.contains(&format!("asks the owner: {other}"))
-            && task.contains("kept forever")
-            && !task.contains("deleted"),
+        task.contains(&asks_block(
+            other,
+            &[
+                "Keep the decision: a week, as recorded",
+                "Change it so: no upload is ever removed"
+            ]
+        )) && !task.contains("deleted"),
         "{task}"
     );
     let out = c.ok(
@@ -2942,6 +2974,164 @@ fn a_note_another_write_made_a_decision_before_the_update_is_not_overwritten() {
     let out = c.ok("update_item", json!({"id": 1, "body": cold}));
     assert_eq!(out, "updated #1");
     c.close();
+}
+
+/// Review of a8bebc8 (#668), finding 1: the task linked to the decision
+/// and waiting on the owner is the question the project itself put when
+/// the agent made the note a decision, read as diverging: it asks whether
+/// decision 1 holds, with alternatives about the decision as it was then,
+/// and names nothing of a change after. The agent then means a change of
+/// its body only, read as diverging too, and its update with the kind is
+/// refused (the item is a decision already). The refusal said to read the
+/// question and alternatives of each linked task, and the project's, which
+/// says only "Decision #1 diverges", passed for one about this change: the
+/// edit went in with no question about it. Now the refusal says to read
+/// the task's body too, that the project's question asks about the
+/// decision as it was, and to put the change to the owner unless one is
+/// confirmed to ask about it. The task's show brings its question, its
+/// alternatives and its body, none naming the change: the agent puts its
+/// own to the owner, and the body is not written.
+#[test]
+fn the_question_the_project_put_does_not_spare_one_about_a_later_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let objective = "Never lose an upload.";
+    let title = "Uploads are kept a week";
+    {
+        let mut s = Store::open(&db, Actor::default()).unwrap();
+        s.set_objective(objective).unwrap();
+        s.create_item(nomd_core::NewItem::new(nomd_core::Kind::Note, title))
+            .unwrap();
+    }
+    let version = nomd_core::objective_version(objective);
+    let mut c = Client::spawn_as(&db, Some("conv-668-a8bebc8"));
+    c.initialize();
+    // The agent makes the note a decision, read as diverging: the project
+    // puts it to the owner, task #2.
+    let out = c.ok(
+        "update_item",
+        json!({
+            "id": 1,
+            "kind": "decision",
+            "objective": "diverges",
+            "objective_version": version,
+            "item_version": nomd_core::item_version(title, None)
+        }),
+    );
+    assert!(
+        out.starts_with(
+            "updated #1\nnote: you read decision #1 as diverging from the project objective: \
+             the owner settles it. Task #2 waits on them (awaiting_owner)"
+        ),
+        "{out}"
+    );
+    // Then a change of its body only, read as diverging, with the kind
+    // (as for an item that may have become a decision since): refused.
+    let diverging = "Then deleted, whatever was asked.";
+    let refused = c.refused(
+        "update_item",
+        json!({
+            "id": 1,
+            "kind": "decision",
+            "body": diverging,
+            "objective": "diverges",
+            "objective_version": version,
+            "item_version": nomd_core::item_version(title, Some(diverging))
+        }),
+    );
+    assert_eq!(
+        refused,
+        format!(
+            "not changed: item 1 is a decision already, and the update says it makes it one \
+             (#668): another write may have made it one since you read it, and what the update \
+             gives would be written over that decision with no check against the project \
+             objective. {}",
+            owner_first_text(1, "You")
+        )
+    );
+    // The decision whole: task #2 linked to it, waiting on the owner.
+    let whole = c.ok("show", json!({"id": 1, "full": true}));
+    assert!(
+        whole.contains(&format!(
+            "#2 task related this: Decision #1 diverges from the project objective: {title} \
+             (awaiting_owner)"
+        )),
+        "{whole}"
+    );
+    // Task #2 opened whole, as the refusal says: the project's question,
+    // in the form the refusal cites, its alternatives about the decision
+    // as recorded, and its body, which names the decision by its title:
+    // nothing of the change of the body.
+    let task = c.ok("show", json!({"id": 2, "full": true}));
+    assert!(
+        task.contains(&asks_block(
+            "Decision #1 diverges from the project objective (the agent's reading): does it \
+             hold, or does the objective change?",
+            &[
+                "Keep the decision: It holds as recorded, and the objective stays as it is.",
+                "Discard the decision: It goes against where the project is going: #1 is \
+                 discarded.",
+                "Change the objective: The decision is where the project is going now: the \
+                 objective is rewritten to take it in."
+            ]
+        )) && task.contains(&format!("Decision #1: {title}\n"))
+            && task.contains(&format!("Objective:\n{objective}\n"))
+            && !task.contains(diverging)
+            && !task.contains("deleted"),
+        "{task}"
+    );
+    // Not confirmed to ask about the change: the agent puts it to the
+    // owner, a task of its own linked to the decision.
+    let out = c.ok(
+        "create_item",
+        json!({
+            "kind": "task",
+            "title": "Decision 1: uploads deleted after a week diverges from the objective",
+            "body": format!("The change meant, of the body of decision #1: {diverging}")
+        }),
+    );
+    assert!(out.starts_with("created #3"), "{out}");
+    c.ok("link", json!({"src": 1, "kind": "related", "dst": 3}));
+    let mine = "Uploads deleted after a week: does decision 1 change so?";
+    c.ok(
+        "set_status",
+        json!({
+            "id": 3,
+            "status": "awaiting_owner",
+            "reason": mine,
+            "choices": [
+                "keep: the decision as it is",
+                "change it so: deleted after a week",
+                "objective: change the objective"
+            ]
+        }),
+    );
+    let task = c.ok("show", json!({"id": 3, "full": true}));
+    assert!(
+        task.contains(&asks_block(
+            mine,
+            &[
+                "keep: the decision as it is",
+                "change it so: deleted after a week",
+                "objective: change the objective"
+            ]
+        )) && task.contains(diverging),
+        "{task}"
+    );
+    c.close();
+    let s = Store::open(&db, Actor::default()).unwrap();
+    for task in [2, 3] {
+        assert_eq!(
+            s.get_item(task).unwrap().status,
+            nomd_core::Status::AwaitingOwner
+        );
+        assert!(s.show(1).unwrap().links.iter().any(|l| l.other_id == task));
+    }
+    let decision = s.get_item(1).unwrap();
+    assert_eq!(
+        (decision.kind, decision.body),
+        (nomd_core::Kind::Decision, None)
+    );
 }
 
 /// Review of 39a57ad (#668): the owner clears the objective after the

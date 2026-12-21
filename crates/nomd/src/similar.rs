@@ -991,6 +991,12 @@ fn below_min(p: f64) -> String {
         .unwrap_or_else(|| p.to_string())
 }
 
+/// How the question [`objective_question`] puts ends, after `Decision #N
+/// <why it is asked>:`, which [`owner_first`] cites so that an agent tells
+/// it apart (review of a8bebc8): it asks whether the decision as recorded
+/// holds, not about a change of it after.
+const HOLDS: &str = "does it hold, or does the objective change?";
+
 /// The question to the owner about decision `id`, titled `title`, and
 /// `objective`, as `by` came to ask it (#668).
 fn objective_question(id: i64, title: &str, objective: &str, by: Asker) -> OwnerQuestion {
@@ -1071,7 +1077,7 @@ fn objective_question(id: i64, title: &str, objective: &str, by: Asker) -> Owner
              - c) change the objective: rewrite it so it takes the decision in \
              (set_objective, or nomd objective --set), with the owner's words."
         ),
-        question: format!("Decision #{id} {asked}: does it hold, or does the objective change?"),
+        question: format!("Decision #{id} {asked}: {HOLDS}"),
         choices: vec![
             Choice::new(
                 "Keep the decision",
@@ -1411,6 +1417,16 @@ const EDIT_UNCHECKED: &str = "An edit is not checked against the project objecti
 /// about this change, and the divergence written with none of its own. So
 /// whether a linked task asks about this same change is read in its
 /// question, each one opened whole before deciding, not in its title.
+///
+/// Review of a8bebc8: the question the project itself puts when a
+/// decision is recorded or made one ([`objective_question`]) asks only whether
+/// decision N holds, with alternatives about the decision as it was then,
+/// and names neither its body nor any change after; read as if it asked
+/// about a change of the body, it spared the question, and the diverging
+/// edit went in with none about it. So the task's body is read too, the
+/// project's own question is said to ask about the decision as it was,
+/// and a task that cannot be confirmed to ask about this change does not
+/// spare it: the change is put to the owner.
 fn owner_first(id: i64, who: &str, via: Via) -> String {
     let (edit, wait) = match via {
         Via::Mcp => (
@@ -1431,12 +1447,16 @@ fn owner_first(id: i64, who: &str, via: Via) -> String {
          them before you change it, unless a task linked to it already waits on them about this \
          same change. What such a task asks is in its question, not in the title and status the \
          decision's links show: two tasks with one title may ask opposite things. Open each task \
-         linked to it that waits on them whole ({}) and read its question (asks the owner) and \
-         alternatives before you decide: one whose question is about another change, or one not \
-         waiting on them, does not ask about yours. Put it as a task ({}) that says what \
-         diverges and the change you meant, linked to the decision ({}) and moved to \
-         awaiting_owner ({wait}), with the alternatives: keep the decision as it is, change it \
-         so, or change the objective. Change the decision as they answer.",
+         linked to it that waits on them whole ({}) and read its question (asks the owner), its \
+         alternatives and its body before you decide: such a task asks about your change only if \
+         they say that change, what you meant to write. The question the project puts when a \
+         decision is recorded or made one (Decision #{id} ...: {HOLDS}) asks whether the \
+         decision as it was then holds, not about a change of it made after; nor does one about \
+         another change, or one not waiting on them, ask \
+         about yours. Unless you can confirm that one asks about your change, put yours to them: \
+         a task ({}) that says what diverges and the change you meant, linked to the decision \
+         ({}) and moved to awaiting_owner ({wait}), with the alternatives: keep the decision as \
+         it is, change it so, or change the objective. Change the decision as they answer.",
         via.show_full(id),
         via.show_full("<that task>"),
         via.create(Kind::Task),
@@ -2585,6 +2605,64 @@ mod tests {
         assert!(note.contains("though Jev did not (0.599)"), "{note}");
     }
 
+    /// Review of a8bebc8: the refusal that puts a diverging change to the
+    /// owner first cites the question the project puts when a decision is
+    /// recorded or made one, so that the agent tells it apart from one
+    /// about its change: every question the project puts, whoever asked,
+    /// has that form (`Decision #N ...: does it hold, or does the objective
+    /// change?`), asks whether the decision as recorded holds, and names
+    /// nothing of its body, nor of a change after: its alternatives are
+    /// about the decision as it is. The refusal cites the very form.
+    #[test]
+    fn the_question_the_project_puts_is_the_one_the_refusal_cites() {
+        let body = "Then deleted, whatever was asked.";
+        for by in [
+            Asker::Jev(0.9),
+            Asker::Agent(None),
+            Asker::Agent(Some(0.1)),
+            Asker::Import,
+            Asker::Round,
+        ] {
+            let q = objective_question(7, "Uploads are kept a week", "Never lose one.", by);
+            assert!(
+                q.question.starts_with("Decision #7 ")
+                    && q.question
+                        .ends_with(": does it hold, or does the objective change?"),
+                "{}",
+                q.question
+            );
+            let labels: Vec<_> = q.choices.iter().map(|c| c.label.as_str()).collect();
+            assert_eq!(
+                labels,
+                [
+                    "Keep the decision",
+                    "Discard the decision",
+                    "Change the objective"
+                ]
+            );
+            assert_eq!(
+                q.choices[0].text.as_deref(),
+                Some("It holds as recorded, and the objective stays as it is.")
+            );
+            assert!(!q.body.contains(body) && !q.question.contains(body));
+        }
+        for via in [Via::Mcp, Via::Cli] {
+            let refusal = owner_first(7, "You", via);
+            assert!(
+                refusal.contains(
+                    "The question the project puts when a decision is recorded or made one \
+                     (Decision #7 ...: does it hold, or does the objective change?) asks whether \
+                     the decision as it was then holds, not about a change of it made after"
+                ) && refusal.contains("its alternatives and its body before you decide")
+                    && refusal.contains(
+                        "Unless you can confirm that one asks about your change, put \
+                                   yours to them"
+                    ),
+                "{refusal}"
+            );
+        }
+    }
+
     /// Review of aff91a9: the question about a decision an import brought
     /// with no judge does not say it was checked: the owner reads it.
     /// Review of 39a57ad: no question nor refusal says every decision is
@@ -3222,7 +3300,10 @@ mod tests {
         // task opened whole (the decision's links show only its title and
         // status, and two with one title may ask opposite things); and the
         // refusal is compared whole, so that another wording offering the
-        // edit, or the guidance lost, does not pass.
+        // edit, or the guidance lost, does not pass. Review of a8bebc8: the
+        // task's body is read too, the project's own question (whether the
+        // decision as recorded holds) is said not to ask about a change
+        // after, and one not confirmed to ask about it does not spare it.
         let owner_first_text = |n: i64, who: &str, via: Via| {
             let (edit, show, task_show, create, link, wait) = match via {
                 Via::Mcp => (
@@ -3253,12 +3334,17 @@ mod tests {
                  it already waits on them about this same change. What such a task asks is in its \
                  question, not in the title and status the decision's links show: two tasks with \
                  one title may ask opposite things. Open each task linked to it that waits on \
-                 them whole ({task_show}) and read its question (asks the owner) and alternatives \
-                 before you decide: one whose question is about another change, or one not \
-                 waiting on them, does not ask about yours. Put it as a task ({create}) that says \
-                 what diverges and the change you meant, linked to the decision ({link}) and \
-                 moved to awaiting_owner ({wait}), with the alternatives: keep the decision as it \
-                 is, change it so, or change the objective. Change the decision as they answer."
+                 them whole ({task_show}) and read its question (asks the owner), its alternatives \
+                 and its body before you decide: such a task asks about your change only if they \
+                 say that change, what you meant to write. The question the project puts when a \
+                 decision is recorded or made one (Decision #{n} ...: does it hold, or does the \
+                 objective change?) asks whether the decision as it was then holds, not about a \
+                 change of it made after; nor does one about another change, or one not waiting \
+                 on them, ask about yours. Unless you can confirm that one asks about your change, \
+                 put yours to them: a task ({create}) that says what diverges and the change you \
+                 meant, linked to the decision ({link}) and moved to awaiting_owner ({wait}), with \
+                 the alternatives: keep the decision as it is, change it so, or change the \
+                 objective. Change the decision as they answer."
             )
         };
         // Review of abed461, finding 1: another write makes the note a

@@ -1499,13 +1499,18 @@ fn an_item_made_a_decision_is_checked_against_the_objective() {
          already waits on them about this same change. What such a task asks is in its question, \
          not in the title and status the decision's links show: two tasks with one title may ask \
          opposite things. Open each task linked to it that waits on them whole (nomd show <that \
-         task> --full) and read its question (asks the owner) and alternatives before you \
-         decide: one whose question is about another change, or one not waiting on them, does \
-         not ask about yours. Put it as a task (nomd add --kind task) that says what diverges \
-         and the change you meant, linked to the decision (nomd link 1 related <that task>) and \
-         moved to awaiting_owner (nomd status <that task> awaiting_owner --reason <the question> \
-         --choice <each alternative>), with the alternatives: keep the decision as it is, change \
-         it so, or change the objective. Change the decision as they answer."
+         task> --full) and read its question (asks the owner), its alternatives and its body \
+         before you decide: such a task asks about your change only if they say that change, \
+         what you meant to write. The question the project puts when a decision is recorded or \
+         made one (Decision #1 ...: does it hold, or does the objective change?) asks whether the \
+         decision as it was then holds, not about a change of it made after; nor does one about \
+         another change, or one not waiting on them, ask about yours. Unless you can confirm \
+         that one asks about your change, put yours to them: a task (nomd add --kind task) that \
+         says what diverges and the change you meant, linked to the decision (nomd link 1 \
+         related <that task>) and moved to awaiting_owner (nomd status <that task> awaiting_owner \
+         --reason <the question> --choice <each alternative>), with the alternatives: keep the \
+         decision as it is, change it so, or change the objective. Change the decision as they \
+         answer."
     );
     let whole = ok(d, &db, &["show", "1", "--full"]);
     assert!(
@@ -1517,16 +1522,69 @@ fn an_item_made_a_decision_is_checked_against_the_objective() {
     );
     // Task #2 opened whole, as the refusal says: its question is about
     // making decision 1 one, read as diverging, not about this change.
+    // Review of a8bebc8: it is the question the project puts, in the form
+    // the refusal cites; its alternatives, the whole block compared (a show
+    // that lost them passed a check of the question alone), and its body,
+    // which names the decision by its title, say nothing of the change of
+    // the body either, so it does not spare a question about it.
     let task = ok(d, &db, &["show", "2", "--full"]);
     assert!(
         task.contains(
             "asks the owner: Decision #1 diverges from the project objective (the agent's \
-             reading): does it hold, or does the objective change?"
-        ) && !task.contains("Then dropped."),
+             reading): does it hold, or does the objective change?\n  a) Keep the decision: It \
+             holds as recorded, and the objective stays as it is.\n  b) Discard the decision: It \
+             goes against where the project is going: #1 is discarded.\n  c) Change the \
+             objective: The decision is where the project is going now: the objective is \
+             rewritten to take it in.\n"
+        ) && task.contains("Decision #1: Uploads are dropped when full\n")
+            && !task.contains("Then dropped."),
         "{task}"
     );
-    // Without --kind, an edit, as the refusal with no reading says (not
-    // checked, #673).
+    // Not confirmed to ask about the change, so the agent puts it to the
+    // owner, as the refusal says: task #3, linked to the decision.
+    ok(
+        d,
+        &db,
+        &[
+            "add",
+            "Decision 1: uploads dropped diverges from the objective",
+            "-k",
+            "task",
+            "-b",
+            "The change meant, of the body of decision #1: Then dropped.",
+        ],
+    );
+    ok(d, &db, &["link", "1", "related", "3"]);
+    let mine = "Uploads dropped: does decision 1 change so?";
+    ok(
+        d,
+        &db,
+        &[
+            "status",
+            "3",
+            "awaiting_owner",
+            "--reason",
+            mine,
+            "--choice",
+            "keep: the decision as it is",
+            "--choice",
+            "change it so: then dropped",
+            "--choice",
+            "objective: change the objective",
+        ],
+    );
+    let task = ok(d, &db, &["show", "3", "--full"]);
+    assert!(
+        task.contains(&format!(
+            "asks the owner: {mine}\n  a) keep: the decision as it is\n  b) change it so: then \
+             dropped\n  c) objective: change the objective\n"
+        )),
+        "{task}"
+    );
+    assert!(!ok(d, &db, &["show", "1"]).contains("Then dropped."));
+    // The owner answers change it so: the decision changed as they answer,
+    // without --kind, an edit (not checked, #673).
+    ok(d, &db, &["answer", "3", "b"]);
     ok(d, &db, &["update", "1", "-b", "Then dropped."]);
     assert!(ok(d, &db, &["show", "1"]).contains("Then dropped."));
     // With Jev: what it reads decides, as for a new decision.
@@ -1547,26 +1605,26 @@ fn an_item_made_a_decision_is_checked_against_the_objective() {
     ok(d, &db, &["add", "Uploads skip the retry", "-k", "note"]);
     let out = judged(
         r#"{"answers": {"objective": {"noul": 0.88}}}"#,
-        &["update", "3", "--kind", "decision"],
+        &["update", "4", "--kind", "decision"],
     );
     assert!(out.status.success());
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(
         said.starts_with(
-            "updated #3\nnote: Jev reads decision #3 as diverging from the project objective \
+            "updated #4\nnote: Jev reads decision #4 as diverging from the project objective \
              (0.88)"
         ),
         "{said}"
     );
     ok(d, &db, &["add", "Uploads wait for the night", "-k", "note"]);
-    let out = judged(r#"{"answers": {}}"#, &["update", "5", "--kind", "decision"]);
+    let out = judged(r#"{"answers": {}}"#, &["update", "6", "--kind", "decision"]);
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
         err.contains("not changed: the check of the decision did not run"),
         "{err}"
     );
-    assert!(ok(d, &db, &["show", "5"]).contains("kind: note"));
+    assert!(ok(d, &db, &["show", "6"]).contains("kind: note"));
 }
 
 /// #668: `import-md` checks each decision it brings against the objective
