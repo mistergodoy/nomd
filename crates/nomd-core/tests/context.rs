@@ -1415,6 +1415,21 @@ fn the_guide_states_the_start_budget() {
     );
 }
 
+/// #345, the review of 790048c: a branch's discard puts back the other
+/// branches' handoffs it closed even past the budget, and the start leaves
+/// out whole, named, what it cannot fit. The guide says so, and no longer
+/// that what is recorded comes whole.
+#[test]
+fn the_guide_says_what_the_start_leaves_out() {
+    assert!(!GUIDE.contains("comes whole"), "{GUIDE}");
+    for part in [
+        "a discarded branch puts back, even past it, the other branches' handoffs it closed",
+        "What the start cannot fit is left out whole and named at its end, for `todo`.",
+    ] {
+        assert!(GUIDE.contains(part), "{part:?} in {GUIDE}");
+    }
+}
+
 #[test]
 fn start_tells_the_time_and_how_long_things_have_been_so() {
     let mut s = store();
@@ -1740,7 +1755,10 @@ fn the_start_stays_under_claude_codes_limit_and_leaves_out_whole_pieces() {
                 .unwrap(),
         );
     }
-    for n in 0..20 {
+    // More title lines than the room a rule leaves (about 1,450
+    // characters), so they are cut whatever the guide's length (#345 made
+    // it longer, and one rule fewer fit).
+    for n in 0..40 {
         with_priority(&mut s, &format!("Urgent with a rather long title {n}"), 1);
     }
     s.start_session(Some("old")).unwrap();

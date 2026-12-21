@@ -2055,36 +2055,99 @@ fn a_side_branch_takes_over_only_its_own_handoffs() {
     assert!(s.discard_plan("spike").is_err(), "already discarded");
 }
 
-/// Whether the start text `t` has session `id`'s handoff whole
-/// (`Some(true)`) or names it as left out (`Some(false)`): one or the
-/// other, never cut nor both (#244). `None` otherwise.
+/// Whether the start text `t` has session `id`'s handoff whole, once and
+/// not named as left out (`Some(true)`), or names it as left out and gives
+/// no part of it: neither its heading line nor the start of what it did
+/// or of what comes next (`Some(false)`). Never cut, nor both (#244):
+/// `None` otherwise.
 fn handoff_at_start(s: &Store, t: &str, id: i64) -> Option<bool> {
     let h = s.get_session(id).unwrap().unwrap();
-    let whole = format!(
-        "done: {}\nnext: {}\n",
-        h.summary.unwrap(),
-        h.next_step.unwrap()
-    );
+    let (summary, next) = (h.summary.unwrap(), h.next_step.unwrap());
+    let whole = format!("done: {summary}\nnext: {next}\n");
     let named = t.lines().any(|l| {
         l.strip_prefix("- pending handoffs of session(s) ")
             .and_then(|l| l.split_once(':'))
             .is_some_and(|(ids, _)| ids.split(", ").any(|n| n == id.to_string()))
     });
-    match (t.contains(&whole), named) {
-        (true, false) => Some(true),
-        (false, true) => Some(false),
+    let head = |text: &str| text.chars().take(24).collect::<String>();
+    let part = [
+        format!("session {id} ("),
+        format!("done: {}", head(&summary)),
+        format!("next: {}", head(&next)),
+    ]
+    .iter()
+    .any(|p| t.contains(p.as_str()));
+    match (t.matches(whole.as_str()).count(), named, part) {
+        (1, false, true) => Some(true),
+        (0, true, false) => Some(false),
         _ => None,
+    }
+}
+
+/// What the start text `t` had placed when the turn of session `id`'s
+/// pending handoff came: the handoffs come newest first, each where it
+/// fits, so `t` up to the first older one it gave, or to the end of the
+/// pending handoffs.
+fn placed_before(s: &Store, t: &str, id: i64) -> String {
+    let section = t.find("## pending handoffs\n").expect(t);
+    let end = t[section + 1..]
+        .find("\n## ")
+        .map_or(t.len(), |i| section + 1 + i + 1);
+    pending(s)
+        .into_iter()
+        .filter(|&older| older < id)
+        .filter_map(|older| t.find(&format!("session {older} (")))
+        .min()
+        .map_or(&t[..end], |at| &t[..at])
+        .to_owned()
+}
+
+/// The start text `t` gives each of the pending handoffs `ids` whole but
+/// those in `out`, and names exactly these as left out, giving no part of
+/// them: each would have taken the text past `START_CHARS` where its turn
+/// came. Only those it gave count as given, so `todo` brings the others
+/// (#244, #437).
+fn start_leaves_out_exactly(s: &Store, t: &str, ids: &[i64], out: &[i64]) {
+    use nomd_core::context::{START_CHARS, utf16_len};
+    assert!(utf16_len(t) <= START_CHARS, "{} characters", utf16_len(t));
+    for &id in ids {
+        let left = out.contains(&id);
+        assert_eq!(
+            handoff_at_start(s, t, id),
+            Some(!left),
+            "session {id}, left out: {left}: {t}"
+        );
+        assert_eq!(s.handoff_given(id).unwrap(), !left, "session {id}");
+        if left {
+            let h = s.get_session(id).unwrap().unwrap();
+            let would =
+                utf16_len(&placed_before(s, t, id)) + utf16_len(&nomd_core::render::handoff(&h));
+            assert!(would > START_CHARS, "session {id} fits: {would}: {t}");
+        }
+    }
+}
+
+/// Each of `ids` is pending again: neither taken over nor closed, with
+/// its close on `branch` reverted and one `pending` event of the discard
+/// (#345).
+fn put_back(s: &Store, ids: &[i64], branch: &str) {
+    for &id in ids {
+        let h = s.get_session(id).unwrap().unwrap();
+        assert_eq!((h.taken_over_at, h.taken_over_by), (None, None), "{id}");
+        assert_eq!(take_over_events(s, id, branch), (1, 0), "{id}");
+        let undo = format!("discard:{branch}");
+        assert_eq!(take_over_events(s, id, &undo), (1, 1), "{id}");
     }
 }
 
 /// #345, the owner's answer (20/12/2026): the start budget is a guide, not
 /// a ceiling on a discard. Every handoff from elsewhere the branch closed is
 /// pending again, even past it; the start reads each whole or names it as
-/// left out. The budget still holds where someone chooses what to write:
-/// `record_session` and `set_brief` are refused until enough are closed.
+/// left out, exactly those that do not fit. The budget still holds where
+/// someone chooses what to write: `record_session` and `set_brief` are
+/// refused until enough are closed.
 #[test]
 fn a_discard_puts_back_its_handoffs_even_past_the_start_budget() {
-    use nomd_core::context::{START_CHARS, utf16_len};
     let mut s = store();
     s.set_base_branch("main").unwrap();
     start(&mut s, "a");
@@ -2095,8 +2158,8 @@ fn a_discard_puts_back_its_handoffs_even_past_the_start_budget() {
         )
         .unwrap();
 
-    // On feat, A's handoff is closed by hand (as the budget's refusal
-    // says to), and feat records its own: it fits.
+    // On feat, A's handoff is closed by hand (as a `record_session` the
+    // budget refuses says to, #172), and feat records its own: it fits.
     s.set_location(Some("feat".into()), Some("/wt/feat".into()));
     start(&mut s, "b");
     s.close_handoff(a).unwrap();
@@ -2113,17 +2176,15 @@ fn a_discard_puts_back_its_handoffs_even_past_the_start_budget() {
     let done = s.discard_branch("feat").unwrap();
     assert_eq!(done.handoffs, [a]);
     assert_eq!(pending(&s), vec![b, a]);
-    assert!(s.get_session(a).unwrap().unwrap().taken_over_at.is_none());
+    put_back(&s, &[a], "feat");
     let after = start_tokens(&s);
     assert!(after > 3500, "{before} -> {after}");
     assert!(s.discard_plan("feat").is_err(), "discarded");
 
-    // The next start reads each whole, or names it as left out.
+    // The next start gives feat's whole (the newest, first) and leaves A
+    // out whole, named: it does not fit after feat's.
     let t = start(&mut s, "c");
-    assert!(utf16_len(&t) <= START_CHARS, "{} characters", utf16_len(&t));
-    for id in [a, b] {
-        assert!(handoff_at_start(&s, &t, id).is_some(), "session {id}: {t}");
-    }
+    start_leaves_out_exactly(&s, &t, &[b, a], &[a]);
 
     // A session that got neither records its own: refused, as a brief is,
     // naming the handoffs to close.
@@ -2148,57 +2209,113 @@ fn a_discard_puts_back_its_handoffs_even_past_the_start_budget() {
 
 /// #345, the owner's answer: handoffs put back that take the start past
 /// its budget even alone, with nothing pending to close and no brief, are
-/// put back too (refused, the discard could never be applied). The start
-/// leaves out whole what does not fit under the harness's limit, named
-/// for `todo`.
+/// put back too, all of them. The start leaves out whole, named for
+/// `todo`, exactly those that do not fit under the harness's limit where
+/// their turn comes (newest first): an older one that fits after one left
+/// out still comes whole.
 #[test]
 fn a_discard_puts_back_handoffs_past_the_budget_even_alone() {
-    use nomd_core::context::{START_CHARS, utf16_len};
     let mut s = store();
     s.set_base_branch("main").unwrap();
-    start(&mut s, "a");
-    let a = s
-        .record_session(
-            &"Did a long piece of A on main. ".repeat(140),
-            "Go on with A",
-        )
-        .unwrap();
-    s.set_location(Some("feat".into()), Some("/wt/feat".into()));
-    start(&mut s, "b");
-    s.close_handoff(a).unwrap();
-
-    s.set_location(Some("main".into()), Some("/repo".into()));
-    start(&mut s, "c");
-    let c = s
-        .record_session(
-            &"Did a long piece of C on main. ".repeat(140),
-            "Go on with C",
-        )
-        .unwrap();
-    s.set_location(Some("feat".into()), Some("/wt/feat".into()));
-    s.start_session(Some("b")).unwrap();
-    s.close_handoff(c).unwrap();
+    // Three handoffs of main, each closed on feat as it comes: A short, C
+    // and E long.
+    let mut closed = Vec::new();
+    for (what, long) in [("A", false), ("C", true), ("E", true)] {
+        s.set_location(Some("main".into()), Some("/repo".into()));
+        start(&mut s, what);
+        let summary = if long {
+            format!("Did a long piece of {what} on main. ").repeat(140)
+        } else {
+            format!("Did {what} on main.")
+        };
+        let id = s
+            .record_session(&summary, &format!("Go on with {what}"))
+            .unwrap();
+        s.set_location(Some("feat".into()), Some("/wt/feat".into()));
+        s.start_session(Some("feat")).unwrap();
+        s.close_handoff(id).unwrap();
+        closed.push(id);
+    }
+    let &[a, c, e] = closed.as_slice() else {
+        unreachable!()
+    };
     let b = s.record_session("Tried on feat", "Drop feat").unwrap();
-    // feat's own closed too: nothing pending, no brief.
+    // feat's own closed too, on feat: it stays closed (the branch module's
+    // docs), so nothing is pending and there is no brief.
     s.close_handoff(b).unwrap();
     assert_eq!(pending(&s), Vec::<i64>::new());
     assert_eq!(start_tokens(&s), 0);
 
     s.set_location(Some("main".into()), Some("/repo".into()));
-    assert_eq!(s.discard_plan("feat").unwrap().handoffs, [a, c]);
-    s.discard_branch("feat").unwrap();
-    assert_eq!(pending(&s), vec![c, a]);
+    assert_eq!(s.discard_plan("feat").unwrap().handoffs, [a, c, e]);
+    let done = s.discard_branch("feat").unwrap();
+    assert_eq!(done.handoffs, [a, c, e]);
+    assert_eq!(pending(&s), vec![e, c, a]);
+    put_back(&s, &[a, c, e], "feat");
     assert!(start_tokens(&s) > 3500, "{}", start_tokens(&s));
 
-    // Together they do not fit under the harness's limit: one is left out
-    // whole, named, and not counted as given; the other comes whole.
+    // E comes whole; C does not fit after it and is left out whole, named,
+    // not counted as given; A, short, still fits and comes whole.
     let t = start(&mut s, "d");
-    assert!(utf16_len(&t) <= START_CHARS, "{} characters", utf16_len(&t));
-    let at = [a, c].map(|id| handoff_at_start(&s, &t, id));
-    assert!(at.iter().all(Option::is_some), "{at:?}: {t}");
-    assert!(at.contains(&Some(false)), "one left out: {t}");
-    for (id, whole) in [a, c].into_iter().zip(at) {
-        assert_eq!(s.handoff_given(id).unwrap(), whole == Some(true), "{id}");
+    start_leaves_out_exactly(&s, &t, &[e, c, a], &[c]);
+}
+
+/// #345, the review of 790048c: the discard puts back every handoff from
+/// elsewhere the branch closed, the base's and another branch's (#59, the
+/// owner's answer of 20/12/2026), and leaves the branch's own as it left
+/// them: one taken over by the next session on it, one closed by hand on
+/// it, and the last one, pending. They tell of the work the discard
+/// reverts (the branch module's docs).
+#[test]
+fn a_discard_leaves_the_branchs_own_handoffs_as_it_left_them() {
+    let mut s = store();
+    s.set_base_branch("main").unwrap();
+    start(&mut s, "m");
+    let m = s.record_session("Did M on main", "Go on with M").unwrap();
+    s.set_location(Some("other".into()), Some("/wt/other".into()));
+    start(&mut s, "o");
+    let o = s.record_session("Did O on other", "Go on with O").unwrap();
+    assert_eq!(pending(&s), vec![o, m]);
+
+    // On feat: main's and other's closed by hand; feat's first handoff
+    // taken over by the next session there, whose own the third closes by
+    // hand before writing the last.
+    s.set_location(Some("feat".into()), Some("/wt/feat".into()));
+    start(&mut s, "f1");
+    s.close_handoff(m).unwrap();
+    s.close_handoff(o).unwrap();
+    let f1 = s.record_session("Did F1 on feat", "Go on with F1").unwrap();
+    start(&mut s, "f2");
+    let f2 = s.record_session("Did F2 on feat", "Go on with F2").unwrap();
+    start(&mut s, "f3");
+    s.close_handoff(f2).unwrap();
+    let f3 = s.record_session("Did F3 on feat", "Drop feat").unwrap();
+    assert_eq!(pending(&s), vec![f3]);
+    fn by(s: &Store, id: i64) -> Option<i64> {
+        s.get_session(id).unwrap().unwrap().taken_over_by
+    }
+    let (taken, closed) = (by(&s, f1), by(&s, f2));
+    assert_eq!((taken, closed), (Some(f2), Some(f3)));
+
+    s.set_location(Some("main".into()), Some("/repo".into()));
+    assert_eq!(s.discard_plan("feat").unwrap().handoffs, [m, o]);
+    let done = s.discard_branch("feat").unwrap();
+    assert_eq!(done.handoffs, [m, o]);
+    assert_eq!(pending(&s), vec![f3, o, m]);
+    put_back(&s, &[m, o], "feat");
+    // feat's own, as feat left them: their events stand.
+    assert_eq!((by(&s, f1), by(&s, f2)), (taken, closed));
+    for id in [f1, f2] {
+        assert_eq!(take_over_events(&s, id, "feat"), (1, 1), "{id}");
+        assert_eq!(take_over_events(&s, id, "discard:feat"), (0, 0), "{id}");
+    }
+
+    // The next start brings what is pending, whole, and none of feat's
+    // closed ones.
+    let t = start(&mut s, "n");
+    start_leaves_out_exactly(&s, &t, &[f3, o, m], &[]);
+    for id in [f1, f2] {
+        assert!(!t.contains(&format!("session {id} (")), "{id}: {t}");
     }
 }
 

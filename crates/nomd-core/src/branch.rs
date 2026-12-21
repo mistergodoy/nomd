@@ -20,7 +20,8 @@
 //!   closed by hand (or took over, before #149) is pending again, every
 //!   one of them, even past
 //!   [`START_BUDGET`](crate::context::START_BUDGET) (#345, see below); the
-//!   branch's own chain of handoffs is kept.
+//!   branch's own handoffs stay as the branch left them, closed ones
+//!   included (see below).
 //!
 //! A session on a branch other than the base takes over only that
 //! branch's handoffs (`Store::record_session`, #149).
@@ -123,6 +124,19 @@
 //!   always, and names the pending handoffs to close. A handoff closed on
 //!   the branch more than once (closed, written again by its session,
 //!   #211, closed again) is put back once, with one event.
+//! - The handoffs put back are those from elsewhere (#59, #149), every
+//!   one of them: the owner's answer is about how many come back (all,
+//!   not only those that fit), not about which. The branch's own, those
+//!   of its sessions, stay as it left them, taken over or closed by hand
+//!   on it, since they tell of the work the discard reverts and their
+//!   next step goes with it: one taken over was carried on by the handoff
+//!   of the session that took it (#59: a handoff takes what is left of
+//!   those its session received), one closed by hand was a step of the
+//!   branch, done or dropped, on work that is gone, and the last one, if
+//!   still pending, stays so: what the branch said last (#149). Put back,
+//!   they would bring to every start steps on reverted work. A handoff
+//!   from elsewhere is a step of a line whose work goes on (the base's,
+//!   another branch's): only what the branch did on it is undone.
 //! - `nomd branch discard <name>` only shows the plan; `--yes` applies it.
 //!
 //! # Detection (run by `nomd verify` at the start of every session)
@@ -318,7 +332,8 @@ pub struct DiscardPlan {
     pub conflicts: Vec<String>,
     /// Handoffs of sessions on other branches that a session of this one
     /// took over or closed: pending again (#149), each once, all of them
-    /// even past the start's budget (#345).
+    /// even past the start's budget (#345). The branch's own stay as it
+    /// left them (module docs).
     pub handoffs: Vec<i64>,
     handoff_events: Vec<i64>,
     /// Events each action reverts, to mark when it is applied.
@@ -687,10 +702,12 @@ fn plan(conn: &Connection, branch: &str) -> Result<DiscardPlan> {
     // ---- handoffs from elsewhere this branch took over or closed: the
     // work that carried them on is undone, so they are pending again. Only
     // while they still stand as this branch left them; the branch's own
-    // chain of handoffs stays as it is. A handoff closed here, written
-    // again by its session (#211) and closed here again has one event each
-    // time, all reverted, but is put back once (#345). All of them, with
-    // no measure of the start's budget (#345, module docs).
+    // handoffs, taken over or closed here, stay as they are: their next
+    // step was on the work the discard reverts (module docs, #149). A
+    // handoff closed here, written again by its session (#211) and closed
+    // here again has one event each time, all reverted, but is put back
+    // once (#345). All of them, with no measure of the start's budget
+    // (#345, module docs).
     for e in events
         .iter()
         .filter(|e| e.target_type == "session" && e.field.as_deref() == Some("taken_over"))

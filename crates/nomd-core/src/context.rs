@@ -38,6 +38,10 @@
 //! refuse what would go past it, and the
 //! automatic handoff is cut to fit when written (`Writer::auto_handoff`),
 //! or written closed when the room left cannot hold a useful one (#286).
+//! A branch's discard puts back the handoffs from elsewhere it closed even
+//! past the budget (#345, [`branch`](crate::branch)): the budget is a guide,
+//! held where someone chooses what to write, and what the start cannot fit
+//! under the harness's limit is left out whole and named (see below).
 //! Only the title lines, a listing and not a record, have a room of their
 //! own: what the budget has left, and at least `START_TITLES_MAX` percent
 //! of it. The closing lines say, per section, how many did not fit and
@@ -347,7 +351,9 @@ impl TokenCounter for CharRatio {
 pub const DEFAULT_COUNTER: CharRatio = CharRatio(2.2);
 /// The brief with the objective (#668) and the pending handoffs together,
 /// as the start of a session shows them: checked when they are written,
-/// never cut when read (#172).
+/// never cut when read (#172). A guide, not a ceiling on a branch's
+/// discard, which puts back the other branches' handoffs it closed even
+/// past it (#345).
 pub const START_BUDGET: usize = 3500;
 pub const PROMPT_BUDGET: usize = 2000;
 /// Claude Code passes a hook's `additionalContext` on whole up to 10,000
@@ -1330,8 +1336,9 @@ session handoffs. Use the nomd MCP tools; without them the `nomd` CLI does the s
 already about the subject is complemented (`update_item`), not recorded twice; `create_item` \
 refuses one a judge reads as the same thing.
 - The brief, the objective and the pending handoffs share a budget of 3500 tokens, checked \
-when they are written: what is recorded comes whole, so keep a handoff to what the next session \
-needs.
+when they are written (a discarded branch puts back, even past it, the other branches' handoffs \
+it closed): keep a handoff to what the next session needs. What the start cannot fit is left \
+out whole and named at its end, for `todo`.
 - `show` an item for its body and dates (one this conversation already has comes as what \
 changed since; `full` for all of it); add `history` for each change: when, branch, session, \
 and the value before and after.
@@ -2354,11 +2361,12 @@ impl Store {
         let all_cut: Vec<String> = titles.iter().flat_map(|s| s.place(|_| false)).collect();
         // What comes before the titles was recorded, and what is recorded
         // is read whole (#172): the brief and the pending handoffs were held
-        // to the budget when written, the rest is short. Only the harness's
-        // limit holds it (#244, #649): a piece past it is left out whole, never
-        // cut, and not recorded, so nothing counts it as given; the closing
-        // lines name it and where it is. The title lines come after it all:
-        // they give way first.
+        // to the budget when written (but the handoffs a branch's discard
+        // put back, which may pass it, #345), the rest is short. Only the
+        // harness's limit holds it (#244, #649): a piece past it is left
+        // out whole, never cut, and not recorded, so nothing counts it as
+        // given; the closing lines name it and where it is. The title lines
+        // come after it all: they give way first.
         b.budget = usize::MAX;
         b.chars_max =
             chars.saturating_sub(START_TAIL_CHARS + limit.len(&titles_cut_note(&all_cut)));
