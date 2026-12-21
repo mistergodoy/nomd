@@ -16,7 +16,8 @@
 //!   values of the history, an imported markdown file). The secret is
 //!   replaced by `[secret: <kind>]`. Of a text of any size from outside
 //!   kept only in part (a server's error page), [`mask_cut`] reads only the
-//!   start.
+//!   start, and masks the word it read only in part; [`mask_cut_with`]
+//!   masks a value given too (the key nomd called the service with).
 //!
 //! `nomd verify` looks for secrets in what an older nomd already stored.
 //!
@@ -42,13 +43,15 @@
 //!   `api_key=`, `GITHUB_TOKEN=`...), also in a pair after `?`, `&` or `#`
 //!   (a query string, a form body: `?api_key=…`, `user=bob&password=…`),
 //!   whose value ends at the next `&`. The value is whole (#360): in quotes,
-//!   up to the closing quote, spaces included; out of quotes, up to the next
+//!   up to the closing quote, spaces included, also when it starts on the
+//!   next line (`"password":\n  "…"`); out of quotes, up to the next
 //!   space or quote, parentheses and commas included. With `=` any real
 //!   value counts; with `:`, which prose uses too ("token: 3500", "senha:
 //!   pede"), the value needs letters and digits and 8 characters or more,
 //!   but a value in quotes counts as with `=` when its name is in quotes
-//!   too (`{"password":"…"}`, JSON, a dict) or it is one word (`password:
-//!   "…"`, YAML): that is a literal, not prose (#691).
+//!   too (`{"password":"…"}`, JSON, a dict) or the line is only the name
+//!   and the value (`password: "…"`, YAML): that is a literal, not prose
+//!   (#691), unlike a word in quotes after a label in a sentence.
 //!   Out of quotes, code and prose are not a value (#283): a path, or a
 //!   call, an index or a generic type that takes the whole value
 //!   (`req.header(…)`, `os.environ[…]`, `input.password`, `std::env::var`,
@@ -178,7 +181,12 @@ pub fn scan(text: &str) -> Vec<Secret> {
 
 /// `text` with every secret replaced by `[secret: <kind>]`.
 pub fn mask(text: &str) -> Cow<'_, str> {
-    let found = scan(text);
+    masked(text, scan(text))
+}
+
+/// `text` with each of `found` (in order, without overlaps) replaced by
+/// `[secret: <kind>]`.
+fn masked(text: &str, found: Vec<Secret>) -> Cow<'_, str> {
     if found.is_empty() {
         return Cow::Borrowed(text);
     }
@@ -206,31 +214,95 @@ pub fn mask_opt(text: Option<&str>) -> Option<Cow<'_, str>> {
 /// what is read is masked up to that end).
 const CUT_MARGIN: usize = 2000;
 
+/// What [`mask_cut`] puts where it stopped reading in the middle of a word.
+const UNREAD: &str = "a word too long to check";
+
 /// The first `max` characters of `text` in one line, with its secrets
 /// masked whole: [`crate::draft::cut`] of [`mask`], reading only 2000
 /// characters past the cut (`CUT_MARGIN`; #691, the review of 7c6645a).
 /// For a text of any size from outside, as a server's error page: the
 /// detector's cost grows faster than the text (with many assignments, each
 /// looks back at what was found), and masking all of it to keep 200
-/// characters held a return past its time limit. What is read ends before
-/// a delimiter, so no word, and no key of one word, is cut in two.
+/// characters held a return past its time limit.
+///
+/// What is read ends after a space or a quote, where neither a word nor a
+/// value out of quotes goes on (`extent`), so none is cut into a piece
+/// that no longer reads as the secret it is. The word read only in part is
+/// never shown: it becomes `[secret: a word too long to check]`, even when
+/// it is all that was read (the review of 396484c: the password of a URL
+/// whose `@` came past what was read went as it was).
 pub fn mask_cut(text: &str, max: usize) -> String {
-    crate::draft::cut(&mask(head(text, max.saturating_add(CUT_MARGIN))), max)
+    mask_cut_with(text, max, "", UNREAD)
 }
 
-/// The start of `text` up to `chars` characters, ended before the last
-/// delimiter in them (a word cut there may no longer read as the key it
-/// was), or at `chars` when there is none; the whole text when it is no
-/// longer.
-fn head(text: &str, chars: usize) -> &str {
+/// [`mask_cut`] that masks `value` too, as `kind`, wherever it is in what is
+/// read: a secret of no shape the detector knows, as the key nomd calls a
+/// service with (#691). It is masked in the text as it came, with the
+/// detector's secrets, and a secret it starts or ends joins its mask into
+/// one: masked first, it would leave the rest of a value it began
+/// (`password=<key>hunter22`) looking like text after a mask, which is not
+/// masked again (the review of 396484c). An empty `value` masks nothing
+/// more.
+pub fn mask_cut_with(text: &str, max: usize, value: &str, kind: &'static str) -> String {
+    let (read, cut) = head(text, max.saturating_add(CUT_MARGIN));
+    let mut found = scan(read);
+    if !value.is_empty() {
+        found.extend(read.match_indices(value).map(|(at, _)| Secret {
+            start: at,
+            end: at + value.len(),
+            kind,
+        }));
+        found = joined(found);
+    }
+    let mut out = masked(read, found).into_owned();
+    if cut {
+        out.push_str(MASK_PREFIX);
+        out.push_str(UNREAD);
+        out.push(']');
+    }
+    crate::draft::cut(&out, max)
+}
+
+/// `found` in order, the secrets that overlap joined into one, of the kind
+/// of the first.
+fn joined(mut found: Vec<Secret>) -> Vec<Secret> {
+    found.sort_by_key(|s| (s.start, std::cmp::Reverse(s.end)));
+    let mut out: Vec<Secret> = Vec::with_capacity(found.len());
+    for s in found {
+        match out.last_mut() {
+            Some(l) if s.start < l.end => l.end = l.end.max(s.end),
+            _ => out.push(s),
+        }
+    }
+    out
+}
+
+/// Where [`head`] may stop reading: a space or a quote, which end a word
+/// and a value out of quotes alike ([`extent`]). Not the other delimiters:
+/// a value goes on across them (`password=hunter22(x)…`), and cut at one it
+/// may read as code (`hunter22(`).
+fn ends_value(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '"' | '\'' | '`')
+}
+
+/// The start of `text` up to `chars` characters, and whether a word was cut
+/// there: the whole text when it is no longer; else what is read, up to and
+/// with the last space or quote in it ([`ends_value`]) when what follows it
+/// goes on past them, and nothing when there is none.
+fn head(text: &str, chars: usize) -> (&str, bool) {
     let Some((end, _)) = text.char_indices().nth(chars) else {
-        return text;
+        return (text, false);
     };
     let read = &text[..end];
-    if text[end..].starts_with(is_delim) {
-        return read;
+    if text[end..].starts_with(ends_value) {
+        return (read, false);
     }
-    read.rfind(is_delim).map_or(read, |at| &read[..at])
+    let kept = read
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| ends_value(c))
+        .map_or(0, |(at, c)| at + c.len_utf8());
+    (&read[..kept], true)
 }
 
 /// [`mask`] for a value written after `fields` fields, each ended by a
@@ -378,6 +450,7 @@ fn assignments(text: &str, toks: &[(usize, &str)], i: usize) -> Vec<(usize, usiz
                 amp: at > 0,
                 spaced: false,
                 quoted_name: false,
+                line_start: at == 0 && starts_line(text, pos),
             };
             found.extend(value_span(text, after));
         }
@@ -411,6 +484,7 @@ fn assignment_spaced(text: &str, toks: &[(usize, &str)], i: usize) -> Option<(us
                 spaced: before.contains([' ', '\t']) && rest.starts_with([' ', '\t']),
                 // The quote that closes the name: `"password":`.
                 quoted_name: before.starts_with(['"', '\'']),
+                line_start: starts_line(text, pos),
             };
             return value_span(text, after);
         }
@@ -433,7 +507,8 @@ fn pairs(t: &str) -> impl Iterator<Item = (usize, &str)> {
 /// Where a value starts: the byte `at` of the text just after the separator
 /// `sep`; `amp`, in a pair further on in a word, whose value ends at the
 /// next `&`; `spaced`, with spaces on both sides of the separator (`token =
-/// …`, not `token=…`); `quoted_name`, after a name in quotes (`"token":`).
+/// …`, not `token=…`); `quoted_name`, after a name in quotes (`"token":`);
+/// `line_start`, after a name that starts its line ([`starts_line`]).
 #[derive(Clone, Copy)]
 struct Value {
     at: usize,
@@ -441,12 +516,34 @@ struct Value {
     amp: bool,
     spaced: bool,
     quoted_name: bool,
+    line_start: bool,
+}
+
+/// Whether the name at byte `at` of `text` starts its line, as the key of a
+/// YAML mapping does: before it on its line, only spaces, tabs, a list's
+/// `-` or `*`, or a mapping's `{`.
+fn starts_line(text: &str, at: usize) -> bool {
+    let before = &text[..at];
+    before
+        .rfind(|c: char| !matches!(c, ' ' | '\t' | '-' | '*' | '{'))
+        .is_none_or(|i| before[i..].starts_with(['\n', '\r']))
+}
+
+/// Whether the value in quotes that ends at byte `end` of `text` (its
+/// closing quote, or where it stops without one) ends its line, as a YAML
+/// value does: after it, only spaces, tabs, a `,` or a `}`.
+fn ends_line(text: &str, end: usize, quote: char) -> bool {
+    let rest = &text[end..];
+    let rest = rest.strip_prefix(quote).unwrap_or(rest);
+    rest.find(|c: char| !matches!(c, ' ' | '\t' | ',' | '}'))
+        .is_none_or(|i| rest[i..].starts_with(['\n', '\r']))
 }
 
 /// The byte range of the value that starts at `after`, if it is a real
 /// secret.
 fn value_span(text: &str, after: Value) -> Option<(usize, usize)> {
-    let (start, end, quoted) = extent(text, after.at, after.amp)?;
+    let (start, end, quote) = extent(text, after.at, after.amp)?;
+    let quoted = quote.is_some();
     let raw = &text[start..end];
     let v = if quoted { raw.trim() } else { trim_value(raw) };
     let start = start + (raw.len() - raw.trim_start().len());
@@ -471,14 +568,18 @@ fn value_span(text: &str, after: Value) -> Option<(usize, usize)> {
         return None;
     }
     // In quotes after `:`, a value whose name is in quotes too
-    // (`{"password":"riverstone"}`) or of one word (`password:
-    // "riverstone"`) is a literal, not prose: it counts as after `=`
-    // (#691, the review of 7c6645a: it went to Jev as it was). A PEM
+    // (`{"password":"riverstone"}`) is a literal, not prose: it counts as
+    // after `=` (#691, the review of 7c6645a: it went to Jev as it was). So
+    // is one on a line of its own with its name, as in YAML (`password:
+    // "correct horse"`), spaces and all; not a word in quotes after a
+    // label in a sentence (`the password: "Required" field`), which is
+    // what the line tells, not the value (the review of 396484c). A PEM
     // header that [`private_keys`] did not read as a key is still talk
     // about the format (`"private_key": "-----BEGIN …\x"`).
-    let literal = quoted
-        && (after.quoted_name || !v.contains(char::is_whitespace))
-        && !v.starts_with("-----BEGIN ");
+    let literal = quote.is_some_and(|q| {
+        (after.quoted_name || (after.line_start && ends_line(text, end, q)))
+            && !v.starts_with("-----BEGIN ")
+    });
     let real = if after.sep == b'=' || literal {
         v.chars().count() >= 4
     } else {
@@ -490,18 +591,24 @@ fn value_span(text: &str, after: Value) -> Option<(usize, usize)> {
 }
 
 /// Where the value after a separator at byte `at` of `text` lies, as a byte
-/// range, and whether it is in quotes (#360). Past spaces, a string in
+/// range, and the quote it is in, if any (#360). Past spaces, a string in
 /// quotes runs to its closing quote (one escaped with `\` does not close
 /// it), a backtick (the end of markdown's code) or the end of the line, so
-/// a password with spaces is whole. Else the value runs to the next space
-/// or quote, across the parentheses, commas and other delimiters that end a
-/// word in [`tokens`] (`abc(def`); in a pair further on in a word (`amp`), to
-/// the next `&` too. A mask an older nomd left at its start does not end it
-/// at its spaces. `None` when no value of its own follows: a delimiter, a
-/// new line, the end of the text.
-fn extent(text: &str, at: usize, amp: bool) -> Option<(usize, usize, bool)> {
+/// a password with spaces is whole; it may start on the next line, as JSON
+/// laid out with the value apart (`"password":\n  "…"`, the review of
+/// 396484c). Else the value runs to the next space or quote, across the
+/// parentheses, commas and other delimiters that end a word in [`tokens`]
+/// (`abc(def`); in a pair further on in a word (`amp`), to the next `&` too.
+/// A mask an older nomd left at its start does not end it at its spaces.
+/// `None` when no value of its own follows: a delimiter, a new line not
+/// followed by a string, the end of the text.
+fn extent(text: &str, at: usize, amp: bool) -> Option<(usize, usize, Option<char>)> {
     let rest = &text[at..];
-    let start = at + rest.len() - rest.trim_start_matches([' ', '\t']).len();
+    let mut start = at + rest.len() - rest.trim_start_matches([' ', '\t']).len();
+    let past = rest.trim_start();
+    if past.starts_with(['"', '\'']) {
+        start = text.len() - past.len();
+    }
     let rest = &text[start..];
     let first = rest.chars().next()?;
     if matches!(first, '"' | '\'') {
@@ -515,7 +622,7 @@ fn extent(text: &str, at: usize, amp: bool) -> Option<(usize, usize, bool)> {
                 ends
             })
             .map_or(text.len(), |(i, _)| body + i);
-        return Some((body, end, true));
+        return Some((body, end, Some(first)));
     }
     let from = if rest.starts_with(MASK_PREFIX) {
         rest.find(']').map_or(rest.len(), |i| i + 1)
@@ -527,7 +634,7 @@ fn extent(text: &str, at: usize, amp: bool) -> Option<(usize, usize, bool)> {
     let end = rest[from..]
         .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`') || (amp && c == '&'))
         .map_or(text.len(), |i| start + from + i);
-    Some((start, end, false))
+    Some((start, end, None))
 }
 
 /// An unquoted value without what ends the sentence or the code around it:
@@ -1987,8 +2094,9 @@ mod tests {
             r#"password="" and"#,
             r#"token="$GITHUB_TOKEN""#,
             r#"password: "<from the vault>""#,
-            // Prose in quotes after `:` needs letters and digits.
-            r#"secret: "the reason why""#,
+            // Prose in quotes after `:` needs letters and digits (a line
+            // of only the name and the value is YAML: #691).
+            r#"the secret: "the reason why""#,
         ] {
             assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
         }
@@ -2019,7 +2127,7 @@ mod tests {
         }
         for text in [
             // Prose in quotes, the name out of them: letters and digits.
-            r#"secret: "the reason why""#,
+            r#"the secret: "the reason why""#,
             r#"a senha: "mesa azul""#,
             // Too short, a placeholder, nothing of its own.
             r#"{"token":"abc"}"#,
@@ -2030,6 +2138,83 @@ mod tests {
             r#"{"tokens":"riverstone"}"#,
         ] {
             assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
+        }
+    }
+
+    /// #691, the review of 396484c: what makes a value in quotes after `:`
+    /// a literal, its name out of quotes, is the line, not the value. A
+    /// passphrase of YAML, spaces and all, on a line of only its name and
+    /// it, is masked (it went to Jev for its spaces); a word in quotes
+    /// after a label in a sentence is not (a title was refused for it).
+    #[test]
+    fn a_yaml_value_in_quotes_is_told_from_a_label_by_its_line() {
+        let a = "[secret: a password or token assigned to a name]";
+        for (text, want) in [
+            (
+                "db:\n  password: \"correct horse battery staple\"\n  user: bob",
+                format!("db:\n  password: \"{a}\"\n  user: bob"),
+            ),
+            (
+                "senha: 'mesa azul do canto'\r\nporta: 5432",
+                format!("senha: '{a}'\r\nporta: 5432"),
+            ),
+            (
+                "- api_key: \"blue sky river\"  ",
+                format!("- api_key: \"{a}\"  "),
+            ),
+            (
+                "{password: \"correct horse\"}",
+                format!("{{password: \"{a}\"}}"),
+            ),
+            (
+                "config:\n  token: \"riverstone\",\n",
+                format!("config:\n  token: \"{a}\",\n"),
+            ),
+        ] {
+            assert_eq!(mask(text), want, "{text}");
+            assert!(refuse("the body", text).is_err(), "{text}");
+        }
+        for text in [
+            // A label in a sentence, a word in quotes after it: a title.
+            r#"Login form: the password: "Required" label is not translated"#,
+            r#"O campo senha: "Obrigatório" aparece em inglês"#,
+            // The name starts the line, but the sentence goes on.
+            r#"Password: "Required" shows twice on the form"#,
+            "token: \"expired\" (#123) after the refresh",
+            // Prose with the value on its own line, the sentence going on.
+            "The field password:\n\"Required\" is shown in red",
+        ] {
+            assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
+            assert!(refuse("the title", text).is_ok(), "{text}");
+        }
+    }
+
+    /// #691, the review of 396484c: JSON laid out with the value on the
+    /// line after its name went to Jev as it was; the string is read on the
+    /// next line too. A new line with no string after it is still no value.
+    #[test]
+    fn a_value_in_quotes_on_the_next_line_is_read() {
+        let a = "[secret: a password or token assigned to a name]";
+        for (text, want) in [
+            (
+                "{\n  \"password\":\n    \"riverstone\"\n}",
+                format!("{{\n  \"password\":\n    \"{a}\"\n}}"),
+            ),
+            (
+                "{\"password\":\r\n\t\"correct horse\", \"user\": \"bob\"}",
+                format!("{{\"password\":\r\n\t\"{a}\", \"user\": \"bob\"}}"),
+            ),
+            ("password=\n  \"hunter22\"", format!("password=\n  \"{a}\"")),
+        ] {
+            assert_eq!(mask(text), want, "{text:?}");
+            assert!(refuse("the body", text).is_err(), "{text:?}");
+        }
+        for text in [
+            "password=\nhunter22",
+            "token:\n\nThe next paragraph",
+            "{\"password\":\n  null}",
+        ] {
+            assert!(scan(text).is_empty(), "{text:?}: {:?}", scan(text));
         }
     }
 
@@ -2051,16 +2236,20 @@ mod tests {
             "bad password=[secret: a password or token assigned to a name]"
         );
         assert_eq!(mask_cut("", 200), "");
-        // What is read ends before a delimiter: no word cut in two.
-        assert_eq!(head("abc def ghi", 6), "abc");
-        assert_eq!(head("abc def ghi", 7), "abc def");
-        assert_eq!(head("abc def", 7), "abc def");
-        assert_eq!(head("abcdefghij", 4), "abcd");
-        assert_eq!(head("çãoçãoção x", 9), "çãoçãoção");
+        // What is read ends after a space or a quote: no word cut in two.
+        assert_eq!(head("abc def ghi", 6), ("abc ", true));
+        assert_eq!(head("abc def ghi", 7), ("abc def", false));
+        assert_eq!(head("abc def", 7), ("abc def", false));
+        assert_eq!(head("abcdefghij", 4), ("", true));
+        assert_eq!(head("çãoçãoção x", 9), ("çãoçãoção", false));
+        assert_eq!(head("ab \"cdefgh", 6), ("ab \"", true));
         // A key at the end of what is read is not cut into a piece that no
         // longer reads as one: the word goes, or stays whole.
         let edge = format!("{} {GH}", "y".repeat(CUT_MARGIN + 200 - 10));
-        assert_eq!(head(&edge, CUT_MARGIN + 200), "y".repeat(CUT_MARGIN + 190));
+        assert_eq!(
+            head(&edge, CUT_MARGIN + 200),
+            (format!("{} ", "y".repeat(CUT_MARGIN + 190)).as_str(), true)
+        );
         // A page of a million assignments: only the start is read, so it
         // takes no longer than a short one (masking it all took minutes).
         let page = "password=hunter22 ".repeat(1_000_000);
@@ -2078,6 +2267,88 @@ mod tests {
                 && cut.chars().count() == 201,
             "{cut}"
         );
+    }
+
+    /// #691, the review of 396484c: a word longer than what [`mask_cut`]
+    /// reads is never shown in part. The password of a URL whose `@` came
+    /// past what was read went as it was, for want of the `@`; now what was
+    /// read of the word is masked, also when it is all that was read.
+    #[test]
+    fn mask_cut_never_shows_a_word_read_in_part() {
+        let unread = "[secret: a word too long to check]";
+        let long = "x".repeat(CUT_MARGIN + 300);
+        let url = format!("postgres://admin:hunter22{long}@db.example.com/app");
+        assert_eq!(mask_cut(&url, 200), unread);
+        assert_eq!(
+            mask_cut(&format!("connecting to {url} failed"), 200),
+            format!("connecting to {unread}")
+        );
+        assert_eq!(
+            mask_cut(&format!("bad url \"{url}\""), 200),
+            format!("bad url \"{unread}")
+        );
+        // Whole, the same URL is masked as it always was.
+        assert_eq!(
+            mask_cut("postgres://admin:hunter22@db/app", 200),
+            "postgres://admin:[secret: a password in a URL]@db/app"
+        );
+        // A value goes on across the delimiters that are no space nor
+        // quote, so what is read does not stop at one (cut there,
+        // `hunter22(` would read as a call, which is code).
+        let call = format!("password=hunter22({long})");
+        assert!(!mask_cut(&call, 200).contains("hunter22"));
+        assert_eq!(mask_cut(&format!("a {call}"), 200), format!("a {unread}"));
+        // A value in quotes cut where it was read is masked up to there.
+        let quoted = format!(
+            "password: \"correct horse battery {}\"",
+            "staple ".repeat(400)
+        );
+        let cut = mask_cut(&quoted, 200);
+        assert!(cut.starts_with("password: \"[secret: "), "{cut}");
+        assert!(!cut.contains("horse"), "{cut}");
+        // What was read whole is shown as before: the word not read whole
+        // is masked past the cut, where nothing is shown.
+        let page = format!("{} {long}", "word ".repeat(1000));
+        let cut = mask_cut(&page, 200);
+        assert_eq!(cut, format!("{}…", "word ".repeat(40)));
+    }
+
+    /// #691, the review of 396484c: [`mask_cut_with`] masks the value it is
+    /// given (a key of no shape the detector knows) in the text as it came,
+    /// with the detector's secrets: masked first, the rest of a password
+    /// that began with it read as text after a mask, and was shown.
+    #[test]
+    fn mask_cut_with_masks_a_value_with_the_secrets_around_it() {
+        const KEY: &str = "tsk-riverstone-meadowlark-quartz-91";
+        const KIND: &str = "the service's key";
+        let with = |t: &str| mask_cut_with(t, 200, KEY, KIND);
+        assert_eq!(
+            with(&format!("Bearer {KEY} and {KEY}.")),
+            "Bearer [secret: the service's key] and [secret: the service's key]."
+        );
+        for text in [
+            format!("{{\"password\": \"{KEY}hunter22\"}}"),
+            format!("password={KEY}hunter22 next"),
+            format!("password: {KEY}hunter22"),
+            format!("{{\"password\": \"hunter22{KEY}\"}}"),
+        ] {
+            let cut = with(&text);
+            assert!(!cut.contains("hunter22"), "{text}: {cut}");
+            assert!(!cut.contains("riverstone"), "{text}: {cut}");
+            assert_eq!(cut.matches(MASK_PREFIX).count(), 1, "{text}: {cut}");
+        }
+        assert_eq!(
+            with(&format!("password={KEY}hunter22 next")),
+            "password=[secret: a password or token assigned to a name] next"
+        );
+        // Past the cut, as the detector's secrets: masked whole first.
+        let cut = with(&format!("{} {KEY}", "x".repeat(190)));
+        assert!(
+            !cut.contains("riverstone") && cut.ends_with(" [secret: …"),
+            "{cut}"
+        );
+        // Nothing given, nothing more masked.
+        assert_eq!(mask_cut_with("a key here", 200, "", KIND), "a key here");
     }
 
     #[test]

@@ -10,10 +10,9 @@
 //! - `NOMD_JUDGE_MODEL`: the model (default `jev-latest`).
 //! - `NOMD_JUDGE_URL`: the endpoint (default the System One API; tests).
 
-use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
-use nomd_core::secrets::{MASK_PREFIX, mask_cut};
+use nomd_core::secrets::mask_cut_with;
 use nomd_core::topics::{TopicJudge, Verdict};
 use serde_json::{Map, Value, json};
 
@@ -157,6 +156,10 @@ const RETRY_WAIT: Duration = Duration::from_secs(1);
 /// gets only what the first try left, and is made only when, after the
 /// wait, more than the wait itself is left. The message hook relies on
 /// it: Claude Code kills the hook at its own limit (#265).
+///
+/// A key of fewer than 8 characters is refused before any request (#691,
+/// [`KEY_MIN`]); an error keeps what the API answered with the key masked
+/// ([`shown`]).
 pub(crate) fn post(url: &str, key: &str, body: &Value, timeout: Duration) -> Result<Value, String> {
     post_waiting(url, key, body, timeout, RETRY_WAIT)
 }
@@ -169,6 +172,12 @@ fn post_waiting(
     timeout: Duration,
     retry_wait: Duration,
 ) -> Result<Value, String> {
+    if key.trim().chars().count() < KEY_MIN {
+        return Err(format!(
+            "TYPESAFE_API_KEY has fewer than {KEY_MIN} characters: no TypeSafe key is that \
+             short, so it was not sent (check it)"
+        ));
+    }
     let deadline = Instant::now() + timeout;
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
@@ -208,15 +217,12 @@ fn post_waiting(
             401 => {
                 return Err("TypeSafe refused the key (401): check TYPESAFE_API_KEY".to_owned());
             }
-            // What the API said, in one line, with its secrets masked
-            // (#691): an error's body may echo the request, the key with it,
-            // and the callers keep the error (a return's history, a note).
-            // The key, which reads as no secret of a known shape, goes
-            // first, from the whole body; then the start of what is left is
-            // masked, never all of a body of any size (the review of
-            // 7c6645a: masking it all held the return past its time).
+            // What the API said, in one line, with its secrets and the key
+            // masked (#691): an error's body may echo the request, the key
+            // with it, and the callers keep the error (a return's history,
+            // a note). Only its start is read ([`shown`]).
             _ => {
-                let tail = mask_cut(&without_key(text.trim(), key), ERROR_CHARS);
+                let tail = shown(text.trim(), key, ERROR_CHARS);
                 return Err(format!("Jev answered {status}: {tail}"));
             }
         }
@@ -226,21 +232,25 @@ fn post_waiting(
 /// How many characters of an error's body go into the error.
 const ERROR_CHARS: usize = 200;
 
-/// The shortest key [`without_key`] takes out: one shorter is no real key
-/// (a test's), and taking it out would mask every word it is part of.
+/// The shortest key [`post`] sends (#691, the review of 396484c): no
+/// TypeSafe key is that short, and one shorter could not be masked in what
+/// the server echoes without masking every word it is part of, so it is
+/// refused before any request, and nothing can echo it.
 const KEY_MIN: usize = 8;
 
-/// `text` with the TypeSafe key in it replaced by a mask (#691, the review
-/// of 7c6645a): a server's error that echoes the request echoes the key,
-/// which the detector does not read as a secret (it has no known shape,
-/// and may not look random enough). For what Jev answered, before it is
-/// kept or shown.
-pub(crate) fn without_key<'a>(text: &'a str, key: &str) -> Cow<'a, str> {
-    let key = key.trim();
-    if key.chars().count() < KEY_MIN || !text.contains(key) {
-        return Cow::Borrowed(text);
-    }
-    Cow::Owned(text.replace(key, &format!("{MASK_PREFIX}the TypeSafe API key]")))
+/// What a masked TypeSafe key becomes: `[secret: the TypeSafe API key]`.
+const KEY_KIND: &str = "the TypeSafe API key";
+
+/// What Jev answered, as an error keeps it (#691): its first `max`
+/// characters in one line, with its secrets and the TypeSafe key masked.
+/// The key has no shape the detector knows, and may not look random
+/// enough: a server's error that echoes the request echoes it (the review
+/// of 7c6645a). It is masked in the text as it came, with the secrets
+/// around it, so a password that starts with it is masked whole (the
+/// review of 396484c); and only the start of a text of any size is read
+/// (masking all of it held a return past its time).
+pub(crate) fn shown(text: &str, key: &str, max: usize) -> String {
+    mask_cut_with(text, max, key.trim(), KEY_KIND)
 }
 
 #[cfg(test)]
@@ -349,7 +359,7 @@ pub(crate) mod tests {
         ]);
         let answer = post_waiting(
             &url,
-            "k",
+            "test-key",
             &json!({}),
             Duration::from_secs(10),
             Duration::from_millis(50),
@@ -368,7 +378,7 @@ pub(crate) mod tests {
         let start = Instant::now();
         let e = post_waiting(
             &url,
-            "k",
+            "test-key",
             &json!({}),
             Duration::from_secs(2),
             Duration::from_millis(200),
@@ -386,7 +396,7 @@ pub(crate) mod tests {
         let (url, count) = serve_steps(vec![Step::Answer(Duration::from_millis(1500), BUSY)]);
         let e = post_waiting(
             &url,
-            "k",
+            "test-key",
             &json!({}),
             Duration::from_secs(2),
             Duration::from_millis(400),
@@ -507,7 +517,7 @@ pub(crate) mod tests {
             "500 Internal Server Error",
             format!("{{\"detail\": \"bad\\n\",\n \"input\": \"{KEY}\"}}"),
         );
-        let e = post(&url, "k", &json!({}), Duration::from_secs(10)).unwrap_err();
+        let e = post(&url, "test-key", &json!({}), Duration::from_secs(10)).unwrap_err();
         server.join().unwrap();
         assert_eq!(
             e,
@@ -519,7 +529,7 @@ pub(crate) mod tests {
             "500 Internal Server Error",
             format!("{} {KEY}", "x".repeat(190)),
         );
-        let e = post(&url, "k", &json!({}), Duration::from_secs(10)).unwrap_err();
+        let e = post(&url, "test-key", &json!({}), Duration::from_secs(10)).unwrap_err();
         server.join().unwrap();
         assert!(!e.contains("ghp_"), "{e}");
         assert!(e.ends_with(" [secret: …"), "{e}");
@@ -527,7 +537,7 @@ pub(crate) mod tests {
 
     /// #691, the review of 7c6645a: an error that echoes the request
     /// echoes the key it was sent with, which has no shape the detector
-    /// knows: it is taken out of the whole body, before the cut.
+    /// knows: it is masked, before the cut.
     #[test]
     fn an_error_that_echoes_the_key_does_not_hold_it() {
         const KEY: &str = "tsk-riverstone-meadowlark-quartz-91";
@@ -549,7 +559,7 @@ pub(crate) mod tests {
             "Jev answered 500: {\"error\": \"upstream failed\", \"headers\": {\"authorization\": \
              \"Bearer [secret: the TypeSafe API key]\"}}"
         );
-        // Past the cut too: taken out of the whole body first.
+        // Across the cut too: masked whole first.
         let (url, server) = serve(
             "500 Internal Server Error",
             format!("{} {KEY} {KEY}", "x".repeat(190)),
@@ -571,13 +581,83 @@ pub(crate) mod tests {
             e,
             "Jev answered 503: no quota for [secret: the TypeSafe API key]"
         );
-        // A key too short to be a real one is not taken out of every word
-        // it is part of; text without the key comes back as it is.
-        assert_eq!(without_key("a key and a kit", "k"), "a key and a kit");
-        assert!(matches!(
-            without_key("nothing of it here", KEY),
-            Cow::Borrowed(_)
-        ));
+        // Text without the key comes back as it is, in one line.
+        assert_eq!(
+            shown("nothing of\n it here", KEY, 200),
+            "nothing of it here"
+        );
+    }
+
+    /// #691, the review of 396484c: masking the key first left the rest of
+    /// a password that began with it as text after a mask, which is not
+    /// masked again: the key is masked with the secrets around it, and the
+    /// password goes whole.
+    #[test]
+    fn a_password_that_starts_with_the_key_is_masked_whole() {
+        const KEY: &str = "tsk-riverstone-meadowlark-quartz-91";
+        let (url, server) = serve(
+            "500 Internal Server Error",
+            format!("{{\"echo\": {{\"password\": \"{KEY}hunter22\"}}, \"auth\": \"{KEY}\"}}"),
+        );
+        let e = post(&url, KEY, &json!({}), Duration::from_secs(10)).unwrap_err();
+        server.join().unwrap();
+        assert_eq!(
+            e,
+            "Jev answered 500: {\"echo\": {\"password\": \"[secret: a password or token assigned \
+             to a name]\"}, \"auth\": \"[secret: the TypeSafe API key]\"}"
+        );
+        for text in [
+            format!("password={KEY}hunter22"),
+            format!("password: {KEY}-hunter22"),
+            format!("{{\"token\": \"hunter22{KEY}\"}}"),
+        ] {
+            let e = shown(&text, KEY, 200);
+            assert!(
+                !e.contains("hunter22") && !e.contains("riverstone"),
+                "{text}: {e}"
+            );
+        }
+    }
+
+    /// #691, the review of 396484c: a key too short to be masked in what
+    /// the server echoes without masking every word it is part of was sent,
+    /// and an error that echoed it held it. It is refused before any
+    /// request: nothing was sent, so nothing can echo it.
+    #[test]
+    fn a_key_too_short_to_mask_is_not_sent() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/systemone", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        for key in ["k", "abc1234", "  short  ", ""] {
+            let e = post(&url, key, &json!({}), Duration::from_secs(5)).unwrap_err();
+            assert_eq!(
+                e,
+                "TYPESAFE_API_KEY has fewer than 8 characters: no TypeSafe key is that short, so \
+                 it was not sent (check it)",
+                "{key:?}"
+            );
+        }
+        assert!(listener.accept().is_err(), "no request was made");
+        let judge = Jev {
+            key: "abc1234".into(),
+            model: DEFAULT_MODEL.into(),
+            url,
+        };
+        assert!(
+            judge
+                .judge(&pool(), "x", "y")
+                .unwrap_err()
+                .starts_with("TYPESAFE_API_KEY has fewer than 8 characters")
+        );
+        assert!(listener.accept().is_err(), "no request was made");
+        // 8 characters are a key: sent, and masked in what echoes it.
+        let (url, server) = serve("500 Internal Server Error", "bad key abcd1234".into());
+        let e = post(&url, "abcd1234", &json!({}), Duration::from_secs(10)).unwrap_err();
+        assert!(server.join().unwrap().contains("Bearer abcd1234"));
+        assert_eq!(
+            e,
+            "Jev answered 500: bad key [secret: the TypeSafe API key]"
+        );
     }
 
     /// #691, the review of 7c6645a: of an error page of any size only the
@@ -589,7 +669,7 @@ pub(crate) mod tests {
         let page = "password=hunter22 ".repeat(400_000);
         let (url, server) = serve("500 Internal Server Error", page);
         let start = Instant::now();
-        let e = post(&url, "k", &json!({}), Duration::from_secs(30)).unwrap_err();
+        let e = post(&url, "test-key", &json!({}), Duration::from_secs(30)).unwrap_err();
         let took = start.elapsed();
         server.join().unwrap();
         assert!(took < Duration::from_secs(5), "{took:?}");

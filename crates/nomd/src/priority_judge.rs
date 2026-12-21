@@ -61,8 +61,9 @@
 //! (the priority stays), never a pick with a probability nomd made up.
 //! Why the priority stayed is kept in one line, masked: a failure may
 //! quote what the judge answered, the key it was called with included,
-//! which is taken out (`jev::without_key`); of an answer of any size, only
-//! the start is read (`secrets::mask_cut`).
+//! which is masked with the secrets around it (`jev::shown`), a choice that
+//! is no priority masked before it is quoted; of an answer of any size,
+//! only the start is read (`secrets::mask_cut`).
 
 use std::time::Duration;
 
@@ -192,8 +193,7 @@ impl PriorityJudge for Jev {
             &request(&self.model, item, missing),
             TIMEOUT,
         )?;
-        // What Jev answered, which a failure quotes, may hold the key too.
-        parse(&answer).map_err(|e| jev::without_key(&e, &self.key).into_owned())
+        parse(&answer, &self.key)
     }
 }
 
@@ -221,11 +221,19 @@ fn request(model: &str, item: &Item, missing: &str) -> Value {
     })
 }
 
+/// How much of a choice that is no priority its error quotes.
+const CHOICE_CHARS: usize = 100;
+
 /// Jev's choice, as a priority, and its probability: from the choice's
 /// `probabilities`, or else its `confidence`. Without one, or with one out
 /// of 0 to 1 (which the record refuses), the answer is no pick: a
 /// probability is never made up, nor one Jev gave cut to fit.
-fn parse(answer: &Value) -> Result<(u8, f64), String> {
+///
+/// A choice that is no priority is quoted in the error masked first, the
+/// `key` the judge was called with included ([`jev::shown`]), and only then
+/// in quotes: quoted first, its own quotes come escaped (`\"`), and a
+/// password in them no longer reads as one (#691, the review of 396484c).
+fn parse(answer: &Value, key: &str) -> Result<(u8, f64), String> {
     let q = answer
         .get("answers")
         .ok_or("Jev's answer has no 'answers'")?
@@ -239,7 +247,10 @@ fn parse(answer: &Value) -> Result<(u8, f64), String> {
         .strip_prefix('P')
         .and_then(|n| n.parse::<u8>().ok())
         .filter(|p| *p <= 4)
-        .ok_or_else(|| format!("Jev chose an unknown priority {choice:?}"))?;
+        .ok_or_else(|| {
+            let shown = jev::shown(choice, key, CHOICE_CHARS);
+            format!("Jev chose an unknown priority {shown:?}")
+        })?;
     let p = q["probabilities"][choice]
         .as_f64()
         .or_else(|| q["confidence"].as_f64())
@@ -325,37 +336,42 @@ mod tests {
     /// P1 into P4 with an invented 0.00).
     #[test]
     fn reads_the_choice_and_its_probability() {
+        const KEY: &str = "test-key";
         let answer = |choice: &str, p: Value| {
             json!({"answers": {"priority": {"type": "choice", "choice": choice,
                 "probabilities": {choice: p}}}})
         };
-        assert_eq!(parse(&answer("P3", json!(0.72))).unwrap(), (3, 0.72));
-        assert_eq!(parse(&answer("P0", json!(0.21))).unwrap(), (0, 0.21));
-        assert_eq!(parse(&answer("P4", json!(1))).unwrap(), (4, 1.0));
-        assert_eq!(parse(&answer("P2", json!(0))).unwrap(), (2, 0.0));
+        assert_eq!(parse(&answer("P3", json!(0.72)), KEY).unwrap(), (3, 0.72));
+        assert_eq!(parse(&answer("P0", json!(0.21)), KEY).unwrap(), (0, 0.21));
+        assert_eq!(parse(&answer("P4", json!(1)), KEY).unwrap(), (4, 1.0));
+        assert_eq!(parse(&answer("P2", json!(0)), KEY).unwrap(), (2, 0.0));
         let confidence = json!({"answers": {"priority": {"choice": "P2", "confidence": 0.5}}});
-        assert_eq!(parse(&confidence).unwrap(), (2, 0.5));
+        assert_eq!(parse(&confidence, KEY).unwrap(), (2, 0.5));
         for bad in ["P5", "3", "high", ""] {
-            let e = parse(&answer(bad, json!(0.9))).unwrap_err();
+            let e = parse(&answer(bad, json!(0.9)), KEY).unwrap_err();
             assert!(e.contains("unknown priority"), "{bad}: {e}");
         }
-        assert!(parse(&json!({"answers": {}})).is_err());
-        assert!(parse(&json!({})).is_err());
+        assert!(parse(&json!({"answers": {}}), KEY).is_err());
+        assert!(parse(&json!({}), KEY).is_err());
         for missing in [
             json!({"answers": {"priority": {"type": "choice", "choice": "P4"}}}),
             json!({"answers": {"priority": {"choice": "P4", "probabilities": {"P1": 0.9}}}}),
             json!({"answers": {"priority": {"choice": "P4", "probabilities": {"P4": "high"}}}}),
             json!({"answers": {"priority": {"choice": "P4", "confidence": null}}}),
         ] {
-            let e = parse(&missing).unwrap_err();
+            let e = parse(&missing, KEY).unwrap_err();
             assert_eq!(e, "Jev's answer has no probability for \"P4\"", "{missing}");
         }
         for out in [json!(1.0000001), json!(1.5), json!(-0.1), json!(72)] {
-            let e = parse(&answer("P4", out.clone())).unwrap_err();
+            let e = parse(&answer("P4", out.clone()), KEY).unwrap_err();
             assert!(e.contains("out of 0 to 1"), "{out}: {e}");
         }
         let confidence = json!({"answers": {"priority": {"choice": "P2", "confidence": 1.2}}});
-        assert!(parse(&confidence).unwrap_err().contains("out of 0 to 1"));
+        assert!(
+            parse(&confidence, KEY)
+                .unwrap_err()
+                .contains("out of 0 to 1")
+        );
     }
 
     /// #691, the review of 919dece: an item recorded before nomd refused
@@ -405,6 +421,24 @@ mod tests {
         assert_eq!(
             req["state"]["body"],
             r#"The config: {"password":"[secret: a password or token assigned to a name]"}"#
+        );
+        // #691, the review of 396484c: nor the string on the line after its
+        // name, nor a passphrase of YAML with spaces; a word in quotes after
+        // a label in a sentence goes as it is.
+        let mut laid_out = item();
+        laid_out.body = Some(
+            "The config:\n{\n  \"password\":\n    \"riverstone\"\n}\nThe yaml:\n  \
+             token: \"correct horse battery\"\n"
+                .into(),
+        );
+        laid_out.title = r#"The password: "Required" label is not translated"#.into();
+        let req = request("m", &laid_out, "x");
+        let sent = req.to_string();
+        assert!(!sent.contains("riverstone"), "{sent}");
+        assert!(!sent.contains("horse"), "{sent}");
+        assert_eq!(
+            req["state"]["title"],
+            r#"The password: "Required" label is not translated"#
         );
     }
 
@@ -528,5 +562,71 @@ mod tests {
             e,
             "Jev chose an unknown priority \"[secret: the TypeSafe API key]\""
         );
+        // A password that starts with the key goes whole (the review of
+        // 396484c: the key masked first left the rest of it).
+        let (url, server) = crate::judge::jev::tests::serve(
+            "200 OK",
+            json!({"answers": {"priority": {"choice": format!("password={KEY}hunter22")}}})
+                .to_string(),
+        );
+        let e = judge(url).pick(&item(), "x").unwrap_err();
+        server.join().unwrap();
+        assert_eq!(
+            e,
+            "Jev chose an unknown priority \"password=[secret: a password or token assigned to \
+             a name]\""
+        );
+        // A key too short to mask is never sent: why the priority stayed
+        // says so, and no request was made to echo it.
+        let short = Jev {
+            key: "abc1234".into(),
+            model: JEV_MODEL.into(),
+            url: "http://127.0.0.1:9/unused".into(),
+        };
+        let ReturnPriority::Kept(Some(why)) = decide(Ok(&short), item(), "x") else {
+            panic!("kept")
+        };
+        assert!(
+            why.starts_with("Jev did not pick it (TYPESAFE_API_KEY has fewer than 8 characters"),
+            "{why}"
+        );
+    }
+
+    /// #691, the review of 396484c: a choice that is no priority was put in
+    /// quotes before it was masked; its own quotes came escaped (`\"`), and
+    /// a password in them no longer read as one, so it stayed in why the
+    /// priority stayed. It is masked first, and then quoted.
+    #[test]
+    fn a_choice_that_is_no_priority_is_masked_before_it_is_quoted() {
+        const KEY: &str = "test-key";
+        let answer = |choice: &str| json!({"answers": {"priority": {"choice": choice}}});
+        for choice in [
+            r#"{"password":"riverstone"}"#,
+            r#"password="hunter22""#,
+            "password: \"correct horse battery staple\"",
+            r#"P1 {"token": "riverstone"}"#,
+        ] {
+            let e = parse(&answer(choice), KEY).unwrap_err();
+            assert!(e.starts_with("Jev chose an unknown priority \""), "{e}");
+            assert!(!e.contains("riverstone"), "{choice}: {e}");
+            assert!(!e.contains("hunter22"), "{choice}: {e}");
+            assert!(!e.contains("horse"), "{choice}: {e}");
+            assert!(e.contains("[secret: "), "{choice}: {e}");
+            // And so in why the priority stayed, as the record keeps it.
+            let ReturnPriority::Kept(Some(why)) = decide(Ok(&Fake(Err(e))), item(), "x") else {
+                panic!("kept")
+            };
+            assert!(
+                !why.contains("riverstone") && !why.contains("hunter22") && !why.contains("horse"),
+                "{choice}: {why}"
+            );
+        }
+        assert_eq!(
+            parse(&answer(r#"{"password":"riverstone"}"#), KEY).unwrap_err(),
+            r#"Jev chose an unknown priority "{\"password\":\"[secret: a password or token assigned to a name]\"}""#
+        );
+        // A choice of any size is read only at its start, in one line.
+        let e = parse(&answer(&"high ".repeat(100_000)), KEY).unwrap_err();
+        assert!(e.chars().count() < 150 && e.ends_with("…\""), "{e}");
     }
 }
