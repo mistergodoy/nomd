@@ -2866,8 +2866,8 @@ impl Compacting {
 }
 
 /// The marks of the starts of the session whose id is `hex` in hex, in
-/// this thread's folder of the user (#700): `start.<id>`, `giving.<id>`,
-/// `late.<id>`. The notes of its databases are not among them.
+/// this thread's folder of the user (#700): `start.<id>` and
+/// `decided.<id>`, sorted. The notes of its databases are not among them.
 fn start_marks(hex: &str) -> Vec<String> {
     let dir = state_dir().join("sessions").join(hex);
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -2891,6 +2891,10 @@ fn start_marks(hex: &str) -> Vec<String> {
 /// the start closed the turn before. A mark older than the hooks' time
 /// limit, left by a start Claude Code killed, is not waited for, and goes.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "the test gates are in debug builds only"
+)]
 fn a_message_waits_until_its_sessions_start_has_given_its_context() {
     use std::io::BufRead as _;
     let p = Compacting::new();
@@ -2902,14 +2906,23 @@ fn a_message_waits_until_its_sessions_start_has_given_its_context() {
     gates.reached("message-waits");
     gates.open("start-decides");
     gates.reached("start-ends");
-    // The start's output is out, its mark still there.
+    // The start's output is out, its mark still there, and its decision.
     let mut line = String::new();
     std::io::BufReader::new(start.stdout.take().unwrap())
         .read_line(&mut line)
         .unwrap();
     let given: Value = serde_json::from_str(&line).unwrap();
     assert!(context(&given).contains(BRIEF), "{line}");
-    assert_eq!(start_marks("73").len(), 1, "{:?}", start_marks("73"));
+    let marks = start_marks("73");
+    assert!(
+        marks.len() == 2 && marks[0].starts_with("decided.") && marks[1].starts_with("start."),
+        "{marks:?}"
+    );
+    let dir = state_dir().join("sessions").join("73");
+    assert_eq!(
+        std::fs::read_to_string(dir.join(&marks[0])).unwrap(),
+        "give"
+    );
     let mut message = message;
     assert!(
         message.try_wait().unwrap().is_none(),
@@ -2947,12 +2960,25 @@ fn a_message_waits_until_its_sessions_start_has_given_its_context() {
 /// context) gives nothing: the message said it did not come, and the start,
 /// held back by Claude Code to the next turn, would say what was so before
 /// that turn. It records nothing as given, so `todo`, where the message
-/// sent the agent, brings it as it is then; and it leaves open the turn
-/// the message opened. A start right after (a resume), in the same second
-/// as the notice, is whole: it decides by its own mark, not by the clock.
+/// sent the agent, brings it as it is then; nor does it give what its
+/// maintenance found (review of 0ec07c7: it went out alone, a turn late);
+/// and it leaves open the turn the message opened. A start right after (a
+/// resume), in the same second as the notice, is whole: it decides by its
+/// own mark, not by the clock.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "the test gates are in debug builds only"
+)]
 fn a_start_the_message_waited_for_no_more_gives_nothing_and_leaves_the_turn() {
     let p = Compacting::new();
+    // Work gone quiet: each start's verify notes it.
+    ok(p.path(), &p.db, &["add", "Quiet work"]);
+    ok(p.path(), &p.db, &["status", "1", "in_progress"]);
+    rusqlite::Connection::open(&p.db)
+        .unwrap()
+        .execute_batch("UPDATE items SET updated_at = '2020-01-01T00:00:00Z' WHERE id = 1")
+        .unwrap();
     let gates = Gates::new();
     let env = [gates.env()];
     let start = p.spawn("s", "session-start", &json!({"source": "startup"}), &env);
@@ -2966,8 +2992,10 @@ fn a_start_the_message_waited_for_no_more_gives_nothing_and_leaves_the_turn() {
 
     gates.open("start-ends");
     gates.open("start-decides");
-    let late = context_of(&start.wait_with_output().unwrap());
-    assert!(!late.contains(BRIEF) && !late.contains(ALWAYS), "{late}");
+    let late = start.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&late.stderr);
+    assert!(err.contains("[stale work]"), "said on stderr: {err}");
+    assert_eq!(context_of(&late), "", "nothing at all");
     assert_eq!(p.guides("s"), 0, "not given: todo brings it");
     let logged: String = rusqlite::Connection::open(&p.db)
         .unwrap()
@@ -2984,6 +3012,7 @@ fn a_start_the_message_waited_for_no_more_gives_nothing_and_leaves_the_turn() {
 
     let resumed = context_of(&p.run("session-start", json!({"source": "resume"})));
     assert!(resumed.contains(BRIEF), "{resumed}");
+    assert!(resumed.contains("[stale work]"), "{resumed}");
     assert_eq!(p.guides("s"), 1);
 }
 
@@ -2991,6 +3020,10 @@ fn a_start_the_message_waited_for_no_more_gives_nothing_and_leaves_the_turn() {
 /// ends does not take the other's, and the message waits for the one still
 /// running.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "the test gates are in debug builds only"
+)]
 fn a_message_waits_for_each_start_of_its_session_still_running() {
     let p = Compacting::new();
     let gates = Gates::new();

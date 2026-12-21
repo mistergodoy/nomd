@@ -22,8 +22,9 @@
 //! for Jev, its retry included; 20 s for the CLI) stays well under the
 //! hook's (30 s): Claude Code kills a hook that passes its own, and the
 //! message then gets nothing at all (#265). The message hook gives it at
-//! most what is left of its own by then ([`deadline`], #700): its wait for
-//! the session's start, its database and git come off the judge's time.
+//! most what is left of its own when it is asked ([`deadline`], #700): its
+//! wait for the session's start, its database, git and the selection come
+//! off the judge's time.
 //!
 //! What goes out: the message, masked by `Store::context_prompt_with`
 //! before anything reads it (a key goes as `[secret: <kind>]`, #389, for the
@@ -63,11 +64,12 @@ const _: () = assert!(
     hook::DB_WAIT.as_secs() * 2 <= HOOK_MARGIN.as_secs(),
     "the hook's wait for its database must leave it time for the rest of its work"
 );
-/// The least time the message hook starts a judge with (#700,
-/// [`from_env_by`]): with less left before its [`deadline`] (it waited for
-/// its session's start, or for its database's locks), the message goes
-/// with the mechanical selection, said on stderr. The hook's wait for its
-/// start ends with that much left (`hook::wait_for_start`).
+/// The least time the message hook asks a judge with (#700,
+/// [`Time::declines`]): with less left before its [`deadline`] when the
+/// judge would be asked (the hook waited for its session's start, for its
+/// database's locks, for git, and read what the judge reads), the message
+/// goes with the mechanical selection, said on stderr. The hook's wait for
+/// its start ends with that much left (`hook::wait_for_start`).
 pub(crate) const JUDGE_MIN: Duration = Duration::from_secs(5);
 const _: () = assert!(
     hook::START_WAIT.as_secs()
@@ -119,7 +121,7 @@ impl Which {
 /// The judge `nomd context` uses, if any.
 pub fn from_env() -> Option<Box<dyn RelevanceJudge>> {
     let choice = std::env::var("NOMD_RELEVANCE").unwrap_or_default();
-    named_within(Which::picked(&choice)?, None).ok()
+    named_by(Which::picked(&choice)?, None).ok()
 }
 
 /// When the relevance judge of a message hook that began at `began` must
@@ -134,48 +136,78 @@ pub(crate) fn deadline(began: Instant) -> Instant {
 
 /// The judge the message hook uses, if any, answering by `by`
 /// ([`deadline`]): within its own limit, or what is left until then if
-/// less. With less than [`JUDGE_MIN`] left, none, said on stderr: the
-/// mechanical selection goes, unfiltered.
+/// less, counted when it is asked, after everything the hook did before
+/// (review of 0ec07c7). With less than [`JUDGE_MIN`] left then, it is not
+/// asked ([`Time::declines`]): the mechanical selection goes, unfiltered,
+/// and the hook says so on stderr.
 pub(crate) fn from_env_by(by: Instant) -> Option<Box<dyn RelevanceJudge>> {
     let choice = std::env::var("NOMD_RELEVANCE").unwrap_or_default();
-    let which = Which::picked(&choice)?;
-    let left = by.saturating_duration_since(Instant::now());
-    if left < JUDGE_MIN {
-        eprintln!(
-            "nomd: the message hook had {:.1} s left for the relevance judge, less than its \
-             least ({} s), so it went without it and nothing was left out",
-            left.as_secs_f64(),
-            JUDGE_MIN.as_secs()
-        );
-        return None;
-    }
-    named_within(which, Some(left)).ok()
+    named_by(Which::picked(&choice)?, Some(by)).ok()
 }
 
 /// That judge, with the model the hook would give it (#377); `Err` says
 /// why it is not available (no key, no CLI).
 pub fn named(which: Which) -> Result<Box<dyn RelevanceJudge>, String> {
-    named_within(which, None)
+    named_by(which, None)
 }
 
-/// [`named`], answering within `left` if it is less than the judge's own
-/// limit ([`from_env_by`]).
-fn named_within(which: Which, left: Option<Duration>) -> Result<Box<dyn RelevanceJudge>, String> {
+/// [`named`], answering by `by` if given ([`from_env_by`]).
+fn named_by(which: Which, by: Option<Instant>) -> Result<Box<dyn RelevanceJudge>, String> {
     let model = model_for(
         which,
         &std::env::var("NOMD_RELEVANCE").unwrap_or_default(),
         std::env::var("NOMD_RELEVANCE_MODEL").ok(),
     );
     match which {
-        Which::Jev => jev(model, within(JEV_TIMEOUT, left)),
-        Which::Claude => claude(model, within(CLAUDE_TIMEOUT, left)),
+        Which::Jev => jev(
+            model,
+            Time {
+                own: JEV_TIMEOUT,
+                by,
+            },
+        ),
+        Which::Claude => claude(
+            model,
+            Time {
+                own: CLAUDE_TIMEOUT,
+                by,
+            },
+        ),
     }
 }
 
-/// A judge's time limit: its `own`, or what is `left` of the hook's time
-/// if less.
-fn within(own: Duration, left: Option<Duration>) -> Duration {
-    left.map_or(own, |left| own.min(left))
+/// A judge's time: its own limit, and when the message hook it runs in
+/// must have its answer ([`deadline`]), if it runs in one.
+#[derive(Debug, Clone, Copy)]
+struct Time {
+    own: Duration,
+    by: Option<Instant>,
+}
+
+impl Time {
+    /// What the judge has, asked now: its own limit, or what is left until
+    /// `by` if less. Counted when it is asked, never before: what the hook
+    /// did meanwhile (its database, git, the selection) comes off it, and
+    /// the judge does not pass `by`.
+    fn left(self) -> Duration {
+        self.by.map_or(self.own, |by| {
+            self.own.min(by.saturating_duration_since(Instant::now()))
+        })
+    }
+
+    /// Why the judge is not asked now (`RelevanceJudge::declines`): in a
+    /// hook, less than [`JUDGE_MIN`] left.
+    fn declines(self) -> Option<String> {
+        let left = self.left();
+        (self.by.is_some() && left < JUDGE_MIN).then(|| {
+            format!(
+                "the message hook had {:.1} s left for the relevance judge, less than its least \
+                 ({} s)",
+                left.as_secs_f64(),
+                JUDGE_MIN.as_secs()
+            )
+        })
+    }
 }
 
 /// `NOMD_RELEVANCE_MODEL` names a model of the judge `NOMD_RELEVANCE`
@@ -186,8 +218,8 @@ fn model_for(which: Which, choice: &str, model: Option<String>) -> Option<String
     model.filter(|_| Which::picked(choice) == Some(which))
 }
 
-/// Jev, if the key is set, answering within `limit`.
-fn jev(model: Option<String>, limit: Duration) -> Result<Box<dyn RelevanceJudge>, String> {
+/// Jev, if the key is set, answering within `time`.
+fn jev(model: Option<String>, time: Time) -> Result<Box<dyn RelevanceJudge>, String> {
     let key = std::env::var("TYPESAFE_API_KEY").unwrap_or_default();
     let key = key.trim();
     if key.is_empty() {
@@ -197,13 +229,13 @@ fn jev(model: Option<String>, limit: Duration) -> Result<Box<dyn RelevanceJudge>
         key: key.to_owned(),
         model: model.unwrap_or_else(|| JEV_MODEL.to_owned()),
         url: std::env::var("NOMD_RELEVANCE_URL").unwrap_or_else(|_| JEV_URL.to_owned()),
-        limit,
+        time,
     }))
 }
 
 /// The Claude Code CLI, if it is in the PATH (or `NOMD_JUDGE_CMD`),
-/// answering within `limit`.
-fn claude(model: Option<String>, limit: Duration) -> Result<Box<dyn RelevanceJudge>, String> {
+/// answering within `time`.
+fn claude(model: Option<String>, time: Time) -> Result<Box<dyn RelevanceJudge>, String> {
     let program = std::env::var_os("NOMD_JUDGE_CMD")
         .map(PathBuf::from)
         .or_else(find_claude)
@@ -211,7 +243,7 @@ fn claude(model: Option<String>, limit: Duration) -> Result<Box<dyn RelevanceJud
     Ok(Box::new(Claude {
         program,
         model: model.unwrap_or_else(|| CLAUDE_MODEL.to_owned()),
-        limit,
+        time,
     }))
 }
 
@@ -229,7 +261,7 @@ struct Jev {
     url: String,
     /// [`JEV_TIMEOUT`], or less when the message hook has less left
     /// ([`from_env_by`]).
-    limit: Duration,
+    time: Time,
 }
 
 impl RelevanceJudge for Jev {
@@ -238,9 +270,13 @@ impl RelevanceJudge for Jev {
             &self.url,
             &self.key,
             &jev_request(&self.model, ask),
-            self.limit,
+            self.time.left(),
         )?;
         jev_parse(&answer, ask.candidates)
+    }
+
+    fn declines(&self) -> Option<String> {
+        self.time.declines()
     }
 }
 
@@ -292,13 +328,22 @@ struct Claude {
     model: String,
     /// [`CLAUDE_TIMEOUT`], or less when the message hook has less left
     /// ([`from_env_by`]).
-    limit: Duration,
+    time: Time,
 }
 
 impl RelevanceJudge for Claude {
     fn relevant(&self, ask: &RelevanceAsk<'_>) -> Result<Vec<String>, String> {
-        let out = run_claude_within(&self.program, &self.model, &claude_prompt(ask), self.limit)?;
+        let out = run_claude_within(
+            &self.program,
+            &self.model,
+            &claude_prompt(ask),
+            self.time.left(),
+        )?;
         claude_parse(&out, ask.candidates)
+    }
+
+    fn declines(&self) -> Option<String> {
+        self.time.declines()
     }
 }
 
@@ -345,18 +390,32 @@ mod tests {
 
     /// #700: the message hook's judge answers by the clock from the hook's
     /// start, leaving the rest of its work its margin within the hook's
-    /// limit: with less left than its own limit it gets what is left, and
-    /// with nothing left the hook goes without it.
+    /// limit: with less left than its own limit it gets what is left,
+    /// counted when it is asked (review of 0ec07c7: what the hook does
+    /// after it made the judge comes off it too), and with less than its
+    /// least left then it is not asked.
     #[test]
     fn the_message_hooks_judge_answers_within_what_the_hook_has_left() {
         let began = Instant::now();
         assert_eq!(deadline(began) + HOOK_MARGIN, began + hook::TIMEOUT);
-        assert_eq!(within(JEV_TIMEOUT, None), JEV_TIMEOUT);
-        assert_eq!(within(JEV_TIMEOUT, Some(JUDGE_MIN)), JUDGE_MIN);
-        assert_eq!(within(CLAUDE_TIMEOUT, Some(Duration::MAX)), CLAUDE_TIMEOUT);
-        // Past its deadline, no judge.
-        let gone = began.checked_sub(hook::TIMEOUT).unwrap_or(began);
-        assert!(from_env_by(gone).is_none());
+        let own = |by| Time {
+            own: JEV_TIMEOUT,
+            by,
+        };
+        assert_eq!(own(None).left(), JEV_TIMEOUT);
+        assert_eq!(own(None).declines(), None, "outside a hook");
+        assert_eq!(own(Some(began + hook::TIMEOUT)).left(), JEV_TIMEOUT);
+        let by = Instant::now() + JUDGE_MIN + Duration::from_millis(300);
+        let time = own(Some(by));
+        assert!(time.left() <= JUDGE_MIN + Duration::from_millis(300));
+        assert_eq!(time.declines(), None);
+        // Made with enough left, asked once it is gone.
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(time.left() < JUDGE_MIN);
+        assert!(time.declines().unwrap().contains("less than its least"));
+        let gone = own(Some(began.checked_sub(hook::TIMEOUT).unwrap_or(began)));
+        assert_eq!(gone.left(), Duration::ZERO);
+        assert!(gone.declines().is_some());
     }
 
     fn candidates() -> Vec<Candidate> {

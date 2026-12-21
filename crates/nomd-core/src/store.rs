@@ -819,6 +819,13 @@ impl Store {
         Ok(())
     }
 
+    /// Whether a [`Store::atomically`] is under way: what the store writes
+    /// around its own writes (a context recorded as given) goes in its
+    /// transaction, not in one of its own, which would not begin.
+    pub(crate) fn in_atomically(&self) -> bool {
+        self.atomic.is_some()
+    }
+
     /// Whether SQLite undid by itself the whole transaction of the
     /// [`Store::atomically`] under way.
     fn undone_atomically(&self) -> bool {

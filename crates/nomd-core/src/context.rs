@@ -509,6 +509,9 @@ pub struct Context {
     /// The judge failed: the mechanical selection stood, and the entries
     /// it was to decide on carry [`Signal::JudgeFailed`].
     pub judge_error: Option<String>,
+    /// The judge was not asked, having too little time left
+    /// ([`RelevanceJudge::declines`]): the selection went as without one.
+    pub judge_declined: Option<String>,
 }
 
 crate::model::str_enum!(
@@ -599,6 +602,14 @@ pub struct RelevanceAsk<'a> {
 pub trait RelevanceJudge {
     /// The keys of the candidates to keep. An error keeps them all.
     fn relevant(&self, ask: &RelevanceAsk<'_>) -> std::result::Result<Vec<String>, String>;
+
+    /// Why the judge will not answer now, asked right before it would be
+    /// (#700): the hook it runs in has too little of its time left. The
+    /// selection then goes as without a judge, unfiltered, and
+    /// [`Context::judge_declined`] says why. `None` by default: it answers.
+    fn declines(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Brought only by signals a judge may overrule: a text match or a file
@@ -753,6 +764,9 @@ struct Builder<'a> {
     /// The store's ([`Store::set_interrupt`]): once it says the caller
     /// gave up, nothing is recorded.
     interrupt: Option<crate::Interrupt>,
+    /// Built in a [`Store::atomically`] of the caller's: recorded in its
+    /// transaction ([`Builder::finish`]).
+    in_atomically: bool,
     budget: usize,
     used: usize,
     /// The text's length cap, in `limit`'s measure (the start's, #244; no
@@ -826,6 +840,7 @@ impl<'a> Builder<'a> {
             reset_event,
             seen_event,
             interrupt: store.interrupt().cloned(),
+            in_atomically: store.in_atomically(),
             budget,
             used: if preamble.is_empty() {
                 0
@@ -1161,10 +1176,17 @@ impl<'a> Builder<'a> {
             // `Store::check_atomic` before it read anything (review of
             // edfadf8), so nothing it chose was read in a transaction left
             // stranded, which this one's `BEGIN` would only have refused.
-            let tx = self.conn.unchecked_transaction()?;
+            // In a transaction of the caller's (`Store::atomically`: the
+            // start records its context with its notes, #700), part of it,
+            // which keeps or undoes it all: this context's error fails it.
+            let tx = if self.in_atomically {
+                None
+            } else {
+                Some(self.conn.unchecked_transaction()?)
+            };
             for r in &self.records {
                 insert(
-                    &tx,
+                    self.conn,
                     (session, epoch, self.agent.as_deref()),
                     self.origin,
                     self.via.as_deref(),
@@ -1173,7 +1195,9 @@ impl<'a> Builder<'a> {
                     self.seen_event,
                 )?;
             }
-            tx.commit()?;
+            if let Some(tx) = tx {
+                tx.commit()?;
+            }
         }
         Ok(Context {
             text,
@@ -2713,6 +2737,7 @@ impl Store {
         let mut dropped_items = Vec::new();
         let mut dropped_rules = Vec::new();
         let mut judge_error = None;
+        let mut judge_declined = None;
         if let Some(judge) = judge {
             // Weak entries the session was not given yet, strongest first.
             // The judge reads the first JUDGE_MAX of each; when it answers,
@@ -2769,7 +2794,12 @@ impl Store {
                     });
                 }
             }
-            if !candidates.is_empty() {
+            // Asked right before the judge would be, after the reading
+            // above: with too little time left, as without a judge (#700).
+            let declined = (!candidates.is_empty()).then(|| judge.declines()).flatten();
+            if let Some(why) = declined {
+                judge_declined = Some(why);
+            } else if !candidates.is_empty() {
                 let handoff = self.latest_handoff()?;
                 let ask = RelevanceAsk {
                     message: prompt,
@@ -2823,8 +2853,9 @@ impl Store {
             // A weak entry the conversation has brings no blocker or parent
             // either: they come only for what the judge kept, and it was
             // not asked, nor called when there was nothing else to ask
-            // (#312). If it failed, the mechanical selection stands.
-            if judge_error.is_none() {
+            // (#312). If it failed, the mechanical selection stands, and so
+            // it does, as without a judge, if it declined.
+            if judge_error.is_none() && judge_declined.is_none() {
                 for id in weak_given {
                     scores.remove(&id);
                     why.remove(&id);
@@ -2939,6 +2970,7 @@ impl Store {
         ctx.kept = kept;
         ctx.dropped = dropped;
         ctx.judge_error = judge_error;
+        ctx.judge_declined = judge_declined;
         Ok(ctx)
     }
 
@@ -3073,6 +3105,7 @@ impl Store {
         let mut kept = Vec::new();
         let mut dropped = Vec::new();
         let mut judge_error = None;
+        let mut judge_declined = None;
         if let Some(judge) = judge {
             let candidates: Vec<Candidate> = ranked
                 .iter()
@@ -3085,7 +3118,12 @@ impl Store {
                     text: excerpt(i.body.as_deref().unwrap_or(""), JUDGE_BODY_CHARS),
                 })
                 .collect();
-            if !candidates.is_empty() {
+            // As in a message's context: with too little time left, as
+            // without a judge (#700).
+            let declined = (!candidates.is_empty()).then(|| judge.declines()).flatten();
+            if let Some(why) = declined {
+                judge_declined = Some(why);
+            } else if !candidates.is_empty() {
                 // Asked as the user would: what does this work need?
                 let message = format!(
                     "Work on #{id} ({}): {}. {}",
@@ -3136,6 +3174,7 @@ impl Store {
         ctx.kept = kept;
         ctx.dropped = dropped;
         ctx.judge_error = judge_error;
+        ctx.judge_declined = judge_declined;
         Ok(ctx)
     }
 

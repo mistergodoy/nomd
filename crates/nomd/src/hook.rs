@@ -26,9 +26,11 @@
 //!   for, until its output is written ([`started`]). Before it builds its
 //!   context it decides, against that message, whether it gives it
 //!   (`session_dbs::StartMark::decide`): one the message waited for no
-//!   more builds nothing ([`LATE_START`]), which Claude Code would hold
-//!   back to the next turn, and `todo` brings it then; nor does it close
-//!   the turn that message opened.
+//!   more builds and gives nothing, its notes included ([`LATE_START`]),
+//!   which Claude Code would hold back to the next turn, and `todo` brings
+//!   it then; nor does it leave closed the turn that message opened. One
+//!   that gives records its context and its notes as given in one
+//!   transaction, or nothing: never a guide recorded and not written.
 //! - `prompt` (UserPromptSubmit): injects what the message points at. A
 //!   broken database blocks the message (exit 2) instead of letting the
 //!   agent work without its memory; input the hook cannot read does not
@@ -50,7 +52,9 @@
 //!   failed, timed out or was waited for no more), it says so once and
 //!   sends the agent to `todo` ([`missed_start`], #257). The relevance
 //!   judge answers within the hook's limit, whatever came before it
-//!   (`relevance::deadline`). When it fails, the mechanical selection goes,
+//!   (`relevance::deadline`), its time counted when it is asked; with too
+//!   little left then, the message goes without it, said on stderr
+//!   (`Context::judge_declined`). When it fails, the mechanical selection goes,
 //!   and the conversation is told once, after the context, with the reason
 //!   ([`judge_failed`], #291); every failure also goes to stderr and marks
 //!   the entries it let through (`judge_failed` in `injections.signals`).
@@ -207,6 +211,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::harness::{CallId, Harness};
+use crate::session_dbs::{Decided, StartMark};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Event {
@@ -940,45 +945,71 @@ fn handle(
                 let attention = attention(&notes);
                 let limit = harness.hook_limit();
                 let chars = START_CHARS.saturating_sub(limit.len(&attention) + "nomd:\n".len());
-                // Whether it gives its context, decided against the
-                // session's message hook waiting for it (#700): the first to
-                // rename its mark decides. Late, the message hook waits no
-                // more, and Claude Code would hold this start back to the
-                // next turn, when what it says is old: it is not built, nor
-                // recorded as given, and `todo` brings it as it is then.
-                gate("start-decides", true);
-                let late = start
-                    .as_ref()
-                    .is_some_and(|m| m.decide() == crate::session_dbs::Decided::Late);
-                // A new process: no turn runs until the first message, which
-                // waited for this decision. A late start leaves the turn
-                // that message opened. A compaction can come in the middle
-                // of one.
-                if !compact && !late {
-                    store.set_turn_open(false)?;
-                }
-                let mut text = if late {
-                    args = Some(LATE_START.to_owned());
-                    String::new()
-                } else {
-                    store
-                        .context_start_within(again, START_BUDGET, chars, limit, &DEFAULT_COUNTER)?
-                        .text
-                };
-                if !attention.is_empty() {
-                    let mut more = String::new();
-                    if text.is_empty() {
-                        more.push_str("nomd:\n");
-                    }
-                    more.push_str(&attention);
-                    store.record_text("start", Piece::Verify, None, &more, &DEFAULT_COUNTER)?;
-                    text.push_str(&more);
-                }
                 // Sessions that ended without a handoff and were never
                 // summarized (dead ones, or the summary did not start).
+                // Before the context: once it is recorded, only its output
+                // is left to the hook (and its log).
                 if let Ok(due) = store.sessions_to_summarize() {
                     crate::summary::spawn(&path, &due);
                 }
+                // A new process: no turn runs until the first message. A
+                // compaction can come in the middle of one. Closed before
+                // the decision below, which the first message waits for
+                // before it opens its turn: a start that gives its context
+                // never closes the turn after that message opened it.
+                if !compact {
+                    store.set_turn_open(false)?;
+                }
+                // Whether it gives its context, decided against the
+                // session's message hook waiting for it (#700): the first to
+                // make the start's decision decides. Late, the message hook
+                // waits no more, and Claude Code would hold this start back
+                // to the next turn, when what it says is old: nothing is
+                // built, recorded as given or given, its notes included,
+                // and `todo` brings the start as it is then.
+                gate("start-decides", true);
+                let decided = start.as_ref().map_or(Decided::Give, StartMark::decide);
+                if decided != Decided::Give {
+                    // The message that waited for it no more opened its
+                    // turn, maybe before this start closed it above.
+                    if decided == Decided::Late && !compact {
+                        store.set_turn_open(true)?;
+                    }
+                    if !attention.is_empty() {
+                        eprintln!(
+                            "nomd: this start gave nothing, so not this either:\n{attention}"
+                        );
+                    }
+                    args = Some(
+                        if decided == Decided::Late {
+                            LATE_START
+                        } else {
+                            UNDECIDED_START
+                        }
+                        .to_owned(),
+                    );
+                    break 'hook Ok(None);
+                }
+                // Recorded as given in one transaction (#700): the context
+                // and the notes after it, or nothing, if any of it fails;
+                // and nothing goes out then either. A start that recorded
+                // its guide and never wrote it would keep the next message
+                // from saying it did not come.
+                let text = store.atomically(|store| {
+                    let mut text = store
+                        .context_start_within(again, START_BUDGET, chars, limit, &DEFAULT_COUNTER)?
+                        .text;
+                    if !attention.is_empty() {
+                        let mut more = String::new();
+                        if text.is_empty() {
+                            more.push_str("nomd:\n");
+                        }
+                        more.push_str(&attention);
+                        store.record_text("start", Piece::Verify, None, &more, &DEFAULT_COUNTER)?;
+                        text.push_str(&more);
+                    }
+                    Ok(text)
+                })?;
                 Ok(context_output(event, &text))
             }
             Event::Prompt => {
@@ -1062,6 +1093,9 @@ fn handle(
                     judge.as_deref(),
                 )?;
                 let mut text = format!("{}{}", missed.unwrap_or_default(), ctx.text);
+                if let Some(why) = &ctx.judge_declined {
+                    eprintln!("nomd: {why}, so it went without it and nothing was left out");
+                }
                 // The judge failed: the conversation is told once, and the
                 // failure is recorded (#291).
                 if let Some(e) = &ctx.judge_error {
@@ -1217,7 +1251,13 @@ start).\n";
 /// for no more before it decided to give its context (#700,
 /// `session_dbs::mark_late`): built for no one.
 const LATE_START: &str = "late: the message hook waited for this start no more, so it was not \
-built (Claude Code would have given it a turn late)";
+built, nor its notes given (Claude Code would have given them a turn late)";
+
+/// What the session's log says of a start whose decision could not be
+/// made (#700, `session_dbs::Decided::Failed`, said on stderr): it gives
+/// nothing either.
+const UNDECIDED_START: &str = "late: this start could not record its decision to give its \
+context, so it was not built, nor its notes given";
 
 /// The most a message waits for the starts of its session still running
 /// to decide whether they give their context (#700, [`wait_for_start`]).
@@ -1240,17 +1280,21 @@ const START_POLL: Duration = Duration::from_millis(50);
 /// to the next turn. At most [`START_WAIT`] for them to decide whether they
 /// give their context; then those that have not are marked late
 /// (`session_dbs::mark_late`) and give nothing, and those giving it are
-/// waited for [`START_TAIL`] more. None of it past `latest`, which leaves
-/// the relevance judge its least. Whether a start still gives its context
-/// when the wait ends: it comes a turn late, recorded as given.
+/// waited for [`START_TAIL`] more. One whose decision this hook cannot
+/// make (said on stderr, once) is tried again at each look until then.
+/// None of it past `latest`, which leaves the relevance judge its least.
+/// Whether a start that decided to give its context still runs when the
+/// wait ends: it comes a turn late, recorded as given. One still undecided
+/// then, its decision never made here, is not: it may yet give its
+/// context, or give nothing (its own decision failed too), and only the
+/// second is likely, its folder failing both.
 fn wait_for_start(session: &str, latest: Instant) -> bool {
     let from = Instant::now();
     let decide_by = (from + START_WAIT).min(latest.checked_sub(START_TAIL).unwrap_or(from));
     let mut tail_by = None;
     let mut waits = false;
-    // Each start is marked late once: one whose mark cannot be renamed
-    // decides it is late by itself (`StartMark::decide`).
-    let mut marked: Vec<String> = Vec::new();
+    // The starts whose decision could not be made, said once each.
+    let mut told: Vec<String> = Vec::new();
     loop {
         let starts = crate::session_dbs::starts(session, TIMEOUT);
         if starts.is_empty() {
@@ -1262,15 +1306,22 @@ fn wait_for_start(session: &str, latest: Instant) -> bool {
         }
         let now = Instant::now();
         if now >= decide_by || gate_open("message-gives-up") {
-            for pid in starts.running {
-                if !marked.contains(&pid) {
-                    crate::session_dbs::mark_late(session, &pid);
-                    marked.push(pid);
+            for id in starts.running {
+                if let Err(e) = crate::session_dbs::mark_late(session, &id)
+                    && !told.contains(&id)
+                {
+                    eprintln!(
+                        "nomd: could not mark a start of this session as waited for no more \
+                         (tried again until the message goes on): {e}"
+                    );
+                    told.push(id);
                 }
             }
             let by = *tail_by.get_or_insert_with(|| (now + START_TAIL).min(latest));
             if now >= by {
-                return !crate::session_dbs::starts(session, TIMEOUT).is_empty();
+                return !crate::session_dbs::starts(session, TIMEOUT)
+                    .giving
+                    .is_empty();
             }
         }
         std::thread::sleep(START_POLL);
@@ -1280,11 +1331,17 @@ fn wait_for_start(session: &str, latest: Instant) -> bool {
 /// Set to an absolute folder, where the tests meet a start and its
 /// message hook at the points where they wait for each other (#700,
 /// [`gate`]), instead of guessing with the clock which one gets there
-/// first. Unset, as outside the tests, nothing waits there.
+/// first. Unset, as outside the tests, nothing waits there; nor in a
+/// release build, whatever its environment (review of 0ec07c7): one that
+/// inherited the variable would hold its start up to [`TIMEOUT`]. The
+/// tests run debug builds.
 const GATES_ENV: &str = "NOMD_TEST_GATES";
 
-/// The folder of [`GATES_ENV`].
+/// The folder of [`GATES_ENV`]; never in a release build.
 fn gates() -> Option<PathBuf> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
     std::env::var_os(GATES_ENV)
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())

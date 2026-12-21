@@ -34,30 +34,38 @@
 //! one small file per session and database.
 //!
 //! The same folder holds the marks of the session's starts running (#700,
-//! [`StartMark`]), one per SessionStart hook, named by its process id:
-//! starts that overlap do not take each other's. Claude Code's desktop app
-//! waits about 5 s for the SessionStart hooks of a session that opens with
-//! a message, then sends the message on, its UserPromptSubmit hooks
-//! running beside the start; a start that ends before them reaches the
-//! first request, one that ends after it is held back to the next turn.
-//! The message hook waits for the starts still running ([`starts`]). Its
-//! mark says where a start is:
-//! - `start.<id>`, made when its hook begins: it has not decided yet;
-//! - `giving.<id>`: it decided to give its context, and builds it
-//!   ([`StartMark::decide`]);
-//! - `late.<id>`: the message hook stopped waiting for it before it
-//!   decided ([`mark_late`]); it gives nothing, which would come a turn late.
+//! [`StartMark`]), one per SessionStart hook, named by an id of its own
+//! (its process id and the time it began, never another's, even when the
+//! system gives a later process the same id): starts that overlap do not
+//! take each other's. Claude Code's desktop app waits about 5 s for the
+//! SessionStart hooks of a session that opens with a message, then sends
+//! the message on, its UserPromptSubmit hooks running beside the start; a
+//! start that ends before them reaches the first request, one that ends
+//! after it is held back to the next turn. The message hook waits for the
+//! starts still running ([`starts`]). Two files say where a start is:
+//! - `start.<id>`, made when its hook begins and removed when it ends,
+//!   never renamed: while it is there the start runs;
+//! - `decided.<id>`, its decision, made once, whole or not at all
+//!   (`create_new`): `give` when the start made it, deciding to give its
+//!   context ([`StartMark::decide`]); `late` when the message hook made it
+//!   first, having stopped waiting for it ([`mark_late`]): the start then
+//!   gives nothing, which would come a turn late. Not there yet, the start
+//!   has not decided.
 //!
-//! Each step is a rename of `start.<id>`, so between the start and the
-//! message hook only one decides, whichever renames it first, without a
-//! clock: what the start records as given is what reaches the
-//! conversation, and the message hook says the start did not come only of
-//! one that gives nothing. The mark goes when the start's hook ends, after
-//! its output is written: a message that saw it go finds the start's
-//! output out, and its records made. A mark older than the hooks' time
-//! limit was left by a hook Claude Code killed at it: not waited for, and
-//! removed.
+//! So between the start and the message hook only one decides, whichever
+//! makes the decision first, without a clock: what the start records as
+//! given is what reaches the conversation, and the message hook says the
+//! start did not come only of one that gives nothing. No file the other
+//! side may be reading is renamed (review of 0ec07c7): a message that
+//! listed `start.<id>` and finds it gone saw the start end, not move, and
+//! a file held open a moment by another process (a scanner, on Windows)
+//! keeps no one from deciding. The marks go when the start's hook ends,
+//! after its output is written: a message that saw `start.<id>` go finds
+//! the start's output out, and its records made. A mark older than the
+//! hooks' time limit was left by a hook Claude Code killed at it: not
+//! waited for, and removed.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -218,28 +226,25 @@ pub(crate) fn of(session: &str) -> Vec<PathBuf> {
     dbs
 }
 
-/// How the name of a start's mark begins, by where the start is (see the
-/// module), the process id after it: not a note, whose names are 32 hex
-/// digits ([`of`] skips them). Not decided yet.
+/// How the name of a start's mark begins (see the module), its id after
+/// it: not a note, whose names are 32 hex digits ([`of`] skips them).
 const RUNNING: &str = "start.";
-/// Decided to give its context ([`StartMark::decide`]).
-const GIVING: &str = "giving.";
-/// Waited for no longer ([`mark_late`]): it gives nothing.
-const LATE: &str = "late.";
+/// How the name of a start's decision begins ([`decide_in`]).
+const DECIDED: &str = "decided.";
+/// What a decision holds: the start gives its context
+/// ([`StartMark::decide`]).
+const GIVE: &[u8] = b"give";
+/// What a decision holds: the message hook waited for the start no more
+/// ([`mark_late`]), and it gives nothing.
+const LATE: &[u8] = b"late";
 
-/// How many times a mark that is there and cannot be renamed (a scanner
-/// holding it, on Windows) is tried again ([`rename_mark`]), and how long
-/// apart.
-const RENAME_TRIES: u32 = 20;
-const RENAME_PAUSE: Duration = Duration::from_millis(10);
-
-/// The mark of a SessionStart hook of the session running (see the
-/// module), removed when it is dropped, whatever it says then: the caller
+/// The marks of a SessionStart hook of the session running (see the
+/// module), removed when it is dropped, whatever they say then: the caller
 /// drops it at the hook's end, after its output is written.
 pub(crate) struct StartMark {
     dir: PathBuf,
-    /// The hook's process id, which its mark's names end with.
-    pid: String,
+    /// The start's id ([`start_id`]), which its marks' names end with.
+    id: String,
 }
 
 /// What a start decided when it got to build its context
@@ -251,65 +256,75 @@ pub(crate) enum Decided {
     /// The message hook stopped waiting for it first ([`mark_late`]): it
     /// gives nothing, and records nothing as given.
     Late,
+    /// Its decision could not be made (said on stderr): it gives nothing,
+    /// as a late one, but no message stopped waiting for it.
+    Failed,
 }
 
 impl StartMark {
-    fn path(&self, at: &str) -> PathBuf {
-        self.dir.join(format!("{at}{}", self.pid))
-    }
-
-    /// Decides whether the start gives its context (#700): it renames its
-    /// mark from running to giving, unless the message hook renamed it to
-    /// late first ([`mark_late`]). Whichever renames it first decides,
-    /// once. A mark that cannot be renamed (said on stderr) is late too:
-    /// the message hook still waits for it and may yet mark it late, and
-    /// say the start did not come of one that recorded its context as
-    /// given; late, it says so of one that gave nothing. A mark that is
-    /// gone gives, as a start without a mark does: nothing waits for it.
+    /// Decides whether the start gives its context (#700): it makes its
+    /// decision, `give`, unless the message hook made it first, `late`
+    /// ([`mark_late`]). Whichever makes it first decides, once. One that
+    /// cannot be made (said on stderr) gives nothing either
+    /// ([`Decided::Failed`]): the message hook still waits for the start,
+    /// may yet make its decision and say the start did not come, which is
+    /// then so of one that gave nothing.
     pub(crate) fn decide(&self) -> Decided {
-        let running = self.path(RUNNING);
-        if rename_mark(&running, &self.path(GIVING))
-            || !(self.path(LATE).exists() || running.exists())
-        {
-            Decided::Give
-        } else {
-            Decided::Late
+        match decide_in(&self.dir, &self.id, GIVE) {
+            Ok(true) => Decided::Give,
+            Ok(false) => Decided::Late,
+            Err(e) => {
+                eprintln!(
+                    "nomd: this start could not record its decision to give its context, so it \
+                     gives none (the next message may say it did not come): {e}"
+                );
+                Decided::Failed
+            }
         }
     }
 }
 
 impl Drop for StartMark {
     fn drop(&mut self) {
-        for at in [RUNNING, GIVING, LATE] {
-            let _ = std::fs::remove_file(self.path(at));
-        }
+        // The mark first: a message that still finds it looks again for
+        // the decision, and finds it or the mark gone.
+        let _ = std::fs::remove_file(self.dir.join(format!("{RUNNING}{}", self.id)));
+        let _ = std::fs::remove_file(self.dir.join(format!("{DECIDED}{}", self.id)));
     }
 }
 
-/// Renames a start's mark `from` to `to`: `true` once done; `false` when
-/// `from` is not there (the other side renamed it first, or it is gone).
-/// One there that cannot be renamed is tried again a moment
-/// ([`RENAME_TRIES`]), then left, said on stderr, `false`.
-fn rename_mark(from: &Path, to: &Path) -> bool {
-    let mut tries = 0;
-    loop {
-        let Err(e) = std::fs::rename(from, to) else {
-            return true;
-        };
-        tries += 1;
-        if std::fs::symlink_metadata(from).is_err() {
-            return false;
+/// Makes the decision of start `id` in the session's folder `dir`,
+/// holding `what` (see the module), unless one is there: `Ok(true)` when
+/// this call made it, `Ok(false)` when another did first. Made new or not
+/// at all (`create_new`), so of the start and the message hooks only one
+/// makes it. What it holds is for the other message hooks, which take one
+/// read before it is written for giving, and look again.
+fn decide_in(dir: &Path, id: &str, what: &[u8]) -> std::io::Result<bool> {
+    let path = dir.join(format!("{DECIDED}{id}"));
+    match std::fs::File::create_new(&path) {
+        Ok(mut file) => {
+            if let Err(e) = file.write_all(what) {
+                eprintln!(
+                    "nomd: could not write what a start of this session decided in {}: {e}",
+                    path.display()
+                );
+            }
+            Ok(true)
         }
-        if tries >= RENAME_TRIES {
-            eprintln!(
-                "nomd: could not rename {} to {}, the mark of a start of this session: {e}",
-                from.display(),
-                to.display()
-            );
-            return false;
-        }
-        std::thread::sleep(RENAME_PAUSE);
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e),
     }
+}
+
+/// The id of this process's start (see the module): its process id and
+/// the time it began, in nanoseconds since the epoch. The time tells
+/// apart a later process the system gives the same id, whose decision
+/// would otherwise be found made, or be taken for this one's.
+fn start_id() -> String {
+    let began = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!("{}-{began}", std::process::id())
 }
 
 /// Marks a SessionStart hook of Claude Code session `session` as running
@@ -318,7 +333,7 @@ fn rename_mark(from: &Path, to: &Path) -> bool {
 /// does not wait for this start, which gives its context.
 pub(crate) fn start_begins(session: &str) -> Option<StartMark> {
     let dir = session_dir(session)?;
-    match begins_in(dir, std::process::id().to_string()) {
+    match begins_in(dir, start_id()) {
         Ok(mark) => Some(mark),
         Err(e) => {
             eprintln!(
@@ -330,25 +345,19 @@ pub(crate) fn start_begins(session: &str) -> Option<StartMark> {
     }
 }
 
-/// [`start_begins`] in the session's folder `dir`, for process `pid`.
-fn begins_in(dir: PathBuf, pid: String) -> std::io::Result<StartMark> {
-    let mark = StartMark { dir, pid };
-    // What a process of the same id left, killed at its time limit: not
-    // this start's decision.
-    for at in [GIVING, LATE] {
-        let _ = std::fs::remove_file(mark.path(at));
-    }
-    std::fs::create_dir_all(&mark.dir)?;
-    std::fs::write(mark.path(RUNNING), "")?;
-    Ok(mark)
+/// [`start_begins`] in the session's folder `dir`, for start `id`.
+fn begins_in(dir: PathBuf, id: String) -> std::io::Result<StartMark> {
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join(format!("{RUNNING}{id}")), "")?;
+    Ok(StartMark { dir, id })
 }
 
-/// The starts of a session running ([`starts`]), by their process ids.
+/// The starts of a session running ([`starts`]), by their ids.
 #[derive(Debug, Default)]
 pub(crate) struct Starts {
     /// Not decided yet.
     pub(crate) running: Vec<String>,
-    /// Giving their context.
+    /// Giving their context: decided so, or their decision being made.
     pub(crate) giving: Vec<String>,
 }
 
@@ -360,9 +369,10 @@ impl Starts {
 
 /// The SessionStart hooks of Claude Code session `session` running
 /// ([`start_begins`]): their marks made less than `fresh` ago, not late. An
-/// older one was left by a hook that Claude Code killed at its time limit,
-/// which `fresh` is, and no hook runs past it: it is removed. One whose time
-/// cannot be read (gone meanwhile) is not running.
+/// older mark or decision was left by a hook that Claude Code killed at its
+/// time limit, which `fresh` is, and no hook runs past it: it is removed.
+/// A mark gone before its time is read is a start that ended: marks are
+/// never renamed, only removed at the hook's end.
 pub(crate) fn starts(session: &str, fresh: Duration) -> Starts {
     session_dir(session).map_or_else(Starts::default, |dir| starts_in(&dir, fresh))
 }
@@ -378,16 +388,16 @@ fn starts_in(dir: &Path, fresh: Duration) -> Starts {
         let Some(name) = name.to_str() else {
             continue;
         };
-        let (list, pid) = if let Some(pid) = name.strip_prefix(RUNNING) {
-            (Some(&mut found.running), pid)
-        } else if let Some(pid) = name.strip_prefix(GIVING) {
-            (Some(&mut found.giving), pid)
-        } else if let Some(pid) = name.strip_prefix(LATE) {
-            (None, pid)
+        let (mark, id) = if let Some(id) = name.strip_prefix(RUNNING) {
+            (true, id)
+        } else if let Some(id) = name.strip_prefix(DECIDED) {
+            (false, id)
         } else {
             continue;
         };
-        let Ok(made) = std::fs::metadata(entry.path()).and_then(|m| m.modified()) else {
+        // From the folder's listing where the system keeps it (Windows),
+        // without opening the file.
+        let Ok(made) = entry.metadata().and_then(|m| m.modified()) else {
             continue;
         };
         // A time ahead of the clock is a mark just made.
@@ -396,111 +406,173 @@ fn starts_in(dir: &Path, fresh: Duration) -> Starts {
             .is_ok_and(|age| age >= fresh);
         if stale {
             let _ = std::fs::remove_file(entry.path());
-        } else if let Some(list) = list {
-            list.push(pid.to_owned());
+            continue;
+        }
+        // A decision is read with its start's mark.
+        if !mark {
+            continue;
+        }
+        match std::fs::read(dir.join(format!("{DECIDED}{id}"))) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                found.running.push(id.to_owned());
+            }
+            Ok(what) if what == LATE => {}
+            // `give`, or not written yet, or held a moment by another
+            // process: looked at again at the next look.
+            _ => found.giving.push(id.to_owned()),
         }
     }
     found
 }
 
-/// Marks late the start of process `pid` of Claude Code session `session`
-/// (#700): the message hook waits for it no longer, and it gives nothing
-/// ([`StartMark::decide`]). `false` when it decided first, or is gone.
-pub(crate) fn mark_late(session: &str, pid: &str) -> bool {
-    session_dir(session).is_some_and(|dir| late_in(&dir, pid))
-}
-
-/// [`mark_late`] in the session's folder `dir`.
-fn late_in(dir: &Path, pid: &str) -> bool {
-    rename_mark(
-        &dir.join(format!("{RUNNING}{pid}")),
-        &dir.join(format!("{LATE}{pid}")),
-    )
+/// Marks late start `id` of Claude Code session `session` (#700): the
+/// message hook waits for it no longer, and it gives nothing
+/// ([`StartMark::decide`]). `Ok(true)` when this call decided it,
+/// `Ok(false)` when it was decided before (the start decided to give its
+/// context, or another message hook marked it late); `Err` when its
+/// decision could not be made: the start may still decide.
+pub(crate) fn mark_late(session: &str, id: &str) -> std::io::Result<bool> {
+    session_dir(session).map_or(Ok(false), |dir| decide_in(&dir, id, LATE))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// #700: of the start and the message hook, the one that renames the
-    /// start's mark first decides, once: a start that decided to give is
-    /// not marked late, and one marked late gives nothing. Starts that
-    /// overlap have marks of their own: one that ends leaves the other's.
+    const FRESH: Duration = Duration::from_secs(30);
+
+    /// #700: of the start and the message hooks, the one that makes the
+    /// start's decision first decides, once: a start that decided to give
+    /// is not marked late, and one marked late gives nothing. A start's
+    /// mark stays where it is while it runs, whatever was decided (review
+    /// of 0ec07c7: a message that listed it never finds it moved). Starts
+    /// that overlap have marks of their own: one that ends leaves the
+    /// other's.
     #[test]
-    fn the_first_rename_of_a_starts_mark_decides() {
+    fn the_first_decision_of_a_start_stands() {
         let dir = tempfile::tempdir().unwrap();
         let session = dir.path().join("73");
         let giving = begins_in(session.clone(), "1".to_owned()).unwrap();
         let late = begins_in(session.clone(), "2".to_owned()).unwrap();
-        let found = starts_in(&session, Duration::from_secs(30));
+        let found = starts_in(&session, FRESH);
         let mut running = found.running.clone();
         running.sort();
         assert_eq!(running, ["1", "2"]);
         assert!(found.giving.is_empty());
 
         assert_eq!(giving.decide(), Decided::Give);
-        assert!(!late_in(&session, "1"), "it decided first");
-        assert!(late_in(&session, "2"));
+        assert!(!decide_in(&session, "1", LATE).unwrap(), "it decided first");
+        assert!(decide_in(&session, "2", LATE).unwrap());
+        assert!(
+            !decide_in(&session, "2", LATE).unwrap(),
+            "another message finds it decided"
+        );
         assert_eq!(late.decide(), Decided::Late);
-        let found = starts_in(&session, Duration::from_secs(30));
+        let found = starts_in(&session, FRESH);
         assert!(found.running.is_empty(), "{found:?}");
         assert_eq!(found.giving, ["1"], "one marked late is waited for no more");
+        for name in ["start.1", "start.2"] {
+            assert!(session.join(name).exists(), "{name} stays");
+        }
 
         drop(giving);
-        assert_eq!(
-            std::fs::read_dir(&session).unwrap().count(),
-            1,
-            "the other's mark stays"
-        );
+        let left = |dir: &Path| {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(left(&session), ["decided.2", "start.2"], "the other's stay");
         drop(late);
-        assert_eq!(std::fs::read_dir(&session).unwrap().count(), 0);
-
-        // A start without its mark (gone, or never made) gives.
-        let gone = begins_in(session.clone(), "3".to_owned()).unwrap();
-        std::fs::remove_file(session.join("start.3")).unwrap();
-        assert_eq!(gone.decide(), Decided::Give);
+        assert!(left(&session).is_empty());
     }
 
-    /// #700: a start whose mark cannot be renamed (held open without
-    /// sharing its deletion, as a scanner may on Windows) gives nothing:
-    /// the message hook still waits for it, and could yet mark it late.
-    #[cfg(windows)]
+    /// #700: a decision not written yet (its file just made) is taken for
+    /// giving, and looked at again; one whose start's mark is gone is no
+    /// start (the start ended, or a message decided as it ended).
     #[test]
-    fn a_start_whose_mark_cannot_be_renamed_gives_nothing() {
-        use std::os::windows::fs::OpenOptionsExt;
+    fn a_decision_being_made_is_giving_and_one_without_its_start_is_none() {
         let dir = tempfile::tempdir().unwrap();
         let session = dir.path().join("73");
         let mark = begins_in(session.clone(), "1".to_owned()).unwrap();
+        std::fs::write(session.join("decided.1"), "").unwrap();
+        let found = starts_in(&session, FRESH);
+        assert!(found.running.is_empty(), "{found:?}");
+        assert_eq!(found.giving, ["1"]);
+        std::fs::write(session.join("decided.9"), LATE).unwrap();
+        drop(mark);
+        assert!(starts_in(&session, FRESH).is_empty());
+    }
+
+    /// #700: each start has an id of its own, and a later process with the
+    /// same process id does not find a decision made.
+    #[test]
+    fn a_starts_id_is_its_own() {
+        let a = start_id();
+        std::thread::sleep(Duration::from_millis(2));
+        let b = start_id();
+        assert_ne!(a, b);
+        assert!(a.starts_with(&format!("{}-", std::process::id())), "{a}");
+    }
+
+    /// #700: a start's mark held open by another process (without sharing
+    /// its deletion, as a scanner may on Windows) keeps no one from
+    /// deciding: nothing renames it. A decision held so that it cannot be
+    /// read is taken for giving, until it can.
+    #[cfg(windows)]
+    #[test]
+    fn a_start_whose_files_are_held_open_still_decides() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("73");
+        let late = begins_in(session.clone(), "1".to_owned()).unwrap();
         // FILE_SHARE_READ | FILE_SHARE_WRITE, without FILE_SHARE_DELETE.
         let held = std::fs::OpenOptions::new()
             .read(true)
             .share_mode(0x1 | 0x2)
             .open(session.join("start.1"))
             .unwrap();
-        assert_eq!(mark.decide(), Decided::Late);
-        assert!(!late_in(&session, "1"));
+        assert!(decide_in(&session, "1", LATE).unwrap());
+        assert_eq!(late.decide(), Decided::Late);
+        assert!(starts_in(&session, FRESH).is_empty());
         drop(held);
-        drop(mark);
+        drop(late);
         assert_eq!(std::fs::read_dir(&session).unwrap().count(), 0);
+
+        let giving = begins_in(session.clone(), "2".to_owned()).unwrap();
+        assert_eq!(giving.decide(), Decided::Give);
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(session.join("decided.2"))
+            .unwrap();
+        assert_eq!(starts_in(&session, FRESH).giving, ["2"]);
+        drop(held);
+        assert_eq!(starts_in(&session, FRESH).giving, ["2"]);
     }
 
-    /// #700: a mark older than the hooks' time limit was left by a start
-    /// Claude Code killed at it: it is not running, and goes.
+    /// #700: a mark and a decision older than the hooks' time limit were
+    /// left by a start Claude Code killed at it: it is not running, and
+    /// they go.
     #[test]
-    fn a_stale_starts_mark_is_not_running_and_goes() {
+    fn a_stale_starts_marks_are_not_running_and_go() {
         let dir = tempfile::tempdir().unwrap();
         let session = dir.path().join("73");
         let mark = begins_in(session.clone(), "1".to_owned()).unwrap();
+        assert_eq!(mark.decide(), Decided::Give);
         std::mem::forget(mark);
-        let file = std::fs::File::options()
-            .write(true)
-            .open(session.join("start.1"))
-            .unwrap();
-        file.set_modified(SystemTime::now() - Duration::from_secs(60))
-            .unwrap();
-        drop(file);
-        assert!(starts_in(&session, Duration::from_secs(30)).is_empty());
-        assert!(!session.join("start.1").exists());
+        for name in ["start.1", "decided.1"] {
+            let file = std::fs::File::options()
+                .write(true)
+                .open(session.join(name))
+                .unwrap();
+            file.set_modified(SystemTime::now() - Duration::from_secs(60))
+                .unwrap();
+        }
+        assert!(starts_in(&session, FRESH).is_empty());
+        assert_eq!(std::fs::read_dir(&session).unwrap().count(), 0);
     }
 
     #[test]

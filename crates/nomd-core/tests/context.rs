@@ -1142,6 +1142,75 @@ fn a_failing_judge_leaves_the_mechanical_selection() {
     assert!(ctx.judged.is_empty());
 }
 
+/// A judge that has too little time left when it would be asked (the
+/// hook's, #700).
+struct Declining(std::cell::Cell<usize>);
+
+impl RelevanceJudge for Declining {
+    fn relevant(&self, _: &RelevanceAsk<'_>) -> Result<Vec<String>, String> {
+        unreachable!("a judge that declines is not asked")
+    }
+
+    fn declines(&self) -> Option<String> {
+        self.0.set(self.0.get() + 1);
+        Some("1.2 s left".to_owned())
+    }
+}
+
+/// #700 (review of 0ec07c7): a judge that declines, asked right before it
+/// would be, leaves the selection as without a judge: nothing judged,
+/// nothing left out, no failure said or marked; the reason goes to the
+/// caller. With nothing weak, it is not even asked.
+#[test]
+fn a_judge_that_declines_leaves_the_selection_as_without_one() {
+    let mut s = store();
+    item(
+        &mut s,
+        Kind::Decision,
+        "Sessões compartilhadas entre worktrees",
+        None,
+        &[],
+    );
+    s.ensure_session().unwrap();
+    let judge = Declining(Default::default());
+    let ctx = s
+        .context_prompt_with(
+            "sessões em worktrees",
+            &[],
+            PROMPT_BUDGET,
+            &DEFAULT_COUNTER,
+            Some(&judge),
+        )
+        .unwrap();
+    assert_eq!(judge.0.get(), 1);
+    assert_eq!(ctx.judge_declined.as_deref(), Some("1.2 s left"));
+    assert_eq!(ctx.judge_error, None);
+    assert!(ctx.judged.is_empty() && ctx.dropped.is_empty());
+    assert!(ctx.text.contains("Sessões compartilhadas"), "{}", ctx.text);
+    let signals: String = s
+        .connection()
+        .query_row(
+            "SELECT signals FROM injections WHERE target_type = 'item'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(signals, "text", "not judged, and nothing failed");
+
+    let quiet = Declining(Default::default());
+    let ctx = s
+        .context_prompt_with(
+            "nada a ver",
+            &[],
+            PROMPT_BUDGET,
+            &DEFAULT_COUNTER,
+            Some(&quiet),
+        )
+        .unwrap();
+    assert_eq!(quiet.0.get(), 0);
+    assert_eq!(ctx.judge_declined, None);
+}
+
 #[test]
 fn what_the_judge_left_out_comes_back_by_the_graph_alone() {
     // #303: the words bring a task, its parent and its blocker; the judge
@@ -1855,6 +1924,45 @@ fn a_brief_the_start_left_out_is_not_given() {
     s.reset_context().unwrap();
     s.context_start(START_BUDGET, &DEFAULT_COUNTER).unwrap();
     assert!(s.brief_given().unwrap());
+}
+
+/// #700 (review of 0ec07c7): the start hook records its context and its
+/// notes in one transaction (`Store::atomically`). One that fails after the
+/// context (its notes could not be recorded) leaves nothing recorded as
+/// given, the guide included, so the next message says the start did not
+/// come; one that ends records them all, and the store goes on recording
+/// contexts on its own.
+#[test]
+fn a_start_recorded_in_a_transaction_that_fails_records_nothing() {
+    use nomd_core::context::Piece;
+    let mut s = store();
+    s.start_session(Some("a")).unwrap();
+    let notes = "nomd:\n## needs attention (nomd verify)\n- a note\n";
+    let failed = s.atomically(|s| -> nomd_core::Result<()> {
+        let t = s.context_start(START_BUDGET, &DEFAULT_COUNTER)?.text;
+        assert!(t.starts_with(GUIDE), "{t}");
+        s.record_text("start", Piece::Verify, None, notes, &DEFAULT_COUNTER)?;
+        Err(nomd_core::Error::Invalid("the notes failed".into()))
+    });
+    assert!(failed.is_err());
+    assert!(!s.guide_given().unwrap());
+    assert!(!s.text_given(Piece::Verify).unwrap());
+    let given: i64 = s
+        .connection()
+        .query_row("SELECT count(*) FROM injections", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(given, 0);
+
+    s.atomically(|s| {
+        s.context_start(START_BUDGET, &DEFAULT_COUNTER)?;
+        s.record_text("start", Piece::Verify, None, notes, &DEFAULT_COUNTER)
+    })
+    .unwrap();
+    assert!(s.guide_given().unwrap());
+    assert!(s.text_given(Piece::Verify).unwrap());
+    assert!(s.connection().is_autocommit());
+    let p = prompt(&mut s, "Write the parser");
+    assert!(!p.contains(GUIDE), "{p}");
 }
 
 /// #649: the start measures itself as the harness that runs the hook
