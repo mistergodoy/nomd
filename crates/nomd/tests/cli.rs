@@ -1446,10 +1446,58 @@ fn an_item_made_a_decision_is_checked_against_the_objective() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
         err.contains("not changed: item 1 is a decision already")
-            && err.contains("update it without --kind."),
+            && err.contains(
+                "update it without --kind. An edit is not checked against the project objective: \
+                 a change you read as diverging from it goes to the owner first, as a task linked \
+                 to the decision waiting on them."
+            ),
         "{err}"
     );
     assert!(!ok(d, &db, &["show", "1"]).contains("Then dropped."));
+    // Review of 4455366: with the agent's reading of it as diverging, the
+    // refusal does not send it to an edit, which would write it with no
+    // question, but to the owner first; nothing changed.
+    let dropped = nomd_core::item_version("Uploads are dropped when full", Some("Then dropped."));
+    let out = nomd(
+        d,
+        &db,
+        &[
+            "update",
+            "1",
+            "--kind",
+            "decision",
+            "-b",
+            "Then dropped.",
+            "--objective",
+            "diverges",
+            "--objective-version",
+            &version,
+            "--item-version",
+            &dropped,
+        ],
+    );
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("not changed: item 1 is a decision already")
+            && err.contains(
+                "You read what the update makes of it as diverging from the objective: that is \
+                 the owner's to settle, and an edit of the decision (nomd update without --kind) \
+                 is neither checked against the objective nor put to them"
+            )
+            && err.contains("(nomd show 1)")
+            && err.contains("(nomd add --kind task)")
+            && err.contains("(nomd link 1 related <that task>)")
+            && err.contains(
+                "(nomd status <that task> awaiting_owner --reason <the question> --choice <each \
+                 alternative>)"
+            )
+            && !err.contains("update it without"),
+        "{err}"
+    );
+    assert!(!ok(d, &db, &["show", "1"]).contains("Then dropped."));
+    // Without --kind, an edit, as the refusal with no reading says (not
+    // checked, #673).
     ok(d, &db, &["update", "1", "-b", "Then dropped."]);
     assert!(ok(d, &db, &["show", "1"]).contains("Then dropped."));
     // With Jev: what it reads decides, as for a new decision.

@@ -2667,7 +2667,14 @@ fn a_discarded_note_is_not_made_a_decision_with_no_objective_either() {
 /// new body and its reading of it as diverging. Refused, nothing changed,
 /// no question: before, the update went through as an edit of that
 /// decision, the body written over it, the reading's versions not looked
-/// at and its divergence not put to the owner. Without the kind, an edit.
+/// at and its divergence not put to the owner.
+///
+/// Review of 4455366: the refusal told that agent to update without the
+/// kind and the reading, an edit, which wrote the diverging body with no
+/// question. It no longer does: it says to look at the decision and put
+/// the change to the owner first, a task linked to it waiting on them,
+/// which the agent can follow. Read as agreeing, the refusal says to edit
+/// it, and the edit goes through.
 #[test]
 fn a_note_another_write_made_a_decision_before_the_update_is_not_overwritten() {
     let dir = tempfile::tempdir().unwrap();
@@ -2724,10 +2731,19 @@ fn a_note_another_write_made_a_decision_before_the_update_is_not_overwritten() {
         refused.starts_with(
             "not changed: item 1 is a decision already, and the update says it makes it one \
              (#668): another write may have made it one since you read it"
-        ) && refused.contains("here it would count for nothing")
-            && refused.ends_with(
-                "update it without kind, objective, objective_version and item_version."
-            ),
+        ) && refused.contains(
+            "You read what the update makes of it as diverging from the objective: that is the \
+             owner's to settle, and an edit of the decision (an update without kind) is neither \
+             checked against the objective nor put to them, so do not change it with one. Look \
+             at the decision as it is now (show 1)."
+        ) && refused.contains("a task (create_item with kind task)")
+            && refused.contains(r#"(link {"src": 1, "kind": "related", "dst": <that task>})"#)
+            && refused.contains(
+                "(set_status awaiting_owner, the question in reason and the alternatives in \
+                 choices)"
+            )
+            && refused.ends_with("Change the decision as they answer.")
+            && !refused.contains("update it without"),
         "{refused}"
     );
     {
@@ -2736,8 +2752,67 @@ fn a_note_another_write_made_a_decision_before_the_update_is_not_overwritten() {
         assert_eq!((kept.kind, kept.body), (nomd_core::Kind::Decision, None));
         assert_eq!(s.list_items(&Default::default()).unwrap().len(), 1);
     }
-    // Without the kind, an edit of the decision, as any other.
-    let out = c.ok("update_item", json!({"id": 1, "body": diverging}));
+    // What it says: the decision looked at, and the change put to the
+    // owner before it is written.
+    assert!(
+        c.ok("show", json!({"id": 1, "full": true}))
+            .contains("kind: decision")
+    );
+    let out = c.ok(
+        "create_item",
+        json!({
+            "kind": "task",
+            "title": "Decision 1, uploads deleted after a week, diverges from the objective",
+            "body": format!("The change meant: {diverging}")
+        }),
+    );
+    assert!(out.starts_with("created #2"), "{out}");
+    c.ok("link", json!({"src": 1, "kind": "related", "dst": 2}));
+    c.ok(
+        "set_status",
+        json!({
+            "id": 2,
+            "status": "awaiting_owner",
+            "reason": "Uploads deleted after a week: does decision 1 change so?",
+            "choices": [
+                "keep: the decision as it is",
+                "change it so: deleted after a week",
+                "objective: change the objective"
+            ]
+        }),
+    );
+    {
+        let s = Store::open(&db, Actor::default()).unwrap();
+        assert_eq!(
+            s.get_item(2).unwrap().status,
+            nomd_core::Status::AwaitingOwner
+        );
+        assert!(s.show(1).unwrap().links.iter().any(|l| l.other_id == 2));
+        assert_eq!(s.get_item(1).unwrap().body, None);
+    }
+    // Read as agreeing, the refusal says to edit it, and the edit goes
+    // through, as any other (an edit is not checked, #673).
+    let cold = "Then moved to cold storage.";
+    let refused = c.refused(
+        "update_item",
+        json!({
+            "id": 1,
+            "kind": "decision",
+            "body": cold,
+            "objective": "agrees",
+            "objective_version": version,
+            "item_version": nomd_core::item_version(title, Some(cold))
+        }),
+    );
+    assert!(
+        refused.contains("here it would count for nothing")
+            && refused.ends_with(
+                "update it without kind, objective, objective_version and item_version."
+            )
+            && !refused.contains("awaiting_owner"),
+        "{refused}"
+    );
+    let out = c.ok("update_item", json!({"id": 1, "body": cold}));
     assert_eq!(out, "updated #1");
     c.close();
 }

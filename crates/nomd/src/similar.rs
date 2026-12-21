@@ -53,8 +53,13 @@
 //! the item is a decision already as the update begins: the update says it
 //! makes the item one, and another write may have made it one since it was
 //! read (review of fc18780: the update was an edit, its text written over
-//! that decision and the agent's reading of it taken by nothing). A
-//! decision promoted from a review round
+//! that decision and the agent's reading of it taken by nothing). An edit
+//! of a decision is not checked, so those refusals send to one only an
+//! update no one read as diverging from the objective: one the agent or
+//! Jev read so goes to the owner first, as a task waiting on them (review
+//! of 4455366: the edit wrote it with no question), and one the agent gave
+//! no reading of is told the edit is not checked. A decision promoted
+//! from a review round
 //! (`nomd round promote`, [`promote`]) is checked with the request that
 //! asks whether it is already recorded.
 //!
@@ -1321,27 +1326,88 @@ pub fn retype_check(judge: Option<&dyn SimilarJudge>, item: Retyped) -> Result<R
 /// which would be an edit of that decision (not checked against the
 /// objective, #673), would write what it gives over it with no check, and
 /// with no word that the conversion it asked for did not happen: the
-/// agent's reading of it as becoming one (`with_reading`) counted for
-/// nothing, its versions not looked at and its divergence not asked
-/// about. An edit of a decision does not give the kind.
-fn already_a_decision(id: i64, with_reading: bool, via: Via) -> String {
+/// agent's reading of it as becoming one (`own`) counted for nothing, its
+/// versions not looked at and its divergence not asked about. An edit of
+/// a decision does not give the kind: the refusal says so, but not to an
+/// agent that read what the update makes of the item as diverging from the
+/// objective ([`owner_first`], review of 4455366: the edit would write it
+/// with no question to the owner).
+fn already_a_decision(id: i64, own: Option<OwnReading>, via: Via) -> String {
+    let head = format!(
+        "not changed: item {id} is a decision already, and the update says it makes it one \
+         (#668): another write may have made it one since you read it, and what the update gives \
+         would be written over that decision with no check against the project objective."
+    );
+    if own == Some(OwnReading::Diverges) {
+        return format!("{head} {}", owner_first(id, "You", via));
+    }
+    let with_reading = own.is_some();
     let without = match (via, with_reading) {
         (Via::Mcp, false) => "kind",
         (Via::Mcp, true) => "kind, objective, objective_version and item_version",
         (Via::Cli, false) => "--kind",
         (Via::Cli, true) => "--kind, --objective, --objective-version and --item-version",
     };
-    let reading = if with_reading {
-        " Your reading of it against the project objective counts only on an update that makes \
-         an item a decision: here it would count for nothing."
+    let (reading, unread) = if with_reading {
+        (
+            " Your reading of it against the project objective counts only on an update that \
+             makes an item a decision: here it would count for nothing.",
+            String::new(),
+        )
     } else {
-        ""
+        ("", format!(" {EDIT_UNCHECKED}"))
     };
     format!(
-        "not changed: item {id} is a decision already, and the update says it makes it one \
-         (#668): another write may have made it one since you read it, and what the update gives \
-         would be written over that decision with no check against the project objective.\
-         {reading} Look at the decision as it is now; to change it, update it without {without}."
+        "{head}{reading} Look at the decision as it is now; to change it, update it without \
+         {without}.{unread}"
+    )
+}
+
+/// What a refusal that sends an update to an edit of a decision adds when
+/// the agent gave no reading of what it changes (#668, review of 4455366):
+/// the edit is not checked against the objective (#673), and a change the
+/// agent reads as diverging from it goes to the owner first
+/// ([`owner_first`]), not to the edit.
+const EDIT_UNCHECKED: &str = "An edit is not checked against the project objective: a change you \
+                              read as diverging from it goes to the owner first, as a task linked \
+                              to the decision waiting on them.";
+
+/// What a refusal of an update says when the item is a decision another
+/// write made, and `who` (the agent, Jev with its probability, or both)
+/// read what the update makes of it as diverging from the project
+/// objective (#668, review of 4455366): the update without the kind would
+/// be an edit of that decision, which is neither checked against the
+/// objective nor put to the owner (#673), so a divergence the update was
+/// to put to them would be written with no question. The refusal does not
+/// send it there, as it does an update read otherwise
+/// ([`already_a_decision`]): the decision is looked at as it is, and what
+/// diverges goes to the owner before it is changed, as a task linked to
+/// it, waiting on them.
+fn owner_first(id: i64, who: &str, via: Via) -> String {
+    let (edit, show, wait) = match via {
+        Via::Mcp => (
+            "an update without kind",
+            format!("show {id}"),
+            "set_status awaiting_owner, the question in reason and the alternatives in choices",
+        ),
+        Via::Cli => (
+            "nomd update without --kind",
+            format!("nomd show {id}"),
+            "nomd status <that task> awaiting_owner --reason <the question> --choice <each \
+             alternative>",
+        ),
+    };
+    format!(
+        "{who} read what the update makes of it as diverging from the objective: that is the \
+         owner's to settle, and an edit of the decision ({edit}) is neither checked against the \
+         objective nor put to them, so do not change it with one. Look at the decision as it is \
+         now ({show}). If it diverges, or would with your change, and no task waiting on the \
+         owner is linked to it, put it to them before you change it: a task ({}) that says what \
+         diverges and the change you meant, linked to the decision ({}) and moved to \
+         awaiting_owner ({wait}), with the alternatives: keep the decision as it is, change it \
+         so, or change the objective. Change the decision as they answer.",
+        via.create(Kind::Task),
+        via.link(id, "related", "<that task>"),
     )
 }
 
@@ -1365,9 +1431,12 @@ fn already_a_decision(id: i64, with_reading: bool, via: Via) -> String {
 /// and one that was a decision already as the update began
 /// ([`already_a_decision`], review of fc18780: another write may have
 /// made it one before, and the update was an edit, the agent's reading
-/// taken by nothing). The agent's reading names the version of the text
-/// the update leaves ([`Text`]). Returns whether anything changed and,
-/// when the decision went to the owner, the task and who asked.
+/// taken by nothing). Neither refusal sends to an edit what the agent or
+/// Jev read as diverging from the objective ([`owner_first`], review of
+/// 4455366: the edit would write it with no question to the owner). The
+/// agent's reading names the version of the text the update leaves
+/// ([`Text`]). Returns whether anything changed and, when the decision
+/// went to the owner, the task and who asked.
 pub fn retype(
     store: &mut Store,
     id: i64,
@@ -1385,7 +1454,7 @@ pub fn retype(
             (None, true) => {
                 return Err(nomd_core::Error::Invalid(already_a_decision(
                     id,
-                    own.is_some(),
+                    own.map(|o| o.reading),
                     via,
                 )));
             }
@@ -1396,12 +1465,30 @@ pub fn retype(
                      (#668). Try again."
                 )));
             }
-            (Some(_), true) => {
+            (Some(check), true) => {
+                // Read as diverging, by Jev or the agent: not to an edit,
+                // which would write it unasked (review of 4455366).
+                let who = match (check.found.diverges(), own.map(|o| o.reading)) {
+                    (Some(p), Some(OwnReading::Diverges)) => Some(format!("You and Jev ({p:.2})")),
+                    (Some(p), _) => Some(format!("Jev ({p:.2})")),
+                    (None, Some(OwnReading::Diverges)) => Some("You".to_owned()),
+                    (None, _) => None,
+                };
+                let then = match (who, own) {
+                    (Some(who), _) => owner_first(id, &who, via),
+                    (None, Some(_)) => {
+                        "Look at the decision as it is now before you change it.".to_owned()
+                    }
+                    (None, None) => format!(
+                        "Look at the decision as it is now before you change it. \
+                         {EDIT_UNCHECKED}"
+                    ),
+                };
                 return Err(nomd_core::Error::Invalid(format!(
                     "not changed: another write made item {id} a decision while this update was \
                      checking it against the project objective as one (#668), and what the \
                      update gives would be written over that decision with no word of the check. \
-                     Look at the decision as it is now before you change it."
+                     {then}"
                 )));
             }
             (Some(check), false) => check,
@@ -3091,12 +3178,53 @@ mod tests {
             (made.kind, made.title.as_str(), made.body),
             (Kind::Decision, "Uploads are kept on disk", None)
         );
+        // A refusal that sends what `who` read as diverging from the
+        // objective to the owner first, as `via` makes the calls, and not
+        // to an edit (review of 4455366: the edit wrote it unasked).
+        let asks_owner_first = |err: &str, n: i64, who: &str, via: Via| {
+            let calls = match via {
+                Via::Mcp => [
+                    "an edit of the decision (an update without kind) is neither checked against \
+                     the objective nor put to them, so do not change it with one"
+                        .to_owned(),
+                    format!("Look at the decision as it is now (show {n})."),
+                    "a task (create_item with kind task)".to_owned(),
+                    format!("(link {{\"src\": {n}, \"kind\": \"related\", \"dst\": <that task>}})"),
+                    "(set_status awaiting_owner, the question in reason and the alternatives in \
+                     choices)"
+                        .to_owned(),
+                ],
+                Via::Cli => [
+                    "an edit of the decision (nomd update without --kind) is neither checked \
+                     against the objective nor put to them, so do not change it with one"
+                        .to_owned(),
+                    format!("Look at the decision as it is now (nomd show {n})."),
+                    "a task (nomd add --kind task)".to_owned(),
+                    format!("(nomd link {n} related <that task>)"),
+                    "(nomd status <that task> awaiting_owner --reason <the question> --choice \
+                     <each alternative>)"
+                        .to_owned(),
+                ],
+            };
+            err.contains(&format!(
+                "{who} read what the update makes of it as diverging from the objective: that is \
+                 the owner's to settle"
+            )) && calls.iter().all(|c| err.contains(c.as_str()))
+                && err.ends_with(
+                    "keep the decision as it is, change it so, or change the objective. Change \
+                     the decision as they answer.",
+                )
+                && !err.contains("update it without")
+        };
         // Review of abed461, finding 1: another write makes the note a
         // decision while Jev reads it as becoming one, and the update gives
         // it a body Jev reads as diverging: refused, nothing of the update
         // written (the body included), no question; the decision as the
-        // other write left it.
-        let n = note(&mut s, "Uploads are kept a week");
+        // other write left it. Review of 4455366: read as diverging, by Jev
+        // or the agent, the refusal sends it to the owner first, not to an
+        // edit; read otherwise, it says to look at the decision.
+        let week = "Uploads are kept a week";
+        let n = note(&mut s, week);
         let with_body = || nomd_core::ItemPatch {
             kind: Some(Kind::Decision),
             body: Some(Some("Then deleted, whatever was asked.".into())),
@@ -3104,6 +3232,11 @@ mod tests {
         };
         let c = retype_check(
             Some(&jev),
+            retyped(&s, n, &with_body()).unwrap().expect("retyped"),
+        )
+        .unwrap();
+        let c_low = retype_check(
+            Some(&low),
             retyped(&s, n, &with_body()).unwrap().expect("retyped"),
         )
         .unwrap();
@@ -3118,17 +3251,44 @@ mod tests {
             )
             .unwrap()
         );
-        let err = retype(&mut s, n, with_body(), Some(&c), None, Via::Mcp)
-            .err()
-            .unwrap()
-            .to_string();
-        assert!(
-            err.starts_with(&format!(
-                "not changed: another write made item {n} a decision while this update was \
-                 checking it against the project objective as one (#668)"
+        let of_body = |reading| AgentReading {
+            reading,
+            version: Some(version.clone()),
+            item: Some(nomd_core::item_version(
+                week,
+                Some("Then deleted, whatever was asked."),
             )),
-            "{err}"
-        );
+        };
+        let (diverges, agrees) = (of_body(OwnReading::Diverges), of_body(OwnReading::Agrees));
+        for (c, own, who, via) in [
+            (&c, None, Some("Jev (0.90)"), Via::Mcp),
+            (&c, Some(&agrees), Some("Jev (0.90)"), Via::Cli),
+            (&c, Some(&diverges), Some("You and Jev (0.90)"), Via::Cli),
+            (&c_low, Some(&diverges), Some("You"), Via::Mcp),
+            (&c_low, Some(&diverges), Some("You"), Via::Cli),
+            (&c_low, None, None, Via::Mcp),
+            (&c_low, Some(&agrees), None, Via::Cli),
+        ] {
+            let err = retype(&mut s, n, with_body(), Some(c), own, via)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(
+                err.starts_with(&format!(
+                    "not changed: another write made item {n} a decision while this update was \
+                     checking it against the project objective as one (#668)"
+                )),
+                "{err}"
+            );
+            // With no reading of its own, the agent is told an edit is not
+            // checked, and where a change it reads as diverging goes.
+            let look = "Look at the decision as it is now before you change it.";
+            match who {
+                Some(who) => assert!(asks_owner_first(&err, n, who, via), "{err}"),
+                None if own.is_some() => assert!(err.ends_with(look), "{err}"),
+                None => assert!(err.ends_with(&format!("{look} {EDIT_UNCHECKED}")), "{err}"),
+            }
+        }
         let kept = s.get_item(n).unwrap();
         assert_eq!((kept.kind, kept.body), (Kind::Decision, None));
         assert_eq!(s.list_items(&Default::default()).unwrap().len(), tasks);
@@ -3138,33 +3298,42 @@ mod tests {
         // it as diverging, says it makes it one: refused, with or without
         // the reading, nothing written and no question (it went through as
         // an edit, the body over the decision and the reading taken by
-        // nothing). Without the kind, an edit, not checked (#673).
+        // nothing). Without the kind, an edit, not checked (#673). Review
+        // of 4455366: so the refusal does not send there what the agent
+        // read as diverging, but to the owner first; read as agreeing, or
+        // with no reading, it does.
         let month = "Uploads are kept a month";
         let n = note(&mut s, month);
         assert!(s.update_item(n, to_decision()).unwrap());
         assert!(retyped(&s, n, &with_body()).unwrap().is_none());
         let tasks = s.list_items(&Default::default()).unwrap().len();
-        let diverges = AgentReading {
-            reading: OwnReading::Diverges,
+        let of_month = |reading| AgentReading {
+            reading,
             version: Some(version.clone()),
             item: Some(nomd_core::item_version(
                 month,
                 Some("Then deleted, whatever was asked."),
             )),
         };
+        let (diverges, agrees) = (of_month(OwnReading::Diverges), of_month(OwnReading::Agrees));
         for (via, own, without) in [
+            (Via::Mcp, Some(&diverges), None),
+            (Via::Cli, Some(&diverges), None),
             (
                 Via::Mcp,
-                Some(&diverges),
-                "update it without kind, objective, objective_version and item_version.",
+                Some(&agrees),
+                Some("update it without kind, objective, objective_version and item_version."),
             ),
             (
                 Via::Cli,
-                Some(&diverges),
-                "update it without --kind, --objective, --objective-version and --item-version.",
+                Some(&agrees),
+                Some(
+                    "update it without --kind, --objective, --objective-version and \
+                     --item-version.",
+                ),
             ),
-            (Via::Mcp, None, "update it without kind."),
-            (Via::Cli, None, "update it without --kind."),
+            (Via::Mcp, None, Some("update it without kind.")),
+            (Via::Cli, None, Some("update it without --kind.")),
         ] {
             let err = retype(&mut s, n, with_body(), None, own, via)
                 .err()
@@ -3174,10 +3343,23 @@ mod tests {
                 err.starts_with(&format!(
                     "not changed: item {n} is a decision already, and the update says it makes \
                      it one (#668)"
-                )) && err.ends_with(without)
-                    && err.contains("here it would count for nothing") == own.is_some(),
+                )),
                 "{err}"
             );
+            // With no reading, the agent is told an edit is not checked,
+            // and where a change it reads as diverging goes.
+            match without {
+                Some(without) if own.is_some() => assert!(
+                    err.ends_with(without) && err.contains("here it would count for nothing"),
+                    "{err}"
+                ),
+                Some(without) => assert!(
+                    err.ends_with(&format!("{without} {EDIT_UNCHECKED}"))
+                        && !err.contains("here it would count for nothing"),
+                    "{err}"
+                ),
+                None => assert!(asks_owner_first(&err, n, "You", via), "{err}"),
+            }
         }
         let kept = s.get_item(n).unwrap();
         assert_eq!((kept.kind, kept.body), (Kind::Decision, None));
