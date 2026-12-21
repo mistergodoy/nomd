@@ -32,8 +32,18 @@
 //! agent a note the system refuses is left out without a word: Codex's
 //! sandbox keeps the folder read-only there (#663). Nothing is removed:
 //! one small file per session and database.
+//!
+//! The same folder holds, while a SessionStart hook of the session runs,
+//! its mark (#700, [`start_begins`]): `start`, with the hook's process id.
+//! Claude Code's desktop app waits about 5 s for the SessionStart hooks of
+//! a session that opens with a message, then sends the message on, its
+//! UserPromptSubmit hooks running beside the start; a start that ends
+//! before them reaches the first request, one that ends after it is held
+//! back to the next turn. The message hook waits for a start still running
+//! ([`start_running`]) before it says the start did not come.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 /// Set to an absolute path, the folder where nomd keeps its own state of
 /// the user, outside any database ([`state_dir`]): the tests give each
@@ -190,6 +200,66 @@ pub(crate) fn of(session: &str) -> Vec<PathBuf> {
         }
     }
     dbs
+}
+
+/// The name of a start's mark in the session's folder: not a note, whose
+/// names are 32 hex digits ([`of`] skips it).
+const START_MARK: &str = "start";
+
+/// The mark of a SessionStart hook of the session running (see the
+/// module), removed when it is dropped: at the hook's end, whatever the
+/// way out.
+pub(crate) struct StartMark {
+    path: PathBuf,
+    /// The hook's process id, what the mark holds: another start of the
+    /// session that made the mark again after this one keeps it.
+    pid: String,
+}
+
+impl Drop for StartMark {
+    fn drop(&mut self) {
+        if std::fs::read_to_string(&self.path).is_ok_and(|p| p == self.pid) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Marks a SessionStart hook of Claude Code session `session` as running
+/// (#700), until the mark is dropped. `None` when there is no folder for
+/// it, or the mark cannot be made (said on stderr): the message hook then
+/// does not wait for this start.
+pub(crate) fn start_begins(session: &str) -> Option<StartMark> {
+    let dir = session_dir(session)?;
+    let path = dir.join(START_MARK);
+    let pid = std::process::id().to_string();
+    let made = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, &pid));
+    match made {
+        Ok(()) => Some(StartMark { path, pid }),
+        Err(e) => {
+            eprintln!(
+                "nomd: could not mark this session's start as running, so its first message \
+                 does not wait for it: {e}"
+            );
+            None
+        }
+    }
+}
+
+/// Whether a SessionStart hook of Claude Code session `session` is running
+/// ([`start_begins`]): its mark is there, made less than `fresh` ago. An
+/// older one was left by a hook that Claude Code killed at its time limit,
+/// which `fresh` is, and no hook runs past it.
+pub(crate) fn start_running(session: &str, fresh: Duration) -> bool {
+    let Some(dir) = session_dir(session) else {
+        return false;
+    };
+    std::fs::metadata(dir.join(START_MARK))
+        .and_then(|m| m.modified())
+        .is_ok_and(|made| {
+            SystemTime::now()
+                .duration_since(made)
+                .map_or(true, |age| age < fresh)
+        })
 }
 
 #[cfg(test)]

@@ -61,6 +61,15 @@ const _: () = assert!(
     hook::DB_WAIT.as_secs() * 2 <= HOOK_MARGIN.as_secs(),
     "the hook's wait for its database must leave it time for the rest of its work"
 );
+/// The least a judge keeps after the message hook waited the most for its
+/// session's start ([`hook::START_WAIT`], #700): its time comes off the
+/// judge's ([`from_env_after`]).
+const JUDGE_MIN: Duration = Duration::from_secs(5);
+const _: () = assert!(
+    hook::START_WAIT.as_secs() + JUDGE_MIN.as_secs() <= JEV_TIMEOUT.as_secs()
+        && hook::START_WAIT.as_secs() + JUDGE_MIN.as_secs() <= CLAUDE_TIMEOUT.as_secs(),
+    "a message that waited for its start must leave the judge time to answer"
+);
 /// Probability from which Jev's "yes" keeps an entry. Measured on
 /// 08/12/2026 (#102) with 14 real messages, each against the database as
 /// it was when it was sent (118 candidates, 3 needed): from 0.5, 7 to 9
@@ -100,21 +109,34 @@ impl Which {
 
 /// The judge the hook and `nomd context` use, if any.
 pub fn from_env() -> Option<Box<dyn RelevanceJudge>> {
+    from_env_after(Duration::ZERO)
+}
+
+/// [`from_env`] for a message hook that already `waited` that long for
+/// its session's start still running (#700, `hook::wait_for_start`): the
+/// judge's time limit is that much shorter, so that the hook still ends
+/// within its own ([`hook::TIMEOUT`]).
+pub fn from_env_after(waited: Duration) -> Option<Box<dyn RelevanceJudge>> {
     let choice = std::env::var("NOMD_RELEVANCE").unwrap_or_default();
-    named(Which::picked(&choice)?).ok()
+    named_after(Which::picked(&choice)?, waited).ok()
 }
 
 /// That judge, with the model the hook would give it (#377); `Err` says
 /// why it is not available (no key, no CLI).
 pub fn named(which: Which) -> Result<Box<dyn RelevanceJudge>, String> {
+    named_after(which, Duration::ZERO)
+}
+
+/// [`named`], with `waited` off its time limit ([`from_env_after`]).
+fn named_after(which: Which, waited: Duration) -> Result<Box<dyn RelevanceJudge>, String> {
     let model = model_for(
         which,
         &std::env::var("NOMD_RELEVANCE").unwrap_or_default(),
         std::env::var("NOMD_RELEVANCE_MODEL").ok(),
     );
     match which {
-        Which::Jev => jev(model),
-        Which::Claude => claude(model),
+        Which::Jev => jev(model, JEV_TIMEOUT.saturating_sub(waited)),
+        Which::Claude => claude(model, CLAUDE_TIMEOUT.saturating_sub(waited)),
     }
 }
 
@@ -126,8 +148,8 @@ fn model_for(which: Which, choice: &str, model: Option<String>) -> Option<String
     model.filter(|_| Which::picked(choice) == Some(which))
 }
 
-/// Jev, if the key is set.
-fn jev(model: Option<String>) -> Result<Box<dyn RelevanceJudge>, String> {
+/// Jev, if the key is set, answering within `limit`.
+fn jev(model: Option<String>, limit: Duration) -> Result<Box<dyn RelevanceJudge>, String> {
     let key = std::env::var("TYPESAFE_API_KEY").unwrap_or_default();
     let key = key.trim();
     if key.is_empty() {
@@ -137,11 +159,13 @@ fn jev(model: Option<String>) -> Result<Box<dyn RelevanceJudge>, String> {
         key: key.to_owned(),
         model: model.unwrap_or_else(|| JEV_MODEL.to_owned()),
         url: std::env::var("NOMD_RELEVANCE_URL").unwrap_or_else(|_| JEV_URL.to_owned()),
+        limit,
     }))
 }
 
-/// The Claude Code CLI, if it is in the PATH (or `NOMD_JUDGE_CMD`).
-fn claude(model: Option<String>) -> Result<Box<dyn RelevanceJudge>, String> {
+/// The Claude Code CLI, if it is in the PATH (or `NOMD_JUDGE_CMD`),
+/// answering within `limit`.
+fn claude(model: Option<String>, limit: Duration) -> Result<Box<dyn RelevanceJudge>, String> {
     let program = std::env::var_os("NOMD_JUDGE_CMD")
         .map(PathBuf::from)
         .or_else(find_claude)
@@ -149,6 +173,7 @@ fn claude(model: Option<String>) -> Result<Box<dyn RelevanceJudge>, String> {
     Ok(Box::new(Claude {
         program,
         model: model.unwrap_or_else(|| CLAUDE_MODEL.to_owned()),
+        limit,
     }))
 }
 
@@ -164,6 +189,8 @@ struct Jev {
     key: String,
     model: String,
     url: String,
+    /// [`JEV_TIMEOUT`], less what the hook waited before ([`from_env_after`]).
+    limit: Duration,
 }
 
 impl RelevanceJudge for Jev {
@@ -172,7 +199,7 @@ impl RelevanceJudge for Jev {
             &self.url,
             &self.key,
             &jev_request(&self.model, ask),
-            JEV_TIMEOUT,
+            self.limit,
         )?;
         jev_parse(&answer, ask.candidates)
     }
@@ -224,16 +251,14 @@ fn jev_parse(answer: &Value, candidates: &[Candidate]) -> Result<Vec<String>, St
 struct Claude {
     program: PathBuf,
     model: String,
+    /// [`CLAUDE_TIMEOUT`], less what the hook waited before
+    /// ([`from_env_after`]).
+    limit: Duration,
 }
 
 impl RelevanceJudge for Claude {
     fn relevant(&self, ask: &RelevanceAsk<'_>) -> Result<Vec<String>, String> {
-        let out = run_claude_within(
-            &self.program,
-            &self.model,
-            &claude_prompt(ask),
-            CLAUDE_TIMEOUT,
-        )?;
+        let out = run_claude_within(&self.program, &self.model, &claude_prompt(ask), self.limit)?;
         claude_parse(&out, ask.candidates)
     }
 }

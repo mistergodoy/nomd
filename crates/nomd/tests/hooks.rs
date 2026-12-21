@@ -2251,20 +2251,35 @@ impl Compacting {
     /// Hook `event` of Claude Code session `session` on the database `db`,
     /// with `extra` in its input.
     fn run_on(&self, db: &Path, session: &str, event: &str, extra: &Value) -> Output {
+        self.run_on_env(db, session, event, extra, &[])
+    }
+
+    /// [`Compacting::run_on`] with more environment: nomd's folder of the
+    /// user (`NOMD_STATE_DIR`) of the test's thread, for a hook run from
+    /// another thread, whose [`state_dir`] is another.
+    fn run_on_env(
+        &self,
+        db: &Path,
+        session: &str,
+        event: &str,
+        extra: &Value,
+        env: &[(&str, &str)],
+    ) -> Output {
         let cwd = self.path().to_str().unwrap();
         let mut input = json!({"session_id": session, "cwd": cwd});
         for (k, v) in extra.as_object().unwrap() {
             input[k] = v.clone();
         }
         // The user's own ~/.claude settings stay out of the test.
-        let home = [("USERPROFILE", cwd), ("HOME", cwd)];
+        let mut all = vec![("USERPROFILE", cwd), ("HOME", cwd)];
+        all.extend_from_slice(env);
         nomd_env(
             self.path(),
             db,
             &["hook", event],
             &input.to_string(),
             None,
-            &home,
+            &all,
         )
     }
 
@@ -2481,15 +2496,22 @@ fn hooks_at_the_same_time_open_a_compactions_window_once() {
     let lost = given_before(1);
     // They all start with the database busy, so that they find the mark
     // and wait for the lock together; it is let go well within their busy
-    // timeout. What each one gave.
+    // timeout. What each one gave. All in this thread's folder of the
+    // user, as a session's hooks share the user's: a message finds there
+    // the start still running among them, and waits for it (#700).
+    let state = state_dir();
+    let state_env = [("NOMD_STATE_DIR", state.to_str().unwrap())];
     let all = |events: &[(&str, Value)]| -> Vec<String> {
         let p = &p;
+        let state_env = &state_env;
         let lock = rusqlite::Connection::open(&p.db).unwrap();
         lock.execute_batch("BEGIN IMMEDIATE").unwrap();
         std::thread::scope(|s| {
             let runs: Vec<_> = events
                 .iter()
-                .map(|(event, extra)| s.spawn(move || p.run_on(&p.db, "s", event, extra)))
+                .map(|(event, extra)| {
+                    s.spawn(move || p.run_on_env(&p.db, "s", event, extra, state_env))
+                })
                 .collect();
             std::thread::sleep(std::time::Duration::from_millis(1500));
             lock.execute_batch("ROLLBACK").unwrap();
@@ -2538,6 +2560,11 @@ fn hooks_at_the_same_time_open_a_compactions_window_once() {
     assert!(gave[0].contains(BRIEF), "{}", gave[0]);
     assert_eq!(p.epoch(), 2, "once");
     assert!(p.marks().is_empty());
+    // None says the start did not come: one in the new window waited for
+    // it (#700), and the window before was already told.
+    for message in &gave[1..] {
+        assert!(!message.contains(MISSED), "{message}");
+    }
 }
 
 /// What keeps a file from being removed until it is dropped: on Windows
@@ -2727,6 +2754,118 @@ fn a_compaction_whose_mark_cannot_be_made_opens_its_window_at_its_start() {
     let next = context_of(&p.run("prompt", json!({"prompt": "go on"})));
     assert!(!next.contains(MISSED) && !next.contains(ALWAYS), "{next}");
     assert_eq!(p.epoch(), 1);
+}
+
+/// #700: Claude Code's desktop app sends a session's first message on
+/// after waiting about 5 s for its start, which may still be running. The
+/// message waits for it (its mark in nomd's folder of the user): the start
+/// that ends meanwhile was given, and nothing says it did not come. A mark
+/// older than the hooks' time limit, left by a start Claude Code killed,
+/// is not waited for.
+#[test]
+fn a_message_waits_for_its_sessions_start_still_running() {
+    use std::time::{Duration, Instant, SystemTime};
+    let p = Compacting::new();
+    let state = state_dir();
+    let state_env = [("NOMD_STATE_DIR", state.to_str().unwrap())];
+    // A start of session "s" ("73" in hex) running: here, one that gets to
+    // its work a moment after the message.
+    let mark = state.join("sessions").join("73").join("start");
+    std::fs::create_dir_all(mark.parent().unwrap()).unwrap();
+    std::fs::write(&mark, "0").unwrap();
+    let delay = Duration::from_millis(1500);
+    let (message, took, start) = std::thread::scope(|s| {
+        let message = s.spawn(|| {
+            let from = Instant::now();
+            let hello = json!({"prompt": "hello"});
+            let out = p.run_on_env(&p.db, "s", "prompt", &hello, &state_env);
+            (out, from.elapsed())
+        });
+        std::thread::sleep(delay);
+        let start = context_of(&p.run("session-start", json!({"source": "startup"})));
+        let (out, took) = message.join().unwrap();
+        (context_of(&out), took, start)
+    });
+    assert!(start.contains(BRIEF), "{start}");
+    assert!(took >= delay, "it waited for the start: {took:?}");
+    assert!(!message.contains(MISSED), "{message}");
+    assert!(!mark.exists(), "the start's mark goes with it");
+
+    // Session "k" ("6b"): a mark left by a start killed a minute ago.
+    let mark = state.join("sessions").join("6b").join("start");
+    std::fs::create_dir_all(mark.parent().unwrap()).unwrap();
+    let file = std::fs::File::create(&mark).unwrap();
+    file.set_modified(SystemTime::now() - Duration::from_secs(60))
+        .unwrap();
+    drop(file);
+    let from = Instant::now();
+    let killed = context_of(&p.run_on(&p.db, "k", "prompt", &json!({"prompt": "hello"})));
+    assert!(
+        from.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        from.elapsed()
+    );
+    assert!(killed.contains(MISSED), "{killed}");
+}
+
+/// #700: a start that ends after its session's message already said it
+/// did not come (the message waited its most, or the start got to its work
+/// late) would reach the conversation a turn late, telling what was so
+/// before that turn: it builds nothing and records nothing as given, so
+/// `todo`, where the message sent the agent, brings it as it is then. A
+/// start that begins after such a notice (a resume) is whole.
+#[test]
+fn a_start_that_ends_after_the_message_said_it_did_not_come_builds_nothing() {
+    use std::time::Duration;
+    let p = Compacting::new();
+    let state = state_dir();
+    let state_env = [("NOMD_STATE_DIR", state.to_str().unwrap())];
+    let conn = rusqlite::Connection::open(&p.db).unwrap();
+    conn.execute("INSERT INTO sessions(external_id) VALUES ('s')", [])
+        .unwrap();
+    // The start begins with the database busy. Meanwhile the message says
+    // the start did not come: written here, where the lock is held.
+    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let late = std::thread::scope(|s| {
+        let start = s.spawn(|| {
+            let startup = json!({"source": "startup"});
+            p.run_on_env(&p.db, "s", "session-start", &startup, &state_env)
+        });
+        std::thread::sleep(Duration::from_millis(1500));
+        conn.execute_batch(
+            "INSERT INTO injections(session_id, origin, target_type, target_id, epoch, piece, text)
+             SELECT id, 'prompt', 'text', 0, 0, 'missed start', 'did not reach this conversation'
+               FROM sessions WHERE external_id = 's';
+             COMMIT",
+        )
+        .unwrap();
+        start.join().unwrap()
+    });
+    let late = context_of(&late);
+    assert!(!late.contains(BRIEF) && !late.contains(ALWAYS), "{late}");
+    let guides: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM injections i JOIN sessions s ON s.id = i.session_id
+              WHERE s.external_id = 's' AND i.piece = 'guide'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(guides, 0, "not given: todo brings it");
+    let logged: String = conn
+        .query_row(
+            "SELECT c.args FROM calls c JOIN sessions s ON s.id = c.session_id
+              WHERE s.external_id = 's' AND c.name LIKE 'SessionStart%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(logged.starts_with("late:"), "{logged}");
+
+    // A start that begins after the notice, in a later second.
+    std::thread::sleep(Duration::from_millis(1100));
+    let resumed = context_of(&p.run("session-start", json!({"source": "resume"})));
+    assert!(resumed.contains(BRIEF), "{resumed}");
 }
 
 /// #449: the nomd the agent runs (`CLAUDE_CODE_SESSION_ID`) takes its

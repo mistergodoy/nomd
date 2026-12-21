@@ -20,7 +20,12 @@
 //!   or the nomd the agent runs if this one fails before (#449,
 //!   [`mark_compaction`], [`take_compactions`]). A resume of a session
 //!   whose conversation still has its start (the guide in its current
-//!   epoch) gets only what is new (`Store::context_resume`).
+//!   epoch) gets only what is new (`Store::context_resume`). While it runs,
+//!   the session's folder of nomd's own holds its mark
+//!   (`session_dbs::start_begins`, #700), for the first message to wait
+//!   for; a start that the message hook, meanwhile, already said did not
+//!   come builds nothing ([`LATE_START`]): Claude Code would hold it back
+//!   to the next turn, and `todo` brings it then.
 //! - `prompt` (UserPromptSubmit): injects what the message points at. A
 //!   broken database blocks the message (exit 2) instead of letting the
 //!   agent work without its memory; input the hook cannot read does not
@@ -31,9 +36,13 @@
 //!   ([`Harness::automatic`]). Codex also runs it in a subagent's thread,
 //!   on what the agent that started it wrote, with the subagent's
 //!   `agent_id`: the context goes to that subagent's conversation, and the
-//!   message is not the session's last request (#649). When the start never reached the
-//!   conversation (the SessionStart hook failed or timed out), it says so
-//!   once and sends the agent to `todo` ([`missed_start`], #257). When the relevance
+//!   message is not the session's last request (#649). A start of the
+//!   session still running is waited for, at most [`START_WAIT`]
+//!   ([`wait_for_start`], #700): Claude Code's desktop app sends the first
+//!   message on after about 5 s, with the start still running, and a start
+//!   that ends after this hook comes a turn late. When the start never reached the
+//!   conversation (the SessionStart hook failed, timed out or still runs),
+//!   it says so once and sends the agent to `todo` ([`missed_start`], #257). When the relevance
 //!   judge fails, the mechanical selection goes, and the conversation is
 //!   told once, after the context, with the reason ([`judge_failed`],
 //!   #291); every failure also goes to stderr and marks the entries it
@@ -755,6 +764,14 @@ fn handle(
         Some(c) => c.clone(),
         None => std::env::current_dir().context("reading the current directory")?,
     };
+    // A start of the session running, for its first message to wait for
+    // (#700): marked before anything can wait, until the hook ends. When it
+    // began, to the second, for what the message hook said meanwhile.
+    let (_running, begun) = if event == Event::SessionStart {
+        (crate::session_dbs::start_begins(session), unix_now())
+    } else {
+        (None, 0)
+    };
     // Before every shell command or nomd tool call: without git.
     if event == Event::PreToolUse {
         let shell = input
@@ -899,9 +916,20 @@ fn handle(
                 let attention = attention(&notes);
                 let limit = harness.hook_limit();
                 let chars = START_CHARS.saturating_sub(limit.len(&attention) + "nomd:\n".len());
-                let mut text = store
-                    .context_start_within(again, START_BUDGET, chars, limit, &DEFAULT_COUNTER)?
-                    .text;
+                // The message hook already told the conversation, while this
+                // hook ran, that its start did not come, and sent it to
+                // `todo` (#700): Claude Code holds this start back to the
+                // next turn, when what it says is old. It is not built, nor
+                // recorded as given: `todo` brings it, as it is then.
+                let late = store.text_given_since(Piece::MissedStart, begun)?;
+                let mut text = if late {
+                    args = Some(LATE_START.to_owned());
+                    String::new()
+                } else {
+                    store
+                        .context_start_within(again, START_BUDGET, chars, limit, &DEFAULT_COUNTER)?
+                        .text
+                };
                 if !attention.is_empty() {
                     let mut more = String::new();
                     if text.is_empty() {
@@ -936,11 +964,21 @@ fn handle(
                 if subagent.is_some() {
                     store.set_agent(subagent.clone());
                 }
+                let auto = harness.automatic(&prompt);
+                let request = !auto && subagent.is_none();
+                // The session's start still running is waited for (#700),
+                // before the turn opens: the start, a new process, closes
+                // the turn. The time waited comes off the relevance
+                // judge's. A subagent's conversation starts with
+                // SubagentStart's guide, not the session's start.
+                let waited = if request {
+                    wait_for_start(&store, session)?
+                } else {
+                    Duration::ZERO
+                };
                 // A turn starts, or goes on if the last one never reached the
                 // Stop hook (#263): what moved before it, with none open, is
                 // not the session's (#222).
-                let auto = harness.automatic(&prompt);
-                let request = !auto && subagent.is_none();
                 let (moved, changed) = note(&mut store, request.then_some(prompt.as_str()), true)?;
                 commits = moved;
                 args = Some(prompt.clone());
@@ -949,8 +987,7 @@ fn handle(
                     break 'hook Ok(None);
                 }
                 // Recorded before the message's context, as it goes before
-                // it. A subagent's conversation starts with SubagentStart's
-                // guide, not the session's start.
+                // it.
                 let missed = match subagent {
                     Some(_) => None,
                     None => missed_start(&store, &cwd, harness)?,
@@ -964,7 +1001,7 @@ fn handle(
                         &DEFAULT_COUNTER,
                     )?;
                 }
-                let judge = crate::relevance::from_env();
+                let judge = crate::relevance::from_env_after(waited);
                 let ctx = store.context_prompt_with(
                     &prompt,
                     &changed,
@@ -1119,20 +1156,68 @@ pub(crate) fn automatic(prompt: &str) -> bool {
 /// come with that context; the rest of the start, from `todo`. Recorded as
 /// [`Piece::MissedStart`].
 const MISSED_START: &str = "nomd: the start of this session's nomd context did not reach this \
-conversation (nomd's SessionStart hook failed or timed out), so it lacks nomd's usage guide, the \
-project brief and the pending handoffs. Call the nomd tool todo: it brings what this conversation \
-was not given (without the tool, `nomd context` prints the start).\n";
+conversation (nomd's SessionStart hook failed, timed out or was still running), so it lacks \
+nomd's usage guide, the project brief and the pending handoffs. Call the nomd tool todo: it \
+brings what this conversation was not given (without the tool, `nomd context` prints the \
+start).\n";
+
+/// What the session's log says of a start that the message hook had
+/// already said did not come, while it ran (#700): built for no one.
+const LATE_START: &str = "late: the message hook had already sent the conversation to todo, so \
+the start was not built";
+
+/// The most a message waits for a start of its session still running
+/// (#700, [`wait_for_start`]). The relevance judge has that much less
+/// (`relevance::from_env_after`), so that the hook stays within
+/// [`TIMEOUT`]; and Claude Code already waited about 5 s for the start
+/// before it sent the message on.
+pub(crate) const START_WAIT: Duration = Duration::from_secs(10);
+
+/// How often a message waiting for its session's start looks again.
+const START_POLL: Duration = Duration::from_millis(50);
+
+/// Waits, at most [`START_WAIT`], for a SessionStart hook of Claude Code
+/// session `session` still running (#700, `session_dbs::start_running`),
+/// when this conversation was not given its start in its current epoch,
+/// nor told it did not come: a session that opens with a message in
+/// Claude Code's desktop app gets its first message while a start slower
+/// than about 5 s still runs. A start that ends before this hook reaches
+/// the first request; one that ends after it is held back to the next
+/// turn. Returns how long it waited.
+fn wait_for_start(store: &Store, session: &str) -> Result<Duration> {
+    let from = Instant::now();
+    if store.guide_given()? || store.text_given(Piece::MissedStart)? {
+        return Ok(Duration::ZERO);
+    }
+    while from.elapsed() < START_WAIT && crate::session_dbs::start_running(session, TIMEOUT) {
+        std::thread::sleep(START_POLL);
+    }
+    Ok(from.elapsed())
+}
+
+/// Now, in whole seconds since the Unix epoch (0 if the clock is before
+/// it).
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .unwrap_or(0)
+}
 
 /// [`MISSED_START`] when nomd's SessionStart hook is installed for the
 /// worktree, in the `harness` the hook runs in
 /// ([`Harness::start_hook_installed`]), and its start did not reach this
 /// conversation in its current
 /// epoch (#257): it failed or timed out (it fails without blocking, #53),
-/// and this hook opened the session. Known by what was delivered: the
+/// or was still running past [`START_WAIT`] (#700), and this hook opened
+/// the session. Known by what was delivered: the
 /// guide that opens every start ([`Store::guide_given`]), which `todo`
 /// also brings. Once per epoch: the conversation keeps the line. `None`
 /// otherwise; without the start hook nothing was meant to start the
 /// conversation, and the MCP server's instructions are the guide itself.
+/// A start still running when it is said does not build its context
+/// (`LATE_START`): it would come a turn late.
 fn missed_start(store: &Store, cwd: &Path, harness: Harness) -> Result<Option<&'static str>> {
     if store.guide_given()? || store.text_given(Piece::MissedStart)? {
         return Ok(None);

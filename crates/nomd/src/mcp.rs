@@ -2236,7 +2236,8 @@ impl Nomd {
             let mut out = String::new();
             let counter = &nomd_core::context::DEFAULT_COUNTER;
             // A start that never reached this conversation (the SessionStart
-            // hook failed or timed out) did not give the guide the
+            // hook failed or timed out, or ended after the message hook said
+            // it did not come and built nothing, #700) did not give the guide the
             // instructions point to (#257): it comes here, once. A
             // subagent's conversation gets the subagent's.
             if pointer && !s.guide_given()? {
@@ -2248,6 +2249,17 @@ impl Nomd {
                 s.record_text("pulled", Piece::Guide, Some("MCP todo"), &guide, counter)?;
                 out.push_str(&guide);
                 out.push_str("\n\n");
+                // The start's line on the markdown files still to convert
+                // (#133), as they are now (#700): without it a conversation
+                // asked to convert them does not know where they are.
+                if s.actor().agent.is_none()
+                    && !s.text_given(Piece::Md)?
+                    && let Some(md) = s.md_pending_line()?
+                {
+                    s.record_text("pulled", Piece::Md, Some("MCP todo"), &md, counter)?;
+                    out.push_str(&md);
+                    out.push_str("\n\n");
+                }
             }
             // What the start context already put in this conversation is
             // not sent again: one line stands for it. What it left out, or

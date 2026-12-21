@@ -1150,14 +1150,20 @@ fn todo_brings_the_brief_the_start_did_not_give() {
 /// #257: with nomd's start hook installed, the server's instructions only
 /// point to the guide. A conversation that start never reached (the hook
 /// failed or timed out, and the message hook opened the session) gets the
-/// guide from `todo`, once, recorded as given; a subagent whose
+/// guide from `todo`, once, recorded as given, with the start's line on
+/// the markdown files still to convert (#700); a subagent whose
 /// SubagentStart failed gets the subagent's.
 #[test]
 fn todo_brings_the_guide_the_start_did_not_give() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("state.db");
     install_start_hook(dir.path());
+    std::fs::write(dir.path().join("NOTES.md"), "# Notes\n\nTo convert.\n").unwrap();
     let mut s = Store::open(&db, Actor::default()).unwrap();
+    let found = nomd_core::mdarchive::scan(&s, dir.path(), &[]).unwrap();
+    let archive_root = s.md_archive_dir().unwrap();
+    nomd_core::mdarchive::archive(&mut s, dir.path(), &archive_root, &found).unwrap();
+    let md = s.md_pending_line().unwrap().unwrap();
     let sid = s.start_session(Some("cc-new")).unwrap();
     drop(s);
 
@@ -1173,8 +1179,10 @@ fn todo_brings_the_guide_the_start_did_not_give() {
     c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
     let todo = c.ok("todo", json!({}));
     assert!(todo.starts_with(GUIDE), "{todo}");
+    assert!(todo.contains(&md), "{todo}");
     let again = c.ok("todo", json!({}));
     assert!(!again.contains(GUIDE), "once: {again}");
+    assert!(!again.contains(&md), "once: {again}");
 
     // A subagent of the session, as the PreToolUse hook records its call.
     pre_tool_use(&db, "cc-new", "toolu_sub", Some("a1"));
