@@ -56,11 +56,11 @@
 //! resolution), what the review found missing, and its priority, each
 //! with its secrets masked (`[secret: <kind>]`): an item recorded before
 //! nomd refused them may still hold a key, and the reason, refused with
-//! one, is masked too. Jev's pick is one of the five priorities as they
-//! were offered (`P0` to `P4`, not `P03`), and needs its probability, from
-//! 0 to 1: an answer without it, or with one out of that range, is Jev's
-//! failure (the priority stays), never a pick with a probability nomd made
-//! up.
+//! one, is masked too. Jev's pick is one of the five priorities exactly as
+//! they were offered (`P0` to `P4`, not `P03` nor ` P3`), and needs its
+//! probability, from 0 to 1: an answer without it, or with one out of that
+//! range, is Jev's failure (the priority stays), never a pick with a
+//! probability nomd made up; the error does not quote the number.
 //! Why the priority stayed is kept in one line, masked: a failure may
 //! quote what the judge answered, the key it was called with included,
 //! which is masked with the secrets around it (`jev::shown`), a choice that
@@ -231,15 +231,17 @@ const CHOICE_CHARS: usize = 100;
 /// of 0 to 1 (which the record refuses), the answer is no pick: a
 /// probability is never made up, nor one Jev gave cut to fit.
 ///
-/// The choice is one of the five priorities Jev was offered, spelled as
-/// they were (`P0` to `P4`, spaces around it aside): not `P03` nor `P+3`,
-/// which a number's parse took (#691, the review of 2a26637). So what an
-/// error says after it quotes only the priority as offered, never what Jev
-/// spelled, which may hold the key. A choice that is no priority is quoted
-/// in the error masked first, the `key` the judge was called with included
-/// ([`jev::shown`]), and only then in quotes: quoted first, its own quotes
-/// come escaped (`\"`), and a password in them no longer reads as one (the
-/// review of 396484c).
+/// The choice is one of the five priorities Jev was offered, spelled
+/// exactly as they were (`P0` to `P4`): not `P03` nor `P+3`, which a
+/// number's parse took (#691, the review of 2a26637), nor with spaces or a
+/// line break around it (the review of e8c3a09). So what an error says
+/// after it quotes only the priority as offered, never what Jev spelled,
+/// which may hold the key; nor the probability out of range as Jev wrote
+/// it, which may be the key too, when it is of digits (the same review). A
+/// choice that is no priority is quoted in the error masked first, the
+/// `key` the judge was called with included ([`jev::shown`]), and only then
+/// in quotes: quoted first, its own quotes come escaped (`\"`), and a
+/// password in them no longer reads as one (the review of 396484c).
 fn parse(answer: &Value, key: &str) -> Result<(u8, f64), String> {
     let q = answer
         .get("answers")
@@ -251,21 +253,18 @@ fn parse(answer: &Value, key: &str) -> Result<(u8, f64), String> {
         .ok_or("Jev's answer has no choice for priority")?;
     let (priority, level) = (0u8..)
         .zip(LEVELS)
-        .find(|(_, (level, _))| *level == choice.trim())
+        .find(|(_, (level, _))| *level == choice)
         .map(|(priority, (level, _))| (priority, level))
         .ok_or_else(|| {
             let shown = jev::shown(choice, key, CHOICE_CHARS);
             format!("Jev chose an unknown priority {shown:?}")
         })?;
-    let p = q["probabilities"][choice]
+    let p = q["probabilities"][level]
         .as_f64()
-        .or_else(|| q["probabilities"][level].as_f64())
         .or_else(|| q["confidence"].as_f64())
         .ok_or_else(|| format!("Jev's answer has no probability for {level:?}"))?;
     if !(0.0..=1.0).contains(&p) {
-        return Err(format!(
-            "Jev gave {level:?} a probability of {p}, out of 0 to 1"
-        ));
+        return Err(format!("Jev gave {level:?} a probability out of 0 to 1"));
     }
     Ok((priority, p))
 }
@@ -358,12 +357,6 @@ mod tests {
             let e = parse(&answer(bad, json!(0.9)), KEY).unwrap_err();
             assert!(e.contains("unknown priority"), "{bad}: {e}");
         }
-        // Spaces around the choice aside, its probability under it or under
-        // the priority as offered.
-        assert_eq!(parse(&answer(" P3\n", json!(0.6)), KEY).unwrap(), (3, 0.6));
-        let spaced = json!({"answers": {"priority": {"choice": " P1 ",
-            "probabilities": {"P1": 0.4}}}});
-        assert_eq!(parse(&spaced, KEY).unwrap(), (1, 0.4));
         assert!(parse(&json!({"answers": {}}), KEY).is_err());
         assert!(parse(&json!({}), KEY).is_err());
         for missing in [
@@ -695,14 +688,64 @@ mod tests {
             "Jev chose an unknown priority \"P[secret: the TypeSafe API key]3\""
         );
         // The errors after the choice quote the priority as offered.
-        let spaced = |p: Value| json!({"answers": {"priority": {"choice": "  P2 ", "probabilities": {"  P2 ": p}}}});
+        let p2 = |p: Value| json!({"answers": {"priority": {"choice": "P2", "probabilities": {"P2": p}}}});
         assert_eq!(
-            parse(&spaced(json!(null)), KEY).unwrap_err(),
+            parse(&p2(json!(null)), KEY).unwrap_err(),
             "Jev's answer has no probability for \"P2\""
         );
         assert_eq!(
-            parse(&spaced(json!(3)), KEY).unwrap_err(),
-            "Jev gave \"P2\" a probability of 3, out of 0 to 1"
+            parse(&p2(json!(3)), KEY).unwrap_err(),
+            "Jev gave \"P2\" a probability out of 0 to 1"
         );
+    }
+
+    /// #691, the review of e8c3a09: the choice was trimmed, and a priority
+    /// with spaces or a line break around it passed as offered. Only the
+    /// five priorities exactly as offered are a choice; one written
+    /// otherwise is masked before it is quoted, as any choice that is none.
+    #[test]
+    fn a_priority_with_spaces_around_it_is_no_choice() {
+        const KEY: &str = "test-key";
+        for choice in [" P3", "P3 ", " P3\n", "\tP1", "P1\r\n", "\u{a0}P2"] {
+            let answer = json!({"answers": {"priority": {"choice": choice,
+                "probabilities": {choice: 0.6, "P3": 0.6, "P1": 0.6, "P2": 0.6}}}});
+            let e = parse(&answer, KEY).unwrap_err();
+            assert!(
+                e.starts_with("Jev chose an unknown priority \""),
+                "{choice:?}: {e}"
+            );
+        }
+        // The key in what is around it is masked.
+        let answer = json!({"answers": {"priority": {"choice": format!("P3 {KEY}")}}});
+        assert_eq!(
+            parse(&answer, KEY).unwrap_err(),
+            "Jev chose an unknown priority \"P3 [secret: the TypeSafe API key]\""
+        );
+    }
+
+    /// #691, the review of e8c3a09: the error of a probability out of 0 to
+    /// 1 quoted the number as Jev wrote it, and a key of digits that Jev
+    /// echoed as that number went into why the priority stayed. The error
+    /// names the priority as offered, not the number.
+    #[test]
+    fn a_probability_out_of_range_is_not_quoted() {
+        for (key, p) in [
+            ("72", json!(72)),
+            ("31337", json!(31337)),
+            ("1.5", json!(1.5)),
+            ("-2", json!(-2)),
+        ] {
+            let answer = json!({"answers": {"priority": {"choice": "P2",
+                "probabilities": {"P2": p}}}});
+            let e = parse(&answer, key).unwrap_err();
+            assert_eq!(e, "Jev gave \"P2\" a probability out of 0 to 1", "{key}");
+            let ReturnPriority::Kept(Some(why)) = decide(Ok(&Fake(Err(e))), item(), "x") else {
+                panic!("kept")
+            };
+            assert!(!why.contains(key), "{key}: {why}");
+            // Under its confidence, too.
+            let answer = json!({"answers": {"priority": {"choice": "P2", "confidence": p}}});
+            assert!(!parse(&answer, key).unwrap_err().contains(key), "{key}");
+        }
     }
 }

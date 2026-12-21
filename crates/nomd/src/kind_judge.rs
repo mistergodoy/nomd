@@ -483,9 +483,12 @@ impl KindJudge for Jev {
             &jev_request(&self.model, ask),
             JEV_TIMEOUT,
         )?;
-        jev_parse(&answer)
+        jev_parse(&answer, &self.key)
     }
 }
+
+/// How much of a kind that is none its error quotes.
+const CHOICE_CHARS: usize = 100;
 
 fn jev_request(model: &str, ask: &Ask<'_>) -> Value {
     let mut kinds = Map::new();
@@ -526,7 +529,12 @@ fn jev_request(model: &str, ask: &Ask<'_>) -> Value {
     })
 }
 
-fn jev_parse(answer: &Value) -> Result<Opinion, String> {
+/// Jev's reading. A kind that is none is quoted in the error masked first
+/// ([`jev::shown`]), the `key` the judge was called with included, then in
+/// quotes, and only its start (#691, the review of e8c3a09: with no minimum
+/// for the key, an answer of 200 that echoed a short one as the kind put it
+/// in the error as it was).
+fn jev_parse(answer: &Value, key: &str) -> Result<Opinion, String> {
     let answers = answer
         .get("answers")
         .ok_or("Jev's answer has no 'answers'")?;
@@ -534,9 +542,10 @@ fn jev_parse(answer: &Value) -> Result<Opinion, String> {
     let choice = k["choice"]
         .as_str()
         .ok_or("Jev's answer has no choice for kind")?;
-    let kind: Kind = choice
-        .parse()
-        .map_err(|_| format!("Jev chose an unknown kind {choice:?}"))?;
+    let kind: Kind = choice.parse().map_err(|_| {
+        let shown = jev::shown(choice, key, CHOICE_CHARS);
+        format!("Jev chose an unknown kind {shown:?}")
+    })?;
     let p = k["probabilities"][choice]
         .as_f64()
         .or_else(|| k["confidence"].as_f64())
@@ -1016,7 +1025,7 @@ mod tests {
             "topic": {"type": "choice", "choice": "net", "probabilities": {"net": 0.7}},
         }});
         assert_eq!(
-            jev_parse(&a).unwrap(),
+            jev_parse(&a, "test-key").unwrap(),
             Opinion {
                 by: "Jev".into(),
                 scored: true,
@@ -1026,8 +1035,14 @@ mod tests {
                 topic: Some(("net".into(), 0.7)),
             }
         );
-        assert!(jev_parse(&json!({"answers": {"kind": {"choice": "epic"}}})).is_err());
-        assert!(jev_parse(&json!({})).is_err());
+        assert!(
+            jev_parse(
+                &json!({"answers": {"kind": {"choice": "epic"}}}),
+                "test-key"
+            )
+            .is_err()
+        );
+        assert!(jev_parse(&json!({}), "test-key").is_err());
 
         let out =
             r#"{"is_error":false,"result":"{\"kind\": \"decision\", \"also_decision\": true}"}"#;
@@ -1205,5 +1220,54 @@ mod tests {
             "{filler}\n\nDECISION: from now on, only open items."
         ));
         assert_eq!(at_the_end.inside[1], (Kind::Decision, 0.95));
+    }
+
+    /// #691, the review of e8c3a09: with no minimum for the key, an answer
+    /// of 200 that echoed a short one as an unknown kind put it in the error
+    /// as it was. The kind is masked first, the key included, then quoted,
+    /// and only its start.
+    #[test]
+    fn an_unknown_kind_does_not_hold_the_judges_key() {
+        let k = "[secret: the TypeSafe API key]";
+        for key in ["k9", "abc1", "tsk-riverstone-meadowlark-quartz-91"] {
+            let (url, server) = crate::judge::jev::tests::serve(
+                "200 OK",
+                json!({"answers": {"kind": {"choice": key}}}).to_string(),
+            );
+            let judge = Jev {
+                key: key.into(),
+                model: JEV_MODEL.into(),
+                url,
+            };
+            let e = judge
+                .judge(&Ask {
+                    kind: Kind::Task,
+                    title: "Change the list",
+                    body: None,
+                    topics: &[],
+                })
+                .unwrap_err();
+            assert!(
+                server
+                    .join()
+                    .unwrap()
+                    .contains(&format!("Bearer {key}\r\n"))
+            );
+            assert_eq!(e, format!("Jev chose an unknown kind \"{k}\""), "{key}");
+        }
+        // The detector's secrets too, masked before the quotes.
+        let e = jev_parse(
+            &json!({"answers": {"kind": {"choice": r#"{"password":"riverstone"}"#}}}),
+            "test-key",
+        )
+        .unwrap_err();
+        assert!(!e.contains("riverstone"), "{e}");
+        // Of any size, only the start.
+        let e = jev_parse(
+            &json!({"answers": {"kind": {"choice": "epic ".repeat(100_000)}}}),
+            "test-key",
+        )
+        .unwrap_err();
+        assert!(e.chars().count() < 150 && e.ends_with("…\""), "{e}");
     }
 }

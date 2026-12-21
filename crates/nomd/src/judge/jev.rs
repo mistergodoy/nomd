@@ -160,7 +160,7 @@ const RETRY_WAIT: Duration = Duration::from_secs(1);
 /// The key goes as it is, whatever its length: an endpoint of one's own
 /// (`NOMD_JUDGE_URL` and the like) may take one TypeSafe would not (#691,
 /// the review of 2a26637). An error keeps what the API answered with the
-/// key masked wherever it is, also inside a word ([`shown`]).
+/// key masked, as it is and as JSON writes it ([`shown`]).
 pub(crate) fn post(url: &str, key: &str, body: &Value, timeout: Duration) -> Result<Value, String> {
     post_waiting(url, key, body, timeout, RETRY_WAIT)
 }
@@ -237,10 +237,16 @@ const KEY_KIND: &str = "the TypeSafe API key";
 /// of 7c6645a). It is masked in the text as it came, with the secrets
 /// around it, so a password that starts with it is masked whole (the
 /// review of 396484c); and only the start of a text of any size is read
-/// (masking all of it held a return past its time). A short key is masked
-/// too, inside the words it is part of (the review of 396484c: it was
-/// left as it was): what is around it in them is the server's text, not
-/// the key.
+/// (masking all of it held a return past its time). It is masked as JSON
+/// writes it in a string too, a `\` of it doubled (the review of e8c3a09).
+/// A short key is masked too, inside the words it is part of (the review
+/// of 396484c: it was left as it was): what is around it in them is the
+/// server's text, not the key. But one of fewer than 4 characters only
+/// where it stands apart, not between letters or digits: so short, it is in
+/// the server's words by chance, and masked in each of them (one letter, at
+/// each time it is written) the error is masks before the cut (the review
+/// of e8c3a09; `secrets::mask_cut_with`). An empty key, or one of spaces
+/// only, masks nothing more.
 pub(crate) fn shown(text: &str, key: &str, max: usize) -> String {
     mask_cut_with(text, max, key.trim(), KEY_KIND)
 }
@@ -614,30 +620,35 @@ pub(crate) mod tests {
     /// #691, the review of 2a26637: a key of fewer than 8 characters was
     /// refused before any request, by every judge, and an endpoint of one's
     /// own that took a shorter one stopped judging. Any key is sent; one
-    /// that an error echoes is masked wherever it is, a short one too,
-    /// inside the words it is part of (the review of 396484c: it was left as
-    /// it was).
+    /// that an error echoes is masked where it is, a short one too, inside
+    /// the words it is part of (the review of 396484c: it was left as it
+    /// was), from 4 characters on (shorter, where it stands apart:
+    /// `a_key_of_a_character_leaves_the_error_readable`).
     #[test]
     fn a_short_key_is_sent_and_masked_where_it_is_echoed() {
+        let k = "[secret: the TypeSafe API key]";
         for key in ["k9", "abc1234", "x"] {
             let (url, server) = serve(
                 "500 Internal Server Error",
-                format!("bad key {key}, as in Bearer {key}{key}!"),
+                format!("bad key {key}, as in Bearer {key}!"),
             );
             let e = post(&url, key, &json!({}), Duration::from_secs(10)).unwrap_err();
             let req = server.join().unwrap();
             assert!(req.contains(&format!("Bearer {key}\r\n")), "{key}: {req}");
-            let k = "[secret: the TypeSafe API key]";
             assert_eq!(
                 e,
-                format!("Jev answered 500: bad key {k}, as in Bearer {k}{k}!"),
+                format!("Jev answered 500: bad key {k}, as in Bearer {k}!"),
                 "{key}"
             );
         }
         // Inside a word of the server's: what is around it stays.
         assert_eq!(
             shown("tokenabc1234ok", "abc1234", 200),
-            "token[secret: the TypeSafe API key]ok"
+            format!("token{k}ok")
+        );
+        assert_eq!(
+            shown("Bearer abc1234abc1234!", "abc1234", 200),
+            format!("Bearer {k}{k}!")
         );
         // Through a judge of one's own endpoint, which answers.
         let (url, server) = serve(
@@ -655,6 +666,72 @@ pub(crate) mod tests {
         assert!(server.join().unwrap().contains("Bearer abc\r\n"));
         assert_eq!(verdict.same_as, None);
         assert_eq!(verdict.close, ["hooks"]);
+    }
+
+    /// #691, the review of e8c3a09: the body of an error was masked as raw
+    /// text, and an echo of the key in JSON, which doubles a `\` of it, went
+    /// as it was. It is masked as JSON writes it too.
+    #[test]
+    fn an_echo_of_the_key_in_json_is_masked() {
+        let k = "[secret: the TypeSafe API key]";
+        for key in [r"k\9", r"tsk\riverstone/91", r#"tsk"river"#] {
+            let (url, server) = serve(
+                "500 Internal Server Error",
+                json!({"error": "bad key", "auth": format!("Bearer {key}")}).to_string(),
+            );
+            let e = post(&url, key, &json!({}), Duration::from_secs(10)).unwrap_err();
+            server.join().unwrap();
+            assert_eq!(
+                e,
+                format!(r#"Jev answered 500: {{"error":"bad key","auth":"Bearer {k}"}}"#),
+                "{key}"
+            );
+        }
+        // `/` written `\/`, as PHP writes it.
+        assert_eq!(
+            shown(
+                r#"{"auth": "tsk\\riverstone\/91"}"#,
+                r"tsk\riverstone/91",
+                200
+            ),
+            format!(r#"{{"auth": "{k}"}}"#)
+        );
+    }
+
+    /// #691, the review of e8c3a09: a key of one character was masked at
+    /// each time the letter was written, and the error was masks before the
+    /// cut of 200, what the server said lost. A key of fewer than 4
+    /// characters is masked only where it stands apart. An empty key masks
+    /// nothing more (the same review: it was not checked).
+    #[test]
+    fn a_key_of_a_character_leaves_the_error_readable() {
+        let k = "[secret: the TypeSafe API key]";
+        let (url, server) = serve(
+            "422 Unprocessable Entity",
+            r#"{"detail": "a value is missing at state.title, a string is expected", "key": "a"}"#
+                .into(),
+        );
+        let e = post(&url, "a", &json!({}), Duration::from_secs(10)).unwrap_err();
+        server.join().unwrap();
+        assert_eq!(
+            e,
+            format!(
+                r#"Jev answered 422: {{"detail": "{k} value is missing at state.title, {k} string is expected", "key": "{k}"}}"#
+            )
+        );
+        // Empty, or spaces only: nothing more masked, the detector's
+        // secrets still.
+        for key in ["", "  "] {
+            assert_eq!(
+                shown("a value is missing, password=hunter22", key, 200),
+                "a value is missing, password=[secret: a password or token assigned to a name]",
+                "{key:?}"
+            );
+        }
+        let (url, server) = serve("500 Internal Server Error", "a value is missing".into());
+        let e = post(&url, "", &json!({}), Duration::from_secs(10)).unwrap_err();
+        server.join().unwrap();
+        assert_eq!(e, "Jev answered 500: a value is missing");
     }
 
     /// #691, the review of 7c6645a: of an error page of any size only the
