@@ -891,6 +891,11 @@ impl<'a> Braces<'a> {
 ///   backtick that opens and closes nothing ended it, and a `{` in a quote
 ///   of prose after one stood open on the next line, where a label of a form
 ///   after a comma was refused as an entry);
+/// - not in a regular expression of JS, where a value may be in a mapping,
+///   nor do the quotes in one open or close a string ([`regex_end`], the
+///   review of 4d10376: the `'` of `"{pattern: /'/, nested: {note: 'ok'},
+///   password: '…'}"` opened a string that took the `{` after it, and the
+///   password went as prose);
 /// - not in a comment, in braces left open: from a `#` or a `//` at the
 ///   start of a line or after a space or a tab to the end of the line, as
 ///   YAML and JS read them (the review of df63ddd: a `}` in a comment closed
@@ -935,6 +940,8 @@ fn depths(text: &str) -> Read {
     // if it does not close.
     let mut held: Option<Held> = None;
     let mut comment = false;
+    // Where the last regular expression read ends ([`regex_end`]).
+    let mut regex = 0;
     let mut escaped = false;
     let mut prev = ' ';
     // The last character of the line so far that is no space or tab ([`opens`]);
@@ -1006,7 +1013,7 @@ fn depths(text: &str) -> Read {
             _ => {
                 blank = false;
                 match (string, c) {
-                    _ if comment => {}
+                    _ if comment || i < regex => {}
                     (Some(_), _) if escaped => escaped = false,
                     (Some(_), '\\') => escaped = true,
                     (Some(q), _) if c == q => {
@@ -1036,6 +1043,11 @@ fn depths(text: &str) -> Read {
                             held.quote(text, i, c);
                         }
                     }
+                    (Some(_), '/') => {
+                        if held.as_ref().is_some_and(Held::in_mapping) {
+                            regex = regex_end(text, i, sign).unwrap_or(regex);
+                        }
+                    }
                     (Some(_), _) => {}
                     (None, '"' | '\'') if !prev.is_alphanumeric() => {
                         string = Some(c);
@@ -1049,6 +1061,9 @@ fn depths(text: &str) -> Read {
                             && chars.peek().is_some_and(|&(_, n)| n == '/') =>
                     {
                         comment = true
+                    }
+                    (None, '/') if before > 0 => {
+                        regex = regex_end(text, i, sign).unwrap_or(regex);
                     }
                     (None, '{' | '}') => count.brace(i, c),
                     (None, _) => {}
@@ -1126,6 +1141,11 @@ struct Held {
 }
 
 impl Held {
+    /// Whether it is in a mapping, out of the strings in it.
+    fn in_mapping(&self) -> bool {
+        self.depth > 0 && self.inner.is_none()
+    }
+
     /// Keeps the brace `c` (`{` or `}`) at byte `at`.
     fn brace(&mut self, at: usize, c: char) {
         self.braces.push((at, c));
@@ -1192,15 +1212,70 @@ impl Held {
 
 /// Whether the `{` at byte `at` of `text`, which nothing closes, is a
 /// character prose names rather than the start of a mapping cut short:
-/// before a `,` with nothing or more than one word between them (`Press { to expand, …`). One word may be a field of JS
-/// (`{user, password: …`), and a `:` or a `=` comes after a name. It reads
-/// up to the next brace at most, so many cost what reading them once does.
+/// right before a `,`, or after a word, before a space and more than one
+/// word of prose up to a `,` (`Press { to expand, …`). One word may be a
+/// field of JS (`{user, password: …`), and a `:` or a `=` comes after a name.
+/// The review of 4d10376: more than one word was enough, and the `{` of
+/// `"{... defaults, password: '…', po..."` was dropped, and the password of
+/// letters went as prose. Assumed: `config { first name, password: …` cut
+/// short reads as prose. It reads up to the next brace at most, and back
+/// over the spaces before this one, so many cost what reading them once does.
 fn named_brace(text: &str, at: usize) -> bool {
     let rest = &text[at + 1..];
     let ends = |c| matches!(c, ',' | ':' | '=' | '{' | '}' | '"' | '\'' | '\n' | '\r');
-    rest.find(ends).is_some_and(|end| {
-        rest[end..].starts_with(',') && rest[..end].split_whitespace().count() != 1
-    })
+    let Some(end) = rest.find(ends).filter(|&end| rest[end..].starts_with(',')) else {
+        return false;
+    };
+    let words = &rest[..end];
+    words.trim().is_empty()
+        || (text[..at].trim_end().ends_with(char::is_alphanumeric)
+            && words.starts_with(char::is_whitespace)
+            && words
+                .trim_start()
+                .starts_with(|c: char| c.is_alphabetic() || c == '(')
+            && words.split_whitespace().count() > 1)
+}
+
+/// How many bytes of a regular expression [`regex_end`] reads: a limit, so
+/// that many a `/` that none closes take linear time.
+const REGEX_MAX: usize = 500;
+
+/// Where the regular expression of JS that the `/` at byte `at` of `text`
+/// starts ends, past its last `/`, if it reads as one, in a mapping: after a
+/// `sign` ([`opens`]) that a value follows, up to the first `/` on its line
+/// not escaped nor in brackets, with flags and what ends a value after it.
+/// A path is none (`{dir: /etc/hosts, …}`), nor what goes from one to the
+/// next (`{dir: /tmp, other: {dir: /, …}}`), whose braces count.
+fn regex_end(text: &str, at: usize, sign: char) -> Option<usize> {
+    if !matches!(sign, ':' | '=' | ',' | '(' | '[') {
+        return None;
+    }
+    let body = &text[at + 1..];
+    if body.starts_with(|c: char| c.is_whitespace() || matches!(c, '/' | '*' | ',')) {
+        return None;
+    }
+    let (mut escaped, mut class) = (false, false);
+    for (i, c) in body.char_indices().take_while(|&(i, _)| i < REGEX_MAX) {
+        match c {
+            '\n' | '\r' => return None,
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '[' => class = true,
+            ']' => class = false,
+            '/' if !class => {
+                let read = &body[..i];
+                let value = read.trim_end();
+                if value.len() < read.len() && value.ends_with([':', '=', ',', '(', '[']) {
+                    return None;
+                }
+                let after = body[i + 1..].trim_start_matches(|c| "dgimsuvy".contains(c));
+                let ends = |c: char| c.is_whitespace() || matches!(c, ',' | '}' | ')' | ']' | '.');
+                return (after.is_empty() || after.starts_with(ends)).then_some(at + 1 + i + 1);
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// A code span open, as [`depths`] reads it: where its run of backticks
@@ -4990,11 +5065,49 @@ mod tests {
         }
     }
 
+    /// #691, the review of 4d10376: the `{` of a mapping cut short after more
+    /// than one word was dropped as one prose names, and the quote in a
+    /// regular expression opened a string, which took a `{` or a `}` after
+    /// it: passwords of letters went as prose, and a label after the mapping
+    /// was refused as an entry ([`named_brace`], [`regex_end`]).
+    #[test]
+    fn a_mapping_in_a_quote_of_prose_may_start_with_dots_and_hold_a_regex() {
+        let a = "[secret: a password or token assigned to a name]";
+        for text in [
+            "The log printed \"{... defaults, password: 'riverstone', por...\" and stopped",
+            "The log printed \"{ ... defaults, password: 'riverstone', por...\" and stopped",
+            "The log printed \"dump { ... defaults, password: 'riverstone', por...\" and stopped",
+            "The log printed \"{ first name, password: 'riverstone', por...\" and stopped",
+            "The log printed \"{pattern: /'/, nested: {note: 'ok'}, password: 'riverstone'}\", before restart",
+            "The log printed '{pattern: /\"/, nested: {note: \"ok\"}, password: \"riverstone\"}', before restart",
+            "The log printed \"{pattern: /[/'}]/gi, nested: {note: 'ok'}, password: 'riverstone'}\" twice",
+            "The log printed \"{pattern: /}/, password: 'riverstone', port: 5432}\" twice",
+            "{pattern: /}/, password: 'riverstone', port: 5432}",
+            // Paths are no regular expressions.
+            "The log printed \"{dir: /tmp, other: {dir: /, password: 'riverstone'}}\" twice",
+            "The log printed \"{dir: /, other: {dir: /, password: 'riverstone'}}\" twice",
+            "The log printed \"{dir: /etc/hosts, note: '}', b: /srv/g, password: 'riverstone'}\" twice",
+        ] {
+            assert_eq!(mask(text), text.replace("riverstone", a), "{text:?}");
+            assert!(refuse("the body", text).is_err(), "{text:?}");
+        }
+        for text in [
+            "The UI says \"Use {pattern: /'/}, Password: 'Required', then click Save\".",
+            "The UI says 'Use {pattern: /\"/}, Password: \"Required\", then click Save'.",
+            "The UI says \"Use {pattern: /{/}, Password: 'Required', then click Save\".",
+            "Use {pattern: /'/}, Password: 'Required', then click Save.",
+            "The UI says \"Press { (left brace) to expand, Password: 'Required', then Save\".",
+        ] {
+            assert!(scan(text).is_empty(), "{text:?}: {:?}", scan(text));
+            assert!(refuse("the title", text).is_ok(), "{text:?}");
+        }
+    }
+
     /// #691: the strings and the braces in a quote of prose are read once
     /// each, however many.
     #[test]
     fn many_strings_in_a_quote_of_prose_take_linear_time() {
-        for unit in ["'}' ", "{a ", "{a, 'b' ", "{ a b, "] {
+        for unit in ["'}' ", "{a ", "{a, 'b' ", "{ a b, ", "a: /b "] {
             let text = format!(
                 "say \"{{x: {}\" password: \"Required\"",
                 unit.repeat(100_000)
