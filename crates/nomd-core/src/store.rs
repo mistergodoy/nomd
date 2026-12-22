@@ -3154,6 +3154,14 @@ impl Store {
         self.alike(&[kind], false, title, body, exclude, max)
     }
 
+    /// The id of the newest item, 0 when there is none: an item with a
+    /// higher one was created since (#617; items are never deleted).
+    pub fn last_item(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("SELECT coalesce(max(id), 0) FROM items", [], |r| r.get(0))?)
+    }
+
     /// Items of any kind whose text is close to `title` and `body`, the
     /// candidates for a `related` link when an item is created (#238):
     /// done work included (a bug bears on the task that built what

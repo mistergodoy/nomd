@@ -2306,6 +2306,76 @@ fn a_decision_read_against_an_objective_changed_since_is_not_created() {
     c.close();
 }
 
+/// #617: the same item recorded by another process while the judge of a
+/// creation reads: the write finds it, the judge reads again with it, and
+/// the second is not created. One it reads as something else is, with the
+/// kind judge asked once.
+#[test]
+fn an_item_recorded_while_another_is_judged_is_checked_too() {
+    for (answer, created) in [
+        (
+            r##"{"answers": {"same": {"type": "choice", "choice": "#1",
+                "probabilities": {"#1": 0.95}}}}"##,
+            false,
+        ),
+        (
+            r#"{"answers": {"same": {"type": "choice", "choice": "none",
+                "probabilities": {"none": 0.99}}}}"#,
+            true,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        Store::open(&db, Actor::default()).unwrap();
+        let (url, arrivals, release) = serve_held(answer);
+        let mut c = Client::spawn_with(
+            &db,
+            None,
+            &[
+                ("NOMD_KIND_JUDGE", "jev"),
+                ("NOMD_KIND_JUDGE_URL", &url),
+                ("TYPESAFE_API_KEY", "test-key"),
+            ],
+        );
+        c.initialize();
+        let title = "Retry the upload when the server answers 503";
+        c.send(json!({
+            "jsonrpc": "2.0", "id": 900, "method": "tools/call",
+            "params": {"name": "create_item", "arguments": {"kind": "bug", "title": title}}
+        }));
+        // Nothing recorded yet: only the kind judge is asked.
+        let wait = std::time::Duration::from_secs(10);
+        let first = arrivals.recv_timeout(wait).expect("no judge was asked");
+        assert!(!first.contains("#1"), "{first}");
+        Store::open(&db, Actor::default())
+            .unwrap()
+            .create_item(nomd_core::NewItem::new(nomd_core::Kind::Bug, title))
+            .unwrap();
+        release.send(()).unwrap();
+        let resp = c.response(900);
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        if created {
+            assert!(text.starts_with("created #2"), "{text}");
+        } else {
+            assert_eq!(resp["result"]["isError"], json!(true), "{resp}");
+            assert!(
+                text.starts_with("not created: Jev reads it as the same thing")
+                    && text.contains("#1 (0.95) bug"),
+                "{text}"
+            );
+        }
+        let again: Vec<String> = arrivals.try_iter().collect();
+        assert_eq!(again.len(), 1, "{again:?}");
+        assert!(again[0].contains("#1"), "{again:?}");
+        c.close();
+        let s = Store::open(&db, Actor::default()).unwrap();
+        assert_eq!(
+            s.list_items(&Default::default()).unwrap().len(),
+            if created { 2 } else { 1 }
+        );
+    }
+}
+
 /// Review of aff91a9 (#668): update_item that makes an item a decision is
 /// checked against the objective as create_item checks a new one: with no
 /// judge, refused without the agent's reading (nothing changed), and with

@@ -6,6 +6,14 @@
 //! finds one and misses the other. The second opinion on its kind is asked
 //! at the same time, on another thread (`kind_judge::alongside`, #314).
 //!
+//! The candidates are read before Jev is asked, and the item is written
+//! after: two creations of one subject at the same time would each read
+//! them without the other's item, and both be written (#617). So the
+//! transaction that writes looks again ([`create_checked`]): an item of
+//! the kind, close in words, created since the candidates were read sends
+//! the new one back to Jev, up to [`READINGS`] times in all. A review
+//! round's promotion is refused instead, for the next promote to check.
+//!
 //! The same request asks which items of any kind, close in words
 //! ([`Store::related_items`]), bear on the new one (#238): once it is
 //! created, the answer names them, with the `link` to make. An item that
@@ -238,6 +246,11 @@ pub const CONFLICT_MIN: f64 = 0.7;
 /// look; a divergence that goes by is what the owner asked to see.
 pub const OBJECTIVE_MIN: f64 = 0.6;
 
+/// How many times Jev reads one new item, when others close to it in words
+/// keep being created while it reads (#617): after that the creation is
+/// refused, to be tried again.
+pub const READINGS: usize = 3;
+
 /// The item about to be created.
 pub struct New<'a> {
     pub kind: Kind,
@@ -374,9 +387,32 @@ pub struct Found {
     /// What the judge was asked about as contradicted and did not answer
     /// ([`Reading::unanswered`]).
     pub unanswered: Vec<String>,
+    /// The newest item when the candidates were read
+    /// ([`Candidates::last`]); `None` when nothing was checked.
+    pub last: Option<i64>,
 }
 
 impl Found {
+    /// The items `new` was not checked against (#617): those the check
+    /// would ask about as the same thing, created since it read its
+    /// candidates. Empty when nothing was checked. Read in the transaction
+    /// that writes `new`, none can come after.
+    fn missed(&self, store: &Store, new: &NewItem) -> nomd_core::Result<Vec<Item>> {
+        let Some(last) = self.last else {
+            return Ok(Vec::new());
+        };
+        if store.last_item()? <= last {
+            return Ok(Vec::new());
+        }
+        let (title, body) = (&new.title, new.body.as_deref());
+        Ok(store
+            .similar_items(new.kind, title, body, None, CANDIDATES)?
+            .into_iter()
+            .map(|h| h.item)
+            .filter(|i| i.id > last)
+            .collect())
+    }
+
     /// How sure the judge is that the new decision diverges from the
     /// project's objective, when it is from [`OBJECTIVE_MIN`] (#668).
     pub fn diverges(&self) -> Option<f64> {
@@ -1263,6 +1299,49 @@ pub fn create(
     })
 }
 
+/// What [`create_checked`] did.
+pub enum Checked {
+    Created(Created),
+    /// Nothing was written: these items, close to the new one in words,
+    /// were created while the judge read it.
+    Missed(Vec<Item>),
+}
+
+/// [`create`], unless an item the check would have asked about was created
+/// while the judge read the new one ([`Found::missed`], #617), looked for
+/// in the transaction that writes: the caller then has the judge read it
+/// again, with candidates read again.
+pub fn create_checked(
+    store: &mut Store,
+    new: NewItem,
+    found: &Found,
+    read: Option<Option<&str>>,
+    own: Option<&AgentReading>,
+    via: Via,
+) -> nomd_core::Result<Checked> {
+    store.atomically(|s| {
+        let missed = found.missed(s, &new)?;
+        if !missed.is_empty() {
+            return Ok(Checked::Missed(missed));
+        }
+        create(s, new, found, read, own, via).map(Checked::Created)
+    })
+}
+
+/// Why an item is not created when others close to it, `missed` the last,
+/// were created each of the [`READINGS`] times the judge read it (#617).
+pub fn missed_each_time(missed: &[Item]) -> String {
+    let lines: String = missed
+        .iter()
+        .map(|i| format!("\n#{} {}: {}", i.id, i.kind, one_line(&i.title)))
+        .collect();
+    format!(
+        "not created: each of the {READINGS} times Jev read it, another item close to it in words \
+         was recorded meanwhile. Look at the last, and if it is something else, create it \
+         again:{lines}"
+    )
+}
+
 /// An update that makes an item a decision (#668, review of aff91a9): the
 /// item as the patch leaves it, which its check against the objective
 /// reads, and the objective as it was when the update began.
@@ -1599,7 +1678,9 @@ pub fn retype(
 /// the owner ([`Asker::Round`]), as an import's does. A judge that did not
 /// answer while it was given an objective is the caller's to refuse
 /// ([`objective_not_run`]), by that objective, not one read again after
-/// (review of 39a57ad). Another kind is promoted as it always was. Returns
+/// (review of 39a57ad). Another kind is promoted as it always was. Refused
+/// when an item the check would have asked about was created while the
+/// judge read it ([`Found::missed`], #617). Returns
 /// what was made and, when the decision went to the owner, the task and
 /// who asked.
 pub fn promote(
@@ -1611,19 +1692,30 @@ pub fn promote(
 ) -> nomd_core::Result<(nomd_core::rounds::Promoted, Option<(i64, Asker)>)> {
     let title = item.title.clone();
     let mut by = None;
-    let (made, task) = store.promote_candidate_with(read, item, |now| {
-        let ask = decide(
-            &title,
-            found,
-            read_by_judge,
-            None,
-            now,
-            None,
-            Act::Promote,
-            Via::Cli,
-        )?;
-        by = ask.as_ref().map(|(_, by)| *by);
-        Ok(ask.map(|(ask, _)| ask))
+    let (made, task) = store.atomically(|s| {
+        if let Some(i) = found.missed(s, &item)?.first() {
+            return Err(nomd_core::Error::Invalid(format!(
+                "not promoted: #{} ({}: {}), close to it in words, was recorded while Jev read \
+                 it. Promote again: it is checked against that one too",
+                i.id,
+                i.kind,
+                one_line(&i.title)
+            )));
+        }
+        s.promote_candidate_with(read, item, |now| {
+            let ask = decide(
+                &title,
+                found,
+                read_by_judge,
+                None,
+                now,
+                None,
+                Act::Promote,
+                Via::Cli,
+            )?;
+            by = ask.as_ref().map(|(_, by)| *by);
+            Ok(ask.map(|(ask, _)| ask))
+        })
     })?;
     Ok((made, task.zip(by)))
 }
@@ -1713,6 +1805,9 @@ pub fn candidates(
 ) -> nomd_core::Result<Candidates> {
     let hits = |h: Vec<nomd_core::SearchHit>| h.into_iter().map(|h| h.item).collect();
     let decision = new.kind == Kind::Decision;
+    // Before the searches: an item created between is looked at twice,
+    // never missed (#617).
+    let last = store.last_item()?;
     Ok(Candidates {
         same: hits(store.similar_items(new.kind, new.title, new.body, exclude, CANDIDATES)?),
         related: hits(store.related_items(new.title, new.body, exclude, RELATED_CANDIDATES)?),
@@ -1727,6 +1822,7 @@ pub fn candidates(
             Vec::new()
         },
         objective: if decision { store.objective()? } else { None },
+        last: Some(last),
     })
 }
 
@@ -1742,9 +1838,19 @@ pub struct Candidates {
     /// The project's objective, which a new decision may diverge from
     /// (#668).
     pub objective: Option<String>,
+    /// The newest item when they were read (`Store::last_item`, #617);
+    /// `None` when no item was searched for.
+    pub last: Option<i64>,
 }
 
 impl Candidates {
+    /// For a decision the judge is asked about, the objective it is given
+    /// (#668): the write is refused if it changed meanwhile. `None` for
+    /// another kind.
+    pub fn objective_given(&self, kind: Kind) -> Option<Option<String>> {
+        (kind == Kind::Decision).then(|| self.objective.clone())
+    }
+
     fn is_empty(&self) -> bool {
         self.same.is_empty()
             && self.related.is_empty()
@@ -1763,7 +1869,10 @@ pub fn judge(judge: &dyn SimilarJudge, new: &New<'_>, c: Candidates) -> Result<F
         .and_then(|()| nomd_core::secrets::refuse_opt("the body", new.body))
         .map_err(|e| e.to_string())?;
     if c.is_empty() {
-        return Ok(Found::default());
+        return Ok(Found {
+            last: c.last,
+            ..Found::default()
+        });
     }
     let r = judge.read(new, &c)?;
     let mut rule_conflict: Vec<(Rule, f64)> = c
@@ -1786,6 +1895,7 @@ pub fn judge(judge: &dyn SimilarJudge, new: &New<'_>, c: Candidates) -> Result<F
         rule_conflict,
         objective: c.objective.map(|o| (o, r.objective.unwrap_or(0.0))),
         unanswered: r.unanswered,
+        last: c.last,
     })
 }
 
@@ -3924,6 +4034,7 @@ mod tests {
                 conflict: vec![item(5, Kind::Decision, "Uploads retry three times")],
                 rules: vec![rule(3, "Retry every upload three times")],
                 objective: None,
+                last: None,
             },
         )
         .unwrap();

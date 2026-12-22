@@ -457,6 +457,65 @@ fn a_decision_jev_could_not_read_is_not_promoted_when_the_objective_is_cleared_m
     assert!(out.contains("C1 -> #2 decision"), "{out}");
 }
 
+/// #617: another process records an item close in words each time Jev
+/// reads a new one: `add` has it read again, and gives up after three
+/// readings with nothing created; `round promote` leaves the candidate for
+/// the next promote.
+#[test]
+fn items_recorded_at_every_reading_stop_the_creation() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let d = dir.path();
+    let title = "Uploads are dropped when the disk is full";
+    ok(d, &db, &["init"]);
+    ok(d, &db, &["add", title, "--kind", "bug"]);
+    ok(d, &db, &["round", "open", "--for", "1"]);
+    ok_with(
+        d,
+        &db,
+        &["round", "add", "1"],
+        &format!(r#"{{"title": "{title}", "kind": "bug"}}"#),
+        &[],
+    );
+    ok(d, &db, &["round", "verdict", "C1", "confirmed"]);
+    let other = db.clone();
+    let (url, asked) = judge_then(
+        r#"{"answers": {"same": {"choice": "none", "probabilities": {"none": 0.99}}}}"#,
+        move || {
+            nomd_core::Store::open(&other, nomd_core::Actor::default())
+                .unwrap()
+                .create_item(nomd_core::NewItem::new(nomd_core::Kind::Bug, title))
+                .unwrap();
+        },
+    );
+    let env = [
+        ("NOMD_KIND_JUDGE", "jev"),
+        ("NOMD_KIND_JUDGE_URL", url.as_str()),
+        ("TYPESAFE_API_KEY", "test-key"),
+    ];
+    let out = ok_with(d, &db, &["round", "promote", "1"], "", &env);
+    assert!(
+        out.contains("C1 not promoted: #2 (bug: Uploads are dropped") && out.contains("; 1 not"),
+        "{out}"
+    );
+    // Out of the candidates, which are at most five.
+    ok(d, &db, &["status", "2", "discarded"]);
+    asked.lock().unwrap().clear();
+    let out = run(d, &db, &["add", title, "--kind", "bug"], "", &env);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("each of the 3 times Jev read it"), "{err}");
+    let asked = asked.lock().unwrap();
+    let same = asked.iter().filter(|r| r.contains(r#""same""#)).count();
+    assert_eq!(same, 3, "{asked:?}");
+    // The first two, and one per request: none of the command's.
+    let s = nomd_core::Store::open(&db, nomd_core::Actor::default()).unwrap();
+    assert_eq!(
+        s.last_item().unwrap(),
+        2 + i64::try_from(asked.len()).unwrap()
+    );
+}
+
 /// Review of abed461 (#668): the search for a candidate's look-alikes
 /// fails (here the rules' index, which only a decision's search reads, is
 /// gone). That candidate's check failed, not the promote: the bug is

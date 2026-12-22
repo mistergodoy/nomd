@@ -159,7 +159,7 @@ use serde::Deserialize;
 
 use crate::harness::Harness;
 use crate::owners::{Held, Owner, Owners};
-use crate::similar::Via;
+use crate::similar::{Checked, Via};
 
 tokio::task_local! {
     /// The tool call being served.
@@ -1763,12 +1763,7 @@ impl Nomd {
                 .transpose()?;
             Ok((candidates, crate::kind_judge::topics(s)?))
         })?;
-        // For a decision the judge is asked about, the objective it is
-        // given (#668): the write is refused if it changed meanwhile.
-        let read: Option<Option<String>> = candidates
-            .as_ref()
-            .filter(|_| kind == Kind::Decision)
-            .map(|c| c.objective.clone());
+        let mut read = candidates.as_ref().and_then(|c| c.objective_given(kind));
         // Both judges at once, before the item exists (#314, the owner's
         // answer of 14/12/2026): a call cancelled while they read creates
         // nothing, and the creation waits for the slower, not for both.
@@ -1779,60 +1774,82 @@ impl Nomd {
             body: body.as_deref(),
             topics: &topics,
         };
-        let (checked, reading) =
-            crate::kind_judge::alongside(second.as_deref(), &reading_ask, || {
-                judge
-                    .zip(candidates)
-                    .map(|(judge, c)| crate::similar::judge(judge.as_ref(), &ask, c))
-            });
-        let mut warn = String::new();
-        let mut found = crate::similar::Found::default();
-        match checked {
-            Some(Ok(f)) => {
-                if let Some(no) = f.refusal(&p.not_same_as, Via::Mcp) {
-                    return Err(no);
-                }
-                found = f;
-            }
-            // A decision that diverges from the objective is the owner's to
-            // settle (#668): one the judge could not read against it is not
-            // recorded.
-            Some(Err(e)) if matches!(read, Some(Some(_))) => {
-                return Err(crate::similar::objective_not_run(
-                    &e,
-                    crate::similar::Act::Create,
-                ));
-            }
-            Some(Err(e)) => warn = crate::similar::not_run(kind, &e),
-            None => {}
-        }
+        let judged = |c| {
+            judge
+                .as_deref()
+                .zip(c)
+                .map(|(judge, c)| crate::similar::judge(judge, &ask, c))
+        };
+        let (mut checked, reading) =
+            crate::kind_judge::alongside(second.as_deref(), &reading_ask, || judged(candidates));
         let text = format!("{title}\n{}", body.as_deref().unwrap_or(""));
-        let (created, tags, cited, rounds) = self.with(true, |s| {
-            // A decision that diverges from the objective goes to the
-            // owner in the same write (#668).
-            let created = crate::similar::create(
-                s,
-                new,
-                &found,
-                read.as_ref().map(|r| r.as_deref()),
-                own.as_ref(),
-                Via::Mcp,
-            )?;
-            let id = created.id;
-            // A subagent while a review round is open (#431): if this is a
-            // finding of the round, it belongs there.
-            let rounds = if s.actor().agent.is_some() {
-                s.open_rounds()?
-            } else {
-                Vec::new()
-            };
-            Ok((
-                created,
-                s.show(id)?.tags,
-                s.unlinked_citations(id, &text, "")?,
-                rounds,
-            ))
-        })?;
+        let mut readings = 1;
+        let ((created, tags, cited, rounds), found, warn) = loop {
+            let mut warn = String::new();
+            let mut found = crate::similar::Found::default();
+            match checked {
+                Some(Ok(f)) => {
+                    if let Some(no) = f.refusal(&p.not_same_as, Via::Mcp) {
+                        return Err(no);
+                    }
+                    found = f;
+                }
+                // A decision that diverges from the objective is the owner's to
+                // settle (#668): one the judge could not read against it is not
+                // recorded.
+                Some(Err(e)) if matches!(read, Some(Some(_))) => {
+                    return Err(crate::similar::objective_not_run(
+                        &e,
+                        crate::similar::Act::Create,
+                    ));
+                }
+                Some(Err(e)) => warn = crate::similar::not_run(kind, &e),
+                None => {}
+            }
+            let written = self.with(true, |s| {
+                // A decision that diverges from the objective goes to the
+                // owner in the same write (#668).
+                let created = match crate::similar::create_checked(
+                    s,
+                    new.clone(),
+                    &found,
+                    read.as_ref().map(|r| r.as_deref()),
+                    own.as_ref(),
+                    Via::Mcp,
+                )? {
+                    Checked::Created(created) => created,
+                    Checked::Missed(items) => return Ok(Err(items)),
+                };
+                let id = created.id;
+                // A subagent while a review round is open (#431): if this is a
+                // finding of the round, it belongs there.
+                let rounds = if s.actor().agent.is_some() {
+                    s.open_rounds()?
+                } else {
+                    Vec::new()
+                };
+                Ok(Ok((
+                    created,
+                    s.show(id)?.tags,
+                    s.unlinked_citations(id, &text, "")?,
+                    rounds,
+                )))
+            })?;
+            match written {
+                Ok(w) => break (w, found, warn),
+                Err(items) if readings == crate::similar::READINGS => {
+                    return Err(crate::similar::missed_each_time(&items));
+                }
+                // Recorded while the judge read this one, by another call or
+                // another process (#617): read again, with it.
+                Err(_) => {
+                    let c = self.with(false, |s| crate::similar::candidates(s, &ask, None))?;
+                    read = c.objective_given(kind);
+                    checked = judged(Some(c));
+                    readings += 1;
+                }
+            }
+        };
         let id = created.id;
         let rounds: String = rounds
             .iter()

@@ -1934,46 +1934,61 @@ fn dispatch(
                 .as_ref()
                 .map(|_| similar::candidates(&*store, &ask, None))
                 .transpose()?;
-            // For a decision the judge is asked about, the objective it is
-            // given (#668): the write is refused if it changed meanwhile.
-            let read: Option<Option<String>> = candidates
-                .as_ref()
-                .filter(|_| kind == Kind::Decision)
-                .map(|c| c.objective.clone());
-            let (checked, reading) = kind_judge::alongside(second.as_deref(), &reading_ask, || {
-                same.zip(candidates)
-                    .map(|(judge, c)| similar::judge(judge.as_ref(), &ask, c))
-            });
-            let mut warn = String::new();
-            let mut found = similar::Found::default();
-            match checked {
-                Some(Ok(f)) => {
-                    if let Some(no) = f.refusal(&not_same_as, Via::Cli) {
-                        anyhow::bail!("{no}");
-                    }
-                    found = f;
-                }
-                // A decision that diverges from the objective is the
-                // owner's to settle (#668): one the judge could not read
-                // against it is not recorded.
-                Some(Err(e)) if matches!(read, Some(Some(_))) => {
-                    anyhow::bail!("{}", similar::objective_not_run(&e, similar::Act::Create));
-                }
-                Some(Err(e)) => warn = similar::not_run(kind, &e),
-                None => {}
-            }
+            let mut read = candidates.as_ref().and_then(|c| c.objective_given(kind));
+            let judged = |c| {
+                same.as_deref()
+                    .zip(c)
+                    .map(|(judge, c)| similar::judge(judge, &ask, c))
+            };
+            let (mut checked, reading) =
+                kind_judge::alongside(second.as_deref(), &reading_ask, || judged(candidates));
             let text = format!("{title}\n{}", body.as_deref().unwrap_or(""));
-            // A decision that diverges from the objective goes to the owner
-            // in the same write (#668); with no judge, the agent's reading
-            // decides.
-            let created = similar::create(
-                store,
-                new,
-                &found,
-                read.as_ref().map(|r| r.as_deref()),
-                own.as_ref(),
-                Via::Cli,
-            )?;
+            let mut readings = 1;
+            let (created, found, warn) = loop {
+                let mut warn = String::new();
+                let mut found = similar::Found::default();
+                match checked {
+                    Some(Ok(f)) => {
+                        if let Some(no) = f.refusal(&not_same_as, Via::Cli) {
+                            anyhow::bail!("{no}");
+                        }
+                        found = f;
+                    }
+                    // A decision that diverges from the objective is the
+                    // owner's to settle (#668): one the judge could not read
+                    // against it is not recorded.
+                    Some(Err(e)) if matches!(read, Some(Some(_))) => {
+                        anyhow::bail!("{}", similar::objective_not_run(&e, similar::Act::Create));
+                    }
+                    Some(Err(e)) => warn = similar::not_run(kind, &e),
+                    None => {}
+                }
+                // A decision that diverges from the objective goes to the owner
+                // in the same write (#668); with no judge, the agent's reading
+                // decides.
+                let written = similar::create_checked(
+                    store,
+                    new.clone(),
+                    &found,
+                    read.as_ref().map(|r| r.as_deref()),
+                    own.as_ref(),
+                    Via::Cli,
+                )?;
+                match written {
+                    similar::Checked::Created(created) => break (created, found, warn),
+                    similar::Checked::Missed(items) if readings == similar::READINGS => {
+                        anyhow::bail!("{}", similar::missed_each_time(&items));
+                    }
+                    // Recorded by another process while the judge read this
+                    // one (#617): read again, with it.
+                    similar::Checked::Missed(_) => {
+                        let c = similar::candidates(&*store, &ask, None)?;
+                        read = c.objective_given(kind);
+                        checked = judged(Some(c));
+                        readings += 1;
+                    }
+                }
+            };
             let id = created.id;
             outln!("created #{id}");
             let cited = store.unlinked_citations(id, &text, "")?;
