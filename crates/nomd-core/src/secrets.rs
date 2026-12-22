@@ -1031,7 +1031,7 @@ fn depths(text: &str) -> Read {
                         } else {
                             string = None;
                             if let Some(held) = held.take() {
-                                count.close(held.closed(text), i);
+                                count.close(held.closed(text, i), i);
                             }
                         }
                     }
@@ -1188,10 +1188,10 @@ impl Held {
         }
     }
 
-    /// The braces that count in the quote of prose, which closed in `text`:
-    /// all but a `{` nothing closes in it that reads as a character prose
+    /// The braces that count in the quote of prose, which closed at byte
+    /// `end` of `text`: all but a `{` nothing closes in it that reads as a character prose
     /// names ([`named_brace`]).
-    fn closed(self, text: &str) -> Vec<(usize, char)> {
+    fn closed(self, text: &str, end: usize) -> Vec<(usize, char)> {
         let mut open = Vec::new();
         for (i, &(_, c)) in self.braces.iter().enumerate() {
             if c == '{' {
@@ -1200,13 +1200,15 @@ impl Held {
                 open.pop();
             }
         }
+        let quoted = text[..end].trim_end();
+        let cut = quoted.ends_with("...") || quoted.ends_with('…');
         let mut open = open.into_iter().peekable();
         let mut braces = self.braces;
         let mut i = 0;
         braces.retain(|&(at, _)| {
             let left_open = open.next_if_eq(&i).is_some();
             i += 1;
-            !(left_open && named_brace(text, at))
+            !(left_open && named_brace(text, at, cut))
         });
         braces
     }
@@ -1214,15 +1216,18 @@ impl Held {
 
 /// Whether the `{` at byte `at` of `text`, which nothing closes, is a
 /// character prose names rather than the start of a mapping cut short:
-/// right before a `,`, or after a word, before a space and more than one
-/// word of prose up to a `,` (`Press { to expand, …`). One word may be a
-/// field of JS (`{user, password: …`), and a `:` or a `=` comes after a name.
+/// right before a `,`, or before a space and more than one word of prose up
+/// to a `,` (`Press { to expand, …`), after a word or in a quote of prose
+/// that is not `cut` (ends in no `...`). One word may be a field of JS
+/// (`{user, password: …`), and a `:` or a `=` comes after a name.
 /// The review of 4d10376: more than one word was enough, and the `{` of
 /// `"{... defaults, password: '…', po..."` was dropped, and the password of
-/// letters went as prose. Assumed: `config { first name, password: …` cut
-/// short reads as prose. It reads up to the next brace at most, and back
+/// letters went as prose. The review of a50fa4b: only after a word was a `{`
+/// named, and the label of `"{ to expand, Password: 'Required', then …"` was
+/// refused. Assumed: `config { first name, password: …` cut short reads as
+/// prose, and so does `"{ first name, password: …"` cut with no `...`. It reads up to the next brace at most, and back
 /// over the spaces before this one, so many cost what reading them once does.
-fn named_brace(text: &str, at: usize) -> bool {
+fn named_brace(text: &str, at: usize, cut: bool) -> bool {
     let rest = &text[at + 1..];
     let ends = |c| matches!(c, ',' | ':' | '=' | '{' | '}' | '"' | '\'' | '\n' | '\r');
     let Some(end) = rest.find(ends).filter(|&end| rest[end..].starts_with(',')) else {
@@ -1230,7 +1235,7 @@ fn named_brace(text: &str, at: usize) -> bool {
     };
     let words = &rest[..end];
     words.trim().is_empty()
-        || (text[..at].trim_end().ends_with(char::is_alphanumeric)
+        || ((!cut || text[..at].trim_end().ends_with(char::is_alphanumeric))
             && words.starts_with(char::is_whitespace)
             && words
                 .trim_start()
@@ -1248,6 +1253,15 @@ const REGEX_MAX: usize = 500;
 /// not escaped nor in brackets, with flags and what ends a value after it.
 /// A path is none (`{dir: /etc/hosts, …}`), nor what goes from one to the
 /// next (`{dir: /tmp, other: {dir: /, …}}`), whose braces count.
+///
+/// The review of a50fa4b: a `/` in a string of a later field ended one, and
+/// of `{dir: /tmp, note: 'x / }', password: '…'}` the quote that opens the
+/// string was skipped, the `}` in it closed the mapping, and the password of
+/// letters went as prose. So none has, out of brackets, a quote after a space
+/// or a comma, or a `:` after a comma, as the next field does, but the comma
+/// of a count (`{1,3}`) and the `:` of a group (`(?:`), nor ends at a `/`
+/// between spaces. Assumed: a regular expression with those (`/say 'x/`) is
+/// read as a path, and its quotes and braces count.
 fn regex_end(text: &str, at: usize, sign: char) -> Option<usize> {
     if !matches!(sign, ':' | '=' | ',' | '(' | '[') {
         return None;
@@ -1256,7 +1270,8 @@ fn regex_end(text: &str, at: usize, sign: char) -> Option<usize> {
     if body.starts_with(|c: char| c.is_whitespace() || matches!(c, '/' | '*' | ',')) {
         return None;
     }
-    let (mut escaped, mut class) = (false, false);
+    let (mut escaped, mut class, mut comma) = (false, false, false);
+    let mut prev = '/';
     for (i, c) in body.char_indices().take_while(|&(i, _)| i < REGEX_MAX) {
         match c {
             '\n' | '\r' => return None,
@@ -1264,10 +1279,21 @@ fn regex_end(text: &str, at: usize, sign: char) -> Option<usize> {
             '\\' => escaped = true,
             '[' => class = true,
             ']' => class = false,
-            '/' if !class => {
+            _ if class => {}
+            '"' | '\'' if prev.is_whitespace() || prev == ',' => return None,
+            ':' if comma && prev != '?' => return None,
+            ',' => {
+                let count = prev.is_ascii_digit()
+                    && body[i + 1..].starts_with(|c: char| c.is_ascii_digit() || c == '}');
+                comma |= !count;
+            }
+            '/' => {
                 let read = &body[..i];
                 let value = read.trim_end();
                 if value.len() < read.len() && value.ends_with([':', '=', ',', '(', '[']) {
+                    return None;
+                }
+                if value.len() < read.len() && body[i + 1..].starts_with(char::is_whitespace) {
                     return None;
                 }
                 let after = body[i + 1..].trim_start_matches(|c| "dgimsuvy".contains(c));
@@ -1276,6 +1302,7 @@ fn regex_end(text: &str, at: usize, sign: char) -> Option<usize> {
             }
             _ => {}
         }
+        prev = c;
     }
     None
 }
@@ -5154,6 +5181,57 @@ mod tests {
         ] {
             assert!(scan(text).is_empty(), "{text:?}: {:?}", scan(text));
             assert!(refuse("the title", text).is_ok(), "{text:?}");
+        }
+    }
+
+    /// #691, the review of a50fa4b: a path out of quotes was read as a regular
+    /// expression up to a `/` in a string of a later field, whose `}` closed
+    /// the mapping, and a password of letters went as prose ([`regex_end`]).
+    #[test]
+    fn a_path_before_a_string_with_a_slash_is_no_regex() {
+        let a = "[secret: a password or token assigned to a name]";
+        for text in [
+            "{dir: /tmp, note: 'x / }', password: 'riverstone'}",
+            "{route: /users, help: 'GET / returns }', password: 'riverstone'}",
+            "{route: /users, help: 'GET/ returns }', password: 'riverstone'}",
+            "{dir: /tmp, user, 'note': 'x/, }', password: 'riverstone'}",
+            "{dir: /tmp,note:'x / }', password: 'riverstone'}",
+            "{dirs: [/tmp, 'x / }'], password: 'riverstone'}",
+            "{cmd: /run 'x/ }', password: 'riverstone'}",
+            "The log printed \"{dir: /tmp, note: 'x / }', password: 'riverstone'}\", before",
+            "The log printed '{dir: /tmp, note: \"x / }\", password: \"riverstone\"}', before",
+            // Still regular expressions.
+            "{pattern: /^\\d{1,3}:'/, nested: {note: 'ok'}, password: 'riverstone'}",
+            "{pattern: /a, (?:b)'/, nested: {note: 'ok'}, password: 'riverstone'}",
+            "{pattern: /[, ':]}/, password: 'riverstone', port: 5432}",
+        ] {
+            assert_eq!(mask(text), text.replace("riverstone", a), "{text:?}");
+            assert!(refuse("the body", text).is_err(), "{text:?}");
+        }
+    }
+
+    /// #691, the review of a50fa4b: a `{` that prose names at the start of a
+    /// quote, or after a sign, opened a mapping, and the label after the
+    /// comma was refused ([`named_brace`]).
+    #[test]
+    fn a_brace_named_at_the_start_of_a_quote_opens_no_mapping() {
+        for text in [
+            "The UI says \"{ to expand, Password: 'Required', then click Save\".",
+            "The UI says '{ to expand, Password: \"Required\", then click Save'.",
+            "The UI says \"{ (left brace) to expand, Password: 'Required', then Save\".",
+            "The UI says \"Hint: { to expand, Password: 'Required', then click Save\".",
+            "The UI says \"({ to expand, Password: 'Required', then click Save)\".",
+        ] {
+            assert!(scan(text).is_empty(), "{text:?}: {:?}", scan(text));
+            assert!(refuse("the title", text).is_ok(), "{text:?}");
+        }
+        let a = "[secret: a password or token assigned to a name]";
+        for text in [
+            "The log printed \"{ first name, password: 'riverstone', por…\" and stopped",
+            "The log printed \"{ ... defaults, password: 'riverstone', por\" and stopped",
+            "The log printed \"{ user, password: 'riverstone', por\" and stopped",
+        ] {
+            assert_eq!(mask(text), text.replace("riverstone", a), "{text:?}");
         }
     }
 
