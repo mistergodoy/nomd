@@ -1661,6 +1661,21 @@ pub struct CreateRule {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+pub struct UpdateRule {
+    #[serde(alias = "item", alias = "item_id", deserialize_with = "flex::id")]
+    id: i64,
+    /// The whole new text.
+    #[serde(default)]
+    text: Option<String>,
+    /// `project`, `global`, or a path glob such as `src/parser/**`.
+    #[serde(default)]
+    scope: Option<String>,
+    /// Inject at the start of every session, or no longer.
+    #[serde(default)]
+    always: Option<bool>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
 pub struct SetRuleTriggers {
     #[serde(alias = "item", alias = "item_id", deserialize_with = "flex::id")]
     id: i64,
@@ -2540,6 +2555,27 @@ impl Nomd {
             s.create_rule_with(&scope, &p.text, p.always, &triggers)
         })?;
         Ok(self.with_hook_note(format!("created rule R{id}"), &triggers))
+    }
+
+    #[tool(
+        description = "Change a rule's text, scope or always; what is not given stays. What brings it: set_rule_triggers; to stop it: set_rule_active."
+    )]
+    fn update_rule(&self, Parameters(p): Parameters<UpdateRule>) -> ToolResult {
+        let patch = nomd_core::RulePatch {
+            text: p.text,
+            scope: p.scope,
+            always: p.always,
+            ..Default::default()
+        };
+        if patch.is_empty() {
+            return Err("nothing to change: give text, scope or always".into());
+        }
+        let changed = self.with(true, |s| s.update_rule(p.id, patch))?;
+        Ok(if changed {
+            format!("updated R{}", p.id)
+        } else {
+            format!("R{}: nothing changed", p.id)
+        })
     }
 
     #[tool(

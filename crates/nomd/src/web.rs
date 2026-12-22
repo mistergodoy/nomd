@@ -1,13 +1,14 @@
 //! `nomd web`: a local page over the database, laid out like the files
 //! nomd replaces (rules, handoff, TODO, decisions...), with filters. It
 //! reads, and writes only through its forms: the owner's answers to what
-//! waits on them, and the changes to an item on its page (#667).
+//! waits on them, the changes to an item on its page (#667) and to a rule
+//! on `/rules` (#717).
 //!
 //! | Page | Stands for | Content |
 //! |---|---|---|
 //! | `/` (Start) | what was read at start | the usage guide built into the binary, brief, objective (#668), `always` rules, pending handoffs, open sessions, items in progress, in review and waiting on the owner, items blocked from outside, the to-do list and how many wait on another item |
 //! | `/owner` (Waiting on you) | — | the items waiting on the owner (#554), each with its question and alternatives in a form, then the ones the owner told to wait (#664), each with a form to release it: the answer or the release is written to the database (see below) |
-//! | `/rules` | AGENTS.md / CLAUDE.md | rules grouped: always, `project`/`global`, by path; each with what brings it (the words of a message and the commands of its triggers, #408); inactive ones marked |
+//! | `/rules` | AGENTS.md / CLAUDE.md | rules grouped: always, `project`/`global`, by path; each with what brings it (the words of a message and the commands of its triggers, #408); inactive ones marked, each with the form that changes it (#717, see below) |
 //! | `/handoff` | HANDOFF.md | pending handoffs (automatic ones marked), open sessions with their draft, taken-over ones; filter by branch |
 //! | `/items` | the rest | every item, filtered |
 //! | `/todo` | TODO.md | the `todo` view (open items only), then the items in progress (#233), in review (#553) and waiting on the owner (#554), then what waits on another item (an open blocker or child) with what holds it (#120), and what waits on something outside (status blocked) with its reason (#199) |
@@ -50,7 +51,7 @@
 //! change, through the store's one write path (an event per field, as the
 //! CLI writes, as the person at the terminal that started the page, with
 //! no session: what an agent's session holds does not stop it, as it does
-//! not stop the CLI). Two pages take them:
+//! not stop the CLI). Three pages take them:
 //!
 //! - `/owner`: the owner's answer to each question (`Store::answer_owner`),
 //!   and the go-ahead on an item the owner told to wait (#664, an
@@ -76,6 +77,10 @@
 //!   the page offers from the status the item is in then are taken (the
 //!   go-ahead on what the owner told to wait stays `/owner`'s), and only
 //!   the claim of the holder the page showed, exactly, is let go.
+//! - `/rules` (#717): each rule's text, scope, always, triggers and
+//!   whether it is active ([`rule_patch`], `Store::update_rule`), checked
+//!   against what the form was made from as an item's fields are. A new
+//!   rule comes from the CLI or an agent.
 //!
 //! A form is refused unless the
 //! `Host` is this machine's, an `Origin` (if sent) is this page's, a
@@ -83,10 +88,11 @@
 //! form, and the form's token is the one this process put in the page
 //! (random per process: another site cannot read it). A good one
 //! redirects to the page again (303), which says what it did; a refused
-//! one shows the page with why, an item's edit form with what was typed.
+//! one shows the page with why, an item's or a rule's edit form with what was
+//! typed.
 //!
 //! The HTTP side is the standard library only: GET and HEAD, and POST on
-//! `/owner` and `/item/N` alone; one thread per connection (browsers open
+//! `/owner`, `/rules` and `/item/N` alone; one thread per connection (browsers open
 //! idle connections ahead, and one must not hold up the others), bound to
 //! 127.0.0.1. The request line and headers are up to 16 KiB, a form's
 //! body up to 256 KiB (an item's body goes whole in it, percent-encoded):
@@ -121,8 +127,8 @@ use nomd_core::session_log::{Call, CallVia, Change, Entry};
 use nomd_core::topics::Topic;
 use nomd_core::{
     Actor, Choice, Error, Event, Item, ItemDetail, ItemFilter, ItemPatch, Kind, LinkKind,
-    OwnerAnswer, PriorityBy, RefKind, ReturnPriority, ReturnedPriority, Rule, RuleTrigger, Session,
-    Status, Store, images, render, secrets,
+    OwnerAnswer, PriorityBy, RefKind, ReturnPriority, ReturnedPriority, Rule, RulePatch,
+    RuleTrigger, Session, Status, Store, images, render, secrets,
 };
 
 use crate::output::outln;
@@ -427,13 +433,15 @@ fn answer<S: std::ops::Deref<Target = Store>>(
 /// What a POST is refused with on any other path, and a method other
 /// than GET, HEAD and POST anywhere.
 const ONLY_FORMS: &str =
-    "nomd web reads (GET), and writes only through the forms of /owner and /item/N (POST)";
+    "nomd web reads (GET), and writes only through the forms of /owner, /rules and /item/N (POST)";
 
 /// The pages that take a POST, their forms' (#591, #667).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Form {
     /// `/owner`: the owner's answers.
     Owner,
+    /// `/rules`: a change to a rule (#717).
+    Rules,
     /// `/item/N`: a change to the item.
     Item(i64),
 }
@@ -447,6 +455,7 @@ impl Form {
         };
         match path.trim_end_matches('/') {
             "/owner" => Some(Form::Owner),
+            "/rules" => Some(Form::Rules),
             p => p
                 .strip_prefix("/item/")
                 .and_then(|n| n.parse().ok())
@@ -462,7 +471,7 @@ struct Refused<'a> {
     form: &'a Query,
 }
 
-/// A POST (#591, #667): a form of `/owner` or of an item's page, written
+/// A POST (#591, #667): a form of `/owner`, `/rules` or an item's page, written
 /// through a store `writes` opens for it. Anything else is refused:
 /// another path (405), another host, origin or site (403), a body that
 /// is not the form, or a token that is not this process's (the page is
@@ -523,6 +532,9 @@ fn post<S: std::ops::Deref<Target = Store>>(
                 format!("{lang}/owner?answered={id}#i{id}")
             })
         }),
+        Form::Rules => writes()
+            .and_then(|mut w| w.atomically(|w| rule_change(w, &form)))
+            .map(|to| format!("{lang}{to}")),
         // Read, checked against what the form was made from and written
         // in one transaction: no other writer lands in between.
         Form::Item(id) => writes()
@@ -840,8 +852,8 @@ pub fn route(store: &Store, path: &str, q: &Query) -> Page {
 }
 
 /// [`route`], with the form refused (#591, #667) for its page to show:
-/// `/owner` says why, an item's page also keeps what its edit form
-/// carried.
+/// `/owner` says why, an item's page and `/rules` also keep what the edit
+/// form carried.
 fn route_with(store: &Store, path: &str, q: &Query, refused: Option<&Refused>) -> Page {
     // `/pt/…`: the same page in Portuguese (#94).
     let (lang, path) = match path.strip_prefix("/pt") {
@@ -863,7 +875,7 @@ fn route_with(store: &Store, path: &str, q: &Query, refused: Option<&Refused>) -
     let result = match path {
         "" => start(store),
         "/owner" => owner(store, q, refused.map(|r| r.why.as_str())),
-        "/rules" => rules(store, q),
+        "/rules" => rules(store, q, refused),
         "/handoff" => handoff(store, q),
         "/todo" => todo(store),
         "/items" => items(store, q),
@@ -998,7 +1010,7 @@ fn start(store: &Store) -> Res {
         let _ = write!(c, "<p class=\"empty\">{}</p>", t("No always-on rule."));
     }
     for r in &always {
-        c.push_str(&rule_card(r));
+        c.push_str(&rule_card(r, ""));
     }
     let _ = write!(
         c,
@@ -1120,10 +1132,32 @@ fn start(store: &Store) -> Res {
     ))
 }
 
-fn rules(store: &Store, q: &Query) -> Res {
-    let all = q.flag("all");
+fn rules(store: &Store, q: &Query, refused: Option<&Refused>) -> Res {
+    // After a refusal, the inactive ones too: the rule of the form may be
+    // one, or have become one since.
+    let all = q.flag("all") || refused.is_some();
     let rules = store.list_rules(all)?;
     let mut c = String::new();
+    // What the form just sent did (#717), or why it was refused.
+    if let Some(r) = refused {
+        let _ = write!(
+            c,
+            "<p class=\"error\">{} {}</p>",
+            t("Not changed:"),
+            esc(&r.why)
+        );
+    }
+    let rule = q.get("rule").and_then(|n| n.parse::<i64>().ok());
+    if let Some(id) = rule {
+        let said = match q.get("done") {
+            Some("edit") => Some(tf("R{} saved.", &[&id])),
+            Some("same") => Some(tf("Nothing changed: the form had R{} as it is.", &[&id])),
+            _ => None,
+        };
+        if let Some(said) = said {
+            let _ = write!(c, "<p class=\"done\">{said}</p>");
+        }
+    }
     let _ = write!(
         c,
         "<form class=\"filters\" method=\"get\" action=\"/rules\">\
@@ -1157,7 +1191,7 @@ fn rules(store: &Store, q: &Query) -> Res {
             rs.len()
         );
         for r in rs {
-            c.push_str(&rule_card(r));
+            c.push_str(&rule_card(r, &rule_form(r, q.flag("all"), refused)));
         }
         c.push_str("</section>");
     }
@@ -1171,6 +1205,197 @@ fn rules(store: &Store, q: &Query) -> Res {
         t("Standing instructions for the agent: what AGENTS.md and CLAUDE.md used to hold."),
         &c,
     ))
+}
+
+/// The fields of a rule's edit form (#717), in its order.
+const RULE_FIELDS: &[&str] = &["text", "scope", "words", "commands", "always", "active"];
+
+/// Rule `r`'s fields as its edit form carries them (#717), a text each, as
+/// [`item_fields`] does for an item: the triggers one per line, the words
+/// of a message apart from the commands.
+fn rule_fields(r: &Rule) -> BTreeMap<&'static str, String> {
+    let on = |b: bool| if b { "1" } else { "" }.to_owned();
+    let mut words = Vec::new();
+    let mut commands = Vec::new();
+    for tr in &r.triggers {
+        match tr {
+            RuleTrigger::Words(w) => words.push(w.as_str()),
+            RuleTrigger::Command(p) => commands.push(p.as_str()),
+        }
+    }
+    BTreeMap::from([
+        ("text", form_text(&r.text)),
+        ("scope", form_text(&r.scope)),
+        ("words", words.join("\n")),
+        ("commands", commands.join("\n")),
+        ("always", on(r.always)),
+        ("active", on(r.active)),
+    ])
+}
+
+/// The fields of a rule its form changed (#717), as [`rule_fields`] makes
+/// them: those whose text is no longer the one its `was_` fingerprint was
+/// made from. One with no fingerprint was not in the form, and stays.
+fn rule_typed(form: &Query) -> BTreeMap<&'static str, String> {
+    RULE_FIELDS
+        .iter()
+        .filter_map(|&f| {
+            let was = form.get(&format!("was_{f}"))?;
+            let sent = form_text(form.get(f).unwrap_or_default());
+            let value = match f {
+                "always" | "active" => if form.flag(f) { "1" } else { "" }.to_owned(),
+                "words" | "commands" => sent
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                _ => sent,
+            };
+            (fingerprint(&value) != was).then_some((f, value))
+        })
+        .collect()
+}
+
+/// What rule `r`'s edit form changes (#717), as one patch
+/// ([`Store::update_rule`]): the fields the owner changed in it. One that
+/// someone else changed since the page was made is refused, named, as in
+/// an item's form ([`edit_patch`]). `r` is the rule as the write finds it.
+fn rule_patch(r: &Rule, form: &Query) -> nomd_core::Result<RulePatch> {
+    let mut now = rule_fields(r);
+    let mut patch = RulePatch::default();
+    let mut changed_since = Vec::new();
+    let mut triggers = false;
+    for (field, value) in rule_typed(form) {
+        if now[field] == value {
+            continue;
+        }
+        if form.get(&format!("was_{field}")) != Some(&fingerprint(&now[field])) {
+            changed_since.push(field);
+            continue;
+        }
+        match field {
+            "text" => patch.text = Some(value),
+            "scope" => patch.scope = Some(value),
+            "always" => patch.always = Some(value == "1"),
+            "active" => patch.active = Some(value == "1"),
+            _ => {
+                triggers = true;
+                now.insert(field, value);
+            }
+        }
+    }
+    if !changed_since.is_empty() {
+        return Err(Error::Invalid(format!(
+            "someone changed the {} of R{} since this page was loaded (an agent, or another \
+             tab): the rule is shown as it is now, and what you typed is still in its form; \
+             send it again to write yours over it",
+            changed_since.join(", "),
+            r.id
+        )));
+    }
+    if triggers {
+        let words = now["words"].lines().map(|l| RuleTrigger::Words(l.into()));
+        let commands = now["commands"]
+            .lines()
+            .map(|l| RuleTrigger::Command(l.into()));
+        patch.triggers = Some(words.chain(commands).collect());
+    }
+    Ok(patch)
+}
+
+/// Writes what a form of `/rules` sent (#717) through `w`, inside
+/// [`Store::atomically`], and says the page to go back to, at the rule:
+/// with the inactive ones if it showed them, or if the rule is one now.
+fn rule_change(w: &mut Store, form: &Query) -> nomd_core::Result<String> {
+    let id = form
+        .get("rule")
+        .and_then(|v| v.parse::<i64>().ok())
+        .ok_or_else(|| Error::Invalid("the form names no rule".into()))?;
+    let find = |w: &Store| -> nomd_core::Result<Rule> {
+        w.list_rules(true)?
+            .into_iter()
+            .find(|r| r.id == id)
+            .ok_or_else(|| Error::Invalid(format!("rule {id} not found")))
+    };
+    let patch = rule_patch(&find(w)?, form)?;
+    let done = if !patch.is_empty() && w.update_rule(id, patch)? {
+        "edit"
+    } else {
+        "same"
+    };
+    let all = if form.flag("all") || !find(w)?.active {
+        "all=1&"
+    } else {
+        ""
+    };
+    Ok(format!("/rules?{all}done={done}&rule={id}#r{id}"))
+}
+
+/// Rule `r`'s edit form (#717), closed until asked for. `all`: the page
+/// shows the inactive rules, and does so again after the write. After a
+/// refused edit of this rule, open, with what the owner typed, masked, as
+/// [`edit_form`] does.
+fn rule_form(r: &Rule, all: bool, refused: Option<&Refused>) -> String {
+    let now = rule_fields(r);
+    let typed = refused
+        .map(|x| x.form)
+        .filter(|f| f.get("rule") == Some(&r.id.to_string()));
+    let mut shown = now.clone();
+    if let Some(form) = typed {
+        for (field, value) in rule_typed(form) {
+            shown.insert(field, secrets::mask(&value).into_owned());
+        }
+    }
+    let all = all || typed.is_some_and(|f| f.flag("all"));
+    let mut c = format!(
+        "<details class=\"act\"{}><summary>{}</summary>\
+         <form method=\"post\" action=\"/rules\" class=\"edit\">\
+         <input type=\"hidden\" name=\"token\" value=\"{}\">\
+         <input type=\"hidden\" name=\"do\" value=\"rule\">\
+         <input type=\"hidden\" name=\"rule\" value=\"{}\">",
+        if typed.is_some() { " open" } else { "" },
+        t("Edit"),
+        form_token(),
+        r.id
+    );
+    if all {
+        c.push_str("<input type=\"hidden\" name=\"all\" value=\"1\">");
+    }
+    for f in RULE_FIELDS {
+        let _ = write!(
+            c,
+            "<input type=\"hidden\" name=\"was_{f}\" value=\"{}\">",
+            fingerprint(&now[f])
+        );
+    }
+    let _ = write!(
+        c,
+        "<label class=\"wide\">{} <textarea name=\"text\" rows=\"6\" required>\n{}</textarea></label>\
+         <label class=\"wide\">{} <input name=\"scope\" required value=\"{}\"></label>\
+         <label class=\"wide\">{} <textarea name=\"words\" rows=\"2\">\n{}</textarea></label>\
+         <label class=\"wide\">{} <textarea name=\"commands\" rows=\"2\">\n{}</textarea></label>\
+         <label><input type=\"checkbox\" name=\"always\" value=\"1\"{}> {}</label>\
+         <label><input type=\"checkbox\" name=\"active\" value=\"1\"{}> {}</label>\
+         <button type=\"submit\">{}</button></form></details>",
+        t("Text"),
+        esc(&shown["text"]),
+        t("Scope: project, global or a path glob (src/parser/**)"),
+        esc(&shown["scope"]),
+        t("Words of a message that bring it, one per line"),
+        esc(&shown["words"]),
+        t(
+            "Shell commands that bring it, one pattern per line (they need the hook that \
+             nomd init --hooks installs)"
+        ),
+        esc(&shown["commands"]),
+        checked(shown["always"] == "1"),
+        t("Always: goes into the start of every session"),
+        checked(shown["active"] == "1"),
+        t("Active"),
+        t("Save")
+    );
+    c
 }
 
 fn handoff(store: &Store, q: &Query) -> Res {
@@ -4231,7 +4456,8 @@ fn item_table_noted(
     out
 }
 
-fn rule_card(r: &Rule) -> String {
+/// Rule `r`, with `form` (its edit form on `/rules`, #717) at the end.
+fn rule_card(r: &Rule, form: &str) -> String {
     let mut flags = vec![format!("<span class=\"badge\">{}</span>", esc(&r.scope))];
     if r.always {
         flags.push(format!("<span class=\"badge\">{}</span>", t("always")));
@@ -4250,8 +4476,8 @@ fn rule_card(r: &Rule) -> String {
     }
     let inactive = if r.active { "" } else { " inactive" };
     format!(
-        "<article class=\"card rule{inactive}\"><header><strong>R{}</strong> {} \
-         <span class=\"muted\">{}</span></header><div class=\"body\">{}</div>{}</article>",
+        "<article class=\"card rule{inactive}\" id=\"r{0}\"><header><strong>R{0}</strong> {1} \
+         <span class=\"muted\">{2}</span></header><div class=\"body\">{3}</div>{4}{form}</article>",
         r.id,
         flags.join(" "),
         tf("updated {}", &[&esc(&render::time(&r.updated_at))]),
@@ -5188,7 +5414,7 @@ tr.closed td{opacity:.65}tr.reverted td{text-decoration:line-through;opacity:.6}
 .k-bug{color:#a11d1d}.k-debt{color:#8a4b00}.k-decision{color:#5b3cc4}.k-note{color:#2d6a6a}
 .card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:.75rem 1rem;margin:.5rem 0}
 .card header{position:static;border:0;background:none}.card.pending{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}.badge a{color:inherit}
-.card.inactive{opacity:.6}
+.card.inactive{opacity:.6}.card.rule{scroll-margin-top:4.5rem}
 .body{white-space:pre-wrap;overflow-wrap:anywhere;margin-top:.35rem}
 .md{overflow-wrap:anywhere;margin-top:.35rem}.md>:first-child{margin-top:0}.md>:last-child{margin-bottom:0}
 .md p{margin:.4rem 0}.md ul,.md ol{margin:.4rem 0;padding-left:1.4rem}.md h4{margin:.75rem 0 .25rem;font-size:1rem}
@@ -5396,7 +5622,8 @@ mod tests {
         for target in [
             "/pt",
             "/pt/owner",
-            "/pt/rules?all=1",
+            "/pt/rules?all=1&done=edit&rule=1",
+            "/pt/rules?done=same&rule=1",
             "/pt/handoff",
             "/pt/todo",
             "/pt/items?closed=1&archived=1",
@@ -7701,6 +7928,156 @@ mod tests {
             w.create_item(NewItem::new(Kind::Task, *title)).unwrap();
         }
         (dir, path)
+    }
+
+    /// A rule's edit form on `/rules` (#717): what the owner changed is
+    /// written, one event per field, and the rest left as it is now, an
+    /// agent's change to it included; a field both changed is refused, with
+    /// what was typed kept in the form, and sending it again writes it.
+    #[test]
+    fn the_rules_page_edits_a_rule() {
+        let (_dir, path) = form_db(&[]);
+        let mut w = Store::open(&path, Actor::default()).unwrap();
+        w.create_rule("project", "Another rule", false).unwrap();
+        w.create_rule_with(
+            "project",
+            "Tag <only>\nfrom main",
+            true,
+            &[
+                RuleTrigger::Command("git tag*".into()),
+                RuleTrigger::Words("release".into()),
+            ],
+        )
+        .unwrap();
+        let read = Store::open_read_only(&path).unwrap();
+        let send = |target: &str, body: &str| {
+            post(
+                &format!("POST {target} HTTP/1.1"),
+                &form_headers(),
+                body,
+                7700,
+                || &read,
+                || Store::open(&path, Actor::default()),
+            )
+        };
+        let rule = || {
+            let rules = read.list_rules(true).unwrap();
+            rules.into_iter().find(|r| r.id == 2).unwrap()
+        };
+        let fields = || -> Vec<String> {
+            read.connection()
+                .prepare(
+                    "SELECT field FROM events WHERE target_type = 'rule' AND target_id = '2'
+                        AND action = 'update' ORDER BY id",
+                )
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        assert_eq!(fields(), ["triggers"]);
+
+        // R2, always, is the first of the page. Unchanged: nothing written.
+        let page = get(&read, "/rules").body;
+        let p = send("/rules", &browser_form(&page, "rule", 0, &[]));
+        assert_eq!(
+            p.location.as_deref(),
+            Some("/rules?done=same&rule=2#r2"),
+            "{}",
+            p.body
+        );
+        assert_eq!(fields(), ["triggers"]);
+
+        // An agent changes the scope meanwhile: it stays.
+        w.update_rule(
+            2,
+            RulePatch {
+                scope: Some("global".into()),
+                ..RulePatch::default()
+            },
+        )
+        .unwrap();
+        let p = send(
+            "/pt/rules",
+            &browser_form(
+                &page,
+                "rule",
+                0,
+                &[
+                    ("text", "Tag from main\r\nwith notes"),
+                    ("words", "release\r\n\r\n nova versão "),
+                    ("always", ""),
+                ],
+            ),
+        );
+        assert_eq!(
+            p.location.as_deref(),
+            Some("/pt/rules?done=edit&rule=2#r2"),
+            "{}",
+            p.body
+        );
+        let r = rule();
+        assert_eq!(r.text, "Tag from main\nwith notes");
+        assert_eq!(
+            (r.scope.as_str(), r.always, r.active),
+            ("global", false, true)
+        );
+        assert_eq!(
+            r.triggers,
+            [
+                RuleTrigger::Words("release".into()),
+                RuleTrigger::Words("nova versão".into()),
+                RuleTrigger::Command("git tag*".into()),
+            ]
+        );
+        assert_eq!(
+            fields(),
+            ["triggers", "scope", "text", "always", "triggers"]
+        );
+        let after = get(&read, "/rules?done=edit&rule=2").body;
+        assert!(after.contains("<p class=\"done\">R2 saved.</p>"), "{after}");
+
+        // From the old page, the text both changed: refused, kept typed.
+        let p = send(
+            "/rules",
+            &browser_form(&page, "rule", 0, &[("text", "Mine <b>")]),
+        );
+        assert_eq!(p.status, 400);
+        assert!(
+            p.body.contains("someone changed the text of R2"),
+            "{}",
+            p.body
+        );
+        assert!(p.body.contains("\nMine &lt;b&gt;</textarea>"), "{}", p.body);
+        assert_eq!(p.body.matches("<details class=\"act\" open>").count(), 1);
+        assert_eq!(rule().text, "Tag from main\nwith notes");
+        // Sent again, over it. R2 is still the first: neither is
+        // always now, and global comes before project.
+        let p = send("/rules", &browser_form(&p.body, "rule", 0, &[]));
+        assert!(p.location.is_some(), "{}", p.body);
+        assert_eq!(rule().text, "Mine <b>");
+
+        // Deactivated: the page goes back with the inactive ones.
+        let page = get(&read, "/rules").body;
+        let off = browser_form(&page, "rule", 0, &[("active", "")]);
+        let p = send("/rules", &off);
+        assert_eq!(
+            p.location.as_deref(),
+            Some("/rules?all=1&done=edit&rule=2#r2"),
+            "{}",
+            p.body
+        );
+        assert!(!rule().active);
+
+        // An empty text, and a rule that is not there.
+        let page = get(&read, "/rules?all=1").body;
+        let p = send("/rules", &browser_form(&page, "rule", 0, &[("text", "")]));
+        assert!(p.body.contains("cannot be empty"), "{}", p.body);
+        let p = send("/rules", &browser_form(&page, "rule", 0, &[("rule", "9")]));
+        assert!(p.body.contains("rule 9 not found"), "{}", p.body);
+        // The Start page shows the always rules without the form.
+        assert!(!get(&read, "/").body.contains("value=\"rule\""));
     }
 
     /// An item's edit form (#667): what the owner changed is written in

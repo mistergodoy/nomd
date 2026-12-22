@@ -244,7 +244,8 @@ main` after an init on `master`), `nomd verify --fix` follows the rename;
   files), moves its status the ways that fit the one it is in (unblock,
   block, back to the to-do list, close as done, approve or return work in
   review, reopen, discard), adds and removes its links and lets go of a
-  claim. A form made before an agent changed the item does not undo that
+  claim. On **Rules**, each rule's text, scope, triggers, always and active
+  are edited the same way. A form made before an agent changed the item does not undo that
   change: the fields you did not touch are left alone, one you changed
   that the agent changed too is refused, with what you typed kept, and so
   is a status move or a claim release from a status or a holder the item
@@ -742,6 +743,7 @@ nomd todo --tag upload               # only the items of a topic
 nomd start --tag upload              # claim and start the next item of a topic
 nomd focus upload retry              # this worktree works on these topics
 nomd rule add "Run cargo test before every commit" --always
+nomd rule edit 4 "Run cargo test and clippy before every commit"   # the text; --scope and --always too
 nomd handoff                         # pending handoffs: where sessions stopped
 nomd brief --set "..."               # the project brief read by every session
 nomd objective --set "..."           # where the project wants to go: a decision that diverges goes to you
@@ -771,13 +773,14 @@ message works the same way for the open items about that file:
 in the message's 2,000 tokens, the rest come as title lines and the agent
 calls `show` for them.
 
-The agent gets 25 MCP tools:
+The agent gets 26 MCP tools:
 
 - items: `create_item`, `update_item`, `set_status`, `link`, `claim`,
   `start`, `todo`, `list_items`, `search`, `show`;
 - sessions, the brief and the objective: `record_session`,
   `close_handoff`, `set_brief`, `set_objective`;
-- rules: `list_rules`, `create_rule`, `set_rule_active`, `set_rule_triggers`;
+- rules: `list_rules`, `create_rule`, `update_rule`, `set_rule_active`,
+  `set_rule_triggers`;
 - topics: `list_topics`, `create_topic`, `update_topic`, `merge_topic`;
 - the markdown migration: `md_read`, `md_classify`, `md_done`.
 
@@ -969,8 +972,8 @@ The main ones:
 
 - Rules no longer diff in git: `nomd export` gives the whole database as
   deterministic text.
-- Editing by hand goes through the CLI or an item's page on `nomd web`;
-  rules, the brief, topics and new items only through the CLI.
+- Editing by hand goes through the CLI or `nomd web` (an item's page,
+  and the rules on Rules); the brief, topics, new rules and new items only through the CLI.
 - An agent or person without the binary sees nothing: a one-line
   `AGENTS.md` pointing at `nomd context` helps, if needed.
 - The database stays out of git, so it does not travel between machines on

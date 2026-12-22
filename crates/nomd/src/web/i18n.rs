@@ -246,6 +246,22 @@ pub fn pt(en: &str) -> Option<&'static str> {
         "Standing instructions for the agent: what AGENTS.md and CLAUDE.md used to hold." => {
             "Instruções permanentes para o agente: o que o AGENTS.md e o CLAUDE.md guardavam."
         }
+        "R{} saved." => "R{} salva.",
+        "Nothing changed: the form had R{} as it is." => {
+            "Nada mudou: o formulário estava igual à R{}."
+        }
+        "Scope: project, global or a path glob (src/parser/**)" => {
+            "Escopo: project, global ou um glob de caminho (src/parser/**)"
+        }
+        "Words of a message that bring it, one per line" => {
+            "Palavras de uma mensagem que a trazem, uma por linha"
+        }
+        "Shell commands that bring it, one pattern per line (they need the hook that nomd init --hooks installs)" => {
+            "Comandos do shell que a trazem, um padrão por linha (precisam do hook que o \
+             nomd init --hooks instala)"
+        }
+        "Always: goes into the start of every session" => "Sempre: entra no início de toda sessão",
+        "Active" => "Ativa",
         "Include inactive rules" => "Incluir regras inativas",
         "Every session (always)" => "Toda sessão (sempre)",
         "Project and global (found by text or by their triggers)" => {

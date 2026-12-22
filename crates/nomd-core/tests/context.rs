@@ -575,6 +575,64 @@ fn what_the_session_created_is_not_given_back_to_it() {
     );
 }
 
+/// #717: an edited rule is found by its new text only, comes again to a
+/// conversation that had the old one, and is refused, unchanged, where a
+/// new rule would be.
+#[test]
+fn an_edited_rule_comes_again_with_its_new_text() {
+    use nomd_core::{RulePatch, RuleTrigger};
+    let text = |t: &str| RulePatch {
+        text: Some(t.into()),
+        ..RulePatch::default()
+    };
+    let mut s = store();
+    let r = s
+        .create_rule("project", "Deploy with the zebra script", true)
+        .unwrap();
+    s.start_session(Some("a")).unwrap();
+    assert!(prompt(&mut s, "next step").contains("zebra script"));
+    assert!(!prompt(&mut s, "next step").contains("zebra script"));
+
+    s.start_session(Some("b")).unwrap();
+    assert!(
+        s.update_rule(r, text(" Deploy with the walrus script "))
+            .unwrap()
+    );
+    assert!(
+        !s.update_rule(r, text("Deploy with the walrus script"))
+            .unwrap()
+    );
+    s.start_session(Some("a")).unwrap();
+    let t = prompt(&mut s, "next step");
+    assert!(t.contains("walrus script"), "changed by b: {t}");
+    let found = |s: &Store, word: &str| -> i64 {
+        s.connection()
+            .query_row(
+                "SELECT count(*) FROM rules_fts WHERE rules_fts MATCH ?1",
+                [word],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!((found(&s, "zebra"), found(&s, "walrus")), (0, 1));
+
+    // Too long to come before its command: refused, and nothing written.
+    s.set_rule_triggers(r, &[RuleTrigger::Command("git tag*".into())])
+        .unwrap();
+    let err = s.update_rule(r, text(&"long text ".repeat(2000)));
+    assert!(
+        err.unwrap_err()
+            .to_string()
+            .contains("never come whole before the command")
+    );
+    assert!(s.update_rule(r, text("  ")).is_err());
+    assert!(s.update_rule(99, text("x")).is_err());
+    assert_eq!(
+        s.list_rules(true).unwrap()[0].text,
+        "Deploy with the walrus script"
+    );
+}
+
 #[test]
 fn a_rule_the_session_wrote_is_not_given_back_to_it() {
     let mut s = store();

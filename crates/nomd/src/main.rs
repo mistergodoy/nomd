@@ -693,8 +693,9 @@ enum Command {
     },
     /// Local web page over the database (rules, handoff, to-do, items with
     /// filters, topics), on 127.0.0.1. It writes only through its forms:
-    /// the owner's answers on Waiting on you, and on an item's page its
-    /// fields, status, links and claim (#667), as this terminal writes.
+    /// the owner's answers on Waiting on you, on an item's page its
+    /// fields, status, links and claim (#667), and on Rules each rule
+    /// (#717), as this terminal writes.
     Web {
         #[arg(long, default_value_t = web::DEFAULT_PORT)]
         port: u16,
@@ -929,6 +930,19 @@ enum RuleCommand {
         /// Then run `nomd init --hooks` for the hook on shell commands.
         #[arg(long = "when-cmd", value_name = "PATTERN")]
         when_cmd: Vec<String>,
+    },
+    /// Change a rule: its text, its scope or whether it is always
+    /// injected; what is not given stays. What brings it is `rule when`.
+    Edit {
+        id: i64,
+        /// The whole new text.
+        text: Option<String>,
+        /// `project`, `global` or a path glob such as `src/parser/**`.
+        #[arg(short, long)]
+        scope: Option<String>,
+        /// Inject at the start of every session, or no longer.
+        #[arg(long, value_name = "true|false")]
+        always: Option<bool>,
     },
     /// Replace what brings a rule at the right moment: words of the
     /// owner's message and patterns of shell commands. None given: the
@@ -2456,6 +2470,27 @@ fn dispatch(
                 let id = store.create_rule_with(&scope, &text, always, &triggers)?;
                 outln!("created rule R{id}");
                 shell_hook_note(dir, &triggers);
+            }
+            RuleCommand::Edit {
+                id,
+                text,
+                scope,
+                always,
+            } => {
+                let patch = nomd_core::RulePatch {
+                    text,
+                    scope,
+                    always,
+                    ..Default::default()
+                };
+                if patch.is_empty() {
+                    bail!("give what changes: `nomd rule edit --help` lists the options");
+                }
+                if store.update_rule(id, patch)? {
+                    outln!("updated R{id}");
+                } else {
+                    outln!("R{id}: nothing changed");
+                }
             }
             RuleCommand::When {
                 id,

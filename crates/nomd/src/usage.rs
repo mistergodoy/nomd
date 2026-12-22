@@ -748,6 +748,22 @@ pub const CLI: &[Entry] = &[
         ],
     },
     Entry {
+        name: "rule edit",
+        pt: "Muda uma regra: o texto, o escopo ou se entra em toda sessão. O que não for dado fica como está",
+        examples: &[
+            ex(
+                r#"nomd rule edit 4 "Run cargo test and clippy before every commit""#,
+                "R4 has the new text; its scope and triggers stay.",
+                "A R4 fica com o texto novo; o escopo e os gatilhos continuam.",
+            ),
+            ex(
+                "nomd rule edit 4 --always false",
+                "R4 no longer goes into the start of every session.",
+                "A R4 deixa de entrar no início de toda sessão.",
+            ),
+        ],
+    },
+    Entry {
         name: "rule when",
         pt: "Troca o que traz uma regra na hora certa: palavras da mensagem do dono e padrões de comandos do shell. Sem nenhum, a regra vem só pela busca",
         examples: &[
@@ -1406,6 +1422,15 @@ pub const MCP: &[Entry] = &[
             r#"{"text": "Run cargo test before every commit", "always": true}"#,
             "Goes into the start of every session.",
             "Entra no início de toda sessão.",
+        )],
+    },
+    Entry {
+        name: "update_rule",
+        pt: "Muda o texto, o escopo ou o always de uma regra; o que não for dado fica como está",
+        examples: &[ex(
+            r#"{"id": 4, "text": "Run cargo test and clippy before every commit"}"#,
+            "R4 has the new text; its scope and triggers stay.",
+            "A R4 fica com o texto novo; o escopo e os gatilhos continuam.",
         )],
     },
     Entry {

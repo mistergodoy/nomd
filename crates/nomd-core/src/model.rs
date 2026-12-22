@@ -543,6 +543,30 @@ pub struct Rule {
     pub updated_at: String,
 }
 
+/// Fields to change in [`crate::Store::update_rule`] (#717); `None` leaves
+/// a field alone.
+#[derive(Debug, Clone, Default)]
+pub struct RulePatch {
+    pub text: Option<String>,
+    pub scope: Option<String>,
+    pub always: Option<bool>,
+    /// The whole list, as [`crate::Store::set_rule_triggers`] takes it.
+    pub triggers: Option<Vec<RuleTrigger>>,
+    pub active: Option<bool>,
+}
+
+impl RulePatch {
+    /// No field asked for: the interfaces refuse it, as with
+    /// [`ItemPatch::is_empty`].
+    pub fn is_empty(&self) -> bool {
+        self.text.is_none()
+            && self.scope.is_none()
+            && self.always.is_none()
+            && self.triggers.is_none()
+            && self.active.is_none()
+    }
+}
+
 /// One trigger of a rule (#202), stored one per line in `rules.triggers`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuleTrigger {

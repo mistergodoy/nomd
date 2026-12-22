@@ -254,6 +254,7 @@ fn full_agent_flow_over_stdio() {
             "start",
             "todo",
             "update_item",
+            "update_rule",
             "update_topic"
         ]
     );
@@ -3490,6 +3491,24 @@ fn a_command_trigger_without_the_hook_on_shell_commands_says_so() {
     assert_eq!(
         set,
         format!("R2 comes with: \"resposta\", `gh pr*`\n{note}")
+    );
+    // The text changes and the triggers stay (#717).
+    assert_eq!(
+        c.ok("update_rule", json!({"id": 2, "text": "A new text"})),
+        "updated R2"
+    );
+    assert_eq!(
+        c.ok("update_rule", json!({"id": 2, "text": "A new text"})),
+        "R2: nothing changed"
+    );
+    assert!(
+        c.refused("update_rule", json!({"id": 2}))
+            .contains("nothing to change")
+    );
+    let listed = c.ok("list_rules", json!({}));
+    assert!(
+        listed.contains(": A new text\n    comes with: "),
+        "{listed}"
     );
     let none = c.ok("set_rule_triggers", json!({"id": 2}));
     assert_eq!(none, "R2: no triggers, it comes by search only");

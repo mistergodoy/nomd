@@ -13,8 +13,8 @@ use rusqlite::{Connection, OptionalExtension, Row, ToSql, TransactionBehavior, p
 
 use crate::model::{
     Choice, Event, Item, ItemDetail, ItemFilter, ItemPatch, Kind, LinkInfo, LinkKind, NewItem,
-    OwnerAnswer, PriorityBy, RefKind, ReturnedPriority, Rule, RuleTrigger, SearchHit, Session,
-    Status, Waiting,
+    OwnerAnswer, PriorityBy, RefKind, ReturnedPriority, Rule, RulePatch, RuleTrigger, SearchHit,
+    Session, Status, Waiting,
 };
 use crate::search::{any_of, fts_query, search_body, search_text, terms};
 use crate::{Error, Result, db, secrets};
@@ -6538,6 +6538,74 @@ impl Store {
                 new.as_deref(),
             )?;
             w.rule_fits_command(id, &format!("R{id}"))
+        })
+    }
+
+    /// Changes rule `id` (#717): the fields given, in one write, with an
+    /// event for each that is not already so. False when none is. The new
+    /// text is checked as a new rule's is, and the rule as it ends is
+    /// refused when a command trigger would bring it and it is too long
+    /// to come whole before the command (#251). A conversation that got
+    /// the rule before gets it again, by the events.
+    pub fn update_rule(&mut self, id: i64, patch: RulePatch) -> Result<bool> {
+        let given = |v: Option<String>, what: &str| match v.map(|v| v.trim().to_owned()) {
+            Some(v) if v.is_empty() => Err(Error::invalid(format!(
+                "a rule's {what} cannot be empty (to stop the rule, deactivate it)"
+            ))),
+            v => Ok(v),
+        };
+        let text = given(patch.text, "text")?;
+        let scope = given(patch.scope, "scope")?;
+        secrets::refuse_opt("the rule", text.as_deref())?;
+        let triggers = patch.triggers.as_deref().map(triggers_text).transpose()?;
+        self.write(|w| {
+            let (cur, cur_triggers) = w
+                .conn
+                .query_row(
+                    &format!("SELECT {RULE_COLUMNS} FROM rules WHERE id = ?1"),
+                    [id],
+                    |r| Ok((rule_from_row(r)?, r.get::<_, Option<String>>(8)?)),
+                )
+                .optional()?
+                .ok_or_else(|| Error::invalid(format!("rule {id} not found")))?;
+            let new_text = text.unwrap_or_else(|| cur.text.clone());
+            let new_scope = scope.unwrap_or_else(|| cur.scope.clone());
+            let new_always = patch.always.unwrap_or(cur.always);
+            let new_active = patch.active.unwrap_or(cur.active);
+            let new_triggers = triggers.unwrap_or_else(|| cur_triggers.clone());
+            let changes = [
+                ("text", Some(cur.text.as_str()), Some(new_text.as_str())),
+                ("scope", Some(cur.scope.as_str()), Some(new_scope.as_str())),
+                ("always", Some(flag(cur.always)), Some(flag(new_always))),
+                ("triggers", cur_triggers.as_deref(), new_triggers.as_deref()),
+                ("active", Some(flag(cur.active)), Some(flag(new_active))),
+            ];
+            if changes.iter().all(|(_, old, new)| old == new) {
+                return Ok(false);
+            }
+            w.conn.execute(
+                &format!(
+                    "UPDATE rules SET text = ?1, search_text = ?2, scope = ?3, always = ?4,
+                                      triggers = ?5, active = ?6, updated_at = {NOW}
+                      WHERE id = ?7"
+                ),
+                params![
+                    new_text,
+                    search_text(&new_text),
+                    new_scope,
+                    new_always,
+                    new_triggers,
+                    new_active,
+                    id
+                ],
+            )?;
+            for (field, old, new) in changes {
+                if old != new {
+                    w.event("rule", &id.to_string(), "update", Some(field), old, new)?;
+                }
+            }
+            w.rule_fits_command(id, &format!("R{id}"))?;
+            Ok(true)
         })
     }
 
