@@ -42,7 +42,9 @@
 //! - assignments to a secret-sounding name (`password=`, `senha:`,
 //!   `api_key=`, `GITHUB_TOKEN=`...), also in a pair after `?`, `&` or `#`
 //!   (a query string, a form body: `?api_key=…`, `user=bob&password=…`),
-//!   whose value ends at the next `&`. The value is whole (#360): in quotes,
+//!   whose value ends at the next `&`, as that of a word's first pair does
+//!   when only pairs of a form follow it (`password=…&page=2`, #498). The
+//!   value is whole (#360): in quotes,
 //!   up to the closing quote, spaces included, also when it starts on the
 //!   next line (`"password":\n  "…"`; past a blank line only after a name in
 //!   quotes or a `=`, not after a label of prose); out of quotes, up to the
@@ -713,7 +715,7 @@ fn assignment_spaced(
 
 /// The `name=value` pairs of a word, with their byte offsets (#281): the
 /// word itself, whose value runs to its end (`password=a&b#c` is one
-/// value), then what follows each `?`, `&` or `#` up to the next `&` (a
+/// value; but see [`form_value`]), then what follows each `?`, `&` or `#` up to the next `&` (a
 /// query string, a form body: `user=bob&password=…`, `?api_key=…&page=2`).
 fn pairs(t: &str) -> impl Iterator<Item = (usize, &str)> {
     std::iter::once((0, t)).chain(t.match_indices(['?', '&', '#']).map(|(i, s)| {
@@ -1918,8 +1920,61 @@ fn value_span(text: &str, after: Value<'_>, braces: &Braces<'_>) -> Option<(usiz
             .then_some(span)
             .flatten();
     }
-    if v.is_empty() || v.ends_with([':', '=']) || placeholder(v) {
-        return None;
+    // The first field of a form (#498): its value alone, if it is real; else
+    // the whole word is judged, as a password with a `&` in it.
+    if quote.is_none() && !after.amp && after.sep == b'=' && start == after.at {
+        let first =
+            form_value(v).filter(|f| is_real(text, after, (start, end), None, false, f, braces));
+        if let Some(first) = first {
+            return Some((start, start + first.len()));
+        }
+    }
+    is_real(text, after, (start, end), quote, ran_on, v, braces)
+        .then_some(span)
+        .flatten()
+}
+
+/// The value of the first field of a form's body, given the word from it on
+/// (`hunter22&page=2` gives `hunter22`, #498): what comes before the first
+/// `&`, when each `&` starts a pair, a name of two characters or more and a
+/// `=`. Else none: the `&` is the value's own (`ab&cd#12`).
+fn form_value(v: &str) -> Option<&str> {
+    let (first, rest) = v.split_once('&')?;
+    rest.split('&')
+        .all(|pair| {
+            pair.split_once('=').is_some_and(|(name, _)| {
+                name.len() >= 2
+                    && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                    && name.chars().all(|c| {
+                        c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '[' | ']')
+                    })
+            })
+        })
+        .then_some(first)
+}
+
+/// Whether `v`, the value read between the bytes `start` and `end` of
+/// `text` ([`extent`]), is a real secret, not a placeholder, code or prose.
+fn is_real(
+    text: &str,
+    after: Value<'_>,
+    (start, end): (usize, usize),
+    quote: Option<char>,
+    ran_on: bool,
+    v: &str,
+    braces: &Braces<'_>,
+) -> bool {
+    let quoted = quote.is_some();
+    // Judged without the `=` at its end: the padding of base64
+    // (`?token=…==`, #498) is the value's, but `token==` holds none, nor
+    // does the name of another assignment (`token=api_key=`).
+    let bare = v.trim_end_matches('=');
+    if bare.is_empty()
+        || bare.ends_with(':')
+        || placeholder(bare)
+        || (bare.len() < v.len() && secret_name(bare))
+    {
+        return false;
     }
     // A literal in quotes or a key of a known format is a value even if it
     // reads as code. A value that runs into the next word that assigns to a
@@ -1929,8 +1984,8 @@ fn value_span(text: &str, after: Value<'_>, braces: &Braces<'_>) -> Option<(usiz
     // that word, a password of letters after `password = ` read as a name and
     // was shown; read whole to the space before, it held the next value and
     // was masked).
-    if !quoted && known(v).is_none() && expression(v, after.sep, after.spaced && !ran_on) {
-        return None;
+    if !quoted && known(bare).is_none() && expression(bare, after.sep, after.spaced && !ran_on) {
+        return false;
     }
     // In quotes after `:`, a value whose name is in quotes too
     // (`{"password":"riverstone"}`) is a literal, not prose: it counts as
@@ -1949,14 +2004,13 @@ fn value_span(text: &str, after: Value<'_>, braces: &Braces<'_>) -> Option<(usiz
             (after.quoted_name || literal_by_line(text, after, start, end, q, v, braces))
                 && !v.starts_with("-----BEGIN ")
         });
-    let real = if after.sep == b'=' || literal || ran_on {
+    if after.sep == b'=' || literal || ran_on {
         v.chars().count() >= 4
     } else {
         v.chars().count() >= 8
             && v.chars().any(char::is_alphabetic)
             && v.chars().any(|c| c.is_ascii_digit())
-    };
-    real.then_some(span).flatten()
+    }
 }
 
 /// Where the value that starts `after` its separator lies in `text`, as a
@@ -5643,8 +5697,46 @@ mod tests {
             assert!(scan(&mask(&text)).is_empty(), "{text}");
             assert!(refuse("the body", &text).is_err(), "{text}");
         }
-        // The first pair's value is the rest of the word, as before.
-        assert_eq!(mask("password=ab&cd#12"), format!("password={a}"));
+        // The first pair's value is the rest of the word, as before, unless
+        // that is the other fields of a form (#498).
+        for text in [
+            "password=ab&cd#12",
+            "password=ab&cd=12",
+            "password=hunter22&x&page=2",
+        ] {
+            assert_eq!(mask(text), format!("password={a}"), "{text}");
+        }
+        for (text, want) in [
+            ("password=hunter22&page=2", format!("password={a}&page=2")),
+            (
+                "password=hunter22&token=abcd1234&page=2",
+                format!("password={a}&token={a}&page=2"),
+            ),
+            // The padding of base64 is the value's (#498).
+            (
+                "https://example.com/hook?token=YWJjZDEyMw==&page=2",
+                format!("https://example.com/hook?token={a}&page=2"),
+            ),
+            (
+                "https://example.com/hook?token=YWJjZDEyMzQ=",
+                format!("https://example.com/hook?token={a}"),
+            ),
+            (
+                r#"{"password":"YWJjZDEyMw=="}"#,
+                format!(r#"{{"password":"{a}"}}"#),
+            ),
+        ] {
+            assert_eq!(mask(text), want, "{text}");
+            assert!(scan(&want).is_empty(), "{text}");
+        }
+        for text in [
+            "if token== x",
+            "token=api_key=",
+            "token=self.token=",
+            "token=$T=",
+        ] {
+            assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
+        }
         for text in [
             "https://example.com/search?q=token&page=2",
             "https://example.com/a?token_type=bearer&max_tokens=1024",

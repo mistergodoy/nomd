@@ -548,7 +548,7 @@ fn post<S: std::ops::Deref<Target = Store>>(
             // Why, masked: an error may quote what the form carried (a
             // value it could not read), and the page shows no secret (#498).
             let refused = Refused {
-                why: secrets::mask(&e.to_string()).into_owned(),
+                why: masked_why(&e.to_string(), &form),
                 form: &form,
             };
             let mut page = route_with(&store, &path, &Query::default(), Some(&refused));
@@ -2829,15 +2829,47 @@ fn held_fields(d: &ItemDetail) -> BTreeMap<&'static str, String> {
 /// What an edit form sent (`value`, of `field`), masked as the page shows
 /// what the item holds (#498), for the form to show it again after a
 /// refusal: a file with a secret typed there is not written back into the
-/// page, nor is a secret in the text the store refused for it. A file is
-/// masked line by line, as [`item_fields`] masks it.
-fn masked_typed(field: &str, value: &str) -> String {
-    if field == "files" {
-        let lines: Vec<Cow<str>> = value.lines().map(secrets::mask).collect();
-        line_set(lines.iter().map(AsRef::as_ref))
-    } else {
-        secrets::mask(value).into_owned()
+/// page, nor is a secret in the text the store refused for it. The files
+/// are given as they were typed, in their order: a secret may take many
+/// lines (a private key), so they are masked together, then line by line, as
+/// [`item_fields`] masks each. Those the form shows anyway (`shown`) stay:
+/// a key left without its end would take them with it.
+fn masked_typed(field: &str, value: &str, shown: &str) -> String {
+    if field != "files" {
+        return secrets::mask(value).into_owned();
     }
+    let known: BTreeSet<&str> = shown.lines().collect();
+    let (kept, typed): (Vec<&str>, Vec<&str>) = value
+        .lines()
+        .map(str::trim)
+        .partition(|l| known.contains(l));
+    let typed = typed.join("\n");
+    let typed = secrets::mask(&typed);
+    let lines: Vec<Cow<str>> = typed.lines().map(secrets::mask).collect();
+    line_set(kept.into_iter().chain(lines.iter().map(AsRef::as_ref)))
+}
+
+/// Why a form was refused, masked (#498): an error may quote what the form
+/// carried. What it quotes with `{:?}` has its quotes escaped, where the
+/// detector no longer reads the value whole, so each text of the form with
+/// a secret, and each line of it, is masked first as it was typed.
+fn masked_why(why: &str, form: &Query) -> String {
+    let quoted = |s: &str| {
+        let s = format!("{s:?}");
+        s[1..s.len() - 1].to_owned()
+    };
+    let mut why = why.to_owned();
+    for (_, value) in &form.0 {
+        for text in std::iter::once(value.as_str()).chain(value.lines()) {
+            let text = text.trim();
+            if let Cow::Owned(masked) = secrets::mask(text) {
+                why = why
+                    .replace(&quoted(text), &quoted(&masked))
+                    .replace(text, &masked);
+            }
+        }
+    }
+    secrets::mask(&why).into_owned()
 }
 
 /// The fields an edit form sent (#667), as [`item_fields`] makes them:
@@ -3028,7 +3060,14 @@ fn edit_form(store: &Store, d: &ItemDetail, refused: Option<&Refused>) -> Res {
         for (field, value) in sent_fields(form) {
             let was = form.get(&format!("was_{field}")).unwrap_or_default();
             if fingerprint(&value) != was_parts(was).0 {
-                shown.insert(field, masked_typed(field, &value));
+                // The files as typed: `value` has them sorted, which takes
+                // a private key apart.
+                let typed = match field {
+                    "files" => form.get(field).unwrap_or_default(),
+                    _ => &value,
+                };
+                let masked = masked_typed(field, typed, &now[field]);
+                shown.insert(field, masked);
             }
         }
     }
@@ -8424,6 +8463,35 @@ mod tests {
         );
         assert!(!leaks(&p.body), "{}", p.body);
         assert_eq!(files(&read), ["src/a.rs", "src/c.rs"]);
+        // A secret in quotes beside a mask: the reason quotes the line, with
+        // the quotes escaped, and does not show it.
+        let typed = "src/a.rs\r\nsrc/c.rs\r\n[secret: x] password=\"hunter22 horse\"";
+        let r = send(&browser_form(&p.body, "edit", 0, &[("files", typed)]));
+        assert_eq!(r.status, 400, "{}", r.body);
+        assert!(r.body.contains("is masked, and #1 has no"), "{}", r.body);
+        assert!(!leaks(&r.body) && !r.body.contains("horse"), "{}", r.body);
+        // A private key pasted there, its lines files to the form: none of
+        // them comes back, the short last one included, and the item's files
+        // stay in the form.
+        let stale = get(&read, "/item/1").body;
+        w.update_item(1, files_patch(&["src/d.rs"], &[])).unwrap();
+        let line = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC";
+        for footer in ["\r\n-----END PRIVATE KEY-----", ""] {
+            let typed = format!(
+                "src/a.rs\r\n-----BEGIN PRIVATE KEY-----\r\n{line}\r\nqL7xZw=={footer}\r\nsrc/c.rs"
+            );
+            let r = send(&browser_form(&stale, "edit", 0, &[("files", &typed)]));
+            assert_eq!(r.status, 400, "{}", r.body);
+            assert!(!r.body.contains(line), "{}", r.body);
+            assert!(!r.body.contains("qL7xZw"), "{}", r.body);
+            assert!(
+                r.body
+                    .contains("\n[secret: a private key]\nsrc/a.rs\nsrc/c.rs</textarea>"),
+                "{}",
+                r.body
+            );
+        }
+        w.update_item(1, files_patch(&[], &["src/d.rs"])).unwrap();
         // Typed again: written.
         let typed = format!("src/a.rs\r\nsrc/c.rs\r\n{TOKEN}");
         let p = send(&browser_form(&p.body, "edit", 0, &[("files", &typed)]));
