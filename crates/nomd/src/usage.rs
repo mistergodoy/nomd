@@ -519,7 +519,7 @@ pub const CLI: &[Entry] = &[
     },
     Entry {
         name: "md read",
-        pt: "Mostra a parte N de um arquivo arquivado (conta como lida)",
+        pt: "Mostra a parte N de um arquivo arquivado (conta como lida); recusada fora da ordem da conversão, com o --skim livre",
         examples: &[
             ex(
                 "nomd md read 3 --part 2",
@@ -1148,7 +1148,7 @@ pub const MCP: &[Entry] = &[
     },
     Entry {
         name: "md_read",
-        pt: "Lê os markdown que o `nomd md scan` arquivou, em partes, para convertê-los para o banco",
+        pt: "Lê os markdown que o `nomd md scan` arquivou, em partes e na ordem da conversão, que é imposta, para convertê-los para o banco",
         examples: &[
             ex(
                 "{}",

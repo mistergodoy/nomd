@@ -1545,7 +1545,7 @@ pub struct MdRead {
     /// and how to convert them.
     #[serde(default, deserialize_with = "flex::opt_id")]
     id: Option<i64>,
-    /// Which part, from 1. Default: 1.
+    /// Which part, from 1. Default: 1. Refused out of the inventory's order.
     #[serde(default)]
     part: Option<i64>,
     /// With id: only the outline of its headings and its opening, to
@@ -2370,7 +2370,7 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Read the project's markdown files that `nomd md scan` archived out of the worktree, to convert them into the database. Without id: the inventory in the order to convert, the tracked files that cite or read them, and how. With id: one part (part, from 1) of about 6 000 characters, cut between paragraphs, never inside a sentence; skim: true gives only its outline and opening, to classify it."
+        description = "Read the project's markdown files that `nomd md scan` archived out of the worktree, to convert them into the database. Without id: the inventory in the order to convert, the tracked files that cite or read them, and how. With id: one part (part, from 1) of about 6 000 characters, cut between paragraphs, never inside a sentence; refused while a file of an earlier step is open or one is not classified; skim: true, free at any step, gives only its outline and opening, to classify it."
     )]
     fn md_read(&self, Parameters(p): Parameters<MdRead>) -> ToolResult {
         let root = self.root.clone();

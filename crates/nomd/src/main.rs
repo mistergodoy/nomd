@@ -852,7 +852,9 @@ enum MdCommand {
     },
     /// The archived files: status, parts read, what each became.
     Ls,
-    /// Print part N of an archived file (it counts as read).
+    /// Print part N of an archived file (it counts as read). Refused while a
+    /// file of an earlier step of the conversion is open or one is not
+    /// classified; --skim is free at any step.
     Read {
         id: i64,
         #[arg(long, default_value_t = 1)]

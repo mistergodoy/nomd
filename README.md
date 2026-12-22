@@ -676,6 +676,11 @@ in a fixed order:
 5. those of work to do;
 6. the others.
 
+The order is enforced: a part of a file is refused while a file of an earlier
+step is still open, or while one is not classified, and the refusal names what
+is missing. Files of the same step may be read at once by several subagents,
+and a skim is free at any time.
+
 The category only orders the work: each piece still goes where it belongs.
 For each file the agent:
 

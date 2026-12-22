@@ -530,6 +530,7 @@ fn the_part_count_follows_the_split_when_a_part_is_read() {
             [f.id],
         )
         .unwrap();
+    classify_all(&mut s);
     let first = s.md_part(&archive, f.id, 1).unwrap();
     assert!(first.contains("part 1 of 1"), "{first}");
     assert!(first.contains("every part read"), "{first}");
@@ -855,6 +856,33 @@ fn inventory_archive_read_convert_and_put_back() {
         "{line}"
     );
 
+    let readme = rows.iter().find(|r| r.path == "README.md").unwrap();
+    s.md_classify(copy.id, "decisions", "the notes").unwrap();
+    s.md_classify(readme.id, "other", "for people").unwrap();
+
+    // A changed copy is refused.
+    std::fs::write(archive.join(&claude.archive_path), "changed").unwrap();
+    assert!(
+        s.md_part(&archive, claude.id, 1)
+            .unwrap_err()
+            .to_string()
+            .contains("checksum")
+    );
+    std::fs::write(
+        archive.join(&claude.archive_path),
+        "# Rules\n\n- Run the tests before a commit.\n",
+    )
+    .unwrap();
+
+    // Put back: a later scan keeps it, and its step, the first, no longer
+    // holds the others (#705).
+    assert_eq!(
+        s.md_restore(root, &archive, claude.id, Some("kept"))
+            .unwrap(),
+        "CLAUDE.md"
+    );
+    assert!(root.join("CLAUDE.md").is_file());
+
     // Read in parts; done refuses while a part is unread.
     let first = s.md_part(&archive, copy.id, 1).unwrap();
     assert!(
@@ -876,28 +904,6 @@ fn inventory_archive_read_convert_and_put_back() {
     s.md_done(copy.id, "notes into items", false).unwrap();
     assert!(s.md_part(&archive, copy.id, copy.parts + 1).is_err());
 
-    // A changed copy is refused.
-    std::fs::write(archive.join(&claude.archive_path), "changed").unwrap();
-    assert!(
-        s.md_part(&archive, claude.id, 1)
-            .unwrap_err()
-            .to_string()
-            .contains("checksum")
-    );
-    std::fs::write(
-        archive.join(&claude.archive_path),
-        "# Rules\n\n- Run the tests before a commit.\n",
-    )
-    .unwrap();
-
-    // Put back: documentation for people. A later scan keeps it.
-    assert_eq!(
-        s.md_restore(root, &archive, claude.id, Some("kept"))
-            .unwrap(),
-        "CLAUDE.md"
-    );
-    assert!(root.join("CLAUDE.md").is_file());
-    let readme = rows.iter().find(|r| r.path == "README.md").unwrap();
     s.md_part(&archive, readme.id, 1).unwrap();
     s.md_restore(root, &archive, readme.id, Some("for people"))
         .unwrap();
@@ -968,6 +974,14 @@ fn a_duplicate_put_back_stays_and_a_new_copy_elsewhere_does_not() {
             .all(|f| matches!(&f.action, Action::Keep(why) if why.contains("put back"))),
         "{last:?}"
     );
+}
+
+/// Classifies every pending file as `other`, so that their parts can be
+/// read (#705).
+fn classify_all(s: &mut Store) {
+    for f in s.md_files(Some("pending")).unwrap() {
+        s.md_classify(f.id, "other", "a file").unwrap();
+    }
 }
 
 /// Files of one content archived from `root`, in the order given, by one
@@ -1224,6 +1238,7 @@ fn a_copy_of_a_content_put_back_is_archived_to_convert() {
     assert_eq!(state(&s, gemini.id), ("pending".into(), None, None));
 
     // Converted and still archived: a copy is its duplicate.
+    classify_all(&mut s);
     s.md_part(&archive, gemini.id, 1).unwrap();
     s.md_done(gemini.id, "rule R1", false).unwrap();
     write(root, "docs/AGENTS.md", text);
@@ -1543,6 +1558,112 @@ fn the_conversion_goes_agent_files_first_then_by_category() {
     assert!(inv.contains("done:\n") && inv.contains("rule R1"), "{inv}");
 }
 
+/// #705: the order is enforced. A part is refused while a file of an
+/// earlier step is open or one is not classified; a skim never is, nor a
+/// file of the same step, one already converted, or by what an empty file
+/// or a duplicate would hold. A file put back frees its step.
+#[test]
+fn a_part_is_refused_out_of_the_order_of_the_conversion() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    write(root, "AGENTS.md", "# Agents\n\nUse the CLI.\n");
+    write(root, "app/CLAUDE.md", "# App\n\n- Keep it small.\n");
+    write(root, "why.md", "# Why\n\nOne file.\n");
+    write(root, "how.md", "# How\n\nIn parts.\n");
+    write(root, "how-copy.md", "# How\n\nIn parts.\n");
+    write(root, "TODO.md", "# Backlog\n\n- [ ] Ship it.\n");
+    write(root, "README.md", "# App\n\nFor people.\n");
+    write(root, "blank.md", "");
+
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let archive = root.join(".git").join("nomd").join("archive");
+    let found = mdarchive::scan(&s, root, &[]).unwrap();
+    let rows = mdarchive::archive(&mut s, root, &archive, &found).unwrap();
+    let id = |p: &str| rows.iter().find(|r| r.path == p).unwrap().id;
+    // The first copy of the two; the other is its duplicate.
+    let how = id("how-copy.md");
+    // An empty file left to convert by an older version holds no step.
+    s.connection()
+        .execute(
+            "UPDATE md_files SET status = 'pending', note = NULL, done_at = NULL WHERE id = ?1",
+            [id("blank.md")],
+        )
+        .unwrap();
+    let refused = |s: &mut Store, id: i64| {
+        let err = s.md_part(&archive, id, 1).unwrap_err().to_string();
+        assert!(s.md_file(id).unwrap().parts_read.is_empty(), "{err}");
+        err
+    };
+    let says = |s: &Store, step: &str| {
+        let line = s.md_pending_line().unwrap().unwrap();
+        let inv = mdarchive::inventory_text(&s.md_files(None).unwrap());
+        for text in [line, inv] {
+            assert!(text.contains(&format!("Step now: {step}")), "{text}");
+            assert!(text.contains("the order is enforced"), "{text}");
+        }
+    };
+
+    // The agent files first, both at once.
+    says(&s, "AGENTS.md and CLAUDE.md, 2 file(s)");
+    let err = refused(&mut s, id("why.md"));
+    assert!(
+        err.contains(&format!("md #{} AGENTS.md", id("AGENTS.md")))
+            && err.contains(&format!("md #{} app/CLAUDE.md", id("app/CLAUDE.md")))
+            && err.contains(&format!("Read md #{} next", id("AGENTS.md"))),
+        "{err}"
+    );
+    s.md_part(&archive, id("app/CLAUDE.md"), 1).unwrap();
+    s.md_part(&archive, id("AGENTS.md"), 1).unwrap();
+    s.md_done(id("app/CLAUDE.md"), "rule R1", false).unwrap();
+    let end = s.md_part(&archive, id("AGENTS.md"), 1).unwrap();
+    assert!(end.contains("Next in the order: classify"), "{end}");
+    s.md_done(id("AGENTS.md"), "rule R2", false).unwrap();
+
+    // Then nothing until all are classified, but the skim, and what is
+    // converted already.
+    s.md_classify(id("why.md"), "decisions", "why").unwrap();
+    s.md_classify(how, "decisions", "how").unwrap();
+    s.md_classify(id("TODO.md"), "todo", "the backlog").unwrap();
+    says(&s, "classification, 1 file(s)");
+    for p in ["why.md", "README.md"] {
+        let err = refused(&mut s, id(p));
+        assert!(
+            err.contains(&format!("md #{} README.md", id("README.md")))
+                && err.contains("md_classify")
+                && !err.contains("blank.md"),
+            "{err}"
+        );
+    }
+    s.md_skim(&archive, id("README.md")).unwrap();
+    s.md_part(&archive, id("AGENTS.md"), 1).unwrap();
+    s.md_classify(id("README.md"), "other", "for people")
+        .unwrap();
+
+    // The files of a step at once, a later step's not before.
+    says(&s, "decisions, 2 file(s)");
+    let end = s.md_part(&archive, id("why.md"), 1).unwrap();
+    assert!(end.contains("Step now: decisions, 2 file(s)"), "{end}");
+    s.md_part(&archive, how, 1).unwrap();
+    s.md_done(how, "a note", false).unwrap();
+    for p in ["TODO.md", "README.md"] {
+        let err = refused(&mut s, id(p));
+        assert!(
+            err.contains(&format!("still has open: md #{} why.md.", id("why.md"))),
+            "{err}"
+        );
+        s.md_skim(&archive, id(p)).unwrap();
+    }
+
+    // Put back, a file frees its step.
+    s.md_restore(root, &archive, id("why.md"), None).unwrap();
+    says(&s, "todo, 1 file(s)");
+    refused(&mut s, id("README.md"));
+    s.md_part(&archive, id("TODO.md"), 1).unwrap();
+    s.md_done(id("TODO.md"), "a task", false).unwrap();
+    s.md_part(&archive, id("README.md"), 1).unwrap();
+}
+
 /// #275: a byte order mark at the start of a file hides its first heading
 /// neither from the skim nor from what the parts fall under; the archived
 /// copy keeps it, and so does the file put back.
@@ -1564,6 +1685,7 @@ fn a_byte_order_mark_hides_no_heading_and_the_archive_keeps_it() {
 
     let skim = s.md_skim(&archive, f.id).unwrap();
     assert!(skim.contains("    1  # Project notes"), "{skim}");
+    classify_all(&mut s);
     let first = s.md_part(&archive, f.id, 1).unwrap();
     assert!(!first.contains('\u{feff}'), "{first}");
     let second = s.md_part(&archive, f.id, 2).unwrap();
@@ -1682,6 +1804,7 @@ fn a_utf16_file_reads_as_text_and_one_not_utf8_stays_with_the_reason() {
     assert!(root.join("cp.md").is_file(), "kept where it is");
     let f = &rows[0];
     assert!(f.parts > 1, "{}", f.parts);
+    classify_all(&mut s);
     let first = s.md_part(&archive, f.id, 1).unwrap();
     assert!(
         first.contains("lines 1-") && first.contains("\n\n# Decisões\r\n"),
@@ -1738,6 +1861,7 @@ fn a_file_archived_before_that_is_not_utf8_reads_with_a_warning() {
          keeps the bytes. Before converting it, tell the user: put back (`nomd md restore \
          {id}`), saved as UTF-8 and scanned again, it reads whole.)"
     );
+    classify_all(&mut s);
     let part = s.md_part(&archive, id, 1).unwrap();
     assert!(
         part.contains(&format!("{warning}\n\n# Notes\n\n- a\u{fffd}\u{fffd}o\n")),
@@ -2268,6 +2392,7 @@ fn a_converted_file_put_back_keeps_what_it_became() {
     // One of the two TODO.md is the other's duplicate.
     let copy = rows.iter().find(|r| r.duplicate_of.is_some()).unwrap();
     let (copy, todo) = (copy.id, copy.duplicate_of.unwrap());
+    classify_all(&mut s);
     s.md_part(&archive, readme, 1).unwrap();
     s.md_done(readme, "brief and notes #40-#42", false).unwrap();
     s.md_part(&archive, todo, 1).unwrap();

@@ -72,7 +72,12 @@
 //!    in parts ([`Store::md_part`]), turned into rules, items, the brief or
 //!    handoffs with the usual tools, and closed with [`Store::md_done`].
 //!    What each piece becomes is decided by what it says
-//!    ([`CONVERT_GUIDE`]): the category only orders the work. `md_done`
+//!    ([`CONVERT_GUIDE`]): the category only orders the work. The order is
+//!    enforced (decision of the owner, 21/12/2026, #136, #705): a part of a
+//!    file is refused while a file of an earlier step is open, or, but for
+//!    the agent files, one is not classified. The skim is free at any step,
+//!    the files of one step may be read at once, and an empty file or a
+//!    duplicate holds nothing. `md_done`
 //!    refuses a file with parts not read, unless forced. Files stay
 //!    archived: one goes back
 //!    ([`Store::md_restore`]) only when the user asks (decision of the
@@ -366,6 +371,98 @@ fn queue(files: &[MdFile]) -> Vec<&MdFile> {
     let mut q: Vec<&MdFile> = files.iter().filter(|f| f.status == "pending").collect();
     q.sort_by_key(|f| conversion_rank(f));
     q
+}
+
+/// The step the conversion is at (#705): the first with a file open.
+struct Stage<'a> {
+    /// Its name, as said to the agent.
+    name: &'static str,
+    /// Its files still open, in the order they are converted.
+    open: Vec<&'a MdFile>,
+}
+
+/// The name of the step that classifies, where no part is read.
+const CLASSIFY: &str = "classification";
+
+/// How many files a step or a refusal names.
+const STEP_LISTED: usize = 6;
+
+impl<'a> Stage<'a> {
+    /// The step `files` are at, or `None` with nothing left to read. A
+    /// pending file with no part (empty, left by an older version, #354)
+    /// holds no step.
+    fn now(files: &'a [MdFile]) -> Option<Stage<'a>> {
+        let mut open = queue(files);
+        open.retain(|f| f.parts > 0);
+        let of = |name, keep: &dyn Fn(&MdFile) -> bool| {
+            let open: Vec<&MdFile> = open.iter().copied().filter(|f| keep(f)).collect();
+            (!open.is_empty()).then_some(Stage { name, open })
+        };
+        of("AGENTS.md and CLAUDE.md", &|f| is_agent_file(&f.path))
+            .or_else(|| of(CLASSIFY, &|f| f.category.is_none()))
+            .or_else(|| {
+                CATEGORIES
+                    .into_iter()
+                    .find_map(|c| of(c, &|f| f.category.as_deref() == Some(c)))
+            })
+    }
+
+    /// Its open files, the first [`STEP_LISTED`] by name.
+    fn names(&self) -> String {
+        let mut names: Vec<String> = self
+            .open
+            .iter()
+            .take(STEP_LISTED)
+            .map(|f| format!("md #{} {}", f.id, f.path))
+            .collect();
+        if self.open.len() > STEP_LISTED {
+            names.push(format!("{} more", self.open.len() - STEP_LISTED));
+        }
+        names.join(", ")
+    }
+
+    /// The step, and that the order is enforced, in one sentence.
+    fn line(&self) -> String {
+        let n = self.open.len();
+        if self.name == CLASSIFY {
+            format!(
+                "Step now: {CLASSIFY}, {n} file(s) left (`md_read` with `skim: true`, then \
+                 `md_classify`); the order is enforced: no part is read until all are classified."
+            )
+        } else {
+            format!(
+                "Step now: {}, {n} file(s) open; the order is enforced: the parts of a later \
+                 step's files are refused until these are closed.",
+                self.name
+            )
+        }
+    }
+
+    /// Refuses a part of pending file `f` out of its step.
+    fn admit(&self, f: &MdFile) -> Result<()> {
+        if self.name == CLASSIFY {
+            return Err(Error::invalid(format!(
+                "md #{}: no part is read until every file is classified (the order of the \
+                 conversion is enforced). Not classified yet: {}. Skim each (`md_read` with \
+                 `skim: true`) and record it with `md_classify`",
+                f.id,
+                self.names()
+            )));
+        }
+        if self.open.iter().any(|o| o.id == f.id) {
+            return Ok(());
+        }
+        Err(Error::invalid(format!(
+            "md #{} {} comes in a later step: the order of the conversion is enforced, and the \
+             step of {} still has open: {}. Read md #{} next, and close each with `md_done`; \
+             only a skim (`skim: true`) is free meanwhile",
+            f.id,
+            f.path,
+            self.name,
+            self.names(),
+            self.open[0].id
+        )))
+    }
 }
 
 pub(crate) fn is_markdown(path: &str) -> bool {
@@ -2598,9 +2695,15 @@ the Agent tool) that, for every pending file marked \"not skimmed\", calls `md_r
 `skim: true` (its outline and opening, not counted as read) and records with `md_classify` a \
 one-line summary of what the file does and its main subject: `rules` (standing instructions \
 for the agent), `decisions` (choices with their reasons, findings, notes), `todo` (tasks, \
-bugs, debts, next steps) or `other`. Without subagents, skim them yourself.
+bugs, debts, next steps) or `other`. A file that also holds standing instructions says so in \
+its summary; one that is mostly that is `rules`. Without subagents, skim them yourself.
 3. Convert the files of `rules`, then `decisions`, then `todo`, then `other`, in the \
 inventory's order.
+The order is enforced: a part of a file is refused while a file of an earlier step is open \
+(not closed nor put back) or one is not classified. Files of the same step may be read at \
+once, by subagents, and a skim is free at any time. So with no brief yet, write a first one \
+from the skim of the file that presents the project (a README), and complete it when that \
+file's step comes.
 Each file: read every part (`md_read` with id and part), judge it by what it says, not by \
 its name or category, and put each piece where it belongs, `search` first so nothing is \
 duplicated: a standing instruction, a rule (`create_rule`; `always` only for what every \
@@ -2664,7 +2767,9 @@ impl Store {
     /// where it is and what comes next, and a warning when its text is not
     /// the file whole ([`decode`]); the part counts as read. The copy must
     /// still match its checksum. An empty file, which has no part, says so
-    /// whatever part is asked for (#354).
+    /// whatever part is asked for (#354). A pending file is refused out of
+    /// the order of the conversion (#705): while one of an earlier step is
+    /// open, or one is not classified.
     ///
     /// The parts it counts go around the Store's writes: it asks
     /// `Store::check_atomic` before it reads the row (review of 55f359a).
@@ -2687,6 +2792,11 @@ impl Store {
                 )?;
             }
             return self.md_empty(&f);
+        }
+        if f.status == "pending"
+            && let Some(step) = Stage::now(&self.md_files(Some("pending"))?)
+        {
+            step.admit(&f)?;
         }
         let Some(p) = usize::try_from(part - 1).ok().and_then(|k| parts.get(k)) else {
             return Err(Error::invalid(format!(
@@ -2752,16 +2862,23 @@ impl Store {
     }
 
     /// What follows file `id` in the order of the conversion, for the
-    /// end of a file: the next pending file, or that none is left.
+    /// end of a file: the next pending file, or that none is left, and the
+    /// step the conversion is at (#705).
     fn md_next(&self, id: i64) -> Result<String> {
         let pending = self.md_files(Some("pending"))?;
-        Ok(queue(&pending)
-            .into_iter()
-            .find(|n| n.id != id)
-            .map_or_else(
-                || " It is the last file to convert.".to_owned(),
-                |n| format!(" Next in the order: md #{} {}.", n.id, n.path),
-            ))
+        let Some(next) = queue(&pending).into_iter().find(|n| n.id != id) else {
+            return Ok(" It is the last file to convert.".to_owned());
+        };
+        let next = if !is_agent_file(&next.path)
+            && pending.iter().any(|f| {
+                f.id != id && f.parts > 0 && !is_agent_file(&f.path) && f.category.is_none()
+            }) {
+            " Next in the order: classify the files not classified yet.".to_owned()
+        } else {
+            format!(" Next in the order: md #{} {}.", next.id, next.path)
+        };
+        let step = Stage::now(&pending).map_or_else(String::new, |s| format!(" {}", s.line()));
+        Ok(next + &step)
     }
 
     /// What reading or skimming empty file `f` says (#354): nothing to
@@ -3073,13 +3190,14 @@ impl Store {
         } else {
             format!(" {unskimmed} not classified yet.")
         };
+        let step = Stage::now(&pending).map_or_else(String::new, |s| format!(" {}", s.line()));
         let memory = match q.iter().filter(|f| f.is_memory()).count() {
             0 => String::new(),
             n => format!(" ({n} copied from Claude Code's auto memory)"),
         };
         Ok(Some(format!(
             "{} markdown file(s) archived from the worktree{memory} wait to be converted into the \
-             database: {}.{unskimmed} Start with `md_read` without an id: the inventory and \
+             database: {}.{unskimmed}{step} Start with `md_read` without an id: the inventory and \
              the order (AGENTS.md and CLAUDE.md first, then a subagent classifies the rest); \
              then read each file with `md_read` (id and part) and close it with `md_done`. \
              The inventory also lists the tracked files that cite or read them: fix those \
@@ -3165,7 +3283,7 @@ impl Store {
 }
 
 /// Where a pending file stands in the order, for the inventory.
-fn step(f: &MdFile) -> &str {
+fn step_label(f: &MdFile) -> &str {
     if is_agent_file(&f.path) {
         "first"
     } else {
@@ -3174,8 +3292,8 @@ fn step(f: &MdFile) -> &str {
 }
 
 /// The inventory as text, for `md_read` without an id and `nomd md ls`:
-/// the pending files in the order they are converted (#136), then the
-/// others.
+/// the pending files in the order they are converted (#136), after the step
+/// the conversion is at (#705), then the others.
 pub fn inventory_text(files: &[MdFile]) -> String {
     if files.is_empty() {
         return "(no markdown file archived: `nomd md scan` makes the inventory)\n".to_owned();
@@ -3185,12 +3303,15 @@ pub fn inventory_text(files: &[MdFile]) -> String {
     if !pending.is_empty() {
         out.push_str("to convert, in this order:\n");
     }
+    if let Some(step) = Stage::now(files) {
+        out.push_str(&format!("{}\n", step.line()));
+    }
     for (n, f) in pending.iter().enumerate() {
         out.push_str(&format!(
             "{:>3}. md #{:<3} {:<11} {}  ({} lines, {} part(s), read {}/{}, sha256 {})\n",
             n + 1,
             f.id,
-            step(f),
+            step_label(f),
             f.path,
             f.lines,
             f.parts,
@@ -4419,6 +4540,7 @@ mod tests {
                 assert_eq!(row.status, status, "md #{id}");
                 assert_eq!(s.md_file(id).unwrap().status, status, "md #{id}");
             }
+            s.md_classify(kept, "other", "notes").unwrap();
             assert!(
                 s.md_part(&archive_dir, kept, 1)
                     .unwrap()
@@ -4482,6 +4604,7 @@ mod tests {
         assert_eq!(rows.len(), 1);
         let row = &rows[0];
         assert_eq!(row.worktree.as_deref(), Some(&*two.to_string_lossy()));
+        s.md_classify(row.id, "other", "notes").unwrap();
         assert!(
             s.md_part(&archive_dir, row.id, 1)
                 .unwrap()

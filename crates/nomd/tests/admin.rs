@@ -620,6 +620,15 @@ fn the_auto_memory_of_the_project_is_copied_into_the_archive() {
     assert!(memory.join("MEMORY.md").is_file() && memory.join("same.md").is_file());
 
     // md #1 is notes.md, #2 MEMORY.md, #3 same.md, its duplicate.
+    // Refused until both are classified (#705), but for the skim.
+    let (done, out) = nomd(d, &["md", "read", "2"]);
+    assert!(!done && out.contains("md #1 notes.md"), "{out}");
+    let (done, out) = nomd(d, &["md", "read", "2", "--skim"]);
+    assert!(done && out.contains("- one build"), "{out}");
+    for id in ["1", "2"] {
+        let (done, out) = nomd(d, &["md", "classify", id, "rules", "--summary", "x"]);
+        assert!(done, "{out}");
+    }
     let (_, out) = nomd(d, &["md", "read", "2"]);
     assert!(out.contains("- one build"), "{out}");
     let (_, out) = nomd(d, &["md", "ls"]);

@@ -7152,6 +7152,7 @@ mod tests {
         let archive_dir = root.join(".git").join("nomd").join("archive");
         let found = crate::mdarchive::scan(&s, &root, &[]).unwrap();
         let md = crate::mdarchive::archive(&mut s, &root, &archive_dir, &found).unwrap()[0].id;
+        s.md_classify(md, "decisions", "the notes").unwrap();
         let last = s.md_file(md).unwrap().parts;
         assert!(last >= 2, "{last} part(s)");
         let refusals = Arc::new(AtomicUsize::new(0));
