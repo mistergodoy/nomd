@@ -36,7 +36,9 @@
 //! (`## Context` in each ADR) is titled with the level-1 heading it falls
 //! under (`ADR-002: Use FTS5 > Context`), and so is every section under
 //! the level-1 heading of a file that has only one (an ADR in a file of
-//! its own, as adr-tools writes them: `1. Use SQLite > Status`).
+//! its own, as adr-tools writes them: `1. Use SQLite > Status`). Where
+//! the two are too long for a title, the heading above is cut first, and
+//! the body opens with the whole title (#613).
 //!
 //! Importing twice adds nothing new: an item of the same kind and title
 //! that an import of the same file wrote (one with the file as a
@@ -208,6 +210,8 @@ impl Entry {
 }
 
 const TITLE_MAX: usize = 120;
+/// What a long section name leaves, in a title, to the heading above it.
+const UNDER_MIN: usize = 40;
 
 /// `text` without the byte order mark an editor may put at its start
 /// (U+FEFF: the Notepad of older Windows, `Out-File -Encoding utf8` in
@@ -412,12 +416,37 @@ fn title_and_body(text: &str) -> (String, Option<String>) {
     if text.chars().count() <= TITLE_MAX {
         return (text.to_owned(), None);
     }
-    let cut: String = text.chars().take(TITLE_MAX - 1).collect();
+    (cut_at_word(text, TITLE_MAX), Some(text.to_owned()))
+}
+
+/// `text` in at most `max` characters, `…` included when it is cut: at
+/// the last space, if one is past the middle.
+fn cut_at_word(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let cut: String = text.chars().take(max - 1).collect();
     let cut = match cut.rfind(' ') {
-        Some(i) if i > TITLE_MAX / 2 => cut[..i].to_owned(),
-        _ => cut,
+        Some(i) if i > max / 2 => &cut[..i],
+        _ => &cut,
     };
-    (format!("{cut}…"), Some(text.to_owned()))
+    format!("{cut}…")
+}
+
+/// The title of a section named with the heading it falls under
+/// (`Use SQLite > Status`), and the whole of it when it had to be cut.
+/// The heading above gives way first, down to [`UNDER_MIN`]: the name of
+/// the section is what tells it from its siblings (#613).
+fn section_title(under: &str, section: &str) -> (String, Option<String>) {
+    const SEP: &str = " > ";
+    let (whole, full) = title_and_body(&format!("{under}{SEP}{section}"));
+    if full.is_none() {
+        return (whole, None);
+    }
+    let room = TITLE_MAX - SEP.len();
+    let section = cut_at_word(section, room - under.chars().count().min(UNDER_MIN));
+    let under = cut_at_word(under, room - section.chars().count());
+    (format!("{under}{SEP}{section}"), full)
 }
 
 fn clean_body(lines: &[&str]) -> Option<String> {
@@ -719,15 +748,21 @@ pub fn parse(class: FileClass, stem: &str, text: &str) -> Vec<Entry> {
                 *count.entry(title.to_lowercase()).or_default() += 1;
             }
             for (under, title, body) in sections {
-                let title = match under {
+                let (title, full) = match under {
                     Some(u) if one_title || count[&title.to_lowercase()] > 1 => {
-                        format!("{u} > {title}")
+                        section_title(u, title)
                     }
-                    _ => title.to_owned(),
+                    _ => title_and_body(title),
+                };
+                // A title that was cut is whole in the body, as that of a
+                // long bullet is.
+                let body = match full {
+                    Some(full) => format!("{full}\n\n{body}"),
+                    None => body,
                 };
                 out.push(Entry::Item {
                     kind,
-                    title: title_and_body(&title).0,
+                    title,
                     body: Some(body),
                     done: false,
                     parent: None,
@@ -1832,6 +1867,52 @@ mod tests {
         assert_eq!(item(&e[6]).0, "Alternatives");
         // One heading, of level 1 only: it is the section.
         assert_eq!(titles("MEMORY", "# Banco\n\nUsa WAL.\n"), ["Banco"]);
+    }
+
+    /// #613: under a long level-1 heading, the cut takes from it, not from
+    /// the name of the section, and the body has the whole title.
+    #[test]
+    fn a_long_title_above_leaves_the_name_of_the_section() {
+        let h1 = "ação ".repeat(30).trim().to_owned();
+        let md = format!("# {h1}\n\n## Status\n\nAccepted.\n\n## Context\n\nOffline.\n");
+        let e = parse(FileClass::Sections(Kind::Decision), "0001", &md);
+        assert_eq!(e.len(), 2);
+        for (e, name, text) in [
+            (&e[0], "Status", "Accepted."),
+            (&e[1], "Context", "Offline."),
+        ] {
+            let (title, body, ..) = item(e);
+            assert!(title.chars().count() <= TITLE_MAX, "{title}");
+            assert!(title.starts_with("ação ação"), "{title}");
+            assert!(title.ends_with(&format!("ação… > {name}")), "{title}");
+            assert_eq!(body, Some(format!("{h1} > {name}\n\n{text}").as_str()));
+        }
+        let mut s = Store::open_in_memory(crate::Actor::default()).unwrap();
+        for want in [(2, 0), (0, 2)] {
+            let r = s.import_entries("doc/adr/0001.md", &e).unwrap();
+            assert_eq!((r.items, r.skipped), want);
+        }
+
+        // Both long: each keeps its start. A short one above stays whole.
+        let long = "word ".repeat(40);
+        let (t, full) = section_title(&h1, long.trim());
+        assert!(t.chars().count() <= TITLE_MAX, "{t}");
+        assert!(
+            t.starts_with("ação ação") && t.contains("… > word word"),
+            "{t}"
+        );
+        assert_eq!(full, Some(format!("{h1} > {}", long.trim())));
+        let (t, _) = section_title("Use SQLite", long.trim());
+        assert!(t.chars().count() <= TITLE_MAX, "{t}");
+        assert!(
+            t.starts_with("Use SQLite > word") && t.ends_with("word…"),
+            "{t}"
+        );
+        // No space to cut at, and a title that just fits.
+        let (t, _) = section_title(&"x".repeat(200), &"y".repeat(200));
+        assert_eq!(t.chars().count(), TITLE_MAX);
+        let (t, full) = section_title(&"x".repeat(TITLE_MAX - 9), "Status");
+        assert_eq!((t.chars().count(), full), (TITLE_MAX, None));
     }
 
     /// #478: a section is already there only when an import of the same
