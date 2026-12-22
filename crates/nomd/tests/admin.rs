@@ -307,6 +307,32 @@ fn import_markdown_files() {
     assert!(docs.join("TODO.md").is_file(), "files are kept");
 }
 
+/// #597: the ADRs adr-tools writes (`doc/adr/0001-use-sqlite.md`) come in
+/// as decisions, by their folder, from the root or from inside it.
+#[test]
+fn import_md_reads_the_files_of_an_adr_folder_as_decisions() {
+    let tmp = repo();
+    let d = tmp.path();
+    let adr = d.join("doc").join("adr");
+    std::fs::create_dir_all(&adr).unwrap();
+    std::fs::write(
+        adr.join("0001-use-sqlite.md"),
+        "# 1. Use SQLite\n\nDate: 2026-12-01\n\n## Status\n\nAccepted\n\n## Decision\n\nOne file.\n",
+    )
+    .unwrap();
+    for out in [
+        ok(d, &["import-md", "doc/adr"]),
+        ok(&adr, &["import-md", "0001-use-sqlite.md", "--apply"]),
+    ] {
+        assert!(
+            out.contains("doc/adr/0001-use-sqlite.md (Sections(Decision))"),
+            "{out}"
+        );
+    }
+    let all = ok(d, &["ls", "--all", "-k", "decision"]);
+    assert!(all.contains("1. Use SQLite > Decision"), "{all}");
+}
+
 /// #352: a file is recorded by its path from the root of the repository,
 /// however the command names it and from wherever it runs. Imported again
 /// from inside its folder, by `.` or by its absolute path, its handoff

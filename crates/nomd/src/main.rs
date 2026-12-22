@@ -655,7 +655,8 @@ enum Command {
     /// TODO/backlog/roadmap, debt, bug → one item per list line (`[x]` or a
     /// "done" section closes it, unless it has open work under it; nesting
     /// makes subtasks);
-    /// decision/adr → one decision per section;
+    /// decision/adr → one decision per section (a file in an `adr` or
+    /// `decisions` folder too, when it is numbered or its name says nothing);
     /// HANDOFF/progress/status → a past session's handoff (a "next step"
     /// section becomes its next step);
     /// brief/overview → the project brief, if there is none yet and it fits,

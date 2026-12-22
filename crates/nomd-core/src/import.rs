@@ -11,6 +11,13 @@
 //! | `handoff`, `progress`, `session`, `status` | a past session's handoff (shown by `todo` and at session start) |
 //! | anything else (memory, notes, context…) | notes: one per section |
 //!
+//! A folder of decision records (`adr`, `decisions`, `decisoes`…) speaks
+//! where the name does not (#597): a file in it whose name says nothing is
+//! decisions, and so is a numbered one (`0004-session-tokens.md`, as
+//! adr-tools names them) whatever words follow the number, which are the
+//! title of the decision. Its `README.md`, `index.md` and `template.md`
+//! are none.
+//!
 //! Checkboxes (`- [ ]`, `- [x]`) become tasks in any file, nested ones as
 //! subtasks; the box alone says whether one is done, whatever the heading
 //! above it says. A "done" heading closes the plain bullets of a list file
@@ -91,9 +98,45 @@ pub enum FileClass {
     Brief,
 }
 
-/// What a markdown file is, from its name.
-pub fn classify(file_name: &str) -> FileClass {
-    let n = file_name.to_lowercase();
+/// Whether `source` is in a folder of decision records: one with a word
+/// for them in its name (`adr`, `architecture-decisions`), the whole word,
+/// so `adriano` is none. Any folder from the root of the project counts;
+/// of an absolute path (a file outside it) only the one the file is in,
+/// since those above say nothing of the file.
+fn in_decision_folder(source: &str) -> bool {
+    const WORDS: [&str; 6] = [
+        "adr",
+        "adrs",
+        "decision",
+        "decisions",
+        "decisoes",
+        "decisões",
+    ];
+    let path = Path::new(source);
+    let depth = if path.is_absolute() { 1 } else { usize::MAX };
+    path.ancestors()
+        .skip(1)
+        .take(depth)
+        .filter_map(|dir| dir.file_name()?.to_str())
+        .any(|dir| {
+            dir.to_lowercase()
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|word| WORDS.contains(&word))
+        })
+}
+
+/// What a markdown file is, from its name and, where the name does not
+/// say, the folders it is in. `source` is its path as [`source_path`]
+/// gives it.
+pub fn classify(source: &str) -> FileClass {
+    let n = name(source).to_lowercase();
+    let decisions = in_decision_folder(source);
+    if decisions && n.starts_with(|c: char| c.is_ascii_digit()) {
+        return FileClass::Sections(Kind::Decision);
+    }
+    let about_folder = ["readme.", "index.", "template."]
+        .iter()
+        .any(|w| n.starts_with(w));
     let has = |words: &[&str]| words.iter().any(|w| n.contains(w));
     if has(&["brief", "overview"]) {
         FileClass::Brief
@@ -107,7 +150,7 @@ pub fn classify(file_name: &str) -> FileClass {
         FileClass::List(Kind::Bug)
     } else if has(&["todo", "task", "tarefa", "backlog", "roadmap"]) {
         FileClass::List(Kind::Task)
-    } else if has(&["decision", "decis", "adr"]) {
+    } else if has(&["decision", "decis", "adr"]) || (decisions && !about_folder) {
         FileClass::Sections(Kind::Decision)
     } else {
         FileClass::Sections(Kind::Note)
@@ -1235,6 +1278,38 @@ mod tests {
         );
         assert_eq!(classify("MEMORY.md"), FileClass::Sections(Kind::Note));
         assert_eq!(classify("projectbrief.md"), FileClass::Brief);
+    }
+
+    /// #597: the ADRs of adr-tools have no word for a decision in their
+    /// names, only in their folder's.
+    #[test]
+    fn classify_by_folder_where_the_name_does_not_say() {
+        let decision = FileClass::Sections(Kind::Decision);
+        let note = FileClass::Sections(Kind::Note);
+        for source in [
+            "adr/0001-use-sqlite.md",
+            "doc/adr/0004-session-tokens.md",
+            "docs/Architecture-Decisions/backend/0002-task-queue.md",
+            "docs/decisões/usar-sqlite.md",
+        ] {
+            assert_eq!(classify(source), decision, "{source}");
+        }
+        // The name, where it says something.
+        assert_eq!(classify("adr/TODO.md"), FileClass::List(Kind::Task));
+        for source in [
+            "adr/README.md",
+            "adr/index.md",
+            "adr/template.md",
+            "adriano/0001-use-sqlite.md",
+            "docs/0001-use-sqlite.md",
+            "0001-use-sqlite.md",
+        ] {
+            assert_eq!(classify(source), note, "{source}");
+        }
+        // Outside the project: only the folder the file is in.
+        let root = if cfg!(windows) { "C:/" } else { "/" };
+        assert_eq!(classify(&format!("{root}x/adr/0001-a.md")), decision);
+        assert_eq!(classify(&format!("{root}decisions/x/0001-a.md")), note);
     }
 
     #[test]

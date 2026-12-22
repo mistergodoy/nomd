@@ -521,7 +521,7 @@ pub fn import_md(
         let path = Path::new(&source);
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         let stem = path.file_stem().and_then(|n| n.to_str()).unwrap_or(name);
-        let class = classify(name);
+        let class = classify(&source);
         let entries = parse(class, stem, &text);
         outln!("{source} ({class:?}): {} entr(ies)", entries.len());
         out!("{}", describe(&entries));

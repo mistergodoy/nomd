@@ -726,8 +726,8 @@ answer says which.
 
 **7. Commit** the removal of the markdown files (and whatever you put back).
 
-`nomd import-md` is still there for a mechanical import by file name, without
-moving anything.
+`nomd import-md` is still there for a mechanical import by file name (and, for
+decision records, by folder: `adr/`, `decisions/`), without moving anything.
 
 ## Working with nomd
 
