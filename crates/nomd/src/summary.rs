@@ -56,7 +56,7 @@ pub fn spawn(db: &Path, sessions: &[i64]) {
         return;
     };
     for &id in sessions {
-        detach(&mut summary_command(&exe, db, id));
+        let _ = detach(&mut summary_command(&exe, db, id));
     }
 }
 
@@ -81,7 +81,7 @@ fn summary_command(exe: &Path, db: &Path, id: i64) -> Command {
 /// Starts `cmd` so that it outlives the hook (and Claude Code, if it is
 /// exiting).
 #[cfg(windows)]
-fn detach(cmd: &mut Command) {
+pub(crate) fn detach(cmd: &mut Command) -> std::io::Result<()> {
     use std::os::windows::process::CommandExt;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
@@ -94,13 +94,14 @@ fn detach(cmd: &mut Command) {
     cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB);
     if cmd.spawn().is_err() {
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
-        let _ = cmd.spawn();
+        cmd.spawn()?;
     }
+    Ok(())
 }
 
 #[cfg(not(windows))]
-fn detach(cmd: &mut Command) {
-    let _ = cmd.spawn();
+pub(crate) fn detach(cmd: &mut Command) -> std::io::Result<()> {
+    cmd.spawn().map(|_| ())
 }
 
 /// `nomd summarize-session <id>`: asks the model and replaces the draft

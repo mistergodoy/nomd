@@ -23,6 +23,9 @@ fn nomd_cmd() -> Command {
     let mut cmd = process::command(env!("CARGO_BIN_EXE_nomd"));
     without_callers_git_env(&mut cmd);
     cmd.env("NOMD_STATE_DIR", state_dir());
+    // The start's slow checks run in it, not in a process left running
+    // (#706), but where a test is about that.
+    cmd.env("NOMD_UPKEEP", "wait");
     cmd
 }
 
@@ -1031,6 +1034,140 @@ fn index_ahead(index: &Path) -> std::time::SystemTime {
         .set_modified(ahead)
         .unwrap();
     modified(index)
+}
+
+/// A repository with work of a branch that is gone, unmerged, which only
+/// the slow checks find (#706); and its database.
+fn repo_with_a_gone_branch(d: &Path) -> std::path::PathBuf {
+    let db = d.join("state.db");
+    git(d, &["init", "-q", "-b", "main"]);
+    git(d, &["config", "user.name", "t"]);
+    git(d, &["config", "user.email", "t@example.invalid"]);
+    git(d, &["commit", "-q", "--allow-empty", "-m", "first"]);
+    ok(d, &db, &["init"]);
+    git(d, &["switch", "-q", "-c", "gone"]);
+    ok(d, &db, &["add", "Work of the branch"]);
+    git(d, &["commit", "-q", "--allow-empty", "-m", "on gone"]);
+    git(d, &["switch", "-q", "main"]);
+    git(d, &["branch", "-q", "-D", "gone"]);
+    db
+}
+
+/// Writes when the slow checks after a start were last asked for: `ago`
+/// seconds before now, with no process running them.
+fn upkeep_asked_for(db: &Path, ago: i64) {
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .execute(
+            "INSERT OR REPLACE INTO meta(key, value)
+             VALUES ('upkeep_since', CAST(strftime('%s', 'now') - ?1 AS TEXT))",
+            [ago],
+        )
+        .unwrap();
+}
+
+/// #706: a session's start is to take under the 5 s Claude Code's desktop
+/// app waits for it, and the Stop hook about 1 s. Not measured by the
+/// clock, which tells more of what else the machine runs: git's processes,
+/// most of the time of both, are counted (5 each, three of them side by
+/// side; the start ran 12, and more for each branch), and the slow checks
+/// are not among them. The checks are taken as still running, so that the
+/// start leaves none whose git would be counted.
+#[test]
+fn the_start_and_the_stop_run_few_gits_and_no_slow_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = &dir.path().join("repo");
+    std::fs::create_dir_all(d).unwrap();
+    let db = repo_with_a_gone_branch(d);
+    upkeep_asked_for(&db, 0);
+    let input = json!({"session_id": "cc-few", "cwd": d.to_str().unwrap(), "source": "startup"});
+    for event in ["session-start", "stop"] {
+        let trace = dir.path().join(format!("{event}.trace"));
+        let env = [("GIT_TRACE", trace.to_str().unwrap()), ("NOMD_UPKEEP", "")];
+        let args = ["hook", event];
+        let out = nomd_env(d, &db, &args, &input.to_string(), None, &env);
+        assert!(out.status.success(), "{event}: {out:?}");
+        let trace = std::fs::read_to_string(&trace).unwrap();
+        let gits: Vec<&str> = trace
+            .lines()
+            .filter_map(|l| l.split_once("trace: built-in: git ").map(|(_, c)| c))
+            .collect();
+        assert!((1..=5).contains(&gits.len()), "{event}: {gits:#?}");
+        assert!(
+            !gits.iter().any(|c| c.starts_with("worktree")),
+            "{event}: {gits:#?}"
+        );
+    }
+    // Nor the backup.
+    assert!(!d.join("backups").exists());
+}
+
+/// #706: the start leaves the daily backup and the slow checks running
+/// after it, and the next one gives what they found, until it is settled.
+/// A run that never ended is said too, not lost.
+#[test]
+fn the_next_start_gives_what_the_slow_checks_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = repo_with_a_gone_branch(d);
+    let start = |session: &str| -> String {
+        let input = json!({"session_id": session, "cwd": d.to_str().unwrap(), "source": "startup"});
+        let env = [("NOMD_UPKEEP", "")];
+        let args = ["hook", "session-start"];
+        let out = nomd_env(d, &db, &args, &input.to_string(), None, &env);
+        assert!(out.status.success(), "{out:?}");
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        context(&v).to_owned()
+    };
+    let gone = "gone is gone and not contained in the base";
+    let first = start("cc-1");
+    assert!(!first.contains("needs attention"), "{first}");
+
+    // The process it left ends, and says so.
+    let ended = || {
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM meta WHERE key = 'upkeep_notes')
+                    AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'upkeep_since')",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(false)
+    };
+    let wait = || {
+        let from = std::time::Instant::now();
+        while !ended() {
+            assert!(
+                from.elapsed().as_secs() < 120,
+                "the slow checks never ended"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    };
+    wait();
+    assert_eq!(std::fs::read_dir(d.join("backups")).unwrap().count(), 1);
+
+    // From here on taken as running: no start leaves a process.
+    upkeep_asked_for(&db, 0);
+    let second = start("cc-2");
+    assert!(second.contains(gone), "{second}");
+    ok(d, &db, &["branch", "discard", "gone", "--yes"]);
+    let third = start("cc-3");
+    assert!(!third.contains("needs attention"), "{third}");
+
+    upkeep_asked_for(&db, 3600);
+    let input = json!({"session_id": "cc-4", "cwd": d.to_str().unwrap()});
+    let out = hook(d, &db, "session-start", input);
+    assert!(
+        !context(&out).contains("did not finish"),
+        "waited for: {out}"
+    );
+    upkeep_asked_for(&db, 3600);
+    let last = start("cc-5");
+    assert!(last.contains("did not finish"), "{last}");
+    // Tried again, and nothing outlives the test.
+    wait();
 }
 
 /// #420: no hook takes `.git/index.lock`, so a `git add` or a `git commit`

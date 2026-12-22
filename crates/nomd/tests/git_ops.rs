@@ -17,6 +17,7 @@ fn nomd_cmd() -> Command {
     let mut cmd = process::command(env!("CARGO_BIN_EXE_nomd"));
     without_callers_git_env(&mut cmd);
     cmd.env("NOMD_STATE_DIR", state_dir());
+    cmd.env("NOMD_UPKEEP", "wait");
     cmd
 }
 

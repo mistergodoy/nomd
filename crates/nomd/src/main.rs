@@ -19,6 +19,7 @@ mod round;
 mod session_dbs;
 mod similar;
 mod summary;
+mod upkeep;
 mod usage;
 mod web;
 
@@ -710,6 +711,14 @@ enum Command {
     /// from its transcript (started by the hooks in the background).
     #[command(hide = true)]
     SummarizeSession { id: i64 },
+    /// The daily backup and the slow checks a session's start does not wait
+    /// for (started by its hook in the background).
+    #[command(hide = true)]
+    Upkeep {
+        /// The folder of the worktree to read git in.
+        #[arg(long)]
+        repo: PathBuf,
+    },
 }
 
 /// `nomd update` (#378): the fields of the MCP tool update_item.
@@ -1594,7 +1603,10 @@ fn run(cli: Cli, name: &str) -> Result<()> {
     // previews and records nothing; the MCP server joins per call.
     if !matches!(
         cli.command,
-        Command::Mcp { .. } | Command::Context { .. } | Command::SummarizeSession { .. }
+        Command::Mcp { .. }
+            | Command::Context { .. }
+            | Command::SummarizeSession { .. }
+            | Command::Upkeep { .. }
     ) && let Some(ext) = harness::session_from_env()
     {
         store.join_open_session(&ext)?;
@@ -1727,6 +1739,10 @@ fn dispatch(
             unreachable!()
         }
         Command::SummarizeSession { id } => outln!("{}", summary::run(store, path, id)?),
+        Command::Upkeep { repo } => {
+            upkeep::run(store, &repo)?;
+            summary::spawn(path, &store.sessions_to_summarize()?);
+        }
         Command::Context {
             prompt,
             claim,

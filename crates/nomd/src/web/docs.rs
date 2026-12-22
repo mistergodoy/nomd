@@ -514,6 +514,7 @@ mod tests {
         // Hidden entry points and the generated help stay out.
         assert!(!body.contains("id=\"cli-hook\""));
         assert!(!body.contains("id=\"cli-summarize-session\""));
+        assert!(!body.contains("id=\"cli-upkeep\""));
         assert!(!body.contains("id=\"cli-help\""));
 
         let tools = crate::mcp::tools();

@@ -34,7 +34,12 @@
 //!   does it record anything, or give it, if it finds there that a message
 //!   it was not waited for by (no mark, or not made yet) already said the
 //!   start did not come ([`TOLD_START`], #707): the message tells it in a
-//!   transaction too, so of the two only the first counts.
+//!   transaction too, so of the two only the first counts. The daily
+//!   backup and the slow checks of `nomd verify` are not waited for: they
+//!   run after it in the background, and the next start gives what they
+//!   left (#706, `upkeep.rs`). The start is to take under the 5 s Claude
+//!   Code's desktop app waits for it; a test counts the git processes it
+//!   runs, most of its time.
 //! - `prompt` (UserPromptSubmit): injects what the message points at. A
 //!   broken database blocks the message (exit 2) instead of letting the
 //!   agent work without its memory; input the hook cannot read does not
@@ -211,7 +216,7 @@ use nomd_core::context::{
 };
 use nomd_core::draft::Activity;
 use nomd_core::session_log::{COMMITS_MAX, CallVia, NewCall};
-use nomd_core::verify::{Severity, VerifyOptions};
+use nomd_core::verify::Finding;
 use nomd_core::{Actor, Store, db, git, location};
 use serde::Deserialize;
 use serde_json::json;
@@ -883,10 +888,16 @@ fn handle(
     // takes them from here instead of a second `git status` (#420).
     type Seen = (Option<String>, Vec<String>);
     let note = |store: &mut Store, prompt: Option<&str>, between: bool| -> Result<Seen> {
-        let files = git::changed_files(&cwd);
+        // Three git processes, side by side (#706): most of the Stop hook.
         // The branch too: HEAD counts for the session's branch only while
         // it is on it (#266).
-        let head = git::head_and_branch(&cwd);
+        let (files, head, amended) = std::thread::scope(|s| {
+            let files = s.spawn(|| git::changed_files(&cwd));
+            let amended = s.spawn(|| git::amended_from(&cwd));
+            let head = git::head_and_branch(&cwd);
+            let done = "reading git does not panic";
+            (files.join().expect(done), head, amended.join().expect(done))
+        });
         let before = match store.actor().session_id {
             Some(id) => store.get_session(id)?.and_then(|s| s.commit_hash),
             None => None,
@@ -909,7 +920,7 @@ fn handle(
         }
         store.note_activity(&seen)?;
         if let Some((h, _)) = &head {
-            store.note_amend(h, &git::amended_from(&cwd))?;
+            store.note_amend(h, &amended)?;
         }
         Ok((moved, files))
     };
@@ -1273,6 +1284,11 @@ fn handle(
     if let Err(e) = store.log_call(&mark, &call) {
         eprintln!("nomd: recording the hook in the session's log: {e}");
     }
+    // Last (#706): they would take the processor, and the database's lock,
+    // from the rest of this start.
+    if matches!(event, Event::SessionStart) {
+        crate::upkeep::spawn(&mut store, &path, &cwd);
+    }
     out
 }
 
@@ -1598,34 +1614,35 @@ fn attention(notes: &[String]) -> String {
     out
 }
 
-/// At session start: the daily backup, the compactions of other sessions
-/// still waiting next to the database `db` (#449: a session whose hooks
-/// never reached it again, which a resume would find), and a quick `verify
+/// At session start: the compactions of other sessions still waiting next
+/// to the database `db` (#449: a session whose hooks never reached it
+/// again, which a resume would find) and the light checks of `verify
 /// --fix`. Returns what the agent should know (problems left, branches to
-/// ask about). Never fails the hook: a failure here becomes a note.
+/// ask about), with what the slow checks after the last start left: this
+/// start's run once its context is out (#706, `upkeep.rs`). Never fails
+/// the hook: a failure here becomes a note.
 fn maintenance(store: &mut Store, db: &Path, cwd: &Path) -> Vec<String> {
     let mut notes = Vec::new();
-    if let Err(e) = db::daily_backup(store.connection()) {
-        notes.push(format!("daily backup failed: {e}"));
-    }
     if let Err(e) = take_compactions(db, store, None) {
         notes.push(format!(
             "taking the compactions of other sessions failed: {e}"
         ));
     }
-    let repo = git::info(cwd).map(|g| g.toplevel);
-    match store.verify(
-        repo.as_deref(),
-        VerifyOptions {
-            full: false,
-            fix: true,
-        },
-    ) {
+    if crate::upkeep::waited()
+        && let Err(e) = crate::upkeep::run(store, cwd)
+    {
+        notes.push(format!("the slow checks failed: {e}"));
+    }
+    match store.upkeep_notes() {
+        Ok(left) => notes.extend(left),
+        Err(e) => notes.push(format!("reading what the last checks left failed: {e}")),
+    }
+    match store.verify_start() {
         Ok(findings) => notes.extend(
             findings
-                .into_iter()
-                .filter(|f| !f.fixed && f.severity != Severity::Info)
-                .map(|f| format!("{} [{}]: {}", f.severity, f.check, f.message)),
+                .iter()
+                .filter(|f| f.needs_attention())
+                .map(Finding::note),
         ),
         Err(e) => notes.push(format!("verify failed: {e}")),
     }

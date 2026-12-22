@@ -54,6 +54,7 @@ fn nomd_cmd(dir: &Path, db: &Path) -> Command {
         .env_remove("CODEX_HOME")
         .env_remove("CODEX_THREAD_ID")
         .env("NOMD_STATE_DIR", state_dir())
+        .env("NOMD_UPKEEP", "wait")
         .env("NOMD_SUMMARY", "off")
         .env("NOMD_RELEVANCE", "off")
         .env("NOMD_KIND_JUDGE", "off")
