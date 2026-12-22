@@ -18,6 +18,7 @@ pub mod import;
 pub mod location;
 pub mod markdown;
 pub mod mdarchive;
+pub mod mdrefs;
 pub mod metrics;
 mod model;
 pub mod process;

@@ -2370,15 +2370,26 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Read the project's markdown files that `nomd md scan` archived out of the worktree, to convert them into the database. Without id: the inventory in the order to convert, and how. With id: one part (part, from 1) of about 6 000 characters, cut between paragraphs, never inside a sentence; skim: true gives only its outline and opening, to classify it."
+        description = "Read the project's markdown files that `nomd md scan` archived out of the worktree, to convert them into the database. Without id: the inventory in the order to convert, the tracked files that cite or read them, and how. With id: one part (part, from 1) of about 6 000 characters, cut between paragraphs, never inside a sentence; skim: true gives only its outline and opening, to classify it."
     )]
     fn md_read(&self, Parameters(p): Parameters<MdRead>) -> ToolResult {
+        let root = self.root.clone();
         self.with(true, |s| match p.id {
-            None => Ok(format!(
-                "{}\n{}\n",
-                nomd_core::mdarchive::inventory_text(&s.md_files(None)?),
-                nomd_core::mdarchive::CONVERT_GUIDE
-            )),
+            None => {
+                let files = s.md_files(None)?;
+                // Who names them (#701), in the worktree the call comes from.
+                let refs = if files.is_empty() {
+                    String::new()
+                } else {
+                    let root = s.actor().worktree.as_ref().map_or(root, PathBuf::from);
+                    nomd_core::mdrefs::text(nomd_core::mdrefs::of_inventory(&root, &files).as_ref())
+                };
+                Ok(format!(
+                    "{}{refs}\n{}\n",
+                    nomd_core::mdarchive::inventory_text(&files),
+                    nomd_core::mdarchive::CONVERT_GUIDE
+                ))
+            }
             Some(id) => {
                 let dir = s.md_archive_dir()?;
                 if p.skim {

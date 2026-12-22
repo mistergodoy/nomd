@@ -492,3 +492,46 @@ fn import_md_goes_on_past_a_checked_task_with_open_work_under_it() {
         "{open}"
     );
 }
+
+/// The scan and the inventory say which tracked files name what is
+/// archived, those that may read it apart (#701).
+#[test]
+fn md_scan_and_ls_list_who_names_the_archived_files() {
+    let tmp = repo();
+    let d = tmp.path();
+    for dir in ["docs", "tools", ".claude/skills/x"] {
+        std::fs::create_dir_all(d.join(dir)).unwrap();
+    }
+    let put = |path: &str, text: &str| std::fs::write(d.join(path), text).unwrap();
+    put("docs/SCOPE.md", "# Scope\n\nSee AUDIT.md.\n");
+    put("docs/AUDIT.md", "# Audit\n\nFindings.\n");
+    put("docs/ALONE.md", "# Alone\n\nNobody cites it.\n");
+    put(
+        "tools/trace.py",
+        "# reads docs/SCOPE.md\nopen('docs/SCOPE.md')\n",
+    );
+    put(".claude/skills/x/SKILL.md", "Write to docs/AUDIT.md.\n");
+    git(d, &["add", "-A"]);
+    git(d, &["commit", "-qm", "docs"]);
+
+    let code = "  docs/SCOPE.md\n    IN CODE, may be read: tools/trace.py:2\n    \
+                cited: tools/trace.py:1\n";
+    let cited = "  docs/AUDIT.md\n    cited: .claude/skills/x/SKILL.md:1\n";
+    for args in [
+        &["md", "scan"][..],
+        &["md", "scan", "--apply"],
+        &["md", "ls"],
+    ] {
+        let out = ok(d, args);
+        assert!(out.contains(&format!("{code}{cited}")), "{args:?}: {out}");
+        assert!(!out.contains("  docs/ALONE.md\n"), "{args:?}: {out}");
+    }
+
+    // Fixed, a reference is off the list; with none left, nothing is said.
+    put("tools/trace.py", "open('docs/scope.tsv')\n");
+    let ls = ok(d, &["md", "ls"]);
+    assert!(!ls.contains("trace.py") && ls.contains(cited), "{ls}");
+    put(".claude/skills/x/SKILL.md", "Use nomd.\n");
+    let ls = ok(d, &["md", "ls"]);
+    assert!(!ls.contains("named by tracked files"), "{ls}");
+}

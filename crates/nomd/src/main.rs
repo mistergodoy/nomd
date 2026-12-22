@@ -31,7 +31,7 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use nomd_core::session_log::{CallVia, NewCall};
 use nomd_core::{
     Actor, ItemFilter, ItemPatch, Kind, LinkKind, NewItem, RefKind, Status, Store, git, location,
-    mdarchive, render,
+    mdarchive, mdrefs, render,
 };
 
 use harness::Harness;
@@ -2398,7 +2398,12 @@ fn dispatch(
                     admin::md_scan(store, &root, &archive, &exclude, apply)?;
                 }
                 MdCommand::Ls => {
-                    out!("{}", mdarchive::inventory_text(&store.md_files(None)?));
+                    let files = store.md_files(None)?;
+                    out!("{}", mdarchive::inventory_text(&files));
+                    if !files.is_empty() {
+                        let refs = mdrefs::of_inventory(&root, &files);
+                        out!("{}", mdrefs::text(refs.as_ref()));
+                    }
                 }
                 MdCommand::Read { id, part, skim } => {
                     if skim {

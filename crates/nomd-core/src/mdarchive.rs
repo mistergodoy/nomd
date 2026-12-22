@@ -78,6 +78,10 @@
 //!    ([`Store::md_restore`]) only when the user asks (decision of the
 //!    owner, 08/12/2026), and a later scan leaves it where it is.
 //!
+//! **Who names them** (#701): code, tests, scripts and skills may cite or
+//! read a file that leaves; the scan and the inventory list them (module
+//! [`crate::mdrefs`]).
+//!
 //! **Worktrees** (#421): the database, and so the archive and the
 //! inventory, is one for every worktree (#12), and the start of a session
 //! in any of them says what is pending, so a file archived in one is
@@ -331,7 +335,7 @@ fn queue(files: &[MdFile]) -> Vec<&MdFile> {
     q
 }
 
-fn is_markdown(path: &str) -> bool {
+pub(crate) fn is_markdown(path: &str) -> bool {
     let p = path.to_lowercase();
     p.ends_with(".md") || p.ends_with(".markdown")
 }
@@ -531,7 +535,7 @@ fn utf16(raw: &[u8], unit: fn([u8; 2]) -> u16, name: &str) -> (String, Option<St
 /// nowhere is left out. Outside git a link to a folder is not followed,
 /// as git does not follow one: it may lead out of the project, or back
 /// into it.
-fn markdown_files(root: &Path) -> Result<Vec<String>> {
+pub(crate) fn markdown_files(root: &Path) -> Result<Vec<String>> {
     if let Some(files) = git::ls_files(root) {
         return Ok(files
             .into_iter()
@@ -2422,6 +2426,12 @@ session needs); what the project is, its stack and where things are, the brief \
 choice with its reason, a decision; a finding worth keeping, a note; the next steps of an \
 old handoff, tasks. Drop what is done, stale or already in the database. Then close the \
 file with `md_done` and a one-line note of what it became.
+Tracked files that name an archived one are listed below the inventory: with it gone, a \
+test or a tool that reads it stops, and a citation is dead. Before the removal is committed, \
+adapt those that read it and point the citations at the item or rule it became; look too for \
+its name without the extension, which the list leaves out. Files outside the repository (your \
+harness's global agents, memories, the user's configuration) may cite it as well: never edit \
+one without asking the user first, as no commit nor restore undoes that.
 Every file stays archived, a README or a license too: never put one back on your own. When \
 a file looks needed where it was (a README, a license, docs a site is built from), say so to \
 the user once you are done; they ask for it back if they want it (`md_done` with \
@@ -2873,7 +2883,9 @@ impl Store {
             "{} markdown file(s) archived from the worktree wait to be converted into the \
              database: {}.{unskimmed} Start with `md_read` without an id: the inventory and \
              the order (AGENTS.md and CLAUDE.md first, then a subagent classifies the rest); \
-             then read each file with `md_read` (id and part) and close it with `md_done`.\n",
+             then read each file with `md_read` (id and part) and close it with `md_done`. \
+             The inventory also lists the tracked files that cite or read them: fix those \
+             before committing the removal.\n",
             q.len(),
             names.join(", ")
         )))

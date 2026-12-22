@@ -623,6 +623,12 @@ is read as text. To keep more where it is:
 nomd md scan --exclude "docs/site/**"
 ```
 
+Below the list come the tracked files that name one of those to archive, with
+the lines: code, tests, scripts, skills. Those that name it in code, out of a
+comment, come first, since they may read it and would stop without it. Keep
+such a file with `--exclude`, or have the agent adapt what reads it. A name
+written without its extension is not looked for.
+
 **3. Archive.**
 
 ```sh
@@ -674,6 +680,11 @@ For each file the agent:
   duplicated, and drops what is done or stale;
 - closes it with a one-line note of what it became (`md_done`, refused while
   a part is unread).
+
+The inventory also lists the tracked files that still name an archived one,
+for the agent to fix before the removal is committed. It asks you before it
+edits anything outside the repository (global agents, memories): no commit
+undoes that.
 
 At the end it tells you which files look needed where they were (a README,
 a license, docs). A large project can take more than one session: the start

@@ -171,6 +171,42 @@ pub fn ls_files(dir: &Path) -> Option<Vec<String>> {
     Some(files)
 }
 
+/// The lines of the files git tracks, as they are in the worktree at `dir`
+/// (its root), with any of `texts` in them, whatever the case: path, line
+/// number and text. Binary files are left out, and submodules. `None` when
+/// git does not answer.
+pub fn grep(dir: &Path, texts: &[&str]) -> Option<Vec<(String, usize, String)>> {
+    let mut cmd = git();
+    // Each option against the user's `grep.*` configuration.
+    cmd.args(["grep", "-nIizF", "--no-color", "--no-column", "--full-name"])
+        .arg("--no-recurse-submodules");
+    for t in texts {
+        cmd.args(["-e", t]);
+    }
+    let out = cmd.current_dir(dir).output().ok()?;
+    // 1: no line has them.
+    if !out.status.success() && out.status.code() != Some(1) {
+        return None;
+    }
+    Some(
+        out.stdout
+            .split(|b| *b == b'\n')
+            .filter_map(|l| {
+                let (path, rest) = l.split_at(l.iter().position(|b| *b == 0)?);
+                let rest = &rest[1..];
+                // After the number, a NUL or a colon, by git's version.
+                let end = rest.iter().position(|b| !b.is_ascii_digit())?;
+                let line = std::str::from_utf8(&rest[..end]).ok()?.parse().ok()?;
+                Some((
+                    String::from_utf8_lossy(path).into_owned(),
+                    line,
+                    String::from_utf8_lossy(&rest[end + 1..]).into_owned(),
+                ))
+            })
+            .collect(),
+    )
+}
+
 /// Whether git leaves `path` (relative to `dir`; a folder ends in `/`) out
 /// of what it would add, as `git status` reads its exclude sources: the
 /// `.gitignore` files, `info/exclude` and `core.excludesFile`, each in

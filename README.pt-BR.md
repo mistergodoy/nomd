@@ -522,6 +522,12 @@ mais coisa onde está:
 nomd md scan --exclude "docs/site/**"
 ```
 
+Abaixo da lista vêm os arquivos versionados que citam algum dos que serão
+arquivados, com as linhas: código, testes, scripts, skills. Os que o citam em
+código, fora de comentário, vêm primeiro, porque podem lê-lo e parariam sem
+ele. Mantenha um arquivo desses com `--exclude`, ou peça ao agente para
+adaptar o que o lê. Um nome escrito sem a extensão não é procurado.
+
 **3. Arquive.**
 
 ```sh
@@ -572,6 +578,11 @@ pertence. Para cada arquivo, o agente:
   feito ou desatualizado;
 - fecha o arquivo com uma nota de uma linha dizendo no que ele virou
   (`md_done`, recusado enquanto houver parte não lida).
+
+O inventário também lista os arquivos versionados que ainda citam um
+arquivado, para o agente corrigi-los antes do commit da remoção. Ele pergunta
+antes de editar qualquer coisa fora do repositório (agentes globais,
+memórias): nenhum commit desfaz isso.
 
 No fim, ele diz quais arquivos parecem fazer falta onde estavam (um README,
 uma licença, documentação). Um projeto grande pode levar mais de uma sessão:

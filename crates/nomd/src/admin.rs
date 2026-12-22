@@ -279,6 +279,7 @@ pub fn md_scan(
     apply: bool,
 ) -> Result<()> {
     use nomd_core::mdarchive::{self, Action};
+    use nomd_core::mdrefs;
     let found = mdarchive::scan(store, root, exclude)?;
     if found.is_empty() {
         outln!("(no markdown files in {})", root.display());
@@ -330,6 +331,9 @@ pub fn md_scan(
              the worktree, and what it points to stays unless it is archived on its own line."
         );
     }
+    // Before anything moves (#701).
+    let refs = mdrefs::of_scan(root, &found);
+    out!("{}", mdrefs::text(refs.as_ref()));
     if !apply {
         outln!(
             "\nnothing moved yet: add --apply to move {moving} file(s) to {}. \
