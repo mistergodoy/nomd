@@ -21,6 +21,9 @@
 //! counts here, so a skill that cites a file next to it is not taken for
 //! citing another of the same name. A name written without its extension
 //! (`HANDOFF`) is not looked for: `README` or `notes` would match prose.
+//! A folder with a space (`My Docs/a.md`, `My%20Docs/a.md`,
+//! `My\ Docs/a.md`) is told from the words before it by the folders the
+//! project's markdown files are in.
 //!
 //! **Read or cited** ([`Mention::code`]): a name in a file that is not prose,
 //! out of a comment, may be what the code opens, and is listed apart, first.
@@ -89,14 +92,22 @@ fn references(
         return Some(out);
     }
     let known: BTreeSet<String> = targets.iter().cloned().chain(others).collect();
-    let names: HashSet<String> = known.iter().map(|p| base(p).to_ascii_lowercase()).collect();
+    let names: HashSet<String> = known.iter().map(|p| fold(base(p))).collect();
+    let folders: HashSet<String> = known
+        .iter()
+        .flat_map(|p| dir(p).split('/'))
+        .filter(|d| !d.is_empty())
+        .map(fold)
+        .collect();
     for (from, line, text) in git::grep(root, &[".md", ".markdown"])? {
         // It leaves with them.
         if targets.contains(&from) {
             continue;
         }
-        for (at, token) in tokens(&text, &names) {
-            let code = !is_prose(&from) && !in_comment(&text, at);
+        // A space as a link and as a shell write it.
+        let text = text.replace("%20", " ").replace("\\ ", " ");
+        for (at, token) in tokens(&text, &names, &folders) {
+            let code = !is_prose(&from) && !in_comment(&from, &text, at);
             for path in resolve(&from, &token, &known) {
                 if !targets.contains(path) {
                     continue;
@@ -127,17 +138,30 @@ fn dir(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(d, _)| d)
 }
 
+/// `s` in lowercase, accented letters too, the same length byte for byte:
+/// the few letters whose lowercase has another length stay as they are.
+fn fold(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            let mut lower = c.to_lowercase();
+            match (lower.next(), lower.next()) {
+                (Some(l), None) if l.len_utf8() == c.len_utf8() => l,
+                _ => c,
+            }
+        })
+        .collect()
+}
+
 /// Part of a file name, for where a name starts and ends.
 fn in_name(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '-')
 }
 
-/// The mentions of a file of `names` (lowercase) in `line`: where each
-/// starts, and the path written, with forward slashes. A name may have
-/// spaces, the folders before it may not.
-fn tokens(line: &str, names: &HashSet<String>) -> Vec<(usize, String)> {
-    // The same length as `line`, byte for byte.
-    let lower = line.to_ascii_lowercase();
+/// The mentions of a file of `names` in `line`: where each starts, and the
+/// path written, with forward slashes. A name may have spaces, and so may
+/// the folders before it that are of `folders` (both folded).
+fn tokens(line: &str, names: &HashSet<String>, folders: &HashSet<String>) -> Vec<(usize, String)> {
+    let lower = fold(line);
     if !is_mentioned(&lower) {
         return Vec::new();
     }
@@ -151,20 +175,34 @@ fn tokens(line: &str, names: &HashSet<String>) -> Vec<(usize, String)> {
             {
                 continue;
             }
-            let start = if matches!(before, Some('/' | '\\')) {
-                line[..at]
-                    .char_indices()
-                    .rev()
-                    .take_while(|(_, c)| in_name(*c) || matches!(c, '/' | '\\' | '.' | '@' | '$'))
-                    .last()
-                    .map_or(at, |(k, _)| k)
-            } else {
-                at
-            };
+            let mut start = at;
+            while lower[..start].ends_with(['/', '\\']) {
+                let head = &lower[..start - 1];
+                start = head.len() - folder_len(head, folders);
+            }
             out.push((start, line[start..end].replace('\\', "/")));
         }
     }
     out
+}
+
+/// The length of the folder name `head` ends in: one of `folders`, or the
+/// characters a name has without spaces, whichever is longer.
+fn folder_len(head: &str, folders: &HashSet<String>) -> usize {
+    let plain = head
+        .chars()
+        .rev()
+        .take_while(|c| in_name(*c) || matches!(c, '.' | '@' | '$'))
+        .map(char::len_utf8)
+        .sum();
+    folders
+        .iter()
+        .filter(|f| {
+            head.strip_suffix(f.as_str())
+                .is_some_and(|left| !left.chars().next_back().is_some_and(in_name))
+        })
+        .map(String::len)
+        .fold(plain, usize::max)
 }
 
 fn is_mentioned(lower: &str) -> bool {
@@ -174,9 +212,10 @@ fn is_mentioned(lower: &str) -> bool {
 /// The files of `known` that `token`, written in the file `from`, names.
 fn resolve<'a>(from: &str, token: &str, known: &'a BTreeSet<String>) -> Vec<&'a str> {
     let is = |path: &str| -> Vec<&'a str> {
+        let path = fold(path);
         known
             .iter()
-            .filter(|k| k.eq_ignore_ascii_case(path))
+            .filter(|k| fold(k) == path)
             .map(String::as_str)
             .collect()
     };
@@ -212,11 +251,11 @@ fn resolve<'a>(from: &str, token: &str, known: &'a BTreeSet<String>) -> Vec<&'a 
     }
     // Then by the end of either: a file at the root, which any path of
     // that name ends in, only by its name alone.
-    let (rest, bare) = (rest.to_ascii_lowercase(), !rest.contains('/'));
+    let (rest, bare) = (fold(&rest), !rest.contains('/'));
     known
         .iter()
         .filter(|k| {
-            let k = k.to_ascii_lowercase();
+            let k = fold(k);
             if bare {
                 base(&k) == rest
             } else {
@@ -244,31 +283,94 @@ fn is_prose(path: &str) -> bool {
         })
 }
 
-/// Whether what is at `at` in `line` is in a comment, by the marks of the
-/// common languages before it on the line.
-fn in_comment(line: &str, at: usize) -> bool {
-    let before = &line[..at];
+/// Whether `--` starts a comment in the file `path`: elsewhere it ends the
+/// options of a command (`cat -- docs/a.md`).
+fn has_dash_comments(path: &str) -> bool {
+    let name = base(path).to_lowercase();
+    name.rsplit_once('.').is_some_and(|(_, ext)| {
+        matches!(
+            ext,
+            "sql"
+                | "psql"
+                | "plsql"
+                | "pks"
+                | "pkb"
+                | "ddl"
+                | "lua"
+                | "luau"
+                | "hs"
+                | "elm"
+                | "purs"
+                | "adb"
+                | "ads"
+                | "vhd"
+                | "vhdl"
+                | "applescript"
+        )
+    })
+}
+
+/// Whether a comment mark at `k` in `text` starts one: not `https://`,
+/// `docs/*` or `a#b`, nor in a string.
+fn opens(text: &str, k: usize) -> bool {
+    let left = &text[..k];
+    left.chars().next_back().is_none_or(char::is_whitespace)
+        && left.matches('"').count().is_multiple_of(2)
+}
+
+/// `before` without the block comments that end in it: what comes after
+/// one is code again (`/* x */ load("a.md")`).
+fn without_closed_blocks(before: &str) -> String {
+    let mut text = before.to_owned();
+    // A line that goes on with a block comment, and ends it.
+    if text.trim_start().starts_with("* ")
+        && let Some(end) = text.find("*/")
+    {
+        text.replace_range(..end + 2, " ");
+    }
+    for (open, close) in [("/*", "*/"), ("<!--", "-->")] {
+        let mut from = 0;
+        while let Some(k) = text[from..].find(open).map(|k| from + k) {
+            let inside = k + open.len();
+            from = inside;
+            if opens(&text, k)
+                && let Some(end) = text[inside..].find(close)
+            {
+                text.replace_range(k..inside + end + close.len(), " ");
+                from = k;
+            }
+        }
+    }
+    text
+}
+
+/// Whether what is at `at` in `line`, of the file `from`, is in a comment,
+/// by the marks of the common languages before it on the line.
+fn in_comment(from: &str, line: &str, at: usize) -> bool {
+    let before = without_closed_blocks(&line[..at]);
     let start = before.trim_start();
-    // `* text`, a line of a block comment; `-- text`, of SQL and Lua.
-    if ["* ", "-- ", ";", "REM ", "rem "]
+    // `* text`, a line of a block comment.
+    if ["* ", ";", "REM ", "rem "]
         .iter()
         .any(|m| start.starts_with(m))
     {
         return true;
     }
-    ["//", "/*", "#", "<!--", "-- "].iter().any(|mark| {
-        before.match_indices(mark).any(|(k, _)| {
-            let (left, right) = (&before[..k], &before[k + mark.len()..]);
-            // Not `https://`, `docs/*` or `a#b`; nor in a string.
-            left.chars().next_back().is_none_or(char::is_whitespace)
-                && left.matches('"').count() % 2 == 0
-                // Rust's attributes and C's directives are code.
-                && !(*mark == "#"
-                    && ["[", "![", "include", "embed"]
-                        .iter()
-                        .any(|d| right.starts_with(d)))
+    let dashes = has_dash_comments(from).then_some("--");
+    ["//", "/*", "#", "<!--"]
+        .into_iter()
+        .chain(dashes)
+        .any(|mark| {
+            before.match_indices(mark).any(|(k, _)| {
+                let right = &before[k + mark.len()..];
+                opens(&before, k)
+                    // Rust's attributes and C's directives are code.
+                    && !(mark == "#"
+                        && ["[", "![", "include", "embed"]
+                            .iter()
+                            .any(|d| right.starts_with(d)))
+            })
         })
-    })
 }
 
 /// The references as text, for the scan and the inventory: empty when
@@ -357,26 +459,50 @@ mod tests {
         assert_eq!(r("web/a.js", "README.md"), ["web/README.md"]);
         assert_eq!(r("web/a.js", "../README.md"), ["README.md"]);
         assert_eq!(r("src/a.js", "README.md").len(), 3);
+        let accents = known(&["My Docs/Decisão.md"]);
+        assert_eq!(
+            resolve("t.py", "my docs/DECISÃO.md", &accents),
+            ["My Docs/Decisão.md"]
+        );
         // Another folder's is not the root's.
         assert!(r("a.js", "other/README.md").is_empty());
     }
 
     #[test]
     fn a_name_is_found_whole_with_its_folders() {
-        let names: HashSet<String> = ["scope.md", "my notes.md"].map(str::to_owned).into();
+        let names: HashSet<String> = ["scope.md", "my notes.md", "decisão.md"]
+            .map(str::to_owned)
+            .into();
+        let folders: HashSet<String> = ["docs", "my docs", "área (velha)"]
+            .map(str::to_owned)
+            .into();
         let t = |line: &str| -> Vec<String> {
-            tokens(line, &names).into_iter().map(|(_, t)| t).collect()
+            tokens(line, &names, &folders)
+                .into_iter()
+                .map(|(_, t)| t)
+                .collect()
         };
         assert_eq!(t(r#"open("docs/SCOPE.md")"#), ["docs/SCOPE.md"]);
         assert_eq!(t(r"type docs\SCOPE.md."), ["docs/SCOPE.md"]);
         assert_eq!(t("see 'My notes.md'"), ["My notes.md"]);
+        // A folder with spaces, told from the words before it.
+        assert_eq!(t(r#"open("My Docs/SCOPE.md")"#), ["My Docs/SCOPE.md"]);
+        assert_eq!(t(r"see ..\My Docs\SCOPE.md"), ["../My Docs/SCOPE.md"]);
+        assert_eq!(t("see docs/SCOPE.md"), ["docs/SCOPE.md"]);
+        assert_eq!(
+            t("em x/Área (velha)/My notes.md"),
+            ["x/Área (velha)/My notes.md"]
+        );
+        // The case of an accented letter.
+        assert_eq!(t("ver DECISÃO.md"), ["DECISÃO.md"]);
         assert_eq!(t("é SCOPE.md, à SCOPE.md").len(), 2);
         assert!(t("TELESCOPE.md x-scope.md scope.mdx scope.md5").is_empty());
     }
 
     #[test]
     fn a_comment_is_told_from_code() {
-        let c = |line: &str| in_comment(line, line.find("A.md").unwrap());
+        let of = |from: &str, line: &str| in_comment(from, line, line.find("A.md").unwrap());
+        let c = |line: &str| of("a.x", line);
         for line in [
             "// see A.md",
             "    /// see A.md",
@@ -384,8 +510,10 @@ mod tests {
             "x = 1  # see A.md",
             "run(); // see A.md",
             " * see A.md",
-            "-- see A.md",
             "<!-- A.md -->",
+            "/* see A.md */",
+            "/* x */ load(); /* A.md */",
+            "/* x */ load(); // A.md",
         ] {
             assert!(c(line), "{line}");
         }
@@ -396,8 +524,17 @@ mod tests {
             r#"get("https://x.test/A.md")"#,
             r#"#include "A.md""#,
             "cat docs/* A.md",
+            "cat -- A.md",
+            "git log -- A.md",
+            "-- A.md",
+            r#"/* x */ load("A.md")"#,
+            r#"/* x // y */ load("A.md")"#,
+            r#" * the end */ load("A.md")"#,
+            r#"<!-- x --> <Doc src="A.md">"#,
         ] {
             assert!(!c(line), "{line}");
         }
+        assert!(of("a.sql", "-- see A.md"));
+        assert!(of("a.lua", "x = 1 --see A.md"));
     }
 }

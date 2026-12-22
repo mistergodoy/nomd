@@ -607,6 +607,36 @@ fn md_scan_and_ls_list_who_names_the_archived_files() {
     assert!(!ls.contains("named by tracked files"), "{ls}");
 }
 
+/// A folder with a space, an accented name in another case, and a command
+/// with `--` before the path are found, as code (#701).
+#[test]
+fn md_scan_lists_who_names_a_file_in_a_folder_with_a_space() {
+    let tmp = repo();
+    let d = tmp.path();
+    for dir in ["My Docs", "tools"] {
+        std::fs::create_dir_all(d.join(dir)).unwrap();
+    }
+    let put = |path: &str, text: &str| std::fs::write(d.join(path), text).unwrap();
+    put("My Docs/Decisão.md", "# One\n\nText.\n");
+    put(
+        "tools/t.py",
+        "open('My Docs/Decisão.md')\n/* x */ load('../My Docs/DECISÃO.md')\n",
+    );
+    put("tools/t.sh", "cat -- My\\ Docs/Decisão.md\n");
+    put("tools/link.txt", "[it](../My%20Docs/Decisão.md)\n");
+    git(d, &["add", "-A"]);
+    git(d, &["commit", "-qm", "docs"]);
+
+    let out = ok(d, &["md", "scan"]);
+    assert!(
+        out.contains(
+            "  My Docs/Decisão.md\n    IN CODE, may be read: tools/t.py:1,2; tools/t.sh:1\n    \
+             cited: tools/link.txt:1\n"
+        ),
+        "{out}"
+    );
+}
+
 /// Claude Code's auto memory of the project, which `init --hooks` turns
 /// off, is said by it and archived as copies by the scan (#702).
 #[test]
