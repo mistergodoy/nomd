@@ -116,7 +116,8 @@ chave, a seleção é só mecânica.
   `import-md` e a promoção de rodada, onde nenhum agente lê cada uma,
   gravam toda decisão com a pergunta, e você a lê depois.
 - **Busca** que funciona em português e em inglês: sem acentos, plurais
-  reduzidos, radicais do Snowball, sobre o FTS5 do SQLite com BM25. Sem
+  reduzidos, substantivos em -ção juntos do verbo, radicais do Snowball, sobre
+  o FTS5 do SQLite com BM25. Sem
   tokenizador próprio, então o arquivo abre em qualquer ferramenta de SQLite.
 
 ### Contexto selecionado a cada mensagem

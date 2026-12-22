@@ -16,6 +16,7 @@
       "#26": false,
       "#39": false,
       "#66": false,
+      "#72": false,
       "#90": false
     },
     "Work on #18 (bug): Lembrete chega com horário uma hora adiantado para pacientes de Manaus. A mensagem usa o fuso do paciente quando há um no cadastro, e alguns cadastros vieram com America/Manaus. O lembrete deveria usar sempre o fuso da clínica, que é onde a sessão acontece.": {
@@ -50,7 +51,7 @@
       "#22": true,
       "#39": false,
       "#7": true,
-      "#75": true
+      "#75": false
     },
     "Work on #38 (bug): Relatório mensal conta a sessão remarcada duas vezes. A consulta soma todas as linhas de appointments do mês, inclusive as que ficaram com status rescheduled. Filtrar pelo status final.": {
       "#75": false
@@ -117,7 +118,7 @@
       "#80": true
     },
     "bom dia! o que tem pra hoje?": {
-      "#12": true
+      "#12": false
     },
     "continua": {
       "#3": false,

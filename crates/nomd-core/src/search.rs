@@ -8,9 +8,11 @@
 //! ([`search_body`]).
 //!
 //! Pipeline per word: lowercase → strip accents → fold common plurals →
-//! Portuguese Snowball stemmer. Accents are stripped *before* stemming so
+//! turn a noun in -ção into its verb → Portuguese Snowball stemmer. Accents are stripped *before* stemming so
 //! that "configuração" and "configuracao" reach the same stem; the plural
-//! folding covers what Snowball misses (-ões/-ão, -ens/-em, English -s).
+//! folding covers what Snowball misses (-ões/-ão, -ens/-em, English -s), and
+//! the verb of the noun what it knows only by the accent, and only in longer
+//! words (remarcação/remarcar, migração/migrar: #602).
 //! A word is a run of letters, digits and combining marks: an accent
 //! written apart from its letter (decomposed, NFD) stays in the word, and
 //! stripping the accents drops it (#367).
@@ -28,8 +30,8 @@ use crate::Result;
 /// changes, or what goes into the `search_*` columns: databases with
 /// another version are reindexed when opened. 4: the resolution joined the
 /// body in `search_body` (#288). 5: a decomposed accent no longer splits a
-/// word (#367).
-pub const SEARCH_VERSION: i64 = 5;
+/// word (#367). 6: a noun in -ção has its verb's stem (#602).
+pub const SEARCH_VERSION: i64 = 6;
 
 static STEMMER: LazyLock<Stemmer> = LazyLock::new(|| Stemmer::create(Algorithm::Portuguese));
 
@@ -148,9 +150,36 @@ fn fold_plural(w: &str) -> String {
     }
 }
 
+/// The infinitive of the verb a noun in -ção comes from (#602), given the
+/// noun without its `cao`: remarca(ção) → remarcar, defini(ção) → definir,
+/// instru(ção) → instruir. Stemmed in its place, the noun meets every form
+/// of the verb. For an irregular one (edição, execução) it is no word, only
+/// a form the noun shares with its plural. `None` with fewer than three
+/// letters before the vowel (ação, nação, lição): too little to tell a verb.
+fn verb_of_noun(before_cao: &str) -> Option<String> {
+    let ending = match before_cao.chars().next_back()? {
+        'a' | 'i' => "r",
+        'u' => "ir",
+        _ => return None,
+    };
+    (before_cao.chars().count() > 3).then(|| format!("{before_cao}{ending}"))
+}
+
 /// Normal form of one already-folded word.
 fn stem(folded: &str) -> String {
-    STEMMER.stem(&fold_plural(folded)).into_owned()
+    let w = fold_plural(folded);
+    let verb = w.strip_suffix("cao").and_then(verb_of_noun);
+    STEMMER.stem(verb.as_deref().unwrap_or(&w)).into_owned()
+}
+
+/// The stem of the nouns in -ção that a prefix cut inside that ending
+/// begins (`migraç*`, `migraca*`, `migraçõe*`): they are indexed by their
+/// verb's stem, shorter than the prefix (#602).
+fn cut_noun_stem(folded: &str) -> Option<String> {
+    let before_cao = ["c", "ca", "co", "coe"]
+        .iter()
+        .find_map(|cut| folded.strip_suffix(cut))?;
+    Some(STEMMER.stem(&verb_of_noun(before_cao)?).into_owned())
 }
 
 /// Normalized form stored in the `search_*` columns: one stem per word,
@@ -214,6 +243,9 @@ pub fn fts_query(input: &str) -> Option<String> {
                     optional.push(format!("\"{s}\"*"));
                     if s != folded {
                         optional.push(format!("\"{folded}\"*"));
+                    }
+                    if let Some(noun) = cut_noun_stem(&folded) {
+                        optional.push(format!("\"{noun}\""));
                     }
                 } else if !STOPWORDS.contains(&folded.as_str()) {
                     optional.push(format!("\"{}\"", stem(&folded)));
@@ -568,6 +600,45 @@ mod tests {
         same("buscar", "buscando");
         same("busca", "buscas");
         same("testes", "testar");
+    }
+
+    /// #602: Snowball knows -ação by its accent, stripped by then, and only
+    /// in longer words.
+    #[test]
+    fn nouns_in_cao_share_the_stem_of_the_verb() {
+        for (noun, forms) in [
+            ("remarcação", ["remarcar", "remarcada", "remarcações"]),
+            (
+                "configuração",
+                ["configurar", "configurado", "configuracao"],
+            ),
+            ("migração", ["migrar", "migrou", "migrações"]),
+            ("criação", ["criar", "criado", "CRIAÇÕES"]),
+            ("medição", ["medir", "medido", "medicoes"]),
+            ("definição", ["definir", "definida", "definições"]),
+            (
+                "reconstrução",
+                ["reconstruir", "reconstruindo", "reconstrucao"],
+            ),
+        ] {
+            for form in forms {
+                same(noun, form);
+            }
+        }
+        // Too short to tell a verb, or not the ending.
+        for w in ["acao", "nacao", "licao", "funcao", "sessao"] {
+            assert_eq!(stem(w), STEMMER.stem(w), "{w}");
+        }
+    }
+
+    /// #602: the noun is indexed by a stem shorter than the prefix.
+    #[test]
+    fn a_prefix_cut_inside_cao_finds_the_noun() {
+        let noun = format!("\"{}\"", stem("migracao"));
+        for q in ["migraç*", "migrac*", "migracã*", "migraçõ*", "migraçõe*"] {
+            let query = fts_query(q).unwrap();
+            assert!(query.split(" OR ").any(|t| t == noun), "{q}: {query}");
+        }
     }
 
     #[test]

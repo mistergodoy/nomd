@@ -54,6 +54,25 @@ fn plural_singular_and_accents() {
     assert_eq!(ids(&s, "BANCOS"), vec![id[0]]);
 }
 
+/// #602: the noun in -ção and the forms of its verb find each other, and a
+/// prefix cut inside the ending still finds the noun.
+#[test]
+fn nouns_in_cao_and_their_verbs_meet() {
+    let (s, id) = store_with(&[
+        ("Sessão remarcada vira uma linha nova", None),
+        ("Regra da remarcação", None),
+        ("Banco lento", None),
+    ]);
+    for q in ["remarcação", "remarcacoes", "remarcar", "remarcada"] {
+        let mut found = ids(&s, q);
+        found.sort_unstable();
+        assert_eq!(found, vec![id[0], id[1]], "{q}");
+    }
+    for q in ["remarc*", "remarcaç*", "remarcaçõ*", "remarcação*"] {
+        assert!(ids(&s, q).contains(&id[1]), "{q}");
+    }
+}
+
 /// The text decomposed (NFD): each accent a mark after its letter.
 fn nfd(s: &str) -> String {
     use unicode_normalization::UnicodeNormalization;

@@ -106,7 +106,8 @@ the selection is mechanical only.
   the project wants to go, in your words; a new decision that diverges
   from it goes to you as a question (see Contradictions, below).
 - **Search** that works in Portuguese and English: accents removed, plurals
-  folded, Snowball stems, over SQLite FTS5 with BM25. No custom tokenizer, so
+  folded, nouns in -ção joined to their verb, Snowball stems, over SQLite
+  FTS5 with BM25. No custom tokenizer, so
   the file opens in any SQLite tool.
 
 ### Context, selected per message
