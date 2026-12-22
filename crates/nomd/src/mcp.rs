@@ -191,7 +191,8 @@ pub struct Nomd {
     state: Arc<Mutex<State>>,
     /// The guide, or a pointer to it when the SessionStart hook brings it.
     instructions: &'static str,
-    /// The root of the worktree the server started in, whose settings say
+    /// The root of the project the server started in (`location::root`:
+    /// outside git, the folder of the `.nomd`), whose settings say
     /// which nomd hooks are installed; where an archived markdown file goes
     /// back outside git.
     root: PathBuf,
@@ -447,9 +448,9 @@ fn parse_all<T: FromStr<Err = nomd_core::Error>>(items: &[String]) -> Result<Vec
 
 impl Nomd {
     /// The server, run by `harness`: whose start hook decides between the
-    /// guide and a pointer to it in the instructions.
-    pub fn new(store: Store, db: PathBuf, cwd: PathBuf, harness: Harness) -> Self {
-        let root = nomd_core::git::info(&cwd).map_or_else(|| cwd.clone(), |g| g.toplevel);
+    /// guide and a pointer to it in the instructions. `root`: the project's,
+    /// from `cwd` (`location::root`).
+    pub fn new(store: Store, db: PathBuf, cwd: PathBuf, root: PathBuf, harness: Harness) -> Self {
         let instructions = if harness.start_hook_installed(&root) {
             nomd_core::context::GUIDE_POINTER
         } else {
@@ -474,7 +475,7 @@ impl Nomd {
     }
 
     /// The root file references are from (#562): that of the worktree the
-    /// call comes from, or of the folder the server started in.
+    /// call comes from, or outside git the project's.
     fn root_for(&self, s: &Store) -> PathBuf {
         let worktree = s.actor().worktree.as_ref();
         worktree.map_or_else(|| self.root.clone(), PathBuf::from)
@@ -2970,11 +2971,17 @@ impl ServerHandler for Nomd {
 /// Serves MCP on stdin/stdout until the client disconnects (closes stdin),
 /// then ends the session the server started itself, if it did (#317).
 /// Nothing else may write to stdout while it runs.
-pub fn serve(store: Store, db: PathBuf, cwd: PathBuf, harness: Harness) -> anyhow::Result<()> {
+pub fn serve(
+    store: Store,
+    db: PathBuf,
+    cwd: PathBuf,
+    root: PathBuf,
+    harness: Harness,
+) -> anyhow::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let nomd = Nomd::new(store, db, cwd, harness);
+    let nomd = Nomd::new(store, db, cwd, root, harness);
     let served = runtime.block_on({
         let nomd = nomd.clone();
         async move {
@@ -3016,7 +3023,7 @@ mod tests {
     fn server(db: &Path) -> Nomd {
         let store = Store::open(db, Actor::default()).unwrap();
         let dir = db.parent().unwrap().to_owned();
-        Nomd::new(store, db.to_owned(), dir, Harness::OpenCode)
+        Nomd::new(store, db.to_owned(), dir.clone(), dir, Harness::OpenCode)
     }
 
     /// Session `id` of `db`: whether it is open, what opened it and what
@@ -3054,6 +3061,7 @@ mod tests {
         let nomd = Nomd::new(
             store,
             dir.path().join("state.db"),
+            dir.path().to_owned(),
             dir.path().to_owned(),
             Harness::ClaudeCode,
         );

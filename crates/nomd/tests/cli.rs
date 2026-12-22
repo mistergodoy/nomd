@@ -684,6 +684,89 @@ fn init_in_a_subfolder_outside_git_keeps_the_one_database() {
     assert!(stdout(run(d, &["ls"])).contains("At the root"));
 }
 
+/// #575: outside git, in a subfolder, the project's root is the folder of
+/// the `.nomd` the commands use: its hooks are the ones looked for (by the
+/// rule commands, the message hook and the MCP server) and the paths of
+/// files, scanned and imported markdown are from it.
+#[test]
+fn in_a_subfolder_outside_git_the_root_is_the_folder_of_the_database() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let sub = d.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let run = |cwd: &Path, args: &[&str], stdin: &str| {
+        let mut child = process::command(env!("CARGO_BIN_EXE_nomd"))
+            .env_remove("NOMD_DB")
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env("NOMD_KIND_JUDGE", "off")
+            .env("NOMD_RELEVANCE", "off")
+            .args(args)
+            .current_dir(cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // A command that does not read it may be gone already.
+        let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "nomd {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    run(d, &["init"], "");
+    let rule = ["rule", "add", "Tag by hand", "--when-cmd", "git tag*"];
+    // Not installed anywhere: the note is right.
+    let out = run(&sub, &rule, "");
+    assert!(out.contains("nomd init --hooks"), "{out}");
+    run(d, &["init", "--hooks"], "");
+    let out = run(&sub, &rule, "");
+    assert!(!out.contains("nomd init --hooks"), "{out}");
+    let out = run(&sub, &["rule", "when", "1", "--cmd", "git push*"], "");
+    assert!(!out.contains("nomd init --hooks"), "{out}");
+
+    // The server's instructions: the pointer, not the whole guide.
+    let hello = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "test", "version": "0"},
+        },
+    });
+    let answer = |cwd: &Path| {
+        let out = run(cwd, &["mcp"], &format!("{hello}\n"));
+        let line: serde_json::Value = serde_json::from_str(out.lines().next().unwrap()).unwrap();
+        line["result"]["instructions"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(answer(&sub), nomd_core::context::GUIDE_POINTER);
+
+    // The start hook is there and did not run: the message says so.
+    let message = serde_json::json!({
+        "session_id": "s", "cwd": sub, "hook_event_name": "UserPromptSubmit", "prompt": "hello",
+    });
+    let out = run(&sub, &["hook", "prompt"], &message.to_string());
+    assert!(out.contains("did not reach this conversation"), "{out}");
+
+    // One path for one file, whichever folder the command runs in.
+    std::fs::write(sub.join("TODO.md"), "- [ ] Write the parser\n").unwrap();
+    for (cwd, file) in [(d, "sub/TODO.md"), (&*sub, "TODO.md")] {
+        let out = run(cwd, &["import-md", file], "");
+        assert!(out.starts_with("sub/TODO.md ("), "{out}");
+        let out = run(cwd, &["md", "scan"], "");
+        assert!(out.contains("sub/TODO.md"), "{out}");
+    }
+    run(&sub, &["add", "Parser", "--file", "TODO.md"], "");
+    let out = run(&sub, &["search", "Parser"], "");
+    let id = out.split('#').nth(1).unwrap().split(' ').next().unwrap();
+    let out = run(&sub, &["show", id], "");
+    assert!(out.contains("file: sub/TODO.md"), "{out}");
+}
+
 #[test]
 fn file_adds_and_removes_references() {
     let dir = tempfile::tempdir().unwrap();

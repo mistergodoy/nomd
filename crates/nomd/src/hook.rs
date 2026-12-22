@@ -870,6 +870,7 @@ fn handle(
     let compaction = compaction.map(|(token, _)| token);
     // From here on, `cwd` is where git is read: the event's folder, or the
     // worktree whose database knows the session (#261).
+    let explicit = place.explicit;
     let (path, mut store, cwd) = open(place, session, until, wait.whole)?;
     // When the hook started, for the session's log (#499).
     let mark = store.call_mark()?;
@@ -1141,7 +1142,10 @@ fn handle(
                     // gets to record its context after the notice finds it
                     // there and records nothing.
                     None => store.atomically(|store| {
-                        let missed = missed_start(store, &cwd, harness)?;
+                        let missed = {
+                            let found = (!explicit).then_some(path.as_path());
+                            missed_start(store, &cwd, found, harness)?
+                        };
                         if let Some(line) = missed {
                             store.record_text(
                                 "prompt",
@@ -1471,16 +1475,19 @@ fn gate_open(name: &str) -> bool {
 fn missed_start(
     store: &Store,
     cwd: &Path,
+    found: Option<&Path>,
     harness: Harness,
 ) -> nomd_core::Result<Option<&'static str>> {
     if store.guide_given()? || store.text_given(Piece::MissedStart)? {
         return Ok(None);
     }
+    // No worktree: outside git, where the hooks are in the folder of the
+    // database `found` from `cwd` (#575).
     let root = store
         .actor()
         .worktree
         .as_deref()
-        .map_or_else(|| cwd.to_owned(), PathBuf::from);
+        .map_or_else(|| location::root_outside_git(cwd, found), PathBuf::from);
     Ok(harness.start_hook_installed(&root).then_some(MISSED_START))
 }
 

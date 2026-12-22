@@ -76,6 +76,29 @@ pub fn find(cwd: &Path) -> io::Result<Option<PathBuf>> {
     places(cwd, git::info(cwd).as_ref(), Reach::Own).nearest()
 }
 
+/// The root of the project a command run in `dir` works in (#575), which
+/// the paths it records are from and whose settings hold the hooks: in
+/// git, the root of the worktree; outside it, the folder that holds the
+/// `.nomd` of the database `found` from `dir` ([`find`]), which may be one
+/// above. `dir` itself when there is none to tell: a database given with
+/// `--db` (`None`), which may be anywhere.
+pub fn root(dir: &Path, found: Option<&Path>) -> PathBuf {
+    match git::info(dir) {
+        Some(g) => g.toplevel,
+        None => root_outside_git(dir, found),
+    }
+}
+
+/// [`root`] for a `dir` already known to be outside git.
+pub fn root_outside_git(dir: &Path, found: Option<&Path>) -> PathBuf {
+    found
+        .and_then(Path::parent)
+        .filter(|folder| folder.file_name() == Some(LOCAL_DIR.as_ref()))
+        .and_then(Path::parent)
+        .unwrap_or(dir)
+        .to_owned()
+}
+
 /// The database [`find`] would find, read from the `.git` entries on the
 /// way up instead of asking git (#202): a hook that runs before every
 /// shell command cannot pay for a git process (about 40 ms on Windows).

@@ -1490,11 +1490,6 @@ fn in_cargo_target(exe: &Path) -> bool {
     })
 }
 
-/// The root of the worktree `dir` is in; outside git, `dir`.
-fn root_of(dir: &Path) -> PathBuf {
-    git::info(dir).map_or_else(|| dir.to_path_buf(), |g| g.toplevel)
-}
-
 /// Branch and worktree of `cwd`, as recorded on writes.
 pub(crate) fn location_of(cwd: &Path) -> (Option<String>, Option<String>) {
     let git = git::info(cwd);
@@ -1673,7 +1668,8 @@ fn run(cli: Cli, name: &str) -> Result<()> {
     }
 
     if let Command::Mcp { harness } = cli.command {
-        return mcp::serve(store, path, dir, harness);
+        let root = location::root(&dir, (!explicit).then_some(path.as_path()));
+        return mcp::serve(store, path, dir, root, harness);
     }
     // In a session, the command goes into its log (#499), with what it
     // failed with; the time and the last event before it, so it comes
@@ -1682,7 +1678,7 @@ fn run(cli: Cli, name: &str) -> Result<()> {
         Some(_) => Some(store.call_mark()?),
         None => None,
     };
-    let result = dispatch(cli.command, &mut store, &path, &dir, &cwd);
+    let result = dispatch(cli.command, &mut store, &path, explicit, &dir, &cwd);
     if let Some(mark) = mark {
         let error = result.as_ref().err().map(|e| format!("{e:#}"));
         let args = command_line();
@@ -1760,15 +1756,19 @@ fn command_line() -> String {
 
 /// Runs a command other than init, hook, web, mcp and eval, on the
 /// database at `path`. Git and the project's files are read in `dir`, the
-/// worktree the database was found from ([`hook::locate`], #455); the
-/// paths the command line gives are from `cwd`.
+/// worktree the database was found from ([`hook::locate`], #455), or given
+/// with `--db` (`explicit`); the paths the command line gives are from
+/// `cwd`, and recorded from the project's root ([`location::root`]).
 fn dispatch(
     command: Command,
     store: &mut Store,
     path: &Path,
+    explicit: bool,
     dir: &Path,
     cwd: &Path,
 ) -> Result<()> {
+    // Asked only by the commands that need it: it runs git.
+    let root = || location::root(dir, (!explicit).then_some(path));
     match command {
         Command::Init { .. }
         | Command::Hook { .. }
@@ -1902,7 +1902,7 @@ fn dispatch(
             };
             new.parent_id = parent;
             new.permanent = permanent;
-            let root = root_of(dir);
+            let root = root();
             new.refs = files
                 .iter()
                 .map(|f| (RefKind::File, file_ref(&root, Some(cwd), f)))
@@ -2261,7 +2261,7 @@ fn dispatch(
                 return Err(e.into());
             }
         }
-        Command::Update(args) => update(store, args, &root_of(dir), cwd)?,
+        Command::Update(args) => update(store, args, &root(), cwd)?,
         Command::Tag { id, add, remove } => {
             // One write (#253): a tag refused keeps the ones --remove named.
             let patch = ItemPatch {
@@ -2281,7 +2281,7 @@ fn dispatch(
                 add_refs: add.into_iter().map(|f| (RefKind::File, f)).collect(),
                 ..Default::default()
             };
-            store.place_files(id, &mut patch, &root_of(dir), Some(cwd))?;
+            store.place_files(id, &mut patch, &root(), Some(cwd))?;
             if store.update_item(id, patch)? {
                 outln!("updated #{id}");
             } else {
@@ -2435,7 +2435,7 @@ fn dispatch(
             }
         }
         Command::Md { command } => {
-            let root = root_of(dir);
+            let root = root();
             let archive = store.md_archive_dir()?;
             match command {
                 MdCommand::Scan { apply, exclude } => {
@@ -2485,7 +2485,7 @@ fn dispatch(
                 let triggers = rule_triggers(&when, &when_cmd);
                 let id = store.create_rule_with(&scope, &text, always, &triggers)?;
                 outln!("created rule R{id}");
-                shell_hook_note(dir, &triggers);
+                shell_hook_note(&root(), &triggers);
             }
             RuleCommand::Edit {
                 id,
@@ -2521,7 +2521,7 @@ fn dispatch(
                     let list: Vec<String> = triggers.iter().map(ToString::to_string).collect();
                     outln!("R{id} comes with: {}", list.join(", "));
                 }
-                shell_hook_note(dir, &triggers);
+                shell_hook_note(&root(), &triggers);
             }
             RuleCommand::Ls { all } => out!("{}", render::rule_list(&store.list_rules(all)?)),
             RuleCommand::Off { id } => {
@@ -2625,7 +2625,7 @@ fn dispatch(
             }
         }
         Command::Stats { limit, baseline } => admin::stats(store, limit, &baseline)?,
-        Command::ImportMd { paths, apply } => admin::import_md(store, dir, cwd, &paths, apply)?,
+        Command::ImportMd { paths, apply } => admin::import_md(store, &root(), cwd, &paths, apply)?,
         Command::Handoff {
             summary: Some(summary),
             next: Some(next),
@@ -2923,9 +2923,8 @@ fn rule_triggers(words: &[String], commands: &[String]) -> Vec<nomd_core::RuleTr
 /// A command trigger needs the hook on shell commands, which `init
 /// --hooks` installs only for rules that have one (#202): the note when
 /// it is missing ([`hook::shell_hook_note`]).
-fn shell_hook_note(cwd: &Path, triggers: &[nomd_core::RuleTrigger]) {
-    let root = git::info(cwd).map_or_else(|| cwd.to_path_buf(), |g| g.toplevel);
-    if let Some(note) = hook::shell_hook_note(&root, triggers) {
+fn shell_hook_note(root: &Path, triggers: &[nomd_core::RuleTrigger]) {
+    if let Some(note) = hook::shell_hook_note(root, triggers) {
         outln!("{note}");
     }
 }

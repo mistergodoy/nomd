@@ -487,17 +487,16 @@ fn changed_since_scan(
     out
 }
 
-/// `nomd import-md`. Each file is recorded by its path from the root of
-/// the worktree of `dir` (the database's, #455), however it was given
-/// from `cwd` (#352).
+/// `nomd import-md`. Each file is recorded by its path from `root`, the
+/// project's (`location::root`; the database's, #455), however it was
+/// given from `cwd` (#352).
 pub fn import_md(
     store: &mut Store,
-    dir: &Path,
+    root: &Path,
     cwd: &Path,
     paths: &[PathBuf],
     apply: bool,
 ) -> Result<()> {
-    let root = git::info(dir).map_or_else(|| dir.to_path_buf(), |g| g.toplevel);
     let files = md_files(paths)?;
     if files.is_empty() {
         outln!("(no markdown files)");
@@ -518,7 +517,7 @@ pub fn import_md(
         if let Some(why) = lost {
             bail!("{}: {why}; save it as UTF-8", file.display());
         }
-        let source = source_path(&root, cwd, &file);
+        let source = source_path(root, cwd, &file);
         let path = Path::new(&source);
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         let stem = path.file_stem().and_then(|n| n.to_str()).unwrap_or(name);
