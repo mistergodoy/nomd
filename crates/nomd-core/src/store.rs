@@ -22,10 +22,11 @@ use crate::{Error, Result, db, secrets};
 /// SQL expression for "now" in the stored format.
 pub(crate) const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%SZ','now')";
 
-/// The columns [`item_from_row`] reads. The last one lists the active
-/// branches that wrote to the item (`Item::pending_on`, #148): never the
-/// base branch, and none while the base is unknown (`nullif` makes the
-/// comparison NULL for both).
+/// The columns [`item_from_row`] reads. The one before the last lists
+/// the active branches that wrote to the item (`Item::pending_on`, #148):
+/// never the base branch, and none while the base is unknown (`nullif`
+/// makes the comparison NULL for both). The last one is `Item::unapproved`
+/// (#619).
 pub(crate) const ITEM_COLUMNS: &str = "i.id, i.kind, i.title, i.body, i.status, i.blocked_reason, \
     i.priority, i.parent_id, i.archived, i.permanent, i.origin_branch, i.claimed_by, \
     i.claimed_at, i.created_at, i.updated_at, i.closed_at, i.due, i.every, i.resolution, \
@@ -39,7 +40,13 @@ pub(crate) const ITEM_COLUMNS: &str = "i.id, i.kind, i.title, i.body, i.status, 
                                 WHERE x.target_type = 'branch' AND x.target_id = b.name \
                                   AND x.field = 'state' AND x.new_value <> 'active'), 0) \
           AND ((e.target_type = 'item' AND e.target_id = CAST(i.id AS TEXT)) \
-            OR (e.target_type IN ('tag', 'ref') AND e.target_id LIKE i.id || ':%'))))";
+            OR (e.target_type IN ('tag', 'ref') AND e.target_id LIKE i.id || ':%')))), \
+    (i.resolution IS NOT NULL AND i.status NOT IN ('done', 'review') \
+      AND coalesce((SELECT e.new_value = 'review' FROM events e \
+        WHERE e.target_type = 'item' AND e.target_id = CAST(i.id AS TEXT) \
+          AND e.field = 'status' AND e.new_value IN ('done', 'review') \
+          AND e.reverted_at IS NULL \
+        ORDER BY e.id DESC LIMIT 1), 0))";
 
 /// SQL condition: the delivery `j` (an alias of `injections`) holds the
 /// handoff of session `id` (an SQL expression) as its text is now, with
@@ -71,7 +78,7 @@ pub(crate) fn handoff_seen(j: &str, id: &str) -> String {
 
 /// How many columns [`ITEM_COLUMNS`] has: the index of the first one a
 /// query adds after them.
-pub(crate) const ITEM_COLUMN_COUNT: usize = 23;
+pub(crate) const ITEM_COLUMN_COUNT: usize = 24;
 
 /// Most urgent first (#178): by priority; inside one, bugs, then debts,
 /// then tasks, then the rest (`Kind::rank`); then the oldest.
@@ -4349,6 +4356,7 @@ pub(crate) fn item_from_row(r: &Row<'_>) -> rusqlite::Result<Item> {
             .get::<_, Option<String>>(22)?
             .map(|s| s.split(',').map(str::to_owned).collect())
             .unwrap_or_default(),
+        unapproved: r.get(23)?,
     })
 }
 

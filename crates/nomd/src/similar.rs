@@ -2191,6 +2191,7 @@ mod tests {
             choices: Vec::new(),
             owner_wait: false,
             pending_on: Vec::new(),
+            unapproved: false,
         }
     }
 

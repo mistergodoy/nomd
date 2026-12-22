@@ -201,7 +201,7 @@ pub fn export(store: &Store) -> Result<String> {
             out.push('\n');
             indented(
                 &mut out,
-                &format!("{}{r}", crate::render::resolution_label(i.status)),
+                &format!("{}{r}", crate::render::resolution_label(i)),
             );
         }
     }

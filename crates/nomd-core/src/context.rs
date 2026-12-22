@@ -1941,7 +1941,7 @@ fn item_block(i: &Item) -> std::result::Result<String, String> {
         }
     }
     if let Some(r) = &i.resolution {
-        let r = format!("{}{r}", render::resolution_label(i.status));
+        let r = format!("{}{r}", render::resolution_label(i));
         for line in r.lines() {
             let _ = write!(out, "\n    {line}");
         }

@@ -2436,12 +2436,14 @@ fn item(store: &Store, id: i64, q: &Query, refused: Option<&Refused>) -> Res {
     }
     // What was done (#225), from the resolution given when it closed. A
     // discarded item that carries one was done (or submitted) and then
-    // discarded, not reopened (#405).
+    // discarded, not reopened (#405); one that left the review without
+    // being approved never ended (#619).
     if let Some(r) = &i.resolution {
         let title = match i.status {
             Status::Done => t("How it ended"),
             Status::Review => t("Submitted for review"),
             Status::Discarded => t("What was done (before it was discarded)"),
+            _ if i.unapproved => t("Submitted for review (not approved)"),
             _ => t("How it ended (before it was reopened)"),
         };
         let _ = write!(
@@ -7222,7 +7224,13 @@ mod tests {
                 .split("<h2>")
                 .filter_map(|h| h.split_once("</h2>"))
                 .map(|(h, _)| h.to_owned())
-                .find(|h| h.contains("ended") || h.contains("done") || h.contains("feito"))
+                .find(|h| {
+                    h.contains("ended")
+                        || h.contains("done")
+                        || h.contains("feito")
+                        || h.contains("approved")
+                        || h.contains("aprovado")
+                })
                 .unwrap()
         };
         assert_eq!(heading(&s, &format!("/item/{done}")), "How it ended");
@@ -7249,6 +7257,23 @@ mod tests {
         assert_eq!(
             heading(&s, &format!("/item/{submitted}")),
             "What was done (before it was discarded)"
+        );
+        // Returned from review: never ended, nor reopened (#619).
+        let returned = s
+            .create_item(NewItem::new(Kind::Task, "Returned one"))
+            .unwrap();
+        s.start_item(Some(returned), &holder).unwrap();
+        s.submit_review(returned, Some("Fixed in abc123"), Some(&kept))
+            .unwrap();
+        s.set_status(returned, Status::Open, Some("no test"))
+            .unwrap();
+        assert_eq!(
+            heading(&s, &format!("/item/{returned}")),
+            "Submitted for review (not approved)"
+        );
+        assert_eq!(
+            heading(&s, &format!("/pt/item/{returned}")),
+            "Enviado para revisão (não aprovado)"
         );
     }
 

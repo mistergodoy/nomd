@@ -263,11 +263,14 @@ pub fn detail(d: &ItemDetail) -> String {
 
 /// How the resolution is introduced (#225): `Done:` on a done item;
 /// `Submitted for review:` on one in review (#553), the resolution it
-/// proposes; `Done before:` on one reopened or discarded since (#405).
-pub fn resolution_label(status: crate::model::Status) -> &'static str {
-    match status {
+/// proposes; `Submitted for review, not approved:` on one that left the
+/// review without being done (#619); `Done before:` on one reopened or
+/// discarded since (#405).
+pub fn resolution_label(i: &Item) -> &'static str {
+    match i.status {
         crate::model::Status::Done => "Done: ",
         crate::model::Status::Review => "Submitted for review: ",
+        _ if i.unapproved => "Submitted for review, not approved: ",
         _ => "Done before: ",
     }
 }
@@ -337,7 +340,7 @@ pub fn detail_with(d: &ItemDetail, history: History) -> String {
         let _ = writeln!(out, "\n{body}");
     }
     if let Some(r) = &i.resolution {
-        let _ = writeln!(out, "\n{}{r}", resolution_label(i.status));
+        let _ = writeln!(out, "\n{}{r}", resolution_label(i));
     }
     if !d.children.is_empty() {
         let _ = writeln!(out, "\nchildren:");

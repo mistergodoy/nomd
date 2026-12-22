@@ -305,6 +305,12 @@ pub struct Item {
     /// wrote to the item: what it shows from them may still be reverted
     /// (#148).
     pub pending_on: Vec<String>,
+    /// The resolution is what was submitted for review and never approved
+    /// (#619): of `done` and `review`, the last status the item had is
+    /// `review`. Tells work returned from review, put to the owner or
+    /// discarded there from work done and then reopened, which keep the
+    /// resolution alike. A change a branch discard reverted does not count.
+    pub unapproved: bool,
 }
 
 impl Item {

@@ -2373,3 +2373,54 @@ fn done_and_review_see_the_item_as_their_write_finds_it() {
     assert_eq!(i.status, Status::Done);
     assert!(i.resolution.unwrap().starts_with("lexer written elsewhere"));
 }
+
+/// What was submitted for review and not approved is not shown as done
+/// before (#619): returned, put to the owner or discarded. Work done and
+/// reopened is, also after a review of it that a branch discard reverted.
+#[test]
+fn a_submission_not_approved_is_not_done_before() {
+    const NOT_APPROVED: &str = "Submitted for review, not approved: written";
+    let mut s = store();
+    s.set_location(Some("main".into()), Some("/wt/main".into()));
+    let one = s.start_session(Some("one")).unwrap();
+    let holder = session_holder(one);
+    let submitted = |s: &mut Store, title: &str| {
+        let id = task(s, title);
+        s.start_item(Some(id), &holder).unwrap();
+        s.submit_review(id, Some("written"), Some(&nothing()))
+            .unwrap();
+        id
+    };
+    let shown = |s: &Store, id| nomd_core::render::detail(&s.show(id).unwrap());
+
+    let returned = submitted(&mut s, "Returned");
+    assert!(shown(&s, returned).contains("Submitted for review: written"));
+    s.set_status(returned, Status::Open, Some("no docs"))
+        .unwrap();
+    assert!(shown(&s, returned).contains(NOT_APPROVED));
+    let asked = submitted(&mut s, "Asked");
+    s.ask_owner(asked, "Which one?", &choices(&[("A", ""), ("B", "")]))
+        .unwrap();
+    assert!(shown(&s, asked).contains(NOT_APPROVED));
+    let discarded = submitted(&mut s, "Discarded");
+    s.set_status(discarded, Status::Discarded, None).unwrap();
+    assert!(shown(&s, discarded).contains(NOT_APPROVED));
+
+    let done = task(&mut s, "Done");
+    s.start_item(Some(done), &holder).unwrap();
+    s.finish_item(done, Some("first"), Some(&nothing()))
+        .unwrap();
+    s.set_status(done, Status::Open, None).unwrap();
+    assert!(shown(&s, done).contains("Done before: first"));
+    s.set_location(Some("feat".into()), Some("/wt/feat".into()));
+    s.start_item(Some(done), &holder).unwrap();
+    s.submit_review(done, Some("written"), Some(&nothing()))
+        .unwrap();
+    s.set_status(done, Status::Open, Some("no docs")).unwrap();
+    assert!(shown(&s, done).contains(NOT_APPROVED));
+    s.set_location(Some("main".into()), Some("/wt/main".into()));
+    let plan = s.discard_branch("feat").unwrap();
+    assert!(plan.conflicts.is_empty(), "{:?}", plan.conflicts);
+    let after = shown(&s, done);
+    assert!(after.contains("Done before: first"), "{after}");
+}
