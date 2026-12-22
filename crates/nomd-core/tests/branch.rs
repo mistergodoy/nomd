@@ -1,4 +1,8 @@
+use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::Path;
+use std::sync::{Mutex, mpsc};
+use std::time::Duration;
 
 use nomd_core::branch::Verdict;
 use nomd_core::{Actor, ItemPatch, Kind, LinkKind, NewItem, Status, Store, process};
@@ -37,6 +41,90 @@ fn on(s: &mut Store, branch: &str) {
 
 fn task(s: &mut Store, kind: Kind, title: &str) -> i64 {
     s.create_item(NewItem::new(kind, title)).unwrap()
+}
+
+/// How long a test that runs git or opens a database file may take (#542):
+/// seconds alone, over a minute on a machine at 100% of CPU. Only a test
+/// that will not end reaches it.
+const LIMIT: Duration = Duration::from_secs(15 * 60);
+
+/// The last git command each running test asked for, by the test's name.
+static LAST_GIT: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+
+/// The running test's name: libtest gives it to the test's thread (with
+/// `--test-threads=1` that is the main thread, `main`).
+fn test_name() -> String {
+    std::thread::current().name().unwrap_or("?").to_owned()
+}
+
+fn note_git(args: &[&str]) {
+    LAST_GIT
+        .lock()
+        .unwrap()
+        .insert(test_name(), format!("git {}", args.join(" ")));
+}
+
+/// #542: this binary once ran for two hours with nothing saying where it
+/// was. While what this returns lives, the test has `limit` to end; past
+/// it, the binary exits with 101, saying which test and the last git
+/// command it asked for. The whole binary: nothing ends a thread that
+/// waits (on a git, a lock, a pipe). A git left waiting is not ended, so it
+/// can still be looked at. Not covered: libtest itself waiting
+/// to print a result to a stdout no one reads, after the test ended.
+fn time_limit(limit: Duration) -> mpsc::Sender<()> {
+    let (running, ended) = mpsc::channel();
+    let test = test_name();
+    std::thread::spawn(move || {
+        // The sender dropped (the test ended, or panicked) is Disconnected.
+        if ended.recv_timeout(limit) != Err(mpsc::RecvTimeoutError::Timeout) {
+            return;
+        }
+        // Written apart: with stderr in a pipe no one reads, the write
+        // would wait too. Not eprintln!, which libtest captures.
+        let (said, wait) = mpsc::channel();
+        std::thread::spawn(move || {
+            let last = LAST_GIT
+                .try_lock()
+                .ok()
+                .and_then(|l| l.get(&test).cloned())
+                .unwrap_or_else(|| "none".into());
+            let _ = writeln!(
+                std::io::stderr(),
+                "test {test} did not end in {limit:?} (#542); last git command: {last}"
+            );
+            let _ = said.send(());
+        });
+        let _ = wait.recv_timeout(Duration::from_secs(5));
+        std::process::exit(101);
+    });
+    running
+}
+
+/// #542: a test that does not end takes the binary down at its limit, and
+/// the output says which one and its last git command. Run again in a
+/// child, where it waits for longer than the limit it gets.
+#[test]
+fn a_test_that_does_not_end_is_named_at_its_limit() {
+    const HANG: &str = "NOMD_TEST_BRANCH_HANG";
+    const NAME: &str = "a_test_that_does_not_end_is_named_at_its_limit";
+    if std::env::var_os(HANG).is_some() {
+        let _limit = time_limit(Duration::from_millis(100));
+        note_git(&["status", "-q"]);
+        std::thread::sleep(Duration::from_secs(120));
+        return;
+    }
+    let out = process::command(std::env::current_exe().unwrap())
+        .args([NAME, "--exact", "--test-threads=2"])
+        .env(HANG, "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(101), "{stderr}");
+    assert!(
+        stderr.contains(&format!("test {NAME} did not end"))
+            && stderr.contains("last git command: git status -q"),
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -816,6 +904,7 @@ fn merge_keeps_everything() {
 }
 
 fn git(dir: &Path, args: &[&str]) {
+    note_git(args);
     let out = process::command("git")
         .args(args)
         .current_dir(dir)
@@ -854,6 +943,7 @@ fn seen(s: &mut Store, dir: &Path) -> String {
 /// merged.
 #[test]
 fn a_session_that_left_its_branch_does_not_merge_it() {
+    let _limit = time_limit(LIMIT);
     let tmp = tempfile::tempdir().unwrap();
     let repo = &tmp.path().join("repo");
     std::fs::create_dir(repo).unwrap();
@@ -919,6 +1009,7 @@ fn a_session_that_left_its_branch_does_not_merge_it() {
 
 #[test]
 fn review_reads_the_repository() {
+    let _limit = time_limit(LIMIT);
     let tmp = tempfile::tempdir().unwrap();
     let repo = &tmp.path().join("repo");
     std::fs::create_dir(repo).unwrap();
@@ -1040,6 +1131,7 @@ fn verdict(s: &Store, dir: &Path, name: &str) -> Verdict {
 /// from where HEAD left it or from a session that saw it, for its own.
 #[test]
 fn an_old_departure_does_not_merge_a_branch() {
+    let _limit = time_limit(LIMIT);
     let tmp = tempfile::tempdir().unwrap();
     let (repo, mut s, _) = repository(&tmp);
     let repo = &repo;
@@ -1104,6 +1196,7 @@ fn an_old_departure_does_not_merge_a_branch() {
 /// `git` with its clock at `date`: the reflog's entries and the commits
 /// are dated then.
 fn git_at(dir: &Path, date: &str, args: &[&str]) {
+    note_git(args);
     let out = process::command("git")
         .args(args)
         .env("GIT_COMMITTER_DATE", date)
@@ -1127,6 +1220,7 @@ fn git_at(dir: &Path, date: &str, args: &[&str]) {
 /// following the rename.
 #[test]
 fn what_a_name_did_before_the_branch_was_written_on_does_not_count() {
+    let _limit = time_limit(LIMIT);
     let tmp = tempfile::tempdir().unwrap();
     let (repo, mut s, first) = repository(&tmp);
     let repo = &repo;
@@ -1507,6 +1601,7 @@ fn an_undone_change_is_not_a_change_elsewhere_for_the_next_discard() {
 /// wrote for its own pending work.
 #[test]
 fn a_store_opened_before_the_base_changed_writes_on_the_new_one() {
+    let _limit = time_limit(LIMIT);
     let tmp = tempfile::tempdir().unwrap();
     let db = tmp.path().join("state.db");
     let on = |b: &str| Actor {
@@ -1552,6 +1647,7 @@ fn a_store_opened_before_the_base_changed_writes_on_the_new_one() {
 /// verify takes it out.
 #[test]
 fn the_base_is_never_a_branch_to_resolve() {
+    let _limit = time_limit(LIMIT);
     use nomd_core::verify::VerifyOptions;
 
     let tmp = tempfile::tempdir().unwrap();
