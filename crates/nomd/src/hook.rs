@@ -2315,18 +2315,26 @@ pub fn shell_hook_note(root: &Path, triggers: &[nomd_core::RuleTrigger]) -> Opti
         return None;
     }
     let codex = crate::codex::start_hook_installed(root);
-    let mut run = Vec::new();
+    let missing = |harness: Harness, run: &str| {
+        // Named by its tools: the PreToolUse on nomd's own MCP tools was
+        // taken for this one (#708).
+        format!(
+            "PreToolUse on {}: run `{run}` to add it",
+            harness.shell_tools().join(", ")
+        )
+    };
+    let mut hooks = Vec::new();
     if (!codex || start_hook_installed(root)) && !shell_hook_installed(root) {
-        run.push("`nomd init --hooks`");
+        hooks.push(missing(Harness::ClaudeCode, "nomd init --hooks"));
     }
     if codex && !crate::codex::shell_hook_installed(root) {
-        run.push("`nomd init --harness codex`");
+        hooks.push(missing(Harness::Codex, "nomd init --harness codex"));
     }
-    (!run.is_empty()).then(|| {
+    (!hooks.is_empty()).then(|| {
         format!(
-            "note: the hook that runs before shell commands is not installed here; run {} to \
-             add it",
-            run.join(" and ")
+            "note: this command trigger will not fire: the hook that runs before shell commands \
+             is not installed here (a PreToolUse on mcp__nomd__ tools is another hook). Missing: {}",
+            hooks.join("; ")
         )
     })
 }

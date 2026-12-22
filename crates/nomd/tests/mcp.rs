@@ -3457,8 +3457,10 @@ fn a_command_trigger_without_the_hook_on_shell_commands_says_so() {
                "hooks": [{"type": "command", "command": "nomd hook pre-tool-use"}]})
     };
     pre_tool_use(json!([group("mcp__nomd__.*")]));
-    let note = "note: the hook that runs before shell commands is not installed here; \
-                run `nomd init --hooks` to add it";
+    let note = "note: this command trigger will not fire: the hook that runs before shell \
+                commands is not installed here (a PreToolUse on mcp__nomd__ tools is another \
+                hook). Missing: PreToolUse on Bash, PowerShell, Monitor: run \
+                `nomd init --hooks` to add it";
 
     let mut c = Client::spawn(&db);
     c.request(
