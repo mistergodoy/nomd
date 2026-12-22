@@ -182,17 +182,19 @@ impl Choice {
 
     /// The column `items.choices`: one per line, the label, a tab, the
     /// text, and for one that defers the item another tab and `wait`
-    /// (#595). `None` for none.
+    /// (#595). Label and text are trimmed: a tab or a line break at the
+    /// end of a label would move the columns (#614). `None` for none.
     pub fn stored(choices: &[Choice]) -> Option<String> {
         (!choices.is_empty()).then(|| {
             choices
                 .iter()
                 .map(|c| {
-                    let text = c.text.as_deref().unwrap_or("");
+                    let label = c.label.trim();
+                    let text = c.text.as_deref().unwrap_or("").trim();
                     if c.wait {
-                        format!("{}\t{text}\t{}", c.label, Self::WAIT)
+                        format!("{label}\t{text}\t{}", Self::WAIT)
                     } else {
-                        format!("{}\t{text}", c.label)
+                        format!("{label}\t{text}")
                     }
                 })
                 .collect::<Vec<_>>()

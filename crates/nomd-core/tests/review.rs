@@ -2167,6 +2167,66 @@ fn alternatives_that_wait_are_stored_and_read_back() {
     );
 }
 
+/// A label and a text that only joined read as a secret are refused when
+/// asked, not when the owner picks them; a question kept from before that
+/// check still takes its answer, the reason masked (#614).
+#[test]
+fn an_alternative_that_joined_reads_as_a_secret_never_stops_the_answer() {
+    let mut s = store();
+    let a = task(&mut s, "Rotate the key");
+    for deferring in [false, true] {
+        let mut second = Choice::new("token", Some("release-2026".into()));
+        second.wait = deferring;
+        let e = invalid(s.ask_owner(a, "Which?", &[Choice::new("now", None), second]));
+        assert!(
+            e.contains("the alternative \"token\"") && !e.contains("release-2026"),
+            "{e}"
+        );
+    }
+    assert_eq!(s.get_item(a).unwrap().status, Status::Open);
+
+    s.ask_owner(
+        a,
+        "Which?",
+        &[
+            Choice::new("now", None),
+            Choice::new("later", None).waiting(),
+        ],
+    )
+    .unwrap();
+    s.connection()
+        .execute(
+            "UPDATE items SET choices = ?1 WHERE id = ?2",
+            ("now\t\ntoken\trelease-2026\twait", a),
+        )
+        .unwrap();
+    let r = s
+        .answer_owner(a, &OwnerAnswer::Choice(1, None), "web", false)
+        .unwrap();
+    assert_eq!(r.status, Status::Blocked);
+    let why = s.get_item(a).unwrap().blocked_reason.unwrap();
+    assert!(
+        why.starts_with("the owner chose to wait (") && why.contains("): token: [secret: "),
+        "{why}"
+    );
+}
+
+/// A tab or a line break around a label does not move the columns (#614).
+#[test]
+fn alternatives_are_stored_trimmed() {
+    let cs = [
+        Choice::new("publish\t", Some("wait".into())),
+        Choice::new("later\n", Some(" next week ".into())).waiting(),
+    ];
+    assert_eq!(
+        Choice::parse(Choice::stored(&cs).as_deref()),
+        [
+            Choice::new("publish", Some("wait".into())),
+            Choice::new("later", Some("next week".into())).waiting()
+        ]
+    );
+}
+
 /// A decision or note never waits on the owner nor goes to review; the
 /// owner's answer is refused with a secret in it.
 #[test]

@@ -5111,7 +5111,10 @@ fn owner_said(
                 if let Some(more) = comment.filter(|m| !m.contains(crate::render::is_line_break)) {
                     why.push_str(&format!("; {more}"));
                 }
-                *wait = Some(why);
+                // An alternative asked before #614 may read as a secret
+                // with its label joined to its text: masked, so that the
+                // owner's answer is never refused for it.
+                *wait = Some(secrets::mask(&why).into_owned());
             }
             match comment {
                 Some(more) => format!("{}\n{more}", choice_line(*i, c)),
@@ -5141,7 +5144,8 @@ fn owner_said(
 
 /// Refuses alternatives for the owner that cannot be shown or picked
 /// apart: fewer than two or more than [`Choice::MAX`], a blank or long
-/// label, a line break or tab, two with one label, a secret.
+/// label, a line break or tab, two with one label, a secret (also in the
+/// label and the text joined, as the answer keeps them, #614).
 fn check_choices(choices: &[Choice]) -> Result<()> {
     if choices.len() < 2 {
         return Err(Error::invalid(
@@ -5180,6 +5184,15 @@ fn check_choices(choices: &[Choice]) -> Result<()> {
             }
             secrets::refuse("an alternative", part)?;
         }
+        // Label and text are kept joined once one is picked, which may
+        // read as a secret when neither does (`token`, `release-2026`):
+        // refused now, while it can be reworded, not when the owner
+        // answers (#614).
+        let joined = Choice::new(label, c.text.as_deref().map(|t| t.trim().to_owned()));
+        secrets::refuse(
+            &format!("the alternative {label:?}, joined to its text as \"label: text\","),
+            &choice_said(&joined),
+        )?;
         let key = label.to_lowercase();
         if seen.contains(&key) {
             return Err(Error::invalid(format!(
