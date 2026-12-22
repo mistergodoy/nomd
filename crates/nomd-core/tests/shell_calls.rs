@@ -140,3 +140,43 @@ fn rows_go_with_their_subagent_their_session_or_their_time() {
     s.end_session(None).unwrap();
     assert_eq!(rows(&s), 0);
 }
+
+/// The review of f968f23: a token in the command is not kept, and the nomd
+/// still finds its row.
+#[test]
+fn a_secret_of_the_command_is_not_kept() {
+    let mut s = store();
+    s.start_session(Some("cc")).unwrap();
+    let token = format!("ghp_{}", "aB3dE5fG7h".repeat(4));
+    let line = format!("nomd add t --body 'use {token}'");
+    assert_eq!(record(&mut s, Some("a1"), &line, Shell::Bash), 1);
+    let kept: String = s
+        .connection()
+        .query_row("SELECT command FROM shell_calls", [], |r| r.get(0))
+        .unwrap();
+    assert!(!kept.contains("ghp_"), "{kept}");
+    let run = args(&["add", "t", "--body", &format!("use {token}")]);
+    assert_eq!(s.take_shell_call(&run).unwrap(), Some(Some("a1".into())));
+}
+
+/// The review of f968f23: with the row not deleted (another connection
+/// holds the write lock), the command is still its subagent's.
+#[test]
+fn a_row_that_cannot_be_deleted_still_names_its_conversation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let mut s = Store::open(&path, Actor::default()).unwrap();
+    s.start_session(Some("cc")).unwrap();
+    record(&mut s, Some("a1"), "nomd ls", Shell::Bash);
+    s.connection()
+        .busy_timeout(std::time::Duration::ZERO)
+        .unwrap();
+    let other = Store::open(&path, Actor::default()).unwrap();
+    other.connection().execute_batch("BEGIN IMMEDIATE").unwrap();
+    let ls = args(&["ls"]);
+    assert_eq!(s.take_shell_call(&ls).unwrap(), Some(Some("a1".into())));
+    assert_eq!(rows(&s), 1);
+    other.connection().execute_batch("ROLLBACK").unwrap();
+    assert_eq!(s.take_shell_call(&ls).unwrap(), Some(Some("a1".into())));
+    assert_eq!(rows(&s), 0);
+}

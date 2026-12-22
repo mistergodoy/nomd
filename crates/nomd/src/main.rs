@@ -1646,9 +1646,10 @@ fn run(cli: Cli, name: &str) -> Result<()> {
         // not the subagent's. The hook before the shell command recorded
         // whose command runs this nomd; without that record (no hook on
         // shell commands, nomd started by a script), the main
-        // conversation's, as before. A failure to read it, or to take it
-        // (Codex's sandbox, where the database is read-only, #663), leaves
-        // the command to the main conversation, not without its work.
+        // conversation's, as before. A record it cannot delete (a lock, or
+        // Codex's sandbox, where the database is read-only, #663) still
+        // says whose it is; a failure to read it leaves the command to the
+        // main conversation, not without its work.
         let args: Vec<String> = std::env::args_os()
             .skip(1)
             .map(|a| a.to_string_lossy().into_owned())

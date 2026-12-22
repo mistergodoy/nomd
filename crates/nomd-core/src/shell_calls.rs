@@ -15,19 +15,22 @@
 //! rule has a command trigger, #202), which Claude Code tells the subagent
 //! that makes the call (`agent_id`), records each command of the line
 //! whose program is nomd ([`Store::record_shell_call`]): a row of
-//! `shell_calls` with its text from the program on and the shell that
-//! reads it, for the main conversation too. The nomd that runs takes the
-//! newest row of its session whose words are its own command line
-//! ([`Store::take_shell_call`]), deletes it, and works in that
-//! conversation.
+//! `shell_calls` with its words, written again as the shell that reads it
+//! quotes them, for the main conversation too. A word that holds a secret
+//! (a token in `--body`) is not kept: `$x` goes in its place, a value that
+//! matches any word, as does every word only the shell knows. The nomd
+//! that runs takes the newest row of its session whose words are its own
+//! command line ([`Store::take_shell_call`]), deletes it, and works in
+//! that conversation.
 //!
 //! The newest, not the oldest: a row whose nomd never ran (a permission
 //! denied, a command before it that failed, the side of `||` that did not
 //! run) stays, and the same words run later by another conversation would
 //! take it instead of their own. Two conversations whose lines with the
-//! same words are both waiting to run nomd may swap them. A row goes with
-//! the end of its subagent or of its session, or [`WINDOW`] after it was
-//! made.
+//! same words are both waiting to run nomd may swap them: nothing the nomd
+//! can read tells its command from the other's (#686). A row goes
+//! with the end of its subagent or of its session, or [`WINDOW`] after it
+//! was made.
 //!
 //! The words are read as the shell writes them ([`Shell`]), each command
 //! of the line on its own as the command triggers of rules read them
@@ -40,10 +43,10 @@
 
 use std::time::Duration;
 
-use rusqlite::params;
+use rusqlite::{Connection, params};
 
 use crate::context::{Shell, shell_commands, without_assignment, without_keyword};
-use crate::{Result, Store};
+use crate::{Result, Store, secrets};
 
 /// How long a row of `shell_calls` waits for the nomd of its command: an
 /// older one is no longer taken, and the next record deletes it. The hook
@@ -97,7 +100,7 @@ impl Store {
             conn.execute(
                 "INSERT INTO shell_calls(session_id, agent_id, shell, command)
                  VALUES (?1, ?2, ?3, ?4)",
-                params![session, agent, shell_name(shell), run],
+                params![session, agent, shell_name(shell), kept(run, shell)],
             )?;
         }
         Ok(runs.len())
@@ -111,42 +114,57 @@ impl Store {
     /// `Some(agent)`: found, `agent` the subagent, `None` for the main
     /// conversation; `None`: no such row (no hook, or nomd not started by
     /// a command it could read), or no session.
+    ///
+    /// The row is found again and deleted under the write lock: another
+    /// nomd may have taken it since it was read, and its id, then free,
+    /// may be a newer row's. When it cannot be deleted (the lock is not
+    /// given in time, or the database is read-only, as in Codex's sandbox),
+    /// the conversation is still the one read: what the command goes on to
+    /// write is not the main conversation's for that. The row stays, older
+    /// than any recorded later, until its subagent, its session or
+    /// [`WINDOW`] ends.
     pub fn take_shell_call(&mut self, args: &[String]) -> Result<Option<Option<String>>> {
         let Some(session) = self.actor().session_id else {
             return Ok(None);
         };
         self.check_atomic()?;
-        let conn = self.connection();
-        let rows = conn
-            .prepare(&format!(
-                "SELECT id, agent_id, shell, command FROM shell_calls
-                  WHERE session_id = ?1 AND at >= {}
-                  ORDER BY id DESC",
-                window_start()
-            ))?
-            .query_map([session], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, Option<String>>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (id, agent, shell, command) in rows {
-            let Some(shell) = parse_shell(&shell) else {
-                continue;
+        // Without the lock first: most commands have no row to delete.
+        let Some((_, read)) = newest(self.connection(), session, args)? else {
+            return Ok(None);
+        };
+        let taken = self.write_with(false, |w| {
+            let Some((id, agent)) = newest(w.conn, session, args)? else {
+                return Ok(None);
             };
-            // Another nomd with the same words may have taken it since:
-            // then the next one.
-            if runs_with(&command, shell, args)
-                && conn.execute("DELETE FROM shell_calls WHERE id = ?1", [id])? == 1
-            {
-                return Ok(Some(agent));
-            }
-        }
-        Ok(None)
+            w.conn
+                .execute("DELETE FROM shell_calls WHERE id = ?1", [id])?;
+            Ok(Some(agent))
+        });
+        Ok(taken.unwrap_or(Some(read)))
     }
+}
+
+/// The newest row of `session`, made within [`WINDOW`], whose words are
+/// nomd with the arguments `args`: its id and its conversation.
+fn newest(
+    conn: &Connection,
+    session: i64,
+    args: &[String],
+) -> Result<Option<(i64, Option<String>)>> {
+    let mut rows = conn.prepare(&format!(
+        "SELECT id, agent_id, shell, command FROM shell_calls
+          WHERE session_id = ?1 AND at >= {}
+          ORDER BY id DESC",
+        window_start()
+    ))?;
+    let mut rows = rows.query([session])?;
+    while let Some(r) = rows.next()? {
+        let (shell, command): (String, String) = (r.get(2)?, r.get(3)?);
+        if parse_shell(&shell).is_some_and(|shell| runs_with(&command, shell, args)) {
+            return Ok(Some((r.get(0)?, r.get(1)?)));
+        }
+    }
+    Ok(None)
 }
 
 /// The oldest time of a row still taken, in SQL.
@@ -180,6 +198,43 @@ fn nomd_runs(command: &str, shell: Shell) -> Vec<&str> {
         .map(from_program)
         .filter(|text| words(text, shell).first().is_some_and(is_nomd))
         .collect()
+}
+
+/// What a row keeps of `command`, a run of nomd from its program on: its
+/// words, in the quotes of `shell`, that [`words`] reads back the same. A
+/// word only the shell knows, or that a secret is in, is `$x`, which
+/// matches any ([`Word::Any`]); the program is `nomd`, however it was
+/// called. Secrets are looked for in the arguments together, as the
+/// session's log masks them (the name of one may be the word before its
+/// value), and in each apart.
+fn kept(command: &str, shell: Shell) -> String {
+    let words = words(command, shell);
+    let args = words.get(1..).unwrap_or_default();
+    let line = args.iter().map(Word::text).collect::<Vec<_>>().join(" ");
+    let found = secrets::scan(&line);
+    let mut out = "nomd".to_owned();
+    let mut at = 0;
+    for word in args {
+        let end = at + word.text().len();
+        out.push(' ');
+        match word {
+            Word::Text(t)
+                if !found.iter().any(|s| s.start < end && s.end > at)
+                    && secrets::scan(t).is_empty() =>
+            {
+                let quote = match shell {
+                    Shell::Bash => r"'\''",
+                    Shell::PowerShell => "''",
+                };
+                out.push('\'');
+                out.push_str(&t.replace('\'', quote));
+                out.push('\'');
+            }
+            _ => out.push_str("$x"),
+        }
+        at = end + 1;
+    }
+    out
 }
 
 /// A command of a line without the shell keywords (`then`, `!`) and the
@@ -471,6 +526,7 @@ mod tests {
             text(&["nomd", "show", "5"])
         );
         assert_eq!(bash("nomd show 5 2>"), text(&["nomd", "show", "5"]));
+        assert_eq!(bash("nomd show 5 > out.txt"), text(&["nomd", "show", "5"]));
         assert_eq!(bash("nomd show 5 >>log"), text(&["nomd", "show", "5"]));
         assert_eq!(bash("nomd ls <<< x -s"), text(&["nomd", "ls", "-s"]));
         // What only the shell knows matches any word.
@@ -533,6 +589,44 @@ mod tests {
             vec![r"'C:\bin\NOMD.EXE' show 5"]
         );
         assert!(ps("Write-Output 'nomd show 5'").is_empty());
+    }
+
+    #[test]
+    fn what_a_row_keeps_reads_back_the_same_without_its_secrets() {
+        for (shell, command) in [
+            (
+                Shell::Bash,
+                r#"~/bin/nomd add "it's" '' 'a "b" $5 \ `' x\ y > out"#,
+            ),
+            (
+                Shell::PowerShell,
+                r#"nomd add 'it''s' "" 'a "b" $5 `' C:\x"#,
+            ),
+        ] {
+            let (was, is) = (words(command, shell), words(&kept(command, shell), shell));
+            assert_eq!(is[0], Word::Text("nomd".into()));
+            assert_eq!(is[1..], was[1..], "{command}");
+        }
+        assert_eq!(
+            kept(r#"nomd add t --body "$(cat <<'EOF'"#, Shell::Bash),
+            "nomd 'add' 't' '--body' $x"
+        );
+        let token = format!("ghp_{}", "aB3dE5fG7h".repeat(4));
+        for shell in [Shell::Bash, Shell::PowerShell] {
+            for body in [
+                format!("the key {token}"),
+                "password=hunter22!x".to_owned(),
+                "password = \"hunter22 x!\"".to_owned(),
+            ] {
+                let row = kept(&format!("nomd add t --body '{body}' -p 1"), shell);
+                assert_eq!(row, "nomd 'add' 't' '--body' $x '-p' '1'", "{body}");
+                assert!(runs_with(
+                    &row,
+                    shell,
+                    &args(&["add", "t", "--body", &body, "-p", "1"])
+                ));
+            }
+        }
     }
 
     #[test]
