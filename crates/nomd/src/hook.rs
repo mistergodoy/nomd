@@ -1429,11 +1429,12 @@ fn gates() -> Option<PathBuf> {
         .filter(|p| p.is_absolute())
 }
 
-/// Point `name` of a start or of its message hook (#700), for the tests
+/// Point `name` of a start, of its message hook (#700) or of the checks a
+/// start leaves running (#706), for the tests
 /// ([`GATES_ENV`]): the file `name` in that folder says it got there and,
 /// with `hold`, it waits there until the file `name.go` is there too, at
 /// most [`TIMEOUT`]. Nothing without the folder.
-fn gate(name: &str, hold: bool) {
+pub(crate) fn gate(name: &str, hold: bool) {
     let Some(dir) = gates() else {
         return;
     };
@@ -1617,7 +1618,7 @@ fn attention(notes: &[String]) -> String {
 /// At session start: the compactions of other sessions still waiting next
 /// to the database `db` (#449: a session whose hooks never reached it
 /// again, which a resume would find) and the light checks of `verify
-/// --fix`. Returns what the agent should know (problems left, branches to
+/// --fix`, after the daily backup if it is due and they repair something. Returns what the agent should know (problems left, branches to
 /// ask about), with what the slow checks after the last start left: this
 /// start's run once its context is out (#706, `upkeep.rs`). Never fails
 /// the hook: a failure here becomes a note.
@@ -1629,7 +1630,7 @@ fn maintenance(store: &mut Store, db: &Path, cwd: &Path) -> Vec<String> {
         ));
     }
     if crate::upkeep::waited()
-        && let Err(e) = crate::upkeep::run(store, cwd)
+        && let Err(e) = crate::upkeep::run(store, cwd, false)
     {
         notes.push(format!("the slow checks failed: {e}"));
     }

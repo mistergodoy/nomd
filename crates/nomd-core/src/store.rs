@@ -1024,6 +1024,13 @@ impl Store {
         crate::search::reindex(&mut self.conn)
     }
 
+    /// Repairs what verify found wrong with the search index, holding the
+    /// write lock as little as it can ([`crate::search::repair`]).
+    pub(crate) fn repair_search(&mut self, found: &crate::verify::SearchProblem) -> Result<()> {
+        self.check_atomic()?;
+        crate::search::repair(&mut self.conn, &found.stale, !found.broken.is_empty())
+    }
+
     /// Branch whose writes are definitive (see [`crate::branch`]). Set by
     /// `init`; changed by `nomd branch base` or by verify when the base was
     /// renamed (#269). What the new base wrote while it was pending becomes

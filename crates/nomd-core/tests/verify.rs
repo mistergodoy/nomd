@@ -352,3 +352,40 @@ fn sessions_whose_transcript_was_deleted_are_ended() {
         assert!(!ended(id), "session {id} is not judged dead");
     }
 }
+
+/// #706, from its review: what the slow checks left is not given again
+/// once it is settled, nor lost when it is not.
+#[test]
+fn a_note_of_the_slow_checks_goes_once_it_is_settled() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Store::open(&dir.path().join("state.db"), Actor::default()).unwrap();
+    s.create_item(NewItem::new(Kind::Task, "Busca")).unwrap();
+    let round = s.begin_upkeep(false).unwrap().unwrap();
+    s.run_upkeep(round, None).unwrap();
+    assert_eq!(s.upkeep_notes().unwrap(), Vec::<String>::new());
+
+    let lines = "search index\t\tindex\nbackup\t\tdaily backup failed: full\n\
+                 foreign keys\t\tkeys\nintegrity\t\tbad";
+    s.connection()
+        .execute(
+            "UPDATE meta SET value = ?1 WHERE key = 'upkeep_notes'",
+            [lines],
+        )
+        .unwrap();
+    // The run made a backup, and nothing else is wrong.
+    assert_eq!(s.upkeep_notes().unwrap(), Vec::<String>::new());
+
+    std::fs::remove_dir_all(dir.path().join("backups")).unwrap();
+    sql(&s, "UPDATE items SET search_title = 'velho'");
+    let notes = s.upkeep_notes().unwrap();
+    assert!(
+        matches!(notes.as_slice(), [index, backup]
+            if index.contains("1 row(s) with outdated") && backup.contains("full")),
+        "{notes:?}"
+    );
+    // The next run repairs the one and makes the other.
+    let round = s.begin_upkeep(false).unwrap().unwrap();
+    s.run_upkeep(round, None).unwrap();
+    assert_eq!(s.upkeep_notes().unwrap(), Vec::<String>::new());
+    assert_eq!(s.search("busca", 5).unwrap().len(), 1);
+}

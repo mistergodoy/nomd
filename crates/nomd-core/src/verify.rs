@@ -59,10 +59,13 @@
 //! A session's start does not wait for all of it (#706): `quick_check`,
 //! the search index, git (worktrees, base, branches) and the scan for
 //! secrets were 50 to 75% of the SessionStart hook, 2 to 5 s. The checks
-//! are in two parts: the light ones, queries of the database alone, run in
-//! the start ([`Store::verify_start`]), and the slow ones after it, in the
+//! are in two parts: the light ones, queries of the database alone and
+//! whether the base is still in the repository, run in the start
+//! ([`Store::verify_start`]), and the slow ones after it, in the
 //! background, with the daily backup ([`Store::run_upkeep`]), as a quick
-//! run with `fix`. What the slow ones leave as a warning or error is kept
+//! run with `fix`. The base is among the light ones because the session's
+//! first writes go by it: on a base renamed and not followed yet they
+//! would be pending. What the slow ones leave as a warning or error is kept
 //! in `meta` for the next start ([`Store::upkeep_notes`]), which gives it
 //! under "needs attention" with what it found itself (for example, asking
 //! the user about a branch that disappeared).
@@ -73,7 +76,7 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::branch::Verdict;
-use crate::search::{search_body, search_text};
+use crate::search::{StaleRows, search_body, search_text};
 use crate::{Result, Store, git};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -140,7 +143,7 @@ enum Part {
     /// Every one: `nomd verify`.
     All,
     /// The ones a session's start waits for: queries of the database, no
-    /// git, no reading of every row's text.
+    /// reading of every row's text, and git only for the base.
     Light,
     /// The others.
     Slow,
@@ -201,13 +204,55 @@ fn set_meta(conn: &Connection, key: &str, value: &str) -> Result<()> {
 }
 
 /// Whether the slow checks were asked for and did not end, and if so,
-/// whether that was so recently that they still run.
+/// whether they still run: asked for a moment ago, or their process holds
+/// the lock ([`UpkeepRound`]), however long it takes.
 fn upkeep_running(conn: &Connection) -> Result<Option<bool>> {
     let Some(since) = meta(conn, UPKEEP_SINCE)?.and_then(|v| v.parse::<i64>().ok()) else {
         return Ok(None);
     };
-    Ok(Some((0..UPKEEP_SECONDS).contains(&(epoch(conn)? - since))))
+    let starting = (0..UPKEEP_SECONDS).contains(&(epoch(conn)? - since));
+    Ok(Some(starting || UpkeepRound::lock(conn).is_none()))
 }
+
+/// The right to run the slow checks on a database (#706), one process at a
+/// time: a lock of the system on a file beside it, which goes with the
+/// process however it ends.
+#[derive(Debug)]
+pub struct UpkeepRound {
+    /// `None` in memory, or where files cannot be locked: then only when
+    /// they were asked for keeps two apart.
+    _lock: Option<std::fs::File>,
+}
+
+impl UpkeepRound {
+    /// `None` when another process has it.
+    fn lock(conn: &Connection) -> Option<UpkeepRound> {
+        let free = UpkeepRound { _lock: None };
+        let Some(path) = conn.path().filter(|p| !p.is_empty()) else {
+            return Some(free);
+        };
+        let Ok(file) = std::fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(format!("{path}{UPKEEP_LOCK}"))
+        else {
+            return Some(free);
+        };
+        match file.try_lock() {
+            Ok(()) => Some(UpkeepRound { _lock: Some(file) }),
+            Err(std::fs::TryLockError::WouldBlock) => None,
+            Err(std::fs::TryLockError::Error(_)) => Some(free),
+        }
+    }
+}
+
+/// Added to the database's file name, the file [`UpkeepRound`] locks.
+const UPKEEP_LOCK: &str = "-upkeep";
+
+/// A start that looks whether a round still runs holds the lock for an
+/// instant: the round that begins just then tries again for this long.
+const UPKEEP_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Now, by the database's clock.
 fn epoch(conn: &Connection) -> Result<i64> {
@@ -218,9 +263,10 @@ fn epoch(conn: &Connection) -> Result<i64> {
     )
 }
 
-/// A run of the slow checks asked for this long ago and not ended is still
-/// taken as running: no other is started beside it (sessions opened
-/// together). After it, it was killed or failed to start.
+/// A run of the slow checks asked for less than this ago and not ended is
+/// taken as running, its process maybe still starting: no other is started
+/// beside it (sessions opened together). After it, only if it holds the
+/// lock ([`UpkeepRound`]): otherwise it was killed or failed to start.
 const UPKEEP_SECONDS: i64 = 120;
 
 const STALE_IN_PROGRESS_DAYS: i64 = 14;
@@ -515,20 +561,37 @@ impl Store {
     }
 
     /// The light checks, with their repairs (#706): what a session's start
-    /// waits for.
+    /// waits for, on the actor's worktree. The daily backup comes after the
+    /// start, but not after a repair: when it is due and there is one to
+    /// make, it is taken here first (0.4 s for 30 MB, once a day).
     pub fn verify_start(&mut self) -> Result<Vec<Finding>> {
         let current = self.actor().session_id;
-        let opts = VerifyOptions {
-            full: false,
-            fix: true,
+        let repo = self.actor().worktree.clone().map(std::path::PathBuf::from);
+        let light = |s: &mut Self, fix| {
+            let opts = VerifyOptions { full: false, fix };
+            s.upkeep(|s| s.checks(repo.as_deref(), opts, current, Part::Light))
+                .map(|(found, _)| found)
         };
-        self.upkeep(|s| s.checks(None, opts, current, Part::Light))
-            .map(|(found, _)| found)
+        let mut failed = None;
+        if crate::db::daily_backup_due(self.connection())?
+            && light(self, false)?.iter().any(|f| f.fixable)
+            && let Err(e) = crate::db::daily_backup(self.connection())
+        {
+            failed = Some(Finding {
+                severity: Severity::Warning,
+                check: "backup",
+                message: format!("daily backup failed: {e}"),
+                fixable: false,
+                fixed: false,
+            });
+        }
+        let mut found = light(self, true)?;
+        found.extend(failed);
+        Ok(found)
     }
 
     /// Whether the slow checks are to be started now, and notes that they
-    /// are (#706): not while a run asked for less than `UPKEEP_SECONDS`
-    /// ago has not ended.
+    /// are (#706): not while a run asked for before still runs.
     pub fn take_upkeep(&mut self) -> Result<bool> {
         self.write_with(false, |w| {
             if upkeep_running(w.conn)? == Some(true) {
@@ -539,28 +602,53 @@ impl Store {
         })
     }
 
+    /// Begins a run of the slow checks, for [`Store::run_upkeep`]: `None`
+    /// while another process runs them, or, `asked` for by
+    /// [`Store::take_upkeep`], when another has run them since.
+    pub fn begin_upkeep(&self, asked: bool) -> Result<Option<UpkeepRound>> {
+        let from = std::time::Instant::now();
+        let round = loop {
+            if let Some(round) = UpkeepRound::lock(self.connection()) {
+                break round;
+            }
+            if from.elapsed() >= UPKEEP_LOCK_WAIT {
+                return Ok(None);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        let done = asked && meta(self.connection(), UPKEEP_SINCE)?.is_none();
+        Ok((!done).then_some(round))
+    }
+
     /// What a session's start does not wait for (#706): the daily backup
     /// and the slow checks, with their repairs, on the worktree `repo`.
     /// What is left for a person, failures included, is kept for the next
-    /// start ([`Store::upkeep_notes`]), in place of the last run's.
-    pub fn run_upkeep(&mut self, repo: Option<&Path>) -> Result<()> {
-        let mut notes = Vec::new();
-        let mut failed = |check: &str, text: String| {
-            notes.push(UpkeepNote {
-                check: check.to_owned(),
-                text,
-                branch: None,
-            });
+    /// start ([`Store::upkeep_notes`]), in place of the last run's, but for
+    /// what this one could not look at: the branches outside git, and all
+    /// of it when the checks failed.
+    pub fn run_upkeep(&mut self, round: UpkeepRound, repo: Option<&Path>) -> Result<()> {
+        let failed = |check: &str, text: String| UpkeepNote {
+            check: check.to_owned(),
+            text,
+            branch: None,
         };
+        let mut notes = Vec::new();
         if let Err(e) = crate::db::daily_backup(self.connection()) {
-            failed("backup", format!("daily backup failed: {e}"));
+            notes.push(failed("backup", format!("daily backup failed: {e}")));
         }
         let current = self.actor().session_id;
         let opts = VerifyOptions {
             full: false,
             fix: true,
         };
-        match self.upkeep(|s| s.checks(repo, opts, current, Part::Slow)) {
+        let checked = self.upkeep(|s| s.checks(repo, opts, current, Part::Slow));
+        let unseen = |n: &UpkeepNote| match &checked {
+            Ok(_) => repo.is_none() && n.check == "branches",
+            Err(_) => !matches!(n.check.as_str(), "backup" | "verify"),
+        };
+        let kept = meta(self.connection(), UPKEEP_NOTES)?.unwrap_or_default();
+        notes.extend(kept.lines().filter_map(UpkeepNote::read).filter(unseen));
+        match checked {
             Ok((found, branches)) => {
                 notes.extend(found.into_iter().filter(Finding::needs_attention).map(|f| {
                     UpkeepNote {
@@ -573,7 +661,7 @@ impl Store {
                     }
                 }))
             }
-            Err(e) => failed("verify", format!("verify failed: {e}")),
+            Err(e) => notes.push(failed("verify", format!("verify failed: {e}"))),
         }
         self.write_with(false, |w| {
             let lines: Vec<String> = notes.iter().map(UpkeepNote::line).collect();
@@ -581,37 +669,65 @@ impl Store {
             w.conn
                 .execute("DELETE FROM meta WHERE key = ?1", [UPKEEP_SINCE])?;
             Ok(())
-        })
+        })?;
+        drop(round);
+        Ok(())
     }
 
     /// What the last slow checks left for a person (#706), less what was
-    /// settled since: a branch resolved, a base set, a secret rewritten (a
-    /// note on secrets has them looked for again). And that the last run
-    /// never ended, if so: no backup or check is missed in silence.
+    /// settled since: a branch resolved or back in the repository, a backup
+    /// made, and what is looked at again because it was noted (integrity,
+    /// search index, secrets: slow, but only while there is such a note).
+    /// And that the last run never ended, if so: no backup or check is
+    /// missed in silence.
     pub fn upkeep_notes(&self) -> Result<Vec<String>> {
         let conn = self.connection();
         let kept = meta(conn, UPKEEP_NOTES)?.unwrap_or_default();
         let mut out = Vec::new();
+        // Read once, and only with a note about a branch.
+        let mut branches: Option<Vec<String>> = None;
         for n in kept.lines().filter_map(UpkeepNote::read) {
             if let Some(name) = &n.branch {
                 let pending: bool = conn.query_row(
-                    "SELECT EXISTS (SELECT 1 FROM branches WHERE name = ?1 AND state = 'active')
-                         OR ?1 = (SELECT value FROM meta WHERE key = 'base_branch')",
+                    "SELECT EXISTS (SELECT 1 FROM branches WHERE name = ?1 AND state = 'active')",
                     [name],
                     |r| r.get(0),
                 )?;
                 if !pending {
                     continue;
                 }
+                let branches = branches.get_or_insert_with(|| {
+                    let repo = self.actor().worktree.as_deref();
+                    repo.map(|r| git::local_branches(Path::new(r)))
+                        .unwrap_or_default()
+                });
+                if branches.contains(name) {
+                    continue;
+                }
             }
-            if n.check == "secrets" {
-                out.extend(
-                    self.secrets_message()?
-                        .map(|m| note(Severity::Warning, "secrets", &m)),
-                );
-            } else {
-                out.push(n.text);
-            }
+            let again = |severity, check, message: Option<String>| {
+                message.map(|m| note(severity, check, &m))
+            };
+            out.extend(match n.check.as_str() {
+                "backup" if crate::db::backed_up_today(conn)? => None,
+                "integrity" => again(
+                    Severity::Error,
+                    "integrity",
+                    self.integrity_message("quick_check")?,
+                ),
+                "foreign keys" => again(
+                    Severity::Error,
+                    "foreign keys",
+                    self.foreign_keys_message()?,
+                ),
+                "search index" => again(
+                    Severity::Warning,
+                    "search index",
+                    self.search_problem()?.map(|p| p.message()),
+                ),
+                "secrets" => again(Severity::Warning, "secrets", self.secrets_message()?),
+                _ => Some(n.text),
+            });
         }
         if upkeep_running(conn)? == Some(false) {
             out.push(
@@ -624,9 +740,49 @@ impl Store {
         Ok(out)
     }
 
+    /// What SQLite's own check `pragma` found, if anything.
+    fn integrity_message(&self, pragma: &str) -> Result<Option<String>> {
+        let problems: Vec<String> = self
+            .connection()
+            .prepare(&format!("PRAGMA {pragma}"))?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok((problems != ["ok"]).then(|| {
+            format!(
+                "{pragma}: {}; restore a backup (nomd backup --list)",
+                problems.join("; ")
+            )
+        }))
+    }
+
+    fn foreign_keys_message(&self) -> Result<Option<String>> {
+        let fk: i64 = self.connection().query_row(
+            "SELECT count(*) FROM pragma_foreign_key_check",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok((fk > 0).then(|| format!("{fk} row(s) point to rows that do not exist")))
+    }
+
+    /// What is wrong with the search index, if anything.
+    fn search_problem(&self) -> Result<Option<SearchProblem>> {
+        let mut broken = Vec::new();
+        for table in ["items_fts", "rules_fts"] {
+            let r = self.connection().execute(
+                &format!("INSERT INTO {table}({table}, rank) VALUES ('integrity-check', 1)"),
+                [],
+            );
+            if r.is_err() {
+                broken.push(table);
+            }
+        }
+        let stale = self.stale_search_rows()?;
+        Ok((!broken.is_empty() || stale.len() > 0).then_some(SearchProblem { broken, stale }))
+    }
+
     /// The `part` of [`Store::verify`], with `current` the session it never
-    /// ends. With each finding about one branch, or the base, its message
-    /// and that branch.
+    /// ends. With each finding about one branch, its message and that
+    /// branch.
     fn checks(
         &mut self,
         repo: Option<&Path>,
@@ -659,61 +815,20 @@ impl Store {
             } else {
                 "quick_check"
             };
-            let problems: Vec<String> = self
-                .connection()
-                .prepare(&format!("PRAGMA {pragma}"))?
-                .query_map([], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
-            if problems != ["ok"] {
-                push(
-                    Severity::Error,
-                    "integrity",
-                    format!(
-                        "{pragma}: {}; restore a backup (nomd backup --list)",
-                        problems.join("; ")
-                    ),
-                    None,
-                );
+            if let Some(message) = self.integrity_message(pragma)? {
+                push(Severity::Error, "integrity", message, None);
             }
-            let fk: i64 = self.connection().query_row(
-                "SELECT count(*) FROM pragma_foreign_key_check",
-                [],
-                |r| r.get(0),
-            )?;
-            if fk > 0 {
-                push(
-                    Severity::Error,
-                    "foreign keys",
-                    format!("{fk} row(s) point to rows that do not exist"),
-                    None,
-                );
+            if let Some(message) = self.foreign_keys_message()? {
+                push(Severity::Error, "foreign keys", message, None);
             }
 
             // ---- search index
-            let mut index_broken = Vec::new();
-            for table in ["items_fts", "rules_fts"] {
-                let r = self.connection().execute(
-                    &format!("INSERT INTO {table}({table}, rank) VALUES ('integrity-check', 1)"),
-                    [],
-                );
-                if r.is_err() {
-                    index_broken.push(table);
-                }
-            }
-            let stale = self.stale_search_rows()?;
-            if !index_broken.is_empty() || stale > 0 {
-                let fixed = opts.fix && self.reindex().is_ok();
-                let mut what = Vec::new();
-                if !index_broken.is_empty() {
-                    what.push(format!("{} out of sync", index_broken.join(" and ")));
-                }
-                if stale > 0 {
-                    what.push(format!("{stale} row(s) with outdated search columns"));
-                }
+            if let Some(problem) = self.search_problem()? {
+                let fixed = opts.fix && self.repair_search(&problem).is_ok();
                 push(
                     Severity::Warning,
                     "search index",
-                    format!("{}; nomd reindex rebuilds it", what.join(", ")),
+                    problem.message(),
                     Some(fixed),
                 );
             }
@@ -997,14 +1112,18 @@ impl Store {
                 Some(fixed),
             );
         }
+        // First the base (#269): a rename is followed here, so the review
+        // below compares with the branch it became. A start on the base
+        // needs no git to tell that it is there.
+        if light
+            && let Some(repo) = repo
+            && (part == Part::All
+                || self.base_branch().is_none()
+                || self.actor().branch.as_deref() != self.base_branch())
+        {
+            self.check_base(repo, opts.fix, &mut push)?;
+        }
         if let (Some(repo), true) = (repo, slow) {
-            // First the base (#269): a rename is followed here, so the
-            // review below compares with the branch it became.
-            let base = self.base_branch().unwrap_or_default().to_owned();
-            self.check_base(repo, opts.fix, &mut |severity, check, message, repair| {
-                about.push((String::clone(&message), base.clone()));
-                push(severity, check, message, repair);
-            })?;
             for (b, verdict) in self.review_branches(repo)? {
                 match verdict {
                     Verdict::Merged { commit } => {
@@ -1323,11 +1442,11 @@ impl Store {
 
     /// Rows whose `search_*` columns differ from what the current
     /// normalization gives (an item's body with its resolution, #288).
-    fn stale_search_rows(&self) -> Result<usize> {
+    fn stale_search_rows(&self) -> Result<StaleRows> {
         let conn = self.connection();
-        let mut n = 0;
-        let mut stmt =
-            conn.prepare("SELECT title, body, resolution, search_title, search_body FROM items")?;
+        let mut stale = StaleRows::default();
+        let mut stmt = conn
+            .prepare("SELECT title, body, resolution, search_title, search_body, id FROM items")?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             let (title, body, resolution): (String, Option<String>, Option<String>) =
@@ -1336,18 +1455,41 @@ impl Store {
             if st != search_text(&title)
                 || sb != search_body(body.as_deref(), resolution.as_deref())
             {
-                n += 1;
+                stale.items.push((r.get(5)?, title, body, resolution));
             }
         }
-        let mut stmt = conn.prepare("SELECT text, search_text FROM rules")?;
+        let mut stmt = conn.prepare("SELECT text, search_text, id FROM rules")?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             let (text, st): (String, String) = (r.get(0)?, r.get(1)?);
             if st != search_text(&text) {
-                n += 1;
+                stale.rules.push((r.get(2)?, text));
             }
         }
-        Ok(n)
+        Ok(stale)
+    }
+}
+
+/// What [`Store::search_problem`] found.
+pub(crate) struct SearchProblem {
+    /// The indexes that do not match their tables.
+    pub(crate) broken: Vec<&'static str>,
+    pub(crate) stale: StaleRows,
+}
+
+impl SearchProblem {
+    fn message(&self) -> String {
+        let mut what = Vec::new();
+        if !self.broken.is_empty() {
+            what.push(format!("{} out of sync", self.broken.join(" and ")));
+        }
+        if self.stale.len() > 0 {
+            what.push(format!(
+                "{} row(s) with outdated search columns",
+                self.stale.len()
+            ));
+        }
+        format!("{}; nomd reindex rebuilds it", what.join(", "))
     }
 }
 

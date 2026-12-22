@@ -1040,23 +1040,37 @@ fn rotate(dir: &Path, prefix: &str, keep: usize) -> Result<()> {
 /// Takes the daily backup if the newest one is older than a day (or there
 /// is none). Returns the new file, if one was made.
 pub fn daily_backup(conn: &Connection) -> Result<Option<PathBuf>> {
-    let Some(dir) = backup_dir(conn) else {
-        return Ok(None);
-    };
-    let cutoff: String = conn.query_row(
-        "SELECT 'daily-' || strftime('%Y%m%d-%H%M%S','now','-1 day')",
-        [],
-        |r| r.get(0),
-    )?;
-    let newest = backups(&dir, "daily")?.into_iter().next();
-    let recent = newest
-        .as_ref()
-        .and_then(|p| p.file_stem()?.to_str().map(str::to_owned))
-        .is_some_and(|stem| stem.as_str() > cutoff.as_str());
-    if recent {
+    if !daily_backup_due(conn)? {
         return Ok(None);
     }
     backup(conn, "daily", DAILY_KEEP).map(Some)
+}
+
+/// Whether [`daily_backup`] would take one. Never in memory.
+pub(crate) fn daily_backup_due(conn: &Connection) -> Result<bool> {
+    Ok(backup_dir(conn).is_some() && !within_a_day(conn, "daily")?)
+}
+
+/// Whether a backup, the daily one or one asked for (`nomd backup`), was
+/// made in the last day.
+pub(crate) fn backed_up_today(conn: &Connection) -> Result<bool> {
+    Ok(within_a_day(conn, "daily")? || within_a_day(conn, "manual")?)
+}
+
+/// Whether the newest backup with `prefix` is less than a day old.
+fn within_a_day(conn: &Connection, prefix: &str) -> Result<bool> {
+    let Some(dir) = backup_dir(conn) else {
+        return Ok(false);
+    };
+    let cutoff: String = conn.query_row(
+        "SELECT ?1 || '-' || strftime('%Y%m%d-%H%M%S','now','-1 day')",
+        [prefix],
+        |r| r.get(0),
+    )?;
+    Ok(backups(&dir, prefix)?
+        .first()
+        .and_then(|p| p.file_stem()?.to_str())
+        .is_some_and(|stem| stem > cutoff.as_str()))
 }
 
 #[cfg(test)]

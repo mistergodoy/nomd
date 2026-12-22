@@ -64,9 +64,11 @@ pub fn spawn(db: &Path, sessions: &[i64]) {
 /// stdio, in the database's folder, and in no session of the one that
 /// starts it (`harness::without_session`): it would join that session.
 fn summary_command(exe: &Path, db: &Path, id: i64) -> Command {
+    // Whole: one from `--db` may be relative to the folder of the hook.
+    let db = crate::upkeep::whole(db);
     let mut cmd = nomd_core::process::command(exe);
     cmd.arg("--db")
-        .arg(db)
+        .arg(&db)
         .args(["summarize-session", &id.to_string()])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -320,7 +322,12 @@ mod tests {
         let cmd = summary_command(Path::new("nomd"), Path::new("x/state.db"), 7);
         crate::harness::tests::assert_removed(&cmd);
         let args: Vec<_> = cmd.get_args().collect();
-        assert_eq!(args, ["--db", "x/state.db", "summarize-session", "7"]);
+        let db = std::path::absolute("x/state.db").unwrap();
+        assert_eq!(args[1], db.as_os_str());
+        assert_eq!(
+            [args[0], args[2], args[3]],
+            ["--db", "summarize-session", "7"]
+        );
     }
 
     #[test]

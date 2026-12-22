@@ -7,14 +7,14 @@
 //!
 //! The hook starts `nomd upkeep` as a detached process once its context is
 //! built ([`spawn`]), one at a time per database
-//! ([`Store::take_upkeep`]). What it finds and cannot repair is kept in the
+//! ([`Store::take_upkeep`], [`Store::begin_upkeep`]). What it finds and cannot repair is kept in the
 //! database for the next start ([`Store::upkeep_notes`]), which also says
 //! when a run never ended.
 //!
 //! `NOMD_UPKEEP=wait`: the start runs them itself and gives what they find
 //! at once, as before; the tests do, so that no process outlives them.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::Result;
@@ -50,11 +50,13 @@ pub fn spawn(store: &mut Store, db: &Path, cwd: &Path) {
 /// `nomd upkeep` on the database `db`, run by `exe`, with no stdio, in the
 /// database's folder (not in the worktree `repo`, which could not be
 /// removed meanwhile on Windows), and in no session of the one that starts
-/// it (`harness::without_session`).
+/// it (`harness::without_session`). The paths are given whole: one from
+/// `--db` or `NOMD_DB` may be relative to the folder of the hook.
 fn command(exe: &Path, db: &Path, repo: &Path) -> Command {
+    let (db, repo) = (whole(db), whole(repo));
     let mut cmd = nomd_core::process::command(exe);
     cmd.arg("--db")
-        .arg(db)
+        .arg(&db)
         .arg("upkeep")
         .arg("--repo")
         .arg(repo)
@@ -68,11 +70,22 @@ fn command(exe: &Path, db: &Path, repo: &Path) -> Command {
     cmd
 }
 
-/// Runs them, with git read in `repo`, then has the sessions they ended
-/// summarized, as a start does for the ones it ends.
-pub fn run(store: &mut Store, repo: &Path) -> Result<()> {
+/// `path` from the root, for a process in another folder.
+pub(crate) fn whole(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_owned())
+}
+
+/// Runs them, with git read in `repo`, unless another process does; `asked`
+/// for by [`spawn`], unless another has since.
+pub fn run(store: &mut Store, repo: &Path, asked: bool) -> Result<()> {
+    let Some(round) = store.begin_upkeep(asked)? else {
+        return Ok(());
+    };
+    if asked {
+        crate::hook::gate("upkeep-runs", true);
+    }
     let repo = git::info(repo).map(|g| g.toplevel);
-    store.run_upkeep(repo.as_deref())?;
+    store.run_upkeep(round, repo.as_deref())?;
     Ok(())
 }
 
@@ -86,6 +99,21 @@ mod tests {
         let cmd = command(Path::new("nomd"), Path::new("x/state.db"), Path::new("w"));
         crate::harness::tests::assert_removed(&cmd);
         let args: Vec<_> = cmd.get_args().collect();
-        assert_eq!(args, ["--db", "x/state.db", "upkeep", "--repo", "w"]);
+        // Run in the database's folder, where a relative path would name
+        // another file.
+        let (db, repo) = (whole(Path::new("x/state.db")), whole(Path::new("w")));
+        assert!(db.is_absolute() && repo.is_absolute());
+        assert_eq!(cmd.get_current_dir(), db.parent());
+        let flags = ["--db", "upkeep", "--repo"].map(std::ffi::OsStr::new);
+        assert_eq!(
+            args,
+            [
+                flags[0],
+                db.as_os_str(),
+                flags[1],
+                flags[2],
+                repo.as_os_str()
+            ]
+        );
     }
 }

@@ -1740,7 +1740,7 @@ fn dispatch(
         }
         Command::SummarizeSession { id } => outln!("{}", summary::run(store, path, id)?),
         Command::Upkeep { repo } => {
-            upkeep::run(store, &repo)?;
+            upkeep::run(store, &repo, true)?;
             summary::spawn(path, &store.sessions_to_summarize()?);
         }
         Command::Context {

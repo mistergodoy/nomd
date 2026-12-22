@@ -375,6 +375,69 @@ pub(crate) fn reindex(conn: &mut Connection) -> Result<()> {
     Ok(())
 }
 
+/// Rows whose `search_*` columns are outdated, each with the text they
+/// come from as it was read.
+#[derive(Default)]
+pub(crate) struct StaleRows {
+    /// Id, title, body and resolution.
+    pub(crate) items: Vec<(i64, String, Option<String>, Option<String>)>,
+    /// Id and text.
+    pub(crate) rules: Vec<(i64, String)>,
+}
+
+impl StaleRows {
+    pub(crate) fn len(&self) -> usize {
+        self.items.len() + self.rules.len()
+    }
+}
+
+/// Recomputes the search columns of `stale`, and with `rebuild` the FTS
+/// indexes too. Unlike [`reindex`], the text is normalized before the
+/// write lock is taken (#706: it runs in the background, beside a
+/// session's first turn), and only those rows are written; one that
+/// changed since it was read is left alone, for whoever changed it wrote
+/// its columns.
+pub(crate) fn repair(conn: &mut Connection, stale: &StaleRows, rebuild: bool) -> Result<()> {
+    let items: Vec<_> = stale
+        .items
+        .iter()
+        .map(|(id, title, body, resolution)| {
+            let columns = (
+                search_text(title),
+                search_body(body.as_deref(), resolution.as_deref()),
+            );
+            (id, title, body, resolution, columns)
+        })
+        .collect();
+    let rules: Vec<_> = stale
+        .rules
+        .iter()
+        .map(|(id, text)| (id, text, search_text(text)))
+        .collect();
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    {
+        let mut up = tx.prepare(
+            "UPDATE items SET search_title = ?1, search_body = ?2
+              WHERE id = ?3 AND title = ?4 AND body IS ?5 AND resolution IS ?6",
+        )?;
+        for (id, title, body, resolution, (st, sb)) in &items {
+            up.execute(params![st, sb, id, title, body, resolution])?;
+        }
+        let mut up = tx.prepare("UPDATE rules SET search_text = ?1 WHERE id = ?2 AND text = ?3")?;
+        for (id, text, st) in &rules {
+            up.execute(params![st, id, text])?;
+        }
+    }
+    if rebuild {
+        tx.execute_batch(
+            "INSERT INTO items_fts(items_fts) VALUES ('rebuild');
+             INSERT INTO rules_fts(rules_fts) VALUES ('rebuild');",
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
