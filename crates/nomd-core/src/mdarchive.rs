@@ -78,6 +78,20 @@
 //!    ([`Store::md_restore`]) only when the user asks (decision of the
 //!    owner, 08/12/2026), and a later scan leaves it where it is.
 //!
+//! **Claude Code's auto memory** (#702): what it wrote for the project
+//! (`~/.claude/projects/<project>/memory/`, out of the worktree) holds the
+//! user's working rules and decisions, and `init --hooks` stops it from
+//! being loaded (decision #54). So the scan takes it too ([`scan_memory`]):
+//! each file is copied into the archive and converted like the others, but
+//! the original stays where it is, since neither git nor a put back would
+//! bring it back. Its row has `memory_label` for a path and no worktree
+//! ([`MdFile::is_memory`]); it cannot be put back, never having left, and a
+//! content already archived from that path is not archived again. The
+//! folder is the one Claude Code names after the main worktree, which every
+//! worktree of the repository shares, or after the worktree itself. Not
+//! found: one moved by the `autoMemoryDirectory` setting, or whose path is
+//! too long for its name to be the path alone ([`MEMORY_KEY_MAX`]).
+//!
 //! **Who names them** (#701): code, tests, scripts and skills may cite or
 //! read a file that leaves; the scan and the inventory list them (module
 //! [`crate::mdrefs`]).
@@ -259,6 +273,17 @@ pub struct Found {
     /// For a symbolic link, what it points to, as written in it: the size,
     /// lines and checksum are of that content (see the module docs).
     pub link: Option<String>,
+    /// For a file of Claude Code's auto memory, where it is: out of the
+    /// worktree, and it stays there, only copied (#702). `path` is then its
+    /// `memory_label`.
+    pub memory: Option<PathBuf>,
+}
+
+impl Found {
+    /// Where the file is, for the worktree at `root`.
+    fn at(&self, root: &Path) -> PathBuf {
+        self.memory.clone().unwrap_or_else(|| root.join(&self.path))
+    }
 }
 
 /// One row of `md_files`.
@@ -293,6 +318,14 @@ pub struct MdFile {
     /// relative to and where it goes back (#421). `None` for a file
     /// archived before v28.
     pub worktree: Option<String>,
+}
+
+impl MdFile {
+    /// A copy of a file of Claude Code's auto memory, whose original stays
+    /// where it is (#702).
+    pub fn is_memory(&self) -> bool {
+        self.worktree.is_none() && self.path.starts_with(MEMORY_ROOT)
+    }
 }
 
 /// The categories a skim gives a file, in the order they are converted:
@@ -574,15 +607,7 @@ pub(crate) fn markdown_files(root: &Path) -> Result<Vec<String>> {
 /// (see the module docs). `exclude`: globs of paths to keep, relative to
 /// `root` (`docs/**`). Writes nothing.
 pub fn scan(store: &Store, root: &Path, exclude: &[String]) -> Result<Vec<Found>> {
-    let mut builder = globset::GlobSetBuilder::new();
-    for e in exclude {
-        let glob = globset::Glob::new(e.trim())
-            .map_err(|err| Error::invalid(format!("--exclude {e:?}: {err}")))?;
-        builder.add(glob);
-    }
-    let excluded = builder
-        .build()
-        .map_err(|err| Error::invalid(format!("--exclude: {err}")))?;
+    let excluded = exclusions(exclude)?;
     // The archive itself, when the database lives inside the worktree
     // (`NOMD_DB`, or `.nomd/` outside git): never scanned again.
     let inside: Option<String> = store
@@ -647,9 +672,159 @@ pub fn scan(store: &Store, root: &Path, exclude: &[String]) -> Result<Vec<Found>
             sha256: sha,
             action,
             link,
+            memory: None,
         });
     }
     Ok(out)
+}
+
+/// The globs of `--exclude`.
+fn exclusions(exclude: &[String]) -> Result<globset::GlobSet> {
+    let mut builder = globset::GlobSetBuilder::new();
+    for e in exclude {
+        let glob = globset::Glob::new(e.trim())
+            .map_err(|err| Error::invalid(format!("--exclude {e:?}: {err}")))?;
+        builder.add(glob);
+    }
+    builder
+        .build()
+        .map_err(|err| Error::invalid(format!("--exclude: {err}")))
+}
+
+/// Where Claude Code keeps what it knows of each project, as the inventory
+/// writes it.
+const MEMORY_ROOT: &str = "~/.claude/projects/";
+
+/// The longest folder name Claude Code makes of a project's path alone:
+/// past it, the name is cut and ends in a hash nomd does not compute.
+pub const MEMORY_KEY_MAX: usize = 200;
+
+/// The folder name Claude Code gives the project at `path`: every UTF-16
+/// unit that is not an ASCII letter or digit becomes `-`
+/// (`C:\Users\me\my_app` is `C--Users-me-my-app`, `/home/me/app` is
+/// `-home-me-app`). `None` past [`MEMORY_KEY_MAX`].
+fn project_key(path: &Path) -> Option<String> {
+    let key: String = path
+        .to_string_lossy()
+        .encode_utf16()
+        .map(|u| match u8::try_from(u) {
+            Ok(b) if b.is_ascii_alphanumeric() => char::from(b),
+            _ => '-',
+        })
+        .collect();
+    (key.len() <= MEMORY_KEY_MAX).then_some(key)
+}
+
+/// The path the inventory gives a file of the auto memory:
+/// `~/.claude/projects/<project>/memory/<name>`, also when
+/// `CLAUDE_CONFIG_DIR` puts it elsewhere. Never an absolute path: the copy
+/// goes under the archive by it.
+fn memory_label(key: &str, name: &str) -> String {
+    format!("{MEMORY_ROOT}{key}/memory/{name}")
+}
+
+/// The files of Claude Code's auto memory of the project at `root`
+/// (#702): the label of each and where it is, sorted. `config` is Claude
+/// Code's folder (`~/.claude`). Links are not followed.
+fn memory_files(config: &Path, root: &Path) -> Result<Vec<(String, PathBuf)>> {
+    // The repository's, shared by its worktrees; and this one's own.
+    let main = git::common_dir(root)
+        .filter(|c| c.file_name().is_some_and(|n| n == ".git"))
+        .and_then(|c| c.parent().map(Path::to_path_buf));
+    let mut keys: Vec<String> = Vec::new();
+    for key in [main.as_deref(), Some(root)]
+        .into_iter()
+        .flatten()
+        .filter_map(project_key)
+    {
+        if !keys.iter().any(|k| k.eq_ignore_ascii_case(&key)) {
+            keys.push(key);
+        }
+    }
+    let mut out = Vec::new();
+    for key in keys {
+        let top = config.join("projects").join(&key).join("memory");
+        if !top.is_dir() {
+            continue;
+        }
+        let mut dirs = vec![top.clone()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                let kind = entry.file_type()?;
+                if kind.is_dir() {
+                    dirs.push(path);
+                } else if kind.is_file()
+                    && is_markdown(&entry.file_name().to_string_lossy())
+                    && let Ok(rel) = path.strip_prefix(&top)
+                {
+                    let rel = rel.to_string_lossy().replace('\\', "/");
+                    out.push((memory_label(&key, &rel), path));
+                }
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Adds to `found`, what [`scan`] gave for the worktree at `root`, the
+/// files of Claude Code's auto memory of the project (#702; see the module
+/// docs), with what to do with each. `config` is Claude Code's folder
+/// (`~/.claude`); `exclude` matches the path the inventory gives them
+/// (`~/**`). Writes nothing.
+pub fn scan_memory(
+    store: &Store,
+    config: &Path,
+    root: &Path,
+    exclude: &[String],
+    found: &mut Vec<Found>,
+) -> Result<()> {
+    let excluded = exclusions(exclude)?;
+    for (path, at) in memory_files(config, root)? {
+        let raw = std::fs::read(&at)?;
+        let Text { text, lost } = decode(&raw);
+        let sha = sha256_hex(&raw);
+        // It never leaves, so every scan finds it again.
+        let before: Option<i64> = store
+            .connection()
+            .query_row(
+                "SELECT id FROM md_files WHERE sha256 = ?1 AND path = ?2 ORDER BY id LIMIT 1",
+                params![sha, path],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let action = if excluded.is_match(&path) {
+            Action::Keep("--exclude".to_owned())
+        } else if let Some(id) = before {
+            Action::Keep(format!("already archived as md #{id}"))
+        } else if is_empty_text(&text) {
+            Action::Empty
+        } else if let Some(id) = first_copy(store.connection(), &sha)? {
+            Action::Duplicate(format!("md #{id}"))
+        } else if let Some(first) = found
+            .iter()
+            .find(|f| f.sha256 == sha && f.action == Action::Archive)
+        {
+            Action::Duplicate(first.path.clone())
+        } else if let Some(why) = lost {
+            Action::Keep(format!("{why}; save it as UTF-8 and scan again"))
+        } else {
+            Action::Archive
+        };
+        found.push(Found {
+            bytes: raw.len() as u64,
+            lines: text.lines().count(),
+            parts: split_parts(&text, PART_CHARS).len(),
+            path,
+            sha256: sha,
+            action,
+            link: None,
+            memory: Some(at),
+        });
+    }
+    Ok(())
 }
 
 /// The row that put a file of the content `sha256` back at `path`, if any:
@@ -732,8 +907,8 @@ pub fn archive_files(
     // from the archive its relative target would point elsewhere (#273).
     let mut linked: HashMap<&str, std::io::Result<Vec<u8>>> = found
         .iter()
-        .filter(|f| !matches!(f.action, Action::Keep(_)) && is_symlink(&root.join(&f.path)))
-        .map(|f| (f.path.as_str(), std::fs::read(root.join(&f.path))))
+        .filter(|f| !matches!(f.action, Action::Keep(_)) && is_symlink(&f.at(root)))
+        .map(|f| (f.path.as_str(), std::fs::read(f.at(root))))
         .collect();
     let mut written = Vec::new();
     for f in found {
@@ -956,7 +1131,8 @@ fn insert_md(store: &Store, f: &Found, rel: &str, root: &Path) -> Result<i64> {
             duplicate_of,
             store.actor().session_id,
             converted,
-            root.to_string_lossy()
+            // The memory is of no worktree (#702).
+            f.memory.is_none().then(|| root.to_string_lossy())
         ],
     )?;
     let id = tx.last_insert_rowid();
@@ -979,7 +1155,7 @@ fn archive_one(
     archive_root: &Path,
     link: Option<std::io::Result<Vec<u8>>>,
 ) -> std::result::Result<Archived, String> {
-    let from = &root.join(&f.path);
+    let from = &f.at(root);
     let is_link = link.is_some();
     let what = if is_link {
         "what the symbolic link points to"
@@ -999,6 +1175,13 @@ fn archive_one(
         format!("cannot record it ({e})")
     })?;
     meanwhile("recorded");
+    // The auto memory is only copied (#702).
+    if f.memory.is_some() {
+        let row = store
+            .md_file(id)
+            .map_err(|e| format!("cannot read its row again ({e}); md #{id} stays recorded"))?;
+        return Ok(Archived { row, left: None });
+    }
     take_out(store, id, f, from, is_link, &copied)
 }
 
@@ -2432,6 +2615,10 @@ adapt those that read it and point the citations at the item or rule it became; 
 its name without the extension, which the list leaves out. Files outside the repository (your \
 harness's global agents, memories, the user's configuration) may cite it as well: never edit \
 one without asking the user first, as no commit nor restore undoes that.
+The files under ~/.claude/projects/ are Claude Code's auto memory of this project, which it \
+no longer loads: mostly the user's working rules and decisions, converted like the others. They \
+are copies, and the originals stay as they are: do not edit nor delete them. They may name the \
+user's machines and addresses: that goes into the database only, never into a tracked file.
 Every file stays archived, a README or a license too: never put one back on your own. When \
 a file looks needed where it was (a README, a license, docs a site is built from), say so to \
 the user once you are done; they ask for it back if they want it (`md_done` with \
@@ -2763,6 +2950,13 @@ impl Store {
         if f.status == "restored" {
             return Err(already());
         }
+        if f.is_memory() {
+            return Err(Error::invalid(format!(
+                "md #{id} is a copy of Claude Code's auto memory: the original never left {}, so \
+                 there is nothing to put back; close it with md_done and a note",
+                f.path
+            )));
+        }
         // Before the transaction: git runs here, not with the database
         // taken. The worktree of a row never changes. Its folder comes
         // held: what is written goes into the one checked.
@@ -2879,8 +3073,12 @@ impl Store {
         } else {
             format!(" {unskimmed} not classified yet.")
         };
+        let memory = match q.iter().filter(|f| f.is_memory()).count() {
+            0 => String::new(),
+            n => format!(" ({n} copied from Claude Code's auto memory)"),
+        };
         Ok(Some(format!(
-            "{} markdown file(s) archived from the worktree wait to be converted into the \
+            "{} markdown file(s) archived from the worktree{memory} wait to be converted into the \
              database: {}.{unskimmed} Start with `md_read` without an id: the inventory and \
              the order (AGENTS.md and CLAUDE.md first, then a subagent classifies the rest); \
              then read each file with `md_read` (id and part) and close it with `md_done`. \

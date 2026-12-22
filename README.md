@@ -436,7 +436,9 @@ Already on markdown files? The next section moves them into the database.
 the database is the only memory (`--keep-auto-memory` to keep it), and adds
 a `/handoff` skill in `.claude/skills/handoff/`: type `/handoff` before
 `/clear` and the agent records its handoff while it still has the context.
-An existing file there is never overwritten.
+An existing file there is never overwritten. What the auto memory already
+holds for the project is not loaded any more either: `init` says so, and
+`nomd md scan` (next section) converts it too.
 
 The hooks are written in exec form (`"command": "nomd", "args": ["hook",
 "<event>"]`), which Claude Code 2.1.139 and newer starts with no shell in
@@ -622,6 +624,13 @@ is read as text. To keep more where it is:
 ```sh
 nomd md scan --exclude "docs/site/**"
 ```
+
+The list ends with Claude Code's auto memory of the project
+(`~/.claude/projects/<project>/memory/`, or under `CLAUDE_CONFIG_DIR`), which
+`init --hooks` stops it from loading. Those files are copied into the archive
+and converted like the others, and the originals stay where they are. Leave
+them out with `--exclude "~/**"`. A folder set by `autoMemoryDirectory` is not
+found.
 
 Below the list come the tracked files that name one of those to archive, with
 the lines: code, tests, scripts, skills. Those that name it in code, out of a

@@ -535,3 +535,109 @@ fn md_scan_and_ls_list_who_names_the_archived_files() {
     let ls = ok(d, &["md", "ls"]);
     assert!(!ls.contains("named by tracked files"), "{ls}");
 }
+
+/// Claude Code's auto memory of the project, which `init --hooks` turns
+/// off, is said by it and archived as copies by the scan (#702).
+#[test]
+fn the_auto_memory_of_the_project_is_copied_into_the_archive() {
+    let tmp = repo();
+    let d = tmp.path();
+    let config = tempfile::tempdir().unwrap();
+    // From `at`, with Claude Code's folder in `config`.
+    let nomd = |at: &Path, args: &[&str]| {
+        let out = process::command(env!("CARGO_BIN_EXE_nomd"))
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("NOMD_DB")
+            .env("NOMD_KIND_JUDGE", "off")
+            .env("CLAUDE_CONFIG_DIR", config.path())
+            .args(args)
+            .current_dir(at)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        (out.status.success(), text)
+    };
+    let top = nomd_core::git::info(d).unwrap().toplevel;
+    let key: String = top
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let memory = config.path().join("projects").join(&key).join("memory");
+
+    // No memory: nothing said.
+    let (done, out) = nomd(d, &["init", "--hooks"]);
+    assert!(
+        done && !out.contains("auto memory of this project"),
+        "{out}"
+    );
+
+    std::fs::create_dir_all(&memory).unwrap();
+    std::fs::write(memory.join("MEMORY.md"), "# Index\n\n- one build\n").unwrap();
+    std::fs::write(memory.join("same.md"), "# Notes\n\nA note.\n").unwrap();
+    std::fs::write(memory.join("state.json"), "{}").unwrap();
+    // Another project's is not this one's.
+    let other = config.path().join("projects").join("other").join("memory");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("OTHER.md"), "Other.\n").unwrap();
+    std::fs::write(d.join("notes.md"), "# Notes\n\nA note.\n").unwrap();
+    std::fs::write(d.join("x.py"), "open('MEMORY.md')\n").unwrap();
+    git(d, &["add", "-A"]);
+    git(d, &["commit", "-qm", "docs"]);
+
+    let (done, out) = nomd(d, &["init", "--hooks"]);
+    assert!(done && out.contains("has 2 markdown file(s)"), "{out}");
+    let (_, out) = nomd(d, &["init", "--hooks", "--keep-auto-memory"]);
+    assert!(!out.contains("markdown file(s)"), "{out}");
+
+    // From another worktree too: they share the repository's memory.
+    let wt = tempfile::tempdir().unwrap();
+    let wt = wt.path().join("w");
+    git(
+        d,
+        &["worktree", "add", "-q", "--detach", wt.to_str().unwrap()],
+    );
+    let (done, out) = nomd(&wt, &["md", "scan"]);
+    assert!(done && out.contains("memory/MEMORY.md"), "{out}");
+
+    let label = format!("~/.claude/projects/{key}/memory/");
+    let (done, out) = nomd(d, &["md", "scan"]);
+    assert!(done && out.contains(&format!("{label}MEMORY.md")), "{out}");
+    assert!(
+        out.contains("archive, duplicate of notes.md (a copy)"),
+        "{out}"
+    );
+    assert!(out.contains("move 1 file(s) and copy 2 to"), "{out}");
+    assert!(!out.contains("OTHER.md") && !out.contains("x.py"), "{out}");
+    let (_, out) = nomd(d, &["md", "scan", "--exclude", "~/**"]);
+    assert!(!out.contains("(a copy)"), "{out}");
+
+    let (done, out) = nomd(d, &["md", "scan", "--apply"]);
+    assert!(done && out.contains("; 2 to convert"), "{out}");
+    assert!(!out.contains("not as the scan said"), "{out}");
+    assert!(!d.join("notes.md").exists());
+    assert!(memory.join("MEMORY.md").is_file() && memory.join("same.md").is_file());
+
+    // md #1 is notes.md, #2 MEMORY.md, #3 same.md, its duplicate.
+    let (_, out) = nomd(d, &["md", "read", "2"]);
+    assert!(out.contains("- one build"), "{out}");
+    let (_, out) = nomd(d, &["md", "ls"]);
+    assert!(!out.contains("x.py"), "{out}");
+    let (done, out) = nomd(d, &["md", "restore", "2"]);
+    assert!(!done && out.contains("the original never left"), "{out}");
+    let (done, out) = nomd(d, &["verify"]);
+    assert!(done, "{out}");
+
+    // Never twice, unless it changes.
+    let (_, out) = nomd(d, &["md", "scan"]);
+    assert!(
+        out.contains("keep: already archived as md #2") && out.contains("nothing to archive"),
+        "{out}"
+    );
+    let (_, out) = nomd(d, &["init", "--hooks"]);
+    assert!(!out.contains("markdown file(s)"), "{out}");
+    std::fs::write(memory.join("MEMORY.md"), "# Index\n\n- two builds\n").unwrap();
+    let (_, out) = nomd(d, &["md", "scan"]);
+    assert!(out.contains("move 0 file(s) and copy 1 to"), "{out}");
+}

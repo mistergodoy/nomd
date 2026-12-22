@@ -481,6 +481,8 @@ enum Command {
     /// `nomd md scan` lists every .md git knows in the worktree, with its
     /// checksum and what would happen to it; `--apply` moves the files to
     /// convert into the nomd archive (next to the database, inside .git).
+    /// Claude Code's auto memory of the project (~/.claude/projects/) is
+    /// copied there too, its files left where they are.
     /// The next session is told and converts them, reading each in parts.
     Md {
         #[command(subcommand)]
@@ -1535,7 +1537,17 @@ fn run(cli: Cli, name: &str) -> Result<()> {
         let shell =
             || -> Result<bool> { Ok(Store::open_read_only(&path)?.has_command_triggers()?) };
         if let Some(settings) = settings {
+            let root = settings.root.clone();
+            // An explicit true in the file is respected: still loaded.
+            let memory_off =
+                !keep_auto_memory && settings.value.get("autoMemoryEnabled") != Some(&true.into());
             install_hooks(settings, !keep_auto_memory, shell()?)?;
+            // A note only: the hooks are in, whatever it finds.
+            if memory_off
+                && let Ok(Some(note)) = admin::memory_note(&Store::open_read_only(&path)?, &root)
+            {
+                outln!("{note}");
+            }
         }
         if let Some(codex) = codex {
             codex.install(shell()?)?;

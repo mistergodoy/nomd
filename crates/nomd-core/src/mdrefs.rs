@@ -11,6 +11,9 @@
 //! (`git grep`), but those archived with it. Outside git there is no list,
 //! and the text says so.
 //!
+//! Claude Code's auto memory (#702) is not looked for: it stays where it
+//! is, and its `MEMORY.md` is no file of the project.
+//!
 //! **What a mention names** (`resolve`): a path is read relative to the
 //! folder of the file it is in, then to the root, then by its end
 //! (`$ROOT/docs/a.md`). A name alone is the file of that folder, or else
@@ -55,12 +58,12 @@ pub type References = BTreeMap<String, Vec<Mention>>;
 /// Who names the files `found` marks to archive, in the worktree at
 /// `root`, before they move. `None` when git does not answer.
 pub fn of_scan(root: &Path, found: &[Found]) -> Option<References> {
-    let targets = found
-        .iter()
+    let ours = || found.iter().filter(|f| f.memory.is_none());
+    let targets = ours()
         .filter(|f| !matches!(f.action, Action::Keep(_)))
         .map(|f| f.path.clone())
         .collect();
-    references(root, &targets, found.iter().map(|f| f.path.clone()))
+    references(root, &targets, ours().map(|f| f.path.clone()))
 }
 
 /// Who still names the archived `files`, in the worktree at `root`: not
@@ -69,7 +72,7 @@ pub fn of_scan(root: &Path, found: &[Found]) -> Option<References> {
 pub fn of_inventory(root: &Path, files: &[MdFile]) -> Option<References> {
     let targets: BTreeSet<String> = files
         .iter()
-        .filter(|f| f.status != "restored" && !root.join(&f.path).exists())
+        .filter(|f| f.status != "restored" && !f.is_memory() && !root.join(&f.path).exists())
         .map(|f| f.path.clone())
         .collect();
     let there = markdown_files(root).unwrap_or_default();

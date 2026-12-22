@@ -269,8 +269,48 @@ fn md_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-/// `nomd md scan`: the inventory of the worktree's markdown files, and
-/// with `apply` the archive of those to convert (#133).
+/// Claude Code's folder: `CLAUDE_CONFIG_DIR`, or `~/.claude`.
+fn claude_config_dir() -> Option<PathBuf> {
+    let var = |name| std::env::var_os(name).filter(|v| !v.is_empty());
+    var("CLAUDE_CONFIG_DIR").map(PathBuf::from).or_else(|| {
+        var("USERPROFILE")
+            .or_else(|| var("HOME"))
+            .map(|h| PathBuf::from(h).join(".claude"))
+    })
+}
+
+/// For the end of `nomd init --hooks`, which turns Claude Code's auto
+/// memory off: what it already wrote for the project at `root` and is not
+/// in the archive yet, and how to convert it (#702). `None` with nothing.
+pub fn memory_note(store: &Store, root: &Path) -> Result<Option<String>> {
+    use nomd_core::mdarchive::{self, Action};
+    let Some(config) = claude_config_dir() else {
+        return Ok(None);
+    };
+    let mut found = Vec::new();
+    mdarchive::scan_memory(store, &config, root, &[], &mut found)?;
+    let left: Vec<_> = found
+        .iter()
+        .filter(|f| !matches!(f.action, Action::Keep(_) | Action::Empty))
+        .collect();
+    let Some(dir) = left
+        .first()
+        .and_then(|f| f.path.rfind("/memory/").map(|at| &f.path[..at + 7]))
+    else {
+        return Ok(None);
+    };
+    Ok(Some(format!(
+        "Claude Code's auto memory of this project has {} markdown file(s) that sessions no longer \
+         load ({dir}): `nomd md scan` lists them with the project's own, and `nomd md scan \
+         --apply` archives them all for the agent to convert (the memory is copied, its files \
+         stay where they are)",
+        left.len()
+    )))
+}
+
+/// `nomd md scan`: the inventory of the worktree's markdown files and of
+/// Claude Code's auto memory of the project (#702), and with `apply` the
+/// archive of those to convert (#133).
 pub fn md_scan(
     store: &mut Store,
     root: &Path,
@@ -280,7 +320,10 @@ pub fn md_scan(
 ) -> Result<()> {
     use nomd_core::mdarchive::{self, Action};
     use nomd_core::mdrefs;
-    let found = mdarchive::scan(store, root, exclude)?;
+    let mut found = mdarchive::scan(store, root, exclude)?;
+    if let Some(config) = claude_config_dir() {
+        mdarchive::scan_memory(store, &config, root, exclude, &mut found)?;
+    }
     if found.is_empty() {
         outln!("(no markdown files in {})", root.display());
         return Ok(());
@@ -307,6 +350,10 @@ pub fn md_scan(
             Action::Empty => "archive, empty: nothing to convert".to_owned(),
             Action::Keep(why) => format!("keep: {why}"),
         };
+        let action = match (&f.memory, &f.action) {
+            (Some(_), Action::Keep(_)) | (None, _) => action,
+            (Some(_), _) => format!("{action} (a copy)"),
+        };
         outln!(
             "{path:<width$}  {:>6}  {:>5}  {:<12}  {action}",
             f.lines,
@@ -314,11 +361,14 @@ pub fn md_scan(
             &f.sha256[..12]
         );
     }
-    let moving = found
+    let to_archive = |f: &&mdarchive::Found| !matches!(f.action, Action::Keep(_));
+    let copying = found
         .iter()
-        .filter(|f| !matches!(f.action, Action::Keep(_)))
+        .filter(to_archive)
+        .filter(|f| f.memory.is_some())
         .count();
-    if moving == 0 {
+    let moving = found.iter().filter(to_archive).count() - copying;
+    if moving + copying == 0 {
         outln!("\nnothing to archive.");
         return Ok(());
     }
@@ -331,25 +381,36 @@ pub fn md_scan(
              the worktree, and what it points to stays unless it is archived on its own line."
         );
     }
+    if copying > 0 {
+        outln!(
+            "\n{copying} file(s) of Claude Code's auto memory of this project (~/.claude/projects/) \
+             are copied, and stay where they are; leave them out with --exclude \"~/**\"."
+        );
+    }
     // Before anything moves (#701).
     let refs = mdrefs::of_scan(root, &found);
     out!("{}", mdrefs::text(refs.as_ref()));
     if !apply {
         outln!(
-            "\nnothing moved yet: add --apply to move {moving} file(s) to {}. \
+            "\nnothing moved yet: add --apply to move {moving} file(s){} to {}. \
              Keep one where it is with --exclude GLOB.",
+            and_copies(copying),
             archive.display()
         );
         return Ok(());
     }
     let rows = mdarchive::archive_files(store, root, archive, &found)?;
     let pending = rows.iter().filter(|a| a.row.status == "pending").count();
-    let moved = rows.iter().filter(|a| a.left.is_none()).count();
+    let moved = rows
+        .iter()
+        .filter(|a| a.left.is_none() && !a.row.is_memory())
+        .count();
     outln!(
-        "\nmoved {moved} file(s) to {} (each checked against its checksum); {pending} to convert.\n\
+        "\nmoved {moved} file(s){} to {} (each checked against its checksum); {pending} to convert.\n\
          The next session is told and converts them, reading each in parts; `nomd md ls` \
          follows it. Tracked files now show as deleted in `git status`: commit that once \
          converted; `nomd md restore ID` puts one back.",
+        and_copies(copying),
         archive.display()
     );
     let changed = changed_since_scan(&found, &rows);
@@ -360,6 +421,14 @@ pub fn md_scan(
         }
     }
     Ok(())
+}
+
+/// ` and copy N` for the auto memory (#702), or nothing.
+fn and_copies(copying: usize) -> String {
+    match copying {
+        0 => String::new(),
+        n => format!(" and copy {n}"),
+    }
 }
 
 /// The files archived otherwise than the scan said (#474), one line each:
@@ -679,6 +748,7 @@ mod tests {
             parts: 1,
             action,
             link: None,
+            memory: None,
         }
     }
 
