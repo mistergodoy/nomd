@@ -877,7 +877,12 @@ impl<'a> Braces<'a> {
 ///   mapping in it was not read as one, nor the one after a quote that read
 ///   as opening one and held it up to an apostrophe that closed it
 ///   (`'Config: ', followed by {password: "…"} isn't`): their passwords of
-///   letters went as prose. A string's
+///   letters went as prose. In a mapping in it, a string in the other
+///   quotes has its own braces, and once it closes, a `{` left open that
+///   prose only names counts for nothing ([`Held`], the review of e3ffb76:
+///   the `}` of `"{note: '}', password: '…'}"` closed the mapping, and the
+///   password went as prose; and a label in `"Press { to expand, Password:
+///   'Required', …"` was refused as an entry). A string's
 ///   backticks are its own, but for the run that closes the code span it is
 ///   in, which ends it, and out of braces a run that opens one (the review
 ///   of c050453: in a mapping in flow, two backticks in a string ended it,
@@ -928,7 +933,7 @@ fn depths(text: &str) -> Read {
     // Of a string opened out of braces, a quote of prose that may be stray:
     // the braces in it, each with its byte, which count in it, and past it
     // if it does not close.
-    let mut held: Option<Vec<(usize, char)>> = None;
+    let mut held: Option<Held> = None;
     let mut comment = false;
     let mut escaped = false;
     let mut prev = ' ';
@@ -1006,32 +1011,36 @@ fn depths(text: &str) -> Read {
                     (Some(_), '\\') => escaped = true,
                     (Some(q), _) if c == q => {
                         let next = chars.peek().map(|&(_, n)| n);
-                        // Each brace held is read here once: the quote of
-                        // prose lets them stand open past it, or closes
-                        // those it left open.
+                        // The quote of prose lets its braces stand open
+                        // past it, or closes those it left open.
                         let opening = held
-                            .as_deref()
-                            .is_some_and(|held| opens(prev, sign, next, stands_open(held)));
+                            .as_ref()
+                            .is_some_and(|held| opens(prev, sign, next, held.depth > 0));
                         if opening {
                             count.release(held.take());
-                            held = (count.now() == 0).then(Vec::new);
+                            held = (count.now() == 0).then(Held::default);
                         } else {
                             string = None;
                             if let Some(held) = held.take() {
-                                count.close(held, i);
+                                count.close(held.closed(text), i);
                             }
                         }
                     }
                     (Some(_), '{' | '}') => {
                         if let Some(held) = held.as_mut() {
-                            held.push((i, c));
+                            held.brace(i, c);
+                        }
+                    }
+                    (Some(_), '"' | '\'') => {
+                        if let Some(held) = held.as_mut() {
+                            held.quote(text, i, c);
                         }
                     }
                     (Some(_), _) => {}
                     (None, '"' | '\'') if !prev.is_alphanumeric() => {
                         string = Some(c);
                         escaped = false;
-                        held = (before == 0).then(Vec::new);
+                        held = (before == 0).then(Held::default);
                     }
                     (None, '#') if before > 0 && prev.is_whitespace() => comment = true,
                     (None, '/')
@@ -1103,17 +1112,95 @@ fn opens(prev: char, sign: char, next: Option<char>, open: bool) -> bool {
     value || (open && prev.is_whitespace())
 }
 
-/// Whether a `{` stands open after the braces `held`, in order, of a quote
-/// of prose ([`depths`]), counted from none open.
-fn stands_open(held: &[(usize, char)]) -> bool {
-    let depth = held.iter().fold(0usize, |depth, &(_, c)| {
-        if c == '{' {
-            depth + 1
+/// The braces in a quote of prose ([`depths`]), kept until it is known
+/// whether it closes.
+#[derive(Default)]
+struct Held {
+    /// Each with its byte, in order.
+    braces: Vec<(usize, char)>,
+    /// How many stand open after them, counted from none open.
+    depth: usize,
+    /// The string in the other quotes open in a mapping in it: its quote,
+    /// and how many braces were held and how many stood open where it opened.
+    inner: Option<(char, usize, usize)>,
+}
+
+impl Held {
+    /// Keeps the brace `c` (`{` or `}`) at byte `at`.
+    fn brace(&mut self, at: usize, c: char) {
+        self.braces.push((at, c));
+        self.depth = if c == '{' {
+            self.depth + 1
         } else {
-            depth.saturating_sub(1)
+            self.depth.saturating_sub(1)
+        };
+    }
+
+    /// Reads the quote `c` at byte `at` of `text`, other than the one of the
+    /// quote of prose: after a `{` in such quotes on its own (`'{'`), which
+    /// prose names, it drops it. Else in a mapping it opens a string, not an
+    /// apostrophe after a letter, and the same one closes it and drops the
+    /// braces in it, which are its own. Of a string that does not close in
+    /// the quote of prose, a stray quote, they stay. Out of a mapping it
+    /// opens none (`"'tis {password: '…'}"`).
+    fn quote(&mut self, text: &str, at: usize, c: char) {
+        let named = text[..at]
+            .strip_suffix('{')
+            .is_some_and(|before| before.ends_with(c))
+            && !text[at + 1..].starts_with(char::is_alphanumeric);
+        if self.inner.is_none() && named {
+            self.braces.pop();
+            self.depth -= 1;
+            return;
         }
-    });
-    depth > 0
+        match self.inner {
+            Some((quote, braces, depth)) if quote == c => {
+                self.braces.truncate(braces);
+                self.depth = depth;
+                self.inner = None;
+            }
+            None if self.depth > 0 && !text[..at].ends_with(char::is_alphanumeric) => {
+                self.inner = Some((c, self.braces.len(), self.depth));
+            }
+            _ => {}
+        }
+    }
+
+    /// The braces that count in the quote of prose, which closed in `text`:
+    /// all but a `{` nothing closes in it that reads as a character prose
+    /// names ([`named_brace`]).
+    fn closed(self, text: &str) -> Vec<(usize, char)> {
+        let mut open = Vec::new();
+        for (i, &(_, c)) in self.braces.iter().enumerate() {
+            if c == '{' {
+                open.push(i);
+            } else {
+                open.pop();
+            }
+        }
+        let mut open = open.into_iter().peekable();
+        let mut braces = self.braces;
+        let mut i = 0;
+        braces.retain(|&(at, _)| {
+            let left_open = open.next_if_eq(&i).is_some();
+            i += 1;
+            !(left_open && named_brace(text, at))
+        });
+        braces
+    }
+}
+
+/// Whether the `{` at byte `at` of `text`, which nothing closes, is a
+/// character prose names rather than the start of a mapping cut short:
+/// before a `,` with nothing or more than one word between them (`Press { to expand, …`). One word may be a field of JS
+/// (`{user, password: …`), and a `:` or a `=` comes after a name. It reads
+/// up to the next brace at most, so many cost what reading them once does.
+fn named_brace(text: &str, at: usize) -> bool {
+    let rest = &text[at + 1..];
+    let ends = |c| matches!(c, ',' | ':' | '=' | '{' | '}' | '"' | '\'' | '\n' | '\r');
+    rest.find(ends).is_some_and(|end| {
+        rest[end..].starts_with(',') && rest[..end].split_whitespace().count() != 1
+    })
 }
 
 /// A code span open, as [`depths`] reads it: where its run of backticks
@@ -1157,17 +1244,22 @@ impl Count {
 
     /// Counts the braces `held` in a quote of prose, each from where it is:
     /// no change was marked since it opened, so they come in order.
-    fn release(&mut self, held: Option<Vec<(usize, char)>>) {
-        for (at, c) in held.into_iter().flatten() {
+    fn release(&mut self, held: Option<Held>) {
+        self.count(held.map(|held| held.braces).unwrap_or_default());
+    }
+
+    /// Counts `braces`, in order, each from where it is.
+    fn count(&mut self, braces: Vec<(usize, char)>) {
+        for (at, c) in braces {
             self.brace(at, c);
         }
     }
 
-    /// Counts the braces `held` in a quote of prose that closed at byte
-    /// `at`, and closes there those left open: it opened where none stood
+    /// Counts the `braces` of a quote of prose that closed at byte `at`
+    /// ([`Held::closed`]), and closes there those left open: it opened where none stood
     /// open, and they stand open only in it ([`depths`]).
-    fn close(&mut self, held: Vec<(usize, char)>, at: usize) {
-        self.release(Some(held));
+    fn close(&mut self, braces: Vec<(usize, char)>, at: usize) {
+        self.count(braces);
         match self.code.as_mut() {
             Some(code) => code.depth = 0,
             None => self.outer = 0,
@@ -4764,9 +4856,13 @@ mod tests {
         assert!(!opens(' ', ':', Some(' '), false));
         assert!(!opens(':', ':', Some(' '), false));
         assert!(!opens(':', ':', Some('.'), false));
-        assert!(!stands_open(&[(0, '{'), (1, '}')]));
-        assert!(!stands_open(&[(0, '}'), (1, '}'), (2, '{'), (3, '}')]));
-        assert!(stands_open(&[(0, '}'), (1, '{'), (2, '{'), (3, '}')]));
+        for (braces, depth) in [("{}", 0), ("}}{}", 0), ("}{{}", 1)] {
+            let mut held = Held::default();
+            for (at, c) in braces.char_indices() {
+                held.brace(at, c);
+            }
+            assert_eq!(held.depth, depth, "{braces:?}");
+        }
     }
 
     /// #691, the review of 1c4741f: in a quote of prose, a quote after a
@@ -4832,6 +4928,85 @@ mod tests {
         }
         assert_eq!(depths("a \"{b}\" c").depths, vec![(3, 1), (5, 0)]);
         assert_eq!(depths("a \"{b\" c").depths, vec![(3, 1), (5, 0)]);
+    }
+
+    /// #691, the review of e3ffb76: in a quote of prose, a brace in a string
+    /// of a mapping in it, in the other quotes, counted, and of `"{note:
+    /// '}', password: '…'}"` the password of letters went as prose. Such a
+    /// string has its own braces ([`Held::quote`]).
+    #[test]
+    fn a_string_in_a_mapping_in_a_quote_of_prose_has_its_own_braces() {
+        let a = "[secret: a password or token assigned to a name]";
+        for text in [
+            "The log says \"Config: \", '{', then \"{note: '}', password: 'riverstone'}\", before restart",
+            "The log printed \"{note: '}', password: 'riverstone'}\", before restart",
+            "The log printed '{note: \"}\", password: \"riverstone\"}', before restart",
+            "The log printed \"{note: 'a } b', on: '}}', password: 'riverstone', port: 5432}\" twice",
+            "The log printed \"{note: 'say \"}\" x', password: 'riverstone'}\", before restart",
+            // The quote of prose does not close.
+            "The log printed \"{note: '}', password: 'riverstone'}, before restart",
+            // An apostrophe opens no string, nor does a quote out of a
+            // mapping; a stray one leaves the braces after it.
+            "The log printed \"{note: it's {a: 1}, password: 'riverstone'}\" twice",
+            "He said \"'tis {password: 'riverstone'}\" twice",
+            "see `\"{note: '}', password: 'riverstone'}\"` here",
+        ] {
+            assert_eq!(mask(text), text.replace("riverstone", a), "{text:?}");
+            assert!(refuse("the body", text).is_err(), "{text:?}");
+        }
+        assert_eq!(depths("\"{a '}' b}\"").depths, vec![(1, 1), (9, 0)]);
+        assert_eq!(depths("\"{a '} b\"").depths, vec![(1, 1), (5, 0)]);
+    }
+
+    /// #691, the review of e3ffb76: a `{` that prose in quotes only names
+    /// made an entry of the label after a comma in the same quotes, and
+    /// `"Press { to expand, Password: 'Required', then click Save"` was
+    /// refused. Left open in a quote that closes, it counts for nothing
+    /// ([`named_brace`]); a mapping cut short there still counts.
+    #[test]
+    fn a_brace_that_prose_in_quotes_names_opens_no_mapping() {
+        for text in [
+            "The UI says \"Press { to expand, Password: 'Required', then click Save\".",
+            "The UI says 'Press { to expand, Password: \"Required\", then click Save'.",
+            "The UI says \"Press {, then the user, password: 'Required', then Save\".",
+            "The UI says \"Press '{' to expand, password: 'Required', then Save\".",
+        ] {
+            assert!(scan(text).is_empty(), "{text:?}: {:?}", scan(text));
+            assert!(refuse("the title", text).is_ok(), "{text:?}");
+        }
+        let a = "[secret: a password or token assigned to a name]";
+        for text in [
+            "The log printed \"{user: bob, password: 'riverstone', po...\" and stopped",
+            "The log printed \"{user, password: 'riverstone', po...\" and stopped",
+            "The log printed \"{password: 'riverstone', po...\" and stopped",
+            "The log printed \"{'user': 1, password: 'riverstone', po...\" and stopped",
+            "It says \"Press { to expand, {user: bob, password: 'riverstone'}\" there",
+            "It says \"'{' or {password: 'riverstone', port: 5432}\" there",
+            "It says \"'{' or {note: '}', password: 'riverstone', po...\" there",
+            "It says \"Press { to expand, {user: bob, password: 'riverstone', po...\" there",
+        ] {
+            assert_eq!(mask(text), text.replace("riverstone", a), "{text:?}");
+            assert!(refuse("the body", text).is_err(), "{text:?}");
+        }
+    }
+
+    /// #691: the strings and the braces in a quote of prose are read once
+    /// each, however many.
+    #[test]
+    fn many_strings_in_a_quote_of_prose_take_linear_time() {
+        for unit in ["'}' ", "{a ", "{a, 'b' ", "{ a b, "] {
+            let text = format!(
+                "say \"{{x: {}\" password: \"Required\"",
+                unit.repeat(100_000)
+            );
+            let start = std::time::Instant::now();
+            depths(&text);
+            let took = start.elapsed();
+            assert!(
+                took < std::time::Duration::from_secs(5),
+                "{unit:?}: {took:?}"
+            );
+        }
     }
 
     /// #691, the review of df63ddd: at each value found, the private keys
