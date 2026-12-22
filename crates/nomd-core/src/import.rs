@@ -78,7 +78,7 @@ use std::path::Path;
 use rusqlite::OptionalExtension;
 
 use crate::markdown::{Fenced, Fences, Line};
-use crate::model::{Kind, NewItem, RefKind, Status};
+use crate::model::{ItemPatch, Kind, NewItem, RefKind, Status};
 use crate::{AskOwner, Error, Kept, Result, Store};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -227,6 +227,60 @@ pub fn source_path(root: &Path, cwd: &Path, file: &Path) -> String {
     match text.strip_prefix("//?/") {
         Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.to_owned(),
         _ => text,
+    }
+}
+
+/// How a file reference given as `file` is recorded (#562): as
+/// [`source_path`] gives it, from `root`. The contract is a path from the
+/// root of the worktree, but one typed in a folder below it (`cwd`; `None`
+/// where the caller has none, as over MCP) is that folder's when the file
+/// is there, or when it starts with `./` or `../`. A file that is not on
+/// disk (not written yet, or gone) is otherwise from the root. A URL, or
+/// a text that comes to no path, stays as given.
+pub fn file_ref(root: &Path, cwd: Option<&Path>, file: &str) -> String {
+    use std::path::Component;
+    let path = Path::new(file.trim());
+    if path.as_os_str().is_empty() || file.contains("://") {
+        return file.to_owned();
+    }
+    let dotted = matches!(
+        path.components().next(),
+        Some(Component::CurDir | Component::ParentDir)
+    );
+    let from = cwd
+        .filter(|c| dotted || std::fs::symlink_metadata(c.join(path)).is_ok())
+        .unwrap_or(root);
+    match source_path(root, from, path) {
+        p if p.is_empty() => file.to_owned(),
+        p => p,
+    }
+}
+
+impl Store {
+    /// The files `patch` adds to item `id` and takes off it, as they are
+    /// recorded ([`file_ref`]). One to take off that the item lists as
+    /// given is that one: a reference from before #562, spelled some other
+    /// way, still comes off.
+    pub fn place_files(
+        &self,
+        id: i64,
+        patch: &mut ItemPatch,
+        root: &Path,
+        cwd: Option<&Path>,
+    ) -> Result<()> {
+        let is_file = |(kind, _): &(RefKind, String)| *kind == RefKind::File;
+        if patch.remove_refs.iter().any(is_file) {
+            let listed = self.show(id)?.refs;
+            for r in patch.remove_refs.iter_mut().filter(|r| is_file(r)) {
+                if !listed.iter().any(|l| is_file(l) && l.1 == r.1.trim()) {
+                    r.1 = file_ref(root, cwd, &r.1);
+                }
+            }
+        }
+        for r in patch.add_refs.iter_mut().filter(|r| is_file(r)) {
+            r.1 = file_ref(root, cwd, &r.1);
+        }
+        Ok(())
     }
 }
 
@@ -2271,5 +2325,52 @@ mod tests {
             "{s}"
         );
         assert_eq!(source_path(root, other.path(), Path::new("notes.md")), s);
+    }
+
+    /// #562: a file reference is a path from the root, typed from a folder
+    /// below it or not, with the file on disk or not.
+    #[test]
+    fn a_file_reference_is_its_path_from_the_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let sub = root.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("y.rs"), "").unwrap();
+        std::fs::write(root.join("y.rs"), "").unwrap();
+        std::fs::write(root.join("top.rs"), "").unwrap();
+        let absolute = |name: &str| root.join(name).to_string_lossy().into_owned();
+        let mut cases = vec![
+            (None, "sub/y.rs".to_owned(), "sub/y.rs"),
+            (None, " ./sub/y.rs ".to_owned(), "sub/y.rs"),
+            (None, absolute("sub/y.rs"), "sub/y.rs"),
+            (None, "./sub/new.rs".to_owned(), "sub/new.rs"),
+            (None, absolute("sub/new.rs"), "sub/new.rs"),
+            (Some(&sub), "y.rs".to_owned(), "sub/y.rs"),
+            (Some(&sub), "../y.rs".to_owned(), "y.rs"),
+            // Not in the folder: from the root, as the contract says.
+            (Some(&sub), "top.rs".to_owned(), "top.rs"),
+            (Some(&sub), "sub/y.rs".to_owned(), "sub/y.rs"),
+            (Some(&sub), "sub/new.rs".to_owned(), "sub/new.rs"),
+            (Some(&sub), "./new.rs".to_owned(), "sub/new.rs"),
+            // No path: as given.
+            (None, " ".to_owned(), " "),
+            (None, ".".to_owned(), "."),
+            (
+                None,
+                "https://a.example/b".to_owned(),
+                "https://a.example/b",
+            ),
+        ];
+        if cfg!(windows) {
+            cases.push((None, ".\\sub\\y.rs".to_owned(), "sub/y.rs"));
+            cases.push((None, "sub\\new.rs".to_owned(), "sub/new.rs"));
+        }
+        for (cwd, given, want) in &cases {
+            assert_eq!(
+                file_ref(root, cwd.map(|c| c.as_path()), given),
+                *want,
+                "{given:?} from {cwd:?}"
+            );
+        }
     }
 }

@@ -373,6 +373,51 @@ fn import_md_records_a_file_by_its_path_from_the_root() {
     assert!(!verify.contains("no longer in the worktree"), "{verify}");
 }
 
+/// #562: a file reference is recorded by its path from the root, however
+/// the command names the file.
+#[test]
+fn file_references_are_recorded_from_the_root() {
+    let tmp = repo();
+    let d = tmp.path();
+    let sub = d.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    std::fs::write(sub.join("y.rs"), "").unwrap();
+    let absolute = sub.join("y.rs").to_string_lossy().into_owned();
+    let files = |id: &str| -> Vec<String> {
+        ok(d, &["show", id])
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("file: ").map(str::to_owned))
+            .collect()
+    };
+
+    ok(&sub, &["add", "Parser", "--file", "y.rs"]);
+    assert_eq!(files("1"), ["sub/y.rs"]);
+    let verify = ok(d, &["verify"]);
+    assert!(!verify.contains("no longer in the worktree"), "{verify}");
+    for (from, path) in [
+        (d, "./sub/y.rs"),
+        (&sub, "sub/y.rs"),
+        (&sub, "./y.rs"),
+        (&sub, &absolute),
+    ] {
+        let out = ok(from, &["file", "1", "--add", path]);
+        assert!(out.contains("nothing changed"), "{path}: {out}");
+        let out = ok(from, &["update", "1", "--add-file", path]);
+        assert!(out.contains("nothing changed"), "{path}: {out}");
+    }
+    ok(&sub, &["file", "1", "--remove", "y.rs"]);
+    assert!(files("1").is_empty());
+
+    // One recorded before, spelled another way, comes off as listed.
+    let mut s =
+        nomd_core::Store::open(&d.join(".git/nomd/state.db"), nomd_core::Actor::default()).unwrap();
+    s.add_ref(1, nomd_core::RefKind::File, "./sub/y.rs")
+        .unwrap();
+    drop(s);
+    ok(d, &["update", "1", "--remove-file", "./sub/y.rs"]);
+    assert!(files("1").is_empty());
+}
+
 /// #279: a progress.md too long for the start of a session does not stop
 /// the import: it is kept as a note, named, with no session left behind,
 /// and the next file is read. Importing again adds nothing.

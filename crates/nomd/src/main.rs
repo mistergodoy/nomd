@@ -28,6 +28,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+use nomd_core::import::file_ref;
 use nomd_core::session_log::{CallVia, NewCall};
 use nomd_core::{
     Actor, ItemFilter, ItemPatch, Kind, LinkKind, NewItem, RefKind, Status, Store, git, location,
@@ -101,7 +102,8 @@ enum Command {
         body_file: Option<PathBuf>,
         #[arg(long)]
         parent: Option<i64>,
-        /// File the item is about (repeatable).
+        /// File the item is about (repeatable): its path from the root of
+        /// the repository, or from the current folder if it is there.
         #[arg(long = "file")]
         files: Vec<String>,
         /// Tag (repeatable).
@@ -276,7 +278,8 @@ enum Command {
     #[command(group(clap::ArgGroup::new("change").required(true).multiple(true)))]
     File {
         id: i64,
-        /// Repository-relative path to add (repeatable).
+        /// Repository-relative path to add (repeatable), or one from the
+        /// current folder if the file is there.
         #[arg(long = "add", group = "change")]
         add: Vec<String>,
         /// Reference to remove (repeatable), as `show` lists it; applied
@@ -767,7 +770,8 @@ struct UpdateArgs {
     /// Tag to remove (repeatable), applied before --add-tag.
     #[arg(long = "remove-tag", value_name = "TAG")]
     remove_tags: Vec<String>,
-    /// Repository-relative path to add as a reference (repeatable).
+    /// Repository-relative path to add as a reference (repeatable), or
+    /// one from the current folder if the file is there.
     #[arg(long = "add-file", value_name = "PATH")]
     add_files: Vec<String>,
     /// File reference to remove (repeatable), as `show` lists it;
@@ -1326,7 +1330,7 @@ fn start(
 /// `nomd update` (#378): the patch the MCP tool update_item would make of
 /// the same fields, applied and answered as that tool does
 /// ([`mcp::update`]). Out of `run`, whose frame is already large.
-fn update(store: &mut Store, a: UpdateArgs) -> Result<()> {
+fn update(store: &mut Store, a: UpdateArgs, root: &Path, cwd: &Path) -> Result<()> {
     let text = match (a.body, a.body_file) {
         // An empty --body would clear the body by mistake (an empty
         // variable); and Windows PowerShell 5.1 drops an empty argument.
@@ -1355,7 +1359,7 @@ fn update(store: &mut Store, a: UpdateArgs) -> Result<()> {
         None if a.clear_body => Some(None),
         None => None,
     };
-    let patch = ItemPatch {
+    let mut patch = ItemPatch {
         kind: a.kind,
         title: a.title,
         body,
@@ -1389,6 +1393,7 @@ fn update(store: &mut Store, a: UpdateArgs) -> Result<()> {
     if patch.is_empty() {
         bail!("give what changes: `nomd update --help` lists the options");
     }
+    store.place_files(a.id, &mut patch, root, Some(cwd))?;
     // An item made a decision is checked against the objective as a new
     // one is (#668, review of aff91a9), with the agent's reading.
     let own = a.objective.map(|reading| similar::AgentReading {
@@ -1483,6 +1488,11 @@ fn in_cargo_target(exe: &Path) -> bool {
             && (name(a.parent()) == Some("target")
                 || name(a.parent().and_then(Path::parent)) == Some("target"))
     })
+}
+
+/// The root of the worktree `dir` is in; outside git, `dir`.
+fn root_of(dir: &Path) -> PathBuf {
+    git::info(dir).map_or_else(|| dir.to_path_buf(), |g| g.toplevel)
 }
 
 /// Branch and worktree of `cwd`, as recorded on writes.
@@ -1892,7 +1902,11 @@ fn dispatch(
             };
             new.parent_id = parent;
             new.permanent = permanent;
-            new.refs = files.into_iter().map(|f| (RefKind::File, f)).collect();
+            let root = root_of(dir);
+            new.refs = files
+                .iter()
+                .map(|f| (RefKind::File, file_ref(&root, Some(cwd), f)))
+                .collect();
             new.tags = tags;
             // Checked before the judges get the title and the body (#245):
             // a secret is refused before it leaves the machine.
@@ -2247,7 +2261,7 @@ fn dispatch(
                 return Err(e.into());
             }
         }
-        Command::Update(args) => update(store, args)?,
+        Command::Update(args) => update(store, args, &root_of(dir), cwd)?,
         Command::Tag { id, add, remove } => {
             // One write (#253): a tag refused keeps the ones --remove named.
             let patch = ItemPatch {
@@ -2262,11 +2276,12 @@ fn dispatch(
             }
         }
         Command::File { id, add, remove } => {
-            let patch = ItemPatch {
+            let mut patch = ItemPatch {
                 remove_refs: remove.into_iter().map(|f| (RefKind::File, f)).collect(),
                 add_refs: add.into_iter().map(|f| (RefKind::File, f)).collect(),
                 ..Default::default()
             };
+            store.place_files(id, &mut patch, &root_of(dir), Some(cwd))?;
             if store.update_item(id, patch)? {
                 outln!("updated #{id}");
             } else {
@@ -2420,7 +2435,7 @@ fn dispatch(
             }
         }
         Command::Md { command } => {
-            let root = git::info(dir).map_or_else(|| dir.to_path_buf(), |g| g.toplevel);
+            let root = root_of(dir);
             let archive = store.md_archive_dir()?;
             match command {
                 MdCommand::Scan { apply, exclude } => {

@@ -419,7 +419,15 @@ fn full_agent_flow_over_stdio() {
     assert_eq!(
         c.ok(
             "update_item",
-            json!({"id": 1, "remove_files": ["src/parser.rs"]})
+            json!({"id": 1, "add_files": ["./src/parser.rs", "src/./parser.rs"]})
+        ),
+        "#1: nothing changed",
+        "the same file, spelled another way (#562)"
+    );
+    assert_eq!(
+        c.ok(
+            "update_item",
+            json!({"id": 1, "remove_files": ["./src/parser.rs"]})
         ),
         "updated #1"
     );

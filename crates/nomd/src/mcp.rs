@@ -473,6 +473,13 @@ impl Nomd {
         }
     }
 
+    /// The root file references are from (#562): that of the worktree the
+    /// call comes from, or of the folder the server started in.
+    fn root_for(&self, s: &Store) -> PathBuf {
+        let worktree = s.actor().worktree.as_ref();
+        worktree.map_or_else(|| self.root.clone(), PathBuf::from)
+    }
+
     /// Runs `f` on the store, in the conversation that makes the call and
     /// on the branch of the worktree it makes it from (#454). Writes read
     /// the branch again: it may have changed since the last call. Nothing
@@ -1726,7 +1733,6 @@ impl Nomd {
         new.priority = p.priority.unwrap_or(2);
         new.parent_id = p.parent_id;
         new.permanent = p.permanent;
-        new.refs = p.files.into_iter().map(|f| (RefKind::File, f)).collect();
         new.tags = p.tags;
         new.due = p.due.filter(|d| !d.trim().is_empty());
         new.every = p.every;
@@ -1743,6 +1749,12 @@ impl Nomd {
         };
         let judge = crate::similar::from_env();
         let (candidates, topics) = self.with(false, |s| {
+            let root = self.root_for(s);
+            new.refs = p
+                .files
+                .iter()
+                .map(|f| (RefKind::File, nomd_core::import::file_ref(&root, None, f)))
+                .collect();
             s.check_new_item(&new)?;
             let candidates = judge
                 .as_ref()
@@ -1858,7 +1870,7 @@ impl Nomd {
             (true, None) => Some(None),
             (false, p) => p.map(Some),
         };
-        let patch = ItemPatch {
+        let mut patch = ItemPatch {
             kind,
             title: p.title,
             body: p.body.map(|b| Some(b).filter(|b| !b.trim().is_empty())),
@@ -1892,7 +1904,10 @@ impl Nomd {
         // An item made a decision is checked against the objective as a
         // new one is (#668, review of aff91a9): what the check reads under
         // the lock, the judge outside it.
-        let retyped = self.with(false, |s| crate::similar::retyped(s, p.id, &patch))?;
+        let retyped = self.with(false, |s| {
+            s.place_files(p.id, &mut patch, &self.root_for(s), None)?;
+            crate::similar::retyped(s, p.id, &patch)
+        })?;
         let check = retyped
             .map(|r| crate::similar::retype_check(crate::similar::from_env().as_deref(), r))
             .transpose()?;
