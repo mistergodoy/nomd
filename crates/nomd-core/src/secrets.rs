@@ -47,7 +47,9 @@
 //!   after a prefix with `:` in the word (`config:senha=…`,
 //!   `app.yml:12:password=…`, #690), but not after a path's `::` nor a
 //!   URL's `://`, nor the kind of resource an AWS ARN names
-//!   (`arn:aws:secretsmanager:…:secret:…`). The value is whole (#360): in quotes,
+//!   (`arn:aws:secretsmanager:…:secret:…`); after any of these prefixes also
+//!   with spaces around the separator (`config.py:12:password = …`, what
+//!   grep prints, #739). The value is whole (#360): in quotes,
 //!   up to the closing quote, spaces included, also when it starts on the
 //!   next line (`"password":\n  "…"`; past a blank line only after a name in
 //!   quotes or a `=`, not after a label of prose); out of quotes, up to the
@@ -788,7 +790,8 @@ fn adjacent(gap: &str) -> bool {
 /// The values of `name=value` or `name: value` starting at token `i`
 /// whose name sounds secret and whose value is real: in a word, each of its
 /// pairs (#498: `?password=…&token=…` holds two), given in `named` as
-/// [`named_pairs`] tells them, after the index of the word. `assigning`:
+/// [`named_pairs`] tells them, after the index of the word, then what the
+/// separator after the word gives its last name (#739). `assigning`:
 /// where the words that assign to a secret name start, each with the
 /// backticks right before it ([`Value`]).
 fn assignments(
@@ -801,35 +804,46 @@ fn assignments(
 ) -> Vec<(usize, usize)> {
     let (pos, tok) = toks[i];
     // `key=value` or `key:value` in one token, in any of its pairs.
-    if tok.contains(['=', ':']) {
-        return named
-            .iter()
-            .filter_map(|&(_, pair)| {
-                let Pair { at, sep_at, .. } = pair;
-                // The value is read in the text, past the end of the token
-                // (#360); a pair further on ends at its `&`.
-                let after = Value {
-                    at: pos + at + sep_at + 1,
-                    sep: tok.as_bytes()[at + sep_at],
-                    amp: pair.amp,
-                    until: pair.until.map(|until| pos + until),
-                    spaced: false,
-                    quoted_name: false,
-                    name: (at == 0).then_some(pos),
-                    capitalized: at == 0 && capitalized(&tok[..sep_at]),
-                    assigning,
-                };
-                value_span(text, after, braces)
-            })
-            .collect();
-    }
-    assignment_spaced(text, toks, i, braces, assigning)
-        .into_iter()
+    named
+        .iter()
+        .filter_map(|&(_, pair)| {
+            let Pair { at, sep_at, .. } = pair;
+            // The value is read in the text, past the end of the token
+            // (#360); a pair further on ends at its `&`.
+            let after = Value {
+                at: pos + at + sep_at + 1,
+                sep: tok.as_bytes()[at + sep_at],
+                amp: pair.amp,
+                until: pair.until.map(|until| pos + until),
+                spaced: false,
+                quoted_name: false,
+                name: (at == 0).then_some(pos),
+                capitalized: at == 0 && capitalized(&tok[..sep_at]),
+                assigning,
+            };
+            value_span(text, after, braces)
+        })
+        .chain(assignment_spaced(text, toks, i, braces, assigning))
         .collect()
 }
 
+/// Where the name that a separator after the word `tok` would assign to
+/// starts in it: the word itself, or what follows its last `:`, `?`, `&` or
+/// `#` (#739: `config.py:12:password = …`, `a&password = …`). None after the
+/// `::` of a path, the `:` of a URL's scheme or a `=`, whose value it is.
+fn last_name(tok: &str) -> Option<usize> {
+    let Some(sep_at) = tok.rfind(['=', ':', '?', '&', '#']) else {
+        return Some(0);
+    };
+    let (before, rest) = tok.split_at(sep_at);
+    let path = rest.starts_with(':') && (before.ends_with(':') || rest.starts_with("://"));
+    (!rest.starts_with('=') && !path).then_some(sep_at + 1)
+}
+
 /// The value of `name = value` or `name : value` starting at token `i`, if
-/// the name sounds secret and the value is real.
+/// the name sounds secret and the value is real. The name may come after a
+/// prefix in its word ([`last_name`]), but is not the kind of resource of an
+/// ARN ([`arn_resource`]).
 fn assignment_spaced(
     text: &str,
     toks: &[(usize, &str)],
@@ -838,7 +852,9 @@ fn assignment_spaced(
     assigning: &[(usize, usize)],
 ) -> Option<(usize, usize)> {
     let (pos, tok) = toks[i];
-    if secret_name(tok) {
+    let at = last_name(tok)?;
+    let name = &tok[at..];
+    if secret_name(name) {
         let (spos, s) = *toks.get(i + 1)?;
         let before = &text[pos + tok.len()..spos];
         if (s == "=" || s == ":") && adjacent(before) {
@@ -849,7 +865,7 @@ fn assignment_spaced(
             let own = before
                 .strip_suffix(['"', '\''])
                 .is_some_and(|b| b.ends_with([' ', '\t']) && rest.starts_with(&before[b.len()..]));
-            if own {
+            if own || (s == ":" && at > 0 && arn_resource(&text[..pos + at - 1])) {
                 return None;
             }
             let after = Value {
@@ -860,8 +876,8 @@ fn assignment_spaced(
                 spaced: before.contains([' ', '\t']) && rest.starts_with([' ', '\t']),
                 // The quote that closes the name: `"password":`.
                 quoted_name: before.starts_with(['"', '\'']),
-                name: Some(pos),
-                capitalized: capitalized(tok),
+                name: (at == 0).then_some(pos),
+                capitalized: at == 0 && capitalized(name),
                 assigning,
             };
             return value_span(text, after, braces);
@@ -6240,6 +6256,67 @@ mod tests {
             "auth.rs:12:token: Utf8String",
             "docs.md:3:senha: pede a do dono",
             "limits:max_tokens=1024",
+        ] {
+            assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
+        }
+    }
+
+    /// #739: a prefix in the word of the name, and spaces around the
+    /// separator, as in what grep prints.
+    #[test]
+    fn assignments_with_spaces_after_a_prefix() {
+        let a = "[secret: a password or token assigned to a name]";
+        for (text, want) in [
+            (
+                r#"config.py:12:password = "riverstone""#,
+                format!(r#"config.py:12:password = "{a}""#),
+            ),
+            (
+                "config.py:12:password = hunter22",
+                format!("config.py:12:password = {a}"),
+            ),
+            (
+                "a.php:3:$db_password = 'riverstone';",
+                format!("a.php:3:$db_password = '{a}';"),
+            ),
+            (
+                "app.yml:12:password : hunter2024",
+                format!("app.yml:12:password : {a}"),
+            ),
+            (
+                r#"C:\app\config.py:12:token= "riverstone""#,
+                format!(r#"C:\app\config.py:12:token= "{a}""#),
+            ),
+            ("a&password = hunter22", format!("a&password = {a}")),
+            ("#password = hunter22", format!("#password = {a}")),
+            // The pairs of the word are still read.
+            (
+                "a:password=hunter22:token = abcd1234",
+                format!("a:password={a} = {a}"),
+            ),
+            (
+                "a:password=$P:token = abcd1234",
+                format!("a:password=$P:token = {a}"),
+            ),
+        ] {
+            assert_eq!(mask(text), want, "{text}");
+            assert!(scan(&want).is_empty(), "{want}: {:?}", scan(&want));
+            assert!(refuse("the body", text).is_err(), "{text}");
+        }
+        for text in [
+            "auth.rs:12:token = accessToken",
+            "auth.rs:12:token = req.header(\"Authorization\")",
+            "auth.rs:12:password = input.password",
+            "config.py:12:password = os.environ[\"DB_PASSWORD\"]",
+            "config.py:12:password = \"$DB_PASSWORD\"",
+            "config.py:12:password = ",
+            "auth.rs:12:token == abcd1234",
+            "docs.md:3:senha : pede a do dono",
+            "limits.py:3:max_tokens = 1024",
+            "crate::token = abcd1234",
+            "https://x.io/a.token = abcd1234",
+            "x=token = abcd1234",
+            "arn:aws:secretsmanager:us-east-1:123456789012:secret : db-a1B2c3",
         ] {
             assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
         }
