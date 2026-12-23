@@ -956,3 +956,58 @@ fn events_rebuilt_by_0034_keep_their_rows_and_take_a_rounds_writes() {
         ["events_branch", "events_session", "events_target"]
     );
 }
+
+/// #294: the update that marks an event as reverted changes nothing else,
+/// whatever the column, `agent` (0017) included. The columns come from the
+/// table: one added later without the trigger fails here.
+#[test]
+fn an_event_is_marked_reverted_with_no_other_column_changed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("state.db");
+    let conn = old_database(&path, 39);
+    conn.execute_batch(
+        "INSERT INTO events(id, target_type, target_id, action, agent)
+         VALUES (7, 'item', '1', 'create', 'agent-1'), (8, 'item', '1', 'update', NULL),
+                (9, 'item', '1', 'update', 'agent-1');",
+    )
+    .unwrap();
+    let forge = "UPDATE events SET reverted_at = 'now', agent = 'forged' WHERE id = ";
+    conn.execute(&format!("{forge}9"), [])
+        .expect("39 let the agent change");
+    drop(conn);
+
+    let s = Store::open(&path, Actor::default()).unwrap();
+    let conn = s.connection();
+    let columns: Vec<String> = conn
+        .prepare("SELECT name FROM pragma_table_info('events') WHERE name <> 'reverted_at'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(columns.iter().any(|c| c == "agent"), "{columns:?}");
+    for column in &columns {
+        let value = match column.as_str() {
+            "id" | "session_id" => "1000",
+            _ => "'forged'",
+        };
+        for id in [7, 8] {
+            let e = conn
+                .execute(
+                    &format!(
+                        "UPDATE events SET reverted_at = 'now', {column} = {value} WHERE id = {id}"
+                    ),
+                    [],
+                )
+                .expect_err(column);
+            assert!(e.to_string().contains("append-only"), "{column}: {e}");
+        }
+    }
+    let marked = conn
+        .execute(
+            "UPDATE events SET reverted_at = 'now' WHERE id IN (7, 8)",
+            [],
+        )
+        .unwrap();
+    assert_eq!(marked, 2);
+}
