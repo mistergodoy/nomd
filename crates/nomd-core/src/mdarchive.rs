@@ -2118,7 +2118,8 @@ fn meanwhile(_: &str) {}
 /// on Windows no other process can do any of that while the folders and
 /// the file are held. What is at its path already, if it is its archived
 /// copy, a file of its own there ([`found_there`]), is [`Back::Found`].
-/// On any failure, what was made is taken back, and what of it stays is
+/// A copy that no longer has that SHA-256 is not written (#724): it would
+/// pass for the original. On any failure, what was made is taken back, and what of it stays is
 /// said.
 fn write_back(
     into: Root,
@@ -2136,8 +2137,9 @@ fn write_back(
     let Some((name, folders)) = names.split_last() else {
         return Err(NotBack::Cannot("no path".into()));
     };
-    // The copy first: missing, nothing in the worktree changes.
-    let mut from = std::fs::File::open(copy).map_err(|e| NotBack::Cannot(e.to_string()))?;
+    // The copy first: missing, nothing in the worktree changes. What is
+    // checked is what is written, not the copy read again.
+    let content = std::fs::read(copy).map_err(|e| NotBack::Cannot(e.to_string()))?;
     let mut at = into.at.clone();
     let mut way = Way {
         root: into,
@@ -2160,6 +2162,15 @@ fn write_back(
             return Err(NotBack::Cannot(format!("{e}{left}")));
         }
     }
+    // Only now: the file as archived, there already, is put back whatever
+    // became of the copy.
+    if sha256_hex(&content) != sha256 {
+        let left = said(way.unmake());
+        return Err(NotBack::Cannot(format!(
+            "the archived copy at {} changed since it was archived (checksum){left}",
+            copy.display()
+        )));
+    }
     let (temp, file) = match way.last().create() {
         Ok(made) => made,
         Err(e) => {
@@ -2177,7 +2188,8 @@ fn write_back(
     if let Err(why) = written.alone() {
         return Err(taken(written, &why, false));
     }
-    let copied = std::io::copy(&mut from, &mut written.file).and_then(|_| written.file.sync_all());
+    let copied = std::io::Write::write_all(&mut written.file, &content)
+        .and_then(|()| written.file.sync_all());
     if let Err(e) = copied {
         return Err(taken(written, &e.to_string(), true));
     }
@@ -3156,6 +3168,8 @@ impl Store {
     /// scan takes its file out under the same lock, the rows read again, and
     /// leaves a file put back meanwhile where it is, by this row or by
     /// another of its path and content, a second scan's (`take_out`, #474).
+    /// An archived copy that no longer matches its checksum is refused, as
+    /// it is when read (#724), and the error says where it is.
     /// The row and the file change together (#415): the row is updated in a
     /// transaction that takes the database first, reads the status again
     /// under it (another put back of the row, from another worktree or

@@ -688,12 +688,13 @@ fn a_markdown_file_archived_before_0028_goes_back_into_the_worktree_asking() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("state.db");
     let conn = old_database(&path, 27);
+    let text = "# Notas\n\n- Uma nota.\n";
     conn.execute(
         "INSERT INTO md_files(id, path, sha256, bytes, lines, parts, archive_path, status,
                               note, category, summary)
-         VALUES (1, 'docs/notas.md', 'abcdef0123456789', 21, 3, 1,
+         VALUES (1, 'docs/notas.md', ?1, 21, 3, 1,
                  'abcdef012345/docs/notas.md', 'converted', 'note #9', 'other', 'Notas.')",
-        [],
+        [nomd_core::mdarchive::sha256_hex(text.as_bytes())],
     )
     .unwrap();
     drop(conn);
@@ -724,14 +725,14 @@ fn a_markdown_file_archived_before_0028_goes_back_into_the_worktree_asking() {
     let archive = s.md_archive_dir().unwrap();
     let copy = archive.join(&f.archive_path);
     std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
-    std::fs::write(&copy, "# Notas\n\n- Uma nota.\n").unwrap();
+    std::fs::write(&copy, text).unwrap();
     let asking = tmp.path().join("work");
     std::fs::create_dir_all(&asking).unwrap();
     let said = s.md_restore(&asking, &archive, 1, None).unwrap();
     assert_eq!(said, "docs/notas.md");
     assert_eq!(
         std::fs::read_to_string(asking.join("docs/notas.md")).unwrap(),
-        "# Notas\n\n- Uma nota.\n"
+        text
     );
     let f = s.md_file(1).unwrap();
     assert_eq!(

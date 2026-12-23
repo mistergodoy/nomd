@@ -2434,6 +2434,44 @@ fn a_restore_changes_the_row_and_the_worktree_together() {
     assert!(root.join("notes.md").is_file());
 }
 
+/// #724: an archived copy changed since is not put back as if it were the
+/// original: no file, no folder made for it, the row as it was. With the
+/// file as archived at its path already, the copy is not needed.
+#[test]
+fn a_changed_archived_copy_is_not_put_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    write(root, "docs/notes.md", "# Notes\n");
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let archive = root.join(".git").join("nomd").join("archive");
+    let found = mdarchive::scan(&s, root, &[]).unwrap();
+    let id = mdarchive::archive(&mut s, root, &archive, &found).unwrap()[0].id;
+    let copy = archive.join(s.md_file(id).unwrap().archive_path);
+    let docs = root.join("docs");
+    if docs.exists() {
+        std::fs::remove_dir(&docs).unwrap();
+    }
+
+    std::fs::write(&copy, "# Changed\n").unwrap();
+    let err = s
+        .md_restore(root, &archive, id, None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("changed since it was archived (checksum)") && err.contains("still archived"),
+        "{err}"
+    );
+    assert!(!docs.exists());
+    assert_eq!(s.md_file(id).unwrap().status, "pending");
+    assert_eq!(std::fs::read_to_string(&copy).unwrap(), "# Changed\n");
+
+    write(root, "docs/notes.md", "# Notes\n");
+    let said = s.md_restore(root, &archive, id, None).unwrap();
+    assert_eq!(said, "docs/notes.md (it was there already, as archived)");
+    assert_eq!(s.md_file(id).unwrap().status, "restored");
+}
+
 /// #348: a converted file put back keeps what it became, when and by which
 /// session; the reason it goes back comes after. A file never converted
 /// gets the reason alone, and the date and session of the put back.
