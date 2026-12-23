@@ -1822,6 +1822,82 @@ fn stop_asks_for_a_handoff_after_a_commit() {
     assert_eq!(hook(d, &db, "stop", input.clone())["decision"], "block");
 }
 
+/// What a subagent still running writes asks for no handoff (#703): the
+/// turns that end meanwhile are not held for it, and the one after it
+/// stops is, once. The main conversation's own writes ask at once, and a
+/// subagent whose process died is not running once the session is resumed.
+#[test]
+fn a_running_subagents_writes_ask_for_the_handoff_when_it_stops() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    ok(d, &db, &["init"]);
+    let input = |extra: Value| {
+        let mut v = json!({"session_id": "cc-sub", "cwd": d.to_str().unwrap()});
+        v.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        v
+    };
+    let agent = |event: &str, id: &str| {
+        hook(
+            d,
+            &db,
+            event,
+            input(json!({"agent_id": id, "agent_type": "general-purpose"})),
+        );
+    };
+    let write = |agent: Option<&str>, title: &str| {
+        let mut s = Store::open(&db, Actor::default()).unwrap();
+        s.attach_session("cc-sub").unwrap().unwrap();
+        s.set_agent(agent.map(str::to_owned));
+        s.create_item(NewItem::new(Kind::Task, title)).unwrap();
+    };
+    let handoff = || {
+        ok_as(
+            d,
+            &db,
+            &["handoff", "--summary", "started them", "--next", "wait"],
+            "cc-sub",
+        );
+    };
+    let asked = || hook(d, &db, "stop", input(json!({})))["decision"] == "block";
+
+    hook(d, &db, "session-start", input(json!({"source": "startup"})));
+    agent("subagent-start", "a1");
+    agent("subagent-start", "a2");
+    write(None, "main's");
+    write(Some("a1"), "a1's first");
+    assert!(asked(), "the main conversation wrote");
+    handoff();
+    write(Some("a1"), "a1's second");
+    write(Some("a2"), "a2's");
+    assert!(!asked(), "only running subagents wrote");
+
+    // One stops, the other goes on.
+    agent("subagent-stop", "a1");
+    assert!(asked(), "a1 is done");
+    handoff();
+    assert!(!asked());
+
+    // Resumed, it runs again.
+    agent("subagent-start", "a1");
+    write(Some("a1"), "a1's third");
+    assert!(!asked());
+    // A compaction ends no subagent.
+    hook(d, &db, "session-start", input(json!({"source": "compact"})));
+    assert!(!asked());
+    agent("subagent-stop", "a1");
+    assert!(asked());
+    handoff();
+
+    // The process dies with a2 running: resumed, what it wrote is due.
+    write(Some("a2"), "a2's last");
+    assert!(!asked());
+    hook(d, &db, "session-start", input(json!({"source": "resume"})));
+    assert!(asked());
+}
+
 /// The turn that leaves an item waiting on the owner ends with it shown
 /// to them (#554, decision #591): a `systemMessage` with the question and
 /// its alternatives, beside the handoff request when there is one, once:

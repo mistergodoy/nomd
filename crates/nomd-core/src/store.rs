@@ -5978,12 +5978,13 @@ impl Store {
     /// Whether the actor's session wrote something, or committed, after its
     /// last handoff (what the Stop hook asks a summary for). The commit is
     /// the HEAD the hooks last saw (`commit_hash`), against the one at the
-    /// handoff, or at the start without one.
+    /// handoff, or at the start without one. What a subagent still running
+    /// wrote counts once it stops (#703).
     pub fn needs_handoff(&self) -> Result<bool> {
         let Some(id) = self.actor.session_id else {
             return Ok(false);
         };
-        crate::draft::wrote_or_committed_since_handoff(&self.conn, id)
+        crate::draft::handoff_due(&self.conn, id)
     }
 
     /// Context epoch of the actor's session (0 without one).

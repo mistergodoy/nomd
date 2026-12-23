@@ -612,22 +612,56 @@ fn cut_chars(text: &str, max: usize) -> String {
 }
 
 /// Whether session `id` wrote something, or committed, after its last
-/// handoff: what the Stop hook asks a handoff for
-/// ([`Store::needs_handoff`]). The commit is the HEAD the hooks last saw
-/// (`commit_hash`), against the one at the handoff, or at the start
-/// without one.
-pub(crate) fn wrote_or_committed_since_handoff(conn: &Connection, id: i64) -> Result<bool> {
+/// handoff, its subagents' writes included. The commit is the HEAD the
+/// hooks last saw (`commit_hash`), against the one at the handoff, or at
+/// the start without one.
+fn wrote_or_committed_since_handoff(conn: &Connection, id: i64) -> Result<bool> {
+    changed_since_handoff(conn, id, "")
+}
+
+/// What the Stop hook asks a handoff for ([`Store::needs_handoff`]): as
+/// [`wrote_or_committed_since_handoff`], but the writes of a subagent
+/// still running wait for its end (#703). The agent that started it gets
+/// a turn then, with its report, and that turn's Stop asks once for all of
+/// them; asked before, it asked again at each turn that ended meanwhile.
+///
+/// A subagent runs from its SubagentStart, which a resumed one has again,
+/// to its SubagentStop, as the session's log (`calls`) has them. One that
+/// left no SubagentStop because the harness's process died does not run
+/// after the session is resumed in another.
+pub(crate) fn handoff_due(conn: &Connection, id: i64) -> Result<bool> {
+    changed_since_handoff(
+        conn,
+        id,
+        "AND (e.agent IS NULL OR e.agent NOT IN (
+             SELECT c.agent FROM calls c
+              WHERE c.session_id = ?1 AND c.agent IS NOT NULL AND c.via = 'hook'
+              GROUP BY c.agent
+             HAVING max(CASE WHEN c.name = 'SubagentStart' THEN c.id END)
+                    > max(coalesce(max(CASE WHEN c.name = 'SubagentStop' THEN c.id END), 0),
+                          coalesce((SELECT max(p.id) FROM calls p
+                                     WHERE p.session_id = ?1 AND p.via = 'hook'
+                                       AND p.name IN ('SessionStart startup',
+                                                      'SessionStart resume')), 0))))",
+    )
+}
+
+/// Whether session `id` has, after its last handoff, a commit or an event
+/// `e` that `only` (SQL, `?1` the session) lets count.
+fn changed_since_handoff(conn: &Connection, id: i64, only: &str) -> Result<bool> {
     Ok(conn.query_row(
-        "SELECT EXISTS (
+        &format!(
+            "SELECT EXISTS (
              SELECT 1 FROM events e
               WHERE e.session_id = ?1
                 AND e.id > coalesce((SELECT handoff_event FROM sessions WHERE id = ?1), 0)
-                AND e.target_type <> 'session')
+                AND e.target_type <> 'session' {only})
              OR EXISTS (
              SELECT 1 FROM sessions
               WHERE id = ?1 AND commit_hash IS NOT NULL
                 AND coalesce(handoff_commit, start_commit) IS NOT NULL
-                AND commit_hash <> coalesce(handoff_commit, start_commit))",
+                AND commit_hash <> coalesce(handoff_commit, start_commit))"
+        ),
         [id],
         |r| r.get(0),
     )?)

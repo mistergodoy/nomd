@@ -72,7 +72,8 @@
 //!   the entries it let through (`judge_failed` in `injections.signals`).
 //! - `stop`: if the session wrote to the database or committed (HEAD
 //!   moved) after its last handoff, asks the agent for `record_session`
-//!   before stopping. Claude Code has no hook before `/clear` in which the
+//!   before stopping. What a subagent still running wrote waits for its
+//!   end (#703). Claude Code has no hook before `/clear` in which the
 //!   agent can still act (its SessionEnd cannot block, and the model never
 //!   sees its output), so the handoff must already be current when a turn
 //!   ends; the `/handoff` skill that `init --hooks` installs asks for one
