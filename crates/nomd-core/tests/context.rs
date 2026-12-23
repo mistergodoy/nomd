@@ -1407,6 +1407,16 @@ fn a_weak_entry_the_conversation_has_brings_no_blocker_or_parent() {
         assert!(!came(&s, id), "{title}");
     }
 
+    // Nor one with too little time left (#700): with nothing to ask it,
+    // its time changes nothing, and it is not asked whether it declines.
+    let late = Declining(Default::default());
+    let ctx = s
+        .context_prompt_with(ask, &[], PROMPT_BUDGET, &DEFAULT_COUNTER, Some(&late))
+        .unwrap();
+    assert_eq!(late.0.get(), 0);
+    assert_eq!(ctx.judge_declined, None);
+    assert!(!came(&s, parent) && !came(&s, blocker), "{}", ctx.text);
+
     // No judge, or one that failed: the mechanical selection.
     let failing = FakeJudge::new(&[], true);
     for judge in [None, Some(&failing as &dyn RelevanceJudge)] {

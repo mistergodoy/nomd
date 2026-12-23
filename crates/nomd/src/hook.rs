@@ -28,7 +28,8 @@
 //!   (`session_dbs::StartMark::decide`): one the message waited for no
 //!   more builds and gives nothing, its notes included ([`LATE_START`]),
 //!   which Claude Code would hold back to the next turn, and `todo` brings
-//!   it then; nor does it leave closed the turn that message opened. One
+//!   it then. Whatever it decides, it ends only a turn opened before it
+//!   began, never that message's (`Store::close_turn_before`, #716). One
 //!   that gives records its context and its notes as given in one
 //!   transaction, or nothing: never a guide recorded and not written. Nor
 //!   does it record anything, or give it, if it finds there that a message
@@ -207,7 +208,7 @@ use std::ffi::OsString;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use clap::ValueEnum;
@@ -804,6 +805,8 @@ fn handle(
     // wait of the hook's statements either.
     let wait = harness.db_wait(event);
     let began = Instant::now();
+    // The same, by the clock the session's hooks share (#700).
+    let began_at = SystemTime::now();
     let until = began + wait.within;
     let Some(session) = input.session_id.as_deref().filter(|s| !s.trim().is_empty()) else {
         return Err(anyhow!("it has no session_id").context(BadInput));
@@ -959,10 +962,10 @@ fn handle(
                 // clear, Codex's fork) or a compaction's new window was told
                 // so, if at all, while this start ran, however long it took
                 // to get here.
-                let told_before = !matches!(
-                    input.source.as_deref(),
-                    Some("startup" | "clear" | "fork" | "compact")
-                ) && store.text_given(Piece::MissedStart)?;
+                let new_session =
+                    matches!(input.source.as_deref(), Some("startup" | "clear" | "fork"));
+                let told_before =
+                    !new_session && !compact && store.text_given(Piece::MissedStart)?;
                 commits = note(&mut store, None, true)?.0;
                 // First: it closes dead sessions, whose drafts become handoffs
                 // this start then shows. What it writes is signed by no session:
@@ -981,13 +984,15 @@ fn handle(
                 if let Ok(due) = store.sessions_to_summarize() {
                     crate::summary::spawn(&path, &due);
                 }
-                // A new process: no turn runs until the first message. A
-                // compaction can come in the middle of one. Closed before
-                // the decision below, which the first message waits for
-                // before it opens its turn: a start that gives its context
-                // never closes the turn after that message opened it.
-                if !compact {
-                    store.set_turn_open(false)?;
+                // A new process: the turn an earlier one left open ended.
+                // Not one opened since this start began: its message came
+                // while it ran, and its turn is that message's and the
+                // Stop hook's to open and end, whatever this start decides
+                // below (#700, #716). In a new session any turn is of such
+                // a message, even one that ran before this hook did. A
+                // compaction can come in the middle of a turn.
+                if !new_session && !compact {
+                    store.close_turn_before(began_at)?;
                 }
                 // Whether it gives its context, decided against the
                 // session's message hook waiting for it (#700): the first to
@@ -1016,11 +1021,6 @@ fn handle(
                         // this start records nothing as given, which `todo`
                         // then brings as it is.
                         if !told_before && store.text_given(Piece::MissedStart)? {
-                            // That message opened its turn before it told,
-                            // maybe before this start closed it above.
-                            if !compact {
-                                store.set_turn_open(true)?;
-                            }
                             return Ok(None);
                         }
                         let mut text = store
@@ -1050,11 +1050,6 @@ fn handle(
                         Ok(Some(text))
                     })?
                 } else {
-                    // The message that waited for it no more opened its
-                    // turn, maybe before this start closed it above.
-                    if decided == Decided::Late && !compact {
-                        store.set_turn_open(true)?;
-                    }
                     None
                 };
                 let Some(text) = text else {
@@ -1098,10 +1093,9 @@ fn handle(
                 // When the relevance judge must have answered, by the clock
                 // from the hook's start, whatever came before it (#700).
                 let judge_by = crate::relevance::deadline(began);
-                // The session's starts still running are waited for (#700),
-                // before the turn opens: a start that gives its context, a
-                // new process, closes the turn. The wait leaves the judge
-                // its least. A subagent's conversation starts with
+                // The session's starts still running are waited for (#700).
+                // The wait leaves the judge its least. A subagent's
+                // conversation starts with
                 // SubagentStart's guide, not the session's start.
                 let giving = request
                     && wait_for_start(

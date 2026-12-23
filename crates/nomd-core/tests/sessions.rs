@@ -1868,6 +1868,40 @@ fn hook(s: &mut Store, between: bool, prompt: Option<&str>, files: &[String], he
     s.note_activity(&seen).unwrap();
 }
 
+/// #700, #716: the start of a process ends the turn an earlier one left
+/// open, never one opened since it began, nor does it open one that ended.
+#[test]
+fn a_start_ends_only_a_turn_opened_before_it_began() {
+    use std::time::{Duration, SystemTime};
+    let mut s = store();
+    let sid = s.start_session(Some("claude-turns")).unwrap();
+    let open = |s: &Store| -> bool {
+        s.connection()
+            .query_row("SELECT turn_open FROM sessions WHERE id = ?1", [sid], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    };
+    let began = SystemTime::now();
+    s.set_turn_open(true).unwrap();
+    s.close_turn_before(began).unwrap();
+    assert!(open(&s), "opened while the start ran");
+    s.set_turn_open(false).unwrap();
+    s.close_turn_before(began).unwrap();
+    assert!(!open(&s), "ended meanwhile");
+    s.set_turn_open(true).unwrap();
+    s.close_turn_before(SystemTime::now() + Duration::from_secs(1))
+        .unwrap();
+    assert!(!open(&s), "left open by an earlier process");
+    // Opened before the time was kept (schema 37).
+    s.set_turn_open(true).unwrap();
+    s.connection()
+        .execute("UPDATE sessions SET turn_opened_at = NULL", [])
+        .unwrap();
+    s.close_turn_before(began).unwrap();
+    assert!(!open(&s));
+}
+
 /// A resume of session `ext`, then one turn: the message `prompt` with the
 /// worktree as `before`, the turn leaving it as `after`, and the end of the
 /// process (the agent records no handoff). Answers the session's handoff.

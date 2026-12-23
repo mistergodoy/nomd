@@ -74,6 +74,7 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0034_round_events.sql"),
     include_str!("../migrations/0035_shell_calls.sql"),
     include_str!("../migrations/0036_return_priority_by.sql"),
+    include_str!("../migrations/0037_turn_opened_at.sql"),
 ];
 
 /// The versions whose migration rebuilds a table other tables refer to by

@@ -2900,7 +2900,10 @@ impl Store {
             // either: they come only for what the judge kept, and it was
             // not asked, nor called when there was nothing else to ask
             // (#312). If it failed, the mechanical selection stands, and so
-            // it does, as without a judge, if it declined.
+            // it does, as without a judge, if it declined. With nothing
+            // else to ask it does not decline either, however little time
+            // is left: it would not be called, so its time changes nothing
+            // (#700).
             if judge_error.is_none() && judge_declined.is_none() {
                 for id in weak_given {
                     scores.remove(&id);

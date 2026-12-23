@@ -3316,6 +3316,52 @@ fn a_start_the_message_waited_for_no_more_gives_nothing_and_leaves_the_turn() {
     assert_eq!(p.guides("s"), 1);
 }
 
+/// #716: the turn of the message that waited for the start no more may end
+/// (the Stop hook) before that start gets to decide: the start, late, does
+/// not open it again, in a new session or a resumed one. Nor does one that
+/// finds the notice given (#707). A turn an earlier process left open is
+/// still ended by a resume's start.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "the test gates are in debug builds only"
+)]
+fn a_late_start_does_not_open_again_a_turn_that_ended() {
+    let p = Compacting::new();
+    let stop = || {
+        let out = p.run("stop", json!({"stop_hook_active": true}));
+        assert!(out.status.success());
+        assert!(!p.turn_open("s"), "the Stop hook ended it");
+    };
+    for source in ["startup", "resume"] {
+        let gates = Gates::new();
+        let env = [gates.env()];
+        let start = p.spawn("s", "session-start", &json!({"source": source}), &env);
+        gates.reached("start-decides");
+        let message = p.spawn("s", "prompt", &json!({"prompt": "hello"}), &env);
+        gates.reached("message-waits");
+        gates.open("message-gives-up");
+        context_of(&message.wait_with_output().unwrap());
+        assert!(p.turn_open("s"), "{source}");
+        stop();
+        gates.open("start-ends");
+        gates.open("start-decides");
+        assert_eq!(context_of(&start.wait_with_output().unwrap()), "");
+        assert!(!p.turn_open("s"), "{source}: the turn stays ended");
+    }
+
+    // The start that finds the notice given, not waited for.
+    let late = p.run("session-start", json!({"source": "startup"}));
+    assert_eq!(context_of(&late), "");
+    assert!(!p.turn_open("s"));
+
+    // Interrupted: no Stop hook. The next process's start ends the turn.
+    context_of(&p.run("prompt", json!({"prompt": "go on"})));
+    assert!(p.turn_open("s"));
+    context_of(&p.run("session-start", json!({"source": "resume"})));
+    assert!(!p.turn_open("s"), "left open by an earlier process");
+}
+
 /// #700: starts of a session that overlap each have their mark: one that
 /// ends does not take the other's, and the message waits for the one still
 /// running.

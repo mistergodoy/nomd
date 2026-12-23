@@ -25,7 +25,9 @@
 //! hook (`Store::note_idle`, #222). Idle is "no turn open"
 //! (`sessions.turn_open`): the UserPromptSubmit hook opens a turn; the Stop
 //! hook that lets it end, and the start and the end of the session's
-//! process, close it. So whichever hook first sees what moved while idle
+//! process, close it (the start only one opened before it began: its first
+//! message may open one while it runs, #700). So whichever hook first sees
+//! what moved while idle
 //! leaves it out, not only the next message: a resume, a `/compact` and the
 //! end of the session record HEAD before any message (#262). A turn that
 //! ends without the Stop hook (interrupted with Esc) stays open: what moved
@@ -73,6 +75,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -662,6 +665,12 @@ pub struct SummaryJob {
     pub draft: String,
 }
 
+/// `at` in milliseconds since the epoch (`sessions.turn_opened_at`).
+fn epoch_ms(at: SystemTime) -> i64 {
+    at.duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
 impl Store {
     /// Records what a hook saw for the actor's session. Telemetry, not an
     /// audited write: no event. The first call sets the baseline (HEAD and
@@ -836,17 +845,41 @@ impl Store {
     }
 
     /// A turn of the actor's session opens (`true`: the UserPromptSubmit
-    /// hook) or ends (`false`: the Stop hook that lets it end, and the
-    /// start and the end of the session's process), for
-    /// [`Store::note_idle`]. Telemetry, not an audited write.
+    /// hook, with the time) or ends (`false`: the Stop hook that lets it
+    /// end, and the end of the session's process; its start,
+    /// [`Store::close_turn_before`]), for [`Store::note_idle`]. Telemetry,
+    /// not an audited write.
     pub fn set_turn_open(&mut self, open: bool) -> Result<()> {
         let Some(id) = self.actor().session_id else {
             return Ok(());
         };
         self.check_atomic()?;
         self.connection().execute(
-            "UPDATE sessions SET turn_open = ?1 WHERE id = ?2",
-            params![open, id],
+            "UPDATE sessions
+                SET turn_open = ?1,
+                    turn_opened_at = CASE WHEN ?1 THEN ?3 ELSE turn_opened_at END
+              WHERE id = ?2",
+            params![open, id, epoch_ms(SystemTime::now())],
+        )?;
+        Ok(())
+    }
+
+    /// Ends the turn of the actor's session that an earlier process of it
+    /// left open, for the start of a process that began at `began` (#700,
+    /// #716): a turn opened since then is of a message that came while the
+    /// start ran, and stays as that message, or the Stop hook after it,
+    /// left it. Read and written in one statement, so never against a turn
+    /// opened in between.
+    pub fn close_turn_before(&mut self, began: SystemTime) -> Result<()> {
+        let Some(id) = self.actor().session_id else {
+            return Ok(());
+        };
+        self.check_atomic()?;
+        self.connection().execute(
+            "UPDATE sessions SET turn_open = 0
+              WHERE id = ?1 AND turn_open = 1
+                AND (turn_opened_at IS NULL OR turn_opened_at < ?2)",
+            params![id, epoch_ms(began)],
         )?;
         Ok(())
     }
