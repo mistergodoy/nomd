@@ -2082,9 +2082,9 @@ impl Written {
     }
 }
 
-/// A test's hook at a step of [`write_back`] (#421), or of [`archive_one`]
-/// and [`take_out`] (#474): what it put for `step` runs there, once, on
-/// the thread of the put back or of the archive.
+/// A test's hook at a step of [`write_back`] (#421), of [`archive_one`]
+/// and [`take_out`] (#474), or of [`Store::md_done`] (#732): what it put
+/// for `step` runs there, once, on the thread of that operation.
 #[cfg(test)]
 fn meanwhile(step: &str) {
     let hook = tests::MEANWHILE.with(|m| m.borrow_mut().remove(step));
@@ -3100,13 +3100,18 @@ impl Store {
     /// Refused while some part is unread, unless `force`; and so to a
     /// subagent when other conversations read parts it did not (#709): its
     /// note would cover its batch alone, and the agent that started it
-    /// closes the file. A write around
-    /// the Store's: it asks `Store::check_atomic` before it reads the parts
-    /// read (review of 55f359a). Asked after, the last part read in a
-    /// transaction left stranded let it close the file without `force`
-    /// once the check undid that read.
+    /// closes the file. The row is read and written in one transaction
+    /// (#732): a put back by another process ([`Store::md_restore`])
+    /// between the two left a file back in its worktree recorded as
+    /// converted. It is [`Store::atomically`]'s, which undoes one left
+    /// stranded before anything is read (review of 55f359a): the last part
+    /// read in it let this close the file without `force`.
     pub fn md_done(&mut self, id: i64, note: &str, force: bool) -> Result<()> {
-        self.check_atomic()?;
+        self.atomically(|s| s.md_convert(id, note, force))
+    }
+
+    /// [`Store::md_done`], in its transaction.
+    fn md_convert(&mut self, id: i64, note: &str, force: bool) -> Result<()> {
         let f = self.md_file(id)?;
         if f.status != "pending" {
             return Err(Error::invalid(format!("md #{id} is already {}", f.status)));
@@ -3139,6 +3144,7 @@ impl Store {
             return Err(Error::invalid("say in a line what the file became"));
         }
         crate::secrets::refuse("the note", note)?;
+        meanwhile("converting");
         self.connection().execute(
             "UPDATE md_files SET status = 'converted', note = ?1, session_id = ?2,
                     done_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
@@ -4577,6 +4583,76 @@ mod tests {
             std::fs::read_to_string(root.join("todo.md")).unwrap(),
             "# Todo\n"
         );
+    }
+
+    /// #732: `md_done` reads the row and writes it in one transaction. A put
+    /// back of the file by another process, come between the two, waits for
+    /// it (told by the busy handler of its connection), and then puts back a
+    /// converted file: the row ends restored, with what the file became.
+    /// Before, the put back went first and the row then said converted, with
+    /// the file back in the worktree. One put back earlier is refused.
+    #[test]
+    fn a_file_put_back_while_it_is_closed_ends_put_back() {
+        use std::rc::Rc;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q"]);
+        let (db, mut s, archive_dir) = store_in(dir.path());
+        std::fs::write(root.join("notes.md"), "# Notes\n").unwrap();
+        let found = scan(&s, &root, &[]).unwrap();
+        let id = archive(&mut s, &root, &archive_dir, &found).unwrap()[0].id;
+
+        type Asking = std::thread::JoinHandle<std::result::Result<String, String>>;
+        let asking: Rc<RefCell<Option<Asking>>> = Rc::new(RefCell::new(None));
+        {
+            let (root, archive_dir) = (root.clone(), archive_dir.clone());
+            let asking = Rc::clone(&asking);
+            at_step("converting", move || {
+                let mut other = Store::open(&db, Actor::default()).unwrap();
+                let waits = Arc::new(AtomicBool::new(false));
+                let told = Arc::clone(&waits);
+                other
+                    .connection_mut()
+                    .busy_handler(Some(move |tries: i32| {
+                        told.store(true, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(5));
+                        tries < 2000
+                    }))
+                    .unwrap();
+                let thread = std::thread::spawn(move || {
+                    other
+                        .md_restore(&root, &archive_dir, id, None)
+                        .map_err(|e| e.to_string())
+                });
+                let since = Instant::now();
+                while !waits.load(Ordering::SeqCst) {
+                    if thread.is_finished() {
+                        panic!("it did not wait for the lock: {:?}", thread.join());
+                    }
+                    assert!(since.elapsed() < Duration::from_secs(60), "never waited");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                *asking.borrow_mut() = Some(thread);
+            });
+        }
+        s.md_done(id, "into items", true).unwrap();
+        let thread = asking.borrow_mut().take().expect("the hook ran");
+        assert_eq!(thread.join().unwrap().unwrap(), "notes.md");
+        let f = s.md_file(id).unwrap();
+        assert_eq!(f.status, "restored");
+        assert_eq!(f.note.as_deref(), Some("into items"));
+        assert_eq!(
+            std::fs::read_to_string(root.join("notes.md")).unwrap(),
+            "# Notes\n"
+        );
+
+        let err = s.md_done(id, "again", true).unwrap_err().to_string();
+        assert!(err.contains("is already restored"), "{err}");
+        assert_eq!(s.md_file(id).unwrap().status, "restored");
     }
 
     /// #474: two scans of one worktree record the same file before either
