@@ -1223,16 +1223,13 @@ fn todo_brings_the_guide_the_start_did_not_give() {
     );
 }
 
-/// #707: the message hook told the conversation its start did not come,
-/// and a start recorded its context as given after that (one that began
-/// before the notice and got to the database after it; here, a resume of
-/// a conversation told so before). Claude Code holds such a start back to
-/// a later turn: `todo`, where the notice sends the agent, brings the
-/// guide, the brief and the handoffs whatever the start recorded, recorded
-/// as pulled; the next `todo` says they are in the conversation.
+/// #707: after the message hook's notice that the start did not come,
+/// `todo` brings the guide, the brief and the handoffs, each recorded as
+/// pulled by it, once. When a start gave them after the notice (a resume),
+/// `todo` does not send them again.
 #[test]
-fn todo_after_the_notice_brings_what_a_start_recorded_as_given() {
-    use nomd_core::context::{DEFAULT_COUNTER, Piece, START_BUDGET};
+fn todo_after_the_notice_brings_the_start_unless_a_later_one_gave_it() {
+    use nomd_core::context::{DEFAULT_COUNTER, START_BUDGET};
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("state.db");
     install_start_hook(dir.path());
@@ -1243,39 +1240,83 @@ fn todo_after_the_notice_brings_what_a_start_recorded_as_given() {
         .unwrap();
     let old = s.actor().session_id.unwrap();
     s.end_session(None).unwrap();
-    // The message hook's notice, then the start, recorded.
-    s.start_session(Some("cc-new")).unwrap();
-    s.record_text(
-        "prompt",
-        Piece::MissedStart,
-        None,
-        "nomd: the start did not reach this conversation",
-        &DEFAULT_COUNTER,
-    )
-    .unwrap();
+    let mut told = |session: &str| {
+        let id = s.start_session(Some(session)).unwrap();
+        s.tell_missed_start(
+            "nomd: the start did not reach this conversation",
+            &DEFAULT_COUNTER,
+        )
+        .unwrap();
+        s.missed_start_written().unwrap();
+        id
+    };
+    let missed = told("cc-missed");
+    let resumed = told("cc-resumed");
     let start = s.context_start(START_BUDGET, &DEFAULT_COUNTER).unwrap();
     assert!(start.text.starts_with(GUIDE), "{}", start.text);
-    assert!(s.guide_given().unwrap());
+    assert!(start.text.contains("write the hooks"), "{}", start.text);
     drop(s);
 
-    let mut c = Client::spawn_as(&db, Some("cc-new"));
+    let has_all = |todo: &str| {
+        assert!(!todo.contains(GUIDE), "{todo}");
+        assert!(!todo.contains("write the hooks"), "{todo}");
+        assert!(
+            todo.contains("project: the brief, already in this conversation"),
+            "{todo}"
+        );
+        assert!(
+            todo.contains(&format!("session {old}: already in this conversation")),
+            "{todo}"
+        );
+    };
+    let mut c = Client::spawn_as(&db, Some("cc-missed"));
     c.initialize();
     let todo = c.ok("todo", json!({}));
     assert!(todo.starts_with(GUIDE), "{todo}");
     assert!(todo.contains("A parser for config files"), "{todo}");
     assert!(todo.contains("write the hooks"), "{todo}");
     assert!(!todo.contains("already in this conversation"), "{todo}");
-    let again = c.ok("todo", json!({}));
-    assert!(!again.contains(GUIDE), "once: {again}");
-    assert!(
-        again.contains("project: the brief, already in this conversation"),
-        "{again}"
-    );
-    assert!(
-        again.contains(&format!("session {old}: already in this conversation")),
-        "{again}"
-    );
+    has_all(&c.ok("todo", json!({})));
     c.close();
+    let mut c = Client::spawn_as(&db, Some("cc-resumed"));
+    c.initialize();
+    has_all(&c.ok("todo", json!({})));
+    c.close();
+
+    // What `todo` recorded as given, of the start's: (texts, handoffs).
+    let s = Store::open(&db, Actor::default()).unwrap();
+    let pulled = |session: i64| -> (Vec<String>, Vec<i64>) {
+        let conn = s.connection();
+        let mut texts = conn
+            .prepare(
+                "SELECT piece FROM injections WHERE session_id = ?1 AND origin = 'pulled'
+                    AND via = 'MCP todo' AND target_type = 'text' ORDER BY id",
+            )
+            .unwrap();
+        let mut handoffs = conn
+            .prepare(
+                "SELECT target_id FROM injections WHERE session_id = ?1 AND origin = 'pulled'
+                    AND via = 'MCP todo' AND target_type = 'session' ORDER BY id",
+            )
+            .unwrap();
+        (
+            texts
+                .query_map([session], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap(),
+            handoffs
+                .query_map([session], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap(),
+        )
+    };
+    assert_eq!(
+        pulled(missed),
+        (vec!["guide".to_owned(), "project".to_owned()], vec![old])
+    );
+    assert_eq!(pulled(resumed), (vec![], vec![]));
 }
 
 /// nomd's PreToolUse hook, as Claude Code runs it before the nomd tool call

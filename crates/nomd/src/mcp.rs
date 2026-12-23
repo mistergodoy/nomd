@@ -146,7 +146,7 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use futures::FutureExt;
-use nomd_core::context::{Given, Piece};
+use nomd_core::context::Piece;
 use nomd_core::session_log::{CallVia, NewCall};
 use nomd_core::topics::{NewTopic, TopicPatch};
 use nomd_core::{
@@ -2283,20 +2283,12 @@ impl Nomd {
         self.with(false, |s| {
             let mut out = String::new();
             let counter = &nomd_core::context::DEFAULT_COUNTER;
-            // Told that its start did not come, and not given it here since:
-            // what a start recorded as given in this epoch may be held back
-            // by Claude Code to a later turn (#707), and does not count.
-            let given = if s.start_owed()? {
-                Given::NotByStart
-            } else {
-                Given::All
-            };
             // A start that never reached this conversation (the SessionStart
             // hook failed or timed out, or the message hook waited for it no
             // more and it built nothing, #700) did not give the guide the
             // instructions point to (#257): it comes here, once. A
             // subagent's conversation gets the subagent's.
-            if pointer && !s.text_given_by(Piece::Guide, given)? {
+            if pointer && !s.guide_given()? {
                 let guide = if s.actor().agent.is_some() {
                     crate::hook::subagent_guide(s)?
                 } else {
@@ -2309,7 +2301,7 @@ impl Nomd {
                 // (#133), as they are now (#700): without it a conversation
                 // asked to convert them does not know where they are.
                 if s.actor().agent.is_none()
-                    && !s.text_given_by(Piece::Md, given)?
+                    && !s.text_given(Piece::Md)?
                     && let Some(md) = s.md_pending_line()?
                 {
                     s.record_text("pulled", Piece::Md, Some("MCP todo"), &md, counter)?;
@@ -2323,7 +2315,7 @@ impl Nomd {
             // next call does not send it again (#257).
             // The brief with the objective below it (#668): one piece.
             if let Some(project) = s.project_text()? {
-                if s.text_given_by(Piece::Project, given)? {
+                if s.brief_given()? {
                     let what = match (s.brief()?.is_some(), s.objective()?.is_some()) {
                         (true, true) => "the brief and the objective",
                         (true, false) => "the brief",
@@ -2353,7 +2345,7 @@ impl Nomd {
             if !pending.is_empty() {
                 out.push_str("pending handoffs:\n");
                 for h in pending {
-                    if s.handoff_given_by(h.id, given)? {
+                    if s.handoff_given(h.id)? {
                         out.push_str(&format!("session {}: already in this conversation\n", h.id));
                     } else {
                         out.push_str(&render::handoff_aged(&h, Some(&s.age(&h.started_at)?)));

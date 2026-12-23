@@ -3181,6 +3181,19 @@ impl Compacting {
         extra: &Value,
         env: &[(&str, &str)],
     ) -> std::process::Child {
+        self.spawn_read(session, event, extra, env, true)
+    }
+
+    /// [`Compacting::spawn`]; without `read`, its stdout is closed before
+    /// the hook has its input: it cannot write its output.
+    fn spawn_read(
+        &self,
+        session: &str,
+        event: &str,
+        extra: &Value,
+        env: &[(&str, &str)],
+        read: bool,
+    ) -> std::process::Child {
         let cwd = self.path().to_str().unwrap();
         let mut input = json!({"session_id": session, "cwd": cwd});
         for (k, v) in extra.as_object().unwrap() {
@@ -3206,6 +3219,9 @@ impl Compacting {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        if !read {
+            drop(child.stdout.take());
+        }
         child
             .stdin
             .take()
@@ -3524,6 +3540,24 @@ fn a_start_that_finds_the_notice_given_gives_nothing() {
     assert_eq!(p.guides("s"), 1);
     let next = context_of(&p.run("prompt", json!({"prompt": "go on"})));
     assert!(!next.contains(MISSED), "{next}");
+}
+
+/// #707: a message that recorded its notice that the start did not come
+/// and ended before writing it (here, nothing reads its output) told the
+/// conversation nothing, and the start that found the notice gave nothing:
+/// the next message tells it, and only that one.
+#[test]
+fn a_notice_never_written_is_told_by_the_next_message() {
+    let p = Compacting::new();
+    let cut = p.spawn_read("s", "prompt", &json!({"prompt": "hello"}), &[], false);
+    let cut = cut.wait_with_output().unwrap();
+    assert!(!cut.status.success(), "it could not write its output");
+    let late = p.run("session-start", json!({"source": "startup"}));
+    assert_eq!(context_of(&late), "", "it found the notice");
+    let next = context_of(&p.run("prompt", json!({"prompt": "go on"})));
+    assert!(next.contains(MISSED), "{next}");
+    let after = context_of(&p.run("prompt", json!({"prompt": "and now?"})));
+    assert!(!after.contains(MISSED), "once: {after}");
 }
 
 /// #449: the nomd the agent runs (`CLAUDE_CODE_SESSION_ID`) takes its

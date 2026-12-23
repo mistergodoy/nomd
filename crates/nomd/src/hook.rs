@@ -23,7 +23,7 @@
 //!   epoch) gets only what is new (`Store::context_resume`). While it runs,
 //!   the session's folder of nomd's own holds its mark
 //!   (`session_dbs::start_begins`, #700), for the first message to wait
-//!   for, until its output is written ([`started`]). Before it builds its
+//!   for, until its output is written ([`finished`]). Before it builds its
 //!   context it decides, against that message, whether it gives it
 //!   (`session_dbs::StartMark::decide`): one the message waited for no
 //!   more builds and gives nothing, its notes included ([`LATE_START`]),
@@ -35,7 +35,9 @@
 //!   does it record anything, or give it, if it finds there that a message
 //!   it was not waited for by (no mark, or not made yet) already said the
 //!   start did not come ([`TOLD_START`], #707): the message tells it in a
-//!   transaction too, so of the two only the first counts. The daily
+//!   transaction too, so of the two only the first counts. A resume that
+//!   began after the notice is not what it is about, and gives its start
+//!   (`Store::missed_start_since`). The daily
 //!   backup and the slow checks of `nomd verify` are not waited for: they
 //!   run after it in the background, and the next start gives what they
 //!   left (#706, `upkeep.rs`). The start is to take under the 5 s Claude
@@ -60,9 +62,9 @@
 //!   has not decided by then is waited for no more and gives nothing. When
 //!   the start never reached the conversation (the SessionStart hook
 //!   failed, timed out or was waited for no more), it says so once and
-//!   sends the agent to `todo` ([`missed_start`], #257), which then
-//!   brings the start whatever a start recorded as given after the notice
-//!   (`Store::start_owed`, #707). The relevance
+//!   sends the agent to `todo` ([`missed_start`], #257). Once it was
+//!   written out ([`finished`]): a hook that ended before leaves it for the
+//!   next message to say (#707). The relevance
 //!   judge answers within the hook's limit, whatever came before it
 //!   (`relevance::deadline`), its time counted when it is asked; with too
 //!   little left then, the message goes without it, said on stderr
@@ -507,24 +509,47 @@ impl std::fmt::Display for BadInput {
 }
 
 pub fn run(event: Event, harness: Harness, db: Option<PathBuf>) -> ExitCode {
-    let mut start = None;
+    let mut pending = Pending::default();
     let code = respond(
         event,
-        read_input().and_then(|input| handle(event, harness, db, input, &mut start)),
+        read_input().and_then(|input| handle(event, harness, db, input, &mut pending)),
     );
-    started(start);
+    finished(pending);
     code
 }
 
-/// The end of a SessionStart hook that marked itself running (#700,
-/// `session_dbs::StartMark`): its mark goes only now, its output written
-/// and flushed ([`respond`]), so that a message that saw it go finds the
-/// start's output out, as its records say. Before the mark goes, a test
-/// may hold it here ([`gate`]).
-fn started(start: Option<crate::session_dbs::StartMark>) {
+/// What a hook leaves to do once its output is written ([`finished`]).
+#[derive(Default)]
+struct Pending {
+    /// A SessionStart hook's mark that it runs (#700,
+    /// `session_dbs::StartMark`).
+    start: Option<crate::session_dbs::StartMark>,
+    /// The store of a message hook that says the start did not come
+    /// ([`missed_start`]), to record that it was written (#707).
+    told: Option<Store>,
+}
+
+/// The end of a hook, its output written ([`respond`], which panics if it
+/// cannot) and flushed here. A start's mark goes only now (#700), so that
+/// a message that saw it go finds the start's output out, as its records
+/// say; before the mark goes, a test may hold it here ([`gate`]). The
+/// notice that the start did not come counts as told only now (#707): a
+/// hook that ends before leaves it for the next message, and so does one
+/// that cannot record it, at worst told twice.
+fn finished(pending: Pending) {
     use std::io::Write as _;
+    let Pending { start, told } = pending;
+    if start.is_none() && told.is_none() {
+        return;
+    }
+    let flushed = std::io::stdout().flush();
+    if let Some(mut store) = told
+        && flushed.is_ok()
+        && let Err(e) = store.missed_start_written()
+    {
+        eprintln!("nomd: recording that the message said its start did not come: {e}");
+    }
     if start.is_some() {
-        let _ = std::io::stdout().flush();
         gate("start-ends", true);
     }
     drop(start);
@@ -735,12 +760,12 @@ pub fn bare(e: &clap::Error, db: Option<PathBuf>) -> Option<ExitCode> {
         }
         return Some(failure(None));
     };
-    let mut start = None;
+    let mut pending = Pending::default();
     let code = respond(
         event,
-        input.and_then(|i| handle(event, Harness::ClaudeCode, db, i, &mut start)),
+        input.and_then(|i| handle(event, Harness::ClaudeCode, db, i, &mut pending)),
     );
-    started(start);
+    finished(pending);
     Some(code)
 }
 
@@ -791,15 +816,14 @@ fn schema_too_new(e: &anyhow::Error) -> bool {
     })
 }
 
-/// The hook of `event`. A SessionStart hook marks itself running in
-/// `start` (#700), for the caller to drop once its output is written
-/// ([`started`]).
+/// The hook of `event`. What waits for its output to be written goes in
+/// `pending`, for the caller to end with ([`finished`]).
 fn handle(
     event: Event,
     harness: Harness,
     db: Option<PathBuf>,
     input: Input,
-    start: &mut Option<crate::session_dbs::StartMark>,
+    pending: &mut Pending,
 ) -> Result<Option<String>> {
     // No wait for the database goes past it: DB_WAIT, or less where the
     // harness gives the hook less (Codex's SessionEnd, #649), and there no
@@ -819,7 +843,7 @@ fn handle(
     // A start of the session running, for its first message to wait for
     // (#700): marked before anything can wait.
     if event == Event::SessionStart {
-        *start = crate::session_dbs::start_begins(session);
+        pending.start = crate::session_dbs::start_begins(session);
     }
     // Before every shell command or nomd tool call: without git.
     if event == Event::PreToolUse {
@@ -935,6 +959,8 @@ fn handle(
     let mut name = event.name().to_owned();
     let mut args: Option<String> = None;
     let mut commits: Option<String> = None;
+    // Whether it says the session's start did not come (#707).
+    let mut told = false;
     let out = 'hook: {
         match event {
             Event::SessionStart => {
@@ -956,17 +982,10 @@ fn handle(
                 if let Some(token) = &compaction {
                     store.take_compaction(session, token)?;
                 }
-                // Whether the conversation had been told its start did not
-                // come before this start got here (#707): a resumed one may
-                // have been, by a message of an earlier run (as one whose
-                // start does not say what it is). A new session (startup,
-                // clear, Codex's fork) or a compaction's new window was told
-                // so, if at all, while this start ran, however long it took
-                // to get here.
+                // A session or a window that is new had no message before
+                // this start's process.
                 let new_session =
                     matches!(input.source.as_deref(), Some("startup" | "clear" | "fork"));
-                let told_before =
-                    !new_session && !compact && store.text_given(Piece::MissedStart)?;
                 commits = note(&mut store, None, true)?.0;
                 // First: it closes dead sessions, whose drafts become handoffs
                 // this start then shows. What it writes is signed by no session:
@@ -1003,7 +1022,10 @@ fn handle(
                 // built, recorded as given or given, its notes included,
                 // and `todo` brings the start as it is then.
                 gate("start-decides", true);
-                let decided = start.as_ref().map_or(Decided::Give, StartMark::decide);
+                let decided = pending
+                    .start
+                    .as_ref()
+                    .map_or(Decided::Give, StartMark::decide);
                 // Recorded as given in one transaction (#700): the context
                 // and the notes after it, or nothing, if any of it fails;
                 // and nothing goes out then either. A start that recorded
@@ -1020,8 +1042,19 @@ fn handle(
                         // start records its guide first, and the message
                         // does not tell, or the message tells first, and
                         // this start records nothing as given, which `todo`
-                        // then brings as it is.
-                        if !told_before && store.text_given(Piece::MissedStart)? {
+                        // then brings as it is. In a new session (startup,
+                        // clear, Codex's fork) or a compaction's new window
+                        // any notice was told while this start ran, however
+                        // long it took to get here. A resumed one (or one
+                        // that does not say what it is) may have been told
+                        // by a message of an earlier run: only a notice
+                        // since this start began is about it.
+                        let told = if new_session || compact {
+                            store.text_given(Piece::MissedStart)?
+                        } else {
+                            store.missed_start_since(began_at)?
+                        };
+                        if told {
                             return Ok(None);
                         }
                         let mut text = store
@@ -1142,17 +1175,12 @@ fn handle(
                             missed_start(store, &cwd, found, harness)?
                         };
                         if let Some(line) = missed {
-                            store.record_text(
-                                "prompt",
-                                Piece::MissedStart,
-                                None,
-                                line,
-                                &DEFAULT_COUNTER,
-                            )?;
+                            store.tell_missed_start(line, &DEFAULT_COUNTER)?;
                         }
                         Ok(missed)
                     })?,
                 };
+                told = missed.is_some();
                 let judge = crate::relevance::from_env_by(judge_by);
                 let ctx = store.context_prompt_with(
                     &prompt,
@@ -1287,6 +1315,9 @@ fn handle(
     // from the rest of this start.
     if matches!(event, Event::SessionStart) {
         crate::upkeep::spawn(&mut store, &path, &cwd);
+    }
+    if told && out.is_ok() {
+        pending.told = Some(store);
     }
     out
 }
@@ -1459,21 +1490,22 @@ fn gate_open(name: &str) -> bool {
 /// this hook opened the session. Known by what was delivered: the
 /// guide that opens every start ([`Store::guide_given`]), which `todo`
 /// also brings. Once per epoch: the conversation keeps the line. `None`
-/// otherwise; without the start hook nothing was meant to start the
+/// otherwise. One recorded by a hook that ended before writing it is told
+/// again (`Store::missed_start_told`, #707): the start that found it gave
+/// nothing. Without the start hook nothing was meant to start the
 /// conversation, and the MCP server's instructions are the guide itself.
 /// A start waited for no more does not build its context ([`LATE_START`]):
 /// it would come a turn late. Nor does one this hook did not find running,
 /// that gets to record its context after the notice ([`TOLD_START`],
 /// #707). The guide then is given only by a start that ended before this
-/// hook asks, or by `todo`, which until then does not count what a start
-/// recorded as given (`Store::start_owed`).
+/// hook asks, by one that began after the notice, or by `todo`.
 fn missed_start(
     store: &Store,
     cwd: &Path,
     found: Option<&Path>,
     harness: Harness,
 ) -> nomd_core::Result<Option<&'static str>> {
-    if store.guide_given()? || store.text_given(Piece::MissedStart)? {
+    if store.guide_given()? || store.missed_start_told()? {
         return Ok(None);
     }
     // No worktree: outside git, where the hooks are in the folder of the

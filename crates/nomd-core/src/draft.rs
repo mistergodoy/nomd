@@ -699,8 +699,9 @@ pub struct SummaryJob {
     pub draft: String,
 }
 
-/// `at` in milliseconds since the epoch (`sessions.turn_opened_at`).
-fn epoch_ms(at: SystemTime) -> i64 {
+/// `at` in milliseconds since the epoch (`sessions.turn_opened_at`,
+/// `sessions.missed_start_at`).
+pub(crate) fn epoch_ms(at: SystemTime) -> i64 {
     at.duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }

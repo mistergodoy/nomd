@@ -69,10 +69,10 @@
 //! context, gives none of them either (#700, the hook's): it would reach
 //! the conversation a turn late; so does one that finds, when it would
 //! record its context, that the message hook already said it did not come
-//! (#707). Until `todo` brings them after that notice
-//! (`Store::start_owed`), what a start recorded as given in the epoch does
-//! not count for `todo` ([`Given::NotByStart`]): it may not be in the
-//! conversation yet.
+//! (#707). A start that began after that notice (`Store::missed_start_since`)
+//! is of a later process, and gives them: what a start recorded as given is
+//! given, for `todo` too. A notice whose hook ended before writing it
+//! (`Store::missed_start_told`) is told again by the next message.
 //!
 //! Claude Code passes a hook's text on whole up to 10,000 characters;
 //! past that the agent gets a file path and the first 2,000 characters,
@@ -327,10 +327,12 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::path::Path;
+use std::time::SystemTime;
 
 use globset::Glob;
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::draft::epoch_ms;
 use crate::model::{Item, Kind, Rule, RuleTrigger, Status};
 use crate::search::{any_of, name_terms, terms};
 use crate::{ItemFilter, Result, Store, TodoView, render};
@@ -580,19 +582,6 @@ crate::model::str_enum!(
         HintReview => "hint-review",
     }
 );
-
-/// What counts as given to a conversation, of what was recorded so in its
-/// current epoch ([`Store::text_given_by`], [`Store::handoff_given_by`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Given {
-    /// All of it.
-    All,
-    /// All but what a start recorded (`injections.origin = 'start'`): the
-    /// conversation was told its start did not come, and a start that
-    /// recorded its context after that may reach it a turn late, or not
-    /// before `todo` is called ([`Store::start_owed`], #707).
-    NotByStart,
-}
 
 /// An entry the relevance judge decides on: `key` is `#12` for an item,
 /// `R3` for a rule.
@@ -1973,11 +1962,6 @@ impl Store {
     /// Whether this conversation got the piece of text `piece` in its
     /// current epoch (`false` without a session).
     pub fn text_given(&self, piece: Piece) -> Result<bool> {
-        self.text_given_by(piece, Given::All)
-    }
-
-    /// [`Store::text_given`], counting only what `given` says.
-    pub fn text_given_by(&self, piece: Piece, given: Given) -> Result<bool> {
         let Some(id) = self.actor().session_id else {
             return Ok(false);
         };
@@ -1985,27 +1969,67 @@ impl Store {
             "SELECT EXISTS (SELECT 1 FROM injections
                              WHERE session_id = ?1 AND target_type = 'text' AND piece = ?2
                                AND title_only = 0 AND agent IS ?3
-                               AND epoch = (SELECT context_epoch FROM sessions WHERE id = ?1)
-                               AND (?4 = 0 OR origin <> 'start'))",
-            params![id, piece, self.actor().agent, given == Given::NotByStart],
+                               AND epoch = (SELECT context_epoch FROM sessions WHERE id = ?1))",
+            params![id, piece, self.actor().agent],
             |r| r.get(0),
         )?)
     }
 
+    /// Records the message hook's notice, `text`, that the session's start
+    /// did not come ([`Piece::MissedStart`]), and when. Not written out yet:
+    /// [`Store::missed_start_written`] says it was. Within the caller's
+    /// transaction (`Store::atomically`), the one that read that it was
+    /// missing. No-op without a session.
+    pub fn tell_missed_start(&mut self, text: &str, counter: &dyn TokenCounter) -> Result<()> {
+        let Some(id) = self.actor().session_id else {
+            return Ok(());
+        };
+        self.record_text("prompt", Piece::MissedStart, None, text, counter)?;
+        self.connection().execute(
+            "UPDATE sessions SET missed_start_at = ?1, missed_start_written = 0 WHERE id = ?2",
+            params![epoch_ms(SystemTime::now()), id],
+        )?;
+        Ok(())
+    }
+
+    /// The hook that recorded the notice ([`Store::tell_missed_start`])
+    /// wrote its output: no message tells it again.
+    pub fn missed_start_written(&mut self) -> Result<()> {
+        let Some(id) = self.actor().session_id else {
+            return Ok(());
+        };
+        self.check_atomic()?;
+        self.connection().execute(
+            "UPDATE sessions SET missed_start_written = 1 WHERE id = ?1",
+            [id],
+        )?;
+        Ok(())
+    }
+
     /// Whether this conversation was told in its current epoch that its
-    /// start did not come ([`Piece::MissedStart`], the message hook's
-    /// notice) and `todo` has not brought the start since: no guide pulled.
-    /// What a start recorded as given in this epoch was then recorded
-    /// while, or after, the message hook said it did not come, and Claude
-    /// Code holds such a start back to a later turn (#707): the guide, the
-    /// brief and the handoffs it recorded may not be in the conversation
-    /// when `todo`, where the notice sends the agent, is called. `todo`
-    /// then brings them whatever a start recorded ([`Given::NotByStart`]),
-    /// once: what it brings it records as pulled. Only the main
-    /// conversation is told: a subagent's never is.
-    pub fn start_owed(&self) -> Result<bool> {
+    /// start did not come: the notice recorded, and written out. One whose
+    /// hook ended before writing it (#707) did not reach the conversation,
+    /// while a start that found it gave nothing: it is to be told again.
+    pub fn missed_start_told(&self) -> Result<bool> {
         Ok(self.text_given(Piece::MissedStart)?
-            && !self.text_given_by(Piece::Guide, Given::NotByStart)?)
+            && self.connection().query_row(
+                "SELECT missed_start_written FROM sessions WHERE id IS ?1",
+                [self.actor().session_id],
+                |r| r.get(0),
+            )?)
+    }
+
+    /// Whether the notice that the start did not come was recorded in this
+    /// conversation's current epoch at `began` or later (#707): while a
+    /// start that began then ran. One from before is of an earlier process,
+    /// and not about that start.
+    pub fn missed_start_since(&self, began: SystemTime) -> Result<bool> {
+        Ok(self.text_given(Piece::MissedStart)?
+            && self.connection().query_row(
+                "SELECT coalesce(missed_start_at >= ?2, 0) FROM sessions WHERE id IS ?1",
+                params![self.actor().session_id, epoch_ms(began)],
+                |r| r.get(0),
+            )?)
     }
 
     /// A one-line hint (#221) the first time in this conversation (its
@@ -2038,11 +2062,6 @@ impl Store {
     /// model's rewrite of a draft handoff is the version that was given
     /// (#333): not given again, and taken over by recording.
     pub fn handoff_given(&self, id: i64) -> Result<bool> {
-        self.handoff_given_by(id, Given::All)
-    }
-
-    /// [`Store::handoff_given`], counting only what `given` says.
-    pub fn handoff_given_by(&self, id: i64, given: Given) -> Result<bool> {
         let Some(session) = self.actor().session_id else {
             return Ok(false);
         };
@@ -2054,11 +2073,10 @@ impl Store {
                                  WHERE j.session_id = ?1 AND j.target_type = 'session'
                                    AND j.target_id = ?2 AND j.title_only = 0 AND j.agent IS ?3
                                    AND j.epoch = (SELECT context_epoch FROM sessions WHERE id = ?1)
-                                   AND (?4 = 0 OR j.origin <> 'start')
                                    AND {})",
                 crate::store::handoff_seen("j", "?2")
             ),
-            params![session, id, self.actor().agent, given == Given::NotByStart],
+            params![session, id, self.actor().agent],
             |r| r.get(0),
         )?)
     }
