@@ -23,7 +23,7 @@
 //! that are not topics, and
 //! keys, tokens or passwords stored before nomd refused them ([`crate::secrets`]):
 //! in what was written on purpose always, in the captured messages, injected
-//! texts and history only in the full run (`--fix` masks them; for the
+//! texts, log of calls and history only in the full run (`--fix` masks them; for the
 //! history, append-only by a trigger, the trigger is dropped and created
 //! again around the masking, in one transaction, #177; older backups keep
 //! the values).
@@ -1271,8 +1271,8 @@ impl Store {
                     Severity::Warning,
                     "secrets",
                     format!(
-                        "{captured} captured message(s) or injected text(s) hold a possible \
-                         secret{}",
+                        "{captured} captured message(s), injected text(s) or logged call(s) hold \
+                         a possible secret{}",
                         if opts.fix {
                             ": masked"
                         } else {
@@ -1362,8 +1362,9 @@ impl Store {
         Ok(out)
     }
 
-    /// Captured messages and injected texts with a secret; masked with
-    /// `fix`. Returns how many.
+    /// Captured messages, injected texts and values of the log of calls
+    /// (#677: masked when recorded, but by the detector of that version)
+    /// with a secret; masked with `fix`. Returns how many.
     fn secrets_captured(&self, fix: bool) -> Result<usize> {
         let conn = self.connection();
         let mut n = 0;
@@ -1371,6 +1372,9 @@ impl Store {
             ("injections", "message"),
             ("injections", "text"),
             ("sessions", "last_prompt"),
+            ("calls", "args"),
+            ("calls", "error"),
+            ("calls", "commits"),
         ] {
             let rows: Vec<(i64, String)> = conn
                 .prepare(&format!(

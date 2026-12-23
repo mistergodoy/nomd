@@ -433,6 +433,52 @@ fn verify_finds_what_an_older_nomd_stored() {
     );
 }
 
+/// #677: what an older detector let into the log of calls is found by the
+/// full run, in each of its texts, and masked with `fix`.
+#[test]
+fn verify_masks_the_log_of_calls() {
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    s.start_session(Some("cc-1")).unwrap();
+    s.connection()
+        .execute(
+            "INSERT INTO calls(session_id, via, name, args, error, commits,
+                               seen_event, seen_injection, at)
+             SELECT id, 'mcp', 'search', ?1, ?2, ?3, 0, 0, started_at FROM sessions",
+            [
+                format!(r#"{{"query":"{GH}","limit":2}}"#),
+                format!("no item {GH}"),
+                format!("abc1234 use {GH}\ndef5678 other"),
+            ],
+        )
+        .unwrap();
+    let mut captured = |fix| {
+        s.verify(None, VerifyOptions { full: true, fix })
+            .unwrap()
+            .into_iter()
+            .find(|f| f.check == "secrets")
+    };
+
+    let found = captured(false).expect("reported");
+    assert!(found.message.starts_with("3 captured"), "{found:?}");
+    assert!(found.fixable && !found.fixed, "{found:?}");
+    assert!(!found.message.contains("ghp_"), "{found:?}");
+    assert!(captured(true).expect("reported").fixed);
+    assert_eq!(captured(false), None);
+
+    let id = s.actor().session_id.unwrap();
+    let call = s.session_calls(id).unwrap().remove(0);
+    let mask = "[secret: a GitHub token]";
+    assert_eq!(
+        call.args.unwrap(),
+        format!(r#"{{"query":"{mask}","limit":2}}"#)
+    );
+    assert_eq!(call.error.unwrap(), format!("no item {mask}"));
+    assert_eq!(
+        call.commits.unwrap(),
+        format!("abc1234 use {mask}\ndef5678 other")
+    );
+}
+
 /// An Anthropic key in its documented shape (`sk-ant-api03-`, 93 characters
 /// of base64url and `AA`) whose hyphens leave only runs shorter than 16,
 /// built at run time so that the source holds nothing shaped like one.
