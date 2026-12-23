@@ -476,6 +476,81 @@ fn verify_finds_what_an_older_nomd_stored() {
     );
 }
 
+/// #733: the summary of closed work, a rule's scope and triggers and a
+/// topic's distinctions are written on purpose too: reported by name.
+#[test]
+fn verify_finds_a_secret_in_every_text_that_can_be_rewritten() {
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let id = s.create_item(NewItem::new(Kind::Task, "Deploy")).unwrap();
+    s.connection()
+        .execute_batch(&format!(
+            "UPDATE items SET resolution = 'done with {GH}';
+             INSERT INTO rules(id, scope, text, search_text, triggers)
+               VALUES (1, 'use {GH}', 'a rule', 'a rule', 'word: {GH}');
+             INSERT INTO topics(name, description, distinctions)
+               VALUES ('deploys', 'what goes to the server', 'other: {GH}');"
+        ))
+        .unwrap();
+    let opts = VerifyOptions {
+        full: false,
+        fix: false,
+    };
+    let found: Vec<String> = s
+        .verify(None, opts)
+        .unwrap()
+        .into_iter()
+        .filter(|f| f.check == "secrets")
+        .map(|f| f.message)
+        .collect();
+    assert_eq!(
+        found,
+        [format!(
+            "possible key, token or password in item #{id} summary (a GitHub token), \
+             rule R1 scope (a GitHub token), rule R1 triggers (a GitHub token), \
+             topic deploys distinctions (a GitHub token): rewrite it without the value"
+        )]
+    );
+}
+
+/// #733: no command writes a review round's texts again, so the full run
+/// masks them, as it does what was captured.
+#[test]
+fn verify_masks_the_texts_of_a_review_round() {
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    s.create_item(NewItem::new(Kind::Task, "Review")).unwrap();
+    s.connection()
+        .execute_batch(&format!(
+            "INSERT INTO rounds(id, item_id, title, opened_by)
+               SELECT 1, id, 'round {GH}', 'me' FROM items;
+             INSERT INTO round_candidates(round_id, kind, title, body, severity, category,
+                                          evidence, scenario, unit, added_by, verdict,
+                                          verdict_note, verdict_by, verdict_at)
+               VALUES (1, 'bug', 't {GH}', 'b {GH}', 'low', 'c {GH}', 'e {GH}', 's {GH}',
+                       'u {GH}', 'me', 'refuted', 'n {GH}', 'me', '2026-12-23T00:00:00Z');"
+        ))
+        .unwrap();
+    let mut secrets = |fix| {
+        s.verify(None, VerifyOptions { full: true, fix })
+            .unwrap()
+            .into_iter()
+            .find(|f| f.check == "secrets")
+    };
+    let found = secrets(false).expect("reported");
+    assert!(found.message.starts_with("8 captured"), "{found:?}");
+    assert!(found.fixable && !found.fixed, "{found:?}");
+    assert!(secrets(true).expect("reported").fixed);
+    assert_eq!(secrets(false), None);
+    assert_eq!(
+        count(
+            &s,
+            "SELECT count(*) FROM round_candidates
+              WHERE title = 't [secret: a GitHub token]'
+                AND verdict_note = 'n [secret: a GitHub token]'"
+        ),
+        1
+    );
+}
+
 /// #677: what an older detector let into the log of calls is found by the
 /// full run, in each of its texts, and masked with `fix`.
 #[test]
@@ -933,4 +1008,44 @@ fn the_full_fix_masks_the_history() {
             .iter()
             .any(|f| f.check == "secrets" && f.message.contains("history"))
     );
+}
+
+/// #733: why a return from review kept its priority is in an append-only
+/// table too: masked by the full run, and still append-only after.
+#[test]
+fn the_full_fix_masks_why_a_return_kept_its_priority() {
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    s.create_item(NewItem::new(Kind::Task, "Deploy")).unwrap();
+    s.connection()
+        .execute(
+            "INSERT INTO review_returns(event, priority_before, priority_given, decided_by, why)
+             SELECT min(id), 1, 1, 'kept', ?1 FROM events",
+            [format!("judge said {GH}")],
+        )
+        .unwrap();
+    let mut secrets = |fix| {
+        s.verify(None, VerifyOptions { full: true, fix })
+            .unwrap()
+            .into_iter()
+            .find(|f| f.check == "secrets")
+    };
+    let found = secrets(false).expect("reported");
+    assert!(
+        found.message.starts_with("1 value(s) of the history"),
+        "{found:?}"
+    );
+    assert!(secrets(true).expect("reported").fixed);
+    assert_eq!(secrets(false), None);
+    assert_eq!(
+        count(
+            &s,
+            "SELECT count(*) FROM review_returns WHERE why = 'judge said [secret: a GitHub token]'"
+        ),
+        1
+    );
+    let e = s
+        .connection()
+        .execute("UPDATE review_returns SET why = 'x'", [])
+        .unwrap_err();
+    assert!(e.to_string().contains("append-only"), "{e}");
 }

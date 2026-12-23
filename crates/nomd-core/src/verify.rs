@@ -23,7 +23,7 @@
 //! that are not topics, and
 //! keys, tokens or passwords stored before nomd refused them ([`crate::secrets`]):
 //! in what was written on purpose always, in the captured messages, injected
-//! texts, log of calls and history only in the full run (`--fix` masks them; for the
+//! texts, log of calls, review rounds and history only in the full run (`--fix` masks them; for the
 //! history, append-only by a trigger, the trigger is dropped and created
 //! again around the masking, in one transaction, #177; older backups keep
 //! the values).
@@ -268,6 +268,74 @@ fn epoch(conn: &Connection) -> Result<i64> {
 /// beside it (sessions opened together). After it, only if it holds the
 /// lock ([`UpkeepRound`]): otherwise it was killed or failed to start.
 const UPKEEP_SECONDS: i64 = 120;
+
+/// The text written on purpose that can be written again without the value,
+/// where a secret is reported ([`Store::secrets_written`]): table, column,
+/// the SQL that names the row (NULL: a row that is not such text) and what
+/// the column is called there.
+///
+/// Every text column of the schema is here, in [`CAPTURED`], in [`HISTORY`]
+/// or in the test's list of those left out, with why (#733).
+const WRITTEN: &[(&str, &str, &str, &str)] = &[
+    ("items", "title", "'item #' || id", "title"),
+    ("items", "body", "'item #' || id", "body"),
+    ("items", "resolution", "'item #' || id", "summary"),
+    (
+        "items",
+        "blocked_reason",
+        "'item #' || id",
+        "blocked reason",
+    ),
+    ("items", "review_note", "'item #' || id", "review note"),
+    ("items", "choices", "'item #' || id", "choices"),
+    ("rules", "text", "'rule R' || id", "text"),
+    ("rules", "scope", "'rule R' || id", "scope"),
+    ("rules", "triggers", "'rule R' || id", "triggers"),
+    (
+        "meta",
+        "value",
+        "CASE key WHEN 'brief' THEN 'the brief' WHEN 'objective' THEN 'the objective' END",
+        "",
+    ),
+    ("sessions", "summary", "'session ' || id", "handoff summary"),
+    (
+        "sessions",
+        "next_step",
+        "'session ' || id",
+        "handoff next step",
+    ),
+    ("topics", "description", "'topic ' || name", "description"),
+    ("topics", "distinctions", "'topic ' || name", "distinctions"),
+    ("md_files", "summary", "'md #' || id", "summary"),
+    ("md_files", "note", "'md #' || id", "note"),
+];
+
+/// The text a secret is masked in, by `--fix` ([`Store::secrets_captured`]):
+/// what nomd captured, and the texts of the review rounds, which were
+/// written on purpose but have no command that writes them again.
+const CAPTURED: &[(&str, &str)] = &[
+    ("injections", "message"),
+    ("injections", "text"),
+    ("sessions", "last_prompt"),
+    ("calls", "args"),
+    ("calls", "error"),
+    ("calls", "commits"),
+    ("rounds", "title"),
+    ("round_candidates", "title"),
+    ("round_candidates", "body"),
+    ("round_candidates", "category"),
+    ("round_candidates", "evidence"),
+    ("round_candidates", "scenario"),
+    ("round_candidates", "unit"),
+    ("round_candidates", "verdict_note"),
+];
+
+/// The texts of the append-only tables, by table
+/// ([`Store::secrets_in_history`]): each has a trigger `TABLE_append_only`.
+const HISTORY: &[(&str, &[&str])] = &[
+    ("events", &["old_value", "new_value"]),
+    ("review_returns", &["why"]),
+];
 
 const STALE_IN_PROGRESS_DAYS: i64 = 14;
 /// Work waits in review this long before verify names it (#553): finished
@@ -1271,8 +1339,8 @@ impl Store {
                     Severity::Warning,
                     "secrets",
                     format!(
-                        "{captured} captured message(s), injected text(s) or logged call(s) hold \
-                         a possible secret{}",
+                        "{captured} captured message(s), injected text(s), logged call(s) or \
+                         review round text(s) hold a possible secret{}",
                         if opts.fix {
                             ": masked"
                         } else {
@@ -1322,33 +1390,17 @@ impl Store {
     /// Where text written on purpose holds a secret: `item #12 body (a
     /// GitHub token)`. Never the value.
     fn secrets_written(&self) -> Result<Vec<String>> {
-        const SOURCES: &[&str] = &[
-            "SELECT 'item #' || id, 'title', title FROM items",
-            "SELECT 'item #' || id, 'body', body FROM items WHERE body IS NOT NULL",
-            "SELECT 'item #' || id, 'blocked reason', blocked_reason FROM items
-              WHERE blocked_reason IS NOT NULL",
-            "SELECT 'item #' || id, 'review note', review_note FROM items
-              WHERE review_note IS NOT NULL",
-            "SELECT 'item #' || id, 'choices', choices FROM items WHERE choices IS NOT NULL",
-            "SELECT 'rule R' || id, 'text', text FROM rules",
-            "SELECT 'the brief', '', value FROM meta WHERE key = 'brief'",
-            "SELECT 'the objective', '', value FROM meta WHERE key = 'objective'",
-            "SELECT 'session ' || id, 'handoff', coalesce(summary, '') || char(10) ||
-                    coalesce(next_step, '')
-               FROM sessions WHERE summary IS NOT NULL OR next_step IS NOT NULL",
-            "SELECT 'topic ' || name, 'description', description FROM topics",
-            "SELECT 'md #' || id, 'summary and note', coalesce(summary, '') || char(10) ||
-                    coalesce(note, '')
-               FROM md_files",
-        ];
         let mut out = Vec::new();
-        for sql in SOURCES {
-            let rows: Vec<(String, String, String)> = self
+        for (table, column, place, field) in WRITTEN {
+            let rows: Vec<(String, String)> = self
                 .connection()
-                .prepare(sql)?
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .prepare(&format!(
+                    "SELECT {place}, {column} FROM {table}
+                      WHERE {column} IS NOT NULL AND {place} IS NOT NULL"
+                ))?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<rusqlite::Result<_>>()?;
-            for (place, field, text) in rows {
+            for (place, text) in rows {
                 if let Some(s) = crate::secrets::scan(&text).first() {
                     let place = if field.is_empty() {
                         place
@@ -1362,23 +1414,19 @@ impl Store {
         Ok(out)
     }
 
-    /// Captured messages, injected texts and values of the log of calls
-    /// (#677: masked when recorded, but by the detector of that version)
-    /// with a secret; masked with `fix`. Returns how many. The arguments of
-    /// an MCP call are JSON, masked string by string
-    /// ([`crate::secrets::mask_json`]).
+    /// Values of [`CAPTURED`] with a secret (masked or refused when
+    /// recorded, but by the detector of that version, #677); masked with
+    /// `fix`. Returns how many. The arguments of an MCP call are JSON,
+    /// masked string by string ([`crate::secrets::mask_json`]).
     fn secrets_captured(&self, fix: bool) -> Result<usize> {
         let conn = self.connection();
         let mut n = 0;
-        for (table, column) in [
-            ("injections", "message"),
-            ("injections", "text"),
-            ("sessions", "last_prompt"),
-            ("calls", "args"),
-            ("calls", "error"),
-            ("calls", "commits"),
-        ] {
-            let json = if column == "args" { "via = 'mcp'" } else { "0" };
+        for (table, column) in CAPTURED {
+            let json = if *column == "args" {
+                "via = 'mcp'"
+            } else {
+                "0"
+            };
             let rows: Vec<(i64, String, bool)> = conn
                 .prepare(&format!(
                     "SELECT rowid, {column}, {json} FROM {table} WHERE {column} IS NOT NULL"
@@ -1405,48 +1453,47 @@ impl Store {
         Ok(n)
     }
 
-    /// Values of the history (`events`) with a secret; masked with `fix`
-    /// (#177). Returns how many. The history is append-only by a trigger:
-    /// masking drops it and creates it again from its own SQL, in one
-    /// transaction that changes nothing else, so no migration is needed
-    /// and the rule holds for every other write.
+    /// Values of [`HISTORY`] with a secret; masked with `fix` (#177). Returns
+    /// how many. These tables are append-only by a trigger: masking drops it
+    /// and creates it again from its own SQL, in one transaction that
+    /// changes nothing else, so no migration is needed and the rule holds
+    /// for every other write.
     fn secrets_in_history(&self, fix: bool) -> Result<usize> {
         let conn = self.connection();
-        let rows: Vec<(i64, Option<String>, Option<String>)> = conn
-            .prepare(
-                "SELECT id, old_value, new_value FROM events
-                  WHERE old_value IS NOT NULL OR new_value IS NOT NULL",
-            )?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        let masked = |v: &Option<String>| match v.as_deref().map(crate::secrets::mask) {
-            Some(std::borrow::Cow::Owned(m)) => Some(m),
-            _ => None,
-        };
         let mut n = 0;
-        let mut changes = Vec::new();
-        for (id, old, new) in &rows {
-            let (o, w) = (masked(old), masked(new));
-            n += usize::from(o.is_some()) + usize::from(w.is_some());
-            if o.is_some() || w.is_some() {
-                changes.push((*id, o.or_else(|| old.clone()), w.or_else(|| new.clone())));
+        for (table, columns) in HISTORY {
+            let mut changes = Vec::new();
+            for column in *columns {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT rowid, {column} FROM {table} WHERE {column} IS NOT NULL"
+                ))?;
+                let mut rows = stmt.query([])?;
+                while let Some(r) = rows.next()? {
+                    let text: String = r.get(1)?;
+                    if let std::borrow::Cow::Owned(masked) = crate::secrets::mask(&text) {
+                        changes.push((*column, r.get::<_, i64>(0)?, masked));
+                    }
+                }
             }
-        }
-        if fix && !changes.is_empty() {
-            let trigger: String = conn.query_row(
-                "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'events_append_only'",
-                [],
+            n += changes.len();
+            if !fix || changes.is_empty() {
+                continue;
+            }
+            let trigger = format!("{table}_append_only");
+            let sql: String = conn.query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?1",
+                [&trigger],
                 |r| r.get(0),
             )?;
             let tx = conn.unchecked_transaction()?;
-            tx.execute_batch("DROP TRIGGER events_append_only")?;
-            for (id, old, new) in &changes {
+            tx.execute_batch(&format!("DROP TRIGGER {trigger}"))?;
+            for (column, rowid, masked) in &changes {
                 tx.execute(
-                    "UPDATE events SET old_value = ?1, new_value = ?2 WHERE id = ?3",
-                    rusqlite::params![old, new, id],
+                    &format!("UPDATE {table} SET {column} = ?1 WHERE rowid = ?2"),
+                    rusqlite::params![masked, rowid],
                 )?;
             }
-            tx.execute_batch(&trigger)?;
+            tx.execute_batch(&sql)?;
             tx.commit()?;
         }
         Ok(n)
@@ -1507,6 +1554,201 @@ impl SearchProblem {
 
 #[cfg(test)]
 mod tests {
+    use super::{CAPTURED, HISTORY, WRITTEN};
+
+    /// The text columns no secret is looked for in, by why.
+    const LEFT_OUT: &[(&str, &[&str])] = &[
+        (
+            "made from other columns of the row",
+            &[
+                "items.search_title",
+                "items.search_body",
+                "rules.search_text",
+            ],
+        ),
+        (
+            "a command the hook records already checked, gone in ten minutes",
+            &["shell_calls.command"],
+        ),
+        (
+            "references: paths and topics, not checked when written either (#325)",
+            &["refs.value", "round_refs.value"],
+        ),
+        (
+            "paths, branches and commits",
+            &[
+                "branches.name",
+                "branches.worktree",
+                "branches.start_commit",
+                "items.origin_branch",
+                "rules.origin_branch",
+                "events.branch",
+                "sessions.branch",
+                "sessions.worktree",
+                "sessions.commit_hash",
+                "sessions.start_commit",
+                "sessions.start_files",
+                "sessions.files",
+                "sessions.transcript",
+                "sessions.handoff_commit",
+                "sessions.commit_worktree",
+                "sessions.branch_commit",
+                "sessions.handoff_files",
+                "md_files.path",
+                "md_files.archive_path",
+                "md_files.sha256",
+                "md_files.worktree",
+                "tool_calls.dir",
+            ],
+        ),
+        (
+            "dates",
+            &[
+                "branches.created_at",
+                "branches.resolved_at",
+                "calls.at",
+                "compactions.at",
+                "events.at",
+                "events.reverted_at",
+                "injections.at",
+                "items.claimed_at",
+                "items.closed_at",
+                "items.created_at",
+                "items.due",
+                "items.updated_at",
+                "links.created_at",
+                "md_files.archived_at",
+                "md_files.done_at",
+                "md_reads.at",
+                "round_batches.taken_at",
+                "round_candidates.added_at",
+                "round_candidates.verdict_at",
+                "rounds.closed_at",
+                "rounds.opened_at",
+                "rules.created_at",
+                "rules.updated_at",
+                "sessions.activity_at",
+                "sessions.context_reset_at",
+                "sessions.ended_at",
+                "sessions.started_at",
+                "sessions.summarized_at",
+                "sessions.taken_over_at",
+                "shell_calls.at",
+                "tool_calls.at",
+                "topics.created_at",
+                "topics.updated_at",
+            ],
+        ),
+        (
+            "ids and names (of agents, reviewers, batches and topics)",
+            &[
+                "calls.agent",
+                "compactions.token",
+                "events.agent",
+                "events.target_id",
+                "injections.agent",
+                "items.claimed_by",
+                "md_reads.agent",
+                "meta.key",
+                "round_batches.holder",
+                "round_batches.label",
+                "round_candidates.added_by",
+                "round_candidates.verdict_by",
+                "rounds.opened_by",
+                "sessions.external_id",
+                "shell_calls.agent_id",
+                "tags.name",
+                "tool_calls.agent_id",
+                "tool_calls.agent_type",
+                "tool_calls.tool_use_id",
+                "topic_aliases.alias",
+                "topic_aliases.topic",
+                "topics.name",
+            ],
+        ),
+        (
+            "values nomd chooses",
+            &[
+                "branches.state",
+                "calls.name",
+                "calls.via",
+                "events.action",
+                "events.field",
+                "events.target_type",
+                "injections.origin",
+                "injections.piece",
+                "injections.signals",
+                "injections.target_type",
+                "injections.via",
+                "items.kind",
+                "items.status",
+                "links.kind",
+                "md_files.category",
+                "md_files.parts_read",
+                "md_files.status",
+                "refs.kind",
+                "review_returns.decided_by",
+                "round_candidates.confidence",
+                "round_candidates.kind",
+                "round_candidates.severity",
+                "round_candidates.verdict",
+                "round_refs.kind",
+                "sessions.ended_by",
+                "sessions.handoff_source",
+                "sessions.harness",
+                "sessions.opened_by",
+                "shell_calls.shell",
+            ],
+        ),
+    ];
+
+    /// #733: a text column added to the schema says whether a secret is
+    /// looked for in it: in [`WRITTEN`], [`CAPTURED`] or
+    /// [`HISTORY`], or left out here.
+    #[test]
+    fn every_text_column_is_looked_at_or_left_out() {
+        let s = crate::Store::open_in_memory(crate::Actor::default()).unwrap();
+        let schema: Vec<String> = s
+            .connection()
+            .prepare(
+                "SELECT t.name || '.' || c.name
+                   FROM pragma_table_list t JOIN pragma_table_info(t.name) c
+                  WHERE t.schema = 'main' AND t.type = 'table'
+                    AND t.name NOT LIKE 'sqlite_%' AND c.type = 'TEXT'
+                  ORDER BY 1",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let mut known: Vec<String> = WRITTEN
+            .iter()
+            .map(|(t, c, ..)| format!("{t}.{c}"))
+            .chain(CAPTURED.iter().map(|(t, c)| format!("{t}.{c}")))
+            .chain(
+                HISTORY
+                    .iter()
+                    .flat_map(|(t, columns)| columns.iter().map(move |c| format!("{t}.{c}"))),
+            )
+            .chain(
+                LEFT_OUT
+                    .iter()
+                    .flat_map(|(_, columns)| columns.iter().map(|c| (*c).to_owned())),
+            )
+            .collect();
+        known.sort();
+        let missing: Vec<_> = schema.iter().filter(|c| !known.contains(c)).collect();
+        assert!(
+            missing.is_empty(),
+            "text columns in none of WRITTEN, CAPTURED, HISTORY and LEFT_OUT: {missing:#?}"
+        );
+        let gone: Vec<_> = known.iter().filter(|c| !schema.contains(c)).collect();
+        assert!(gone.is_empty(), "not text columns of the schema: {gone:?}");
+        let twice: Vec<_> = known.windows(2).filter(|w| w[0] == w[1]).collect();
+        assert!(twice.is_empty(), "listed twice: {twice:?}");
+    }
+
     /// The orphan-claims query builds holder names as `'session-' || id`.
     #[test]
     fn holder_format_matches_the_query() {
