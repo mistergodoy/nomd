@@ -697,6 +697,12 @@ For each file the agent:
 - closes it with a one-line note of what it became (`md_done`, refused while
   a part is unread).
 
+A big file may be split in batches of parts among several subagents. Each
+reports what its parts became and what it dropped, and the agent that started
+them closes the file, with one note for all of it: `md_done` refuses a subagent
+that read only some of the parts. A part another conversation already read says
+so.
+
 The inventory also lists the tracked files that still name an archived one,
 for the agent to fix before the removal is committed. It asks you before it
 edits anything outside the repository (global agents, memories): no commit

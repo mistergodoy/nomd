@@ -884,7 +884,7 @@ enum MdCommand {
         id: i64,
         #[arg(long)]
         note: String,
-        /// Even with parts not read.
+        /// Even with parts not read, or read by other conversations.
         #[arg(long)]
         force: bool,
     },

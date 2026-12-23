@@ -78,7 +78,11 @@
 //!    the agent files, one is not classified. The skim is free at any step,
 //!    the files of one step may be read at once, and an empty file or a
 //!    duplicate holds nothing. `md_done`
-//!    refuses a file with parts not read, unless forced. Files stay
+//!    refuses a file with parts not read, unless forced. A big file may be
+//!    converted in batches of parts, by several subagents: who read each
+//!    part is recorded (`md_reads`, #709), one read again by another
+//!    conversation says so, and a subagent that did not read them all does
+//!    not close the file, whose note covers it whole. Files stay
 //!    archived: one goes back
 //!    ([`Store::md_restore`]) only when the user asks (decision of the
 //!    owner, 08/12/2026), and a later scan leaves it where it is.
@@ -2712,6 +2716,11 @@ session needs); what the project is, its stack and where things are, the brief \
 choice with its reason, a decision; a finding worth keeping, a note; the next steps of an \
 old handoff, tasks. Drop what is done, stale or already in the database. Then close the \
 file with `md_done` and a one-line note of what it became.
+A big file may go in batches of parts to several subagents. Give each its own range, with no \
+part in two of them, and tell it to read no other, not to call `md_done`, and to report what \
+its parts became (rules, items) and what it dropped, and why. Once the last batch is back, \
+close the file yourself, with one note for the whole file put together from every report, \
+what was dropped included.
 Tracked files that name an archived one are listed below the inventory: with it gone, a \
 test or a tool that reads it stops, and a citation is dead. Before the removal is committed, \
 adapt those that read it and point the citations at the item or rule it became; look too for \
@@ -2731,6 +2740,16 @@ the user once you are done; they ask for it back if they want it (`md_done` with
 /// next file in the order.
 const FILE_DONE: &str = "Put each piece where it belongs (`search` first), \
 then `md_done` with a one-line note of what the file became.";
+
+/// [`FILE_DONE`] for a subagent that read only some of the parts (#709).
+const BATCH_DONE: &str = "Other conversations read some of them, so do not close the file: put \
+each piece of yours where it belongs (`search` first) and report to the agent that started you \
+what your parts became and what you dropped. It closes the file, with a note for all of it.";
+
+/// What [`FILE_DONE`] adds when other conversations read some of the
+/// parts, for the one that closes the file (#709).
+const WHOLE_NOTE: &str = " Other conversations read some of the parts: close it once they are \
+done with theirs, and the note covers the whole file, what they dropped included.";
 
 impl Store {
     /// The archive of this store's database ([`archive_dir`]); refused
@@ -2769,7 +2788,8 @@ impl Store {
     /// still match its checksum. An empty file, which has no part, says so
     /// whatever part is asked for (#354). A pending file is refused out of
     /// the order of the conversion (#705): while one of an earlier step is
-    /// open, or one is not classified.
+    /// open, or one is not classified. A part of a pending file that
+    /// another conversation already read says so (#709).
     ///
     /// The parts it counts go around the Store's writes: it asks
     /// `Store::check_atomic` before it reads the row (review of 55f359a).
@@ -2803,6 +2823,65 @@ impl Store {
                 "md #{id} has {total} part(s); ask for 1 to {total}"
             )));
         };
+        let others = if f.status == "pending" {
+            self.md_other_readers(id, part)?
+        } else {
+            Vec::new()
+        };
+        let read = self.atomically(|s| s.md_count_read(id, part, total))?;
+        let under = if p.under.is_empty() {
+            String::new()
+        } else {
+            format!("; under: {}", p.under.join(" > "))
+        };
+        let mut out = format!(
+            "md #{id} {}, part {part} of {total} (lines {}-{}{under}):\n\n{}",
+            f.path,
+            p.first_line,
+            p.last_line,
+            lost_warning(id, lost.as_deref())
+        );
+        if !others.is_empty() {
+            out.push_str(&format!(
+                "(part {part} was already read by {}: if it is not in the batch you were given, \
+                 leave it; if it is, `search` before you record anything from it.)\n\n",
+                others.join(", ")
+            ));
+        }
+        out.push_str(&p.text);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        let unread: Vec<String> = (1..=total)
+            .filter(|k| !read.contains(k))
+            .map(|k| k.to_string())
+            .collect();
+        if unread.is_empty() {
+            let next = self.md_next(id)?;
+            let batch = !self.md_read_by_others(id, total)?.is_empty();
+            let close = match (batch, &self.actor().agent) {
+                (false, _) => FILE_DONE.to_owned(),
+                (true, Some(_)) => BATCH_DONE.to_owned(),
+                (true, None) => format!("{FILE_DONE}{WHOLE_NOTE}"),
+            };
+            out.push_str(&format!(
+                "\n(end of md #{id}: every part read. {close}{next})\n"
+            ));
+        } else {
+            out.push_str(&format!(
+                "\n(md #{id}: part(s) {} not read yet)\n",
+                unread.join(", ")
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Counts part `part` of file `id`, split in `total` now, as read, and
+    /// by whom (#709); the parts read so far. The row is read here, in the
+    /// caller's transaction, so that parts read at once by several
+    /// processes all count.
+    fn md_count_read(&mut self, id: i64, part: i64, total: i64) -> Result<Vec<i64>> {
+        let f = self.md_file(id)?;
         // The parts as split now: a file archived by an older version may
         // have been split otherwise (#349), and `md_done` counts the parts
         // recorded, so the count follows the split.
@@ -2827,38 +2906,59 @@ impl Store {
                 params![total, list, id],
             )?;
         }
-        let under = if p.under.is_empty() {
-            String::new()
-        } else {
-            format!("; under: {}", p.under.join(" > "))
-        };
-        let mut out = format!(
-            "md #{id} {}, part {part} of {total} (lines {}-{}{under}):\n\n{}",
-            f.path,
-            p.first_line,
-            p.last_line,
-            lost_warning(id, lost.as_deref())
-        );
-        out.push_str(&p.text);
-        if !out.ends_with('\n') {
-            out.push('\n');
-        }
-        let unread: Vec<String> = (1..=total)
-            .filter(|k| !read.contains(k))
-            .map(|k| k.to_string())
-            .collect();
-        if unread.is_empty() {
-            let next = self.md_next(id)?;
-            out.push_str(&format!(
-                "\n(end of md #{id}: every part read. {FILE_DONE}{next})\n"
-            ));
-        } else {
-            out.push_str(&format!(
-                "\n(md #{id}: part(s) {} not read yet)\n",
-                unread.join(", ")
-            ));
+        let who = self.actor();
+        self.connection().execute(
+            "INSERT INTO md_reads(md_id, part, session_id, agent)
+             SELECT ?1, ?2, ?3, ?4
+              WHERE NOT EXISTS (SELECT 1 FROM md_reads
+                                 WHERE md_id = ?1 AND part = ?2
+                                   AND session_id IS ?3 AND agent IS ?4)",
+            params![id, part, who.session_id, who.agent],
+        )?;
+        Ok(read)
+    }
+
+    /// The conversations other than this one that read part `part` of file
+    /// `id` (#709), as the reader of the part is told.
+    fn md_other_readers(&self, id: i64, part: i64) -> Result<Vec<String>> {
+        let who = self.actor();
+        let mut stmt = self.connection().prepare(
+            "SELECT session_id, agent FROM md_reads
+              WHERE md_id = ?1 AND part = ?2 AND NOT (session_id IS ?3 AND agent IS ?4)
+              ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![id, part, who.session_id, who.agent], |r| {
+            Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<String>>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (session, agent) = row?;
+            let of = match session {
+                Some(_) if session == who.session_id => "this session".to_owned(),
+                Some(n) => format!("session-{n}"),
+                None => "no session (the CLI)".to_owned(),
+            };
+            out.push(match agent {
+                Some(a) => format!("subagent {a} of {of}"),
+                None if session.is_some() => format!("the main conversation of {of}"),
+                None => of,
+            });
         }
         Ok(out)
+    }
+
+    /// The parts of file `id`, up to `total`, that other conversations read
+    /// and this one did not (#709). One read before the readers were
+    /// recorded is not among them.
+    fn md_read_by_others(&self, id: i64, total: i64) -> Result<Vec<i64>> {
+        let who = self.actor();
+        let mut stmt = self.connection().prepare(
+            "SELECT part FROM md_reads WHERE md_id = ?1 AND part <= ?2
+              GROUP BY part HAVING NOT max(session_id IS ?3 AND agent IS ?4)
+              ORDER BY part",
+        )?;
+        let rows = stmt.query_map(params![id, total, who.session_id, who.agent], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// What follows file `id` in the order of the conversion, for the
@@ -2985,7 +3085,10 @@ impl Store {
     }
 
     /// File `id` was converted: closed with `note` (what it became).
-    /// Refused while some part is unread, unless `force`. A write around
+    /// Refused while some part is unread, unless `force`; and so to a
+    /// subagent when other conversations read parts it did not (#709): its
+    /// note would cover its batch alone, and the agent that started it
+    /// closes the file. A write around
     /// the Store's: it asks `Store::check_atomic` before it reads the parts
     /// read (review of 55f359a). Asked after, the last part read in a
     /// transaction left stranded let it close the file without `force`
@@ -3005,6 +3108,19 @@ impl Store {
                 "md #{id}: part(s) {} not read; read them, or force",
                 unread.join(", ")
             )));
+        }
+        if self.actor().agent.is_some() && !force {
+            let others = self.md_read_by_others(id, f.parts)?;
+            if !others.is_empty() {
+                let others: Vec<String> = others.iter().map(i64::to_string).collect();
+                return Err(Error::invalid(format!(
+                    "md #{id}: part(s) {} were read by other conversations, not by you: report \
+                     what your parts became and what you dropped to the agent that started you, \
+                     which closes the file with one note for all of it (if that is you, with \
+                     every batch's report in hand: force)",
+                    others.join(", ")
+                )));
+            }
         }
         let note = note.trim();
         if note.is_empty() {

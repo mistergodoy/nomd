@@ -1586,7 +1586,7 @@ pub struct MdDone {
     /// in the worktree it was archived from. Files stay archived otherwise.
     #[serde(default)]
     keep: bool,
-    /// Close it even with parts not read.
+    /// Close it even with parts not read, or read by other conversations.
     #[serde(default)]
     force: bool,
 }
@@ -2410,7 +2410,7 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Read the project's markdown files that `nomd md scan` archived out of the worktree, to convert them into the database. Without id: the inventory in the order to convert, the tracked files that cite or read them, and how. With id: one part (part, from 1) of about 6 000 characters, cut between paragraphs, never inside a sentence; refused while a file of an earlier step is open or one is not classified; skim: true, free at any step, gives only its outline and opening, to classify it."
+        description = "Read the project's markdown files that `nomd md scan` archived out of the worktree, to convert them into the database. Without id: the inventory in the order to convert, the tracked files that cite or read them, and how. With id: one part (part, from 1) of about 6 000 characters, cut between paragraphs, never inside a sentence; refused while a file of an earlier step is open or one is not classified; skim: true, free at any step, gives only its outline and opening, to classify it. A part another conversation already read says so."
     )]
     fn md_read(&self, Parameters(p): Parameters<MdRead>) -> ToolResult {
         let root = self.root.clone();
@@ -2456,7 +2456,7 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Close an archived markdown file once converted into the database, with a one-line note of what it became. Files stay archived; keep: true puts one back, only when the user asks for it. Refused while a part is unread, unless force."
+        description = "Close an archived markdown file once converted into the database, with a one-line note of what it became. Files stay archived; keep: true puts one back, only when the user asks for it. Refused while a part is unread, and to a subagent that read only some of the parts (the agent that started it closes the file, with a note for all of it), unless force."
     )]
     fn md_done(&self, Parameters(p): Parameters<MdDone>) -> ToolResult {
         let root = self.root.clone();

@@ -539,6 +539,70 @@ fn the_part_count_follows_the_split_when_a_part_is_read() {
     s.md_done(f.id, "the log, into a note", false).unwrap();
 }
 
+/// #709: a file converted in batches of parts by several subagents. A part
+/// another conversation read says so, a subagent that read only its batch
+/// does not close the file, and the agent that started them does, told that
+/// the note covers all of it.
+#[test]
+fn a_file_read_in_batches_is_closed_by_the_agent_that_started_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    for name in ["log.md", "old.md"] {
+        let text: String = (0..3)
+            .map(|k| format!("## {name} {k}\n\n```\n{}\n```\n\n", "x".repeat(5000)))
+            .collect();
+        write(root, name, &text);
+    }
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let archive = root.join(".git").join("nomd").join("archive");
+    let found = mdarchive::scan(&s, root, &[]).unwrap();
+    let rows = mdarchive::archive(&mut s, root, &archive, &found).unwrap();
+    let id = |p: &str| rows.iter().find(|r| r.path == p).unwrap().id;
+    let (log, old) = (id("log.md"), id("old.md"));
+    assert_eq!((rows[0].parts, rows[1].parts), (3, 3));
+    classify_all(&mut s);
+    let session = s.start_session(Some("conversation")).unwrap();
+    s.set_session(Some(session));
+
+    s.set_agent(Some("one".to_owned()));
+    for part in [1, 2, 2] {
+        let text = s.md_part(&archive, log, part).unwrap();
+        assert!(!text.contains("already read"), "its own reads: {text}");
+    }
+    s.set_agent(Some("two".to_owned()));
+    let again = s.md_part(&archive, log, 2).unwrap();
+    assert!(
+        again.contains("part 2 was already read by subagent one of this session"),
+        "{again}"
+    );
+    let last = s.md_part(&archive, log, 3).unwrap();
+    assert!(!last.contains("already read"), "{last}");
+    assert!(last.contains("do not close the file"), "{last}");
+    let err = s.md_done(log, "parts 2-3", false).unwrap_err().to_string();
+    assert!(err.contains("part(s) 1 were read by other"), "{err}");
+    assert_eq!(s.md_file(log).unwrap().status, "pending");
+
+    // The main conversation, which read none before.
+    s.set_agent(None);
+    let end = s.md_part(&archive, log, 3).unwrap();
+    assert!(end.contains("the note covers the whole file"), "{end}");
+    s.md_done(log, "all of it", false).unwrap();
+    s.set_agent(Some("two".to_owned()));
+    let closed = s.md_part(&archive, log, 1).unwrap();
+    assert!(!closed.contains("already read"), "converted: {closed}");
+
+    // A subagent that read the whole file closes it; a part read before
+    // the readers were recorded is no one's.
+    for part in 1..=3 {
+        s.md_part(&archive, old, part).unwrap();
+    }
+    s.connection()
+        .execute("DELETE FROM md_reads WHERE md_id = ?1 AND part = 1", [old])
+        .unwrap();
+    s.md_done(old, "items", false).unwrap();
+}
+
 /// #354: a file with nothing to read (no bytes, blank lines alone, a byte
 /// order mark alone) has no part and is archived already converted, never
 /// a duplicate; one an older version left to convert reads as empty and

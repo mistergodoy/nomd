@@ -580,6 +580,12 @@ pertence. Para cada arquivo, o agente:
 - fecha o arquivo com uma nota de uma linha dizendo no que ele virou
   (`md_done`, recusado enquanto houver parte não lida).
 
+Um arquivo grande pode ser dividido em lotes de partes entre vários
+subagentes. Cada um relata no que suas partes viraram e o que descartou, e quem
+fecha o arquivo é o agente que os lançou, com uma nota do arquivo inteiro: o
+`md_done` recusa o subagente que leu só algumas das partes. Uma parte que outra
+conversa já leu avisa disso.
+
 O inventário também lista os arquivos versionados que ainda citam um
 arquivado, para o agente corrigi-los antes do commit da remoção. Ele pergunta
 antes de editar qualquer coisa fora do repositório (agentes globais,
