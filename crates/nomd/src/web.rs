@@ -89,7 +89,8 @@
 //! (random per process: another site cannot read it). A good one
 //! redirects to the page again (303), which says what it did; a refused
 //! one shows the page with why, an item's or a rule's edit form with what was
-//! typed.
+//! typed; a secret in it comes back masked, and the mask, sent again, is
+//! refused, not written (#725).
 //!
 //! The HTTP side is the standard library only: GET and HEAD, and POST on
 //! `/owner`, `/rules` and `/item/N` alone; one thread per connection (browsers open
@@ -1274,6 +1275,7 @@ fn rule_patch(r: &Rule, form: &Query) -> nomd_core::Result<RulePatch> {
             changed_since.push(field);
             continue;
         }
+        refuse_left_mask(field, &value, form)?;
         match field {
             "text" => patch.text = Some(value),
             "scope" => patch.scope = Some(value),
@@ -1342,9 +1344,12 @@ fn rule_form(r: &Rule, all: bool, refused: Option<&Refused>) -> String {
         .map(|x| x.form)
         .filter(|f| f.get("rule") == Some(&r.id.to_string()));
     let mut shown = now.clone();
+    let mut left_masks = String::new();
     if let Some(form) = typed {
         for (field, value) in rule_typed(form) {
-            shown.insert(field, secrets::mask(&value).into_owned());
+            let masked = secrets::mask(&value).into_owned();
+            left_masks.push_str(&left_mask_input(field, &value, &masked, form));
+            shown.insert(field, masked);
         }
     }
     let all = all || typed.is_some_and(|f| f.flag("all"));
@@ -1362,6 +1367,7 @@ fn rule_form(r: &Rule, all: bool, refused: Option<&Refused>) -> String {
     if all {
         c.push_str("<input type=\"hidden\" name=\"all\" value=\"1\">");
     }
+    c.push_str(&left_masks);
     for f in RULE_FIELDS {
         let _ = write!(
             c,
@@ -2851,6 +2857,49 @@ fn masked_typed(field: &str, value: &str, shown: &str) -> String {
     line_set(kept.into_iter().chain(lines.iter().map(AsRef::as_ref)))
 }
 
+/// How many masked secrets `text` shows.
+fn masks_in(text: &str) -> usize {
+    text.matches(secrets::MASK_PREFIX).count()
+}
+
+/// What a refused form carries beside a text field that comes back masked
+/// (#725): how many of the masks in it the owner wrote themselves (a text
+/// may quote one, or hold one from an import), for [`refuse_left_mask`] to
+/// tell those that stand for a secret they typed. `value` is the field as
+/// sent and `masked` as shown again. The number stays until the form is
+/// taken: sent again as it came, the masks are plain text. Empty when no
+/// secret was masked.
+fn left_mask_input(field: &str, value: &str, masked: &str, form: &Query) -> String {
+    let own = form
+        .get(&format!("masked_{field}"))
+        .and_then(|n| n.parse::<usize>().ok())
+        .or_else(|| {
+            // One that ran into a mask already there is masked with it.
+            (value != masked).then(|| masks_in(value).min(masks_in(masked).saturating_sub(1)))
+        });
+    own.map_or_else(String::new, |n| {
+        format!("<input type=\"hidden\" name=\"masked_{field}\" value=\"{n}\">")
+    })
+}
+
+/// Refuses a text `field` sent again with the mask a refusal put in the
+/// place of a secret ([`left_mask_input`], #725): it would be written as if
+/// the owner had typed it. The files of an item have their own check
+/// ([`edit_patch`]).
+fn refuse_left_mask(field: &str, value: &str, form: &Query) -> nomd_core::Result<()> {
+    let own = form
+        .get(&format!("masked_{field}"))
+        .and_then(|n| n.parse::<usize>().ok());
+    if own.is_some_and(|own| masks_in(value) > own) {
+        return Err(Error::Invalid(format!(
+            "the {field} still has the mask ({}…]) shown in place of a secret you typed: write \
+             it without the secret, and take the mask off",
+            secrets::MASK_PREFIX
+        )));
+    }
+    Ok(())
+}
+
 /// Why a form was refused, masked (#498): an error may quote what the form
 /// carried. What it quotes with `{:?}` has its quotes escaped, where the
 /// detector no longer reads the value whole, so each text of the form with
@@ -2960,6 +3009,9 @@ fn edit_patch(d: &ItemDetail, form: &Query) -> nomd_core::Result<ItemPatch> {
             changed_since.push(field);
             continue;
         }
+        if field != "files" {
+            refuse_left_mask(field, &value, form)?;
+        }
         let number = |what: &str| -> nomd_core::Result<Option<i64>> {
             if value.is_empty() {
                 return Ok(None);
@@ -3058,6 +3110,7 @@ fn edit_form(store: &Store, d: &ItemDetail, refused: Option<&Refused>) -> Res {
         .map(|r| r.form)
         .filter(|f| f.get("do") == Some("edit"));
     let mut shown = now.clone();
+    let mut left_masks = String::new();
     if let Some(form) = typed {
         for (field, value) in sent_fields(form) {
             let was = form.get(&format!("was_{field}")).unwrap_or_default();
@@ -3069,12 +3122,16 @@ fn edit_form(store: &Store, d: &ItemDetail, refused: Option<&Refused>) -> Res {
                     _ => &value,
                 };
                 let masked = masked_typed(field, typed, &now[field]);
+                if field != "files" {
+                    left_masks.push_str(&left_mask_input(field, &value, &masked, form));
+                }
                 shown.insert(field, masked);
             }
         }
     }
     let v = |f: &str| esc(shown.get(f).map(String::as_str).unwrap_or_default());
     let mut c = item_form(i.id, "edit", "edit");
+    c.push_str(&left_masks);
     for f in FIELDS {
         let text = |m: &BTreeMap<&str, String>| m.get(f).cloned().unwrap_or_default();
         let _ = write!(
@@ -8144,6 +8201,77 @@ mod tests {
         assert!(!get(&read, "/").body.contains("value=\"rule\""));
     }
 
+    /// A rule's form refused for a secret comes back masked, and sent again
+    /// as it is, is refused again: the mask is not written in the place of
+    /// what was typed (#725). A mask the rule already quotes stays.
+    #[test]
+    fn a_mask_left_in_a_rules_form_is_not_written() {
+        let (_dir, path) = form_db(&[]);
+        let mut w = Store::open(&path, Actor::default()).unwrap();
+        w.create_rule("project", "Shown as [secret: x]", false)
+            .unwrap();
+        let read = Store::open_read_only(&path).unwrap();
+        let send = |body: &str| {
+            post(
+                "POST /rules HTTP/1.1",
+                &form_headers(),
+                body,
+                7700,
+                || &read,
+                || Store::open(&path, Actor::default()),
+            )
+        };
+        let rule = || read.list_rules(true).unwrap().remove(0);
+        let before = rule();
+        let page = get(&read, "/rules").body;
+        for (field, typed) in [
+            ("text", "Shown as [secret: x], password=hunter22"),
+            ("scope", "password=hunter22"),
+            ("words", "release\r\npassword=hunter22"),
+            ("commands", "deploy password=hunter22"),
+        ] {
+            let mut p = send(&browser_form(&page, "rule", 0, &[(field, typed)]));
+            assert_eq!(p.status, 400, "{field}: {}", p.body);
+            assert!(p.body.contains("looks like it holds a secret"), "{field}");
+            // As many times as it is sent.
+            for _ in 0..2 {
+                p = send(&browser_form(&p.body, "rule", 0, &[]));
+                assert_eq!(p.status, 400, "{field}: {}", p.body);
+                let why = format!("the {field} still has the mask");
+                assert!(p.body.contains(&why), "{field}: {}", p.body);
+                assert!(!p.body.contains("hunter22"), "{field}: {}", p.body);
+            }
+            let now = rule();
+            assert_eq!(
+                (&now.text, &now.scope, &now.triggers),
+                (&before.text, &before.scope, &before.triggers)
+            );
+            if field == "text" {
+                // The mask taken off, the one the text quotes kept.
+                let text = "Shown as [secret: x], from the vault";
+                let p = send(&browser_form(&p.body, "rule", 0, &[("text", text)]));
+                assert_eq!(p.status, 303, "{}", p.body);
+                assert_eq!(rule().text, text);
+                w.update_rule(
+                    1,
+                    RulePatch {
+                        text: Some(before.text.clone()),
+                        ..RulePatch::default()
+                    },
+                )
+                .unwrap();
+            }
+        }
+        // One typed on purpose, with no refusal before, is text.
+        let p = send(&browser_form(
+            &page,
+            "rule",
+            0,
+            &[("text", "Shown as [secret: x] or [secret: y]")],
+        ));
+        assert_eq!(p.status, 303, "{}", p.body);
+    }
+
     /// An item's edit form (#667): what the owner changed is written in
     /// one write, as they typed it; what they did not touch is left as
     /// it is now, even if an agent changed it after the page was made; a
@@ -8541,6 +8669,11 @@ mod tests {
             "{}",
             p.body
         );
+        assert_eq!(read.get_item(1).unwrap().body, None);
+        // Sent again as it is, the mask is not written either (#725).
+        let p = send(&browser_form(&p.body, "edit", 0, &[]));
+        assert_eq!(p.status, 400, "{}", p.body);
+        assert!(p.body.contains("the body still has the mask"), "{}", p.body);
         assert_eq!(read.get_item(1).unwrap().body, None);
     }
 

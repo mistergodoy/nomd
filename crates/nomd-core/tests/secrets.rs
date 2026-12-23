@@ -4,7 +4,7 @@
 use nomd_core::draft::Activity;
 use nomd_core::import::Entry;
 use nomd_core::verify::VerifyOptions;
-use nomd_core::{Actor, ItemPatch, Kind, NewItem, Status, Store};
+use nomd_core::{Actor, ItemPatch, Kind, NewItem, RulePatch, Status, Store};
 
 const GH: &str = "ghp_1234567890abcdefghijABCDEFGHIJ123456";
 
@@ -62,6 +62,23 @@ fn what_is_written_on_purpose_is_refused() {
         s.create_rule("project", &format!("Push with {GH}"), true),
         "the rule",
     );
+    // #725: the scope too, of a new rule and of one there is.
+    refused(
+        s.create_rule("password=hunter22", "Push after the tests", false),
+        "the rule's scope",
+    );
+    let rule = s.create_rule("src/secrets/**", "Test it", false).unwrap();
+    refused(
+        s.update_rule(
+            rule,
+            RulePatch {
+                scope: Some(format!("src/{GH}/**")),
+                ..Default::default()
+            },
+        ),
+        "the rule's scope",
+    );
+    assert_eq!(s.list_rules(true).unwrap()[0].scope, "src/secrets/**");
     refused(s.set_brief(&format!("A parser. Key {GH}")), "the brief");
     s.start_session(Some("cc-1")).unwrap();
     refused(

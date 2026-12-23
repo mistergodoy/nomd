@@ -6497,6 +6497,7 @@ impl Store {
             return Err(Error::invalid("rule scope and text are both required"));
         }
         secrets::refuse("the rule", text)?;
+        secrets::refuse("the rule's scope", scope)?;
         let stored = triggers_text(triggers)?;
         self.write(|w| {
             w.conn.execute(
@@ -6594,7 +6595,8 @@ impl Store {
 
     /// Changes rule `id` (#717): the fields given, in one write, with an
     /// event for each that is not already so. False when none is. The new
-    /// text is checked as a new rule's is, and the rule as it ends is
+    /// text, scope and triggers are checked as a new rule's are (a secret
+    /// in any is refused, #725), and the rule as it ends is
     /// refused when a command trigger would bring it and it is too long
     /// to come whole before the command (#251). A conversation that got
     /// the rule before gets it again, by the events.
@@ -6608,6 +6610,7 @@ impl Store {
         let text = given(patch.text, "text")?;
         let scope = given(patch.scope, "scope")?;
         secrets::refuse_opt("the rule", text.as_deref())?;
+        secrets::refuse_opt("the rule's scope", scope.as_deref())?;
         let triggers = patch.triggers.as_deref().map(triggers_text).transpose()?;
         self.write(|w| {
             let (cur, cur_triggers) = w
