@@ -26,7 +26,15 @@ pub(crate) const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%SZ','now')";
 /// the active branches that wrote to the item (`Item::pending_on`, #148):
 /// never the base branch, and none while the base is unknown (`nullif`
 /// makes the comparison NULL for both). The last one is `Item::unapproved`
-/// (#619).
+/// (#619): the status of the write that gave the item the resolution it
+/// has. A branch discard may put back the resolution and keep the status,
+/// changed elsewhere, or the reverse, so the status events alone do not
+/// tell. A write records its resolution (`r`) right after its status (`s`),
+/// before the next status event (`until`), and only when it changed: one
+/// that kept the text stands by its status event. It counts while not
+/// reverted and with the text the item has now, that of the last event
+/// (`c`). What a discard itself writes (`branch::DISCARD`) puts text back
+/// and submits or finishes nothing.
 pub(crate) const ITEM_COLUMNS: &str = "i.id, i.kind, i.title, i.body, i.status, i.blocked_reason, \
     i.priority, i.parent_id, i.archived, i.permanent, i.origin_branch, i.claimed_by, \
     i.claimed_at, i.created_at, i.updated_at, i.closed_at, i.due, i.every, i.resolution, \
@@ -42,11 +50,24 @@ pub(crate) const ITEM_COLUMNS: &str = "i.id, i.kind, i.title, i.body, i.status, 
           AND ((e.target_type = 'item' AND e.target_id = CAST(i.id AS TEXT)) \
             OR (e.target_type IN ('tag', 'ref') AND e.target_id LIKE i.id || ':%')))), \
     (i.resolution IS NOT NULL AND i.status NOT IN ('done', 'review') \
-      AND coalesce((SELECT e.new_value = 'review' FROM events e \
-        WHERE e.target_type = 'item' AND e.target_id = CAST(i.id AS TEXT) \
-          AND e.field = 'status' AND e.new_value IN ('done', 'review') \
-          AND e.reverted_at IS NULL \
-        ORDER BY e.id DESC LIMIT 1), 0))";
+      AND coalesce((SELECT s.new_value = 'review' \
+        FROM (SELECT e.id, e.new_value, e.reverted_at, \
+                coalesce((SELECT min(n.id) FROM events n \
+                  WHERE n.target_type = 'item' AND n.target_id = e.target_id \
+                    AND n.field = 'status' AND n.id > e.id), 9223372036854775807) AS until \
+              FROM events e \
+              WHERE e.target_type = 'item' AND e.target_id = CAST(i.id AS TEXT) \
+                AND e.field = 'status' AND e.new_value IN ('done', 'review') \
+                AND coalesce(e.branch, '') NOT GLOB 'discard:*') s \
+        LEFT JOIN events r ON r.id = (SELECT max(x.id) FROM events x \
+          WHERE x.target_type = 'item' AND x.target_id = CAST(i.id AS TEXT) \
+            AND x.field = 'resolution' AND x.id < s.until \
+            AND (x.id < s.id OR coalesce(x.branch, '') NOT GLOB 'discard:*')) \
+        WHERE CASE WHEN r.id > s.id THEN r.reverted_at ELSE s.reverted_at END IS NULL \
+          AND r.new_value IS (SELECT c.new_value FROM events c \
+            WHERE c.target_type = 'item' AND c.target_id = CAST(i.id AS TEXT) \
+              AND c.field = 'resolution' ORDER BY c.id DESC LIMIT 1) \
+        ORDER BY s.id DESC LIMIT 1), 0))";
 
 /// SQL condition: the delivery `j` (an alias of `injections`) holds the
 /// handoff of session `id` (an SQL expression) as its text is now, with

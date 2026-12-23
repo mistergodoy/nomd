@@ -2424,3 +2424,69 @@ fn a_submission_not_approved_is_not_done_before() {
     let after = shown(&s, done);
     assert!(after.contains("Done before: first"), "{after}");
 }
+
+/// A branch discard that keeps the status, changed elsewhere, and puts
+/// back the resolution: the label is that of the write the resolution came
+/// from, not of the last status in the history (#619).
+#[test]
+fn the_label_follows_the_resolution_a_discard_put_back() {
+    const NOT_APPROVED: &str = "Submitted for review, not approved: ";
+    let mut s = store();
+    let main = || (Some("main".to_owned()), Some("/wt/main".to_owned()));
+    let feat = || (Some("feat".to_owned()), Some("/wt/feat".to_owned()));
+    s.set_location(main().0, main().1);
+    let one = s.start_session(Some("one")).unwrap();
+    let holder = session_holder(one);
+    let write = |s: &mut Store, id, text: &str, review: bool| {
+        s.start_item(Some(id), &holder).unwrap();
+        if review {
+            s.submit_review(id, Some(text), Some(&nothing())).unwrap();
+            s.set_status(id, Status::Open, Some("no docs")).unwrap();
+        } else {
+            s.finish_item(id, Some(text), Some(&nothing())).unwrap();
+            s.set_status(id, Status::Open, None).unwrap();
+        }
+    };
+    let shown = |s: &Store, id| nomd_core::render::detail(&s.show(id).unwrap());
+
+    let done = task(&mut s, "Done, then submitted on the branch");
+    write(&mut s, done, "first", false);
+    let proposed = task(&mut s, "Submitted, then done on the branch");
+    write(&mut s, proposed, "first", true);
+    s.set_location(feat().0, feat().1);
+    write(&mut s, done, "second", true);
+    write(&mut s, proposed, "second", false);
+    assert!(shown(&s, done).contains(&format!("{NOT_APPROVED}second")));
+    assert!(shown(&s, proposed).contains("Done before: second"));
+
+    s.set_location(main().0, main().1);
+    for id in [done, proposed] {
+        s.set_status(id, Status::Blocked, Some("the supplier"))
+            .unwrap();
+    }
+    let plan = s.discard_branch("feat").unwrap();
+    for id in [done, proposed] {
+        let kept = format!("#{id} status: changed elsewhere");
+        assert!(
+            plan.conflicts.iter().any(|c| c.starts_with(&kept)),
+            "{:?}",
+            plan.conflicts
+        );
+    }
+    let after = shown(&s, done);
+    assert!(after.contains("Done before: first"), "{after}");
+    let after = shown(&s, proposed);
+    assert!(after.contains(&format!("{NOT_APPROVED}first")), "{after}");
+
+    // The same text again, which records no resolution event: the status
+    // of that write counts.
+    for id in [done, proposed] {
+        s.set_status(id, Status::Open, None).unwrap();
+    }
+    write(&mut s, done, "first", true);
+    write(&mut s, proposed, "first", false);
+    let after = shown(&s, done);
+    assert!(after.contains(&format!("{NOT_APPROVED}first")), "{after}");
+    let after = shown(&s, proposed);
+    assert!(after.contains("Done before: first"), "{after}");
+}

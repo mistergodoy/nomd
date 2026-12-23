@@ -306,10 +306,11 @@ pub struct Item {
     /// (#148).
     pub pending_on: Vec<String>,
     /// The resolution is what was submitted for review and never approved
-    /// (#619): of `done` and `review`, the last status the item had is
-    /// `review`. Tells work returned from review, put to the owner or
+    /// (#619): the last write that left the item with it, of `done` and
+    /// `review`, is a `review`. Tells work returned from review, put to the owner or
     /// discarded there from work done and then reopened, which keep the
-    /// resolution alike. A change a branch discard reverted does not count.
+    /// resolution alike. What a branch discard reverted does not count, also when
+    /// it put back only the resolution and kept the status.
     pub unapproved: bool,
 }
 
