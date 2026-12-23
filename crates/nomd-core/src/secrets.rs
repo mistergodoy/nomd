@@ -2999,10 +2999,57 @@ fn escape(t: &str) -> Option<(usize, u8)> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::*;
 
     fn kind(text: &str) -> Option<&'static str> {
         scan(text).first().map(|s| s.kind)
+    }
+
+    /// What `run` gives, and how long it took.
+    fn timed<T>(run: impl FnOnce() -> T) -> (T, Duration) {
+        let clock = Instant::now();
+        let out = run();
+        (out, clock.elapsed())
+    }
+
+    /// Fails when `long` takes over 1.75 times as long as `times` runs of
+    /// `short`. Timed against each other, not against a clock (#699): the
+    /// two sides do about the same work, so they last about as long and a
+    /// busy machine slows both alike (one short run could fit in a quiet
+    /// moment that a long one never gets). The short runs go half before
+    /// and half after the long one, and a round over the limit is measured
+    /// again, the fastest of each side kept. Measured in a debug build with
+    /// the CPU at 100%: up to 1.26 for what is linear; from 2.2 with the
+    /// search of df63ddd put back in [`scan`] (a square on top of a linear
+    /// part).
+    fn assert_keeps_pace(
+        what: &str,
+        times: u32,
+        short: impl Fn() -> Duration,
+        long: impl Fn() -> Duration,
+    ) {
+        let (mut shorts, mut longest) = (Duration::MAX, Duration::MAX);
+        for _ in 0..6 {
+            let before: Duration = (0..times / 2).map(|_| short()).sum();
+            let took = long();
+            let after: Duration = (times / 2..times).map(|_| short()).sum();
+            shorts = shorts.min(before + after);
+            longest = longest.min(took);
+            if longest.as_secs_f64() < 1.75 * shorts.as_secs_f64() {
+                return;
+            }
+        }
+        panic!("{what}: {longest:?}, against {shorts:?} for {times} short runs");
+    }
+
+    /// Fails when the time `run` gives for a size grows faster than the
+    /// size: `n` at once against eight times an eighth of it, which take as
+    /// long when the time is linear and an eighth as long when it is
+    /// quadratic ([`assert_keeps_pace`]).
+    fn assert_linear(what: &str, n: usize, run: impl Fn(usize) -> Duration) {
+        assert_keeps_pace(what, 8, || run(n / 8), || run(n));
     }
 
     const GH: &str = "ghp_1234567890abcdefghijABCDEFGHIJ123456";
@@ -4253,11 +4300,12 @@ mod tests {
             "x, password=abc ",
             "- - token: \"$X\" ",
         ] {
-            let line = unit.repeat(40_000);
-            let start = std::time::Instant::now();
-            assert!(scan(&line).is_empty(), "{unit}");
-            let took = start.elapsed();
-            assert!(took < std::time::Duration::from_secs(5), "{unit}: {took:?}");
+            assert_linear(unit, 40_000, |times| {
+                let line = unit.repeat(times);
+                let (found, took) = timed(|| scan(&line));
+                assert!(found.is_empty(), "{unit}");
+                took
+            });
         }
     }
 
@@ -4851,13 +4899,12 @@ mod tests {
             ("token=$TOKEN`", 0),
             ("senha:abcdefgh`", 0),
         ] {
-            let times = 20_000;
-            let text = unit.repeat(times);
-            let start = std::time::Instant::now();
-            let found = scan(&text);
-            let took = start.elapsed();
-            assert_eq!(found.len(), times * each, "{unit}");
-            assert!(took < std::time::Duration::from_secs(5), "{unit}: {took:?}");
+            assert_linear(unit, 20_000, |times| {
+                let text = unit.repeat(times);
+                let (found, took) = timed(|| scan(&text));
+                assert_eq!(found.len(), times * each, "{unit}");
+                took
+            });
         }
     }
 
@@ -5030,13 +5077,12 @@ mod tests {
             ("senha:abcdefgh,x?", 1, 0),
             ("password=hunter22,", 1, 1),
         ] {
-            let times = 20_000;
-            let text = format!("~~~\n{}\n~~~", unit.repeat(times));
-            let start = std::time::Instant::now();
-            let found = scan(&text);
-            let took = start.elapsed();
-            assert_eq!(found.len(), (times - 1) * each + last, "{unit}");
-            assert!(took < std::time::Duration::from_secs(5), "{unit}: {took:?}");
+            assert_linear(unit, 20_000, |times| {
+                let text = format!("~~~\n{}\n~~~", unit.repeat(times));
+                let (found, took) = timed(|| scan(&text));
+                assert_eq!(found.len(), (times - 1) * each + last, "{unit}");
+                took
+            });
         }
     }
 
@@ -5116,17 +5162,16 @@ mod tests {
     fn many_values_before_backticks_and_a_word_that_assigns_take_linear_time() {
         // Measured in a debug build: 40 thousand took 214 s before, and take
         // some 2 s now.
-        let times = 20_000;
-        let text = format!(
-            "{}{}token=riverstone",
-            "password = hunter22 ".repeat(times),
-            "`".repeat(times)
-        );
-        let start = std::time::Instant::now();
-        let found = scan(&text);
-        let took = start.elapsed();
-        assert_eq!(found.len(), times + 1);
-        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+        assert_linear("values, then backticks", 20_000, |times| {
+            let text = format!(
+                "{}{}token=riverstone",
+                "password = hunter22 ".repeat(times),
+                "`".repeat(times)
+            );
+            let (found, took) = timed(|| scan(&text));
+            assert_eq!(found.len(), times + 1);
+            took
+        });
     }
 
     /// #691, the review of 27c7322: each container of a line looked for the
@@ -5136,23 +5181,27 @@ mod tests {
     /// bullets (`- - … x`), each looking for a thematic break to its end.
     #[test]
     fn many_containers_on_a_line_take_linear_time() {
-        let times = 20_000;
-        for text in [
-            format!("{}a\n{}b `c` d", "1. ".repeat(times), " ".repeat(3 * times)),
-            format!(
-                "{}a\n{}\n{}b",
-                "1. ".repeat(times),
-                " ".repeat(3 * times),
-                " ".repeat(3 * times)
-            ),
-            format!("{}a `b` c", "- ".repeat(times)),
-            format!("{}a `b` c", "* ".repeat(times)),
-        ] {
-            let start = std::time::Instant::now();
-            let runs = closed_runs(&text);
-            let took = start.elapsed();
-            assert!(!runs.is_empty() || !text.contains('`'), "{runs:?}");
-            assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+        type Make = fn(usize) -> String;
+        let texts: [Make; 4] = [
+            |times| format!("{}a\n{}b `c` d", "1. ".repeat(times), " ".repeat(3 * times)),
+            |times| {
+                format!(
+                    "{}a\n{}\n{}b",
+                    "1. ".repeat(times),
+                    " ".repeat(3 * times),
+                    " ".repeat(3 * times)
+                )
+            },
+            |times| format!("{}a `b` c", "- ".repeat(times)),
+            |times| format!("{}a `b` c", "* ".repeat(times)),
+        ];
+        for (i, make) in texts.into_iter().enumerate() {
+            assert_linear(&format!("text {i}"), 20_000, |times| {
+                let text = make(times);
+                let (runs, took) = timed(|| closed_runs(&text));
+                assert!(!runs.is_empty() || !text.contains('`'), "{runs:?}");
+                took
+            });
         }
         // Read as before: the line of spaces goes on in all the items, with
         // the span in its paragraph; bullets one in the other, and a
@@ -5170,22 +5219,26 @@ mod tests {
     /// that hold something go on with it at once ([`Blocks`]).
     #[test]
     fn many_blank_lines_after_many_containers_take_linear_time() {
-        let times = 20_000;
-        for text in [
-            format!("{}a `b`\n{}c `d`", "1. ".repeat(times), "\n".repeat(times)),
-            format!(
-                "> {}a `b`\n{}> c `d`",
-                "- ".repeat(times),
-                ">\n".repeat(times)
-            ),
-            format!("{}\n{}a `b`", "1. ".repeat(times), " \n".repeat(times)),
-            format!("{}~~~\n{}a `b`", "- ".repeat(times), "\n".repeat(times)),
-        ] {
-            let start = std::time::Instant::now();
-            let runs = closed_runs(&text);
-            let took = start.elapsed();
-            assert!(!runs.is_empty(), "{runs:?}");
-            assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+        type Make = fn(usize) -> String;
+        let texts: [Make; 4] = [
+            |times| format!("{}a `b`\n{}c `d`", "1. ".repeat(times), "\n".repeat(times)),
+            |times| {
+                format!(
+                    "> {}a `b`\n{}> c `d`",
+                    "- ".repeat(times),
+                    ">\n".repeat(times)
+                )
+            },
+            |times| format!("{}\n{}a `b`", "1. ".repeat(times), " \n".repeat(times)),
+            |times| format!("{}~~~\n{}a `b`", "- ".repeat(times), "\n".repeat(times)),
+        ];
+        for (i, make) in texts.into_iter().enumerate() {
+            assert_linear(&format!("text {i}"), 20_000, |times| {
+                let text = make(times);
+                let (runs, took) = timed(|| closed_runs(&text));
+                assert!(!runs.is_empty(), "{runs:?}");
+                took
+            });
         }
         // Read as before: the blank lines go on in the items that hold
         // something, and close one that holds nothing, and those after it.
@@ -5493,17 +5546,10 @@ mod tests {
     #[test]
     fn many_strings_in_a_quote_of_prose_take_linear_time() {
         for unit in ["'}' ", "{a ", "{a, 'b' ", "{ a b, ", "a: /b "] {
-            let text = format!(
-                "say \"{{x: {}\" password: \"Required\"",
-                unit.repeat(100_000)
-            );
-            let start = std::time::Instant::now();
-            depths(&text);
-            let took = start.elapsed();
-            assert!(
-                took < std::time::Duration::from_secs(5),
-                "{unit:?}: {took:?}"
-            );
+            assert_linear(unit, 100_000, |times| {
+                let text = format!("say \"{{x: {}\" password: \"Required\"", unit.repeat(times));
+                timed(|| depths(&text)).1
+            });
         }
     }
 
@@ -5526,44 +5572,41 @@ mod tests {
             (
                 "  user: bob, password: \"riverstone\",\n".to_owned(),
                 1,
-                80_000,
+                40_000,
             ),
             (
                 "  password: \"riverstone\", port: 5432\n".to_owned(),
                 1,
-                80_000,
+                40_000,
             ),
-            ("password=hunter22 ".to_owned(), 1, 80_000),
-            ("\"token\": \"riverstone\", ".to_owned(), 1, 80_000),
+            ("password=hunter22 ".to_owned(), 1, 40_000),
+            ("\"token\": \"riverstone\", ".to_owned(), 1, 40_000),
             (
                 format!("  \"private_key\": \"{pem}\", password=hunter22,\n"),
                 2,
-                40_000,
+                20_000,
             ),
             (
                 format!("{}token=hunter22\n", pem.replace("\\n", "\n")),
                 2,
-                40_000,
+                20_000,
             ),
             (
                 "  ``{x,\n  password: \"riverstone\", port: 5432}``\n".to_owned(),
                 1,
-                80_000,
+                40_000,
             ),
         ] {
-            let text = format!("{{\n{}}}", unit.repeat(times));
-            let start = std::time::Instant::now();
-            let found = scan(&text);
-            assert_eq!(found.len(), times * each, "{unit:?}");
-            if unit.contains("-----BEGIN") {
-                let keys = found.iter().filter(|s| s.kind == PRIVATE_KEY).count();
-                assert_eq!(keys, times, "{unit:?}");
-            }
-            let took = start.elapsed();
-            assert!(
-                took < std::time::Duration::from_secs(10),
-                "{unit:?}: {took:?}"
-            );
+            assert_linear(&unit, times, |times| {
+                let text = format!("{{\n{}}}", unit.repeat(times));
+                let (found, took) = timed(|| scan(&text));
+                assert_eq!(found.len(), times * each, "{unit:?}");
+                if unit.contains("-----BEGIN") {
+                    let keys = found.iter().filter(|s| s.kind == PRIVATE_KEY).count();
+                    assert_eq!(keys, times, "{unit:?}");
+                }
+                took
+            });
         }
     }
 
@@ -5600,15 +5643,14 @@ mod tests {
             (format!("{} ", "y".repeat(CUT_MARGIN + 190)).as_str(), true)
         );
         // A page of a million assignments: only the start is read, so it
-        // takes no longer than a short one (masking it all took minutes).
+        // takes no longer than one of ten thousand, past what is read too
+        // (masking it all took minutes).
         let page = "password=hunter22 ".repeat(1_000_000);
-        let start = std::time::Instant::now();
+        let short = &page[..page.len() / 100];
+        assert!(short.len() > 2 * (CUT_MARGIN + 200));
+        let time = |page: &str| timed(|| mask_cut(page, 200)).1;
+        assert_keeps_pace("a long page", 2, || time(short), || time(&page));
         let cut = mask_cut(&page, 200);
-        assert!(
-            start.elapsed() < std::time::Duration::from_secs(2),
-            "{:?}",
-            start.elapsed()
-        );
         assert!(!cut.contains("hunter22"), "{cut}");
         assert!(
             cut.starts_with("password=[secret: a password or token assigned to a name] ")
@@ -5859,25 +5901,27 @@ mod tests {
     #[test]
     fn a_long_repeated_value_is_looked_for_in_linear_time() {
         const KIND: &str = "the key";
-        for (value, text) in [
-            ("a".repeat(100_000), "a".repeat(200_000)),
-            ("ab".repeat(50_000), "ab".repeat(100_000)),
-            (format!("{}b", "a".repeat(99_999)), "a".repeat(200_000)),
-        ] {
-            let start = std::time::Instant::now();
-            let out = mask_cut_with(&text, 400_000, &value, KIND);
-            let took = start.elapsed();
-            let want = if text.contains(&value) {
-                "[secret: the key]".to_owned()
-            } else {
-                text.clone()
-            };
-            assert_eq!(out, want, "{}", value.len());
-            assert!(
-                took < std::time::Duration::from_secs(5),
-                "{}: {took:?}",
-                value.len()
-            );
+        // The value and the text, for a value of `n` letters.
+        type Make = fn(usize) -> (String, String);
+        let cases: [(&str, Make); 3] = [
+            ("a", |n| ("a".repeat(n), "a".repeat(2 * n))),
+            ("ab", |n| ("ab".repeat(n / 2), "ab".repeat(n))),
+            ("a, then b", |n| {
+                (format!("{}b", "a".repeat(n - 1)), "a".repeat(2 * n))
+            }),
+        ];
+        for (name, make) in cases {
+            assert_linear(name, 100_000, |n| {
+                let (value, text) = make(n);
+                let (out, took) = timed(|| mask_cut_with(&text, 400_000, &value, KIND));
+                let want = if text.contains(&value) {
+                    "[secret: the key]".to_owned()
+                } else {
+                    text.clone()
+                };
+                assert_eq!(out, want, "{name}: {n}");
+                took
+            });
         }
     }
 
@@ -6180,11 +6224,12 @@ mod tests {
     /// of many, none a secret, is not read to its end at each.
     #[test]
     fn many_pairs_after_a_colon_take_linear_time() {
-        let text = "a:password=$x".repeat(40_000);
-        let start = std::time::Instant::now();
-        assert!(scan(&text).is_empty());
-        let took = start.elapsed();
-        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+        assert_linear("pairs after a colon", 40_000, |times| {
+            let text = "a:password=$x".repeat(times);
+            let (found, took) = timed(|| scan(&text));
+            assert!(found.is_empty());
+            took
+        });
     }
 
     #[test]
