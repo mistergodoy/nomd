@@ -3,7 +3,10 @@
 //! Every tool goes through the same `Store` operations as the CLI. Refusals
 //! (validation, constraints, triggers) come back as tool errors the agent
 //! can read and act on. Ids are lenient (`12`, `"12"`, `"#12"`, and `item` /
-//! `item_id` for `id`) because models get them wrong in those ways.
+//! `item_id` for `id`) because models get them wrong in those ways. Any
+//! other parameter a tool does not have is refused by name, and nothing is
+//! written (#318): dropped, what only it said would be lost behind an
+//! answer of success.
 //!
 //! Each tool call works in the conversation that makes it. Claude Code
 //! sends the call's `tool_use_id` in `_meta` (`claudecode/toolUseId`;
@@ -773,23 +776,24 @@ mod flex {
         })
     }
 
+    /// An alternative given as an object. A key it does not have is refused
+    /// by name (#318).
     #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum RawChoice {
-        Full {
-            label: String,
-            #[serde(default, alias = "description", alias = "means")]
-            text: Option<String>,
-            #[serde(default, alias = "defer", alias = "defers", alias = "waits")]
-            wait: Option<Flag>,
-        },
-        Line(String),
+    #[serde(deny_unknown_fields)]
+    struct RawChoice {
+        label: String,
+        #[serde(default, alias = "description", alias = "means")]
+        text: Option<String>,
+        #[serde(default, alias = "defer", alias = "defers", alias = "waits")]
+        wait: Option<Flag>,
     }
 
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum RawChoices {
-        Many(Vec<RawChoice>),
+        /// Read one by one ([`choice`]): an untagged enum would not say
+        /// what is wrong in one.
+        Many(Vec<serde_json::Value>),
         /// The list sent as JSON text, as models sometimes send arrays.
         Text(String),
     }
@@ -802,39 +806,40 @@ mod flex {
         Text(String),
     }
 
-    fn choice(raw: RawChoice) -> nomd_core::Choice {
-        match raw {
-            RawChoice::Full { label, text, wait } => {
-                let c = nomd_core::Choice::new(
-                    label.trim(),
-                    text.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()),
-                );
-                match wait {
-                    Some(Flag::Bool(true)) => c.waiting(),
-                    Some(Flag::Text(t)) if t.trim().eq_ignore_ascii_case("true") => c.waiting(),
-                    _ => c,
-                }
-            }
-            RawChoice::Line(line) => crate::choice_from_line(&line),
+    fn choice<E: Error>(raw: serde_json::Value) -> Result<nomd_core::Choice, E> {
+        if let serde_json::Value::String(line) = &raw {
+            return Ok(crate::choice_from_line(line));
         }
+        let RawChoice { label, text, wait } =
+            serde_json::from_value(raw).map_err(|e| E::custom(format!("in choices: {e}")))?;
+        let c = nomd_core::Choice::new(
+            label.trim(),
+            text.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()),
+        );
+        Ok(match wait {
+            Some(Flag::Bool(true)) => c.waiting(),
+            Some(Flag::Text(t)) if t.trim().eq_ignore_ascii_case("true") => c.waiting(),
+            _ => c,
+        })
     }
 
     /// The alternatives for the owner (#554): objects with a label and a
     /// text, or lines `label: text`; also the list as JSON text, or null.
     pub fn choices<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<nomd_core::Choice>, D::Error> {
-        Ok(match Option::<RawChoices>::deserialize(d)? {
-            None => Vec::new(),
+        match Option::<RawChoices>::deserialize(d)? {
+            None => Ok(Vec::new()),
             Some(RawChoices::Many(v)) => v.into_iter().map(choice).collect(),
-            Some(RawChoices::Text(t)) => match serde_json::from_str::<Vec<RawChoice>>(&t) {
+            Some(RawChoices::Text(t)) => match serde_json::from_str::<Vec<serde_json::Value>>(&t) {
                 Ok(v) => v.into_iter().map(choice).collect(),
-                Err(_) => vec![crate::choice_from_line(&t)],
+                Err(_) => Ok(vec![crate::choice_from_line(&t)]),
             },
-        })
+        }
     }
 }
 
 /// One alternative for the owner (#554), as the schema shows it.
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 #[allow(dead_code)]
 pub struct ChoiceParam {
     /// A short name, one line: what the owner picks.
@@ -930,6 +935,32 @@ fn agent_reading(
 const NOTHING_TO_CHANGE: &str = "nothing to change: give title, body, kind, priority, \
     parent_id or clear_parent, permanent, add_tags, remove_tags, add_files, remove_files, \
     due, every or reviewed (the status changes by set_status)";
+
+/// The parameters update_item does not have that agents send it, each with
+/// where what it asks goes (#318). `tags` and `files` are not taken as
+/// `add_tags` and `add_files`: they may mean the whole new list.
+const NOT_IN_UPDATE: [(&str, &str); 5] = [
+    ("status", "the status changes by set_status"),
+    ("tags", TAGS_IN_UPDATE),
+    ("tag", TAGS_IN_UPDATE),
+    ("files", FILES_IN_UPDATE),
+    ("file", FILES_IN_UPDATE),
+];
+const TAGS_IN_UPDATE: &str = "add_tags adds topics, remove_tags takes them off";
+const FILES_IN_UPDATE: &str = "add_files adds references, remove_files takes them off";
+
+/// Why a call to `tool` with `args` is refused before its parameters are
+/// read: one of [`NOT_IN_UPDATE`]. Any other unknown parameter is refused
+/// as they are read, with the names the tool takes.
+fn misplaced(tool: &str, args: Option<&rmcp::model::JsonObject>) -> Option<String> {
+    let args = args.filter(|_| tool == "update_item")?;
+    let why: Vec<String> = NOT_IN_UPDATE
+        .iter()
+        .filter(|(name, _)| args.contains_key(*name))
+        .map(|(name, instead)| format!("update_item has no `{name}`: {instead}"))
+        .collect();
+    (!why.is_empty()).then(|| format!("{}. Nothing was changed", why.join("; ")))
+}
 
 /// How many items a search brings unless asked, here and in `nomd search`.
 pub const SEARCH_LIMIT: usize = 20;
@@ -1215,6 +1246,7 @@ pub fn kept(notes: Vec<i64>, no_notes: Option<String>) -> nomd_core::Result<Opti
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CreateItem {
     /// One of: task, debt, decision, note, bug. Default: task.
     #[serde(default)]
@@ -1222,7 +1254,7 @@ pub struct CreateItem {
     /// One line: the details go in the body.
     title: String,
     /// Details: context, acceptance criteria, what was tried, why.
-    #[serde(default)]
+    #[serde(default, alias = "description")]
     body: Option<String>,
     /// 0 (most urgent) to 4. Default: 2.
     #[serde(default)]
@@ -1231,10 +1263,10 @@ pub struct CreateItem {
     #[serde(default, deserialize_with = "flex::opt_id")]
     parent_id: Option<i64>,
     /// Repository-relative paths this item is about.
-    #[serde(default)]
+    #[serde(default, alias = "file", deserialize_with = "flex::strings")]
     files: Vec<String>,
     /// Topics of the project (list_topics), one to three.
-    #[serde(default)]
+    #[serde(default, alias = "tag", deserialize_with = "flex::strings")]
     tags: Vec<String>,
     /// Keep the item even if the current branch is discarded (lessons learned).
     #[serde(default)]
@@ -1265,6 +1297,7 @@ pub struct CreateItem {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateItem {
     #[serde(alias = "item", alias = "item_id", deserialize_with = "flex::id")]
     id: i64,
@@ -1272,7 +1305,7 @@ pub struct UpdateItem {
     #[serde(default)]
     title: Option<String>,
     /// New body; an empty string clears it.
-    #[serde(default)]
+    #[serde(default, alias = "description")]
     body: Option<String>,
     /// One of: task, debt, decision, note, bug.
     #[serde(default)]
@@ -1333,6 +1366,7 @@ pub struct UpdateItem {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SetStatus {
     #[serde(alias = "item", alias = "item_id", deserialize_with = "flex::id")]
     id: i64,
@@ -1401,9 +1435,15 @@ pub struct SetStatus {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Start {
     /// The item to start; default: the first of the to-do list.
-    #[serde(default, deserialize_with = "flex::opt_id")]
+    #[serde(
+        default,
+        alias = "item",
+        alias = "item_id",
+        deserialize_with = "flex::opt_id"
+    )]
     id: Option<i64>,
     /// Take work in review to review it instead (the item given, or the first
     /// in review that this conversation did not submit): approve it with
@@ -1428,6 +1468,7 @@ pub struct Start {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Link {
     /// Source item: `src <kind> dst`.
     #[serde(deserialize_with = "flex::id")]
@@ -1442,6 +1483,7 @@ pub struct Link {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Claim {
     #[serde(alias = "item", alias = "item_id", deserialize_with = "flex::id")]
     id: i64,
@@ -1451,6 +1493,7 @@ pub struct Claim {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Todo {
     /// Only the next N to-do items, most urgent first; a line says how
     /// many more there are. Default: all. The brief, the handoffs and the
@@ -1472,6 +1515,7 @@ pub struct Todo {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ListItems {
     /// Filter by status (open, in_progress, review, awaiting_owner, blocked, done,
     /// discarded). Default: not closed.
@@ -1489,6 +1533,7 @@ pub struct ListItems {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CreateTopic {
     /// Short name; written as a slug (lowercase, no accents, words joined by '-').
     name: String,
@@ -1507,6 +1552,7 @@ pub struct CreateTopic {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateTopic {
     name: String,
     /// New description (needs seen_version, and distinct_from if it becomes
@@ -1524,6 +1570,7 @@ pub struct UpdateTopic {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct MergeTopic {
     /// Topic that goes away (it becomes an alias of `into`).
     from: String,
@@ -1532,6 +1579,7 @@ pub struct MergeTopic {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Search {
     /// Free text (accents and plurals don't matter). `word*` = prefix,
     /// "quoted phrase" = required, in order.
@@ -1548,6 +1596,7 @@ pub struct Search {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct MdRead {
     /// The archived file (md #N). Without it: the list of archived files
     /// and how to convert them.
@@ -1563,6 +1612,7 @@ pub struct MdRead {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct MdClassify {
     #[serde(deserialize_with = "flex::id")]
     id: i64,
@@ -1575,6 +1625,7 @@ pub struct MdClassify {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct MdDone {
     #[serde(deserialize_with = "flex::id")]
     id: i64,
@@ -1592,6 +1643,7 @@ pub struct MdDone {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Show {
     #[serde(alias = "item", alias = "item_id", deserialize_with = "flex::id")]
     id: i64,
@@ -1612,6 +1664,7 @@ pub struct Show {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RecordSession {
     /// What this session did, decided and left unfinished.
     summary: String,
@@ -1620,6 +1673,7 @@ pub struct RecordSession {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CloseHandoff {
     /// The session whose handoff is done with (the number after "session").
     #[serde(alias = "session", alias = "session_id", deserialize_with = "flex::id")]
@@ -1627,6 +1681,7 @@ pub struct CloseHandoff {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SetBrief {
     /// The whole brief (replaces the current one; empty clears it): what the
     /// project is, its stack and where things are. At most 2000 characters.
@@ -1634,6 +1689,7 @@ pub struct SetBrief {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SetObjective {
     /// The whole objective (replaces the current one; empty clears it):
     /// where the project wants to go, its mission. At most 1000 characters.
@@ -1641,12 +1697,14 @@ pub struct SetObjective {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ListRules {
     #[serde(default)]
     include_inactive: bool,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CreateRule {
     /// The instruction, as it should be read by an agent.
     text: String,
@@ -1669,6 +1727,7 @@ pub struct CreateRule {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateRule {
     #[serde(alias = "item", alias = "item_id", deserialize_with = "flex::id")]
     id: i64,
@@ -1684,6 +1743,7 @@ pub struct UpdateRule {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SetRuleTriggers {
     #[serde(alias = "item", alias = "item_id", deserialize_with = "flex::id")]
     id: i64,
@@ -1710,6 +1770,7 @@ fn rule_triggers(when: &[String], when_command: &[String]) -> Vec<nomd_core::Rul
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SetRuleActive {
     #[serde(alias = "item", alias = "item_id", deserialize_with = "flex::id")]
     id: i64,
@@ -1913,9 +1974,8 @@ impl Nomd {
             remove_tags: p.remove_tags,
             add_tags: p.add_tags,
         };
-        // A call with nothing to change is a field forgotten or misnamed
-        // (`status`, `tags`), and `nothing changed` would read as the item
-        // already being so (#379).
+        // A call with nothing to change is a field forgotten, and `nothing
+        // changed` would read as the item already being so (#379).
         if patch.is_empty() {
             return Err(NOTHING_TO_CHANGE.into());
         }
@@ -2771,6 +2831,7 @@ impl Nomd {
         request: rmcp::model::CallToolRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+        use rmcp::handler::server::tool::IntoCallToolResult;
         // Where the server's harness puts them (Codex's `callId` and
         // `sessionId`, #649).
         let call = self.harness.call_from_meta(&context.meta);
@@ -2778,6 +2839,7 @@ impl Nomd {
         let session = crate::harness::session_from_meta(&context.meta, self.harness);
         let tool = request.name.clone();
         let args = request.arguments.as_ref().map(call_args);
+        let misplaced = misplaced(&tool, request.arguments.as_ref());
         let started = Arc::new(Mutex::new(None));
         // rmcp cancels it when the client cancels the call, or when the
         // server stops with the call under way.
@@ -2792,10 +2854,13 @@ impl Nomd {
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         // The tools are blocking functions: their futures end at the first
         // poll, which happens here, on this thread.
-        let answer = runtime.block_on(unpanicked(
-            &tool,
-            CALL.scope(scope, Self::tool_router().call(tcc)),
-        ));
+        let answer = match misplaced {
+            Some(why) => Err::<String, String>(why).into_call_tool_result(),
+            None => runtime.block_on(unpanicked(
+                &tool,
+                CALL.scope(scope, Self::tool_router().call(tcc)),
+            )),
+        };
         let started = started
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

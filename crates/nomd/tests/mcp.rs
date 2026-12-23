@@ -814,8 +814,7 @@ fn update_item_reviewed_writes_the_other_fields_with_it() {
 
 /// #379: an update_item with no field to change is refused, naming the
 /// fields, instead of answering `nothing changed` as if the item were
-/// already so: the call that sends the status here, or only a field
-/// misnamed. An item that does not exist is still not found.
+/// already so. An item that does not exist is still not found.
 #[test]
 fn update_item_with_nothing_to_change_is_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -827,8 +826,7 @@ fn update_item_with_nothing_to_change_is_refused() {
 
     for args in [
         json!({"id": 1}),
-        json!({"id": 1, "status": "done"}),
-        json!({"id": 1, "tags": ["net"], "add_tags": []}),
+        json!({"id": 1, "add_tags": []}),
         json!({"id": 999}),
     ] {
         let err = c.refused("update_item", args.clone());
@@ -844,6 +842,87 @@ fn update_item_with_nothing_to_change_is_refused() {
         c.ok("update_item", json!({"id": 1, "priority": 2})),
         "#1: nothing changed"
     );
+    c.close();
+}
+
+/// #318: a parameter the tool does not have is refused by name and nothing
+/// is written, instead of what it said being dropped behind a success; the
+/// misnamed ones with a single reading are taken.
+#[test]
+fn an_unknown_parameter_is_refused_not_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    drop(Store::open(&db, Actor::default()).unwrap());
+    let mut c = Client::spawn(&db);
+    c.initialize();
+
+    // Every tool with parameters says so in its schema.
+    let tools = c.request("tools/list", json!({}));
+    for t in tools["result"]["tools"].as_array().unwrap() {
+        let schema = &t["inputSchema"];
+        if schema["properties"]
+            .as_object()
+            .is_some_and(|p| !p.is_empty())
+        {
+            assert_eq!(schema["additionalProperties"], json!(false), "{t}");
+        }
+    }
+
+    c.ok(
+        "create_item",
+        json!({"title": "Upload fails on 503", "description": "The retry gives up", "file": "src/up.rs"}),
+    );
+    let show = c.ok("show", json!({"id": 1, "full": true}));
+    assert!(
+        show.contains("The retry gives up") && show.contains("file: src/up.rs"),
+        "{show}"
+    );
+    let err = c.refused("create_item", json!({"title": "Other", "steps": "1, 2"}));
+    assert!(
+        err.contains("unknown field `steps`") && err.contains("`body`"),
+        "{err}"
+    );
+    let err = c.refused("show", json!({"id": 2}));
+    assert!(err.contains("item 2 not found"), "{err}");
+
+    // In update_item, with where it goes; the fields beside it are not
+    // written either.
+    for (field, value, instead) in [
+        ("status", json!("done"), "set_status"),
+        ("tags", json!(["net"]), "add_tags"),
+        ("files", json!(["src/a.rs"]), "add_files"),
+        ("steps", json!("1, 2"), "`body`"),
+    ] {
+        let err = c.refused("update_item", json!({"id": 1, "priority": 0, field: value}));
+        assert!(
+            err.contains(&format!("`{field}`")) && err.contains(instead),
+            "{field}: {err}"
+        );
+    }
+    let show = c.ok("show", json!({"id": 1, "full": true}));
+    assert!(show.contains("priority: P2"), "{show}");
+    c.ok("update_item", json!({"id": 1, "description": "The cause"}));
+    let show = c.ok("show", json!({"id": 1, "full": true}));
+    assert!(show.contains("The cause"), "{show}");
+
+    // An alternative for the owner too, in a list or as JSON text.
+    let choices = json!([{"label": "Yes", "detail": "costs more"}, {"label": "No"}]);
+    for choices in [choices.clone(), json!(choices.to_string())] {
+        let err = c.refused(
+            "set_status",
+            json!({"id": 1, "status": "awaiting_owner", "reason": "Retry?", "choices": choices}),
+        );
+        assert!(
+            err.contains("in choices: unknown field `detail`") && err.contains("`text`"),
+            "{err}"
+        );
+    }
+
+    // start takes the item named as the other tools do, not the first of
+    // the list.
+    c.ok("create_item", json!({"title": "Later", "priority": 4}));
+    let out = c.ok("start", json!({"item": 2}));
+    assert!(out.starts_with("#2 -> in_progress"), "{out}");
     c.close();
 }
 
