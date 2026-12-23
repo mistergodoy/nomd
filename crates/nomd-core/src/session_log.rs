@@ -41,6 +41,8 @@
 //! `main.rs` (the command line) and `hook.rs`. Telemetry, not audited
 //! data: no events; nothing for a call outside a session.
 
+use std::borrow::Cow;
+
 use rusqlite::params;
 
 use crate::context::{DEFAULT_COUNTER, TokenCounter};
@@ -213,10 +215,14 @@ impl Store {
         let Some(session) = self.actor().session_id else {
             return Ok(());
         };
-        let kept = |s: Option<&str>, max: usize| {
-            s.map(|s| cut(&secrets::mask(s), max))
-                .filter(|s| !s.is_empty())
-        };
+        let kept =
+            |s: Option<Cow<'_, str>>, max: usize| s.map(|s| cut(&s, max)).filter(|s| !s.is_empty());
+        // A tool's arguments are JSON: masked as running text, a value in
+        // quotes in one of their texts took the JSON's own with it (#677).
+        let args = call.args.map(|a| match call.via {
+            CallVia::Mcp => secrets::mask_json(a),
+            CallVia::Cli | CallVia::Hook => secrets::mask(a),
+        });
         let commits = call
             .commits
             .map(|c| secrets::mask(c.trim()).into_owned())
@@ -231,8 +237,8 @@ impl Store {
                 self.actor().agent,
                 call.via.as_str(),
                 call.name,
-                kept(call.args, ARGS_CHARS),
-                kept(call.error, ERROR_CHARS),
+                kept(args, ARGS_CHARS),
+                kept(secrets::mask_opt(call.error), ERROR_CHARS),
                 call.answer.map(|a| DEFAULT_COUNTER.tokens(a) as i64),
                 commits,
                 mark.seen_event,

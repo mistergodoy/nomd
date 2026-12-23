@@ -1364,7 +1364,9 @@ impl Store {
 
     /// Captured messages, injected texts and values of the log of calls
     /// (#677: masked when recorded, but by the detector of that version)
-    /// with a secret; masked with `fix`. Returns how many.
+    /// with a secret; masked with `fix`. Returns how many. The arguments of
+    /// an MCP call are JSON, masked string by string
+    /// ([`crate::secrets::mask_json`]).
     fn secrets_captured(&self, fix: bool) -> Result<usize> {
         let conn = self.connection();
         let mut n = 0;
@@ -1376,14 +1378,20 @@ impl Store {
             ("calls", "error"),
             ("calls", "commits"),
         ] {
-            let rows: Vec<(i64, String)> = conn
+            let json = if column == "args" { "via = 'mcp'" } else { "0" };
+            let rows: Vec<(i64, String, bool)> = conn
                 .prepare(&format!(
-                    "SELECT rowid, {column} FROM {table} WHERE {column} IS NOT NULL"
+                    "SELECT rowid, {column}, {json} FROM {table} WHERE {column} IS NOT NULL"
                 ))?
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                 .collect::<rusqlite::Result<_>>()?;
-            for (rowid, text) in rows {
-                if let std::borrow::Cow::Owned(masked) = crate::secrets::mask(&text) {
+            for (rowid, text, json) in rows {
+                let masked = if json {
+                    crate::secrets::mask_json(&text)
+                } else {
+                    crate::secrets::mask(&text)
+                };
+                if let std::borrow::Cow::Owned(masked) = masked {
                     n += 1;
                     if fix {
                         conn.execute(

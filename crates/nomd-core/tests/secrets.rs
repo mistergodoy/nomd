@@ -479,6 +479,101 @@ fn verify_masks_the_log_of_calls() {
     );
 }
 
+/// #677 (the review of 8378a24): the arguments of an MCP call are JSON, and
+/// each string is masked as what it says. A secret glued to an escape is
+/// found, one in escaped quotes is masked whole and nothing more, and what
+/// was JSON still is; also when recorded, and when the log cut the JSON.
+#[test]
+fn the_arguments_of_a_logged_call_are_masked_string_by_string() {
+    use nomd_core::session_log::{CallVia, NewCall};
+
+    let gh = "[secret: a GitHub token]";
+    let named = "[secret: a password or token assigned to a name]";
+    let cases = [
+        // Glued to an escape.
+        (
+            format!(r#"{{"body":"keys:\n{GH}\tend","limit":2}}"#),
+            format!(r#"{{"body":"keys:\n{gh}\tend","limit":2}}"#),
+        ),
+        (
+            format!(r#"{{"body":"\u00e7\ud83d\ude00 \"{GH}\" \\ end"}}"#),
+            format!(r#"{{"body":"ç😀 \"{gh}\" \\ end"}}"#),
+        ),
+        // In escaped quotes, with a space, with text and strings after it.
+        (
+            r#"{"body":"password=\"ab 12\" stays","tags":["one","two"]}"#.to_owned(),
+            format!(r#"{{"body":"password=\"{named}\" stays","tags":["one","two"]}}"#),
+        ),
+        // At the end of the string: its closing quote stays.
+        (
+            r#"{"body":"password=hunter22","ok":true,"n":null}"#.to_owned(),
+            format!(r#"{{"body":"password={named}","ok":true,"n":null}}"#),
+        ),
+        // By the name of the string.
+        (
+            r#"{"password":"hunter \"22\"","id":-1.5e3}"#.to_owned(),
+            format!(r#"{{"password":"{named}","id":-1.5e3}}"#),
+        ),
+        // Cut by the log, in a string and out of one.
+        (
+            format!(r#"{{"id":1,"body":"a\n{GH} b…"#),
+            format!(r#"{{"id":1,"body":"a\n{gh} b…"#),
+        ),
+        (
+            format!(r#"{{"body":"a\n{GH}","ok":tr…"#),
+            format!(r#"{{"body":"a\n{gh}","ok":tr…"#),
+        ),
+        // Not JSON: as running text.
+        (
+            format!(r#"{{"a":"b" use {GH}"#),
+            format!(r#"{{"a":"b" use {gh}"#),
+        ),
+        // Nothing to mask: as it was, escapes included.
+        (
+            r#"{"body":"caf\u00e9 \/ \"x\"","id":1}"#.to_owned(),
+            r#"{"body":"caf\u00e9 \/ \"x\"","id":1}"#.to_owned(),
+        ),
+    ];
+
+    // Stored by an older nomd: found and masked by the full run.
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let id = s.start_session(Some("cc-1")).unwrap();
+    for (args, _) in &cases {
+        s.connection()
+            .execute(
+                "INSERT INTO calls(session_id, via, name, args, seen_event, seen_injection, at)
+                 SELECT id, 'mcp', 'create_item', ?1, 0, 0, started_at FROM sessions",
+                [args],
+            )
+            .unwrap();
+    }
+    let mut captured = |fix| {
+        s.verify(None, VerifyOptions { full: true, fix })
+            .unwrap()
+            .into_iter()
+            .find(|f| f.check == "secrets")
+    };
+    let found = captured(true).expect("reported");
+    assert!(found.message.starts_with("8 captured"), "{found:?}");
+    assert_eq!(captured(false), None);
+    let calls = s.session_calls(id).unwrap();
+    for (call, (_, want)) in calls.iter().zip(&cases) {
+        assert_eq!(call.args.as_ref().unwrap(), want);
+    }
+
+    // Recorded now: the same.
+    let mark = s.call_mark().unwrap();
+    for (args, _) in &cases {
+        let mut call = NewCall::new(CallVia::Mcp, "create_item");
+        call.args = Some(args);
+        s.log_call(&mark, &call).unwrap();
+    }
+    let calls = s.session_calls(id).unwrap();
+    for (call, (_, want)) in calls[cases.len()..].iter().zip(&cases) {
+        assert_eq!(call.args.as_ref().unwrap(), want);
+    }
+}
+
 /// An Anthropic key in its documented shape (`sk-ant-api03-`, 93 characters
 /// of base64url and `AA`) whose hyphens leave only runs shorter than 16,
 /// built at run time so that the source holds nothing shaped like one.
