@@ -47,11 +47,21 @@
 //! that minute without a hook or a call, it is ended too, and its next
 //! prompt reopens it.
 //!
-//! With `fix`, only safe repairs are made: rebuilding the search index,
-//! ending those sessions (and releasing their claims), releasing claims of
-//! ended sessions and those on what holds none, taking the base out of the branches, making the branch
-//! the base was renamed to the base, and marking branches the repository
-//! shows as merged. The rest is reported. Each finding says whether `fix`
+//! With `fix`, only safe repairs are made:
+//!
+//! - in any run: rebuilding the search index, ending those sessions (and
+//!   releasing their claims), releasing claims of ended sessions and those
+//!   on what holds none, and taking the base out of the branches;
+//! - with a repository to read: making the branch the base was renamed to
+//!   the base, marking branches the repository shows as merged, moving or
+//!   dropping the focus of a worktree that is gone, and ending the sessions
+//!   left open in one;
+//! - in the full run (not with `--quick`): masking secrets in the captured
+//!   text and the review rounds (`CAPTURED`) and in the history
+//!   (`HISTORY`), which rewrites those values, and, with a repository,
+//!   moving file references to a renamed file.
+//!
+//! The rest is reported. Each finding says whether `fix`
 //! has a repair for it ([`Finding::fixable`], #383), so `nomd verify`
 //! points to `--fix` only when it would change something, and a repair
 //! that failed is told apart from a finding with none.
@@ -115,7 +125,9 @@ pub struct Finding {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct VerifyOptions {
-    /// `integrity_check` instead of the faster `quick_check`.
+    /// `integrity_check` instead of the faster `quick_check`, and the
+    /// checks only the full run makes: file references, the markdown
+    /// archive, and secrets in the captured text and the history.
     pub full: bool,
     /// Make the safe repairs.
     pub fix: bool,
@@ -400,12 +412,10 @@ fn root_gone(root: &str) -> bool {
 }
 
 impl Store {
-    /// Worktrees gone (#192), from `git worktree list` read in `repo`. The
-    /// focus of one is kept by its root (#167): after `git worktree move`
-    /// it follows the branch the worktree's last session was on to the
-    /// worktree now on it (unless that one has a focus of its own);
-    /// otherwise it is dropped. A session left open in a worktree removed
-    /// (`git worktree remove`, the folder deleted) is ended.
+    /// File references of open items whose path is not in the worktree of
+    /// `repo` (#197). One renamed by `git mv`, staged or committed, is moved
+    /// to the new path with `fix`; one with no rename to a file that exists
+    /// is only reported.
     fn check_file_refs(
         &mut self,
         repo: &Path,
@@ -543,6 +553,12 @@ impl Store {
         Ok(())
     }
 
+    /// Worktrees gone (#192), from `git worktree list` read in `repo`. The
+    /// focus of one is kept by its root (#167): after `git worktree move`
+    /// it follows the branch the worktree's last session was on to the
+    /// worktree now on it (unless that one has a focus of its own);
+    /// otherwise it is dropped. A session left open in a worktree removed
+    /// (`git worktree remove`, the folder deleted) is ended.
     fn check_worktrees(
         &mut self,
         repo: &Path,

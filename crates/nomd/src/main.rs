@@ -620,11 +620,25 @@ enum Command {
     Attach { id: i64, file: PathBuf },
     /// Check integrity, invariants and branches to resolve.
     Verify {
-        /// Make the safe repairs (search index, sessions never ended,
-        /// claims of ended sessions, merged branches).
+        /// Make the safe repairs; the rest is only reported.
+        ///
+        /// In any run: rebuilds the search index, ends sessions never ended,
+        /// releases claims of ended sessions and on items that are not
+        /// started work, and takes the base out of the branches.
+        ///
+        /// In a git repository: follows a rename of the base branch, marks
+        /// merged branches, moves or drops the focus of a worktree that is
+        /// gone and ends the sessions left open in it.
+        ///
+        /// Without --quick: masks secrets in the captured text (messages,
+        /// injected texts, logged calls), the review rounds and the history,
+        /// rewriting those values, and, in a git repository, moves file
+        /// references to a renamed file.
         #[arg(long)]
         fix: bool,
-        /// `quick_check` instead of the full `integrity_check`.
+        /// `quick_check` instead of the full `integrity_check`, without the
+        /// checks of file references, the markdown archive and secrets in
+        /// the captured text and the history.
         #[arg(long)]
         quick: bool,
     },
