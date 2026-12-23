@@ -1129,7 +1129,10 @@ impl<'a> Braces<'a> {
 ///   mapping in it was not read as one, nor the one after a quote that read
 ///   as opening one and held it up to an apostrophe that closed it
 ///   (`'Config: ', followed by {password: "…"} isn't`): their passwords of
-///   letters went as prose. In a mapping in it, a string in the other
+///   letters went as prose. In a mapping in it, an [`apostrophe`] does not
+///   close it (#718: of `'{user: bob, it's on, password: "…"}'` the one of
+///   `it's` closed the mapping too, and the password of letters went as
+///   prose), and a string in the other
 ///   quotes has its own braces, and once it closes, a `{` left open that
 ///   prose only names counts for nothing ([`Held`], the review of e3ffb76:
 ///   the `}` of `"{note: '}', password: '…'}"` closed the mapping, and the
@@ -1268,6 +1271,10 @@ fn depths(text: &str) -> Read {
                     _ if comment || i < regex => {}
                     (Some(_), _) if escaped => escaped = false,
                     (Some(_), '\\') => escaped = true,
+                    // An apostrophe in a mapping in a quote of prose.
+                    (Some('\''), '\'')
+                        if held.as_ref().is_some_and(|held| held.depth > 0)
+                            && apostrophe(prev, chars.peek().map(|&(_, n)| n)) => {}
                     (Some(q), _) if c == q => {
                         let next = chars.peek().map(|&(_, n)| n);
                         // The quote of prose lets its braces stand open
@@ -1379,6 +1386,12 @@ fn opens(prev: char, sign: char, next: Option<char>, open: bool) -> bool {
     value || (open && prev.is_whitespace())
 }
 
+/// Whether a `'` between the characters `prev` and `next` (none at the end of
+/// the text) is an apostrophe in a word: between two letters or digits.
+fn apostrophe(prev: char, next: Option<char>) -> bool {
+    prev.is_alphanumeric() && next.is_some_and(char::is_alphanumeric)
+}
+
 /// The braces in a quote of prose ([`depths`]), kept until it is known
 /// whether it closes.
 #[derive(Default)]
@@ -1469,7 +1482,8 @@ impl Held {
 /// right before a `,`, or before a space and more than one word of prose up
 /// to a `,` (`Press { to expand, …`), after a word or in a quote of prose
 /// that is not `cut` (ends in no `...`). One word may be a field of JS
-/// (`{user, password: …`), and a `:` or a `=` comes after a name.
+/// (`{user, password: …`), and a `:` or a `=` comes after a name. An
+/// [`apostrophe`] is of its word (`Press { if it isn't open, …`, #718).
 /// The review of 4d10376: more than one word was enough, and the `{` of
 /// `"{... defaults, password: '…', po..."` was dropped, and the password of
 /// letters went as prose. The review of a50fa4b: only after a word was a `{`
@@ -1479,8 +1493,15 @@ impl Held {
 /// over the spaces before this one, so many cost what reading them once does.
 fn named_brace(text: &str, at: usize, cut: bool) -> bool {
     let rest = &text[at + 1..];
-    let ends = |c| matches!(c, ',' | ':' | '=' | '{' | '}' | '"' | '\'' | '\n' | '\r');
-    let Some(end) = rest.find(ends).filter(|&end| rest[end..].starts_with(',')) else {
+    let mut prev = '{';
+    let end = rest.char_indices().find(|&(i, c)| {
+        let before = std::mem::replace(&mut prev, c);
+        match c {
+            '\'' => !apostrophe(before, rest[i + 1..].chars().next()),
+            _ => matches!(c, ',' | ':' | '=' | '{' | '}' | '"' | '\n' | '\r'),
+        }
+    });
+    let Some((end, ',')) = end else {
         return false;
     };
     let words = &rest[..end];
@@ -5541,11 +5562,44 @@ mod tests {
         }
     }
 
+    /// #718: in a mapping in single quotes of prose, an apostrophe closed the
+    /// quote and the mapping with it, and of `'{user: bob, it's on, password:
+    /// "…"}'` the password of letters went as prose ([`apostrophe`]).
+    #[test]
+    fn an_apostrophe_in_a_mapping_closes_no_quote_of_prose() {
+        let a = "[secret: a password or token assigned to a name]";
+        for text in [
+            "The log printed '{user: bob, it's on, password: \"riverstone\"}', before",
+            "The log printed '{note: \"it's } on\", password: \"riverstone\"}', before",
+            "The log printed '{user: bob, it's on, password: \"riverstone\", po...' and stopped",
+            "The log printed '{user: bob, it's on, password: \"riverstone\"}, before",
+            "The log printed '{a: {it's: 1}, isn't: 2, password: \"riverstone\"}' twice",
+            // Out of a mapping it closes the quote, or one after it.
+            "The 'Config: ' {user: bob, it's on, password: \"riverstone\"} isn't active",
+            "The 'Config: ', followed by {user: bob, it's on, password: \"riverstone\"}",
+            "It says '{a: 1}' and isn't {user: bob, it's on, password: \"riverstone\"}",
+        ] {
+            assert_eq!(mask(text), text.replace("riverstone", a), "{text:?}");
+            assert!(refuse("the body", text).is_err(), "{text:?}");
+        }
+        for text in [
+            // The quote still closes, and the braces in it.
+            "Type '{user: it's', then the user, password: \"Required\"",
+            "It's '{it's: 1}', then the user, password: \"Required\"",
+            // A `{` that prose names before a word with an apostrophe.
+            "The UI says 'Press { if it isn't open, Password: \"Required\", then Save'.",
+            "The UI says \"Press { if it isn't open, Password: 'Required', then Save\".",
+        ] {
+            assert!(scan(text).is_empty(), "{text:?}: {:?}", scan(text));
+            assert!(refuse("the title", text).is_ok(), "{text:?}");
+        }
+    }
+
     /// #691: the strings and the braces in a quote of prose are read once
     /// each, however many.
     #[test]
     fn many_strings_in_a_quote_of_prose_take_linear_time() {
-        for unit in ["'}' ", "{a ", "{a, 'b' ", "{ a b, ", "a: /b "] {
+        for unit in ["'}' ", "{a ", "{a, 'b' ", "{ a b, ", "a: /b ", "{ a's "] {
             assert_linear(unit, 100_000, |times| {
                 let text = format!("say \"{{x: {}\" password: \"Required\"", unit.repeat(times));
                 timed(|| depths(&text)).1
