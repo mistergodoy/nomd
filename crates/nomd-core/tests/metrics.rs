@@ -2,7 +2,8 @@ use nomd_core::context::{
     DEFAULT_COUNTER, PROMPT_BUDGET, Piece, RelevanceAsk, RelevanceJudge, START_BUDGET, Signal,
 };
 use nomd_core::metrics::{ItemOutcome, Outcome};
-use nomd_core::{Actor, ItemPatch, Kind, LinkKind, NewItem, Status, Store};
+use nomd_core::topics::{NewTopic, NoJudge};
+use nomd_core::{Actor, ItemPatch, Kind, LinkKind, NewItem, RefKind, Status, Store};
 
 #[test]
 fn hits_reads_noise_and_misses() {
@@ -669,4 +670,99 @@ fn the_messages_the_judge_failed_on_count_apart() {
     assert_eq!(given(Signal::Text), 2, "{st:?}");
     assert_eq!(given(Signal::Cited), 1, "{st:?}");
     assert_eq!(given(Signal::Judged), 0, "{st:?}");
+}
+
+fn topic(s: &mut Store, name: &str, description: &str) {
+    let seen = s.list_topics().unwrap().0;
+    s.create_topic(
+        NewTopic {
+            name: name.into(),
+            description: description.into(),
+            seen_version: Some(seen),
+            ..Default::default()
+        },
+        &NoJudge,
+    )
+    .unwrap();
+}
+
+/// #304: a tag or a file reference put on or taken off an item is a change
+/// of it, as in the context: a hit if it was given, a miss if it was not,
+/// and only after the delivery.
+#[test]
+fn a_tag_or_a_reference_is_a_change_of_the_item() {
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    topic(
+        &mut s,
+        "parser",
+        "Reading the configuration files: parser, syntax.",
+    );
+    let new = |s: &mut Store, t: &str| s.create_item(NewItem::new(Kind::Decision, t)).unwrap();
+    let tagged = new(&mut s, "given, then tagged");
+    let filed = new(&mut s, "given, then a file added");
+    let unfiled = new(&mut s, "given, then a file removed");
+    let before = new(&mut s, "a file added, then given");
+    let untouched = new(&mut s, "given, never touched");
+    let looked_up = new(&mut s, "a file added without being given");
+    s.add_ref(unfiled, RefKind::File, "src/old.rs").unwrap();
+    let sid = s.start_session(Some("claude-1")).unwrap();
+    s.add_ref(before, RefKind::File, "src/a.rs").unwrap();
+    let ctx = s
+        .context_prompt(
+            &format!("#{tagged} #{filed} #{unfiled} #{before} #{untouched}"),
+            &[],
+            PROMPT_BUDGET,
+            &DEFAULT_COUNTER,
+        )
+        .unwrap();
+    assert_eq!(ctx.injected, 5);
+    s.add_tag(tagged, "parser").unwrap();
+    s.add_ref(filed, RefKind::File, "src/a.rs").unwrap();
+    s.remove_ref(unfiled, RefKind::File, "src/old.rs").unwrap();
+    s.add_ref(looked_up, RefKind::File, "src/a.rs").unwrap();
+
+    let st = s.session_stat(sid).unwrap().unwrap();
+    for id in [tagged, filed, unfiled] {
+        assert_eq!(st.outcomes[&id], ItemOutcome::Hit, "#{id}: {st:?}");
+    }
+    for id in [before, untouched] {
+        assert_eq!(st.outcomes[&id], ItemOutcome::Noise, "#{id}: {st:?}");
+    }
+    assert_eq!(st.missed, vec![before, looked_up], "{st:?}");
+}
+
+/// #304: a topic merge swaps the tags of every item that had it, but the
+/// session changed the topic, not the items. A tag it put itself right
+/// before the merge still counts.
+#[test]
+fn a_topic_merge_is_no_change_of_its_items() {
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    topic(
+        &mut s,
+        "parser",
+        "Reading the configuration files: parser, syntax.",
+    );
+    topic(
+        &mut s,
+        "lexer",
+        "Splitting the source text into tokens: lexer, scanner.",
+    );
+    let new = |s: &mut Store, t: &str, tags: &[&str]| {
+        let mut n = NewItem::new(Kind::Decision, t);
+        n.tags = tags.iter().map(|t| t.to_string()).collect();
+        s.create_item(n).unwrap()
+    };
+    let given = new(&mut s, "given, with the merged topic", &["lexer"]);
+    new(&mut s, "with the merged topic", &["lexer"]);
+    new(&mut s, "with both topics", &["lexer", "parser"]);
+    let tagged = new(&mut s, "tagged right before the merge", &[]);
+    let sid = s.start_session(Some("claude-1")).unwrap();
+    s.context_prompt(&format!("#{given}"), &[], PROMPT_BUDGET, &DEFAULT_COUNTER)
+        .unwrap();
+    s.add_tag(tagged, "parser").unwrap();
+    assert_eq!(s.merge_topic("lexer", "parser").unwrap(), 3);
+
+    let st = s.session_stat(sid).unwrap().unwrap();
+    assert_eq!(st.outcomes[&given], ItemOutcome::Noise, "{st:?}");
+    assert_eq!(st.missed, vec![tagged], "{st:?}");
 }

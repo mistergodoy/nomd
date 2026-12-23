@@ -12,6 +12,12 @@
 //!   given it first (it had to look for it). Items the session created are
 //!   not misses.
 //!
+//! A change of an item is an event of its own, of one of its tags or of
+//! one of its references (#304), as in the context, whoever asked for it:
+//! a reference `verify --fix` moved to a renamed file counts. The tags a
+//! topic merge swaps ([`Store::merge_topic`]) do not: the session changed
+//! the topic, not each item that had it.
+//!
 //! "After" and "before" go by order, not by time (#441, as the context
 //! does, #132): times have one-second resolution, so they cannot tell
 //! what came first within a second. Two entries of `injections` (a
@@ -355,6 +361,73 @@ enum Message {
     Second(String),
 }
 
+/// One event of a session that changes an item, or that ends a topic merge.
+struct Change {
+    event: i64,
+    target_type: String,
+    /// The item's id, alone or before what the tag or reference is
+    /// (`id:name`, `id:kind:value`); the topic's name for a merge.
+    target: String,
+    action: String,
+    /// For a merge, the topic the other went into.
+    new_value: Option<String>,
+    at: String,
+    agent: Option<String>,
+}
+
+impl Change {
+    /// The item it changes.
+    fn item(&self) -> Option<i64> {
+        self.target.split(':').next()?.parse().ok()
+    }
+
+    /// Whether it is the event `action` of the tag `name`.
+    fn is_tag(&self, action: &str, name: &str) -> bool {
+        self.target_type == "tag"
+            && self.action == action
+            && self.target.split_once(':').is_some_and(|(_, n)| n == name)
+    }
+}
+
+/// Takes out the topic merges and the tags they swapped. A merge writes, in
+/// one transaction (so with ids in a row), each item's old tag out and, if
+/// the item did not have it, the new one in, then the topic's removal.
+fn without_merges(changes: Vec<Change>) -> Vec<Change> {
+    let mut keep = vec![true; changes.len()];
+    for (m, merge) in changes.iter().enumerate() {
+        if merge.target_type != "topic" {
+            continue;
+        }
+        keep[m] = false;
+        let from = merge.target.as_str();
+        let into = merge.new_value.as_deref().unwrap_or_default();
+        // Whether `i` is the merge's, its next one being so.
+        let follows = |i: usize| changes[i].event + 1 == changes[i + 1].event;
+        let mut end = m;
+        while end > 0 && follows(end - 1) {
+            let last = end - 1;
+            if changes[last].is_tag("delete", from) {
+                end = last;
+            } else if last > 0
+                && follows(last - 1)
+                && changes[last].is_tag("create", into)
+                && changes[last - 1].is_tag("delete", from)
+                && changes[last - 1].item() == changes[last].item()
+            {
+                end = last - 1;
+            } else {
+                break;
+            }
+        }
+        keep[end..m].fill(false);
+    }
+    changes
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(c, k)| k.then_some(c))
+        .collect()
+}
+
 fn stats_of(
     conn: &Connection,
     sid: i64,
@@ -526,25 +599,34 @@ fn stats_of(
     let mut changed_here: BTreeMap<i64, (i64, String)> = BTreeMap::new();
     let mut created: BTreeSet<i64> = BTreeSet::new();
     let mut stmt = conn.prepare(
-        "SELECT id, target_id, action, at, agent FROM events
-                  WHERE session_id = ?1 AND target_type = 'item' ORDER BY id",
+        "SELECT id, target_type, target_id, action, new_value, at, agent FROM events
+          WHERE session_id = ?1
+            AND (target_type IN ('item', 'tag', 'ref')
+                 OR (target_type = 'topic' AND field = 'merged_into'))
+          ORDER BY id",
     )?;
-    let rows = stmt
+    let changes = stmt
         .query_map([sid], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, Option<String>>(4)?,
-            ))
+            Ok(Change {
+                event: r.get(0)?,
+                target_type: r.get(1)?,
+                target: r.get(2)?,
+                action: r.get(3)?,
+                new_value: r.get(4)?,
+                at: r.get(5)?,
+                agent: r.get(6)?,
+            })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (event, id, action, at, agent) in rows {
-        let Ok(id) = id.parse::<i64>() else { continue };
-        if action == "create" {
+    for change in without_merges(changes) {
+        let Some(id) = change.item() else { continue };
+        // A new tag or reference is a `create` too, but not the item's.
+        if change.target_type == "item" && change.action == "create" {
             created.insert(id);
         }
+        let Change {
+            event, at, agent, ..
+        } = change;
         match agent {
             Some(a) => {
                 agents.insert(a);
