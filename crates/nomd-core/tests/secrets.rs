@@ -32,6 +32,10 @@ fn what_is_written_on_purpose_is_refused() {
     let mut new = NewItem::new(Kind::Note, "Login");
     new.body = Some(r#"curl -d "user=bob&password=hunter22" https://x/login"#.to_owned());
     refused(s.create_item(new), "the body");
+    // #690: the name after a prefix with `:`.
+    let mut new = NewItem::new(Kind::Note, "Login");
+    new.body = Some("the server uses config:senha=hunter22".to_owned());
+    refused(s.create_item(new), "the body");
     assert_eq!(count(&s, "SELECT count(*) FROM items"), 0);
 
     let id = s.create_item(NewItem::new(Kind::Task, "Deploy")).unwrap();
@@ -99,6 +103,23 @@ fn what_is_captured_is_masked() {
         .query_row("SELECT last_prompt FROM sessions", [], |r| r.get(0))
         .unwrap();
     assert_eq!(last, "deploy with [secret: a GitHub token] now");
+    // #690: a name after a prefix with `:`.
+    s.note_activity(&Activity {
+        prompt: Some("deploy with config:senha=hunter22 now"),
+        files: &[],
+        head: None,
+        branch: None,
+        transcript: None,
+    })
+    .unwrap();
+    let last: String = s
+        .connection()
+        .query_row("SELECT last_prompt FROM sessions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        last,
+        "deploy with config:senha=[secret: a password or token assigned to a name] now"
+    );
     // The context built for it.
     s.context_prompt(&prompt, &[], 2000, &nomd_core::context::DEFAULT_COUNTER)
         .unwrap();
@@ -805,15 +826,15 @@ fn the_history_masks_a_reference_read_from_its_target() {
 }
 
 /// #498: `secrets::mask_after` masks a value apart from the fields before
-/// it, which hide an assignment from the detector when masked with it; the
+/// it, one of which may name a secret and take the value as its own; the
 /// fields too, and the text whole with fewer fields.
 #[test]
 fn mask_after_masks_the_value_apart_from_its_fields() {
     use nomd_core::secrets;
     let assigned = "[secret: a password or token assigned to a name]";
     assert_eq!(
-        secrets::mask("1:file:password=73519"),
-        "1:file:password=73519"
+        secrets::mask("1:token:password=73519"),
+        format!("1:token:password={assigned}")
     );
     assert_eq!(
         secrets::mask_after(2, "1:file:password=73519"),

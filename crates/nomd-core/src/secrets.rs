@@ -43,8 +43,10 @@
 //!   `api_key=`, `GITHUB_TOKEN=`...), also in a pair after `?`, `&` or `#`
 //!   (a query string, a form body: `?api_key=…`, `user=bob&password=…`),
 //!   whose value ends at the next `&`, as that of a word's first pair does
-//!   when only pairs of a form follow it (`password=…&page=2`, #498). The
-//!   value is whole (#360): in quotes,
+//!   when only pairs of a form follow it (`password=…&page=2`, #498), and
+//!   after a prefix with `:` in the word (`config:senha=…`,
+//!   `app.yml:12:password=…`, #690), but not after a path's `::` nor a
+//!   URL's `://`. The value is whole (#360): in quotes,
 //!   up to the closing quote, spaces included, also when it starts on the
 //!   next line (`"password":\n  "…"`; past a blank line only after a name in
 //!   quotes or a `=`, not after a label of prose); out of quotes, up to the
@@ -147,20 +149,19 @@ fn scan_with(text: &str, braces: &Braces<'_>) -> Vec<Secret> {
     let pem: HashSet<usize> = found.iter().map(|s| s.start).collect();
     let toks = tokens(text);
     // The pairs of the words that assign to a secret name ([`named_pairs`]),
-    // read once: the word, where the pair starts in it and where its
-    // separator is in the pair. A value out of quotes ends before the next
+    // read once, each with the index of its word. A value out of quotes ends before the next
     // of these words, and the backticks right before it ([`extent`]): where
     // each starts, and where they do, read once too (the review of 27c7322:
     // taken off again at each value, many values before many backticks
     // glued to one such word cost the square of their number).
-    let named: Vec<(usize, usize, usize)> = toks
+    let named: Vec<(usize, Pair)> = toks
         .iter()
         .enumerate()
         .filter(|(_, (_, tok))| tok.contains(['=', ':']))
-        .flat_map(|(i, &(_, tok))| named_pairs(tok).map(move |(at, sep_at)| (i, at, sep_at)))
+        .flat_map(|(i, &(_, tok))| named_pairs(tok).map(move |pair| (i, pair)))
         .collect();
     let mut assigning: Vec<(usize, usize)> = Vec::new();
-    for &(i, _, _) in &named {
+    for &(i, _) in &named {
         let word = toks[i].0;
         if assigning.last().is_none_or(|&(last, _)| last != word) {
             assigning.push((word, text[..word].trim_end_matches('`').len()));
@@ -170,7 +171,7 @@ fn scan_with(text: &str, braces: &Braces<'_>) -> Vec<Secret> {
     for i in 0..toks.len() {
         let (pos, tok) = toks[i];
         let before = found.len();
-        let (own, rest) = pairs.split_at(pairs.partition_point(|&(word, _, _)| word == i));
+        let (own, rest) = pairs.split_at(pairs.partition_point(|&(word, _)| word == i));
         pairs = rest;
         // A private key as the value keeps its kind and its block: the
         // string of `"private_key": "-----BEGIN …"` is whole now (#360).
@@ -665,8 +666,9 @@ fn head(text: &str, chars: usize) -> (&str, bool) {
 /// [`mask`] for a value written after `fields` fields, each ended by a
 /// `:`, as an event's target names a reference (`N:kind:value`) or a topic
 /// (`N:topic`) (#498). The value is masked apart from the fields before
-/// it, which would otherwise read as the name of its assignment:
-/// `1:file:password=1234` is the pair `1:…`, and `1` names no secret. The
+/// it, whatever they hold: one that names a secret would otherwise take the
+/// value as its own (a topic `token`), and a value in quotes or with spaces
+/// around its `=` is read as it is alone. The
 /// fields are masked apart too, and the text whole when neither holds a
 /// secret (one across the cut); with fewer fields, the text is masked
 /// whole.
@@ -793,7 +795,7 @@ fn assignments(
     toks: &[(usize, &str)],
     i: usize,
     braces: &Braces<'_>,
-    named: &[(usize, usize, usize)],
+    named: &[(usize, Pair)],
     assigning: &[(usize, usize)],
 ) -> Vec<(usize, usize)> {
     let (pos, tok) = toks[i];
@@ -801,13 +803,15 @@ fn assignments(
     if tok.contains(['=', ':']) {
         return named
             .iter()
-            .filter_map(|&(_, at, sep_at)| {
+            .filter_map(|&(_, pair)| {
+                let Pair { at, sep_at, .. } = pair;
                 // The value is read in the text, past the end of the token
                 // (#360); a pair further on ends at its `&`.
                 let after = Value {
                     at: pos + at + sep_at + 1,
                     sep: tok.as_bytes()[at + sep_at],
-                    amp: at > 0,
+                    amp: pair.amp,
+                    until: pair.until.map(|until| pos + until),
                     spaced: false,
                     quoted_name: false,
                     name: (at == 0).then_some(pos),
@@ -851,6 +855,7 @@ fn assignment_spaced(
                 at: spos + 1,
                 sep: s.as_bytes()[0],
                 amp: false,
+                until: None,
                 spaced: before.contains([' ', '\t']) && rest.starts_with([' ', '\t']),
                 // The quote that closes the name: `"password":`.
                 quoted_name: before.starts_with(['"', '\'']),
@@ -876,20 +881,78 @@ fn pairs(t: &str) -> impl Iterator<Item = (usize, &str)> {
     }))
 }
 
-/// The pairs of the word `tok` ([`pairs`]) whose name sounds secret: where
-/// each starts in the word, and where its separator is in the pair, a `=`
-/// or a `:` (not that of a path: `token::decode` is none, #283).
-fn named_pairs(tok: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
-    pairs(tok).filter_map(|(at, pair)| {
-        let sep_at = pair.find(['=', ':'])?;
-        let (key, rest) = pair.split_at(sep_at);
-        (!key.is_empty() && secret_name(key) && !rest.starts_with("::")).then_some((at, sep_at))
-    })
+/// A pair of a word whose name sounds secret ([`named_pairs`]).
+#[derive(Clone, Copy)]
+struct Pair {
+    /// Where it starts in the word.
+    at: usize,
+    /// Where its separator is in the pair, a `=` or a `:`.
+    sep_at: usize,
+    /// Whether its value ends at the next `&`.
+    amp: bool,
+    /// Where in the word its value ends at the latest, if before its end.
+    until: Option<usize>,
+}
+
+/// The pairs of the word `tok` whose name sounds secret: those of [`pairs`],
+/// then those after a prefix ([`prefixed_pairs`]). The separator is not that
+/// of a path: `token::decode` is none (#283).
+fn named_pairs(tok: &str) -> impl Iterator<Item = Pair> + '_ {
+    pairs(tok)
+        .filter_map(|(at, pair)| {
+            let sep_at = pair.find(['=', ':'])?;
+            let (key, rest) = pair.split_at(sep_at);
+            (!key.is_empty() && secret_name(key) && !rest.starts_with("::")).then_some(Pair {
+                at,
+                sep_at,
+                amp: at > 0,
+                until: None,
+            })
+        })
+        .chain(prefixed_pairs(tok))
+}
+
+/// The pairs of the word `tok` that start after a `:` in it and whose name
+/// sounds secret (#690: `config:senha=…`, `1:file:password=…`), but not
+/// after the `::` of a path nor the `:` of a URL's scheme. The name goes to
+/// the next `=` or `:`, and holds no `?`, `&` or `#`, which start a pair of
+/// their own ([`pairs`]). The value goes as far as that of the pair the `:`
+/// is in: to the end of the word (but see [`form_value`]) or, past a `?`,
+/// `&` or `#`, to the next `&`; and it ends before the next of these pairs,
+/// so a word of many costs what reading it once does.
+fn prefixed_pairs(tok: &str) -> Vec<Pair> {
+    let query = tok.find(['?', '&', '#']).unwrap_or(tok.len());
+    let mut out: Vec<Pair> = Vec::new();
+    for (colon, _) in tok.match_indices(':') {
+        let at = colon + 1;
+        let rest = &tok[at..];
+        if tok[..colon].ends_with(':') || rest.starts_with(':') || rest.starts_with("//") {
+            continue;
+        }
+        let Some(sep_at) = rest.find(['=', ':', '?', '&', '#']) else {
+            continue;
+        };
+        let (key, value) = rest.split_at(sep_at);
+        if !value.starts_with(['=', ':']) || value.starts_with("::") || !secret_name(key) {
+            continue;
+        }
+        if let Some(last) = out.last_mut() {
+            last.until = Some(colon);
+        }
+        out.push(Pair {
+            at,
+            sep_at,
+            amp: query < at,
+            until: None,
+        });
+    }
+    out
 }
 
 /// Where a value starts: the byte `at` of the text just after the separator
 /// `sep`; `amp`, in a pair further on in a word, whose value ends at the
-/// next `&`; `spaced`, with spaces on both sides of the separator (`token =
+/// next `&`; `until`, where it ends at the latest, before the next pair
+/// after a `:` in its word ([`prefixed_pairs`]); `spaced`, with spaces on both sides of the separator (`token =
 /// …`, not `token=…`); `quoted_name`, after a name in quotes (`"token":`);
 /// `name`, the byte where a name out of quotes starts, whose place
 /// ([`key_at`]) is read only when a value in quotes after `:` asks it, none
@@ -904,6 +967,7 @@ struct Value<'a> {
     at: usize,
     sep: u8,
     amp: bool,
+    until: Option<usize>,
     spaced: bool,
     quoted_name: bool,
     name: Option<usize>,
@@ -2208,7 +2272,9 @@ fn is_real(
 /// password of letters, each after a backtick, read the rest of the line at
 /// each, which cost the square of its length, as commas and parentheses
 /// did between such words (#695). In a pair further on in a word (`amp`),
-/// it ends at the next `&` too. A mask an older nomd left at its start does
+/// it ends at the next `&` too, and one after a prefix ends before the next
+/// such pair of its word (`until`, #690), as before the next word that
+/// assigns. A mask an older nomd left at its start does
 /// not end it at its spaces, nor at such a word. `None` when no value of
 /// its own follows: a delimiter, a new line not followed by a string, the
 /// end of the text.
@@ -2281,7 +2347,8 @@ fn extent(
         // Before the next word that assigns to a secret name, and the
         // backticks right before it: past the start, which is no backtick.
         let next = after.assigning.partition_point(|&(word, _)| word <= start);
-        (0, after.assigning.get(next).map(|&(_, cut)| cut))
+        let next = after.assigning.get(next).map(|&(_, cut)| cut);
+        (0, after.until.or(next))
     };
     let from = start + from;
     let to = cut.unwrap_or(text.len()).max(from);
@@ -5977,6 +6044,83 @@ mod tests {
         ] {
             assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
         }
+    }
+
+    #[test]
+    fn assignments_after_a_prefix_with_a_colon() {
+        // #690: the name after a `:` of the word, not only its first one.
+        let a = "[secret: a password or token assigned to a name]";
+        for (text, want) in [
+            ("config:senha=hunter22", format!("config:senha={a}")),
+            ("1:file:password=73519", format!("1:file:password={a}")),
+            (
+                "app.yml:12:password: hunter2024",
+                format!("app.yml:12:password: {a}"),
+            ),
+            (
+                "env:DB_PASSWORD=\"a b c d\"",
+                format!("env:DB_PASSWORD=\"{a}\""),
+            ),
+            ("x:token=abcd1234,y", format!("x:token={a}")),
+            // The value ends as that of the pair the `:` is in.
+            ("config:password=ab&cd#12", format!("config:password={a}")),
+            (
+                "config:password=hunter22&page=2",
+                format!("config:password={a}&page=2"),
+            ),
+            (
+                "/x?set=db:password=hunter22&page=2",
+                format!("/x?set=db:password={a}&page=2"),
+            ),
+            // Before the next one, and past a placeholder.
+            (
+                "a:password=hunter22:token=abcd1234",
+                format!("a:password={a}:token={a}"),
+            ),
+            (
+                "a:password=$P:token=abcd1234",
+                format!("a:password=$P:token={a}"),
+            ),
+            // The first pair's value is still the rest of the word.
+            ("password=ab:token=abcd1234", format!("password={a}")),
+            // A port is no scheme; a query keeps its own pairs.
+            (
+                "http://localhost:8080/cb?access_token=ab#cd&page=2",
+                format!("http://localhost:8080/cb?access_token={a}&page=2"),
+            ),
+        ] {
+            assert_eq!(mask(text), want, "{text}");
+            assert!(scan(&want).is_empty(), "{want}: {:?}", scan(&want));
+            assert!(refuse("the body", text).is_err(), "{text}");
+        }
+        for text in [
+            "use crate:token::decode_hs256;",
+            "crate::token=abcd1234",
+            "std::env::var",
+            "https://example.com/token",
+            "https://x.io/a.token=abcd",
+            "config:senha=",
+            "config:senha=<valor>",
+            "config:senha=$SENHA",
+            "a:password=:token=",
+            "f(x:token=self.token)",
+            "auth.rs:12:token: Utf8String",
+            "docs.md:3:senha: pede a do dono",
+            "limits:max_tokens=1024",
+        ] {
+            assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
+        }
+    }
+
+    /// #690: each value after a prefix ends before the next one, so a word
+    /// of many, none a secret, is not read to its end at each.
+    #[test]
+    fn many_pairs_after_a_colon_take_linear_time() {
+        let text = "a:password=$x".repeat(40_000);
+        let start = std::time::Instant::now();
+        assert!(scan(&text).is_empty());
+        let took = start.elapsed();
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
     }
 
     #[test]
