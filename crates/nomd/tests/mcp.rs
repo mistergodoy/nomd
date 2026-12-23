@@ -5743,3 +5743,421 @@ fn start_by_topic_over_mcp() {
     assert!(r.starts_with("#2 in review"), "{r}");
     b.close();
 }
+
+/// #320: the conversion of an archived markdown file by the three md_*
+/// tools: the inventory, a skim that counts as no reading, the
+/// classification that comes before any part, the parts, and the two ways
+/// to close (force converts with parts unread, keep puts the file back).
+/// The first file is one long line of words with non-breaking spaces, which
+/// a skim panicked on (#272).
+#[test]
+fn archived_markdown_is_converted_over_mcp() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let long: String = (0..4000).map(|n| format!("word{n}\u{a0}")).collect();
+    let guide = "# Guide\n\nHow to install it.\n";
+    std::fs::write(dir.path().join("RULES.md"), &long).unwrap();
+    std::fs::write(dir.path().join("GUIDE.md"), guide).unwrap();
+    let mut s = Store::open(&db, Actor::default()).unwrap();
+    let found = nomd_core::mdarchive::scan(&s, dir.path(), &[]).unwrap();
+    let archive = s.md_archive_dir().unwrap();
+    let rows = nomd_core::mdarchive::archive(&mut s, dir.path(), &archive, &found).unwrap();
+    let id = |path: &str| rows.iter().find(|r| r.path == path).unwrap().id;
+    let (rules, people) = (id("RULES.md"), id("GUIDE.md"));
+    let file = |id: i64| {
+        let f = Store::open(&db, Actor::default())
+            .unwrap()
+            .md_file(id)
+            .unwrap();
+        (f.status, f.note, f.parts_read.len())
+    };
+    drop(s);
+    assert!(!dir.path().join("RULES.md").exists() && !dir.path().join("GUIDE.md").exists());
+
+    let mut c = Client::spawn(&db);
+    c.initialize();
+    let r = c.ok("md_read", json!({}));
+    assert!(r.contains("RULES.md") && r.contains("GUIDE.md"), "{r}");
+    let err = c.refused("md_read", json!({"id": 99}));
+    assert!(err.contains("md #99 is not in the inventory"), "{err}");
+
+    // Nothing is read before every file is classified; a skim is free.
+    let err = c.refused("md_read", json!({"id": rules}));
+    assert!(err.contains("until every file is classified"), "{err}");
+    let r = c.ok("md_read", json!({"id": rules, "skim": true}));
+    assert!(
+        r.contains("word0\u{a0}") && r.contains("skim only, not counted as read"),
+        "{r}"
+    );
+    let err = c.refused(
+        "md_classify",
+        json!({"id": rules, "category": "misc", "summary": "words"}),
+    );
+    assert!(err.contains("one of rules, decisions, todo"), "{err}");
+    let r = c.ok(
+        "md_classify",
+        json!({"id": rules, "category": " Rules ", "summary": "words"}),
+    );
+    assert_eq!(r, format!("md #{rules}: rules"));
+    c.ok(
+        "md_classify",
+        json!({"id": people, "category": "other", "summary": "for people"}),
+    );
+
+    // Part 1 without part; the file of a later step waits.
+    let r = c.ok("md_read", json!({"id": rules}));
+    assert!(
+        r.starts_with(&format!("md #{rules} RULES.md, part 1 of ")),
+        "{r}"
+    );
+    let r = c.ok("md_read", json!({"id": rules, "part": 2}));
+    assert!(
+        r.starts_with(&format!("md #{rules} RULES.md, part 2 of ")),
+        "{r}"
+    );
+    let err = c.refused("md_read", json!({"id": people}));
+    assert!(err.contains("comes in a later step"), "{err}");
+
+    // Parts unread: refused, and force closes it as converted, archived.
+    let err = c.refused("md_done", json!({"id": rules, "note": "rules R1-R3"}));
+    assert!(err.contains("not read; read them, or force"), "{err}");
+    assert_eq!(file(rules), ("pending".into(), None, 2));
+    let r = c.ok(
+        "md_done",
+        json!({"id": rules, "note": "rules R1-R3", "force": true}),
+    );
+    assert_eq!(r, format!("md #{rules}: converted"));
+    assert_eq!(
+        file(rules),
+        ("converted".into(), Some("rules R1-R3".into()), 2)
+    );
+    assert!(!dir.path().join("RULES.md").exists());
+
+    // Read whole, it needs a note; keep puts it back, once.
+    c.ok("md_read", json!({"id": people}));
+    let err = c.refused("md_done", json!({"id": people}));
+    assert!(err.contains("say in a line what the file became"), "{err}");
+    let r = c.ok(
+        "md_done",
+        json!({"id": people, "keep": true, "note": "for people"}),
+    );
+    assert!(
+        r.starts_with(&format!("md #{people}: put back at GUIDE.md")),
+        "{r}"
+    );
+    assert_eq!(
+        file(people),
+        ("restored".into(), Some("for people".into()), 1)
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("GUIDE.md")).unwrap(),
+        guide
+    );
+    let err = c.refused("md_done", json!({"id": people, "keep": true}));
+    assert!(err.contains("was already put back"), "{err}");
+    c.close();
+}
+
+/// #320: a rule is turned off and on again by `active`, and refused when it
+/// is so already or there is none.
+#[test]
+fn a_rule_is_turned_off_and_on_over_mcp() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    drop(Store::open(&db, Actor::default()).unwrap());
+    let mut c = Client::spawn(&db);
+    c.initialize();
+    c.ok("create_rule", json!({"text": "Write tests first"}));
+
+    let err = c.refused("set_rule_active", json!({"id": 1, "active": true}));
+    assert!(err.contains("rule 1 is already active"), "{err}");
+    assert_eq!(
+        c.ok("set_rule_active", json!({"id": 1, "active": false})),
+        "R1 deactivated"
+    );
+    let r = c.ok("list_rules", json!({}));
+    assert!(!r.contains("Write tests first"), "{r}");
+    let r = c.ok("list_rules", json!({"include_inactive": true}));
+    assert!(
+        r.contains("Write tests first") && r.contains("inactive"),
+        "{r}"
+    );
+    assert_eq!(
+        c.ok("set_rule_active", json!({"id": 1, "active": true})),
+        "R1 activated"
+    );
+    let r = c.ok("list_rules", json!({}));
+    assert!(r.contains("Write tests first"), "{r}");
+    let err = c.refused("set_rule_active", json!({"id": 9, "active": false}));
+    assert!(err.contains("rule 9 not found"), "{err}");
+    c.close();
+}
+
+/// #320: a topic's description and aliases change, the description only by
+/// who read the current topics; merged, its items and aliases go to the
+/// topic that stays.
+#[test]
+fn a_topic_is_changed_and_merged_over_mcp() {
+    use nomd_core::topics::{NewTopic, NoJudge};
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let mut s = Store::open(&db, Actor::default()).unwrap();
+    for (name, description) in [
+        ("parser", "Lexer, parser and syntax errors of the input"),
+        ("cli", "Command line flags, exit codes and terminal output"),
+    ] {
+        let new = NewTopic {
+            name: name.into(),
+            description: description.into(),
+            seen_version: Some(s.list_topics().unwrap().0),
+            ..Default::default()
+        };
+        s.create_topic(new, &NoJudge).unwrap();
+    }
+    let mut item = nomd_core::NewItem::new(nomd_core::Kind::Task, "Write the lexer");
+    item.tags = vec!["parser".into()];
+    s.create_item(item).unwrap();
+    let seen = s.list_topics().unwrap().0;
+    drop(s);
+    let topic = |name: &str| {
+        Store::open(&db, Actor::default())
+            .unwrap()
+            .list_topics()
+            .unwrap()
+            .1
+            .into_iter()
+            .find(|t| t.name == name)
+    };
+
+    let mut c = Client::spawn(&db);
+    c.initialize();
+    let description = "Tokens, grammar and syntax errors of the source files";
+    let err = c.refused(
+        "update_topic",
+        json!({"name": "parser", "description": description}),
+    );
+    assert!(err.contains("read the current topics first"), "{err}");
+    let r = c.ok(
+        "update_topic",
+        json!({"name": "parser", "description": description, "seen_version": seen,
+               "add_aliases": ["lexing", "scanner"]}),
+    );
+    assert!(r.starts_with("updated topic parser"), "{r}");
+    let r = c.ok(
+        "update_topic",
+        json!({"name": "parser", "remove_aliases": ["scanner"]}),
+    );
+    assert!(r.starts_with("updated topic parser"), "{r}");
+    let t = topic("parser").unwrap();
+    assert_eq!(t.description, description);
+    assert_eq!(t.aliases, ["lexing"]);
+    let r = c.ok("update_topic", json!({"name": "parser"}));
+    assert_eq!(r, "parser: nothing changed");
+    let err = c.refused(
+        "update_topic",
+        json!({"name": "nope", "add_aliases": ["x"]}),
+    );
+    assert!(err.contains("no topic 'nope'"), "{err}");
+
+    let err = c.refused("merge_topic", json!({"from": "parser", "into": "nope"}));
+    assert!(err.contains("no topic 'nope'"), "{err}");
+    let err = c.refused("merge_topic", json!({"from": "cli", "into": "cli"}));
+    assert!(err.contains("into a different one"), "{err}");
+    assert_eq!(
+        c.ok("merge_topic", json!({"from": "parser", "into": "cli"})),
+        "merged parser into cli (1 item(s) retagged)"
+    );
+    assert!(topic("parser").is_none());
+    let mut aliases = topic("cli").unwrap().aliases;
+    aliases.sort();
+    assert_eq!(aliases, ["lexing", "parser"]);
+    let r = c.ok("show", json!({"id": 1, "full": true}));
+    assert!(r.contains("tags: cli\n"), "{r}");
+    c.close();
+}
+
+/// #320: claim with release gives up this session's own claim, not another
+/// one's, and the item is free for the next.
+#[test]
+fn a_claim_is_released_by_its_session_alone_over_mcp() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let mut s = Store::open(&db, Actor::default()).unwrap();
+    s.create_item(nomd_core::NewItem::new(nomd_core::Kind::Task, "Ship"))
+        .unwrap();
+    s.start_session(Some("cc-a")).unwrap();
+    s.start_session(Some("cc-b")).unwrap();
+    drop(s);
+    let mut a = Client::spawn_as(&db, Some("cc-a"));
+    a.initialize();
+    let mut b = Client::spawn_as(&db, Some("cc-b"));
+    b.initialize();
+
+    let err = a.refused("claim", json!({"id": 1, "release": true}));
+    assert!(err.contains("item 1 is not claimed"), "{err}");
+    a.ok("claim", json!({"id": 1}));
+    let err = b.refused("claim", json!({"id": 1, "release": true}));
+    assert!(
+        err.contains("item 1 is claimed by session-1, not session-2"),
+        "{err}"
+    );
+    assert_eq!(
+        a.ok("claim", json!({"id": 1, "release": true})),
+        "#1 released"
+    );
+    let r = b.ok("claim", json!({"id": 1}));
+    assert!(r.starts_with("#1 claimed by session-2"), "{r}");
+    a.close();
+    b.close();
+}
+
+/// #320: update_item gives and takes the due date, its period and the
+/// parent; one refused leaves the item as it was.
+#[test]
+fn update_item_changes_the_due_date_and_the_parent_over_mcp() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    drop(Store::open(&db, Actor::default()).unwrap());
+    let mut c = Client::spawn(&db);
+    c.initialize();
+    for title in ["Release", "Renew the certificate"] {
+        c.ok("create_item", json!({"title": title}));
+    }
+    let item = || {
+        let i = Store::open(&db, Actor::default())
+            .unwrap()
+            .get_item(2)
+            .unwrap();
+        (i.due, i.every, i.parent_id)
+    };
+    c.ok(
+        "update_item",
+        json!({"id": 2, "due": "2030-01-31", "every": 30, "parent_id": 1}),
+    );
+    let set = (Some("2030-01-31".to_owned()), Some(30), Some(1));
+    assert_eq!(item(), set);
+
+    let err = c.refused(
+        "update_item",
+        json!({"id": 2, "due": "tomorrow", "clear_parent": true}),
+    );
+    assert!(err.contains("YYYY-MM-DD"), "{err}");
+    let err = c.refused(
+        "update_item",
+        json!({"id": 2, "parent_id": 1, "clear_parent": true}),
+    );
+    assert!(err.contains("either parent_id or clear_parent"), "{err}");
+    assert_eq!(item(), set);
+
+    c.ok("update_item", json!({"id": 2, "every": 0}));
+    assert_eq!(item(), (set.0.clone(), None, Some(1)));
+    c.ok("update_item", json!({"id": 2, "clear_parent": true}));
+    assert_eq!(item(), (set.0, None, None));
+    c.ok("update_item", json!({"id": 2, "every": 30}));
+    // The date cleared takes its period with it.
+    c.ok("update_item", json!({"id": 2, "due": ""}));
+    assert_eq!(item(), (None, None, None));
+    c.close();
+}
+
+/// #320: an item the judge reads as one already recorded is not created,
+/// and the answer names that one; `not_same_as` with its id, and no other,
+/// creates it anyway. The second opinion comes with the item created.
+#[test]
+fn create_item_refuses_what_the_judge_reads_as_already_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let mut s = Store::open(&db, Actor::default()).unwrap();
+    let mut n = nomd_core::NewItem::new(nomd_core::Kind::Task, "Retry the upload on 503 errors");
+    n.body = Some("The upload fails with 503 from the server: retry it three times.".into());
+    s.create_item(n).unwrap();
+    drop(s);
+    let (url, _) = serve_recorded(
+        r##"{"answers": {"same": {"type": "choice", "choice": "#1",
+            "probabilities": {"#1": 0.93, "none": 0.07}},
+            "kind": {"choice": "bug", "probabilities": {"bug": 0.9}}}}"##,
+    );
+    let mut c = Client::spawn_with(
+        &db,
+        None,
+        &[
+            ("NOMD_KIND_JUDGE", "jev"),
+            ("NOMD_KIND_JUDGE_URL", &url),
+            ("TYPESAFE_API_KEY", "test-key"),
+        ],
+    );
+    c.initialize();
+    let mut args = json!({
+        "title": "Retry uploads when the server answers 503",
+        "body": "Uploads fail with a 503 error; retry them."
+    });
+    let err = c.refused("create_item", args.clone());
+    assert!(
+        err.starts_with("not created: Jev reads it as the same thing")
+            && err.contains("#1 (0.93) task: Retry the upload on 503 errors")
+            && err.contains("complement it (update_item")
+            && err.contains("create it again with not_same_as: [1]"),
+        "{err}"
+    );
+    args["not_same_as"] = json!([7]);
+    let err = c.refused("create_item", args.clone());
+    assert!(err.starts_with("not created"), "{err}");
+    assert!(
+        Store::open(&db, Actor::default())
+            .unwrap()
+            .get_item(2)
+            .is_err()
+    );
+    args["not_same_as"] = json!([1]);
+    let r = c.ok("create_item", args);
+    assert!(r.starts_with("created #2\n"), "{r}");
+    assert!(
+        r.contains("note: Jev reads #2 as a bug (0.90), not a task"),
+        "{r}"
+    );
+    c.close();
+}
+
+/// #320: a judge that fails does not stop the creation: the item is there,
+/// and the answer says that neither check ran.
+#[test]
+fn create_item_says_when_the_judge_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let mut s = Store::open(&db, Actor::default()).unwrap();
+    s.create_item(nomd_core::NewItem::new(
+        nomd_core::Kind::Task,
+        "Retry the upload on 503 errors",
+    ))
+    .unwrap();
+    drop(s);
+    let (url, got) = serve_recorded(r#"{"answers": {}}"#);
+    let mut c = Client::spawn_with(
+        &db,
+        None,
+        &[
+            ("NOMD_KIND_JUDGE", "jev"),
+            ("NOMD_KIND_JUDGE_URL", &url),
+            ("TYPESAFE_API_KEY", "test-key"),
+        ],
+    );
+    c.initialize();
+    let r = c.ok(
+        "create_item",
+        json!({"title": "Retry the upload on 503 errors, again"}),
+    );
+    assert!(r.starts_with("created #2\n"), "{r}");
+    assert!(
+        r.contains("note: the check for the same item already recorded did not run: ")
+            && r.contains("note: the second opinion on the kind did not run: "),
+        "{r}"
+    );
+    c.close();
+    assert_eq!(got.lock().unwrap().len(), 2);
+    assert!(
+        Store::open(&db, Actor::default())
+            .unwrap()
+            .get_item(2)
+            .is_ok()
+    );
+}
