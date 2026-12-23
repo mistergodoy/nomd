@@ -1,6 +1,7 @@
-//! MCP server: the agent's only write path into the tracker.
+//! MCP server: the tracker as tools the agent calls.
 //!
-//! Every tool goes through the same `Store` operations as the CLI. Refusals
+//! Every tool goes through the same `Store` operations, the single write
+//! path (#13), as the CLI, which the agent uses without the tools. Refusals
 //! (validation, constraints, triggers) come back as tool errors the agent
 //! can read and act on. Ids are lenient (`12`, `"12"`, `"#12"`, and `item` /
 //! `item_id` for `id`) because models get them wrong in those ways. Any
@@ -2335,7 +2336,7 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Start here: the project brief and objective, the handoffs not taken over yet, the work in progress, awaiting review, waiting on the owner and waiting on something outside, then the to-do list: the items that can be started now (open, no open blocker, no open child), most urgent first. limit: only the next N of them; tags: only some topics' items (a worktree with a focus lists only its topics unless all_topics)."
+        description = "Start here: the project brief and objective, the handoffs not taken over yet, the work in progress, awaiting review, waiting on the owner and waiting on something outside, then the to-do list: the items that can be started now (open, no open blocker, no open child), most urgent first. The brief, objective and handoffs this conversation already got (the start of the session brings them) come only as a line saying so. limit: only the next N of them; tags: only some topics' items (a worktree with a focus lists only its topics unless all_topics)."
     )]
     fn todo(&self, Parameters(p): Parameters<Todo>) -> ToolResult {
         // The instructions only point to the guide: the start brings it.
