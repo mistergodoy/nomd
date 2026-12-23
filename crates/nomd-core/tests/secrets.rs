@@ -37,6 +37,11 @@ fn what_is_written_on_purpose_is_refused() {
     new.body = Some("the server uses config:senha=hunter22".to_owned());
     refused(s.create_item(new), "the body");
     assert_eq!(count(&s, "SELECT count(*) FROM items"), 0);
+    // An ARN names a secret, it does not hold it.
+    let mut new = NewItem::new(Kind::Note, "Where the password is");
+    new.body =
+        Some("arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/db-a1B2c3".to_owned());
+    s.create_item(new).unwrap();
 
     let id = s.create_item(NewItem::new(Kind::Task, "Deploy")).unwrap();
     refused(

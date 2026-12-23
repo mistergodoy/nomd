@@ -46,7 +46,8 @@
 //!   when only pairs of a form follow it (`password=…&page=2`, #498), and
 //!   after a prefix with `:` in the word (`config:senha=…`,
 //!   `app.yml:12:password=…`, #690), but not after a path's `::` nor a
-//!   URL's `://`. The value is whole (#360): in quotes,
+//!   URL's `://`, nor the kind of resource an AWS ARN names
+//!   (`arn:aws:secretsmanager:…:secret:…`). The value is whole (#360): in quotes,
 //!   up to the closing quote, spaces included, also when it starts on the
 //!   next line (`"password":\n  "…"`; past a blank line only after a name in
 //!   quotes or a `=`, not after a label of prose); out of quotes, up to the
@@ -158,7 +159,7 @@ fn scan_with(text: &str, braces: &Braces<'_>) -> Vec<Secret> {
         .iter()
         .enumerate()
         .filter(|(_, (_, tok))| tok.contains(['=', ':']))
-        .flat_map(|(i, &(_, tok))| named_pairs(tok).map(move |pair| (i, pair)))
+        .flat_map(|(i, &(pos, tok))| named_pairs(text, pos, tok).map(move |pair| (i, pair)))
         .collect();
     let mut assigning: Vec<(usize, usize)> = Vec::new();
     for &(i, _) in &named {
@@ -894,10 +895,10 @@ struct Pair {
     until: Option<usize>,
 }
 
-/// The pairs of the word `tok` whose name sounds secret: those of [`pairs`],
+/// The pairs of the word `tok`, at `pos` in `text`, whose name sounds secret: those of [`pairs`],
 /// then those after a prefix ([`prefixed_pairs`]). The separator is not that
 /// of a path: `token::decode` is none (#283).
-fn named_pairs(tok: &str) -> impl Iterator<Item = Pair> + '_ {
+fn named_pairs<'a>(text: &'a str, pos: usize, tok: &'a str) -> impl Iterator<Item = Pair> + 'a {
     pairs(tok)
         .filter_map(|(at, pair)| {
             let sep_at = pair.find(['=', ':'])?;
@@ -909,18 +910,19 @@ fn named_pairs(tok: &str) -> impl Iterator<Item = Pair> + '_ {
                 until: None,
             })
         })
-        .chain(prefixed_pairs(tok))
+        .chain(prefixed_pairs(text, pos, tok))
 }
 
-/// The pairs of the word `tok` that start after a `:` in it and whose name
+/// The pairs of the word `tok`, at `pos` in `text`, that start after a `:` in it and whose name
 /// sounds secret (#690: `config:senha=…`, `1:file:password=…`), but not
-/// after the `::` of a path nor the `:` of a URL's scheme. The name goes to
+/// after the `::` of a path nor the `:` of a URL's scheme, nor where an ARN
+/// says its kind of resource ([`arn_resource`]). The name goes to
 /// the next `=` or `:`, and holds no `?`, `&` or `#`, which start a pair of
 /// their own ([`pairs`]). The value goes as far as that of the pair the `:`
 /// is in: to the end of the word (but see [`form_value`]) or, past a `?`,
 /// `&` or `#`, to the next `&`; and it ends before the next of these pairs,
 /// so a word of many costs what reading it once does.
-fn prefixed_pairs(tok: &str) -> Vec<Pair> {
+fn prefixed_pairs(text: &str, pos: usize, tok: &str) -> Vec<Pair> {
     let query = tok.find(['?', '&', '#']).unwrap_or(tok.len());
     let mut out: Vec<Pair> = Vec::new();
     for (colon, _) in tok.match_indices(':') {
@@ -936,6 +938,9 @@ fn prefixed_pairs(tok: &str) -> Vec<Pair> {
         if !value.starts_with(['=', ':']) || value.starts_with("::") || !secret_name(key) {
             continue;
         }
+        if value.starts_with(':') && arn_resource(&text[..pos + colon]) {
+            continue;
+        }
         if let Some(last) = out.last_mut() {
             last.until = Some(colon);
         }
@@ -947,6 +952,36 @@ fn prefixed_pairs(tok: &str) -> Vec<Pair> {
         });
     }
     out
+}
+
+/// Whether what follows `before` and a `:` is the resource of an AWS ARN
+/// (`arn:partition:service:region:account:resource`), whose first word is
+/// its kind: the `secret` of `arn:aws:secretsmanager:…:secret:prod/db-…`
+/// names an identifier, not a value (the review of 938d23b). Only that field:
+/// a name further on, or one with `=`, is still an assignment. A field may
+/// be a placeholder with `:` of its own (`${AWS::Region}`, `<account>`).
+/// Reads back at most 256 characters, so a word of many names costs no more
+/// than its length.
+fn arn_resource(before: &str) -> bool {
+    let mut colons = 0;
+    let mut depth = 0u32;
+    for (i, c) in before.char_indices().rev().take(256) {
+        match c {
+            '}' | '>' => depth += 1,
+            '{' | '<' => depth = depth.saturating_sub(1),
+            ':' if depth == 0 => {
+                colons += 1;
+                if colons == 4 {
+                    return before[..i]
+                        .strip_suffix("arn")
+                        .is_some_and(|b| !b.ends_with(|c: char| c.is_alphanumeric() || c == '_'));
+                }
+            }
+            c if c.is_whitespace() || matches!(c, '"' | '\'' | '`') => return false,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Where a value starts: the byte `at` of the text just after the separator
@@ -6109,6 +6144,35 @@ mod tests {
             "limits:max_tokens=1024",
         ] {
             assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
+        }
+    }
+
+    #[test]
+    fn the_resource_of_an_arn_is_no_assignment() {
+        // The review of 938d23b: an ARN names a secret, it does not hold it.
+        for text in [
+            "arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/db-a1B2c3",
+            "arn:aws-us-gov:secretsmanager:us-gov-west-1:123456789012:secret:db-a1B2c3",
+            "DB_ARN=arn:aws:secretsmanager:us-east-1:123456789012:secret:db-a1B2c3",
+            "main.tf:12:arn:aws:secretsmanager:us-east-1:123456789012:secret:db-a1B2c3",
+            r#"{"Resource":"arn:aws:secretsmanager:*:*:secret:prod/db-a1B2c3"}"#,
+            "arn:aws:secretsmanager:us-east-1:123456789012:secret:db-a1B2c3:password::",
+            "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:db-a1B2c3",
+            "arn:aws:secretsmanager:<region>:123456789012:secret:db-a1B2c3",
+        ] {
+            assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
+            assert!(refuse("the body", text).is_ok(), "{text}");
+        }
+        // Only that field, only with `:`, only in an ARN.
+        for text in [
+            "arn:aws:iam::123456789012:role/x:password:hunter2024",
+            "arn:aws:iam::123456789012:password=hunter22",
+            "arn:password:hunter2024",
+            "barn:a:b:c:d:secret:hunter2024",
+            "a:b:c:d:e:secret:hunter2024",
+            "arn:aws:s3:::x a:secret:hunter2024",
+        ] {
+            assert_eq!(scan(text).len(), 1, "{text}: {:?}", scan(text));
         }
     }
 
