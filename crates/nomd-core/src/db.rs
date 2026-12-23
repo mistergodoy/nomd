@@ -974,27 +974,93 @@ pub fn backup_dir(conn: &Connection) -> Option<PathBuf> {
     Some(Path::new(path).parent()?.join(BACKUP_DIR))
 }
 
+/// What the name of a copy being written ends with, after the name it will
+/// have: [`backups`] and `nomd backup --list` pass over it.
+const UNFINISHED: &str = "tmp";
+/// How long since its last write an unfinished copy is left by a process
+/// that died, not being written by another.
+const UNFINISHED_KEEP: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
 /// Consistent copy with `VACUUM INTO` (never a file copy: the WAL may hold
 /// committed pages), named `<prefix>-<UTC time>.db`. Keeps the `keep`
 /// newest backups with that prefix. Returns the new file.
+///
+/// It has that name only once whole (#298): it is written as
+/// `<name>.db.tmp`, so a copy a dead process left halfway is not taken for
+/// the day's backup, nor for one of the `keep`.
 pub fn backup(conn: &Connection, prefix: &str, keep: usize) -> Result<PathBuf> {
     let dir =
         backup_dir(conn).ok_or_else(|| Error::invalid("an in-memory database has no backups"))?;
     std::fs::create_dir_all(&dir)?;
+    remove_unfinished(&dir);
     let stamp: String =
         conn.query_row("SELECT strftime('%Y%m%d-%H%M%S','now')", [], |r| r.get(0))?;
-    let mut file = dir.join(format!("{prefix}-{stamp}.db"));
-    let mut n = 1;
-    while file.exists() {
-        n += 1;
-        file = dir.join(format!("{prefix}-{stamp}-{n}.db"));
+    let (file, unfinished) = reserve(&dir, &format!("{prefix}-{stamp}"))?;
+    if let Err(e) = write_copy(conn, &unfinished, &file) {
+        let _ = std::fs::remove_file(&unfinished);
+        return Err(e);
     }
-    let target = file
+    rotate(&dir, prefix, keep)?;
+    Ok(file)
+}
+
+/// The first free name for a copy, `<stem>.db` or `<stem>-<n>.db`, and the
+/// empty file it is written in. Creating that file is what takes the name:
+/// of two processes, one does; and as the copy leaves it only by becoming
+/// `<name>.db`, whoever creates it next sees that one.
+fn reserve(dir: &Path, stem: &str) -> Result<(PathBuf, PathBuf)> {
+    let mut n = 1;
+    loop {
+        let name = match n {
+            1 => format!("{stem}.db"),
+            n => format!("{stem}-{n}.db"),
+        };
+        let file = dir.join(&name);
+        let unfinished = dir.join(format!("{name}.{UNFINISHED}"));
+        match std::fs::File::create_new(&unfinished) {
+            Ok(_) if !file.exists() => return Ok((file, unfinished)),
+            Ok(_) => std::fs::remove_file(&unfinished)?,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+        n += 1;
+    }
+}
+
+/// Copies the database into `unfinished` (empty, which `VACUUM INTO`
+/// takes), and names it `file` once it is on the disk.
+fn write_copy(conn: &Connection, unfinished: &Path, file: &Path) -> Result<()> {
+    let target = unfinished
         .to_str()
         .ok_or_else(|| Error::invalid("backup path is not valid UTF-8"))?;
     conn.execute("VACUUM INTO ?1", [target])?;
-    rotate(&dir, prefix, keep)?;
-    Ok(file)
+    // To write: Windows flushes no file open only to read.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(unfinished)?
+        .sync_all()?;
+    std::fs::rename(unfinished, file)?;
+    Ok(())
+}
+
+/// Removes the copies processes that died left halfway
+/// ([`UNFINISHED_KEEP`]). One that cannot be removed does not keep a new
+/// copy from being made: the next backup tries again.
+fn remove_unfinished(dir: &Path) {
+    let suffix = format!(".db.{UNFINISHED}");
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let ours = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.ends_with(&suffix));
+        let left = || {
+            let written = entry.metadata().and_then(|m| m.modified()).ok()?;
+            Some(written.elapsed().ok()? > UNFINISHED_KEEP)
+        };
+        if ours && left() == Some(true) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Backups with `prefix`, newest first.
@@ -1036,7 +1102,11 @@ fn backup_order(path: &Path, start: &str) -> (String, u64) {
 
 fn rotate(dir: &Path, prefix: &str, keep: usize) -> Result<()> {
     for old in backups(dir, prefix)?.into_iter().skip(keep.max(1)) {
-        std::fs::remove_file(old)?;
+        match std::fs::remove_file(old) {
+            // Another process's rotation took it.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            done => done?,
+        }
     }
     Ok(())
 }

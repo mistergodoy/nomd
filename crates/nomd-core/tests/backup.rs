@@ -1,5 +1,9 @@
 use nomd_core::{Actor, Kind, NewItem, Store, db};
 use rusqlite::Connection;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Barrier, Mutex};
+use std::time::{Duration, SystemTime};
 
 #[test]
 fn backups_are_consistent_copies_and_rotate() {
@@ -109,4 +113,102 @@ fn migrating_an_old_database_backs_it_up_first() {
             .len(),
         1
     );
+}
+
+/// Names in `dir`, in order.
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// #298: while it is written, a copy is under a name that is no backup's;
+/// stopped midway, it leaves nothing, and the day's backup is still due.
+#[test]
+fn a_copy_stopped_midway_is_no_backup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut conn = db::open(&tmp.path().join("state.db")).unwrap();
+    let dir = db::backup_dir(&conn).unwrap();
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (d, into) = (dir.clone(), seen.clone());
+    conn.progress_handler(
+        1,
+        Some(move || {
+            let now = names(&d);
+            let copying = !now.is_empty();
+            if copying {
+                into.lock().unwrap().extend(now);
+            }
+            copying
+        }),
+    )
+    .unwrap();
+    assert!(db::daily_backup(&conn).is_err());
+    conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+
+    let seen = seen.lock().unwrap();
+    assert!(!seen.is_empty());
+    assert!(seen.iter().all(|n| n.ends_with(".db.tmp")), "{seen:?}");
+    assert!(names(&dir).is_empty());
+    assert!(db::daily_backup(&conn).unwrap().is_some());
+}
+
+/// #298: the half copy of a process that died does not count as the day's
+/// backup; it is removed once no process can still be writing it.
+#[test]
+fn a_half_copy_left_behind_is_not_the_backup_of_the_day() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(&tmp.path().join("state.db"), Actor::default()).unwrap();
+    let conn = s.connection();
+    let dir = db::backup_dir(conn).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let (old, recent) = (
+        "daily-29991231-000000.db.tmp",
+        "daily-29991231-000001.db.tmp",
+    );
+    for name in [old, recent] {
+        std::fs::write(dir.join(name), "half").unwrap();
+    }
+    std::fs::File::options()
+        .write(true)
+        .open(dir.join(old))
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(2 * 60 * 60))
+        .unwrap();
+
+    let made = db::daily_backup(conn).unwrap().expect("still due");
+    let made = made.file_name().unwrap().to_str().unwrap();
+    assert_eq!(names(&dir), [made, recent]);
+}
+
+/// #298: backups at the same moment each get their own name, and are whole.
+#[test]
+fn backups_at_the_same_moment_do_not_share_a_name() {
+    const AT_ONCE: usize = 8;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("state.db");
+    drop(Store::open(&path, Actor::default()).unwrap());
+    let start = Barrier::new(AT_ONCE);
+    let made: HashSet<PathBuf> = std::thread::scope(|scope| {
+        let all: Vec<_> = (0..AT_ONCE)
+            .map(|_| {
+                scope.spawn(|| {
+                    let conn = Connection::open(&path).unwrap();
+                    start.wait();
+                    db::backup(&conn, "manual", AT_ONCE).unwrap()
+                })
+            })
+            .collect();
+        all.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    assert_eq!(made.len(), AT_ONCE);
+    assert_eq!(names(&tmp.path().join(db::BACKUP_DIR)).len(), AT_ONCE);
+    for copy in made {
+        let copy = Connection::open(copy).unwrap();
+        assert_eq!(db::user_version(&copy).unwrap(), db::schema_version());
+    }
 }
