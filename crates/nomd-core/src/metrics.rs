@@ -266,9 +266,9 @@ pub struct Injection {
     pub text: Option<String>,
     /// Only the title line went in.
     pub title_only: bool,
-    /// For a `text` entry, what it is: `guide`, `preamble`, `heading`,
-    /// `project` (the brief), `open session`, `index`, `note`, `verify`,
-    /// `stop` or `instructions` (the MCP server's).
+    /// For a `text` entry, what it is: the name ([`Piece::as_str`]) of one
+    /// of the pieces [`Piece`] lists, the only names this version records. A
+    /// name outside it was recorded by another version.
     pub piece: Option<String>,
     /// The subagent whose conversation it reached; `None` for the main
     /// one (#146).
