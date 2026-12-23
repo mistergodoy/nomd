@@ -329,13 +329,13 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::time::SystemTime;
 
-use globset::Glob;
+use globset::{Glob, GlobMatcher};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::draft::epoch_ms;
 use crate::model::{Item, Kind, Rule, RuleTrigger, Status};
 use crate::search::{any_of, name_terms, terms};
-use crate::{ItemFilter, Result, Store, TodoView, render};
+use crate::{Error, ItemFilter, Result, Store, TodoView, render};
 
 /// Estimates how many tokens a text costs. Behind a trait so a real
 /// tokenizer can replace the estimate.
@@ -1429,6 +1429,18 @@ pub(crate) fn command_cost(r: &Rule, counter: &dyn TokenCounter) -> usize {
         + counter.tokens(&format!("{}\n", render::rule_line(r)))
 }
 
+/// What matches the paths a rule's scope is about: `None` for `project`
+/// and `global`, which are about no path. An error is a scope that is not
+/// a valid glob: the rule would never come by a path (#308).
+pub(crate) fn scope_matcher(
+    scope: &str,
+) -> std::result::Result<Option<GlobMatcher>, globset::Error> {
+    if matches!(scope, "global" | "project") {
+        return Ok(None);
+    }
+    Ok(Some(Glob::new(scope)?.compile_matcher()))
+}
+
 /// A rule's line where it is only named (#251): the index of what did not
 /// fit and the start's list of the rules that are not `always` (#170). Its
 /// id, its scope and the start of its text, never the whole text: a rule
@@ -2344,8 +2356,8 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let items: Vec<Item> = ids
             .iter()
-            .filter_map(|id| self.get_item(*id).ok())
-            .collect();
+            .map(|id| self.get_item(*id))
+            .collect::<Result<_>>()?;
         if items.is_empty() {
             return Ok(None);
         }
@@ -2711,16 +2723,19 @@ impl Store {
         // Closed work, discarded and archived only when cited (a path also
         // finds them).
         let mut items: HashMap<i64, Item> = HashMap::new();
-        scores.retain(|&id, _| {
-            let Ok(item) = self.get_item(id) else {
-                return false;
-            };
-            let keep = cited.contains(&id) || enters_uncited(&item);
-            if keep {
-                items.insert(id, item);
+        for &id in scores.keys() {
+            match self.get_item(id) {
+                Ok(item) => {
+                    if cited.contains(&id) || enters_uncited(&item) {
+                        items.insert(id, item);
+                    }
+                }
+                // A `#N` in the message that is no item of this project.
+                Err(Error::NotFound(_)) => {}
+                Err(e) => return Err(e),
             }
-            keep
-        });
+        }
+        scores.retain(|id, _| items.contains_key(id));
 
         // ---- rules
         let mut rule_scores: HashMap<i64, f64> = HashMap::new();
@@ -2739,10 +2754,9 @@ impl Store {
             if r.always {
                 rule_scores.insert(r.id, ALWAYS_RULE);
                 rule_why.entry(r.id).or_default().insert(Signal::AlwaysRule);
-            } else if !matches!(r.scope.as_str(), "global" | "project")
-                && let Ok(glob) = Glob::new(&r.scope)
-            {
-                let m = glob.compile_matcher();
+            } else if let Ok(Some(m)) = scope_matcher(&r.scope) {
+                // An invalid scope, stored before they were refused (#308),
+                // does not take the context down: `nomd verify` names it.
                 let s = if prompt_paths.iter().any(|p| m.is_match(p)) {
                     Some((PATH_IN_PROMPT, Signal::PathInPrompt))
                 } else if rule_changed.iter().any(|p| m.is_match(normalize_path(p))) {
@@ -3154,9 +3168,7 @@ impl Store {
             if s < THRESHOLD || other == id {
                 continue;
             }
-            let Ok(i) = self.get_item(other) else {
-                continue;
-            };
+            let i = self.get_item(other)?;
             if !matches!(i.kind, Kind::Decision | Kind::Note)
                 || !enters_uncited(&i)
                 || b.already(Target::Item(other), &i.updated_at)?

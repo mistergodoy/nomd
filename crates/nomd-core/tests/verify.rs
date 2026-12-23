@@ -389,3 +389,43 @@ fn a_note_of_the_slow_checks_goes_once_it_is_settled() {
     assert_eq!(s.upkeep_notes().unwrap(), Vec::<String>::new());
     assert_eq!(s.search("busca", 5).unwrap().len(), 1);
 }
+
+/// #308: a scope that is not a valid glob is refused in a new rule and in
+/// an edit; one stored before that is named, and holds back neither the
+/// other fields nor the context.
+#[test]
+fn a_rule_scope_that_is_no_glob_is_refused_and_an_old_one_reported() {
+    use nomd_core::RulePatch;
+    const BAD: &str = "crates/[nomd/**";
+    let scope = |v: &str| RulePatch {
+        scope: Some(v.into()),
+        ..Default::default()
+    };
+    let mut s = store();
+    let e = s.create_rule(BAD, "Test it", false).unwrap_err();
+    assert!(e.to_string().contains("not a valid path glob"), "{e}");
+    let id = s.create_rule("crates/nomd/**", "Test it", false).unwrap();
+    let e = s.update_rule(id, scope(BAD)).unwrap_err();
+    assert!(e.to_string().contains("not a valid path glob"), "{e}");
+    assert_eq!(s.verify(None, CHECK).unwrap(), []);
+
+    sql(
+        &s,
+        &format!("UPDATE rules SET scope = '{BAD}' WHERE id = {id}"),
+    );
+    let f = s.verify(None, CHECK).unwrap();
+    let found = find(&f, "rules").unwrap();
+    assert_eq!(found.severity, Severity::Warning);
+    assert!(!found.fixable, "{found:?}");
+    assert!(
+        found.message.contains(&format!("nomd rule edit {id} ")),
+        "{found:?}"
+    );
+    let text = RulePatch {
+        text: Some("Test it twice".into()),
+        ..Default::default()
+    };
+    assert!(s.update_rule(id, text).unwrap());
+    assert!(s.update_rule(id, scope("crates/**")).unwrap());
+    assert_eq!(s.verify(None, CHECK).unwrap(), []);
+}

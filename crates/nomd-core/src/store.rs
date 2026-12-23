@@ -5397,6 +5397,18 @@ pub fn conversation_holder(session_id: i64, agent: Option<&str>) -> String {
     }
 }
 
+/// Refuses a rule's scope that is not a valid glob (#308): no path would
+/// ever bring the rule.
+fn check_scope(scope: &str) -> Result<()> {
+    match crate::context::scope_matcher(scope) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(Error::invalid(format!(
+            "the rule's scope is not a valid path glob: {e} (use project, global or a glob \
+             such as src/parser/**)"
+        ))),
+    }
+}
+
 /// `rules.triggers` for `triggers` (#202): one per line, repeats dropped;
 /// `None` for none. Refuses a blank one, one with a line break, and a
 /// command pattern that never matches (#332,
@@ -6483,7 +6495,8 @@ impl Store {
     /// [`Store::create_rule`] with what brings the rule at the right
     /// moment (#202, [`Store::set_rule_triggers`]). A command trigger is
     /// refused on a rule too long to come whole before the command (#251),
-    /// and one that never matches a command (#332).
+    /// and one that never matches a command (#332). So is a scope that is
+    /// not a valid glob (#308).
     pub fn create_rule_with(
         &mut self,
         scope: &str,
@@ -6498,6 +6511,7 @@ impl Store {
         }
         secrets::refuse("the rule", text)?;
         secrets::refuse("the rule's scope", scope)?;
+        check_scope(scope)?;
         let stored = triggers_text(triggers)?;
         self.write(|w| {
             w.conn.execute(
@@ -6596,7 +6610,8 @@ impl Store {
     /// Changes rule `id` (#717): the fields given, in one write, with an
     /// event for each that is not already so. False when none is. The new
     /// text, scope and triggers are checked as a new rule's are (a secret
-    /// in any is refused, #725), and the rule as it ends is
+    /// in any is refused, #725, and so is a new scope that is not a valid
+    /// glob, #308), and the rule as it ends is
     /// refused when a command trigger would bring it and it is too long
     /// to come whole before the command (#251). A conversation that got
     /// the rule before gets it again, by the events.
@@ -6624,6 +6639,10 @@ impl Store {
                 .ok_or_else(|| Error::invalid(format!("rule {id} not found")))?;
             let new_text = text.unwrap_or_else(|| cur.text.clone());
             let new_scope = scope.unwrap_or_else(|| cur.scope.clone());
+            // One stored before the check does not hold back the other fields.
+            if new_scope != cur.scope {
+                check_scope(&new_scope)?;
+            }
             let new_always = patch.always.unwrap_or(cur.always);
             let new_active = patch.active.unwrap_or(cur.active);
             let new_triggers = triggers.unwrap_or_else(|| cur_triggers.clone());

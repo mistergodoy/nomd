@@ -23,7 +23,8 @@
 //! resolve (`branch.rs`), branches written to after being resolved,
 //! worktrees gone (the focus of one that was moved follows it, by its
 //! branch; sessions left open in one that was removed are ended), tags
-//! that are not topics, and
+//! that are not topics, active rules whose scope is not a valid glob, which
+//! no path brings (stored before they were refused, #308), and
 //! keys, tokens or passwords stored before nomd refused them ([`crate::secrets`]):
 //! in what was written on purpose always, in the captured messages, injected
 //! texts, log of calls, review rounds and history only in the full run (`--fix` masks them; for the
@@ -986,6 +987,22 @@ impl Store {
                     ),
                     None,
                 );
+            }
+
+            // ---- rules no path can bring (#308; an always rule needs none)
+            for r in self.list_rules(false)?.iter().filter(|r| !r.always) {
+                if let Err(e) = crate::context::scope_matcher(&r.scope) {
+                    push(
+                        Severity::Warning,
+                        "rules",
+                        format!(
+                            "the scope of R{id} is not a valid path glob, so no path brings \
+                             the rule: {e}. Fix it: nomd rule edit {id} --scope GLOB",
+                            id = r.id
+                        ),
+                        None,
+                    );
+                }
             }
 
             // ---- images whose file is gone from files/

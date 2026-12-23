@@ -2621,3 +2621,39 @@ fn a_command_pattern_that_never_matches_is_refused() {
             .unwrap_or_else(|e| panic!("{pattern}: {e}"));
     }
 }
+
+/// #308: an item that cannot be read fails the context instead of leaving
+/// it out in silence; a number cited that is no item is still nothing.
+#[test]
+fn an_item_that_cannot_be_read_is_an_error_not_an_empty_context() {
+    let mut s = store();
+    s.start_session(Some("cc-1")).unwrap();
+    let work = s
+        .create_item(NewItem::new(Kind::Task, "Write the tokenizer cache"))
+        .unwrap();
+    let note = s
+        .create_item(NewItem::new(
+            Kind::Note,
+            "The tokenizer cache is keyed by hash",
+        ))
+        .unwrap();
+    s.link(work, LinkKind::Related, note).unwrap();
+    let ask = |s: &mut Store, q: &str| s.context_prompt(q, &[], PROMPT_BUDGET, &DEFAULT_COUNTER);
+    ask(&mut s, "look at #999").unwrap();
+    assert!(s.compact_instructions().unwrap().is_some());
+
+    // Text that is not UTF-8 in a column only the read of the item takes.
+    s.connection()
+        .execute(
+            "UPDATE items SET created_at = CAST(x'ff' AS TEXT) WHERE id = ?1",
+            [note],
+        )
+        .unwrap();
+    assert!(s.get_item(note).is_err());
+    assert!(ask(&mut s, &format!("look at #{note}")).is_err());
+    assert!(s.compact_instructions().is_err());
+    assert!(
+        s.context_related(work, "MCP claim", &DEFAULT_COUNTER, None)
+            .is_err()
+    );
+}

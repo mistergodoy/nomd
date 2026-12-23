@@ -199,6 +199,7 @@ main` after an init on `master`), `nomd verify --fix` follows the rename;
 - `nomd verify [--fix] [--quick]`: SQLite integrity, foreign keys, FTS
   consistency, stale search columns, dependency cycles, claims on items
   that are not started work, decisions and notes neither open nor discarded,
+  rules whose scope is not a valid glob,
   stale claims and sessions, branches to resolve, the markdown archive against its inventory.
   The findings `--fix` repairs are marked `(fixable)`, and it is suggested
   only when one is; with `--fix` they come back `(fixed)`, or `(repair
