@@ -4,7 +4,8 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use nomd_core::{Actor, OpenedBy, Status, Store, db};
+use nomd_core::verify::VerifyOptions;
+use nomd_core::{Actor, ItemPatch, Kind, OpenedBy, Status, Store, db};
 use rusqlite::{Connection, OptionalExtension};
 
 /// A database left at `version` by an older binary, in WAL mode like the
@@ -486,6 +487,85 @@ fn superseded_knowledge_with_work_open_under_it_goes_back_to_open() {
     assert!(six.closed_at.is_some());
     assert_eq!(status_change(6), changed("in_progress", "discarded"));
     assert_eq!(s.get_item(8).unwrap().status, Status::Open);
+}
+
+/// #295: until v17 a claim left the item open. 0018 keeps those rows, and
+/// its trigger refuses to change their kind. `verify` finds the claims and,
+/// with `fix`, releases them, in the history; the claim of started work
+/// stays. A decision left in a state of work is reported, not changed.
+#[test]
+fn a_claim_on_an_open_item_from_before_0018_is_released_by_verify() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("state.db");
+    let conn = old_database(&path, 17);
+    conn.execute_batch(
+        "INSERT INTO sessions(id, started_at, ended_at) VALUES
+           (1, '2020-01-01T00:00:00Z', '2020-01-02T00:00:00Z');
+         INSERT INTO items(id, kind, title, status, claimed_by, claimed_at, search_title) VALUES
+           (2, 'task', 'By name', 'open', 'cli', strftime('%Y-%m-%dT%H:%M:%SZ','now'), 'by name'),
+           (3, 'task', 'Ended', 'open', 'session-1', '2020-01-01T00:00:00Z', 'ended'),
+           (4, 'note', 'Known', 'open', 'cli', '2020-01-01T00:00:00Z', 'known'),
+           (5, 'bug', 'Started', 'in_progress', 'cli',
+            strftime('%Y-%m-%dT%H:%M:%SZ','now'), 'started'),
+           (6, 'decision', 'Decided', 'open', NULL, NULL, 'decided');",
+    )
+    .unwrap();
+    drop(conn);
+
+    let mut s = Store::open(&path, Actor::default()).unwrap();
+    // As an edit outside the core would leave it.
+    s.connection()
+        .execute_batch(
+            "INSERT INTO meta(key, value) VALUES ('restoring', '1');
+             UPDATE items SET status = 'in_progress' WHERE id = 6;
+             DELETE FROM meta WHERE key = 'restoring';",
+        )
+        .unwrap();
+    let to_bug = || ItemPatch {
+        kind: Some(Kind::Bug),
+        ..ItemPatch::default()
+    };
+    assert!(s.update_item(2, to_bug()).is_err(), "the trigger refuses");
+
+    let run = |s: &mut Store, fix| {
+        s.verify(None, VerifyOptions { full: true, fix })
+            .unwrap()
+            .into_iter()
+            .filter(|f| ["claims", "item states"].contains(&f.check))
+            .collect::<Vec<_>>()
+    };
+    let found = run(&mut s, false);
+    // Each once: neither as a claim of an ended session nor as an old one.
+    assert_eq!(found.len(), 2, "{found:?}");
+    let state = found.iter().find(|f| f.check == "item states").unwrap();
+    assert!(state.message.contains("#6 (decision, in_progress)"));
+    assert!(!state.fixable);
+    let claims = found.iter().find(|f| f.check == "claims").unwrap();
+    assert!(claims.message.ends_with("#2, #3, #4"), "{claims:?}");
+    assert!(claims.fixable && !claims.fixed);
+
+    let fixed = run(&mut s, true);
+    assert!(fixed.iter().any(|f| f.check == "claims" && f.fixed));
+    for (id, holder) in [(2, "cli"), (3, "session-1"), (4, "cli")] {
+        let item = s.get_item(id).unwrap();
+        assert_eq!((item.status, item.claimed_by), (Status::Open, None));
+        let events = s.item_events(id).unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| e.field.as_deref() == Some("claimed_by")
+                    && e.old_value.as_deref() == Some(holder)
+                    && e.new_value.is_none()),
+            "{events:?}"
+        );
+    }
+    assert_eq!(s.get_item(5).unwrap().claimed_by.as_deref(), Some("cli"));
+    s.update_item(2, to_bug()).unwrap();
+
+    // What the finding says to do settles it.
+    assert_eq!(s.get_item(6).unwrap().status, Status::InProgress);
+    s.set_status(6, Status::Open, None).unwrap();
+    assert_eq!(run(&mut s, false), []);
 }
 
 /// #362: 0026 keeps with each handoff the files it named. A handoff

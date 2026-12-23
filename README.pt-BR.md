@@ -214,7 +214,9 @@ branch base main` a troca à mão.
 
 - `nomd verify [--fix] [--quick]`: integridade do SQLite, chaves
   estrangeiras, consistência do FTS, colunas de busca desatualizadas, ciclos
-  de dependência, claims e sessões abandonados, branches a resolver, o
+  de dependência, claims em item que
+  não é trabalho começado, decisões e notas fora de aberta ou descartada,
+  claims e sessões abandonados, branches a resolver, o
   arquivo morto dos .md contra o inventário. Os achados que o `--fix`
   repara vêm marcados `(fixable)`, e ele só é sugerido quando há algum; com
   `--fix` eles voltam `(fixed)`, ou `(repair failed)` com código de saída

@@ -14,7 +14,10 @@
 //! `in_progress` untouched for 14+ days, sessions never ended (no hook
 //! and no call for more than a day, or their transcript deleted: a client
 //! of the MCP server with no hooks shows it is alive only by its calls,
-//! #296), claims of ended sessions, claims 3+ days old, the base branch
+//! #296), claims on what holds none (an open item claimed before v18) and
+//! decisions or notes neither open nor discarded, which the triggers of v18
+//! refuse only in new writes (#295), claims of ended sessions, claims 3+
+//! days old, the base branch
 //! registered as a branch with pending writes (#330), the base branch
 //! gone from the repository (renamed, it is followed; #269), branches to
 //! resolve (`branch.rs`), branches written to after being resolved,
@@ -46,7 +49,7 @@
 //!
 //! With `fix`, only safe repairs are made: rebuilding the search index,
 //! ending those sessions (and releasing their claims), releasing claims of
-//! ended sessions, taking the base out of the branches, making the branch
+//! ended sessions and those on what holds none, taking the base out of the branches, making the branch
 //! the base was renamed to the base, and marking branches the repository
 //! shows as merged. The rest is reported. Each finding says whether `fix`
 //! has a repair for it ([`Finding::fixable`], #383), so `nomd verify`
@@ -1029,6 +1032,35 @@ impl Store {
                 );
             }
 
+            // ---- knowledge in a state of work (#295): the triggers of v18
+            // check new writes only. Whether it still holds is for whoever
+            // reads it to say, so it is only reported.
+            let knowledge: Vec<String> = self
+                .connection()
+                .prepare(
+                    "SELECT id, kind, status FROM items
+                  WHERE kind IN ('decision','note') AND status NOT IN ('open','discarded')
+                  ORDER BY id",
+                )?
+                .query_map([], |r| {
+                    let (id, kind, status): (i64, String, String) =
+                        (r.get(0)?, r.get(1)?, r.get(2)?);
+                    Ok(format!("#{id} ({kind}, {status})"))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            if !knowledge.is_empty() {
+                push(
+                    Severity::Warning,
+                    "item states",
+                    format!(
+                        "decisions or notes neither open nor discarded: {}; set each one open \
+                         if it still holds, discarded if not (set_status)",
+                        knowledge.join(", ")
+                    ),
+                    None,
+                );
+            }
+
             // ---- sessions left open
             let open: Vec<i64> = self
                 .connection()
@@ -1095,6 +1127,41 @@ impl Store {
             }
 
             // ---- claims
+            // On what holds none (#295): until v17 a claim left the item
+            // open, and 0018 kept those rows; its trigger then refuses a
+            // change of their kind. Released and not started: a claim that
+            // old says nothing of work going on. The test is that of the
+            // trigger `items_claim_on_started_work`. Before the other two,
+            // which leave these out.
+            let misplaced: Vec<(i64, String)> = self
+                .connection()
+                .prepare(
+                    "SELECT id, claimed_by FROM items
+                  WHERE claimed_by IS NOT NULL
+                    AND (kind NOT IN ('task','bug','debt')
+                         OR status NOT IN ('in_progress','blocked','review','awaiting_owner'))
+                  ORDER BY id",
+                )?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let misplaced_ids: Vec<i64> = misplaced.iter().map(|m| m.0).collect();
+            if !misplaced.is_empty() {
+                let mut fixed = opts.fix;
+                if opts.fix {
+                    for (id, holder) in &misplaced {
+                        fixed &= self.release_for_upkeep(*id, holder).is_ok();
+                    }
+                }
+                push(
+                    Severity::Warning,
+                    "claims",
+                    format!(
+                        "claims on items that are not started work: {}",
+                        ids(&misplaced_ids)
+                    ),
+                    Some(fixed),
+                );
+            }
             let orphan: Vec<(i64, String)> = self
                 .connection()
                 .prepare(
@@ -1105,6 +1172,10 @@ impl Store {
                 )?
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<rusqlite::Result<_>>()?;
+            let orphan: Vec<_> = orphan
+                .into_iter()
+                .filter(|(id, _)| !misplaced_ids.contains(id))
+                .collect();
             if !orphan.is_empty() {
                 let mut fixed = opts.fix;
                 if opts.fix {
@@ -1130,7 +1201,7 @@ impl Store {
                 .collect::<rusqlite::Result<_>>()?;
             let old: Vec<_> = old
                 .into_iter()
-                .filter(|(id, _)| !orphan.iter().any(|o| o.0 == *id))
+                .filter(|(id, _)| !misplaced_ids.contains(id) && !orphan.iter().any(|o| o.0 == *id))
                 .collect();
             if !old.is_empty() {
                 let list: Vec<String> = old.iter().map(|(i, h)| format!("#{i} ({h})")).collect();
