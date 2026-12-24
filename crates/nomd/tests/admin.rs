@@ -141,6 +141,41 @@ fn a_discard_puts_back_its_handoffs_past_the_start_budget_from_the_cli() {
     }
 }
 
+/// #489: `nomd handoff` names the sessions whose handoff was left out of
+/// the start, with no room for it, while one that took the room is pending.
+#[test]
+fn the_handoffs_left_out_of_the_start_are_named() {
+    use nomd_core::{Actor, Kind, NewItem, Store};
+    let tmp = repo();
+    let d = tmp.path();
+    ok(d, &["handoff"]);
+    let mut s = Store::open(&d.join(".git/nomd/state.db"), Actor::default()).unwrap();
+    for words in [1000, 100, 10, 1] {
+        loop {
+            s.start_session(None).unwrap();
+            let full = s.record_session(&"word ".repeat(words), "go on").is_err();
+            s.end_session(None).unwrap();
+            if full {
+                break;
+            }
+        }
+    }
+    let said = "left out of the start";
+    assert!(!ok(d, &["handoff"]).contains(said));
+    let left = s.start_session(Some("left")).unwrap();
+    s.create_item(NewItem::new(Kind::Task, "Left behind"))
+        .unwrap();
+    s.end_session(None).unwrap();
+    let out = ok(d, &["handoff"]);
+    assert!(out.contains(said), "{out}");
+    assert!(out.contains(&format!("session(s) {left} (")), "{out}");
+    // The ones that took the room closed, it is of the past.
+    for h in s.pending_handoffs().unwrap() {
+        s.close_handoff(h.id).unwrap();
+    }
+    assert!(!ok(d, &["handoff"]).contains(said));
+}
+
 #[test]
 fn verify_backup_export() {
     let tmp = repo();

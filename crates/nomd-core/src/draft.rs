@@ -954,6 +954,22 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// The sessions whose handoff nomd recorded closed, with no room for it
+    /// at the start (#286), and which no one took over since: the start
+    /// never showed it. A handoff closed by hand is not one (#489).
+    pub fn handoffs_without_room(&self) -> Result<BTreeSet<i64>> {
+        let mut stmt = self.connection().prepare(
+            "SELECT s.id FROM sessions s
+              WHERE s.taken_over_at IS NOT NULL AND s.taken_over_by IS NULL
+                AND (SELECT e.new_value FROM events e
+                      WHERE e.target_type = 'session' AND e.target_id = CAST(s.id AS TEXT)
+                        AND e.field = 'taken_over'
+                      ORDER BY e.id DESC LIMIT 1) = ?1",
+        )?;
+        let rows = stmt.query_map([NO_ROOM], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Ended sessions whose handoff came from the draft and was never
     /// given to a model.
     pub fn sessions_to_summarize(&self) -> Result<Vec<i64>> {

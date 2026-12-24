@@ -305,6 +305,7 @@ pub fn pt(en: &str) -> Option<&'static str> {
         "pending" => "pendente",
         "taken over by {} {}" => "assumido pela {} em {}",
         "closed {}" => "fechado em {}",
+        "left out {}: no room at the start" => "deixado de fora em {}: sem espaço no início",
         "automatic" => "automático",
         "by the agent" => "pelo agente",
         "none" => "nenhum",

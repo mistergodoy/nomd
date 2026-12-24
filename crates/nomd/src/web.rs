@@ -1083,7 +1083,7 @@ fn start(store: &Store) -> Res {
         let _ = write!(c, "<p class=\"empty\">{}</p>", t("No pending handoff."));
     }
     for s in &pending {
-        c.push_str(&session_card(s));
+        c.push_str(&session_card(s, false));
     }
     let _ = write!(
         c,
@@ -1519,7 +1519,7 @@ fn handoff(store: &Store, q: &Query) -> Res {
         let _ = write!(c, "<p class=\"empty\">{}</p>", t("No pending handoff."));
     }
     for s in pending {
-        c.push_str(&session_card(s));
+        c.push_str(&session_card(s, false));
     }
     c.push_str("</section>");
     c.push_str(&open_sessions_section(store, branch)?);
@@ -1541,8 +1541,9 @@ fn handoff(store: &Store, q: &Query) -> Res {
             t("None among the sessions shown.")
         );
     }
+    let no_room = store.handoffs_without_room()?;
     for s in taken {
-        c.push_str(&session_card(s));
+        c.push_str(&session_card(s, no_room.contains(&s.id)));
     }
     c.push_str("</section>");
     Ok(layout(
@@ -3601,7 +3602,7 @@ fn session(store: &Store, id: i64, q: &Query) -> Res {
     c.push_str(&if s.ended_at.is_none() && s.summary.is_none() {
         open_session_card(store, &s)?
     } else {
-        session_card(&s)
+        session_card(&s, store.handoffs_without_room()?.contains(&id))
     });
 
     let _ = write!(
@@ -4682,7 +4683,9 @@ fn rule_triggers(triggers: &[RuleTrigger]) -> String {
     out
 }
 
-fn session_card(s: &Session) -> String {
+/// Session `s` and its handoff. `no_room`: nomd recorded it closed, with
+/// no room at the start (#489), and it says so instead of "closed".
+fn session_card(s: &Session, no_room: bool) -> String {
     let pending = s.taken_over_at.is_none();
     let mut head = format!(
         "<strong><a href=\"/session/{}\">{}</a></strong>",
@@ -4717,10 +4720,15 @@ fn session_card(s: &Session) -> String {
             );
         }
         (Some(at), None) => {
+            let at = esc(&render::time(at));
             let _ = write!(
                 head,
                 " <span class=\"badge st-done\">{}</span>",
-                tf("closed {}", &[&esc(&render::time(at))])
+                if no_room {
+                    tf("left out {}: no room at the start", &[&at])
+                } else {
+                    tf("closed {}", &[&at])
+                }
             );
         }
     }
@@ -4779,7 +4787,7 @@ fn session_card(s: &Session) -> String {
 /// A session still open: what its draft says so far.
 fn open_session_card(store: &Store, s: &Session) -> Res {
     let d = store.draft(s.id)?;
-    let mut out = session_card(s);
+    let mut out = session_card(s, false);
     out.truncate(out.len() - "</article>".len());
     let _ = write!(
         out,
@@ -6041,6 +6049,44 @@ mod tests {
         );
         assert!(rest.contains("badge st-open"));
         assert!(get(&s, "/").body.contains("Open sessions"));
+    }
+
+    /// A handoff nomd recorded closed, with no room at the start, says so
+    /// (#489): "closed" read as someone having closed it.
+    #[test]
+    fn a_handoff_left_out_of_the_start_says_why() {
+        let mut s = store();
+        let by_hand = s.handoffs(1).unwrap()[0].id;
+        s.set_session(None);
+        s.close_handoff(by_hand).unwrap();
+        // Handoffs until none fits, however short.
+        for words in [1000, 100, 10, 1] {
+            loop {
+                s.start_session(None).unwrap();
+                let full = s.record_session(&"word ".repeat(words), "go on").is_err();
+                s.end_session(None).unwrap();
+                if full {
+                    break;
+                }
+            }
+        }
+        let left = s.start_session(Some("ext-left")).unwrap();
+        s.create_item(NewItem::new(Kind::Task, "Left behind"))
+            .unwrap();
+        s.end_session(None).unwrap();
+        assert!(s.handoffs_without_room().unwrap().contains(&left));
+
+        for target in ["/handoff?limit=1000".to_owned(), format!("/session/{left}")] {
+            let body = get(&s, &target).body;
+            let card = body.split(&format!("id=\"s-{left}\"")).nth(1).unwrap();
+            let card = card.split("</header>").next().unwrap();
+            assert!(card.contains(": no room at the start</span>"), "{card}");
+        }
+        let body = get(&s, &format!("/session/{by_hand}")).body;
+        assert!(body.contains("badge st-done\">closed "), "{body}");
+        assert!(!body.contains("no room at the start"), "{body}");
+        let pt = get(&s, &format!("/pt/session/{left}")).body;
+        assert!(pt.contains(": sem espaço no início</span>"), "{pt}");
     }
 
     #[test]
