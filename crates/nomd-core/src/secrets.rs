@@ -41,7 +41,8 @@
 //!   `**ghp_…**`);
 //! - assignments to a secret-sounding name (`password=`, `senha:`,
 //!   `api_key=`, `GITHUB_TOKEN=`..., in camelCase too, `clientSecret:`, and
-//!   `PGPASSWORD=`, #359), also in a pair after `?`, `&` or `#`
+//!   `PGPASSWORD=`, #359; `pass` alone only where it is not the result of a
+//!   test, `PASS: TestLogin2`, `pass=12`), also in a pair after `?`, `&` or `#`
 //!   (a query string, a form body: `?api_key=…`, `user=bob&password=…`),
 //!   whose value ends at the next `&`, as that of a word's first pair does
 //!   when only pairs of a form follow it (`password=…&page=2`, #498), and
@@ -145,6 +146,18 @@ const SECRET_NAMES: &[&str] = &[
 /// (`PGPASSWORD`, `dbpassword`, #359): no other word ends in them, as
 /// `compass` does in `pass` and `desenha` in `senha`.
 const GLUED_NAMES: &[&str] = &["password", "passphrase", "passwd"];
+
+/// Names that end in one of [`SECRET_NAMES`] and are common in code for what
+/// is no secret (#359): a filter, a pass of a renderer, the token of the next
+/// page of a list. In snake_case, alone or as the last words of a name.
+const NOT_SECRET_NAMES: &[&str] = &[
+    "low_pass",
+    "high_pass",
+    "band_pass",
+    "render_pass",
+    "next_token",
+    "page_token",
+];
 
 /// Prefixes of ids that look random and are not secrets.
 const NOT_SECRET_PREFIXES: &[&str] = &["toolu_", "srvtoolu_", "msg_", "req_", "agent_"];
@@ -767,7 +780,8 @@ const NAME_TAIL: usize = 64;
 /// Whether `key` names a secret: one of [`SECRET_NAMES`], alone or as the
 /// last words of the name, set apart by `_`, `-`, `.` or the capitals of
 /// camelCase (`dbPassword`, `clientSecret`, #359), or one of
-/// [`GLUED_NAMES`] at its end (`PGPASSWORD`).
+/// [`GLUED_NAMES`] at its end (`PGPASSWORD`); but none of
+/// [`NOT_SECRET_NAMES`] (`renderPass`, `nextToken`).
 fn secret_name(key: &str) -> bool {
     // Only its end tells: a name asked for at each pair of a word, lowercased
     // whole each time, cost the square of the word's length (#695).
@@ -784,16 +798,54 @@ fn secret_name(key: &str) -> bool {
             .is_some_and(|rest| rest.ends_with(char::is_alphanumeric))
     });
     // As it is written too: `apiKey` is `apikey`, `PassWord` is `password`.
-    glued || ends_in_name(&plain) || ends_in_name(&snake_case(key))
+    if glued {
+        return true;
+    }
+    let snake = snake_case(key);
+    (ends_in_name(&plain, SECRET_NAMES) || ends_in_name(&snake, SECRET_NAMES))
+        && !ends_in_name(&snake, NOT_SECRET_NAMES)
 }
 
-/// Whether `key`, in snake_case, is one of [`SECRET_NAMES`] or ends in one
-/// after a `_` or a `.`.
-fn ends_in_name(key: &str) -> bool {
-    SECRET_NAMES.iter().any(|n| {
+/// Whether `key`, in snake_case, is one of `names` or ends in one after a
+/// `_` or a `.`.
+fn ends_in_name(key: &str, names: &[&str]) -> bool {
+    names.iter().any(|n| {
         key.strip_suffix(n)
             .is_some_and(|rest| rest.is_empty() || rest.ends_with(['_', '.']))
     })
+}
+
+/// Whether `v`, given to the name `key` after `sep`, is what a test gave and
+/// not a password (the review of 32fd947): `pass` alone also labels a result
+/// (`--- PASS: TestLogin2 (0.00s)` of `go test -v`, `PASS: test_2.sh`) and
+/// counts them (`PASS=12 WARN=0`, `pass=12,fail=3`). So after `:` it takes
+/// only a value in quotes, and not after a name with capitals out of quotes
+/// (`PASS: "adds 2 items"`); after `=`, out of quotes, no number. A name with
+/// more before it (`DB_PASS`) is no such label.
+fn test_result(key: &str, quoted_name: bool, sep: u8, quoted: bool, v: &str) -> bool {
+    // What a log may glue before the word: a line break written `\n`, and
+    // the end of a terminal's color (`ESC[32mPASS`).
+    let mut word = key;
+    if let Some(at) = key.rfind('\\')
+        && let Some((escape, rest)) = key.split_at_checked(at + 2)
+        && ends_escape(escape)
+    {
+        word = rest;
+    }
+    let color = word.trim_start_matches(|c: char| c.is_ascii_digit());
+    if color.len() < word.len() {
+        word = color.strip_prefix('m').unwrap_or(word);
+    }
+    let word = word.trim_start_matches(['-', '$', '@']);
+    if !word.eq_ignore_ascii_case("pass") {
+        return false;
+    }
+    if sep == b':' {
+        !quoted || (!quoted_name && word != "pass")
+    } else {
+        let after = v.trim_start_matches(|c: char| c.is_ascii_digit());
+        !quoted && after.len() < v.len() && !after.starts_with(char::is_alphanumeric)
+    }
 }
 
 /// `name` lowercased, with `-` as `_` and a `_` where camelCase starts a
@@ -892,6 +944,7 @@ fn assignments(
                 quoted_name: false,
                 name: name_place(tok, at).then_some(pos + at),
                 capitalized: capitalized(&tok[at..at + sep_at]),
+                key: &tok[at..at + sep_at],
                 assigning,
             };
             value_span(text, after, braces)
@@ -975,6 +1028,7 @@ fn assignment_spaced(
                 quoted_name: before.starts_with(['"', '\'']),
                 name: name_place(tok, at).then_some(pos + at),
                 capitalized: capitalized(name),
+                key: name,
                 assigning,
             };
             return value_span(text, after, braces);
@@ -1148,7 +1202,8 @@ fn arn_resource(before: &str) -> bool {
 /// `name`, the byte where a name out of quotes starts, whose place
 /// ([`key_at`]) is read only when a value in quotes after `:` asks it, none
 /// in a pair of a query string ([`name_place`]); `capitalized`, after a name written as
-/// the first word of a sentence ([`capitalized`]); `assigning`, where the
+/// the first word of a sentence ([`capitalized`]); `key`, the name as it is
+/// written ([`test_result`]); `assigning`, where the
 /// words of the text that assign to a secret name start (a pair of
 /// [`named_pairs`]), in order, which a value out of quotes does not reach
 /// ([`extent`]), each with where the backticks right before it start (the
@@ -1163,6 +1218,7 @@ struct Value<'a> {
     quoted_name: bool,
     name: Option<usize>,
     capitalized: bool,
+    key: &'a str,
     assigning: &'a [(usize, usize)],
 }
 
@@ -2471,6 +2527,7 @@ fn is_real(
         || bare.ends_with(':')
         || placeholder(bare)
         || (bare.len() < v.len() && secret_name(bare))
+        || test_result(after.key, after.quoted_name, after.sep, quoted, v)
     {
         return false;
     }
@@ -4068,7 +4125,6 @@ mod tests {
             "dbpassword",
             "DB_PASS",
             "SMTP-PASS",
-            "pass",
             "passphrase",
             "SSH_PASSPHRASE",
             "keyPassphrase",
@@ -4122,9 +4178,69 @@ mod tests {
             "accessToken={props.token}",
             "dbPass = config.dbPass",
             "mysql://root:passphrase@localhost/app",
+            // Names of code that end in one of a secret.
+            "lowPass=1200.5",
+            "highPass: filter22x",
+            "renderPass = \"shadow22\"",
+            "vk.render_pass=shadow22",
+            "nextToken=page22abc",
+            r#"{"nextPageToken":"page22abc"}"#,
+            "https://h/?pageToken=page22abc",
         ] {
             assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
         }
+    }
+
+    #[test]
+    fn the_result_of_a_test_is_not_a_password() {
+        // The review of 32fd947 (#359): `pass` alone labels a result.
+        for text in [
+            "=== RUN   TestLogin2\n--- PASS: TestLogin2 (0.00s)\nPASS\nok  \tapp/auth\t0.012s",
+            "    --- PASS: TestLogin2/with_token_22 (0.00s)",
+            r"FAIL: test_1.sh\nPASS: test_login22.sh\n",
+            "\u{1b}[32mPASS: test_login22.sh",
+            "PASS: test_login22.sh",
+            "PASS:test_login22.sh",
+            "PASS : test_login22.sh",
+            "Pass: test_login22",
+            "pass: test_login22",
+            "- PASS: tests/test_login22.py::test_ok",
+            "run.log:12:PASS: test_login22.sh",
+            r#"PASS: "adds 22 items""#,
+            r#"Pass: "adds 22 items""#,
+            "Done. PASS=1024 WARN=0 ERROR=0 SKIP=0 TOTAL=1024",
+            "pass=1024,fail=3",
+            "pass = 1024/1030",
+            "pass=1024&fail=3",
+            r#"{"pass": 1024, "fail": 3}"#,
+        ] {
+            assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
+            assert!(refuse("the body", text).is_ok(), "{text}");
+        }
+        // What gives a password to `pass`, or to a name that ends in it.
+        let a = "[secret: a password or token assigned to a name]";
+        for (before, value, after) in [
+            ("pass=", "hunter22", " user=bob"),
+            ("mysqldump --pass=", "hunter22", " app"),
+            ("pass=", "22hunter", ""),
+            ("pass = \"", "hunter22", "\""),
+            ("PASS=\"", "20241122", "\""),
+            ("https://h/?user=bob&pass=", "hunter22", "&page=2"),
+            ("{\"pass\":\"", "hunter22", "\"}"),
+            ("{\"PASS\": \"", "hunter22", "\"}"),
+            ("auth: { user: 'bob', pass: '", "riverstone", "' }"),
+            ("smtp:\n  pass: \"", "hunter22", "\""),
+            ("DB_PASS: ", "hunter22", ""),
+            ("DB_PASS=", "20241122", ""),
+            ("dbPass: ", "hunter22", ""),
+        ] {
+            let text = format!("{before}{value}{after}");
+            assert_eq!(mask(&text), format!("{before}{a}{after}"));
+        }
+        assert_eq!(
+            mask_json(r#"{"pass":"riverstone"}"#),
+            format!(r#"{{"pass":"{a}"}}"#)
+        );
     }
 
     #[test]
