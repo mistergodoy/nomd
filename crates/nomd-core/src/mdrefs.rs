@@ -31,7 +31,7 @@
 //! comment whose lines have no mark of their own counts as code, which errs
 //! to the side of looking at it.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use crate::git;
@@ -93,6 +93,7 @@ fn references(
     }
     let known: BTreeSet<String> = targets.iter().cloned().chain(others).collect();
     let names: HashSet<String> = known.iter().map(|p| fold(base(p))).collect();
+    let by_name = Known::new(&known);
     let folders: HashSet<String> = known
         .iter()
         .flat_map(|p| dir(p).split('/'))
@@ -108,7 +109,7 @@ fn references(
         let text = text.replace("%20", " ").replace("\\ ", " ");
         for (at, token) in tokens(&text, &names, &folders) {
             let code = !is_prose(&from) && !in_comment(&from, &text, at);
-            for path in resolve(&from, &token, &known) {
+            for path in resolve(&from, &token, &by_name) {
                 if !targets.contains(path) {
                     continue;
                 }
@@ -209,15 +210,42 @@ fn is_mentioned(lower: &str) -> bool {
     lower.contains(".md") || lower.contains(".markdown")
 }
 
+/// The project's markdown files by their name, folded, each with its path
+/// and the path folded: folded once, not at each mention (#726), and a
+/// mention looks only at the files of its own name.
+struct Known<'a>(HashMap<String, Vec<(String, &'a str)>>);
+
+impl<'a> Known<'a> {
+    fn new(paths: &'a BTreeSet<String>) -> Self {
+        let mut by_name: HashMap<String, Vec<(String, &'a str)>> = HashMap::new();
+        for p in paths {
+            let folded = fold(p);
+            by_name
+                .entry(base(&folded).to_owned())
+                .or_default()
+                .push((folded, p));
+        }
+        Known(by_name)
+    }
+
+    /// The files named as `path` (folded) is whose folded path `is` takes,
+    /// in the order of their paths.
+    fn named(&self, path: &str, is: impl Fn(&str) -> bool) -> Vec<&'a str> {
+        self.0
+            .get(base(path))
+            .into_iter()
+            .flatten()
+            .filter(|(folded, _)| is(folded))
+            .map(|(_, p)| *p)
+            .collect()
+    }
+}
+
 /// The files of `known` that `token`, written in the file `from`, names.
-fn resolve<'a>(from: &str, token: &str, known: &'a BTreeSet<String>) -> Vec<&'a str> {
+fn resolve<'a>(from: &str, token: &str, known: &Known<'a>) -> Vec<&'a str> {
     let is = |path: &str| -> Vec<&'a str> {
         let path = fold(path);
-        known
-            .iter()
-            .filter(|k| fold(k) == path)
-            .map(String::as_str)
-            .collect()
+        known.named(&path, |k| k == path)
     };
     let parts: Vec<&str> = token
         .split('/')
@@ -249,22 +277,16 @@ fn resolve<'a>(from: &str, token: &str, known: &'a BTreeSet<String>) -> Vec<&'a 
     if rest.contains('/') && !root.is_empty() {
         return root;
     }
-    // Then by the end of either: a file at the root, which any path of
-    // that name ends in, only by its name alone.
+    // Then by the end of either, which have the same name: a file at the
+    // root, which any path of that name ends in, only by its name alone.
     let (rest, bare) = (fold(&rest), !rest.contains('/'));
-    known
-        .iter()
-        .filter(|k| {
-            let k = fold(k);
-            if bare {
-                base(&k) == rest
-            } else {
-                k.ends_with(&format!("/{rest}"))
-                    || (k.contains('/') && rest.ends_with(&format!("/{k}")))
-            }
-        })
-        .map(String::as_str)
-        .collect()
+    let ends = |long: &str, short: &str| {
+        long.strip_suffix(short)
+            .is_some_and(|left| left.ends_with('/'))
+    };
+    known.named(&rest, |k| {
+        bare || ends(k, &rest) || (k.contains('/') && ends(&rest, k))
+    })
 }
 
 /// A file made of text, or of patterns, that no program runs.
@@ -449,6 +471,7 @@ mod tests {
             "docs/README.md",
             "web/README.md",
         ]);
+        let k = Known::new(&k);
         let r = |from: &str, token: &str| resolve(from, token, &k);
         assert_eq!(r("tools/t.py", "docs/SCOPE.md"), ["docs/SCOPE.md"]);
         assert_eq!(r("tools/t.py", "SCOPE.md"), ["docs/SCOPE.md"]);
@@ -461,11 +484,30 @@ mod tests {
         assert_eq!(r("src/a.js", "README.md").len(), 3);
         let accents = known(&["My Docs/Decisão.md"]);
         assert_eq!(
-            resolve("t.py", "my docs/DECISÃO.md", &accents),
+            resolve("t.py", "my docs/DECISÃO.md", &Known::new(&accents)),
             ["My Docs/Decisão.md"]
         );
         // Another folder's is not the root's.
         assert!(r("a.js", "other/README.md").is_empty());
+    }
+
+    /// #726: the known paths are folded once, and a mention looks only at
+    /// the files of its name: 20 000 mentions with 5000 files folded every
+    /// path again each time, 100 million of them, some minutes.
+    #[test]
+    fn a_mention_does_not_go_through_every_known_file() {
+        let k: BTreeSet<String> = (0..5000).map(|n| format!("docs/f{n}/n{n}.md")).collect();
+        let k = Known::new(&k);
+        let clock = std::time::Instant::now();
+        for n in 0..20_000 {
+            let n = n % 5000;
+            assert_eq!(
+                resolve("src/a.rs", &format!("$ROOT/f{n}/N{n}.md"), &k),
+                [format!("docs/f{n}/n{n}.md")]
+            );
+        }
+        // Well under a second alone; the bar is far above any load.
+        assert!(clock.elapsed().as_secs() < 30, "{:?}", clock.elapsed());
     }
 
     #[test]
