@@ -759,6 +759,8 @@ nomd start --tag upload              # claim and start the next item of a topic
 nomd focus upload retry              # this worktree works on these topics
 nomd rule add "Run cargo test before every commit" --always
 nomd rule edit 4 "Run cargo test and clippy before every commit"   # the text; --scope and --always too
+nomd rule add "Release notes are a summary" --when release --when-cmd "git tag*"   # brought by a word or a command
+nomd rule when 5 --word release --word deploy   # replaces what brings a rule
 nomd handoff                         # pending handoffs: where sessions stopped
 nomd brief --set "..."               # the project brief read by every session
 nomd objective --set "..."           # where the project wants to go: a decision that diverges goes to you
@@ -808,15 +810,19 @@ before and after (long values cut, `full_history` for all of them), so the
 agent can answer "when did this change?" or "what was it before?" from the
 database, and pays for the history only when it asks.
 
-Closing a task, bug or debt as done takes a `summary` of what was done and
-what it leaves to remember: before closing, the agent records as notes what
-the work found that is worth keeping (a measurement, how something
-behaved, the cause of a defect) and passes their ids in `notes`, linked to
-the item; or says why there is nothing in `no_notes`. The item closes, and
-a finding written only in it would stop reaching later work.
+A task, bug or debt closes as done only from in progress: `start` it first
+(`nomd start 12`), which claims it for the session. Closing takes a
+`summary` of what was done and what it leaves to remember: before closing,
+the agent records as notes what the work found that is worth keeping (a
+measurement, how something behaved, the cause of a defect) and passes their
+ids in `notes`, linked to the item; or says why there is nothing in
+`no_notes`. The item closes, and a finding written only in it would stop
+reaching later work.
 
 ```sh
+nomd start 12
 nomd status 12 done --summary "Fixed the parser (abc1234)" --note 30
+nomd start 13
 nomd status 13 done --summary "Renamed the flag (def5678)" --no-notes "a rename"
 ```
 

@@ -777,6 +777,8 @@ nomd start --tag upload              # pega e começa o próximo item de um assu
 nomd focus upload retry              # esta worktree trabalha nesses assuntos
 nomd rule add "Rodar cargo test antes de todo commit" --always
 nomd rule edit 4 "Rodar cargo test e clippy antes de todo commit"   # o texto; --scope e --always também
+nomd rule add "As notas da release são um resumo" --when release --when-cmd "git tag*"   # trazida por uma palavra ou um comando
+nomd rule when 5 --word release --word deploy   # troca o que traz uma regra
 nomd handoff                         # handoffs pendentes: onde as sessões pararam
 nomd brief --set "..."               # o brief do projeto, lido por toda sessão
 nomd objective --set "..."           # aonde o projeto quer chegar: decisão que diverge vai para você
@@ -827,15 +829,18 @@ branch e a sessão, e o valor de antes e o de depois (valores longos cortados,
 mudou?" ou "o que era antes?" pelo banco, pagando pelo histórico só quando
 pede.
 
-Fechar como done uma tarefa, um bug ou uma dívida pede um `summary` do que
-foi feito e do que fica para lembrar: antes de fechar, o agente grava como
-notas o que o trabalho achou que vale guardar (uma medição, como algo se
-comportou, a causa de um defeito) e passa os ids em `notes`, ligadas ao item;
-ou diz por que não há nada em `no_notes`. O item fecha, e um achado escrito só
-nele deixaria de chegar ao trabalho posterior.
+Uma tarefa, um bug ou uma dívida só fecha como done a partir de em andamento:
+comece antes com `start` (`nomd start 12`), que faz o claim para a sessão.
+Fechar pede um `summary` do que foi feito e do que fica para lembrar: antes de
+fechar, o agente grava como notas o que o trabalho achou que vale guardar (uma
+medição, como algo se comportou, a causa de um defeito) e passa os ids em
+`notes`, ligadas ao item; ou diz por que não há nada em `no_notes`. O item
+fecha, e um achado escrito só nele deixaria de chegar ao trabalho posterior.
 
 ```sh
+nomd start 12
 nomd status 12 done --summary "Corrigido o parser (abc1234)" --note 30
+nomd start 13
 nomd status 13 done --summary "Renomeada a opção (def5678)" --no-notes "um rename"
 ```
 

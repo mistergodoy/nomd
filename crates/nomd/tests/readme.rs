@@ -3,11 +3,18 @@
 //! translation keeps is compared: the headings, list items and table rows,
 //! in order, the commands of the code blocks and the names in inline code.
 //! A paragraph of prose alone, with none of these, is not seen.
+//! What the READMEs say of the MCP tools is read against the server (#396).
 
-use std::collections::BTreeMap;
+#[path = "../../nomd-core/tests/common/mod.rs"]
+mod common;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::path::Path;
+use std::process::Stdio;
 
 use regex::Regex;
+use serde_json::Value;
 
 /// What the Portuguese README translates inside code.
 const TRANSLATED: [(&str, &str); 4] = [
@@ -111,4 +118,75 @@ fn the_portuguese_readme_follows_the_english_one() {
         en.commands.len() > 50 && en.shape.len() > 100,
         "nothing read"
     );
+}
+
+/// The answer of `nomd mcp` to `tools/list`.
+fn tools_list() -> Value {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    drop(nomd_core::Store::open(&db, nomd_core::Actor::default()).unwrap());
+    let mut child = common::command(env!("CARGO_BIN_EXE_nomd"))
+        .arg("--db")
+        .arg(&db)
+        .arg("mcp")
+        .current_dir(dir.path())
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env("NOMD_KIND_JUDGE", "off")
+        .env("NOMD_JUDGE", "off")
+        .env("NOMD_RELEVANCE", "off")
+        .env("USERPROFILE", dir.path())
+        .env("HOME", dir.path())
+        .env("NOMD_STATE_DIR", dir.path().join("state"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin
+        .write_all(
+            br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}
+"#,
+        )
+        .unwrap();
+    // The server stops when its input ends, and may do so before it answers:
+    // the input stays open until the answer comes.
+    let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+    let answer = std::iter::from_fn(|| {
+        let mut line = String::new();
+        let read = std::io::BufRead::read_line(&mut out, &mut line).unwrap();
+        (read > 0).then(|| serde_json::from_str::<Value>(&line).unwrap())
+    })
+    .find(|v| v["id"] == 2);
+    drop(stdin);
+    child.wait().unwrap();
+    answer.expect("no answer to tools/list")["result"].clone()
+}
+
+#[test]
+fn the_readmes_list_the_tools_of_the_server() {
+    let answer = tools_list();
+    println!(
+        "SIZE {}",
+        serde_json::to_string(&answer).unwrap().chars().count()
+    );
+    let tools: BTreeSet<&str> = answer["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    let list = Regex::new(r"(\d+) (?:MCP tools|ferramentas MCP):\n\n((?:(?:- |  ).*\n)+)").unwrap();
+    let span = Regex::new(r"`([^`]+)`").unwrap();
+    for name in ["README.md", "README.pt-BR.md"] {
+        let text = read(name);
+        let found = list.captures(&text).expect(name);
+        let listed: BTreeSet<&str> = span
+            .captures_iter(&found[2])
+            .map(|m| m.get(1).unwrap().as_str())
+            .collect();
+        assert_eq!(listed, tools, "the tools {name} lists");
+        assert_eq!(found[1], tools.len().to_string(), "how many, in {name}");
+    }
 }
