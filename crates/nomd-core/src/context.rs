@@ -1266,6 +1266,10 @@ impl<'a> Builder<'a> {
             } else {
                 Some(self.conn.unchecked_transaction()?)
             };
+            // One time for the whole delivery (#799): each entry taking its
+            // own, one that crossed a second had two, and the metrics count
+            // a message with no call in the log by its second.
+            let at = now(self.conn)?;
             for r in &self.records {
                 insert(
                     self.conn,
@@ -1274,7 +1278,7 @@ impl<'a> Builder<'a> {
                     self.via.as_deref(),
                     self.message.as_deref(),
                     r,
-                    self.seen_event,
+                    (self.seen_event, &at),
                 )?;
             }
             if let Some(tx) = tx {
@@ -1299,9 +1303,15 @@ fn message_start(text: &str) -> String {
     crate::draft::cut(&crate::secrets::mask(text), MESSAGE_CHARS)
 }
 
+/// The time now, as the database's `at` columns keep it.
+fn now(conn: &Connection) -> Result<String> {
+    Ok(conn.query_row(&format!("SELECT {}", crate::store::NOW), [], |r| r.get(0))?)
+}
+
 /// Writes one record to `injections` for the conversation `conv` (the
 /// session's id, its epoch and the subagent, `None` for the main one),
-/// read when `seen_event` was the last event. `message` comes masked
+/// read when `seen_event` was the last event and recorded at `at`
+/// ([`now`]), the same for every record of a delivery. `message` comes masked
 /// ([`message_start`]): masking it here, already cut, missed a key across
 /// the cut (#311).
 fn insert(
@@ -1311,14 +1321,14 @@ fn insert(
     via: Option<&str>,
     message: Option<&str>,
     r: &Record,
-    seen_event: i64,
+    (seen_event, at): (i64, &str),
 ) -> Result<()> {
     let (kind, id) = r.target.map_or(("text", 0), Target::parts);
     conn.execute(
         "INSERT INTO injections(session_id, origin, target_type, target_id, score, tokens,
                                 epoch, signals, via, message, text, title_only, piece,
-                                seen_event, agent)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                                seen_event, agent, at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         params![
             conv.0,
             origin,
@@ -1334,7 +1344,8 @@ fn insert(
             r.title_only,
             r.piece,
             seen_event,
-            conv.2
+            conv.2,
+            at
         ],
     )?;
     Ok(())
@@ -1399,7 +1410,7 @@ impl Store {
             via,
             None,
             &record,
-            self.event_mark()?,
+            (self.event_mark()?, &now(self.connection())?),
         )
     }
 }
@@ -3783,5 +3794,42 @@ mod tests {
             );
             assert!(summaries.is_empty(), "leaves: {leaves}: {summaries:?}");
         }
+    }
+
+    /// #799: a delivery whose entries are written across the turn of a second
+    /// is recorded at one time, so a message with no call in the log, told by
+    /// its second, still counts one.
+    #[test]
+    fn a_delivery_that_crosses_a_second_is_one_message() {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        let mut s = Store::open_in_memory(crate::Actor::default()).unwrap();
+        let new =
+            |s: &mut Store, t: &str| s.create_item(crate::NewItem::new(Kind::Task, t)).unwrap();
+        let (a, b) = (new(&mut s, "one"), new(&mut s, "other"));
+        let sid = s.start_session(Some("claude-1")).unwrap();
+        // Each entry is written more than a second after the one before.
+        s.connection_mut()
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(|event: TraceEvent<'_>| {
+                    if let TraceEvent::Stmt(_, sql) = event
+                        && sql.starts_with("INSERT INTO injections")
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(1100));
+                    }
+                }),
+            )
+            .unwrap();
+        let begun = std::time::Instant::now();
+        let ctx = s
+            .context_prompt(&format!("#{a} #{b}"), &[], PROMPT_BUDGET, &DEFAULT_COUNTER)
+            .unwrap();
+        assert_eq!(ctx.injected, 2);
+        assert!(begun.elapsed().as_millis() >= 2200, "the entries waited");
+
+        let log = s.injection_log(sid).unwrap();
+        assert!(log.iter().all(|j| j.at == log[0].at), "{log:?}");
+        let st = s.session_stat(sid).unwrap().unwrap();
+        assert_eq!(st.prompts_with_context, 1, "{st:?}");
     }
 }
