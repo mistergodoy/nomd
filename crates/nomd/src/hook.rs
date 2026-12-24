@@ -233,7 +233,7 @@ use nomd_core::context::{
     COMMAND_BUDGET, DEFAULT_COUNTER, PROMPT_BUDGET, Piece, START_BUDGET, START_CHARS, utf16_len,
 };
 use nomd_core::draft::Activity;
-use nomd_core::session_log::{COMMITS_MAX, CallVia, NewCall};
+use nomd_core::session_log::{COMMITS_MAX, CallVia, JudgeRun, NewCall};
 use nomd_core::verify::Finding;
 use nomd_core::{Actor, Store, db, git, location};
 use serde::Deserialize;
@@ -443,12 +443,15 @@ fn read_input() -> Result<Input> {
 }
 
 /// The event's JSON (empty: no field). An escaped UTF-16 surrogate that is
-/// not half of a pair is read as U+FFFD ([`mend_surrogates`]).
+/// not half of a pair is read as U+FFFD ([`mend_surrogates`]). Kimi Code
+/// gives the main conversation the `agent_id` "main": no subagent's (#745).
 fn parse_input(raw: &str) -> Result<Input> {
     if raw.trim().is_empty() {
         return Ok(Input::default());
     }
-    serde_json::from_str(&mend_surrogates(raw)).context(BadInput)
+    let mut input: Input = serde_json::from_str(&mend_surrogates(raw)).context(BadInput)?;
+    input.agent_id = input.agent_id.filter(|a| a != "main");
+    Ok(input)
 }
 
 /// `raw` (JSON) with every escaped UTF-16 surrogate that is not half of a
@@ -1014,6 +1017,7 @@ fn handle(
     let mut name = event.name().to_owned();
     let mut args: Option<String> = None;
     let mut commits: Option<String> = None;
+    let mut judged: Option<JudgeRun> = None;
     // Whether it says the session's start did not come (#707).
     let mut told = false;
     let out = 'hook: {
@@ -1177,8 +1181,7 @@ fn handle(
                 // the agent that started it wrote, with the subagent's id
                 // (#649): its context goes to the subagent's conversation,
                 // which SubagentStart opened, and it is not the session's
-                // last request. Kimi Code's `agent_id` is "main" for the
-                // main agent: not read here.
+                // last request.
                 let subagent = input.agent_id.clone().filter(|_| harness == Harness::Codex);
                 if subagent.is_some() {
                     store.set_agent(subagent.clone());
@@ -1251,6 +1254,7 @@ fn handle(
                     judge.as_deref(),
                 )?;
                 let mut text = format!("{}{}", missed.unwrap_or_default(), ctx.text);
+                judged = Some(JudgeRun::of(&ctx, judge.is_some()));
                 if let Some(why) = &ctx.judge_declined {
                     eprintln!("nomd: {why}, so it went without it and nothing was left out");
                 }
@@ -1369,6 +1373,7 @@ fn handle(
     let mut call = NewCall::new(CallVia::Hook, &name);
     call.args = args.as_deref();
     call.commits = commits.as_deref();
+    call.judge = judged.as_ref();
     if let Err(e) = store.log_call(&mark, &call) {
         eprintln!("nomd: recording the hook in the session's log: {e}");
     }
@@ -2953,6 +2958,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(input.prompt.as_deref(), Some("see #12\nand #13"));
+        assert_eq!(input.agent_id, None, "the main conversation (#745)");
         assert_eq!(input.session_id.as_deref(), Some("session_abc"));
         for (prompt, read) in [
             (r#""plain""#, Some("plain")),

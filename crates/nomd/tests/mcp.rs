@@ -3731,6 +3731,18 @@ fn a_command_trigger_without_the_hook_on_shell_commands_says_so() {
         listed.contains(": A new text\n    comes with: "),
         "{listed}"
     );
+    // Words on an always rule never bring it: said (#604).
+    let unused = "note: R2 is always injected";
+    let said = c.ok("update_rule", json!({"id": 2, "always": true}));
+    assert!(said.contains(unused), "{said}");
+    let said = c.ok("set_rule_triggers", json!({"id": 2, "when": ["resposta"]}));
+    assert!(said.contains(unused), "{said}");
+    let said = c.ok(
+        "set_rule_triggers",
+        json!({"id": 2, "when_command": ["gh pr*"]}),
+    );
+    assert!(!said.contains(unused), "{said}");
+    c.ok("update_rule", json!({"id": 2, "always": false}));
     let none = c.ok("set_rule_triggers", json!({"id": 2}));
     assert_eq!(none, "R2: no triggers, it comes by search only");
     // #332: a pattern that never matches a command is refused.
@@ -5818,7 +5830,19 @@ fn archived_markdown_is_converted_over_mcp() {
         r.starts_with(&format!("md #{rules} RULES.md, part 1 of ")),
         "{r}"
     );
-    let r = c.ok("md_read", json!({"id": rules, "part": 2}));
+    // Another session converts it now (#422): refused, unless taken over.
+    {
+        let mut other = Store::open(&db, Actor::default()).unwrap();
+        let session = other.start_session(Some("another")).unwrap();
+        other.set_session(Some(session));
+        other.md_take_over(rules).unwrap();
+    }
+    let err = c.refused("md_read", json!({"id": rules, "part": 2}));
+    assert!(err.contains("take_over: true"), "{err}");
+    let r = c.ok(
+        "md_read",
+        json!({"id": rules, "part": 2, "take_over": true}),
+    );
     assert!(
         r.starts_with(&format!("md #{rules} RULES.md, part 2 of ")),
         "{r}"
@@ -6464,7 +6488,6 @@ fn every_tool_is_annotated() {
             "list_items",
             "list_rules",
             "list_topics",
-            "md_read",
             "search",
             "show",
             "todo"

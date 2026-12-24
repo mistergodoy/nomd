@@ -340,11 +340,14 @@ fn the_skim_of_a_japanese_file_opens_with_whole_sentences() {
 /// in a list of indented items, the cut after each stop and the one where
 /// the next item starts came out of order, and all of them were sorted.
 ///
-/// Timed against itself, not against a clock (#632): each text is split
-/// at a length and at four times it, the fastest of a few runs each, so
-/// a busy machine slows both alike; four times the text must take under
-/// eight times as long, half the sixteen times a square of it would
-/// (measured in debug: from 2.3 to 4.6 times, ~100 ms the longest).
+/// Timed against itself, not against a clock (#632): a text split at once
+/// against eight splits of an eighth of it, half of them before and half
+/// after. The two sides do the same work when the time is linear, so they
+/// last about as long and a busy machine slows both alike; a square takes
+/// eight times as long at once. A round over the limit is measured again,
+/// the fastest of each side kept. Against four times one short split, the
+/// short one could fit in a quiet moment that the long one never got, and
+/// the test failed with the processor at 100% (#679).
 #[test]
 fn splitting_takes_time_in_proportion_to_the_text() {
     // A text of about `n` characters.
@@ -362,34 +365,35 @@ fn splitting_takes_time_in_proportion_to_the_text() {
         }),
         ("indented lines", |n| "Text.\n    ".repeat(n / 10)),
     ];
-    let n = 25_000;
+    let n = 100_000;
     for (name, make) in texts {
-        let fastest = |len: usize| {
-            let text = make(len);
-            (0..5)
-                .map(|_| {
-                    let clock = Instant::now();
-                    let parts = split_parts(&text, 1500);
-                    let took = clock.elapsed();
-                    let joined: String = parts.iter().map(|p| p.text.as_str()).collect();
-                    assert!(joined == text, "{name} {len}");
-                    assert!(parts.len() > 1, "{name} {len}");
-                    for p in &parts {
-                        assert!(p.text.chars().count() <= 1500 * 4, "{name} {len}");
-                    }
-                    took
-                })
-                .min()
-                .unwrap()
-                .max(Duration::from_micros(1))
+        let split = |text: &str| {
+            let clock = Instant::now();
+            let parts = split_parts(text, 1500);
+            let took = clock.elapsed();
+            let joined: String = parts.iter().map(|p| p.text.as_str()).collect();
+            assert!(joined == text, "{name} {}", text.len());
+            assert!(parts.len() > 1, "{name} {}", text.len());
+            for p in &parts {
+                assert!(p.text.chars().count() <= 1500 * 4, "{name}");
+            }
+            took
         };
-        let (short, long) = (fastest(n), fastest(4 * n));
-        let ratio = long.as_secs_f64() / short.as_secs_f64();
-        assert!(ratio < 8.0, "{name}: {short:?}, then {long:?} at 4 times");
+        let (short, long) = (make(n / 8), make(n));
+        let (mut eighths, mut whole) = (Duration::MAX, Duration::MAX);
+        let paced = (0..8).any(|_| {
+            let before: Duration = (0..4).map(|_| split(&short)).sum();
+            let took = split(&long);
+            let after: Duration = (0..4).map(|_| split(&short)).sum();
+            eighths = eighths.min(before + after);
+            whole = whole.min(took);
+            whole.as_secs_f64() < 2.5 * eighths.as_secs_f64()
+        });
+        assert!(paced, "{name}: {whole:?} at once, {eighths:?} in eighths");
     }
     // The same texts in parts of PART_CHARS, at the longer length.
     for (name, make) in texts {
-        let text = make(4 * n);
+        let text = make(n);
         let parts = split_parts(&text, PART_CHARS);
         let joined: String = parts.iter().map(|p| p.text.as_str()).collect();
         assert!(joined == text, "{name}");
@@ -620,7 +624,7 @@ fn a_file_read_in_batches_is_closed_by_the_agent_that_started_them() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     git(root, &["init", "-q"]);
-    for name in ["log.md", "old.md"] {
+    for name in ["log.md", "more.md", "old.md"] {
         let text: String = (0..3)
             .map(|k| format!("## {name} {k}\n\n```\n{}\n```\n\n", "x".repeat(5000)))
             .collect();
@@ -642,27 +646,50 @@ fn a_file_read_in_batches_is_closed_by_the_agent_that_started_them() {
         let text = s.md_part(&archive, log, part).unwrap();
         assert!(!text.contains("already read"), "its own reads: {text}");
     }
+    // Before the others read theirs (#745): it reports, with no word of
+    // forcing it.
+    let err = s.md_done(log, "parts 1-2", false).unwrap_err().to_string();
+    assert!(err.contains("part(s) 3 not read"), "{err}");
+    assert!(err.contains("report") && !err.contains("force"), "{err}");
     s.set_agent(Some("two".to_owned()));
     let again = s.md_part(&archive, log, 2).unwrap();
     assert!(
         again.contains("part 2 was already read by subagent one of this session"),
         "{again}"
     );
+    assert!(again.contains("leave it"), "{again}");
     let last = s.md_part(&archive, log, 3).unwrap();
     assert!(!last.contains("already read"), "{last}");
     assert!(last.contains("do not close the file"), "{last}");
     let err = s.md_done(log, "parts 2-3", false).unwrap_err().to_string();
     assert!(err.contains("part(s) 1 were read by other"), "{err}");
+    assert!(err.contains("read those parts too"), "{err}");
     assert_eq!(s.md_file(log).unwrap().status, "pending");
 
     // The main conversation, which read none before.
     s.set_agent(None);
     let end = s.md_part(&archive, log, 3).unwrap();
     assert!(end.contains("the note covers the whole file"), "{end}");
+    // It has no batch: never told to leave the part (#745).
+    assert!(end.contains("part 3 was already read by"), "{end}");
+    assert!(
+        end.contains("record what is missing") && !end.contains("leave it"),
+        "{end}"
+    );
     s.md_done(log, "all of it", false).unwrap();
     s.set_agent(Some("two".to_owned()));
     let closed = s.md_part(&archive, log, 1).unwrap();
     assert!(!closed.contains("already read"), "converted: {closed}");
+
+    // A successor that reads what another read closes it (#745).
+    let more = id("more.md");
+    s.set_agent(Some("one".to_owned()));
+    s.md_part(&archive, more, 1).unwrap();
+    s.set_agent(Some("two".to_owned()));
+    for part in 1..=3 {
+        s.md_part(&archive, more, part).unwrap();
+    }
+    s.md_done(more, "items", false).unwrap();
 
     // A subagent that read the whole file closes it; a part read before
     // the readers were recorded is no one's.
@@ -673,6 +700,71 @@ fn a_file_read_in_batches_is_closed_by_the_agent_that_started_them() {
         .execute("DELETE FROM md_reads WHERE md_id = ?1 AND part = 1", [old])
         .unwrap();
     s.md_done(old, "items", false).unwrap();
+}
+
+/// #422: two sessions opened after a scan are told to convert the same
+/// file. The first to read a part holds it: the other is refused its parts
+/// and its closing, and told by whom, until the first ends or the file is
+/// taken over. The subagents of the holder read on, and a converted file
+/// is held by none.
+#[test]
+fn a_file_one_session_converts_is_refused_to_another() {
+    common::out_of_git_env!();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    write(root, "CLAUDE.md", "# Rules\n\n- Test first.\n");
+    let db = root.join("state.db");
+    let mut a = Store::open(&db, Actor::default()).unwrap();
+    let archive = a.md_archive_dir().unwrap();
+    let found = mdarchive::scan(&a, root, &[]).unwrap();
+    let id = mdarchive::archive(&mut a, root, &archive, &found).unwrap()[0].id;
+    let mut b = Store::open(&db, Actor::default()).unwrap();
+    let one = a.start_session(Some("one")).unwrap();
+    a.set_session(Some(one));
+    let two = b.start_session(Some("two")).unwrap();
+    b.set_session(Some(two));
+
+    assert_eq!(a.md_file(id).unwrap().held_by, None);
+    a.md_part(&archive, id, 1).unwrap();
+    assert_eq!(b.md_file(id).unwrap().held_by, Some(one));
+    let by = format!("being converted by session-{one}");
+    let err = b.md_part(&archive, id, 1).unwrap_err().to_string();
+    assert!(err.contains(&by) && err.contains("take_over"), "{err}");
+    let err = b.md_done(id, "rule R1", false).unwrap_err().to_string();
+    assert!(err.contains(&by) && err.contains("or force"), "{err}");
+    let said = format!("session-{one} is converting it");
+    let line = b.md_pending_line().unwrap().unwrap();
+    assert!(line.contains(&said), "{line}");
+    let inv = mdarchive::inventory_text(&b.md_files(None).unwrap());
+    assert!(inv.contains(&said), "{inv}");
+    // Its own subagents are the same session.
+    a.set_agent(Some("batch".to_owned()));
+    a.md_part(&archive, id, 1).unwrap();
+    a.set_agent(None);
+    // A part it read before is read again under another's write lock
+    // (#745).
+    b.connection().execute_batch("BEGIN IMMEDIATE").unwrap();
+    a.md_part(&archive, id, 1).unwrap();
+    b.connection().execute_batch("ROLLBACK").unwrap();
+
+    // Ended, it holds nothing; the next reader does, though the first
+    // comes back.
+    a.end_session(None).unwrap();
+    assert_eq!(b.md_file(id).unwrap().held_by, None);
+    b.md_part(&archive, id, 1).unwrap();
+    assert_eq!(a.start_session(Some("one")).unwrap(), one);
+    let err = a.md_part(&archive, id, 1).unwrap_err().to_string();
+    assert!(err.contains(&format!("session-{two}")), "{err}");
+
+    // Taken over.
+    a.md_take_over(id).unwrap();
+    a.md_part(&archive, id, 1).unwrap();
+    assert!(b.md_part(&archive, id, 1).is_err());
+    a.md_done(id, "rule R1", false).unwrap();
+    assert_eq!(b.md_file(id).unwrap().held_by, None);
+    b.md_part(&archive, id, 1).unwrap();
+    assert!(b.md_take_over(id).is_err());
 }
 
 /// #354: a file with nothing to read (no bytes, blank lines alone, a byte

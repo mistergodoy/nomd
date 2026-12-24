@@ -65,9 +65,10 @@
 //! count apart from the weak entries no judge was asked about. The
 //! messages it failed on are counted too (`prompts_judge_failed`), told
 //! apart as above: those with an entry marked so, or with the hook's
-//! notice of the failure ([`Piece::JudgeFailed`]). A message whose judge
-//! answered and left everything out records nothing, so the messages it
-//! ran on cannot be counted.
+//! notice of the failure ([`Piece::JudgeFailed`]). What it did on every
+//! message, its answer that left everything out included, is on the message
+//! hook's call since schema v43 (#503): [`JudgeStats`] counts from there,
+//! and leaves out the messages of before.
 //!
 //! Subagents (#150): the context goes to the session's main conversation,
 //! so the measures are its own. A change any conversation of the session
@@ -89,6 +90,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::context::{Piece, Signal};
+use crate::session_log::{JudgeOutcome, JudgeRun, judge_run};
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::{Result, Store};
@@ -100,6 +102,47 @@ pub struct Outcome {
     pub hits: i64,
     pub read: i64,
     pub noise: i64,
+}
+
+/// The relevance judge over a session's messages (#503), by what the
+/// message hook's calls keep of it; messages from before v43 are in none
+/// of the counts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JudgeStats {
+    /// Messages by what the judge did on them.
+    pub messages: BTreeMap<JudgeOutcome, i64>,
+    /// Entries it was asked about where it answered, and those it kept.
+    pub asked: i64,
+    pub kept: i64,
+    /// How long each message it was asked on waited for it, in
+    /// milliseconds, its failures included.
+    pub waits: Vec<i64>,
+}
+
+impl JudgeStats {
+    /// The messages it did `outcome` on.
+    pub fn count(&self, outcome: JudgeOutcome) -> i64 {
+        self.messages.get(&outcome).copied().unwrap_or(0)
+    }
+
+    fn add(&mut self, run: &JudgeRun) {
+        *self.messages.entry(run.outcome).or_default() += 1;
+        if run.outcome == JudgeOutcome::Answered {
+            self.asked += run.asked;
+            self.kept += run.kept;
+        }
+        self.waits.extend(run.ms);
+    }
+
+    /// Adds another session's.
+    pub fn merge(&mut self, other: &JudgeStats) {
+        for (outcome, n) in &other.messages {
+            *self.messages.entry(*outcome).or_default() += n;
+        }
+        self.asked += other.asked;
+        self.kept += other.kept;
+        self.waits.extend(&other.waits);
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -121,6 +164,9 @@ pub struct SessionStats {
     /// Of those, the messages the relevance judge failed on: their weak
     /// entries went in unfiltered (#291).
     pub prompts_judge_failed: i64,
+    /// What the relevance judge did on the messages, those that got no
+    /// context included (#503).
+    pub judge: JudgeStats,
     pub rules: i64,
     /// Distinct items injected.
     pub injected: i64,
@@ -500,15 +546,21 @@ fn stats_of(
     // The message hook's calls in the session's log (#305), in order, with
     // the last injection each saw when it started. One message's hook ends
     // before the next one's starts, so what they saw only grows.
-    let calls: Vec<(i64, i64)> = conn
+    let logged: Vec<(i64, i64, Option<JudgeRun>)> = conn
         .prepare(
-            "SELECT id, seen_injection FROM calls
+            "SELECT id, seen_injection, judge, judge_asked, judge_kept, judge_dropped, judge_ms,
+                    judge_error
+               FROM calls
               WHERE session_id = ?1 AND via = 'hook' AND name = 'UserPromptSubmit'
                 AND agent IS NULL
               ORDER BY id",
         )?
-        .query_map([sid], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map([sid], |r| Ok((r.get(0)?, r.get(1)?, judge_run(r, 2)?)))?
         .collect::<rusqlite::Result<_>>()?;
+    for run in logged.iter().filter_map(|(_, _, run)| run.as_ref()) {
+        s.judge.add(run);
+    }
+    let calls: Vec<(i64, i64)> = logged.iter().map(|(id, seen, _)| (*id, *seen)).collect();
     // The message an entry answered: the last call that started before it
     // was recorded, else (an entry from before the log) its second.
     let message = |row: &Row| match calls.partition_point(|&(_, seen)| seen < row.id) {

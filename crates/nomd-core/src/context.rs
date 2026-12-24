@@ -291,7 +291,8 @@
 //! hook, which may come long before the compaction or with none after
 //! it).
 //! Nothing already in `injections` for this session and epoch is injected
-//! again, unless the item or rule changed since (`updated_at`) by another
+//! again, unless the item or rule changed since (by its events, the item's
+//! tags and references included, which do not move `updated_at`) by another
 //! session or outside any: a change this session made itself (an update,
 //! a claim, a tag) is already in its conversation. What the agent pulled
 //! with `show` counts as seen. An item the session itself created in the
@@ -519,6 +520,9 @@ pub struct Context {
     /// The judge was not asked, having too little time left
     /// ([`RelevanceJudge::declines`]): the selection went as without one.
     pub judge_declined: Option<String>,
+    /// How long a message's judge took to answer, or to fail; `None` when
+    /// it was not asked (#503).
+    pub judge_took: Option<std::time::Duration>,
 }
 
 crate::model::str_enum!(
@@ -944,7 +948,9 @@ impl<'a> Builder<'a> {
         let (kind, id) = target.parts();
         // Events that change the target: its own (not its creation, which
         // came before any injection), and for an item its tags and refs
-        // (`id:…`), which also move its `updated_at`.
+        // (`id:…`), which do not move its `updated_at` and are looked for
+        // here alone (#430): an entry recorded before `seen_event` was kept
+        // goes by `changed_at` first, which says nothing of them.
         let given: bool = self.conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM injections i
                              WHERE i.session_id = ?1 AND i.epoch = ?2 AND i.agent IS ?7
@@ -976,7 +982,8 @@ impl<'a> Builder<'a> {
 
     /// An item this session created in its current epoch, or a rule it
     /// created or switched on or off there (a rule changes no other way),
-    /// changed since only by this session: the agent wrote it, so it is in
+    /// changed since only by this session (an item's tags and references
+    /// count, as in [`Builder::already`], #430): the agent wrote it, so it is in
     /// the conversation already (#87). A compaction after the write puts
     /// it back in play: a write after the reset's last event, or, for a
     /// reset recorded before that column, strictly after its time
@@ -993,7 +1000,9 @@ impl<'a> Builder<'a> {
                               ELSE ?4 IS NULL OR c.at > ?4 END)
                     AND NOT EXISTS (
                         SELECT 1 FROM events o
-                         WHERE o.target_type = ?3 AND o.target_id = ?2
+                         WHERE ((o.target_type = ?3 AND o.target_id = ?2)
+                             OR (?3 = 'item' AND o.target_type IN ('tag', 'ref')
+                                 AND o.target_id LIKE ?2 || ':%'))
                            AND o.id > c.id
                            AND NOT (o.session_id IS ?1 AND o.agent IS ?6)))",
             params![
@@ -2866,6 +2875,7 @@ impl Store {
         let mut dropped_rules = Vec::new();
         let mut judge_error = None;
         let mut judge_declined = None;
+        let mut judge_took = None;
         if let Some(judge) = judge {
             // Weak entries the session was not given yet, strongest first.
             // The judge reads the first JUDGE_MAX of each; when it answers,
@@ -2934,7 +2944,10 @@ impl Store {
                     handoff: handoff.as_deref(),
                     candidates: &candidates,
                 };
-                match judge.relevant(&ask) {
+                let asked = std::time::Instant::now();
+                let answer = judge.relevant(&ask);
+                judge_took = Some(asked.elapsed());
+                match answer {
                     Ok(keep) => {
                         for (id, _) in weak_items {
                             let key = format!("#{id}");
@@ -3102,6 +3115,7 @@ impl Store {
         ctx.dropped = dropped;
         ctx.judge_error = judge_error;
         ctx.judge_declined = judge_declined;
+        ctx.judge_took = judge_took;
         Ok(ctx)
     }
 

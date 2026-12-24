@@ -881,7 +881,8 @@ enum MdCommand {
     Ls,
     /// Print part N of an archived file (it counts as read). Refused while a
     /// file of an earlier step of the conversion is open or one is not
-    /// classified; --skim is free at any step.
+    /// classified, or while another session is converting it (--take-over);
+    /// --skim is free at any step.
     Read {
         id: i64,
         #[arg(long, default_value_t = 1)]
@@ -889,6 +890,10 @@ enum MdCommand {
         /// Only its outline and opening, to classify it (not counted as read).
         #[arg(long, conflicts_with = "part")]
         skim: bool,
+        /// Convert it here though another session holds it: one that stopped
+        /// halfway.
+        #[arg(long, conflicts_with = "skim")]
+        take_over: bool,
     },
     /// Record what an archived file is about, before converting it: its
     /// category sets the order of the conversion.
@@ -2497,10 +2502,18 @@ fn dispatch(
                         out!("{}", mdrefs::text(refs.as_ref()));
                     }
                 }
-                MdCommand::Read { id, part, skim } => {
+                MdCommand::Read {
+                    id,
+                    part,
+                    skim,
+                    take_over,
+                } => {
                     if skim {
                         out!("{}", store.md_skim(&archive, id)?);
                     } else {
+                        if take_over {
+                            store.md_take_over(id)?;
+                        }
                         out!("{}", store.md_part(&archive, id, part)?);
                     }
                 }
@@ -2533,6 +2546,7 @@ fn dispatch(
                 let triggers = rule_triggers(&when, &when_cmd);
                 let id = store.create_rule_with(&scope, &text, always, &triggers)?;
                 outln!("created rule R{id}");
+                unused_words_note(store, id)?;
                 shell_hook_note(&root(), &triggers);
             }
             RuleCommand::Edit {
@@ -2555,6 +2569,9 @@ fn dispatch(
                 } else {
                     outln!("R{id}: nothing changed");
                 }
+                if always == Some(true) {
+                    unused_words_note(store, id)?;
+                }
             }
             RuleCommand::When {
                 id,
@@ -2569,6 +2586,7 @@ fn dispatch(
                     let list: Vec<String> = triggers.iter().map(ToString::to_string).collect();
                     outln!("R{id} comes with: {}", list.join(", "));
                 }
+                unused_words_note(store, id)?;
                 shell_hook_note(&root(), &triggers);
             }
             RuleCommand::Ls { all } => out!("{}", render::rule_list(&store.list_rules(all)?)),
@@ -2752,10 +2770,12 @@ fn dispatch(
         Command::Brief { set, file, clear } => {
             let text = match (set, file) {
                 (Some(t), _) => Some(t),
-                (None, Some(f)) => Some(
-                    std::fs::read_to_string(&f)
-                        .with_context(|| format!("reading {}", f.display()))?,
-                ),
+                (None, Some(f)) => {
+                    let text = std::fs::read_to_string(&f)
+                        .with_context(|| format!("reading {}", f.display()))?;
+                    // Not whitespace to the trim of what it becomes (#475).
+                    Some(nomd_core::import::strip_bom(&text).to_owned())
+                }
                 (None, None) if clear => Some(String::new()),
                 (None, None) => None,
             };
@@ -2781,10 +2801,12 @@ fn dispatch(
         Command::Objective { set, file, clear } => {
             let text = match (set, file) {
                 (Some(t), _) => Some(t),
-                (None, Some(f)) => Some(
-                    std::fs::read_to_string(&f)
-                        .with_context(|| format!("reading {}", f.display()))?,
-                ),
+                (None, Some(f)) => {
+                    let text = std::fs::read_to_string(&f)
+                        .with_context(|| format!("reading {}", f.display()))?;
+                    // Not whitespace to the trim of what it becomes (#475).
+                    Some(nomd_core::import::strip_bom(&text).to_owned())
+                }
                 (None, None) if clear => Some(String::new()),
                 (None, None) => None,
             };
@@ -2966,6 +2988,14 @@ fn rule_triggers(words: &[String], commands: &[String]) -> Vec<nomd_core::RuleTr
                 .map(|c| RuleTrigger::Command(c.trim().to_owned())),
         )
         .collect()
+}
+
+/// Says that the words of `always` rule `id` change nothing (#604).
+fn unused_words_note(store: &Store, id: i64) -> Result<()> {
+    if let Some(note) = store.unused_words_note(id)? {
+        outln!("{note}");
+    }
+    Ok(())
 }
 
 /// A command trigger needs the hook on shell commands, which `init

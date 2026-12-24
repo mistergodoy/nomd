@@ -3982,6 +3982,14 @@ fn a_failing_relevance_judge_is_said_once_and_recorded() {
 
     let stats = ok(d, &db, &["stats"]);
     assert!(stats.contains("relevance judge: failed on "), "{stats}");
+    // By the messages' calls (#503).
+    assert!(
+        stats.contains(
+            "relevance judge by message (2 recorded): answered 0 (kept 0 of 0 entries), failed \
+             2, no time left 0, nothing to ask 0, no judge 0; waited for it: median "
+        ),
+        "{stats}"
+    );
     assert!(stats.contains("judge_failed"), "{stats}");
 }
 
@@ -5655,7 +5663,10 @@ fn stats_puts_each_number_under_its_name() {
         st.subagent_tokens
     );
     assert!(lines.contains(&subagents.as_str()), "{subagents}\n{out}");
-    assert!(!out.contains("relevance judge"), "{out}");
+    // The one message had no judge, which is counted too (#503).
+    let judge = "relevance judge by message (1 recorded): answered 0 (kept 0 of 0 entries), \
+                 failed 0, no time left 0, nothing to ask 0, no judge 1";
+    assert!(lines.contains(&judge), "{out}");
 
     let at = lines.iter().position(|l| l.starts_with("signal "));
     let at = at.unwrap_or_else(|| panic!("{out}"));

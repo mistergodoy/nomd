@@ -3169,6 +3169,17 @@ fn one_line_commands_say_what_they_did_or_fail() {
         "R2: no triggers, it comes by search only\n"
     );
 
+    // Words on an always rule never bring it: said (#604).
+    let unused = "note: R1 is always injected, at the start of every session, so its words (\"x\")";
+    let said = ok(d, &db, &["rule", "when", "1", "--word", "x"]);
+    assert!(said.contains(unused), "{said}");
+    let said = ok(d, &db, &["rule", "edit", "1", "--always", "false"]);
+    assert_eq!(said, "updated R1\n");
+    let said = ok(d, &db, &["rule", "edit", "1", "--always", "true"]);
+    assert!(said.contains(unused), "{said}");
+    let said = ok(d, &db, &["rule", "add", "B", "--always", "--when", "y"]);
+    assert!(said.contains("note: R3 is always injected"), "{said}");
+
     // handoff --close
     ok(
         d,
@@ -3188,6 +3199,10 @@ fn one_line_commands_say_what_they_did_or_fail() {
     assert_eq!(ok(d, &db, &set), "brief updated\n");
     assert_eq!(ok(d, &db, &set), "brief unchanged\n");
     assert_eq!(ok(d, &db, &["brief"]), "A parser.\n");
+    // A file saved with a byte order mark (#475): the same text.
+    std::fs::write(d.join("brief.md"), "\u{feff}\r\n\r\nA parser.\r\n").unwrap();
+    let file = ["brief", "--file", "brief.md"];
+    assert_eq!(ok(d, &db, &file), "brief unchanged\n");
     assert_eq!(ok(d, &db, &["brief", "--clear"]), "brief cleared\n");
     assert!(ok(d, &db, &["brief"]).contains("(no brief yet"));
 

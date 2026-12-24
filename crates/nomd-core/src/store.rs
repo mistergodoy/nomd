@@ -6824,6 +6824,37 @@ impl Store {
         })
     }
 
+    /// What to say of rule `id` when it has words that never bring it
+    /// (#604): an `always` rule comes at the start of every session, and
+    /// only the words of the others are looked for in a message. Its
+    /// command triggers do have an effect: they bring it to a subagent,
+    /// which starts without the `always` rules.
+    pub fn unused_words_note(&self, id: i64) -> Result<Option<String>> {
+        let rule = self
+            .conn
+            .query_row(
+                &format!("SELECT {RULE_COLUMNS} FROM rules WHERE id = ?1"),
+                [id],
+                rule_from_row,
+            )
+            .optional()?
+            .ok_or_else(|| Error::invalid(format!("rule {id} not found")))?;
+        let words: Vec<String> = rule
+            .triggers
+            .iter()
+            .filter(|t| matches!(t, RuleTrigger::Words(_)))
+            .map(ToString::to_string)
+            .collect();
+        Ok((rule.always && !words.is_empty()).then(|| {
+            format!(
+                "note: R{id} is always injected, at the start of every session, so its words \
+                 ({}) change nothing; of an always rule only the command patterns have an \
+                 effect (they bring it to subagents, which start without the always rules)",
+                words.join(", ")
+            )
+        }))
+    }
+
     /// Whether an active rule has a command trigger (#202): only then
     /// does `init --hooks` add the hook that runs before every shell
     /// command.

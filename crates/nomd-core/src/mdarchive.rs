@@ -48,7 +48,8 @@
 //!    scan, whichever row was put back (#474: two scans of the worktree may
 //!    record it twice before either takes it out, and one row be put back
 //!    while the other, still archived, keeps its copy, to convert as it
-//!    says). A duplicate is archived
+//!    says). It leaves by the folders of its path held open, checked and
+//!    removed by one handle (#643). A duplicate is archived
 //!    as converted, pointing at the first copy, and an empty file as
 //!    converted too, with the note [`EMPTY_NOTE`]: a session is never told
 //!    to read a file with no part. A first copy put back before it is
@@ -82,7 +83,10 @@
 //!    converted in batches of parts, by several subagents: who read each
 //!    part is recorded (`md_reads`, #709), one read again by another
 //!    conversation says so, and a subagent that did not read them all does
-//!    not close the file, whose note covers it whole. Files stay
+//!    not close the file, whose note covers it whole. One session at a time
+//!    converts a file (#422): the first to read a part of it holds it until it
+//!    ends ([`MdFile::held_by`]), and another is refused its parts and its
+//!    closing, unless it takes it over ([`Store::md_take_over`]). Files stay
 //!    archived: one goes back
 //!    ([`Store::md_restore`]) only when the user asks (decision of the
 //!    owner, 08/12/2026), and a later scan leaves it where it is.
@@ -328,6 +332,10 @@ pub struct MdFile {
     /// relative to and where it goes back (#421). `None` for a file
     /// archived before v28.
     pub worktree: Option<String>,
+    /// The session converting it (#422): the one that read a part of it
+    /// first, or took it over, while it has not ended. Said of a pending
+    /// file only.
+    pub held_by: Option<i64>,
 }
 
 impl MdFile {
@@ -1285,11 +1293,11 @@ fn archive_one(
             .map_err(|e| format!("cannot read its row again ({e}); md #{id} stays recorded"))?;
         return Ok(Archived { row, left: None });
     }
-    take_out(store, id, f, from, is_link, &copied)
+    take_out(store, id, f, root, is_link, &copied)
 }
 
 /// Takes `f`, recorded as row `id` with its copy `copied`, out of the
-/// worktree, at `from` (#415). In a transaction that takes the database
+/// worktree at `root` ([`remove`], #415). In a transaction that takes the database
 /// first, as a put back does ([`Store::md_restore`]), which looks at the
 /// worktree and writes in it with that lock held: the two take turns, and
 /// neither sees the other halfway (#474). The rows are read again under
@@ -1318,7 +1326,7 @@ fn take_out(
     store: &Store,
     id: i64,
     f: &Found,
-    from: &Path,
+    root: &Path,
     is_link: bool,
     copied: &Copied,
 ) -> std::result::Result<Archived, String> {
@@ -1350,18 +1358,7 @@ fn take_out(
         return Ok(Archived { row, left });
     }
     meanwhile("taking");
-    let removed = if is_link {
-        std::fs::remove_file(from).map_err(|e| format!("cannot remove the symbolic link ({e})"))
-    } else {
-        match std::fs::read(from) {
-            Err(e) => Err(format!("cannot read it again before removing it ({e})")),
-            Ok(b) if sha256_hex(&b) != f.sha256 => {
-                Err("it changed while it was archived".to_owned())
-            }
-            Ok(_) => std::fs::remove_file(from)
-                .map_err(|e| format!("cannot remove it from the worktree ({e})")),
-        }
-    };
+    let removed = remove(root, f, is_link);
     // Out of the worktree, nothing to write: the lock goes with `tx`.
     let Err(why) = removed else {
         return Ok(Archived { row, left: None });
@@ -1374,6 +1371,78 @@ fn take_out(
     }
     copied.undo();
     Err(why)
+}
+
+/// Takes the file `f` of the worktree at `root` away, if it is still what
+/// was archived, or the link it is (#643). By the worktree's folders held
+/// open one by one, none followed if it is a link (symbolic, or a
+/// junction), as a put back goes in: by its path, a folder made a link
+/// since the scan would take away a file somewhere else with that content.
+/// The file is read and checked by the handle it is taken away by: on
+/// Windows nobody writes in it, moves it or puts another in its place from
+/// one to the other; on Unix what is at its name then must be the file
+/// read, and a file saved over it by a rename stays (what is left is the
+/// instant between that check and `unlinkat`, and one written in place
+/// after it is read, which no Unix call closes). `Err` says why it stays.
+fn remove(root: &Path, f: &Found, is_link: bool) -> std::result::Result<(), String> {
+    let cannot = |e: std::io::Error| {
+        let what = if is_link {
+            "the symbolic link"
+        } else {
+            "it from the worktree"
+        };
+        format!("cannot remove {what} ({e})")
+    };
+    let changed = || "it changed while it was archived".to_owned();
+    let mut names: Vec<&std::ffi::OsStr> = Vec::new();
+    for c in Path::new(&f.path).components() {
+        match c {
+            std::path::Component::Normal(n) => names.push(n),
+            _ => return Err("not a path inside the worktree".to_owned()),
+        }
+    }
+    let Some((name, folders)) = names.split_last() else {
+        return Err("no path".to_owned());
+    };
+    // The root may be a link itself, given so by who runs the scan: the
+    // folder it leads to. All are held to the end, so that on Windows none
+    // moves.
+    let mut held = vec![Folder::open(&canonical(root)).map_err(cannot)?];
+    for n in folders {
+        let up = held.last().expect("the worktree's folder");
+        held.push(match up.sub(n).map_err(cannot)? {
+            Sub::Folder(dir) => dir,
+            Sub::Link => {
+                return Err(format!(
+                    "{} in its path is now a link (symbolic link or junction)",
+                    n.to_string_lossy()
+                ));
+            }
+            Sub::Missing | Sub::NotFolder => return Err(changed()),
+        });
+    }
+    let dir = held.last().expect("the worktree's folder");
+    meanwhile("reached");
+    if is_link {
+        return match dir.unlink(name).map_err(cannot)? {
+            true => Ok(()),
+            false => Err(changed()),
+        };
+    }
+    let Some(mut file) = dir.take(name).map_err(cannot)? else {
+        return Err(changed());
+    };
+    let mut content = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut content)
+        .map_err(|e| format!("cannot read it again before removing it ({e})"))?;
+    if sha256_hex(&content) != f.sha256 {
+        return Err(changed());
+    }
+    meanwhile("checked");
+    match dir.remove(name, &file).map_err(cannot)? {
+        Removed::Done => Ok(()),
+        Removed::Moved | Removed::Replaced => Err(changed()),
+    }
 }
 
 /// Where archived file `f` goes back when the worktree at `root` asks for
@@ -2085,7 +2154,7 @@ impl Written {
 }
 
 /// A test's hook at a step of [`write_back`] (#421), of [`archive_one`]
-/// and [`take_out`] (#474), or of [`Store::md_done`] (#732): what it put
+/// and [`take_out`] (#474, #643), or of [`Store::md_done`] (#732): what it put
 /// for `step` runs there, once, on the thread of that operation.
 #[cfg(test)]
 fn meanwhile(step: &str) {
@@ -2695,7 +2764,9 @@ pub fn split_parts(text: &str, max: usize) -> Vec<Part> {
 // ------------------------------------------------------------ the store
 
 const MD_COLUMNS: &str = "id, path, sha256, bytes, lines, parts, archive_path, archived_at, \
-    status, parts_read, duplicate_of, done_at, note, category, summary, worktree";
+    status, parts_read, duplicate_of, done_at, note, category, summary, worktree, \
+    (SELECT s.id FROM sessions s WHERE s.id = md_files.reader_session AND s.ended_at IS NULL
+        AND md_files.status = 'pending')";
 
 fn md_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MdFile> {
     let read: String = r.get(9)?;
@@ -2716,6 +2787,7 @@ fn md_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MdFile> {
         category: r.get(13)?,
         summary: r.get(14)?,
         worktree: r.get(15)?,
+        held_by: r.get(16)?,
     })
 }
 
@@ -2751,6 +2823,8 @@ part in two of them, and tell it to read no other, not to call `md_done`, and to
 its parts became (rules, items) and what it dropped, and why. Once the last batch is back, \
 close the file yourself, with one note for the whole file put together from every report, \
 what was dropped included.
+The first session to read a part of a file holds it until it ends, and another one is refused: \
+leave a file that the inventory says another session is converting to it.
 Tracked files that name an archived one are listed below the inventory: with it gone, a \
 test or a tool that reads it stops, and a citation is dead. Before the removal is committed, \
 adapt those that read it and point the citations at the item or rule it became; look too for \
@@ -2819,7 +2893,9 @@ impl Store {
     /// whatever part is asked for (#354). A pending file is refused out of
     /// the order of the conversion (#705): while one of an earlier step is
     /// open, or one is not classified. A part of a pending file that
-    /// another conversation already read says so (#709).
+    /// another conversation already read says so (#709), and a pending file
+    /// another session is converting is refused (#422): the first session
+    /// to read a part holds it.
     ///
     /// The parts it counts go around the Store's writes: it asks
     /// `Store::check_atomic` before it reads the row (review of 55f359a).
@@ -2858,7 +2934,13 @@ impl Store {
         } else {
             Vec::new()
         };
-        let read = self.atomically(|s| s.md_count_read(id, part, total))?;
+        // Read again by the same conversation, nothing changes: no write
+        // lock is waited for (#745).
+        let read = if self.md_counted(&f, part, total)? {
+            f.parts_read.clone()
+        } else {
+            self.atomically(|s| s.md_count_read(id, part, total))?
+        };
         let under = if p.under.is_empty() {
             String::new()
         } else {
@@ -2872,9 +2954,17 @@ impl Store {
             lost_warning(id, lost.as_deref())
         );
         if !others.is_empty() {
+            // Only a subagent has a batch to keep to: the main conversation
+            // of a later session, told to leave the part, skipped it (#745).
+            let what = if self.actor().agent.is_some() {
+                "if it is not in the batch you were given, leave it; if it is, `search` before \
+                 you record anything from it"
+            } else {
+                "what it says may be recorded already, or not: `search` before you record \
+                 anything from it, and record what is missing"
+            };
             out.push_str(&format!(
-                "(part {part} was already read by {}: if it is not in the batch you were given, \
-                 leave it; if it is, `search` before you record anything from it.)\n\n",
+                "(part {part} was already read by {}: {what}.)\n\n",
                 others.join(", ")
             ));
         }
@@ -2906,12 +2996,78 @@ impl Store {
         Ok(out)
     }
 
+    /// Refuses pending file `f` when another session is converting it
+    /// (#422); `or` is what else the refusal may offer.
+    fn md_not_held(&self, f: &MdFile, or: &str) -> Result<()> {
+        match f.held_by {
+            Some(holder) if self.actor().session_id != Some(holder) => {
+                Err(Error::invalid(format!(
+                    "md #{} {} is being converted by session-{holder}, which has not ended: \
+                     converted twice, its rules and items would go in twice. Leave it to that \
+                     session; only if it stopped halfway, take the file over (`md_read` with \
+                     `take_over: true`, or `nomd md read {} --take-over`) and `search` before \
+                     recording what it may have recorded{or}",
+                    f.id, f.path, f.id
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// This session converts pending file `id` from now on, whichever held
+    /// it (#422): one that died without ending, or stopped halfway. The
+    /// parts read stay read, and each says who read it.
+    pub fn md_take_over(&mut self, id: i64) -> Result<()> {
+        self.atomically(|s| {
+            let f = s.md_file(id)?;
+            if f.status != "pending" {
+                return Err(Error::invalid(format!("md #{id} is already {}", f.status)));
+            }
+            s.connection().execute(
+                "UPDATE md_files SET reader_session = ?1 WHERE id = ?2",
+                params![s.actor().session_id, id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Whether part `part` of `f`, split in `total` now, is counted as read
+    /// by this conversation, and the file, pending, held by its session:
+    /// [`Store::md_count_read`] would write nothing.
+    fn md_counted(&self, f: &MdFile, part: i64, total: i64) -> Result<bool> {
+        let who = self.actor();
+        if f.parts != total
+            || !f.parts_read.contains(&part)
+            || f.parts_read.iter().any(|k| *k > total)
+            || (f.status == "pending" && f.held_by != who.session_id)
+        {
+            return Ok(false);
+        }
+        Ok(self.connection().query_row(
+            "SELECT EXISTS (SELECT 1 FROM md_reads
+                             WHERE md_id = ?1 AND part = ?2
+                               AND session_id IS ?3 AND agent IS ?4)",
+            params![f.id, part, who.session_id, who.agent],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Counts part `part` of file `id`, split in `total` now, as read, and
     /// by whom (#709); the parts read so far. The row is read here, in the
     /// caller's transaction, so that parts read at once by several
     /// processes all count.
     fn md_count_read(&mut self, id: i64, part: i64, total: i64) -> Result<Vec<i64>> {
         let f = self.md_file(id)?;
+        self.md_not_held(&f, "")?;
+        // Read here, in the transaction that writes it: of two sessions that
+        // read the file at once, one holds it and the other is refused.
+        let session = self.actor().session_id;
+        if f.status == "pending" && session.is_some() && f.held_by.is_none() {
+            self.connection().execute(
+                "UPDATE md_files SET reader_session = ?1 WHERE id = ?2",
+                params![session, id],
+            )?;
+        }
         // The parts as split now: a file archived by an older version may
         // have been split otherwise (#349), and `md_done` counts the parts
         // recorded, so the count follows the split.
@@ -3118,7 +3274,8 @@ impl Store {
     /// Refused while some part is unread, unless `force`; and so to a
     /// subagent when other conversations read parts it did not (#709): its
     /// note would cover its batch alone, and the agent that started it
-    /// closes the file. The row is read and written in one transaction
+    /// closes the file; and to a session while another converts it (#422),
+    /// unless `force`. The row is read and written in one transaction
     /// (#732): a put back by another process ([`Store::md_restore`])
     /// between the two left a file back in its worktree recorded as
     /// converted. It is [`Store::atomically`]'s, which undoes one left
@@ -3134,13 +3291,26 @@ impl Store {
         if f.status != "pending" {
             return Err(Error::invalid(format!("md #{id} is already {}", f.status)));
         }
+        if !force {
+            self.md_not_held(&f, ", or force")?;
+        }
         let unread: Vec<String> = (1..=f.parts)
             .filter(|k| !f.parts_read.contains(k))
             .map(|k| k.to_string())
             .collect();
         if !unread.is_empty() && !force {
+            // A subagent with a batch, before the others read theirs, was
+            // told to read them or force, and closed the file with a note
+            // for its batch alone (#745).
+            let how = if self.actor().agent.is_some() {
+                ". If you were given only some of the parts, do not close the file: report what \
+                 yours became and what you dropped to the agent that started you, which closes \
+                 it. If the whole file is yours, read them"
+            } else {
+                "; read them, or force"
+            };
             return Err(Error::invalid(format!(
-                "md #{id}: part(s) {} not read; read them, or force",
+                "md #{id}: part(s) {} not read{how}",
                 unread.join(", ")
             )));
         }
@@ -3151,8 +3321,10 @@ impl Store {
                 return Err(Error::invalid(format!(
                     "md #{id}: part(s) {} were read by other conversations, not by you: report \
                      what your parts became and what you dropped to the agent that started you, \
-                     which closes the file with one note for all of it (if that is you, with \
-                     every batch's report in hand: force)",
+                     which closes the file with one note for all of it. If the whole file is yours \
+                     to finish (a conversion that another conversation stopped halfway), read \
+                     those parts too, `search` before recording from them, and close it; with \
+                     every batch's report in hand, force",
                     others.join(", ")
                 )));
             }
@@ -3325,11 +3497,14 @@ impl Store {
         let mut names: Vec<String> = q
             .iter()
             .take(LISTED)
-            .map(|f| match f.parts {
-                // Archived by an older version (#354).
-                0 => format!("md #{} {} (empty)", f.id, f.path),
-                1 => format!("md #{} {} (1 part)", f.id, f.path),
-                n => format!("md #{} {} ({n} parts)", f.id, f.path),
+            .map(|f| {
+                let parts = match f.parts {
+                    // Archived by an older version (#354).
+                    0 => "empty".to_owned(),
+                    1 => "1 part".to_owned(),
+                    n => format!("{n} parts"),
+                };
+                format!("md #{} {} ({parts}{})", f.id, f.path, held(f))
             })
             .collect();
         if q.len() > LISTED {
@@ -3436,6 +3611,13 @@ impl Store {
     }
 }
 
+/// Who is converting `f`, for the lists of pending files (#422).
+fn held(f: &MdFile) -> String {
+    f.held_by
+        .map(|s| format!(", session-{s} is converting it"))
+        .unwrap_or_default()
+}
+
 /// Where a pending file stands in the order, for the inventory.
 fn step_label(f: &MdFile) -> &str {
     if is_agent_file(&f.path) {
@@ -3462,7 +3644,7 @@ pub fn inventory_text(files: &[MdFile]) -> String {
     }
     for (n, f) in pending.iter().enumerate() {
         out.push_str(&format!(
-            "{:>3}. md #{:<3} {:<11} {}  ({} lines, {} part(s), read {}/{}, sha256 {})\n",
+            "{:>3}. md #{:<3} {:<11} {}  ({} lines, {} part(s), read {}/{}, sha256 {}{})\n",
             n + 1,
             f.id,
             step_label(f),
@@ -3471,7 +3653,8 @@ pub fn inventory_text(files: &[MdFile]) -> String {
             f.parts,
             f.parts_read.len(),
             f.parts,
-            &f.sha256[..12]
+            &f.sha256[..12],
+            held(f)
         ));
         if let Some(s) = &f.summary {
             out.push_str(&format!("                     {s}\n"));
@@ -3607,7 +3790,6 @@ mod tests {
     }
 
     /// Takes away the link [`folder_link`] made, not what it points to.
-    #[cfg(unix)]
     fn unlink(link: &Path) {
         #[cfg(windows)]
         std::fs::remove_dir(link).unwrap();
@@ -4601,6 +4783,73 @@ mod tests {
             std::fs::read_to_string(root.join("todo.md")).unwrap(),
             "# Todo\n"
         );
+    }
+
+    /// #643: the file leaves by the folders held, not by its path: with a
+    /// folder of the path made a link to one outside after the scan read
+    /// it, the file there with the same content stays, and so does the one
+    /// of the worktree, with nothing recorded. One saved over (a new file
+    /// renamed to its name) once the old was read and checked stays too;
+    /// on Windows nobody can save over it then, and the old one leaves.
+    #[test]
+    fn a_file_swapped_as_it_leaves_the_worktree_is_not_taken_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let docs = root.join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        git(&root, &["init", "-q"]);
+        let (_, mut s, archive_dir) = store_in(dir.path());
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        for d in [&docs, &outside] {
+            std::fs::write(d.join("notes.md"), "# Notes\n").unwrap();
+        }
+        let found = scan(&s, &root, &[]).unwrap();
+
+        let kept = root.join("docs-kept");
+        {
+            let (docs, kept, outside) = (docs.clone(), kept.clone(), outside.clone());
+            at_step("taking", move || {
+                std::fs::rename(&docs, &kept).unwrap();
+                folder_link(&outside, &docs);
+            });
+        }
+        let err = archive(&mut s, &root, &archive_dir, &found)
+            .unwrap_err()
+            .to_string();
+        assert!(MEANWHILE.with(|m| m.borrow().is_empty()));
+        assert!(err.contains("docs in its path is now a link"), "{err}");
+        assert!(outside.join("notes.md").is_file(), "not the worktree's");
+        assert!(kept.join("notes.md").is_file());
+        assert!(s.md_files(None).unwrap().is_empty());
+        unlink(&docs);
+        std::fs::rename(&kept, &docs).unwrap();
+
+        // Saved over between the check and the removal.
+        let saved = std::rc::Rc::new(RefCell::new(false));
+        {
+            let (docs, saved) = (docs.clone(), std::rc::Rc::clone(&saved));
+            at_step("checked", move || {
+                let new = docs.join("notes.tmp");
+                std::fs::write(&new, "# New\n").unwrap();
+                *saved.borrow_mut() = std::fs::rename(&new, docs.join("notes.md")).is_ok();
+            });
+        }
+        let archived = archive(&mut s, &root, &archive_dir, &found);
+        assert!(MEANWHILE.with(|m| m.borrow().is_empty()));
+        assert_eq!(*saved.borrow(), cfg!(unix));
+        if cfg!(unix) {
+            let err = archived.unwrap_err().to_string();
+            assert!(err.contains("it changed while it was archived"), "{err}");
+            assert_eq!(
+                std::fs::read_to_string(docs.join("notes.md")).unwrap(),
+                "# New\n"
+            );
+            assert!(s.md_files(None).unwrap().is_empty());
+        } else {
+            assert_eq!(archived.unwrap().len(), 1);
+            assert!(!docs.join("notes.md").exists());
+        }
     }
 
     /// #732: `md_done` reads the row and writes it in one transaction. A put

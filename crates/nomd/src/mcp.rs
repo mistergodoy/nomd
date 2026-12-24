@@ -1721,6 +1721,10 @@ pub struct MdRead {
     /// classify it (`md_classify`); nothing counts as read.
     #[serde(default)]
     skim: bool,
+    /// With id: convert it here though another session holds it, one that
+    /// stopped halfway.
+    #[serde(default)]
+    take_over: bool,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -1866,6 +1870,15 @@ pub struct SetRuleTriggers {
     /// with every command of a line on its own.
     #[serde(default)]
     when_command: Vec<String>,
+}
+
+/// `text`, with the note that the words of `always` rule `id` change
+/// nothing (#604) when it has any.
+fn with_words_note(s: &Store, id: i64, text: String) -> nomd_core::Result<String> {
+    Ok(match s.unused_words_note(id)? {
+        Some(note) => format!("{text}\n{note}"),
+        None => text,
+    })
 }
 
 /// The triggers of `when` (words) and `when_command` (commands) (#202).
@@ -2647,8 +2660,12 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Read the project's markdown files that `nomd md scan` archived out of the worktree, to convert them into the database. Without id: the inventory in the order to convert, the tracked files that cite or read them, and how. With id: one part (part, from 1) of about 6 000 characters, cut between paragraphs, never inside a sentence; refused while a file of an earlier step is open or one is not classified; skim: true, free at any step, gives only its outline and opening, to classify it. A part another conversation already read says so.",
-        annotations(read_only_hint = true, open_world_hint = false)
+        description = "Read the project's markdown files that `nomd md scan` archived out of the worktree, to convert them into the database. Without id: the inventory in the order to convert, the tracked files that cite or read them, and how. With id: one part (part, from 1) of about 6 000 characters, cut between paragraphs, never inside a sentence; refused while a file of an earlier step is open or one is not classified; skim: true, free at any step, gives only its outline and opening, to classify it. A part another conversation already read says so; a file another session is converting is refused, unless take_over.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
     )]
     fn md_read(&self, Parameters(p): Parameters<MdRead>) -> ToolResult {
         let root = self.root.clone();
@@ -2673,6 +2690,9 @@ impl Nomd {
                 if p.skim {
                     s.md_skim(&dir, id)
                 } else {
+                    if p.take_over {
+                        s.md_take_over(id)?;
+                    }
                     s.md_part(&dir, id, p.part.unwrap_or(1))
                 }
             }
@@ -2875,10 +2895,11 @@ impl Nomd {
     fn create_rule(&self, Parameters(p): Parameters<CreateRule>) -> ToolResult {
         let scope = p.scope.unwrap_or_else(|| "project".to_owned());
         let triggers = rule_triggers(&p.when, &p.when_command);
-        let id = self.with(true, |s| {
-            s.create_rule_with(&scope, &p.text, p.always, &triggers)
+        let text = self.with(true, |s| {
+            let id = s.create_rule_with(&scope, &p.text, p.always, &triggers)?;
+            with_words_note(s, id, format!("created rule R{id}"))
         })?;
-        Ok(self.with_hook_note(format!("created rule R{id}"), &triggers))
+        Ok(self.with_hook_note(text, &triggers))
     }
 
     #[tool(
@@ -2899,11 +2920,17 @@ impl Nomd {
         if patch.is_empty() {
             return Err("nothing to change: give text, scope or always".into());
         }
-        let changed = self.with(true, |s| s.update_rule(p.id, patch))?;
-        Ok(if changed {
-            format!("updated R{}", p.id)
-        } else {
-            format!("R{}: nothing changed", p.id)
+        self.with(true, |s| {
+            let text = if s.update_rule(p.id, patch)? {
+                format!("updated R{}", p.id)
+            } else {
+                format!("R{}: nothing changed", p.id)
+            };
+            if p.always == Some(true) {
+                with_words_note(s, p.id, text)
+            } else {
+                Ok(text)
+            }
         })
     }
 
@@ -2917,13 +2944,16 @@ impl Nomd {
     )]
     fn set_rule_triggers(&self, Parameters(p): Parameters<SetRuleTriggers>) -> ToolResult {
         let triggers = rule_triggers(&p.when, &p.when_command);
-        self.with(true, |s| s.set_rule_triggers(p.id, &triggers))?;
         let text = if triggers.is_empty() {
             format!("R{}: no triggers, it comes by search only", p.id)
         } else {
             let list: Vec<String> = triggers.iter().map(ToString::to_string).collect();
             format!("R{} comes with: {}", p.id, list.join(", "))
         };
+        let text = self.with(true, |s| {
+            s.set_rule_triggers(p.id, &triggers)?;
+            with_words_note(s, p.id, text)
+        })?;
         Ok(self.with_hook_note(text, &triggers))
     }
 
