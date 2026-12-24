@@ -157,16 +157,15 @@ pub const FORWARDED_ENV: [&str; 17] = [
     "XDG_STATE_HOME",
 ];
 
-/// What `init` says of Codex's trust, after writing. Codex also asks
-/// before each call of an MCP tool (`codex exec` refuses them), unless the
-/// user approves the server's tools: `init` leaves that to them.
+/// What `init` says of Codex's trust, after writing. Nothing of approving
+/// nomd's tools: by their annotations (#661) Codex runs them without
+/// asking, all but `merge_topic`, the one marked destructive (seen in
+/// `codex exec` 0.178.0, #773).
 pub const TRUST: &str = "Codex reads a project's .codex/ only once you trust the project, and runs \
                          its hooks only once you have reviewed them: open Codex here, trust the \
                          project, and run /hooks to review and trust nomd's (a hook that changes \
-                         asks again). It also asks before each call of nomd's tools, unless you \
-                         approve them (default_tools_approval_mode = \"approve\" under \
-                         [mcp_servers.nomd]). Codex reads hooks and MCP servers when a session \
-                         starts: open a new one to get them.";
+                         asks again). Codex reads hooks and MCP servers when a session starts: \
+                         open a new one to get them.";
 
 /// Codex's variable of the session in its agent's shell (`harness`'s
 /// `SESSION_ENV`): Codex sets it in every command its agent runs, and in
@@ -206,9 +205,7 @@ pub const READ_ONLY: &str = "this is a shell of Codex's agent, and Codex's sandb
                              read the database but cannot write it. Write with nomd's MCP tools \
                              instead (create_item, update_item, start, set_status, \
                              record_session...), which Codex runs outside its sandbox. `nomd init \
-                             --harness codex` registers them in .codex/config.toml; Codex asks \
-                             before each of their calls unless default_tools_approval_mode = \
-                             \"approve\" is under [mcp_servers.nomd].";
+                             --harness codex` registers them in .codex/config.toml.";
 
 /// Whether `e` is a write the database refused as read-only
 /// (`nomd_core::Error::is_read_only`) in the shell of Codex's agent: its

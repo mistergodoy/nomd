@@ -732,11 +732,10 @@ as negações, a ordem e o `core.ignoreCase` dele contam); o `init` avisa quando
 traz de volta. O Codex só lê o
 `.codex/` de um projeto em que você confia, e só roda os hooks dele depois
 que você os revisa: abra o Codex no projeto, confie nele e rode `/hooks`
-para confiar nos do nomd (um hook que muda pergunta de novo). O Codex também
-pergunta antes de cada chamada das ferramentas do nomd, e o `codex exec` as
-recusa, a menos que você as aprove: `default_tools_approval_mode =
-"approve"` em `[mcp_servers.nomd]`, que o `init` deixa para você. Depois
-abra uma sessão nova.
+para confiar nos do nomd (um hook que muda pergunta de novo). Depois abra uma
+sessão nova. O Codex roda as ferramentas do nomd sem pedir aprovação, pelo
+que cada uma diz que faz (as anotações MCP dela), menos a `merge_topic`, que
+não se desfaz: antes dela o Codex pergunta, e o `codex exec` a recusa.
 
 Com os hooks, o Codex recebe o que o Claude Code recebe: o início, o
 contexto de cada mensagem, as regras antes dos comandos de shell, o pedido

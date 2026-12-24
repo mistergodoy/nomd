@@ -718,10 +718,10 @@ leaves it out (git is asked, so its negations, its order and
 when a `.gitignore` takes it back in. Codex reads a project's
 `.codex/` only once you trust the project, and runs its hooks only once you
 have reviewed them: open Codex in the project, trust it, and run `/hooks` to
-trust nomd's (a hook that changes asks again). Codex also asks before each
-call of nomd's tools, and `codex exec` refuses them, unless you approve them:
-`default_tools_approval_mode = "approve"` under `[mcp_servers.nomd]`, which
-`init` leaves to you. Then start a new session.
+trust nomd's (a hook that changes asks again). Then start a new session.
+Codex runs nomd's tools without asking for approval, by what each says it
+does (its MCP annotations), except `merge_topic`, which cannot be undone:
+Codex asks before it, and `codex exec` refuses it.
 
 With the hooks, Codex gets what Claude Code gets: the start, the context of
 each message, the rules before shell commands, the handoff asked for at the
