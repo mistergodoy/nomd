@@ -1912,6 +1912,62 @@ fn import_md_checks_each_decision_against_the_objective() {
     );
 }
 
+/// #782: with an unknown NOMD_KIND_JUDGE, an import and an update that
+/// makes an item a decision say why no judge read it against the project
+/// objective; with the judge off, or no objective, they say nothing of it.
+#[test]
+fn an_unknown_judge_is_said_by_import_md_and_by_an_update_to_a_decision() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    std::fs::write(
+        d.join("decisions.md"),
+        "# Decisions\n\n## Items live in SQLite\n\nOne file, no server.\n\n\
+         ## Texts are UTF-8\n\nNothing else is read.\n",
+    )
+    .unwrap();
+    let note = "note: the check against the project objective did not run: unknown \
+                NOMD_KIND_JUDGE=\"on\" (use jev, claude or off)";
+    let objective = "A local memory for any harness.";
+    for (judge, with_objective, said) in [("on", true, 1), ("off", true, 0), ("on", false, 0)] {
+        let db = d.join(format!("{judge}-{with_objective}.db"));
+        let run = |args: &[&str]| {
+            let out = common::command(env!("CARGO_BIN_EXE_nomd"))
+                .env_remove("CLAUDE_CODE_SESSION_ID")
+                .env("NOMD_RELEVANCE", "off")
+                .env("NOMD_KIND_JUDGE", judge)
+                .env("TYPESAFE_API_KEY", "")
+                .current_dir(d)
+                .arg("--db")
+                .arg(&db)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        run(&["init"]);
+        run(&["add", "Exports are JSON", "--kind", "note"]);
+        let version = nomd_core::objective_version(objective);
+        let item = nomd_core::item_version("Exports are JSON", None);
+        let mut update = vec!["update", "1", "--kind", "decision"];
+        if with_objective {
+            run(&["objective", "--set", objective]);
+            update.extend(["--objective", "agrees", "--objective-version", &version]);
+            update.extend(["--item-version", &item]);
+        }
+        let out = run(&update);
+        assert!(out.starts_with("updated #1"), "{out}");
+        assert_eq!(out.matches(note).count(), said, "{judge}: {out}");
+        // Once, however many decisions it brings.
+        let out = run(&["import-md", "decisions.md", "--apply"]);
+        assert!(out.contains("imported: 2 item(s)"), "{out}");
+        assert_eq!(out.matches(note).count(), said, "{judge}: {out}");
+        // Nothing left to import, nothing unchecked.
+        let out = run(&["import-md", "decisions.md", "--apply"]);
+        assert!(!out.contains("did not run"), "{judge}: {out}");
+    }
+}
+
 /// #245: what `add` refuses never reaches the judge: a secret is refused
 /// before it leaves the machine, invalid input before a call.
 #[test]

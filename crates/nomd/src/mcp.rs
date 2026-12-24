@@ -991,7 +991,8 @@ pub fn before_text(i: &nomd_core::Item) -> String {
 /// the fields as they were), and says what it did, as `via` names the
 /// calls: `update_item` and `nomd update` (#378) answer alike. `updated
 /// #N`, with the next due date when reviewed, or `#N: nothing changed`;
-/// then, for an item the patch makes a decision, the note on its question
+/// then, for an item the patch makes a decision, the note that an unknown
+/// `NOMD_KIND_JUDGE` left it with no judge (#782) and the one on its question
 /// to the owner, if it went to them, and the note on what a new title or
 /// body cites with no link (#239). An item made a decision is checked
 /// against the project objective as a new one is (#668, review of
@@ -1019,6 +1020,9 @@ pub fn update(
         None => format!("updated #{id}"),
     };
     let asked = crate::similar::Created { id, asked }.objective_note(via);
+    let unchecked = check
+        .map(crate::similar::Retype::unknown_judge)
+        .unwrap_or_default();
     // A text that now cites #N with no link (#239).
     let note = if text_changed {
         let after = format!("{}\n{}", new.title, new.body.as_deref().unwrap_or_default());
@@ -1026,7 +1030,9 @@ pub fn update(
     } else {
         String::new()
     };
-    Ok(format!("{head}\n{asked}{note}").trim_end().to_owned())
+    Ok(format!("{head}\n{unchecked}{asked}{note}")
+        .trim_end()
+        .to_owned())
 }
 
 /// The agent's own reading of a decision against the project objective

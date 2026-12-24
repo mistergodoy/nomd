@@ -79,7 +79,8 @@
 //! Same switch as the kind judge (`NOMD_KIND_JUDGE`, `NOMD_KIND_JUDGE_MODEL`,
 //! `NOMD_KIND_JUDGE_URL`): Jev by default, with `TYPESAFE_API_KEY`; with
 //! `off`, or `claude`, or without the key, no check; with an unknown value,
-//! none either, and the answer says so ([`unknown_judge`], #390). With no
+//! none either, and the answer says so ([`unknown_judge`], #390;
+//! [`objective_unknown_judge`], #782). With no
 //! judge, while the project has an objective, the agent checks a new decision (the
 //! owner's answer of 20/12/2026 on #668): `create_item` and `nomd add`
 //! (and `update_item` and `nomd update` making an item a decision) refuse
@@ -1196,6 +1197,18 @@ pub fn unknown_judge(kind: Kind) -> String {
         .unwrap_or_default()
 }
 
+/// The note that a decision was not checked against the project objective
+/// because `NOMD_KIND_JUDGE` has an unknown value (#782), for the writes
+/// that ask the judge only that: an update that makes an item a decision
+/// ([`Retype::unknown_judge`]) and `nomd import-md`. Empty as
+/// [`unknown_judge`] is.
+pub fn objective_unknown_judge() -> String {
+    picked_from_env()
+        .err()
+        .map(|why| format!("note: the check against the project objective did not run: {why}\n"))
+        .unwrap_or_default()
+}
+
 /// Why a decision is not created, or an item not made one, or a candidate
 /// not promoted (`act`), when its check did not run (`why`) and the
 /// project has an objective (#668): a decision that diverges from it is
@@ -1425,6 +1438,18 @@ pub struct Retype {
     pub read: Option<Option<String>>,
     /// What the judge read.
     pub found: Found,
+}
+
+impl Retype {
+    /// [`objective_unknown_judge`], when there was an objective to read the
+    /// item against and no judge was asked.
+    pub fn unknown_judge(&self) -> String {
+        if self.read.is_none() && self.item.objective.is_some() {
+            objective_unknown_judge()
+        } else {
+            String::new()
+        }
+    }
 }
 
 /// The judge's check of an item an update makes a decision ([`retyped`]),

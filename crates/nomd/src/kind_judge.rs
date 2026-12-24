@@ -156,14 +156,15 @@ pub struct Opinion {
     /// and its notes show no number: a certainty no one measured.
     pub scored: bool,
     pub kind: Kind,
-    /// How sure it is of `kind`, 0 to 1.
-    pub p: f64,
+    /// How sure it is of `kind`, 0 to 1; none when Jev's answer gave no
+    /// number for it, which the notes say: not read as a 0 (#782).
+    pub p: Option<f64>,
     /// For each other kind looked for ([`INSIDE`]): how sure it is that
     /// the item holds one of its own.
     pub inside: Vec<(Kind, f64)>,
     /// The topic it reads the item as mainly about, and how sure it is;
-    /// none when there were no topics to pick from.
-    pub topic: Option<(String, f64)>,
+    /// none when there were no topics to pick from. How sure as in `p`.
+    pub topic: Option<(String, Option<f64>)>,
     /// What it was asked and its answer left out (#425), as a note says it:
     /// not read as a no.
     pub unanswered: Vec<String>,
@@ -171,12 +172,12 @@ pub struct Opinion {
 
 impl Opinion {
     /// How sure the judge is of a reading, as a note shows it: ` (0.82)`,
-    /// or nothing from a judge that gives no probability (#387).
-    fn sure(&self, p: f64) -> String {
-        if self.scored {
-            format!(" ({p:.2})")
-        } else {
-            String::new()
+    /// or nothing from a judge that gives no probability (#387) or an
+    /// answer that left it out (#782).
+    fn sure(&self, p: Option<f64>) -> String {
+        match p {
+            Some(p) if self.scored => format!(" ({p:.2})"),
+            _ => String::new(),
         }
     }
 }
@@ -360,12 +361,18 @@ pub fn notes(id: i64, kind: Kind, o: &Opinion, tags: &[String], via: Via) -> Str
         .copied()
         .filter(|(k, p)| *k != kind && *p >= ALSO_MIN)
         .collect();
-    if o.kind != kind && o.p >= KIND_MIN {
+    // What it did not say, the numbers its readings came without included
+    // (#782): only of a reading other than the item's, the one a note takes.
+    let mut unsaid = Vec::new();
+    if o.kind != kind && o.p.is_none() {
+        unsaid.push(format!("how sure it is that it is a {}", o.kind));
+    }
+    if let Some(sure) = o.p.filter(|p| o.kind != kind && *p >= KIND_MIN) {
         if kind.is_work() && o.kind == Kind::Decision {
             // Work stays work: what the judge saw is the choice inside it.
             match inside.iter_mut().find(|(k, _)| *k == Kind::Decision) {
-                Some((_, p)) => *p = p.max(o.p),
-                None => inside.push((Kind::Decision, o.p)),
+                Some((_, p)) => *p = p.max(sure),
+                None => inside.push((Kind::Decision, sure)),
             }
         } else {
             out.push_str(&format!(
@@ -420,18 +427,25 @@ pub fn notes(id: i64, kind: Kind, o: &Opinion, tags: &[String], via: Via) -> Str
              it is one: search first, and if a {k} already covers the subject, complement it \
              ({}); if not, {}{what}. Then {}.\n",
             o.by,
-            o.sure(*p),
+            o.sure(Some(*p)),
             via.update(),
             via.create(k),
             via.link(id, "related", format!("<that {k}>"))
         ));
     }
     out.push_str(&topic_note(id, o, tags, via));
-    if !o.unanswered.is_empty() {
+    unsaid.extend(o.unanswered.iter().cloned());
+    if let Some((topic, None)) = &o.topic
+        && !tags.is_empty()
+        && !tags.contains(topic)
+    {
+        unsaid.push(format!("how sure it is that it is mainly about {topic}"));
+    }
+    if !unsaid.is_empty() {
         out.push_str(&format!(
             "note: {} did not say of #{id}: {}. Look at it yourself.\n",
             o.by,
-            o.unanswered.join("; ")
+            unsaid.join("; ")
         ));
     }
     out
@@ -444,8 +458,8 @@ pub fn notes(id: i64, kind: Kind, o: &Opinion, tags: &[String], via: Via) -> Str
 fn answered(
     ask: &Ask<'_>,
     inside_of: impl Fn(Kind) -> Option<f64>,
-    topic: Option<(String, f64)>,
-) -> (Vec<(Kind, f64)>, Option<(String, f64)>, Vec<String>) {
+    topic: Option<(String, Option<f64>)>,
+) -> (Vec<(Kind, f64)>, Option<(String, Option<f64>)>, Vec<String>) {
     let mut found = Vec::new();
     let mut unanswered = Vec::new();
     for k in INSIDE.into_iter().filter(|k| *k != ask.kind) {
@@ -479,7 +493,8 @@ fn topic_note(id: i64, o: &Opinion, tags: &[String], via: Via) -> String {
             via.add_tag(id, topic)
         );
     }
-    if *p < TOPIC_MIN || tags.iter().any(|t| t == topic) {
+    // With no number, [`notes`] says so.
+    if p.is_none_or(|p| p < TOPIC_MIN) || tags.iter().any(|t| t == topic) {
         return String::new();
     }
     let room = if tags.len() >= MAX_TAGS {
@@ -631,14 +646,12 @@ fn jev_parse(answer: &Value, ask: &Ask<'_>, key: &str) -> Result<Opinion, String
     })?;
     let p = k["probabilities"][choice]
         .as_f64()
-        .or_else(|| k["confidence"].as_f64())
-        .unwrap_or(0.0);
+        .or_else(|| k["confidence"].as_f64());
     let t = &answers["topic"];
     let topic = t["choice"].as_str().map(|name| {
         let p = t["probabilities"][name]
             .as_f64()
-            .or_else(|| t["confidence"].as_f64())
-            .unwrap_or(0.0);
+            .or_else(|| t["confidence"].as_f64());
         (name.to_owned(), p)
     });
     let (inside, topic, unanswered) = answered(
@@ -737,13 +750,15 @@ fn claude_parse(stdout: &str, ask: &Ask<'_>, model: &str) -> Result<Opinion, Str
         let yes = answer[format!("also_{k}")].as_bool()?;
         Some(if yes { 1.0 } else { 0.0 })
     };
-    let topic = answer["topic"].as_str().map(|t| (t.trim().to_owned(), 1.0));
+    let topic = answer["topic"]
+        .as_str()
+        .map(|t| (t.trim().to_owned(), Some(1.0)));
     let (inside, topic, unanswered) = answered(ask, yes, topic);
     Ok(Opinion {
         by: claude_name(model),
         scored: false,
         kind,
-        p: 1.0,
+        p: Some(1.0),
         inside,
         topic,
         unanswered,
@@ -806,7 +821,7 @@ mod tests {
             by: "Jev".into(),
             scored: true,
             kind,
-            p,
+            p: Some(p),
             inside: inside.to_vec(),
             topic: None,
             unanswered: Vec::new(),
@@ -826,9 +841,9 @@ mod tests {
             by: "Jev".into(),
             scored: true,
             kind: Kind::Task,
-            p: 0.9,
+            p: Some(0.9),
             inside: Vec::new(),
-            topic: Some((topic.to_owned(), p)),
+            topic: Some((topic.to_owned(), Some(p))),
             unanswered: Vec::new(),
         }));
         let tags: Vec<String> = tags.iter().map(|t| (*t).to_owned()).collect();
@@ -840,6 +855,48 @@ mod tests {
             },
             &tags,
         )
+    }
+
+    /// #782: a choice Jev gave with no number is not read as a 0, which no
+    /// note would tell.
+    #[test]
+    fn a_choice_with_no_probability_is_said() {
+        let topics = topics();
+        let asked = Ask {
+            topics: &topics,
+            ..ask(Kind::Task)
+        };
+        let answer = |kind: Value, topic: Value| {
+            json!({"answers": {
+                "kind": kind, "topic": topic, "also_bug": {"noul": 0.1},
+                "also_debt": {"noul": 0.1}, "also_decision": {"noul": 0.1},
+            }})
+        };
+        let bare = answer(json!({"choice": "bug"}), json!({"choice": "storage"}));
+        let o = jev_parse(&bare, &asked, "test-key").unwrap();
+        assert_eq!((o.p, &o.topic), (None, &Some(("storage".into(), None))));
+        assert_eq!(
+            notes(7, Kind::Task, &o, &["net".to_owned()], Via::Mcp),
+            "note: Jev did not say of #7: how sure it is that it is a bug; how sure it is that \
+             it is mainly about storage. Look at it yourself.\n"
+        );
+        // Read as the item has it, there is nothing to say.
+        assert_eq!(
+            notes(7, Kind::Bug, &o, &["storage".to_owned()], Via::Mcp),
+            ""
+        );
+        // With no topic at all, its pick is told, with no number.
+        let n = notes(7, Kind::Bug, &o, &[], Via::Mcp);
+        assert!(n.contains("Jev reads it as about storage. Tag it"), "{n}");
+        assert!(!n.contains("did not say"), "{n}");
+        // The confidence does for the probability.
+        let sure = answer(
+            json!({"choice": "bug", "confidence": 0.8}),
+            json!({"choice": "storage", "confidence": 0.9}),
+        );
+        let o = jev_parse(&sure, &asked, "test-key").unwrap();
+        assert_eq!(o.p, Some(0.8));
+        assert_eq!(o.topic, Some(("storage".into(), Some(0.9))));
     }
 
     #[test]
@@ -960,9 +1017,9 @@ mod tests {
             by: "Jev".into(),
             scored: true,
             kind: Kind::Bug,
-            p: 0.9,
+            p: Some(0.9),
             inside: vec![(Kind::Decision, 0.9)],
-            topic: Some(("storage".to_owned(), 0.9)),
+            topic: Some(("storage".to_owned(), Some(0.9))),
             unanswered: Vec::new(),
         };
         let n = notes(7, Kind::Note, &o, &[], Via::Cli);
@@ -1037,7 +1094,7 @@ mod tests {
                     by: "Jev".into(),
                     scored: true,
                     kind: Kind::Bug,
-                    p: 0.9,
+                    p: Some(0.9),
                     inside: Vec::new(),
                     topic: None,
                     unanswered: Vec::new(),
@@ -1142,9 +1199,9 @@ mod tests {
                 by: "Jev".into(),
                 scored: true,
                 kind: Kind::Bug,
-                p: 0.82,
+                p: Some(0.82),
                 inside: vec![(Kind::Task, 0.1), (Kind::Decision, 0.3)],
-                topic: Some(("net".into(), 0.7)),
+                topic: Some(("net".into(), Some(0.7))),
                 unanswered: vec!["whether it also holds technical debt".into()],
             }
         );
@@ -1166,7 +1223,7 @@ mod tests {
                 by: "Haiku".into(),
                 scored: false,
                 kind: Kind::Decision,
-                p: 1.0,
+                p: Some(1.0),
                 inside: vec![(Kind::Decision, 1.0)],
                 topic: None,
                 unanswered: vec![

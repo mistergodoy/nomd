@@ -510,6 +510,7 @@ pub fn import_md(
     // review of abed461: not that each one is checked before it is
     // written).
     let judge = crate::similar::from_env();
+    let mut unchecked = false;
     for file in files {
         let raw = std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
         // UTF-16 read as text; what does not read whole is refused, never
@@ -579,6 +580,7 @@ pub fn import_md(
                      with none every imported decision goes to the owner"
                 ),
             };
+            unchecked |= judge.is_none() && !r.asked.is_empty();
             for (decision, task) in &r.asked {
                 outln!(
                     "  {}: the owner settles it. Task #{task} waits on them (awaiting_owner): \
@@ -588,6 +590,10 @@ pub fn import_md(
                 );
             }
         }
+    }
+    // Once for the whole import (#782).
+    if unchecked {
+        out!("{}", crate::similar::objective_unknown_judge());
     }
     if !apply {
         outln!("\nnothing written yet: add --apply. The .md files are never changed or deleted.");
