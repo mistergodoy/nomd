@@ -100,6 +100,9 @@
 //!   parent was. A parent the same discard reopens is no conflict: the
 //!   child waits for it (see the order below). The plan shows it when the
 //!   branch did not touch the parent; otherwise only applying it can tell.
+//!   Nor is an item reopened while another replaces it (`supersedes`,
+//!   `duplicates`), or such a link put back over an item open again (#322):
+//!   conflicts, unless the same discard undoes the link, or closes the item.
 //! - Items are discarded in decreasing id order (children before parents,
 //!   as they usually come), then fields are put back, then links. A step
 //!   may wait on one after it (#339): a parent created after its child,
@@ -276,7 +279,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::model::{Choice, Item, Kind, LinkKind, Status};
 use crate::search::{search_body, search_text};
-use crate::store::{NOW, Writer, blocks_cycle, check_reparent, get_item};
+use crate::store::{
+    NOW, Writer, blocks_cycle, check_reparent, get_item, replaced_by_link, replaced_is_closed,
+    replacing_links, stays_replaced,
+};
 use crate::{Actor, Error, Result, Store, git, secrets};
 
 /// Prefix of the name a discard's own writes are recorded on:
@@ -642,11 +648,19 @@ fn plan(conn: &Connection, branch: &str) -> Result<DiscardPlan> {
         // parent: nothing in this discard changes it then. One it touched
         // may be reopened by it, and `apply` checks the child once that
         // ran.
-        let fits = put_back(&item, &changes).and_then(|next| match next.parent_id {
-            Some(parent) if !by_item.contains_key(&parent) => {
-                under_closed_parent(conn, &next, &changes)
+        // So is one reopened while another replaces it (#322), by a link
+        // the branch did not touch.
+        let fits = put_back(&item, &changes).and_then(|next| {
+            if let Some(parent) = next.parent_id
+                && !by_item.contains_key(&parent)
+            {
+                under_closed_parent(conn, &next, &changes)?;
             }
-            _ => Ok(()),
+            reopened_while_replaced(conn, &item, &next, |lid| {
+                !events
+                    .iter()
+                    .any(|e| e.target_type == "link" && e.target_id == lid)
+            })
         });
         match fits {
             Ok(()) => {
@@ -685,6 +699,16 @@ fn plan(conn: &Connection, branch: &str) -> Result<DiscardPlan> {
         }
         if link_exists(conn, &change)? == change.recreate {
             p.noop_events.extend(ids);
+            continue;
+        }
+        // Over an item reopened elsewhere since (#322): `apply` finds it
+        // too, and is the one to tell when the branch touched the item.
+        if change.recreate
+            && replaced_by_link(src, kind, dst).is_some_and(|r| !by_item.contains_key(&r))
+            && let Err(e) = replaced_is_closed(conn, src, kind, dst)
+        {
+            p.conflicts
+                .push(format!("link #{src} {kind} #{dst}: not restored: {e}"));
             continue;
         }
         p.links.push(change.clone());
@@ -859,6 +883,25 @@ fn under_closed_parent<C: std::borrow::Borrow<FieldChange>>(
     }
 }
 
+/// `next`, the item [`put_back`] makes of `cur`, must not be reopened while
+/// a link says another item replaces it (#322), as `set_status` refuses and
+/// the trigger `items_replaced_stays_closed` holds. Only the links whose id
+/// `counts` accepts: the plan leaves out those the branch touched, which
+/// the same discard may take off; [`apply`] then runs the reopening again.
+fn reopened_while_replaced(
+    conn: &Connection,
+    cur: &Item,
+    next: &Item,
+    counts: impl Fn(&str) -> bool,
+) -> Result<()> {
+    if !cur.status.is_closed() || next.status.is_closed() {
+        return Ok(());
+    }
+    let mut links = replacing_links(conn, cur.id)?;
+    links.retain(|&(src, kind, dst)| counts(&crate::store::link_id(src, kind, dst)));
+    stays_replaced(cur.id, &links)
+}
+
 /// Writes the restored fields of one item in a single UPDATE, keeping
 /// the derived columns (closed_at, claimed_at, search_*) consistent.
 fn restore_item(w: &Writer<'_>, id: i64, changes: &[&FieldChange]) -> Result<()> {
@@ -872,6 +915,7 @@ fn restore_item(w: &Writer<'_>, id: i64, changes: &[&FieldChange]) -> Result<()>
         check_reparent(w.conn, id, parent)?;
     }
     under_closed_parent(w.conn, &next, changes)?;
+    reopened_while_replaced(w.conn, &cur, &next, |_| true)?;
     let closed_at = match (cur.status.is_closed(), next.status.is_closed()) {
         (true, true) => "closed_at",
         (false, true) => NOW,
@@ -1013,18 +1057,13 @@ fn restore_link(w: &Writer<'_>, l: &LinkChange) -> Result<()> {
         if l.kind == LinkKind::Blocks && blocks_cycle(w.conn, l.src, l.dst)? {
             return Err(Error::invalid("would close a blocks cycle"));
         }
-        // Putting a link back is not making it (#228): the replaced item
-        // may be open again by now.
-        w.conn.execute(
-            "INSERT OR REPLACE INTO meta(key, value) VALUES ('restoring', '1')",
-            [],
-        )?;
+        // The replaced item may have been reopened since, once the branch
+        // took the link off (#322).
+        replaced_is_closed(w.conn, l.src, l.kind, l.dst)?;
         w.conn.execute(
             "INSERT INTO links(src_id, dst_id, kind) VALUES (?1, ?2, ?3)",
             params![l.src, l.dst, l.kind],
         )?;
-        w.conn
-            .execute("DELETE FROM meta WHERE key = 'restoring'", [])?;
         w.event("link", &lid, "create", None, None, None)
     } else {
         w.conn.execute(
@@ -1087,7 +1126,8 @@ impl Step<'_> {
 /// it until the child's parent goes back, a restore; a `blocks` link put
 /// back closes a cycle until the one the branch made the other way round
 /// is undone; a child reopened under a parent of greater id waits for the
-/// parent to be reopened too (#469). So the steps that failed run again,
+/// parent to be reopened too (#469); an item the branch closed and linked as
+/// replaced is reopened once the link is off (#322). So the steps that failed run again,
 /// as long as a pass gets one through; what still fails is returned, one
 /// conflict each.
 fn apply(w: &Writer<'_>, mut pending: Vec<(Step<'_>, &[i64])>) -> Result<Vec<String>> {

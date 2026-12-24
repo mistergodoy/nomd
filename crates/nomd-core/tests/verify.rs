@@ -429,3 +429,42 @@ fn a_rule_scope_that_is_no_glob_is_refused_and_an_old_one_reported() {
     assert!(s.update_rule(id, scope("crates/**")).unwrap());
     assert_eq!(s.verify(None, CHECK).unwrap(), []);
 }
+
+/// #322: a superseded item or a duplicate left open, as a database from
+/// before v41 may hold it, is named; closing it settles it.
+#[test]
+fn a_replaced_item_still_open_is_reported() {
+    use nomd_core::LinkKind;
+    let mut s = store();
+    let mut new = |kind, title: &str| s.create_item(NewItem::new(kind, title)).unwrap();
+    let old = new(Kind::Decision, "Use X");
+    let by = new(Kind::Decision, "Use Y");
+    let dup = new(Kind::Task, "Fix it again");
+    let orig = new(Kind::Task, "Fix it");
+    for id in [old, dup] {
+        s.set_status(id, Status::Discarded, None).unwrap();
+    }
+    s.link(by, LinkKind::Supersedes, old).unwrap();
+    s.link(dup, LinkKind::Duplicates, orig).unwrap();
+    assert_eq!(s.verify(None, CHECK).unwrap(), []);
+
+    sql(&s, "DROP TRIGGER items_replaced_stays_closed");
+    sql(
+        &s,
+        &format!("UPDATE items SET status = 'open', closed_at = NULL WHERE id IN ({old}, {dup})"),
+    );
+    let f = s.verify(None, CHECK).unwrap();
+    let found = find(&f, "item states").unwrap();
+    assert_eq!(found.severity, Severity::Warning);
+    assert!(!found.fixable, "{found:?}");
+    assert!(
+        found.message.contains(&format!(
+            "#{by} supersedes #{old}, #{dup} duplicates #{orig};"
+        )),
+        "{found:?}"
+    );
+    for id in [old, dup] {
+        s.set_status(id, Status::Discarded, None).unwrap();
+    }
+    assert_eq!(s.verify(None, CHECK).unwrap(), []);
+}

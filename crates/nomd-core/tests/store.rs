@@ -1483,6 +1483,57 @@ fn what_is_replaced_is_closed_first() {
     s.link(dup, LinkKind::Duplicates, orig).unwrap();
 }
 
+/// #322: and stays closed. Reopening it is refused, in the code and in the
+/// database, until the link is removed.
+#[test]
+fn what_is_replaced_is_not_reopened_while_the_link_stands() {
+    let mut s = store();
+    let old = s
+        .create_item(NewItem::new(Kind::Decision, "Use X"))
+        .unwrap();
+    let new = s
+        .create_item(NewItem::new(Kind::Decision, "Use Y"))
+        .unwrap();
+    s.set_status(old, Status::Discarded, None).unwrap();
+    s.link(new, LinkKind::Supersedes, old).unwrap();
+    let dup = task(&mut s, "Fix it again");
+    let orig = task(&mut s, "Fix it");
+    s.set_status(dup, Status::Discarded, None).unwrap();
+    s.link(dup, LinkKind::Duplicates, orig).unwrap();
+
+    let e = invalid(s.set_status(old, Status::Open, None));
+    assert!(e.contains("#2 supersedes #1"), "{e}");
+    for (status, reason) in [
+        (Status::Open, None),
+        (Status::InProgress, None),
+        (Status::Blocked, Some("the supplier")),
+    ] {
+        let e = invalid(s.set_status(dup, status, reason));
+        assert!(e.contains("#3 duplicates #4"), "{status}: {e}");
+    }
+    for id in [old, dup] {
+        let e = s
+            .connection()
+            .execute(
+                "UPDATE items SET status = 'open', closed_at = NULL WHERE id = ?1",
+                [id],
+            )
+            .unwrap_err();
+        assert!(e.to_string().contains("remove the link"), "{e}");
+    }
+
+    // The ones that replace move freely, and so does the replaced one
+    // between closed statuses and once the link is gone.
+    s.set_status(new, Status::Discarded, None).unwrap();
+    s.set_status(new, Status::Open, None).unwrap();
+    s.set_status(orig, Status::Discarded, None).unwrap();
+    s.set_status(orig, Status::Open, None).unwrap();
+    s.unlink(new, LinkKind::Supersedes, old).unwrap();
+    s.set_status(old, Status::Open, None).unwrap();
+    s.unlink(dup, LinkKind::Duplicates, orig).unwrap();
+    s.set_status(dup, Status::Open, None).unwrap();
+}
+
 /// A due date is a calendar day, and a period needs one: in the database
 /// too, not only in the code.
 #[test]

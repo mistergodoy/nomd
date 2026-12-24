@@ -16,7 +16,8 @@
 //! of the MCP server with no hooks shows it is alive only by its calls,
 //! #296), claims on what holds none (an open item claimed before v18) and
 //! decisions or notes neither open nor discarded, which the triggers of v18
-//! refuse only in new writes (#295), claims of ended sessions, claims 3+
+//! refuse only in new writes (#295), superseded items or duplicates open
+//! (reopened before v41 refused it, #322), claims of ended sessions, claims 3+
 //! days old, the base branch
 //! registered as a branch with pending writes (#330), the base branch
 //! gone from the repository (renamed, it is followed; #269), branches to
@@ -1089,6 +1090,37 @@ impl Store {
                         "decisions or notes neither open nor discarded: {}; set each one open \
                          if it still holds, discarded if not (set_status)",
                         knowledge.join(", ")
+                    ),
+                    None,
+                );
+            }
+
+            // ---- replaced and open (#322): until v41 only making the link
+            // checked it. Which of the two is wrong is for whoever reads
+            // them to say.
+            let replaced: Vec<String> = self
+                .connection()
+                .prepare(
+                    "SELECT l.src_id, l.kind, l.dst_id FROM links l
+                       JOIN items i ON i.id = CASE l.kind WHEN 'supersedes' THEN l.dst_id
+                                                          ELSE l.src_id END
+                  WHERE l.kind IN ('supersedes','duplicates')
+                    AND i.status NOT IN ('done','discarded')
+                  ORDER BY i.id, l.src_id, l.dst_id",
+                )?
+                .query_map([], |r| {
+                    let (src, kind, dst): (i64, String, i64) = (r.get(0)?, r.get(1)?, r.get(2)?);
+                    Ok(format!("#{src} {kind} #{dst}"))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            if !replaced.is_empty() {
+                push(
+                    Severity::Warning,
+                    "item states",
+                    format!(
+                        "superseded items or duplicates still open: {}; close the one replaced \
+                         (set_status), or remove the link if it still holds",
+                        replaced.join(", ")
                     ),
                     None,
                 );

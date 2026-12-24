@@ -4501,6 +4501,68 @@ fn return_without_reason(id: i64) -> Error {
     ))
 }
 
+/// The item a link says is replaced: the superseded one, or the duplicate.
+pub(crate) fn replaced_by_link(src: i64, kind: LinkKind, dst: i64) -> Option<i64> {
+    match kind {
+        LinkKind::Supersedes => Some(dst),
+        LinkKind::Duplicates => Some(src),
+        LinkKind::Blocks | LinkKind::Related => None,
+    }
+}
+
+/// Refuses a link whose replaced item is still open (rule 5 of #228).
+pub(crate) fn replaced_is_closed(
+    conn: &Connection,
+    src: i64,
+    kind: LinkKind,
+    dst: i64,
+) -> Result<()> {
+    if let Some(r) = replaced_by_link(src, kind, dst)
+        && !get_item(conn, r)?.status.is_closed()
+    {
+        return Err(Error::invalid(format!(
+            "#{r} is still open: what is {} is closed first (discard it, or \
+             close it as done), then linked",
+            if kind == LinkKind::Supersedes {
+                "superseded"
+            } else {
+                "a duplicate"
+            }
+        )));
+    }
+    Ok(())
+}
+
+/// The links that say item `id` is replaced by another, as (src, kind, dst).
+pub(crate) fn replacing_links(conn: &Connection, id: i64) -> Result<Vec<(i64, LinkKind, i64)>> {
+    Ok(conn
+        .prepare(
+            "SELECT src_id, kind, dst_id FROM links
+              WHERE (kind = 'supersedes' AND dst_id = ?1)
+                 OR (kind = 'duplicates' AND src_id = ?1)
+              ORDER BY src_id, dst_id",
+        )?
+        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// The refusal to reopen item `id` while `links` say it is replaced (#322).
+/// The trigger `items_replaced_stays_closed` holds it in the database.
+pub(crate) fn stays_replaced(id: i64, links: &[(i64, LinkKind, i64)]) -> Result<()> {
+    if links.is_empty() {
+        return Ok(());
+    }
+    let list: Vec<String> = links
+        .iter()
+        .map(|(src, kind, dst)| format!("#{src} {kind} #{dst}"))
+        .collect();
+    Err(Error::invalid(format!(
+        "#{id} is replaced by another item ({}), and what is replaced stays closed: to reopen \
+         it, remove the link first (link with remove; nomd unlink)",
+        list.join(", ")
+    )))
+}
+
 impl Writer<'_> {
     /// [`Store::link`] in the write's transaction.
     pub(crate) fn link(&self, src: i64, kind: LinkKind, dst: i64) -> Result<()> {
@@ -4522,24 +4584,7 @@ impl Writer<'_> {
             )));
         }
         // What is replaced is closed first (audit of 10/12/2026).
-        let replaced = match kind {
-            LinkKind::Supersedes => Some(dst),
-            LinkKind::Duplicates => Some(src),
-            _ => None,
-        };
-        if let Some(r) = replaced
-            && !get_item(w.conn, r)?.status.is_closed()
-        {
-            return Err(Error::invalid(format!(
-                "#{r} is still open: what is {} is closed first (discard it, or \
-                 close it as done), then linked",
-                if kind == LinkKind::Supersedes {
-                    "superseded"
-                } else {
-                    "a duplicate"
-                }
-            )));
-        }
+        replaced_is_closed(w.conn, src, kind, dst)?;
         if kind == LinkKind::Blocks && blocks_cycle(w.conn, src, dst)? {
             return Err(Error::invalid(format!(
                 "{dst} already blocks {src} (directly or transitively): cycle"
@@ -4687,6 +4732,9 @@ impl Writer<'_> {
                  discarded when it no longer does (it is never {status})",
                 cur.kind
             )));
+        }
+        if cur.status.is_closed() && !status.is_closed() {
+            stays_replaced(id, &replacing_links(w.conn, id)?)?;
         }
         // Out of review: approved, returned, put to the owner or
         // discarded (#553).

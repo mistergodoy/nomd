@@ -802,6 +802,92 @@ fn a_child_is_not_put_back_open_under_a_parent_closed_elsewhere() {
     }
 }
 
+fn links(s: &Store) -> i64 {
+    s.connection()
+        .query_row("SELECT count(*) FROM links", [], |r| r.get(0))
+        .unwrap()
+}
+
+/// #322: an item the branch discarded and linked as superseded is reopened
+/// by the discard, once the link is off.
+#[test]
+fn an_item_superseded_on_the_branch_is_open_again_after_the_discard() {
+    let mut s = store();
+    let old = task(&mut s, Kind::Decision, "Use X");
+    let new = task(&mut s, Kind::Decision, "Use Y");
+    on(&mut s, "feat");
+    s.set_status(old, Status::Discarded, None).unwrap();
+    s.link(new, LinkKind::Supersedes, old).unwrap();
+
+    on(&mut s, "main");
+    assert!(s.discard_plan("feat").unwrap().conflicts.is_empty());
+    let d = s.discard_branch("feat").unwrap();
+    assert!(d.conflicts.is_empty(), "{:?}", d.conflicts);
+    assert_eq!(s.get_item(old).unwrap().status, Status::Open);
+    assert_eq!(links(&s), 0);
+    assert_eq!(unreverted(&s, "feat"), 0);
+}
+
+/// #322, the other way round: the branch took the link off and reopened the
+/// item. It is closed again, and then the link is back.
+#[test]
+fn an_item_reopened_on_the_branch_is_superseded_again_after_the_discard() {
+    let mut s = store();
+    let old = task(&mut s, Kind::Decision, "Use X");
+    let new = task(&mut s, Kind::Decision, "Use Y");
+    s.set_status(old, Status::Discarded, None).unwrap();
+    s.link(new, LinkKind::Supersedes, old).unwrap();
+    on(&mut s, "feat");
+    s.unlink(new, LinkKind::Supersedes, old).unwrap();
+    s.set_status(old, Status::Open, None).unwrap();
+
+    on(&mut s, "main");
+    let d = s.discard_branch("feat").unwrap();
+    assert!(d.conflicts.is_empty(), "{:?}", d.conflicts);
+    assert_eq!(s.get_item(old).unwrap().status, Status::Discarded);
+    assert_eq!(links(&s), 1);
+    assert_eq!(unreverted(&s, "feat"), 0);
+}
+
+/// #322: what main did meanwhile makes it a conflict, in the plan too. The
+/// link made on main keeps closed the item the branch discarded; the item
+/// reopened on main keeps off the link the branch removed.
+#[test]
+fn a_discard_leaves_nothing_open_that_another_item_replaces() {
+    let mut s = store();
+    let old = task(&mut s, Kind::Decision, "Use X");
+    let new = task(&mut s, Kind::Decision, "Use Y");
+    on(&mut s, "feat");
+    s.set_status(old, Status::Discarded, None).unwrap();
+    on(&mut s, "main");
+    s.link(new, LinkKind::Supersedes, old).unwrap();
+    let plan = s.discard_plan("feat").unwrap();
+    let d = s.discard_branch("feat").unwrap();
+    assert_eq!(d.conflicts, plan.conflicts);
+    assert_eq!(d.conflicts.len(), 1, "{:?}", d.conflicts);
+    assert!(
+        d.conflicts[0].contains(&format!("#{new} supersedes #{old}")),
+        "{:?}",
+        d.conflicts
+    );
+    assert_eq!(s.get_item(old).unwrap().status, Status::Discarded);
+
+    on(&mut s, "other");
+    s.unlink(new, LinkKind::Supersedes, old).unwrap();
+    on(&mut s, "main");
+    s.set_status(old, Status::Open, None).unwrap();
+    let plan = s.discard_plan("other").unwrap();
+    let d = s.discard_branch("other").unwrap();
+    assert_eq!(d.conflicts, plan.conflicts);
+    assert_eq!(d.conflicts.len(), 1, "{:?}", d.conflicts);
+    assert!(
+        d.conflicts[0].contains(&format!("#{old} is still open")),
+        "{:?}",
+        d.conflicts
+    );
+    assert_eq!(links(&s), 0);
+}
+
 /// #469: a parent the same discard reopens is no conflict. With a greater
 /// id its fields go back after the child's, which has to wait for it.
 #[test]
