@@ -755,9 +755,13 @@ impl Writer<'_> {
 
 impl Store {
     /// Every topic, with its aliases and item counts, and the
-    /// `topics_version` to pass back when creating one.
+    /// `topics_version` to pass back when creating one. The version is read
+    /// before the list (#414): a topic another process writes in between
+    /// leaves an old version, which [`check_seen`] refuses, never a list
+    /// without it under the version that has it.
     pub fn list_topics(&self) -> Result<(i64, Vec<Topic>)> {
         let conn = self.connection();
+        let version = version(conn)?;
         let mut counts: BTreeMap<String, BTreeMap<Status, i64>> = BTreeMap::new();
         let mut stmt = conn.prepare(
             "SELECT t.name, i.status, count(*) FROM tags t JOIN items i ON i.id = t.item_id
@@ -782,7 +786,7 @@ impl Store {
                 description: k.description,
             })
             .collect();
-        Ok((version(conn)?, topics))
+        Ok((version, topics))
     }
 
     /// Registers a topic after the checks in the module docs. Returns its
@@ -1071,5 +1075,71 @@ impl Store {
             w.bump_topics()?;
             Ok(items.len())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    /// #414: a topic another process writes while the list is read, at
+    /// whichever step of the reading, is in the list or leaves it with a
+    /// version `create_topic` refuses.
+    #[test]
+    fn a_topic_written_while_the_list_is_read_is_in_it_or_makes_it_old() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        let mut s = Store::open(&db, crate::Actor::default()).unwrap();
+        let other = Arc::new(Mutex::new(Connection::open(&db).unwrap()));
+        let (mut inside, mut missed) = (0, 0);
+        for step in 0.. {
+            assert!(step < 10_000, "the reading does not end");
+            let name = format!("t{step}");
+            let (conn, new, mut n) = (other.clone(), name.clone(), 0);
+            let written = Arc::new(Mutex::new(false));
+            let done = written.clone();
+            s.connection_mut()
+                .progress_handler(
+                    1,
+                    Some(move || {
+                        if n == step {
+                            conn.lock()
+                                .unwrap()
+                                .execute_batch(&format!(
+                                    "BEGIN;
+                                     INSERT INTO topics(name, description) VALUES ('{new}', '{new}, written meanwhile');
+                                     INSERT INTO meta(key, value) VALUES ('topics_version', '1')
+                                       ON CONFLICT(key) DO UPDATE SET value = value + 1;
+                                     COMMIT;"
+                                ))
+                                .unwrap();
+                            *done.lock().unwrap() = true;
+                        }
+                        n += 1;
+                        false
+                    }),
+                )
+                .unwrap();
+            let (seen, topics) = s.list_topics().unwrap();
+            s.connection_mut()
+                .progress_handler(0, None::<fn() -> bool>)
+                .unwrap();
+            if !*written.lock().unwrap() {
+                break;
+            }
+            inside += 1;
+            if !topics.iter().any(|t| t.name == name) {
+                missed += 1;
+                assert!(check_seen(s.connection(), Some(seen)).is_err(), "{step}");
+            }
+            // The same list at each step.
+            other
+                .lock()
+                .unwrap()
+                .execute("DELETE FROM topics WHERE name = ?1", [&name])
+                .unwrap();
+        }
+        assert!(inside > 0 && missed > 0, "{inside} {missed}");
     }
 }
