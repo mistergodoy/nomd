@@ -770,6 +770,7 @@ mod tests {
             category: None,
             summary: None,
             worktree: None,
+            held_by: None,
         }
     }
 

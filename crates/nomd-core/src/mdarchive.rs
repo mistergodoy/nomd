@@ -2872,7 +2872,13 @@ impl Store {
         } else {
             Vec::new()
         };
-        let read = self.atomically(|s| s.md_count_read(id, part, total))?;
+        // Read again by the same conversation, nothing changes: no write
+        // lock is waited for (#745).
+        let read = if self.md_counted(&f, part, total)? {
+            f.parts_read.clone()
+        } else {
+            self.atomically(|s| s.md_count_read(id, part, total))?
+        };
         let under = if p.under.is_empty() {
             String::new()
         } else {
@@ -2886,9 +2892,17 @@ impl Store {
             lost_warning(id, lost.as_deref())
         );
         if !others.is_empty() {
+            // Only a subagent has a batch to keep to: the main conversation
+            // of a later session, told to leave the part, skipped it (#745).
+            let what = if self.actor().agent.is_some() {
+                "if it is not in the batch you were given, leave it; if it is, `search` before \
+                 you record anything from it"
+            } else {
+                "what it says may be recorded already, or not: `search` before you record \
+                 anything from it, and record what is missing"
+            };
             out.push_str(&format!(
-                "(part {part} was already read by {}: if it is not in the batch you were given, \
-                 leave it; if it is, `search` before you record anything from it.)\n\n",
+                "(part {part} was already read by {}: {what}.)\n\n",
                 others.join(", ")
             ));
         }
@@ -2953,6 +2967,27 @@ impl Store {
             )?;
             Ok(())
         })
+    }
+
+    /// Whether part `part` of `f`, split in `total` now, is counted as read
+    /// by this conversation, and the file, pending, held by its session:
+    /// [`Store::md_count_read`] would write nothing.
+    fn md_counted(&self, f: &MdFile, part: i64, total: i64) -> Result<bool> {
+        let who = self.actor();
+        if f.parts != total
+            || !f.parts_read.contains(&part)
+            || f.parts_read.iter().any(|k| *k > total)
+            || (f.status == "pending" && f.held_by != who.session_id)
+        {
+            return Ok(false);
+        }
+        Ok(self.connection().query_row(
+            "SELECT EXISTS (SELECT 1 FROM md_reads
+                             WHERE md_id = ?1 AND part = ?2
+                               AND session_id IS ?3 AND agent IS ?4)",
+            params![f.id, part, who.session_id, who.agent],
+            |r| r.get(0),
+        )?)
     }
 
     /// Counts part `part` of file `id`, split in `total` now, as read, and
@@ -3202,8 +3237,18 @@ impl Store {
             .map(|k| k.to_string())
             .collect();
         if !unread.is_empty() && !force {
+            // A subagent with a batch, before the others read theirs, was
+            // told to read them or force, and closed the file with a note
+            // for its batch alone (#745).
+            let how = if self.actor().agent.is_some() {
+                ". If you were given only some of the parts, do not close the file: report what \
+                 yours became and what you dropped to the agent that started you, which closes \
+                 it. If the whole file is yours, read them"
+            } else {
+                "; read them, or force"
+            };
             return Err(Error::invalid(format!(
-                "md #{id}: part(s) {} not read; read them, or force",
+                "md #{id}: part(s) {} not read{how}",
                 unread.join(", ")
             )));
         }
@@ -3214,8 +3259,10 @@ impl Store {
                 return Err(Error::invalid(format!(
                     "md #{id}: part(s) {} were read by other conversations, not by you: report \
                      what your parts became and what you dropped to the agent that started you, \
-                     which closes the file with one note for all of it (if that is you, with \
-                     every batch's report in hand: force)",
+                     which closes the file with one note for all of it. If the whole file is yours \
+                     to finish (a conversion that another conversation stopped halfway), read \
+                     those parts too, `search` before recording from them, and close it; with \
+                     every batch's report in hand, force",
                     others.join(", ")
                 )));
             }

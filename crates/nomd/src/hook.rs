@@ -437,12 +437,15 @@ fn read_input() -> Result<Input> {
 }
 
 /// The event's JSON (empty: no field). An escaped UTF-16 surrogate that is
-/// not half of a pair is read as U+FFFD ([`mend_surrogates`]).
+/// not half of a pair is read as U+FFFD ([`mend_surrogates`]). Kimi Code
+/// gives the main conversation the `agent_id` "main": no subagent's (#745).
 fn parse_input(raw: &str) -> Result<Input> {
     if raw.trim().is_empty() {
         return Ok(Input::default());
     }
-    serde_json::from_str(&mend_surrogates(raw)).context(BadInput)
+    let mut input: Input = serde_json::from_str(&mend_surrogates(raw)).context(BadInput)?;
+    input.agent_id = input.agent_id.filter(|a| a != "main");
+    Ok(input)
 }
 
 /// `raw` (JSON) with every escaped UTF-16 surrogate that is not half of a
@@ -1141,8 +1144,7 @@ fn handle(
                 // the agent that started it wrote, with the subagent's id
                 // (#649): its context goes to the subagent's conversation,
                 // which SubagentStart opened, and it is not the session's
-                // last request. Kimi Code's `agent_id` is "main" for the
-                // main agent: not read here.
+                // last request.
                 let subagent = input.agent_id.clone().filter(|_| harness == Harness::Codex);
                 if subagent.is_some() {
                     store.set_agent(subagent.clone());
@@ -2919,6 +2921,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(input.prompt.as_deref(), Some("see #12\nand #13"));
+        assert_eq!(input.agent_id, None, "the main conversation (#745)");
         assert_eq!(input.session_id.as_deref(), Some("session_abc"));
         for (prompt, read) in [
             (r#""plain""#, Some("plain")),

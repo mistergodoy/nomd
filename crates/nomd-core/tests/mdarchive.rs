@@ -620,7 +620,7 @@ fn a_file_read_in_batches_is_closed_by_the_agent_that_started_them() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     git(root, &["init", "-q"]);
-    for name in ["log.md", "old.md"] {
+    for name in ["log.md", "more.md", "old.md"] {
         let text: String = (0..3)
             .map(|k| format!("## {name} {k}\n\n```\n{}\n```\n\n", "x".repeat(5000)))
             .collect();
@@ -642,27 +642,50 @@ fn a_file_read_in_batches_is_closed_by_the_agent_that_started_them() {
         let text = s.md_part(&archive, log, part).unwrap();
         assert!(!text.contains("already read"), "its own reads: {text}");
     }
+    // Before the others read theirs (#745): it reports, with no word of
+    // forcing it.
+    let err = s.md_done(log, "parts 1-2", false).unwrap_err().to_string();
+    assert!(err.contains("part(s) 3 not read"), "{err}");
+    assert!(err.contains("report") && !err.contains("force"), "{err}");
     s.set_agent(Some("two".to_owned()));
     let again = s.md_part(&archive, log, 2).unwrap();
     assert!(
         again.contains("part 2 was already read by subagent one of this session"),
         "{again}"
     );
+    assert!(again.contains("leave it"), "{again}");
     let last = s.md_part(&archive, log, 3).unwrap();
     assert!(!last.contains("already read"), "{last}");
     assert!(last.contains("do not close the file"), "{last}");
     let err = s.md_done(log, "parts 2-3", false).unwrap_err().to_string();
     assert!(err.contains("part(s) 1 were read by other"), "{err}");
+    assert!(err.contains("read those parts too"), "{err}");
     assert_eq!(s.md_file(log).unwrap().status, "pending");
 
     // The main conversation, which read none before.
     s.set_agent(None);
     let end = s.md_part(&archive, log, 3).unwrap();
     assert!(end.contains("the note covers the whole file"), "{end}");
+    // It has no batch: never told to leave the part (#745).
+    assert!(end.contains("part 3 was already read by"), "{end}");
+    assert!(
+        end.contains("record what is missing") && !end.contains("leave it"),
+        "{end}"
+    );
     s.md_done(log, "all of it", false).unwrap();
     s.set_agent(Some("two".to_owned()));
     let closed = s.md_part(&archive, log, 1).unwrap();
     assert!(!closed.contains("already read"), "converted: {closed}");
+
+    // A successor that reads what another read closes it (#745).
+    let more = id("more.md");
+    s.set_agent(Some("one".to_owned()));
+    s.md_part(&archive, more, 1).unwrap();
+    s.set_agent(Some("two".to_owned()));
+    for part in 1..=3 {
+        s.md_part(&archive, more, part).unwrap();
+    }
+    s.md_done(more, "items", false).unwrap();
 
     // A subagent that read the whole file closes it; a part read before
     // the readers were recorded is no one's.
@@ -715,6 +738,11 @@ fn a_file_one_session_converts_is_refused_to_another() {
     a.set_agent(Some("batch".to_owned()));
     a.md_part(&archive, id, 1).unwrap();
     a.set_agent(None);
+    // A part it read before is read again under another's write lock
+    // (#745).
+    b.connection().execute_batch("BEGIN IMMEDIATE").unwrap();
+    a.md_part(&archive, id, 1).unwrap();
+    b.connection().execute_batch("ROLLBACK").unwrap();
 
     // Ended, it holds nothing; the next reader does, though the first
     // comes back.
