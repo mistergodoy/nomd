@@ -2465,6 +2465,33 @@ fn everything_a_hook_sends_is_recorded() {
     last = id;
     assert_eq!(text, stop["reason"].as_str().unwrap(), "Stop");
 
+    // The rule a command triggers (#202).
+    ok(
+        d,
+        &db,
+        &["rule", "add", "Tag by hand", "--when-cmd", "git tag*"],
+    );
+    let (_, id) = recorded_since(&db, last);
+    last = id;
+    let mut command = input.clone();
+    command["tool_name"] = json!("Bash");
+    command["tool_input"] = json!({"command": "git tag v1"});
+    let pre = hook(d, &db, "pre-tool-use", command);
+    let (text, id) = recorded_since(&db, last);
+    last = id;
+    assert!(context(&pre).contains("Tag by hand"), "{pre}");
+    assert_eq!(text, context(&pre), "PreToolUse");
+
+    // A subagent's guide (#150).
+    let mut sub = input.clone();
+    sub["agent_id"] = json!("agent-1");
+    sub["agent_type"] = json!("general-purpose");
+    let guide = hook(d, &db, "subagent-start", sub);
+    let (text, id) = recorded_since(&db, last);
+    last = id;
+    assert!(context(&guide).contains("You are a subagent"), "{guide}");
+    assert_eq!(text, context(&guide), "SubagentStart");
+
     // PreCompact (#129): plain stdout, the summary's instructions, with
     // the items the conversation has: given (#1) or written by it (#3).
     let out = nomd(d, &db, &["hook", "pre-compact"], &input.to_string());

@@ -95,7 +95,9 @@
 //!   shell on Windows, #264) and Monitor; the command read as the shell
 //!   that runs it writes it ([`Harness::command_shell`]: Codex's Bash is
 //!   PowerShell on Windows). It runs before every shell command, so it
-//!   opens no git and the database only. It also records whose
+//!   finds the database from the `.git` entries and starts git only when
+//!   they lead to none, or when git's environment sets the repository
+//!   ([`locate`]). It also records whose
 //!   conversation each run of nomd in the command is (`shell_calls`, with
 //!   the subagent's `agent_id` when one makes the call): the nomd it starts
 //!   has the session in its environment, not the subagent, and takes it
@@ -110,8 +112,8 @@
 //!   outlives a `/clear`, after which Claude
 //!   Code goes on in another session (#254); a subagent shares the session
 //!   and the MCP server with the agent that started it, not what it was
-//!   given or what it wrote (#146). Without git, like the one on shell
-//!   commands.
+//!   given or what it wrote (#146). It finds the database as the one on
+//!   shell commands does.
 //! - `subagent-start` (SubagentStart): a subagent's conversation starts
 //!   without the session's context; it gets a short guide to nomd as a
 //!   subagent ([`SUBAGENT_GUIDE`], #150), recorded in its conversation.
@@ -135,8 +137,10 @@
 //! works in, outside any database (`session_dbs`), for the start after a
 //! later compaction to mark it wherever the session is then.
 //!
-//! Every event but `pre-tool-use` also updates the session's draft (last message, changed
-//! files, HEAD, transcript): what is left if it never records a handoff.
+//! The session's own events (`session-start`, `prompt`, `stop`,
+//! `pre-compact`, `session-end`) also update its draft (last message,
+//! changed files, HEAD, transcript): what is left if it never records a
+//! handoff. `pre-tool-use` and the subagent's two do not.
 //! The message hook opens a turn and the Stop hook that lets it end closes
 //! it (so do the start and the end of the session's process): HEAD and
 //! files that moved with no turn open are someone else's, whichever hook
@@ -198,7 +202,10 @@
 //! so the session page shows exactly what reached it (#103): the context
 //! records itself as it is built, and what the hook adds (the `nomd
 //! verify` notes, the Stop request) goes through `Store::record_text`.
-//! A test checks that what each hook sent equals what it recorded.
+//! A test checks that what each hook sent equals what it recorded. Two
+//! warnings go unrecorded, since there is no database to record them in:
+//! that there is none ([`NO_DATABASE`]), and that a newer nomd migrated it
+//! ([`OUTDATED`], #200).
 //!
 //! Each hook run but `pre-tool-use` also goes into the session's log
 //! (`calls`, #499, `nomd_core::session_log`): the event (the start with
@@ -2114,8 +2121,9 @@ pub(crate) fn take_compactions(db: &Path, store: &mut Store, session: Option<&st
 /// PreToolUse on shell commands (#202, [`Harness::shell_tools`]): the rules whose
 /// command trigger matches the command the agent is about to run, once
 /// per conversation. It runs before every shell command, so it stays
-/// cheap: no git (the database is found from the `.git` entries, the
-/// actor has no branch: it writes only deliveries), and nothing at all
+/// cheap: no git where the `.git` entries lead to the database
+/// ([`open_without_git`]; the actor has no branch: it writes only
+/// deliveries), and nothing at all
 /// for a command no rule names. A session the hooks did not open, or a
 /// call without a command (a Monitor on a WebSocket), gets nothing.
 ///
@@ -2195,8 +2203,8 @@ fn record_call(
 
 /// The database for a hook of session `session` that runs before every
 /// tool call it matches (#202, #254): found from the `.git` entries,
-/// without starting git unless git's environment sets the repository
-/// where they do not say ([`locate`]); the actor has no branch, so it
+/// without starting git unless they lead to none or git's environment
+/// sets the repository where they do not say ([`locate`]); the actor has no branch, so it
 /// writes no events. Its compactions taken ([`take_compactions`]): the
 /// rest of a turn compacted in the middle goes by the new window. Its
 /// failure does not block the call (exit 1); the MCP server and the nomd
