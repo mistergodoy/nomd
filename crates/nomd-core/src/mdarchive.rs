@@ -668,9 +668,10 @@ fn utf16(raw: &[u8], unit: fn([u8; 2]) -> u16, name: &str) -> (String, Option<St
 /// `node_modules`. Only what reads as a file: a symbolic link that points
 /// nowhere is left out. Outside git a link to a folder is not followed,
 /// as git does not follow one: it may lead out of the project, or back
-/// into it.
+/// into it. When git does not answer in a repository, an error: the walk
+/// would take the files git ignores too (#341).
 pub(crate) fn markdown_files(root: &Path) -> Result<Vec<String>> {
-    if let Some(files) = git::ls_files(root) {
+    if let Some(files) = git::list_files(root)? {
         return Ok(files
             .into_iter()
             .filter(|f| is_markdown(f) && root.join(f).is_file())

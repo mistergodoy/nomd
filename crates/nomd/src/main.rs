@@ -1505,25 +1505,27 @@ fn in_cargo_target(exe: &Path) -> bool {
     })
 }
 
-/// Branch and worktree of `cwd`, as recorded on writes.
-pub(crate) fn location_of(cwd: &Path) -> (Option<String>, Option<String>) {
-    let git = git::info(cwd);
-    (
-        // With a detached HEAD, the branch the write belongs to (#184).
-        git.as_ref().and_then(|g| git::write_branch(cwd, g)),
-        git.as_ref().map(|g| g.toplevel.display().to_string()),
-    )
+/// Branch and worktree of `cwd`, as recorded on writes: none outside git.
+/// An error when git does not answer in a repository (#341): a write with
+/// no branch is definitive.
+pub(crate) fn location_of(cwd: &Path) -> Result<(Option<String>, Option<String>), git::Failed> {
+    let Some(g) = git::read(cwd)? else {
+        return Ok((None, None));
+    };
+    // With a detached HEAD, the branch the write belongs to (#184).
+    let branch = git::write_branch(cwd, &g)?;
+    Ok((Some(branch), Some(g.toplevel.display().to_string())))
 }
 
 /// Who writes from `dir`: no session yet, the branch and worktree of `dir`.
-fn actor_in(dir: &Path) -> Actor {
-    let (branch, worktree) = location_of(dir);
-    Actor {
+fn actor_in(dir: &Path) -> Result<Actor, git::Failed> {
+    let (branch, worktree) = location_of(dir)?;
+    Ok(Actor {
         session_id: None,
         agent: None,
         branch,
         worktree,
-    }
+    })
 }
 
 fn run(cli: Cli, name: &str) -> Result<()> {
@@ -1554,11 +1556,15 @@ fn run(cli: Cli, name: &str) -> Result<()> {
             );
         }
         let explicit = cli.db.is_some();
-        let path = cli.db.unwrap_or_else(|| location::default_path(&cwd));
+        let path = match cli.db {
+            Some(db) => db,
+            None => location::default_path(&cwd)?,
+        };
         if !explicit {
             refuse_second_database(&cwd, &path)?;
         }
         guard_migration(&path, explicit, None)?;
+        let actor = actor_in(&cwd)?;
         // Read before anything is made: settings the hooks cannot go into
         // stop `init --hooks` with no database and no skill made (#375);
         // Codex's files too (#649).
@@ -1567,7 +1573,7 @@ fn run(cli: Cli, name: &str) -> Result<()> {
             .contains(&Harness::Codex)
             .then(|| codex::Setup::read(&cwd))
             .transpose()?;
-        init(&path, &cwd, actor_in(&cwd))?;
+        init(&path, &cwd, actor)?;
         // The hook before every shell command only when a rule needs it
         // (#202).
         let shell =
@@ -1634,7 +1640,7 @@ fn run(cli: Cli, name: &str) -> Result<()> {
             e
         }
     })?;
-    let actor = actor_in(&dir);
+    let actor = actor_in(&dir)?;
     // Read-only: no migration, no session, nothing recorded.
     if let Command::Web { port } = cli.command {
         let store = Store::open_read_only(&path)

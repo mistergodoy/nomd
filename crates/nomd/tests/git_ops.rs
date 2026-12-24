@@ -3658,3 +3658,56 @@ fn every_nomd_and_git_of_these_tests_is_made_out_of_the_callers_git_environment(
         assert_eq!(count(other), 0, "{other}: a command made another way");
     }
 }
+
+/// #341: a git that does not answer in a repository is not a folder
+/// outside git. Without git in the PATH, or with a repository git refuses
+/// (here by a configuration it cannot read, as it does one of another
+/// owner), no command writes with no branch, `init` makes no second
+/// database, and the hooks let the message through with a warning.
+#[test]
+fn a_git_that_does_not_answer_is_not_a_folder_outside_git() {
+    let tmp = repo();
+    let d = tmp.path();
+    let db = d.join(".git").join("nomd").join("state.db");
+    let empty = tempfile::tempdir().unwrap();
+    let no_git: GitEnv<'_> = &[("PATH", empty.path())];
+    let config = d.join(".git").join("config");
+    let kept = std::fs::read(&config).unwrap();
+    let refused = |env: GitEnv<'_>, why: &str| {
+        for args in [
+            &["add", "Lost"][..],
+            &["--db", db.to_str().unwrap(), "add", "Lost"],
+            &["init"],
+            &["init", "--hooks"],
+        ] {
+            let out = run_env(d, args, None, env);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{args:?}: {err}");
+            assert!(
+                err.contains("git did not answer") && err.contains(why),
+                "{args:?}: {err}"
+            );
+        }
+        let more = serde_json::json!({"prompt": "hi"});
+        let out = hook_run_env(d, "prompt", "cc-1", more, env);
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(0), "{said}");
+        assert!(
+            said.contains("cannot tell the branch") && said.contains(why),
+            "{said}"
+        );
+        assert!(!d.join(".nomd").exists());
+        assert!(!d.join(".claude").exists());
+    };
+    refused(no_git, "could not be run");
+    std::fs::write(&config, "[core\n").unwrap();
+    refused(&[], "bad config");
+    std::fs::write(&config, &kept).unwrap();
+    assert!(!ok(d, &["ls"]).contains("Lost"));
+
+    // Outside git, a machine without it works as before.
+    let plain = tempfile::tempdir().unwrap();
+    ok_env(plain.path(), &["init"], None, no_git);
+    ok_env(plain.path(), &["add", "Kept"], None, no_git);
+    assert!(plain.path().join(".nomd").join("state.db").is_file());
+}

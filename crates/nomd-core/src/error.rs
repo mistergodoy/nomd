@@ -23,6 +23,10 @@ pub enum Error {
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 
+    /// Git did not answer about a repository that is there (#341).
+    #[error(transparent)]
+    Git(#[from] crate::git::Failed),
+
     /// The caller gave up on the operation ([`crate::Store::set_interrupt`],
     /// #314): it stopped before its next write.
     #[error("cancelled: the call was cancelled, and it stopped before its next write")]

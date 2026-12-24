@@ -263,14 +263,16 @@ impl State {
     /// the call works (#454). A write reads them again once per call: the
     /// branch may have changed since (`fresh`, #61). A read only when the
     /// folder changed: it goes by the worktree (its focus), which a folder
-    /// keeps.
-    fn go_to(&mut self, dir: &Path, write: bool, fresh: &mut bool) {
+    /// keeps. An error when git does not answer there (#341): the call would
+    /// write with no branch, or on that of the folder before.
+    fn go_to(&mut self, dir: &Path, write: bool, fresh: &mut bool) -> Result<(), String> {
         if self.at != dir || (write && !*fresh) {
-            let (branch, worktree) = crate::location_of(dir);
+            let (branch, worktree) = crate::location_of(dir).map_err(|e| e.to_string())?;
             self.store.set_location(branch, worktree);
             self.at = dir.to_owned();
             *fresh = true;
         }
+        Ok(())
     }
 
     /// Enters the session `way` leads to and makes it the actor's: the one
@@ -538,7 +540,7 @@ impl Nomd {
             }
             None => {
                 let cwd = state.cwd.clone();
-                state.go_to(&cwd, write, &mut fresh);
+                state.go_to(&cwd, write, &mut fresh)?;
                 match CALL.try_with(|c| c.session.clone()).ok().flatten() {
                     // Without the hook, the session the call names (#648,
                     // #644).
@@ -612,7 +614,7 @@ impl Nomd {
             },
             (None, None) => state.cwd.clone(),
         };
-        state.go_to(&dir, write, &mut fresh);
+        state.go_to(&dir, write, &mut fresh)?;
         let State { store, told, .. } = state;
         // When the call started, in its conversation: the session's log
         // records it once answered (#499), before what it gave and wrote.
@@ -2958,7 +2960,11 @@ impl Nomd {
             return;
         }
         let cwd = state.cwd.clone();
-        state.go_to(&cwd, true, &mut false);
+        // Git not answering does not leave the session open: it ends on the
+        // branch last read.
+        if let Err(e) = state.go_to(&cwd, true, &mut false) {
+            eprintln!("nomd: {e}");
+        }
         let head = nomd_core::git::head_commit(&cwd);
         let State { store, owners, .. } = state;
         store.set_interrupt(None);

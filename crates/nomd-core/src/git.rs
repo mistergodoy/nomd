@@ -13,6 +13,13 @@
 //! add` or `git commit` in the same worktree, which fail with "Unable to
 //! create '.git/index.lock': File exists" while a reader holds it. Each
 //! one starts from `git()`, which turns those locks off.
+//!
+//! A folder outside git and a git that did not answer are told apart where
+//! it matters (#341): [`read`] and [`list_files`] give [`Failed`] when git
+//! did not run, or refused a repository that is there ("detected dubious
+//! ownership"), with what it said. Taken for "no git", a write would lose
+//! its branch and be definitive in silence, and `nomd init` would make a
+//! second database. The others give `None` either way.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -48,6 +55,66 @@ pub struct GitInfo {
     pub toplevel: PathBuf,
     /// Current branch; `None` when HEAD is detached.
     pub branch: Option<String>,
+}
+
+/// Git did not answer about a folder that is in a repository (#341): it
+/// could not be run, or it failed for another reason than there being no
+/// worktree there.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "git did not answer about {}, which is in a git repository, and nomd does not take it for a \
+     folder outside git. Make `git status` work there, for the user and with the PATH nomd runs \
+     with, and try again. What happened: {why}",
+    dir.display()
+)]
+pub struct Failed {
+    /// The folder git was run in.
+    pub dir: PathBuf,
+    /// Git's message, or why it could not be run.
+    pub why: String,
+}
+
+/// Stdout of a git command in `dir`, telling its failures apart: `None`
+/// when there is no worktree there. Git's messages are read in English
+/// (`LC_ALL`), so that the two that say so are known. When git says
+/// anything else, or does not run, the `.git` entries say whether there is
+/// a repository ([`crate::location::in_repository`]): with none, a machine
+/// without git, or with a configuration git cannot read, is outside git.
+fn answer(dir: &Path, args: &[&str]) -> Result<Option<String>, Failed> {
+    let why = match git()
+        .args(args)
+        .current_dir(dir)
+        .env("LC_ALL", "C")
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            return Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()));
+        }
+        Ok(out) => {
+            let said = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            // The second: a bare repository, or inside a `.git` folder.
+            if said.contains("not a git repository (or any")
+                || said.contains("must be run in a work tree")
+            {
+                return Ok(None);
+            }
+            if said.is_empty() {
+                format!("it failed ({})", out.status)
+            } else {
+                said
+            }
+        }
+        // A worktree removed under a session: the error is of the folder.
+        Err(_) if !dir.is_dir() => "the folder is not there".to_owned(),
+        Err(e) => format!("it could not be run ({e})"),
+    };
+    if !crate::location::in_repository(dir) {
+        return Ok(None);
+    }
+    Err(Failed {
+        dir: dir.to_owned(),
+        why,
+    })
 }
 
 /// Trimmed stdout of a successful git command.
@@ -98,9 +165,17 @@ pub fn common_dir(dir: &Path) -> Option<PathBuf> {
     (!out.is_empty()).then(|| path_from_bytes(out))
 }
 
-/// `None` when `dir` is not inside a git worktree or git is not installed.
+/// [`read`], with `None` also when git did not answer: for what does no
+/// harm taking the folder for one outside git, or reads the `.git` entries
+/// then ([`crate::location::find`]).
 pub fn info(dir: &Path) -> Option<GitInfo> {
-    let paths = run(
+    read(dir).ok().flatten()
+}
+
+/// What git says about `dir`: `None` when it is not inside a git worktree,
+/// and [`Failed`] when it is in a repository and git did not answer.
+pub fn read(dir: &Path) -> Result<Option<GitInfo>, Failed> {
+    let Some(paths) = answer(
         dir,
         &[
             "rev-parse",
@@ -108,16 +183,22 @@ pub fn info(dir: &Path) -> Option<GitInfo> {
             "--git-common-dir",
             "--show-toplevel",
         ],
-    )?;
-    let mut lines = paths.lines();
-    let common_dir = PathBuf::from(lines.next()?);
-    let toplevel = PathBuf::from(lines.next()?);
-    let branch = run(dir, &["branch", "--show-current"]).filter(|b| !b.is_empty());
-    Some(GitInfo {
-        common_dir,
-        toplevel,
+    )?
+    else {
+        return Ok(None);
+    };
+    let mut lines = paths.trim().lines();
+    let (Some(common_dir), Some(toplevel)) = (lines.next(), lines.next()) else {
+        return Ok(None);
+    };
+    let branch = answer(dir, &["branch", "--show-current"])?
+        .map(|b| b.trim().to_owned())
+        .filter(|b| !b.is_empty());
+    Ok(Some(GitInfo {
+        common_dir: PathBuf::from(common_dir),
+        toplevel: PathBuf::from(toplevel),
         branch,
-    })
+    }))
 }
 
 /// Prefix of the branch name writes made with a detached HEAD take
@@ -131,12 +212,21 @@ pub const DETACHED: &str = "detached@";
 /// plain checkout of a commit gives `detached@<commit>`, a branch no ref
 /// will ever have: its writes stay pending until someone keeps them
 /// (`nomd branch merged`) or reverts them, never definitive in silence.
-/// `None` outside git or before the first commit.
-pub fn write_branch(dir: &Path, info: &GitInfo) -> Option<String> {
+/// [`Failed`] when git does not say which (#341).
+pub fn write_branch(dir: &Path, info: &GitInfo) -> Result<String, Failed> {
     if let Some(b) = &info.branch {
-        return Some(b.clone());
+        return Ok(b.clone());
     }
-    let git_dir = PathBuf::from(run(dir, &["rev-parse", "--absolute-git-dir"])?);
+    let ask = |args: &[&str]| {
+        answer(dir, args)?
+            .map(|out| out.trim().to_owned())
+            .filter(|out| !out.is_empty())
+            .ok_or_else(|| Failed {
+                dir: dir.to_owned(),
+                why: format!("`git {}` gave nothing", args.join(" ")),
+            })
+    };
+    let git_dir = PathBuf::from(ask(&["rev-parse", "--absolute-git-dir"])?);
     let read = |p: &[&str]| {
         let path = p.iter().fold(git_dir.clone(), |acc, s| acc.join(s));
         std::fs::read_to_string(path)
@@ -152,23 +242,31 @@ pub fn write_branch(dir: &Path, info: &GitInfo) -> Option<String> {
     .flatten()
     {
         if let Some(b) = head_name.strip_prefix("refs/heads/") {
-            return Some(b.to_owned());
+            return Ok(b.to_owned());
         }
     }
     if let Some(start) = read(&["BISECT_START"])
         && commit_of(dir, &format!("refs/heads/{start}")).is_some()
     {
-        return Some(start);
+        return Ok(start);
     }
-    let head = head_commit(dir)?;
-    Some(format!("{DETACHED}{}", &head[..head.len().min(10)]))
+    let head = ask(&["rev-parse", "HEAD"])?;
+    Ok(format!("{DETACHED}{}", &head[..head.len().min(10)]))
 }
 
 /// Every file of the worktree git knows or would add (tracked, and
 /// untracked but not ignored), relative to its root, with forward slashes.
-/// `None` outside git.
+/// `None` outside git, or when git did not answer ([`list_files`]).
 pub fn ls_files(dir: &Path) -> Option<Vec<String>> {
-    let out = run_raw(dir, &["ls-files", "-co", "--exclude-standard", "-z"])?;
+    list_files(dir).ok().flatten()
+}
+
+/// [`ls_files`], with `None` only outside git and [`Failed`] when git did
+/// not answer (#341).
+pub fn list_files(dir: &Path) -> Result<Option<Vec<String>>, Failed> {
+    let Some(out) = answer(dir, &["ls-files", "-co", "--exclude-standard", "-z"])? else {
+        return Ok(None);
+    };
     let mut files: Vec<String> = out
         .split('\0')
         .filter(|f| !f.is_empty())
@@ -176,7 +274,7 @@ pub fn ls_files(dir: &Path) -> Option<Vec<String>> {
         .collect();
     files.sort();
     files.dedup();
-    Some(files)
+    Ok(Some(files))
 }
 
 /// The lines of the files git tracks, as they are in the worktree at `dir`

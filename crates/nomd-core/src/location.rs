@@ -51,11 +51,22 @@ pub const LOCAL_DIR: &str = ".nomd";
 /// Outside git, that is `cwd`, even below a folder whose `.nomd` [`find`]
 /// gives: `nomd init` refuses to make that second database (#374), as it
 /// does in a repository with a `.nomd` made before `git init` (#194).
-pub fn default_path(cwd: &Path) -> PathBuf {
-    match git::info(cwd) {
+/// An error when git does not answer in a repository (#341): a `.nomd`
+/// there would be a second database beside the one in git.
+pub fn default_path(cwd: &Path) -> Result<PathBuf, git::Failed> {
+    Ok(match git::read(cwd)? {
         Some(g) => g.common_dir.join(GIT_SUBDIR).join(FILE_NAME),
         None => cwd.join(LOCAL_DIR).join(FILE_NAME),
-    }
+    })
+}
+
+/// Whether `dir` is in a git repository as the `.git` entries on the way
+/// up say, for when git does not answer (#341): one that cannot be read
+/// may be a repository's, and counts.
+pub(crate) fn in_repository(dir: &Path) -> bool {
+    let env = GitEnv::read(dir);
+    dir.ancestors()
+        .any(|d| !matches!(common_dir_in(d, &env), Ok(None)))
 }
 
 /// Existing database for a command run in `cwd`, if any. Outside git:

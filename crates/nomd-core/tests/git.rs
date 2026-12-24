@@ -1256,3 +1256,32 @@ fn git_env_case(root: &Path, case: &GitEnvCase) {
     assert_eq!(with, expected.first().cloned(), "{name}");
     assert_eq!(without, with, "{name}");
 }
+
+/// #341: a git that fails in a repository is told apart from a folder
+/// outside git, and the markdown inventory does not fall back to walking
+/// the folders, which would take the files git ignores.
+#[test]
+fn a_git_that_fails_in_a_repository_is_told_from_no_repository() {
+    common::out_of_git_env!();
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    assert_eq!(git::read(d), Ok(None));
+    assert_eq!(git::list_files(d), Ok(None));
+    sh(d, &["init", "-q", "-b", "main"]);
+    let info = git::read(d).unwrap().unwrap();
+    assert_eq!(info.branch.as_deref(), Some("main"));
+    // Inside `.git` there is no worktree: git's word, not a failure.
+    assert_eq!(git::read(&d.join(".git")), Ok(None));
+
+    std::fs::write(d.join(".gitignore"), "ignored.md\n").unwrap();
+    std::fs::write(d.join("ignored.md"), "# Ignored\n").unwrap();
+    std::fs::write(d.join(".git").join("config"), "[core\n").unwrap();
+    let failed = git::read(d).unwrap_err();
+    assert!(failed.why.contains("bad config"), "{failed}");
+    assert!(git::list_files(d).is_err());
+    assert!(git::info(d).is_none());
+    assert!(location::default_path(d).is_err());
+    let s = nomd_core::Store::open_in_memory(nomd_core::Actor::default()).unwrap();
+    let err = nomd_core::mdarchive::scan(&s, d, &[]).unwrap_err();
+    assert!(err.to_string().contains("git did not answer"), "{err}");
+}

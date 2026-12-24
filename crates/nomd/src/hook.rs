@@ -202,10 +202,11 @@
 //! so the session page shows exactly what reached it (#103): the context
 //! records itself as it is built, and what the hook adds (the `nomd
 //! verify` notes, the Stop request) goes through `Store::record_text`.
-//! A test checks that what each hook sent equals what it recorded. Two
-//! warnings go unrecorded, since there is no database to record them in:
-//! that there is none ([`NO_DATABASE`]), and that a newer nomd migrated it
-//! ([`OUTDATED`], #200).
+//! A test checks that what each hook sent equals what it recorded. Three
+//! warnings go unrecorded, since there is no database open to record them in:
+//! that there is none ([`NO_DATABASE`]), that a newer nomd migrated it
+//! ([`OUTDATED`], #200), and that git did not answer, so that nomd cannot
+//! tell the branch ([`git_failed`], #341).
 //!
 //! Each hook run but `pre-tool-use` also goes into the session's log
 //! (`calls`, #499, `nomd_core::session_log`): the event (the start with
@@ -581,6 +582,10 @@ fn respond(event: Event, result: Result<Option<String>>) -> ExitCode {
         // versioned settings install them (#194). Blocking every message
         // until someone runs init would be worse than a warning.
         Err(e) if e.downcast_ref::<NoDatabase>().is_some() => warn(event, &e, NO_DATABASE),
+        // Git not in the PATH the hook runs with, or that refuses the
+        // repository (#341): the same at each message, until someone fixes
+        // the machine.
+        Err(e) if e.downcast_ref::<git::Failed>().is_some() => warn(event, &e, &git_failed(&e)),
         // Input the hook cannot read (#334) comes the same again: blocking
         // would bar the message each time it is sent.
         Err(e) if e.downcast_ref::<BadInput>().is_some() => {
@@ -807,6 +812,19 @@ impl std::error::Error for NoDatabase {}
 
 /// What the agent reads when the hooks find no database.
 const NO_DATABASE: &str = "nomd: this project has nomd hooks but no nomd database yet (a fresh clone, or one never initialized), so there is no project memory for this message. Tell the user: run `nomd init` in the repository to start it, or remove the nomd hooks.";
+
+/// What the agent reads when git does not answer in the repository
+/// (#341), with why, masked (#169).
+fn git_failed(failed: &anyhow::Error) -> String {
+    let why = nomd_core::secrets::mask_cut(&failed.to_string(), GIT_ERROR_CHARS);
+    format!(
+        "nomd: the project's memory was not loaded for this message, since nomd cannot tell \
+         the branch. {why}\nTell the user."
+    )
+}
+
+/// The most characters of git's error in [`git_failed`].
+const GIT_ERROR_CHARS: usize = 1000;
 
 /// What the agent reads when the database is newer than the hook's nomd.
 const OUTDATED: &str = "nomd: the project database was migrated by a newer nomd than the one \
@@ -1909,7 +1927,7 @@ fn open(
     whole: bool,
 ) -> Result<(PathBuf, Store, PathBuf)> {
     crate::guard_migration(&place.db, place.explicit, Some(until))?;
-    let (branch, worktree) = crate::location_of(&place.dir);
+    let (branch, worktree) = crate::location_of(&place.dir)?;
     let actor = Actor {
         session_id: None,
         agent: None,
