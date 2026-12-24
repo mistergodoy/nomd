@@ -1211,8 +1211,8 @@ impl Store {
 
     /// What [`Store::create_item`] refuses, checked without writing: the
     /// title (empty, or with a line break: #363), the priority, a secret in
-    /// the title or the body, the due date and its period, the parent, the
-    /// tags and the file references. Run it
+    /// the title, the body or a reference, the due date and its period, the
+    /// parent, the tags and the references. Run it
     /// before the item goes anywhere else (#245): the judge of what is
     /// already recorded sends the title and the body out of the machine,
     /// and a secret has to be refused before that, not after.
@@ -1254,8 +1254,8 @@ impl Store {
                 crate::topics::MAX_TAGS_PER_ITEM
             )));
         }
-        if new.refs.iter().any(|(_, v)| v.trim().is_empty()) {
-            return Err(Error::invalid("reference value is empty"));
+        for (_, value) in &new.refs {
+            checked_reference(value)?;
         }
         Ok((title, body, due))
     }
@@ -3827,10 +3827,7 @@ impl Writer<'_> {
 
     /// Returns whether the reference is new.
     fn add_ref(&self, id: i64, kind: RefKind, value: &str) -> Result<bool> {
-        let value = value.trim();
-        if value.is_empty() {
-            return Err(Error::invalid("reference value is empty"));
-        }
+        let value = checked_reference(value)?;
         let n = self.conn.execute(
             "INSERT OR IGNORE INTO refs(item_id, kind, value) VALUES (?1, ?2, ?3)",
             params![id, kind, value],
@@ -3848,7 +3845,9 @@ impl Writer<'_> {
         Ok(n == 1)
     }
 
-    /// Returns whether the item had the reference.
+    /// Returns whether the item had the reference. One with a secret, stored
+    /// before they were refused (#325), goes to the history masked, in the
+    /// event's target too.
     fn remove_ref(&self, id: i64, kind: RefKind, value: &str) -> Result<bool> {
         let value = value.trim();
         let n = self.conn.execute(
@@ -3858,7 +3857,7 @@ impl Writer<'_> {
         if n == 1 {
             self.event(
                 "ref",
-                &format!("{id}:{kind}:{value}"),
+                &format!("{id}:{kind}:{}", secrets::mask(value)),
                 "delete",
                 None,
                 Some(value),
@@ -5432,6 +5431,17 @@ pub(crate) fn review_kinds(conn: &Connection) -> Result<Vec<Kind>> {
         .split(',')
         .filter_map(|k| k.trim().parse().ok())
         .collect())
+}
+
+/// A reference's value as it is stored: never empty, nor with a secret
+/// (#325), which would go into the history too, in the event's target.
+fn checked_reference(value: &str) -> Result<&str> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err(Error::invalid("reference value is empty"));
+    }
+    secrets::refuse("the reference", value)?;
+    Ok(value)
 }
 
 fn check_priority(p: u8) -> Result<()> {

@@ -7,7 +7,7 @@
 //!
 //! - **refuse** ([`refuse`]): text an agent or a person writes on purpose
 //!   (item title, body and blocked reason, rules, the brief, the objective,
-//!   topics,
+//!   topics and the reasons that tell them apart, references,
 //!   handoffs, notes on archived markdown files). The error names the field,
 //!   the kind of secret and where it starts, never the value, so the agent
 //!   can write it again without it;

@@ -307,7 +307,9 @@ impl Store {
     /// The files `patch` adds to item `id` and takes off it, as they are
     /// recorded ([`file_ref`]). One to take off that the item lists as
     /// given is that one: a reference from before #562, spelled some other
-    /// way, still comes off.
+    /// way, still comes off. So does one with a secret, from before they
+    /// were refused (#325), given masked, as `show` lists it: each the item
+    /// has under that mask.
     pub fn place_files(
         &self,
         id: i64,
@@ -318,11 +320,24 @@ impl Store {
         let is_file = |(kind, _): &(RefKind, String)| *kind == RefKind::File;
         if patch.remove_refs.iter().any(is_file) {
             let listed = self.show(id)?.refs;
-            for r in patch.remove_refs.iter_mut().filter(|r| is_file(r)) {
-                if !listed.iter().any(|l| is_file(l) && l.1 == r.1.trim()) {
+            let mut remove = Vec::new();
+            for mut r in std::mem::take(&mut patch.remove_refs) {
+                if is_file(&r) && !listed.iter().any(|l| is_file(l) && l.1 == r.1.trim()) {
+                    let masked = listed.iter().filter(|l| {
+                        r.1.contains(crate::secrets::MASK_PREFIX)
+                            && is_file(l)
+                            && crate::secrets::mask(&l.1) == r.1.trim()
+                    });
+                    let before = remove.len();
+                    remove.extend(masked.cloned());
+                    if remove.len() > before {
+                        continue;
+                    }
                     r.1 = file_ref(root, cwd, &r.1);
                 }
+                remove.push(r);
             }
+            patch.remove_refs = remove;
         }
         for r in patch.add_refs.iter_mut().filter(|r| is_file(r)) {
             r.1 = file_ref(root, cwd, &r.1);

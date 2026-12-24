@@ -470,6 +470,19 @@ fn check_description(description: &str) -> Result<String> {
     Ok(d.to_owned())
 }
 
+/// Refuses a secret in a reason of `distinct_from` (#325), before the judge
+/// is asked: alone, and after the topic's name, as it is stored and as
+/// `verify` reads it.
+fn check_reasons(distinct_from: &[(String, String)]) -> Result<()> {
+    for (topic, reason) in distinct_from {
+        let reason = reason.trim();
+        crate::secrets::refuse("a reason in distinct_from", reason)?;
+        let kept = format!("{}: {reason}", slug(topic));
+        crate::secrets::refuse("a reason in distinct_from, after its topic", &kept)?;
+    }
+    Ok(())
+}
+
 /// Close topics without a reason in `distinct_from` → refusal. Returns the
 /// reasons to keep, one `name: reason` per line.
 fn check_close(
@@ -787,6 +800,7 @@ impl Store {
             )));
         }
         let description = check_description(&new.description)?;
+        check_reasons(&new.distinct_from)?;
 
         // Before asking the judge (seconds): what the lexical checks refuse
         // anyway, without a semantic verdict to add.
@@ -861,6 +875,7 @@ impl Store {
             .as_deref()
             .map(check_description)
             .transpose()?;
+        check_reasons(&patch.distinct_from)?;
 
         // Meaning, before the write: the new description against the other
         // topics, and each new alias.

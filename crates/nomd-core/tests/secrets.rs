@@ -828,8 +828,183 @@ fn caught_everywhere_beside_a_slug(key: &str, kind: &str, slug: &str) {
     assert!(!old.iter().any(|v| v.contains(tail)), "{old:?}");
 }
 
-/// #498: a reference's value is in its event's target, which the store
-/// does not mask as it masks the values (#325); the history `show` writes
+/// A reference with a secret, and its event, as nomd wrote them before
+/// refusing it (#325).
+fn legacy_ref(s: &Store, id: i64, kind: nomd_core::RefKind, value: &str) {
+    s.connection()
+        .execute_batch(&format!(
+            "INSERT INTO refs(item_id, kind, value) VALUES ({id}, '{kind}', '{value}');
+             INSERT INTO events(target_type, target_id, action, new_value)
+               VALUES ('ref', '{id}:{kind}:{value}', 'create', '{}');",
+            nomd_core::secrets::mask(value)
+        ))
+        .unwrap();
+}
+
+/// #325: a reference is written on purpose, whatever way it comes in; the
+/// refusal writes nothing.
+#[test]
+fn a_secret_in_a_reference_is_refused() {
+    use nomd_core::RefKind;
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let clone = format!("https://deploy:{GH}@git.example.org/repo.git");
+    let mut new = NewItem::new(Kind::Task, "Clone the mirror");
+    new.refs = vec![(RefKind::File, clone.clone())];
+    refused(s.check_new_item(&new), "the reference");
+    refused(s.create_item(new), "the reference");
+    assert_eq!(count(&s, "SELECT count(*) FROM items"), 0);
+
+    let id = s.create_item(NewItem::new(Kind::Task, "Clone")).unwrap();
+    refused(s.add_ref(id, RefKind::Url, &clone), "the reference");
+    refused(
+        s.update_item(
+            id,
+            ItemPatch {
+                priority: Some(0),
+                add_refs: vec![(RefKind::File, "password=hunter22".into())],
+                ..Default::default()
+            },
+        ),
+        "the reference",
+    );
+    assert_eq!(count(&s, "SELECT count(*) FROM refs"), 0);
+    assert_eq!(
+        count(&s, "SELECT count(*) FROM events WHERE target_type = 'ref'"),
+        0
+    );
+    assert!(s.show(id).unwrap().item.priority != 0);
+    s.add_ref(id, RefKind::Url, "https://git.example.org/repo.git")
+        .unwrap();
+}
+
+/// #325: one stored before is reported, comes off by the mask `show` lists
+/// it under, leaves no value in the history, and the full fix masks the
+/// target it was recorded with. A review round's files are masked too, two
+/// under one mask becoming one.
+#[test]
+fn a_reference_stored_with_a_secret_is_found_and_comes_off() {
+    use nomd_core::RefKind;
+    const PIN: &str = "password=73519";
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let id = s.create_item(NewItem::new(Kind::Task, "Deploy")).unwrap();
+    legacy_ref(&s, id, RefKind::File, PIN);
+    let opts = |fix| VerifyOptions { full: true, fix };
+    let messages = |s: &mut Store, fix| -> Vec<String> {
+        s.verify(None, opts(fix))
+            .unwrap()
+            .into_iter()
+            .filter(|f| f.check == "secrets")
+            .map(|f| f.message)
+            .collect()
+    };
+    let found = messages(&mut s, false);
+    assert!(
+        found[0].contains(&format!("item #{id} reference (")),
+        "{found:?}"
+    );
+    assert!(
+        found[1].starts_with("1 value(s) of the history"),
+        "{found:?}"
+    );
+
+    let mut patch = ItemPatch {
+        remove_refs: vec![(RefKind::File, nomd_core::secrets::mask(PIN).into_owned())],
+        ..Default::default()
+    };
+    s.place_files(id, &mut patch, std::path::Path::new("."), None)
+        .unwrap();
+    assert!(s.update_item(id, patch).unwrap());
+    assert_eq!(count(&s, "SELECT count(*) FROM refs"), 0);
+    let raw = format!("SELECT count(*) FROM events WHERE target_id LIKE '%{PIN}%'");
+    assert_eq!(count(&s, &raw), 1, "the removal has it masked");
+    // Recorded whole and taken off masked: the same one, so no change.
+    let d = s.show(id).unwrap();
+    let events = s.item_events(id).unwrap();
+    let refs: Vec<_> = events
+        .into_iter()
+        .filter(|e| e.target_type == "ref")
+        .collect();
+    assert_eq!(refs.len(), 2);
+    assert_eq!(
+        nomd_core::render::changes(&d.item, &d.item.created_at, &refs, None),
+        None
+    );
+
+    s.connection()
+        .execute_batch(&format!(
+            "INSERT INTO rounds(id, item_id, title, opened_by) VALUES (1, {id}, 'round', 'me');
+             INSERT INTO round_candidates(id, round_id, kind, title, severity, added_by)
+               VALUES (1, 1, 'bug', 't', 'low', 'me');
+             INSERT INTO round_refs(candidate, kind, value)
+               VALUES (1, 'file', '{PIN}'), (1, 'file', 'password=28406'), (1, 'file', 'a.rs');"
+        ))
+        .unwrap();
+    let fixed = messages(&mut s, true);
+    assert_eq!(fixed.len(), 2, "{fixed:?}");
+    assert!(fixed[0].starts_with("2 captured"), "{fixed:?}");
+    assert_eq!(count(&s, &raw), 0);
+    assert_eq!(
+        count(
+            &s,
+            &format!(
+                "SELECT count(*) FROM events
+                  WHERE target_type = 'ref' AND target_id LIKE '{id}:file:password=[secret: %'"
+            )
+        ),
+        2
+    );
+    assert_eq!(count(&s, "SELECT count(*) FROM round_refs"), 2);
+    assert!(messages(&mut s, false).is_empty());
+}
+
+/// #325: so are the reasons that tell a topic from the ones close to it,
+/// before the judge is asked, also a reason that reads as a secret only
+/// after the topic's name, as it is stored.
+#[test]
+fn a_secret_in_a_reason_of_distinct_from_is_refused() {
+    use nomd_core::topics::{NewTopic, NoJudge, TopicPatch};
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let mut topic = |name: &str, distinct_from: Vec<(String, String)>| {
+        let (v, _) = s.list_topics().unwrap();
+        s.create_topic(
+            NewTopic {
+                name: name.into(),
+                description: "Finding items by words, ranked by relevance.".into(),
+                distinct_from,
+                seen_version: Some(v),
+                ..Default::default()
+            },
+            &NoJudge,
+        )
+    };
+    let reason = |topic: &str, r: &str| vec![(topic.to_owned(), r.to_owned())];
+    refused(
+        topic("search", reason("other", &format!("that one uses {GH}"))),
+        "distinct_from",
+    );
+    refused(
+        topic(
+            "search",
+            reason("token", "hunter2024 is what the other has"),
+        ),
+        "distinct_from",
+    );
+    topic("search", vec![]).unwrap();
+    refused(
+        s.update_topic(
+            "search",
+            TopicPatch {
+                distinct_from: reason("other", "password=hunter22 is only there"),
+                ..Default::default()
+            },
+            &NoJudge,
+        ),
+        "distinct_from",
+    );
+}
+
+/// #498: a reference's value is in its event's target, whole in one from
+/// before they were refused (#325); the history `show` writes
 /// masks it there, also once the reference is removed, and so do the
 /// changes `show` sends a conversation that has the item and the list of
 /// the references it still has. A value that starts with the name of its
@@ -856,14 +1031,10 @@ fn the_history_masks_a_reference_read_from_its_target() {
             .any(|s| text.contains(s))
     };
     let kept = format!("https://example.com/kept?access={GH}");
-    s.update_item(
-        id,
-        ItemPatch {
-            add_refs: [refs.clone(), vec![(RefKind::Url, kept)]].concat(),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    for (kind, value) in &refs {
+        legacy_ref(&s, id, *kind, value);
+    }
+    legacy_ref(&s, id, RefKind::Url, &kept);
     s.update_item(
         id,
         ItemPatch {

@@ -4881,10 +4881,10 @@ fn event_object(e: &Event, item: Option<i64>) -> Option<String> {
 }
 
 /// A value of the history that held a secret, masked (`[secret: <kind>]`),
-/// as text and never as a link: the history keeps no secret (#169). The
-/// store masks an event's values before and after but not its target,
-/// where a reference keeps its value as written (#325), so a reference or a
-/// topic read from the target is masked where it is shown (#498).
+/// as text and never as a link: the history keeps no secret (#169). An
+/// event's target written before #325 may hold a reference with one, so a
+/// reference or a topic read from the target is masked where it is shown
+/// (#498).
 fn masked_value(masked: &str) -> String {
     format!("<code>{}</code>", esc(masked))
 }
@@ -4905,11 +4905,14 @@ fn link_verb(kind: LinkKind, outgoing: bool) -> &'static str {
 
 /// A reference of an item, its kind first: a web address as a link out, a
 /// stored image as a link to the file, anything else as code. One with a
-/// secret comes masked, as text ([`masked_value`]): the store keeps a
-/// reference as written (#325), and the page shows none (#498).
+/// secret, stored before they were refused (#325), comes masked, as text
+/// ([`masked_value`]), and so does one the history already has masked: the
+/// page shows none (#498).
 fn reference(kind: RefKind, value: &str) -> String {
     let shown = if let Cow::Owned(masked) = secrets::mask(value) {
         masked_value(&masked)
+    } else if value.contains(secrets::MASK_PREFIX) {
+        masked_value(value)
     } else if kind == RefKind::Url
         && (value.starts_with("https://") || value.starts_with("http://"))
     {
@@ -7115,9 +7118,9 @@ mod tests {
     }
 
     /// What the history reads from an event's target is escaped and
-    /// masked (#498): a reference keeps a secret in its target, which the
-    /// store does not mask as it masks the values, and the history keeps it
-    /// after the reference is removed; masked, it is text, not a link. Only
+    /// masked (#498): a reference from before they were refused (#325) keeps
+    /// a secret in its target, and the history keeps it after the reference
+    /// is removed; masked, there or on the page, it is text, not a link. Only
     /// an http(s) address is a link out, never `javascript:`. The session's
     /// log reads it the same, also a target the history cannot read. A
     /// reference still on the item is masked too, in its list and in the
@@ -7132,14 +7135,15 @@ mod tests {
         const TWO: &str = "https://example.com/two?password=zq7391x&token=wv4826y";
         let mut s = store();
         let secret_url = format!("https://example.com/hook?access={GH}");
+        legacy_ref(&s, RefKind::Url, &secret_url);
+        legacy_ref(
+            &s,
+            RefKind::Url,
+            &format!("https://example.com/kept?access={GH}"),
+        );
+        legacy_ref(&s, RefKind::File, PIN);
+        legacy_ref(&s, RefKind::Url, TWO);
         let refs = vec![
-            (RefKind::Url, secret_url.clone()),
-            (
-                RefKind::Url,
-                format!("https://example.com/kept?access={GH}"),
-            ),
-            (RefKind::File, PIN.to_owned()),
-            (RefKind::Url, TWO.to_owned()),
             (RefKind::Url, "javascript:alert(1)".to_owned()),
             (RefKind::Url, "https://example.com/\"><b>x".to_owned()),
             (RefKind::File, "src/<i>a</i>.rs".to_owned()),
@@ -7147,7 +7151,7 @@ mod tests {
         s.update_item(
             1,
             ItemPatch {
-                add_refs: refs.clone(),
+                add_refs: refs,
                 ..ItemPatch::default()
             },
         )
@@ -8023,6 +8027,21 @@ mod tests {
             .join("&")
     }
 
+    /// A reference of item 1 with a secret, and its event, as nomd wrote
+    /// them before refusing it (#325).
+    fn legacy_ref(s: &Store, kind: RefKind, value: &str) {
+        let sql = format!(
+            "INSERT INTO refs(item_id, kind, value) VALUES (1, '{kind}', '{value}');
+             INSERT INTO events(target_type, target_id, action, new_value, session_id)
+               VALUES ('ref', '1:{kind}:{value}', 'create', '{}', {});",
+            secrets::mask(value),
+            s.actor()
+                .session_id
+                .map_or_else(|| "NULL".to_owned(), |id| id.to_string()),
+        );
+        s.connection().execute_batch(&sql).unwrap();
+    }
+
     /// A database for the forms of an item's page (#667): `items` tasks
     /// and the topics parser and search.
     fn form_db(items: &[&str]) -> (tempfile::TempDir, PathBuf) {
@@ -8448,17 +8467,8 @@ mod tests {
         const PIN: &str = "password=73519";
         let (_dir, path) = form_db(&["Deploy"]);
         let mut w = Store::open(&path, Actor::default()).unwrap();
-        w.update_item(
-            1,
-            ItemPatch {
-                add_refs: vec![
-                    (RefKind::File, PIN.into()),
-                    (RefKind::File, "src/a.rs".into()),
-                ],
-                ..ItemPatch::default()
-            },
-        )
-        .unwrap();
+        legacy_ref(&w, RefKind::File, PIN);
+        w.add_ref(1, RefKind::File, "src/a.rs").unwrap();
         let read = Store::open_read_only(&path).unwrap();
         let send = |body: &str| {
             post(
@@ -8539,8 +8549,8 @@ mod tests {
                 .collect(),
             ..ItemPatch::default()
         };
-        w.update_item(1, files_patch(&[PIN, "src/a.rs"], &[]))
-            .unwrap();
+        legacy_ref(&w, RefKind::File, PIN);
+        w.update_item(1, files_patch(&["src/a.rs"], &[])).unwrap();
         let read = Store::open_read_only(&path).unwrap();
         let send = |body: &str| {
             post(
@@ -8569,7 +8579,8 @@ mod tests {
         // Another value under the same mask since the page was made: the
         // line taken off is refused, and the new value stays.
         let page = get(&read, "/item/1").body;
-        w.update_item(1, files_patch(&[NEW_PIN], &[PIN])).unwrap();
+        w.update_item(1, files_patch(&[], &[PIN])).unwrap();
+        legacy_ref(&w, RefKind::File, NEW_PIN);
         let p = send(&browser_form(&page, "edit", 0, &[("files", "src/a.rs")]));
         assert_eq!(p.status, 400, "{}", p.body);
         assert!(
@@ -8645,11 +8656,18 @@ mod tests {
             );
         }
         w.update_item(1, files_patch(&[], &["src/d.rs"])).unwrap();
-        // Typed again: written.
+        // Typed again: refused by the store (#325), and masked again.
         let typed = format!("src/a.rs\r\nsrc/c.rs\r\n{TOKEN}");
         let p = send(&browser_form(&p.body, "edit", 0, &[("files", &typed)]));
-        assert_eq!(p.status, 303, "{}", p.body);
-        assert_eq!(files(&read), ["src/a.rs", "src/c.rs", TOKEN]);
+        assert_eq!(p.status, 400, "{}", p.body);
+        assert!(
+            p.body
+                .contains("the reference looks like it holds a secret"),
+            "{}",
+            p.body
+        );
+        assert!(!leaks(&p.body), "{}", p.body);
+        assert_eq!(files(&read), ["src/a.rs", "src/c.rs"]);
 
         // A secret in the body, which the store refuses: it comes back
         // masked, and the error names no value.

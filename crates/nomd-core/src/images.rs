@@ -123,6 +123,8 @@ impl Store {
         })?;
         let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("");
         let name = format!("{:016x}-{}.{ext}", fnv1a(&bytes), slug(stem));
+        // As the reference will be, before the file is copied (#325).
+        crate::secrets::refuse("the image's name", &name)?;
         std::fs::create_dir_all(&dir)?;
         let path = dir.join(&name);
         if !path.exists() {

@@ -2064,6 +2064,10 @@ fn a_symbolic_link_is_archived_by_its_content_and_leaves_the_worktree() {
             .unwrap()
             .contains("Run the tests")
     );
+    // Its step closed, the next one is read (#705).
+    s.md_done(a.id, "rule R1", false).unwrap();
+    s.md_classify(row("shared.md").id, "other", "shared")
+        .unwrap();
     // The live file changes: the archived copy does not follow it.
     write(outside.path(), "shared.md", "changed\n");
     assert!(

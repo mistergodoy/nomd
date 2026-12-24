@@ -212,7 +212,8 @@ main` after an init on `master`), `nomd verify --fix` follows the rename;
   diffing.
 - No secrets: keys, tokens and passwords (known formats such as `sk-`,
   `ghp_` or AWS keys, `password=`-style assignments, private keys, long
-  random strings) are refused in what an agent writes, with an error that
+  random strings) are refused in what an agent writes (an item's references
+  included), with an error that
   names the field but never echoes the value, and masked as
   `[secret: <kind>]` in what nomd captures (your messages, imported
   markdown, the automatic handoff) and in what it sends to a model (your

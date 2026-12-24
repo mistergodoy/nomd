@@ -497,11 +497,17 @@ pub fn changes(i: &Item, since: &str, events: &[Event], body_max: Option<usize>)
                             _ => e.target_id.clone(),
                         }
                     }
-                    _ => e
-                        .target_id
-                        .strip_prefix(&format!("{id}:"))
-                        .unwrap_or(&e.target_id)
-                        .to_owned(),
+                    // Masked as in the history (#498): a reference's name is
+                    // its value, after its kind (`url:…`). Here, so that one
+                    // recorded whole and taken off masked (#325) is the same.
+                    _ => {
+                        let name = e.target_id.strip_prefix(&format!("{id}:"));
+                        crate::secrets::mask_after(
+                            usize::from(kind == "ref"),
+                            name.unwrap_or(&e.target_id),
+                        )
+                        .into_owned()
+                    }
                 };
                 let label = match kind {
                     "tag" => "tags",
@@ -550,13 +556,7 @@ pub fn changes(i: &Item, since: &str, events: &[Event], body_max: Option<usize>)
         let parts: Vec<String> = sets
             .iter()
             .filter(|(l, _, n)| *l == label && *n != 0)
-            // Masked as in the history (#498): a reference's name is its
-            // value, read from the event's target, after its kind (`url:…`).
-            .map(|(_, name, n)| {
-                let sign = if *n > 0 { "+" } else { "-" };
-                let fields = usize::from(label == "files");
-                format!("{sign}{}", crate::secrets::mask_after(fields, name))
-            })
+            .map(|(_, name, n)| format!("{}{name}", if *n > 0 { "+" } else { "-" }))
             .collect();
         if !parts.is_empty() {
             lines.push(format!("  {label}: {}", parts.join(", ")));

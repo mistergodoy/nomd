@@ -305,6 +305,7 @@ const WRITTEN: &[(&str, &str, &str, &str)] = &[
     ),
     ("items", "review_note", "'item #' || id", "review note"),
     ("items", "choices", "'item #' || id", "choices"),
+    ("refs", "value", "'item #' || item_id", "reference"),
     ("rules", "text", "'rule R' || id", "text"),
     ("rules", "scope", "'rule R' || id", "scope"),
     ("rules", "triggers", "'rule R' || id", "triggers"),
@@ -349,8 +350,9 @@ const CAPTURED: &[(&str, &str)] = &[
 
 /// The texts of the append-only tables, by table
 /// ([`Store::secrets_in_history`]): each has a trigger `TABLE_append_only`.
+/// Of the targets, only a reference's holds text: its value (#325).
 const HISTORY: &[(&str, &[&str])] = &[
-    ("events", &["old_value", "new_value"]),
+    ("events", &["old_value", "new_value", "target_id"]),
     ("review_returns", &["why"]),
 ];
 
@@ -442,14 +444,19 @@ impl Store {
             if root.join(&path).exists() {
                 continue;
             }
-            match git::renamed_to(&root, &path).filter(|n| root.join(n).exists()) {
+            // A new path that reads as a secret would be refused (#325): the
+            // reference is reported, not moved.
+            let new = git::renamed_to(&root, &path)
+                .filter(|n| root.join(n).exists() && crate::secrets::scan(n).is_empty());
+            let shown = crate::secrets::mask(&path);
+            match new {
                 Some(new) => {
                     if fix {
                         self.move_file_ref(id, &path, &new)?;
                     }
-                    moved.push(format!("#{id} {path} -> {new}"));
+                    moved.push(format!("#{id} {shown} -> {new}"));
                 }
-                None => gone.push(format!("#{id} {path}")),
+                None => gone.push(format!("#{id} {shown}")),
             }
         }
         if !moved.is_empty() {
@@ -1586,6 +1593,24 @@ impl Store {
                 }
             }
         }
+        // The files of a candidate: a table with no rowid, its value in the
+        // key, so two files under one mask become one.
+        let files: Vec<(i64, String)> = conn
+            .prepare("SELECT candidate, value FROM round_refs WHERE kind = 'file'")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (candidate, file) in files {
+            if let std::borrow::Cow::Owned(masked) = crate::secrets::mask(&file) {
+                n += 1;
+                if fix {
+                    conn.execute(
+                        "UPDATE OR REPLACE round_refs SET value = ?1
+                          WHERE candidate = ?2 AND kind = 'file' AND value = ?3",
+                        rusqlite::params![masked, candidate, file],
+                    )?;
+                }
+            }
+        }
         Ok(n)
     }
 
@@ -1600,13 +1625,20 @@ impl Store {
         for (table, columns) in HISTORY {
             let mut changes = Vec::new();
             for column in *columns {
+                let target = *column == "target_id";
+                let of = if target { "target_type = 'ref'" } else { "1" };
                 let mut stmt = conn.prepare(&format!(
-                    "SELECT rowid, {column} FROM {table} WHERE {column} IS NOT NULL"
+                    "SELECT rowid, {column} FROM {table} WHERE {column} IS NOT NULL AND {of}"
                 ))?;
                 let mut rows = stmt.query([])?;
                 while let Some(r) = rows.next()? {
                     let text: String = r.get(1)?;
-                    if let std::borrow::Cow::Owned(masked) = crate::secrets::mask(&text) {
+                    let masked = if target {
+                        crate::render::masked_target("ref", &text)
+                    } else {
+                        crate::secrets::mask(&text)
+                    };
+                    if let std::borrow::Cow::Owned(masked) = masked {
                         changes.push((*column, r.get::<_, i64>(0)?, masked));
                     }
                 }
@@ -1707,8 +1739,8 @@ mod tests {
             &["shell_calls.command"],
         ),
         (
-            "references: paths and topics, not checked when written either (#325)",
-            &["refs.value", "round_refs.value"],
+            "looked at apart from the lists, its table having no rowid (`secrets_captured`)",
+            &["round_refs.value"],
         ),
         (
             "paths, branches and commits",
@@ -1781,7 +1813,6 @@ mod tests {
                 "calls.agent",
                 "compactions.token",
                 "events.agent",
-                "events.target_id",
                 "injections.agent",
                 "items.claimed_by",
                 "md_reads.agent",
