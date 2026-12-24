@@ -17,6 +17,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
+use nomd_core::import::file_ref;
 use nomd_core::render::one_line;
 use nomd_core::rounds::{
     Batch, Candidate, Confidence, NewCandidate, Next, Severity, Verdict, VerdictGiven,
@@ -399,7 +400,7 @@ fn batch_line(b: &Batch) -> String {
 }
 
 /// Runs a `nomd round` command.
-pub fn run(store: &mut Store, command: RoundCommand) -> Result<()> {
+pub fn run(store: &mut Store, command: RoundCommand, root: impl FnOnce() -> PathBuf) -> Result<()> {
     let me = store.actor().holder();
     match command {
         RoundCommand::Open { item, title } => {
@@ -458,7 +459,15 @@ pub fn run(store: &mut Store, command: RoundCommand) -> Result<()> {
         }
         RoundCommand::Add { round, input, by } => {
             let text = read_input(input.as_deref())?;
-            let new = parse_candidates(&text)?;
+            let mut new = parse_candidates(&text)?;
+            // As `nomd add` records them (#722), from the root: they become
+            // the item's at the promotion, and group the candidates before.
+            if new.iter().any(|c| !c.files.is_empty()) {
+                let root = root();
+                for f in new.iter_mut().flat_map(|c| &mut c.files) {
+                    *f = file_ref(&root, None, f);
+                }
+            }
             let by = by.unwrap_or(me);
             let ids = store.add_candidates(round, &new, &by)?;
             let names: Vec<String> = ids.iter().map(|i| format!("C{i}")).collect();

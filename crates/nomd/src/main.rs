@@ -2449,7 +2449,7 @@ fn dispatch(
             start,
         } => answer_owner(store, id, choice, text, release, start)?,
         Command::Review { action } => review(store, action)?,
-        Command::Round { command } => round::run(store, command)?,
+        Command::Round { command } => round::run(store, command, root)?,
         Command::Link { src, kind, dst } => {
             store.link(src, kind, dst)?;
             outln!("#{src} {kind} #{dst}");

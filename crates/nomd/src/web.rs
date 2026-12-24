@@ -3299,7 +3299,13 @@ fn item_change(w: &mut Store, id: i64, form: &Query) -> nomd_core::Result<String
     match form.get("do").unwrap_or_default() {
         "edit" => {
             let d = w.show(id)?;
-            let patch = edit_patch(&d, form)?;
+            let mut patch = edit_patch(&d, form)?;
+            // The files as the CLI records them (#722), from the root of the
+            // worktree the page was started in.
+            let root = w.actor().worktree.clone().map(PathBuf::from);
+            if let Some(root) = root.or_else(|| std::env::current_dir().ok()) {
+                w.place_files(id, &mut patch, &root, None)?;
+            }
             let text = patch.title.is_some() || patch.body.is_some();
             if patch.is_empty() || !w.update_item(id, patch)? {
                 return Ok("done=same".to_owned());
@@ -8499,6 +8505,23 @@ mod tests {
         assert_eq!(d.item.priority, 1);
         assert_eq!(d.tags, ["search"]);
         assert_eq!(d.refs, [(RefKind::File, "src/b.rs".to_owned())]);
+        // A file is recorded from the root however it is typed (#722): one
+        // the item has is not added again.
+        let page = get(&read, "/item/1").body;
+        for (files, done) in [
+            ("src/b.rs\r\n./src/b.rs", "same"),
+            ("src/b.rs\r\n./src/../src/c.rs", "edit"),
+        ] {
+            let p = send(
+                "/item/1",
+                &browser_form(&page, "edit", 0, &[("files", files)]),
+            );
+            assert_eq!(p.location, Some(format!("/item/1?done={done}")), "{files}");
+        }
+        assert_eq!(
+            read.show(1).unwrap().refs,
+            ["src/b.rs", "src/c.rs"].map(|f| (RefKind::File, f.to_owned()))
+        );
         let after = get(&read, "/item/1?done=edit&cites=2").body;
         assert!(after.contains("<p class=\"done\">Saved.</p>"), "{after}");
         assert!(
