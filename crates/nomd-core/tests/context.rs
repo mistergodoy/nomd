@@ -1,3 +1,5 @@
+mod common;
+
 use nomd_core::context::{
     CharRatio, DEFAULT_COUNTER, GUIDE, HookLimit, LEFT_OUT_IDS, PROMPT_BUDGET, RelevanceAsk,
     RelevanceJudge, START_BUDGET, START_CHARS, Shell, TokenCounter, utf16_len,
@@ -2138,10 +2140,10 @@ fn what_was_recorded_is_read_whole_whatever_the_budget() {
 /// commit is not pushed: its files count as changed for rules.
 #[test]
 fn a_path_rule_comes_for_files_committed_but_not_pushed() {
-    use nomd_core::process;
+    common::out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
     let git = |cwd: &std::path::Path, args: &[&str]| {
-        let ok = process::command("git")
+        let ok = common::command("git")
             .args([
                 "-c",
                 "user.name=t",

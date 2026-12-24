@@ -7402,7 +7402,7 @@ mod tests {
         s.set_session(Some(session));
         let root = dir.path().join("repo");
         std::fs::create_dir_all(&root).unwrap();
-        let git = crate::process::command("git")
+        let git = crate::git::git()
             .args(["init", "-q"])
             .current_dir(&root)
             .output()

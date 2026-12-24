@@ -1,10 +1,14 @@
 //! `nomd hook <event>` the way Claude Code runs it: event JSON on stdin,
 //! JSON on stdout, exit code as the verdict.
 
+#[path = "../../nomd-core/tests/common/mod.rs"]
+mod common;
+
 use std::io::Write as _;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
+use common::{NO_GIT_CONFIG, without_callers_git_env};
 use nomd_core::{Actor, Kind, NewItem, Store, process, session_holder};
 use serde_json::{Value, json};
 
@@ -931,50 +935,12 @@ fn input_the_hook_cannot_read_never_bars_the_message() {
     }
 }
 
-/// Out of the machine's git configuration (#420, from its review): the
-/// system's and the user's, where `core.ignoreStat` marks every file `git
-/// add` and `git commit` touch assume-unchanged, which `git status` then
-/// takes as never changed, and `core.fsmonitor` makes the first read start
-/// git's daemon, which creates `.git/fsmonitor--daemon`. Git for Windows
-/// also reads `/dev/null` as an empty file. The fixtures' git commands run
-/// with it (`git_cmd`), and nomd too where what it reads is the test.
-const NO_GIT_CONFIG: [(&str, &str); 2] = [
-    ("GIT_CONFIG_NOSYSTEM", "1"),
-    ("GIT_CONFIG_GLOBAL", "/dev/null"),
-];
-
-/// Takes the git environment of whoever runs the tests off `cmd`, the
-/// fixtures' git commands and every nomd (#420, from its second review):
-/// every `GIT_...` of this process. `cargo test` run from a git hook, by
-/// an alias or under `git -c` comes with them: `GIT_DIR` and
-/// `GIT_INDEX_FILE` would send a fixture's `git init`, `git add` and `git
-/// commit` to another repository or index, and nomd's reads with them;
-/// `GIT_CONFIG_COUNT` with its `GIT_CONFIG_KEY_<n>` and
-/// `GIT_CONFIG_VALUE_<n>`, and `GIT_CONFIG_PARAMETERS` (what `git -c`
-/// leaves to what it runs), bring back configuration `NO_GIT_CONFIG` does
-/// not keep out, `core.ignoreStat` included. All of them, not a list: the
-/// others change what a test reads too (`GIT_WORK_TREE`,
-/// `GIT_OBJECT_DIRECTORY`, `GIT_OPTIONAL_LOCKS`...). What a test gives
-/// after it (`NO_GIT_CONFIG`, `GIT_TRACE`) stays.
-fn without_callers_git_env(cmd: &mut Command) -> &mut Command {
-    for (key, _) in std::env::vars_os() {
-        if key
-            .to_string_lossy()
-            .to_ascii_uppercase()
-            .starts_with("GIT_")
-        {
-            cmd.env_remove(key);
-        }
-    }
-    cmd
-}
-
 /// A git command for a test's own use, its fixture and its checks: out of
 /// the git environment of whoever runs the tests and of the machine's git
 /// configuration.
 fn git_cmd() -> Command {
     let mut cmd = process::command("git");
-    without_callers_git_env(&mut cmd).envs(NO_GIT_CONFIG);
+    without_callers_git_env(&mut cmd);
     cmd
 }
 

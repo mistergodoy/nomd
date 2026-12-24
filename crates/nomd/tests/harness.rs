@@ -5,6 +5,9 @@
 //! `nomd init --harness` (Codex's files; their exclude from git is in
 //! `git_ops.rs`, where git runs).
 
+#[path = "../../nomd-core/tests/common/mod.rs"]
+mod common;
+
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
@@ -38,15 +41,7 @@ fn state_dir() -> std::path::PathBuf {
 /// judge or summary. Every nomd of these tests comes from here.
 fn nomd_cmd(dir: &Path, db: &Path) -> Command {
     let mut cmd = process::command(env!("CARGO_BIN_EXE_nomd"));
-    for (key, _) in std::env::vars_os() {
-        if key
-            .to_string_lossy()
-            .to_ascii_uppercase()
-            .starts_with("GIT_")
-        {
-            cmd.env_remove(key);
-        }
-    }
+    common::without_callers_git_env(&mut cmd);
     for var in SESSION_VARS {
         cmd.env_remove(var);
     }

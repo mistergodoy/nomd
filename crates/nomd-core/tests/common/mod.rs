@@ -1,0 +1,72 @@
+//! Shared by the integration tests of both crates (`nomd`'s take it by its
+//! path): processes and git reads out of the git configuration of the
+//! machine and of the git environment the tests were run with (#340).
+//! `tests/git_env.rs` requires every test to go through it.
+
+// Each test binary uses its own part of it.
+#![allow(dead_code, unused_imports, unused_macros)]
+
+mod git_env;
+
+use std::ffi::OsStr;
+use std::process::Command;
+
+pub use git_env::{NO_GIT_CONFIG, without_callers_git_env};
+use nomd_core::process;
+
+/// `program` (git, or the nomd binary) out of both.
+pub fn command(program: impl AsRef<OsStr>) -> Command {
+    let mut cmd = process::command(program);
+    without_callers_git_env(&mut cmd);
+    cmd
+}
+
+/// Set in the child that `runs_without_git_config` runs a test in.
+pub const CHILD_WITHOUT_GIT_CONFIG: &str = "NOMD_TEST_CHILD_WITHOUT_GIT_CONFIG";
+
+/// Whether the test `name` runs in this process: one without the machine's
+/// git configuration nor the git environment the tests were run with,
+/// nomd's reads included. They inherit this process's environment, which a
+/// test does not change (`set_var` is unsafe, and the workspace forbids
+/// it), and the machine's configuration would reach them: with
+/// `core.fsmonitor` on, the first read starts git's daemon, which creates
+/// `.git/fsmonitor--daemon` (#420); and so would a `GIT_DIR` or a
+/// `GIT_INDEX_FILE`. Out of such a process, it runs the test again in a
+/// child of this binary out of both, requires it passed, and says no.
+/// Every test that reads git with nomd in its own process starts with it,
+/// or with `out_of_git_env!`, which finds the name.
+pub fn runs_without_git_config(name: &str) -> bool {
+    if std::env::var_os(CHILD_WITHOUT_GIT_CONFIG).is_some() {
+        return true;
+    }
+    let child = command(std::env::current_exe().unwrap())
+        .args([name, "--exact", "--nocapture"])
+        .env(CHILD_WITHOUT_GIT_CONFIG, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(
+        child.status.success() && stdout.contains("test result: ok. 1 passed"),
+        "{name}, run without the machine's git configuration:\n{stdout}\n{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    false
+}
+
+/// First in a test that reads git with nomd in its own process: the test
+/// goes on only in a child out of the machine's git configuration and the
+/// caller's git environment ([`runs_without_git_config`]). The name is
+/// taken from the function it is in, so it cannot go stale.
+macro_rules! out_of_git_env {
+    () => {
+        fn here() {}
+        let name = std::any::type_name_of_val(&here);
+        let name = name.strip_suffix("::here").unwrap();
+        // Without the crate's name, as libtest gives it.
+        let name = name.split_once("::").unwrap().1;
+        if !$crate::common::runs_without_git_config(name) {
+            return;
+        }
+    };
+}
+pub(crate) use out_of_git_env;

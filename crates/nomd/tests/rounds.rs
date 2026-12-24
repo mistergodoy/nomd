@@ -3,15 +3,16 @@
 //! verdict per command, and the promotion, the only step that asks the
 //! judge of what is already recorded.
 
+#[path = "../../nomd-core/tests/common/mod.rs"]
+mod common;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, Output, Stdio};
 use std::sync::{Arc, Mutex};
 
-use nomd_core::process;
-
 fn command(dir: &Path, db: &Path, args: &[&str], env: &[(&str, &str)]) -> std::process::Command {
-    let mut cmd = process::command(env!("CARGO_BIN_EXE_nomd"));
+    let mut cmd = common::command(env!("CARGO_BIN_EXE_nomd"));
     cmd.env_remove("CLAUDE_CODE_SESSION_ID")
         .env("NOMD_KIND_JUDGE", "off")
         .env("NOMD_RELEVANCE", "off")

@@ -1,12 +1,13 @@
 //! Phase 5 commands through the binary, in a real git repository.
 
+#[path = "../../nomd-core/tests/common/mod.rs"]
+mod common;
+
 use std::path::Path;
 use std::process::Output;
 
-use nomd_core::process;
-
 fn run(dir: &Path, args: &[&str]) -> Output {
-    process::command(env!("CARGO_BIN_EXE_nomd"))
+    common::command(env!("CARGO_BIN_EXE_nomd"))
         .env_remove("CLAUDE_CODE_SESSION_ID")
         .env("NOMD_KIND_JUDGE", "off")
         .args(args)
@@ -28,7 +29,7 @@ fn ok(dir: &Path, args: &[&str]) -> String {
 }
 
 fn git(dir: &Path, args: &[&str]) {
-    let out = process::command("git")
+    let out = common::command("git")
         .args(args)
         .current_dir(dir)
         .output()
@@ -641,12 +642,13 @@ fn md_scan_lists_who_names_a_file_in_a_folder_with_a_space() {
 /// off, is said by it and archived as copies by the scan (#702).
 #[test]
 fn the_auto_memory_of_the_project_is_copied_into_the_archive() {
+    common::out_of_git_env!();
     let tmp = repo();
     let d = tmp.path();
     let config = tempfile::tempdir().unwrap();
     // From `at`, with Claude Code's folder in `config`.
     let nomd = |at: &Path, args: &[&str]| {
-        let out = process::command(env!("CARGO_BIN_EXE_nomd"))
+        let out = common::command(env!("CARGO_BIN_EXE_nomd"))
             .env_remove("CLAUDE_CODE_SESSION_ID")
             .env_remove("NOMD_DB")
             .env("NOMD_KIND_JUDGE", "off")

@@ -17,6 +17,10 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[cfg(test)]
+#[path = "../tests/common/git_env.rs"]
+mod git_env;
+
 /// A `git` command that takes no optional lock (#420). `git status`
 /// refreshes the index and, by default, writes it back under
 /// `.git/index.lock`; `GIT_OPTIONAL_LOCKS=0`, what `--no-optional-locks`
@@ -25,9 +29,13 @@ use std::process::Command;
 /// older than 2.15 ignores it instead of refusing the call. `git diff`
 /// against the worktree writes the refreshed index even so (git 2.55), so
 /// none runs here: [`renamed_to`] reads with `git diff-index`, which
-/// never writes it.
-fn git() -> Command {
+/// never writes it. In the unit tests, whose fixtures take it too, it is
+/// out of the machine's git configuration and the caller's git
+/// environment (#340).
+pub(crate) fn git() -> Command {
     let mut cmd = crate::process::command("git");
+    #[cfg(test)]
+    git_env::without_callers_git_env(&mut cmd);
     cmd.env("GIT_OPTIONAL_LOCKS", "0");
     cmd
 }

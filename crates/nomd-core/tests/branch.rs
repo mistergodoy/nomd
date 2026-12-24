@@ -1,3 +1,5 @@
+mod common;
+
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
@@ -105,6 +107,7 @@ fn time_limit(limit: Duration) -> mpsc::Sender<()> {
 /// child, where it waits for longer than the limit it gets.
 #[test]
 fn a_test_that_does_not_end_is_named_at_its_limit() {
+    common::out_of_git_env!();
     const HANG: &str = "NOMD_TEST_BRANCH_HANG";
     const NAME: &str = "a_test_that_does_not_end_is_named_at_its_limit";
     if std::env::var_os(HANG).is_some() {
@@ -991,7 +994,7 @@ fn merge_keeps_everything() {
 
 fn git(dir: &Path, args: &[&str]) {
     note_git(args);
-    let out = process::command("git")
+    let out = common::command("git")
         .args(args)
         .current_dir(dir)
         .output()
@@ -1029,6 +1032,7 @@ fn seen(s: &mut Store, dir: &Path) -> String {
 /// merged.
 #[test]
 fn a_session_that_left_its_branch_does_not_merge_it() {
+    common::out_of_git_env!();
     let _limit = time_limit(LIMIT);
     let tmp = tempfile::tempdir().unwrap();
     let repo = &tmp.path().join("repo");
@@ -1095,6 +1099,7 @@ fn a_session_that_left_its_branch_does_not_merge_it() {
 
 #[test]
 fn review_reads_the_repository() {
+    common::out_of_git_env!();
     let _limit = time_limit(LIMIT);
     let tmp = tempfile::tempdir().unwrap();
     let repo = &tmp.path().join("repo");
@@ -1217,6 +1222,7 @@ fn verdict(s: &Store, dir: &Path, name: &str) -> Verdict {
 /// from where HEAD left it or from a session that saw it, for its own.
 #[test]
 fn an_old_departure_does_not_merge_a_branch() {
+    common::out_of_git_env!();
     let _limit = time_limit(LIMIT);
     let tmp = tempfile::tempdir().unwrap();
     let (repo, mut s, _) = repository(&tmp);
@@ -1283,7 +1289,7 @@ fn an_old_departure_does_not_merge_a_branch() {
 /// are dated then.
 fn git_at(dir: &Path, date: &str, args: &[&str]) {
     note_git(args);
-    let out = process::command("git")
+    let out = common::command("git")
         .args(args)
         .env("GIT_COMMITTER_DATE", date)
         .env("GIT_AUTHOR_DATE", date)
@@ -1306,6 +1312,7 @@ fn git_at(dir: &Path, date: &str, args: &[&str]) {
 /// following the rename.
 #[test]
 fn what_a_name_did_before_the_branch_was_written_on_does_not_count() {
+    common::out_of_git_env!();
     let _limit = time_limit(LIMIT);
     let tmp = tempfile::tempdir().unwrap();
     let (repo, mut s, first) = repository(&tmp);
@@ -1733,6 +1740,7 @@ fn a_store_opened_before_the_base_changed_writes_on_the_new_one() {
 /// verify takes it out.
 #[test]
 fn the_base_is_never_a_branch_to_resolve() {
+    common::out_of_git_env!();
     let _limit = time_limit(LIMIT);
     use nomd_core::verify::VerifyOptions;
 

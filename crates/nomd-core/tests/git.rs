@@ -1,84 +1,14 @@
+mod common;
+
 use std::path::Path;
 use std::process::Command;
 
+use common::{CHILD_WITHOUT_GIT_CONFIG, runs_without_git_config, without_callers_git_env};
 use nomd_core::{git, location, process};
-
-/// The git commands of a test's own (its fixture and its checks) run out
-/// of the machine's configuration (#420, from its review): the system's
-/// and the user's would reach them, and `core.ignoreStat` there marks every
-/// file `git add` and `git commit` touch assume-unchanged, which `git
-/// status` and `git diff-index` then take as never changed, removed or
-/// not. Git for Windows also reads `/dev/null` as an empty file. nomd's
-/// reads, in this process, would have the machine's configuration: every
-/// test that reads git with nomd runs them in a child without it
-/// (`runs_without_git_config`, from its third review).
-const NO_GIT_CONFIG: [(&str, &str); 2] = [
-    ("GIT_CONFIG_NOSYSTEM", "1"),
-    ("GIT_CONFIG_GLOBAL", "/dev/null"),
-];
-
-/// `cmd` without the git environment of whoever runs the tests, then with
-/// `NO_GIT_CONFIG` (#420, from its second review): every `GIT_...` of this
-/// process taken off. `cargo test` run from a git hook, by an alias or
-/// under `git -c` comes with them: `GIT_DIR` and `GIT_INDEX_FILE` would
-/// send a fixture's `git init`, `git add` and `git commit` to another
-/// repository or index, and nomd's reads with them; `GIT_CONFIG_COUNT`
-/// with its `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>`, and
-/// `GIT_CONFIG_PARAMETERS` (what `git -c` leaves to what it runs), bring
-/// back configuration `NO_GIT_CONFIG` does not keep out, `core.ignoreStat`
-/// included. All of them, not a list: the others change what a test reads
-/// too (`GIT_WORK_TREE`, `GIT_OBJECT_DIRECTORY`, `GIT_OPTIONAL_LOCKS`...).
-fn without_git_env(cmd: &mut Command) -> &mut Command {
-    for (key, _) in std::env::vars_os() {
-        if key
-            .to_string_lossy()
-            .to_ascii_uppercase()
-            .starts_with("GIT_")
-        {
-            cmd.env_remove(key);
-        }
-    }
-    cmd.envs(NO_GIT_CONFIG)
-}
 
 /// A git command for a test's own use: its fixture and its checks.
 fn git_cmd() -> Command {
-    let mut cmd = process::command("git");
-    without_git_env(&mut cmd);
-    cmd
-}
-
-/// Set in the child that `runs_without_git_config` runs a test in.
-const CHILD_WITHOUT_GIT_CONFIG: &str = "NOMD_TEST_CHILD_WITHOUT_GIT_CONFIG";
-
-/// Whether the test `name` runs in this process: one without the machine's
-/// git configuration nor the git environment the tests were run with,
-/// nomd's reads included. They inherit this process's environment, which a
-/// test does not change (`set_var` is unsafe, and the workspace forbids
-/// it), and the machine's configuration would reach them: with
-/// `core.fsmonitor` on, the first read starts git's daemon, which creates
-/// `.git/fsmonitor--daemon` (#420, from its review); and so would a
-/// `GIT_DIR` or a `GIT_INDEX_FILE` (from its second review). Out of such a
-/// process, it runs the test again in a child of this binary out of both
-/// (`without_git_env`), requires it passed, and says no. Every test of
-/// this file that reads git with nomd starts with it, not only the ones
-/// of #420 (from its third review).
-fn runs_without_git_config(name: &str) -> bool {
-    if std::env::var_os(CHILD_WITHOUT_GIT_CONFIG).is_some() {
-        return true;
-    }
-    let child = without_git_env(&mut process::command(std::env::current_exe().unwrap()))
-        .args([name, "--exact", "--nocapture"])
-        .env(CHILD_WITHOUT_GIT_CONFIG, "1")
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&child.stdout);
-    assert!(
-        child.status.success() && stdout.contains("test result: ok. 1 passed"),
-        "{name}, run without the machine's git configuration:\n{stdout}\n{}",
-        String::from_utf8_lossy(&child.stderr)
-    );
-    false
+    common::command("git")
 }
 
 fn sh(dir: &Path, args: &[&str]) {
@@ -664,7 +594,7 @@ fn everything_under(dir: &Path) -> std::collections::BTreeMap<String, Option<Vec
 
 /// #420, from its second review: a fixture's git commands make and fill
 /// the test's own repository whatever git environment the tests were run
-/// with (`without_git_env`): its `.git`, its index, and no entry
+/// with (`without_callers_git_env`): its `.git`, its index, and no entry
 /// assume-unchanged (`h` in `git ls-files -v`), as `core.ignoreStat` makes
 /// every one `git add` and `git commit` touch.
 /// `the_callers_git_environment_reaches_no_git_of_these_tests` runs it in
@@ -1222,7 +1152,7 @@ fn the_git_environment_counts_in_the_places_as_it_does_for_git() {
             let root = tempfile::tempdir().unwrap();
             let at = root.path().to_str().unwrap().to_owned();
             let mut cmd = process::command(std::env::current_exe().unwrap());
-            without_git_env(&mut cmd)
+            without_callers_git_env(&mut cmd)
                 .args([THIS, "--exact", "--nocapture"])
                 .env(CHILD_WITHOUT_GIT_CONFIG, "1")
                 .env(GIT_ENV_CASE, case.name)

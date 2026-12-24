@@ -1,8 +1,10 @@
+mod common;
+
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use nomd_core::mdarchive::{self, Action, PART_CHARS, split_parts};
-use nomd_core::{Actor, Store, process};
+use nomd_core::{Actor, Store};
 
 /// A long document: sections with paragraphs of numbered sentences, a
 /// list, a code block with blank lines inside.
@@ -247,6 +249,7 @@ fn chinese_and_japanese_paragraphs_break_after_a_stop_with_no_space() {
 /// piece cut in the middle of one.
 #[test]
 fn the_skim_of_a_japanese_file_opens_with_whole_sentences() {
+    common::out_of_git_env!();
     let [(heading, sentences), _] = cjk_paragraphs();
     let text = format!("{heading}{}\n", sentences.concat());
     let dir = tempfile::tempdir().unwrap();
@@ -434,6 +437,7 @@ fn a_heading_is_never_alone_in_a_part() {
 /// after them, open none that would hide the headings that follow.
 #[test]
 fn parts_and_skim_read_code_fences_as_commonmark_does() {
+    common::out_of_git_env!();
     let text = "# Guide\n\n````md\n```\n## Inside four\n````\n\n~~~\n```\n## Inside tildes\n~~~\n\n\
                 Intro:\n\n    ```sh\n\n## Indented code\n\nText one.\n\nMore one.\n\n\
                 ```x``` is inline.\n\n## Inline code\n\nText two.\n\nMore two.\n";
@@ -477,6 +481,7 @@ fn parts_and_skim_read_code_fences_as_commonmark_does() {
 /// indentation counts from the item's text.
 #[test]
 fn parts_and_skim_take_no_heading_from_indented_code() {
+    common::out_of_git_env!();
     let text = "# Guide\n\nTexto.\n\n    # instale as dependências\n    npm i\n\n\
                 Depois.\n    # sob o parágrafo\n\nMais um.\n\n- item\n    ## Item heading\n\n\
                 Fim.\n";
@@ -513,6 +518,7 @@ fn parts_and_skim_take_no_heading_from_indented_code() {
 /// parts as split now, and closes once they are read.
 #[test]
 fn the_part_count_follows_the_split_when_a_part_is_read() {
+    common::out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     git(root, &["init", "-q"]);
@@ -545,6 +551,7 @@ fn the_part_count_follows_the_split_when_a_part_is_read() {
 /// the note covers all of it.
 #[test]
 fn a_file_read_in_batches_is_closed_by_the_agent_that_started_them() {
+    common::out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     git(root, &["init", "-q"]);
@@ -609,6 +616,7 @@ fn a_file_read_in_batches_is_closed_by_the_agent_that_started_them() {
 /// closes. Put back, it stays at the next scan.
 #[test]
 fn an_empty_file_is_archived_as_converted_and_reads_as_empty() {
+    common::out_of_git_env!();
     for blank in ["", "\n", " \n\n\t\n", "\u{a0}\r\n"] {
         assert!(split_parts(blank, PART_CHARS).is_empty(), "{blank:?}");
     }
@@ -696,7 +704,7 @@ fn an_empty_file_is_archived_as_converted_and_reads_as_empty() {
 }
 
 fn git(dir: &Path, args: &[&str]) {
-    let ok = process::command("git")
+    let ok = common::command("git")
         .args(args)
         .current_dir(dir)
         .output()
@@ -718,6 +726,7 @@ fn write(root: &Path, path: &str, text: &str) {
 /// `.claude` is not one.
 #[test]
 fn claude_code_configuration_stays_at_any_depth() {
+    common::out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     git(root, &["init", "-q"]);
@@ -775,6 +784,7 @@ fn claude_code_configuration_stays_at_any_depth() {
 /// names, and one no harness documents (`.agents/skill/`).
 #[test]
 fn other_harnesses_configuration_stays_at_any_depth() {
+    common::out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     git(root, &["init", "-q"]);
@@ -851,6 +861,7 @@ fn other_harnesses_configuration_stays_at_any_depth() {
 
 #[test]
 fn inventory_archive_read_convert_and_put_back() {
+    common::out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     git(root, &["init", "-q"]);
@@ -992,6 +1003,7 @@ fn inventory_archive_read_convert_and_put_back() {
 /// new copy elsewhere is still a duplicate.
 #[test]
 fn a_duplicate_put_back_stays_and_a_new_copy_elsewhere_does_not() {
+    common::out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     git(root, &["init", "-q"]);
@@ -1082,6 +1094,7 @@ fn state(s: &Store, id: i64) -> (String, Option<i64>, Option<String>) {
 /// put back: one that fails changes neither row.
 #[test]
 fn the_first_copy_put_back_before_its_conversion_hands_it_to_its_duplicate() {
+    common::out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let mut s = Store::open_in_memory(Actor::default()).unwrap();
@@ -1202,6 +1215,7 @@ fn the_first_copy_put_back_before_its_conversion_hands_it_to_its_duplicate() {
 /// the conversion on to it.
 #[test]
 fn a_copy_archived_after_a_put_back_follows_the_copy_to_convert_then() {
+    common::out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let mut s = Store::open_in_memory(Actor::default()).unwrap();
@@ -1258,6 +1272,7 @@ fn a_copy_archived_after_a_put_back_follows_the_copy_to_convert_then() {
 /// content converted and still archived keeps its copies as duplicates.
 #[test]
 fn a_copy_of_a_content_put_back_is_archived_to_convert() {
+    common::out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     git(root, &["init", "-q"]);
@@ -1328,6 +1343,7 @@ fn a_copy_of_a_content_put_back_is_archived_to_convert() {
 /// one's duplicate: the content is read once.
 #[test]
 fn a_content_archived_by_another_scan_meanwhile_is_read_once() {
+    common::out_of_git_env!();
     let one = tempfile::tempdir().unwrap();
     let two = tempfile::tempdir().unwrap();
     let mut s = Store::open_in_memory(Actor::default()).unwrap();
@@ -1531,6 +1547,7 @@ fn the_first_copy_put_back_once_converted_hands_nothing_over() {
 
 #[test]
 fn the_conversion_goes_agent_files_first_then_by_category() {
+    common::out_of_git_env!();
     // #136.
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -1628,6 +1645,7 @@ fn the_conversion_goes_agent_files_first_then_by_category() {
 /// or a duplicate would hold. A file put back frees its step.
 #[test]
 fn a_part_is_refused_out_of_the_order_of_the_conversion() {
+    common::out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     git(root, &["init", "-q"]);
@@ -1733,6 +1751,7 @@ fn a_part_is_refused_out_of_the_order_of_the_conversion() {
 /// copy keeps it, and so does the file put back.
 #[test]
 fn a_byte_order_mark_hides_no_heading_and_the_archive_keeps_it() {
+    common::out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     git(root, &["init", "-q"]);
@@ -1838,6 +1857,7 @@ fn decode_reads_utf16_and_says_what_is_not_text() {
 /// as UTF-8 a scan archives it.
 #[test]
 fn a_utf16_file_reads_as_text_and_one_not_utf8_stays_with_the_reason() {
+    common::out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     git(root, &["init", "-q"]);
@@ -1904,6 +1924,7 @@ fn a_utf16_file_reads_as_text_and_one_not_utf8_stays_with_the_reason() {
 /// says why and how to read it whole, in each part and in the skim.
 #[test]
 fn a_file_archived_before_that_is_not_utf8_reads_with_a_warning() {
+    common::out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     git(root, &["init", "-q"]);
@@ -1980,6 +2001,7 @@ fn is_link(path: &Path) -> bool {
 
 #[test]
 fn a_symbolic_link_is_archived_by_its_content_and_leaves_the_worktree() {
+    common::out_of_git_env!();
     // #273: AGENTS.md -> CLAUDE.md, the common case. The link came first
     // and was moved; from the archive it pointed to a CLAUDE.md not there
     // yet, and the archive stopped with the link gone and no row.
@@ -2088,6 +2110,7 @@ fn a_symbolic_link_is_archived_by_its_content_and_leaves_the_worktree() {
 
 #[test]
 fn a_symbolic_link_that_cannot_be_archived_stays_with_nothing_recorded() {
+    common::out_of_git_env!();
     // #273: whatever fails, the link is still in the worktree, and
     // nothing in the archive or in md_files.
     let dir = tempfile::tempdir().unwrap();
@@ -2142,6 +2165,7 @@ fn a_symbolic_link_that_cannot_be_archived_stays_with_nothing_recorded() {
 
 #[test]
 fn a_restore_is_refused_where_a_symbolic_link_is_even_one_pointing_nowhere() {
+    common::out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     git(root, &["init", "-q"]);
@@ -2170,6 +2194,7 @@ fn a_restore_is_refused_where_a_symbolic_link_is_even_one_pointing_nowhere() {
 
 #[test]
 fn outside_git_a_folder_link_is_not_followed_and_a_dangling_link_is_left_out() {
+    common::out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     if nomd_core::git::ls_files(root).is_some() {
@@ -2221,6 +2246,7 @@ fn copy_of(archive: &Path, path: &str, text: &str) -> std::path::PathBuf {
 /// archived, and a later scan archives the rest.
 #[test]
 fn a_file_that_cannot_be_recorded_stays_in_the_worktree_with_nothing_archived() {
+    common::out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     git(root, &["init", "-q"]);
@@ -2269,6 +2295,7 @@ fn a_file_that_cannot_be_recorded_stays_in_the_worktree_with_nothing_archived() 
 
 #[test]
 fn a_file_changed_since_the_scan_or_whose_copy_cannot_be_written_stays_in_place() {
+    common::out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     git(root, &["init", "-q"]);
@@ -2364,6 +2391,7 @@ impl Drop for Unremovable {
 
 #[test]
 fn a_file_that_cannot_be_removed_stays_with_nothing_recorded() {
+    common::out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     git(root, &["init", "-q"]);
@@ -2392,6 +2420,7 @@ fn a_file_that_cannot_be_removed_stays_with_nothing_recorded() {
 /// worktree, and one whose copy cannot be put back changes no row.
 #[test]
 fn a_restore_changes_the_row_and_the_worktree_together() {
+    common::out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     git(root, &["init", "-q"]);
@@ -2443,6 +2472,7 @@ fn a_restore_changes_the_row_and_the_worktree_together() {
 /// file as archived at its path already, the copy is not needed.
 #[test]
 fn a_changed_archived_copy_is_not_put_back() {
+    common::out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     git(root, &["init", "-q"]);
@@ -2481,6 +2511,7 @@ fn a_changed_archived_copy_is_not_put_back() {
 /// gets the reason alone, and the date and session of the put back.
 #[test]
 fn a_converted_file_put_back_keeps_what_it_became() {
+    common::out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     git(root, &["init", "-q"]);
@@ -2560,6 +2591,7 @@ fn a_converted_file_put_back_keeps_what_it_became() {
 /// looked into.
 #[test]
 fn verify_compares_the_inventory_with_the_archive() {
+    common::out_of_git_env!();
     use nomd_core::verify::{Severity, VerifyOptions};
     let full = VerifyOptions {
         full: true,
@@ -2641,6 +2673,7 @@ fn repo_with_rules(root: &Path) {
 /// one asking, as before.
 #[test]
 fn a_file_goes_back_into_the_worktree_it_was_archived_from() {
+    common::out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
     let main = dir.path().join("repo");
     repo_with_rules(&main);
@@ -2763,6 +2796,7 @@ fn a_file_goes_back_into_the_worktree_it_was_archived_from() {
 /// worktree list` says in the one asking.
 #[test]
 fn a_file_from_a_worktree_that_is_gone_goes_into_the_one_asking() {
+    common::out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
     let main = dir.path().join("repo");
     repo_with_rules(&main);
@@ -2843,6 +2877,7 @@ fn a_file_from_a_worktree_that_is_gone_goes_into_the_one_asking() {
 /// the scan ran in, and it goes back into that folder, asked from another.
 #[test]
 fn outside_git_a_file_goes_back_into_the_folder_it_was_archived_from() {
+    common::out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
     if nomd_core::git::ls_files(dir.path()).is_some() {
         eprintln!("skipped: the temporary folder is inside a git worktree");
@@ -2873,7 +2908,7 @@ fn folder_link(target: &Path, link: &Path) {
     std::os::unix::fs::symlink(target, link).unwrap();
     #[cfg(windows)]
     {
-        let out = process::command("cmd")
+        let out = nomd_core::process::command("cmd")
             .arg("/C")
             .arg("mklink")
             .arg("/J")
@@ -2906,6 +2941,7 @@ fn unlink_folder(link: &Path) {
 /// and the row as it was; with the folder real again, it goes back.
 #[test]
 fn a_file_never_goes_back_through_a_folder_made_a_link() {
+    common::out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
     let main = dir.path().join("repo");
     repo_with_rules(&main);
@@ -2988,6 +3024,7 @@ fn a_file_never_goes_back_through_a_folder_made_a_link() {
 /// answers, it goes back there.
 #[test]
 fn when_git_cannot_tell_the_worktree_is_still_there_the_file_stays_archived() {
+    common::out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
     let main = dir.path().join("repo");
     repo_with_rules(&main);
@@ -3045,6 +3082,7 @@ fn when_git_cannot_tell_the_worktree_is_still_there_the_file_stays_archived() {
 /// checkout, it cannot be told either, until it is unlocked.
 #[test]
 fn a_worktree_git_would_prune_or_keeps_locked_is_not_taken_for_gone() {
+    common::out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
     let main = dir.path().join("repo");
     repo_with_rules(&main);
@@ -3123,6 +3161,7 @@ fn a_worktree_git_would_prune_or_keeps_locked_is_not_taken_for_gone() {
 /// keeps no record of it.
 #[test]
 fn a_link_where_the_worktree_was_is_not_the_one_asking() {
+    common::out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
     let main = dir.path().join("repo");
     repo_with_rules(&main);
@@ -3179,6 +3218,7 @@ fn a_link_where_the_worktree_was_is_not_the_one_asking() {
 /// `.git` back, it goes there.
 #[test]
 fn a_worktree_whose_git_leads_to_another_ones_record_is_not_its_checkout() {
+    common::out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
     let main = dir.path().join("repo");
     repo_with_rules(&main);
@@ -3248,6 +3288,7 @@ fn a_worktree_whose_git_leads_to_another_ones_record_is_not_its_checkout() {
 /// archive is a file of its own.
 #[test]
 fn the_archived_copy_left_at_its_path_is_taken_as_put_back() {
+    common::out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     git(root, &["init", "-q"]);
@@ -3324,6 +3365,7 @@ fn the_archived_copy_left_at_its_path_is_taken_as_put_back() {
 #[cfg(unix)]
 #[test]
 fn a_worktree_with_a_line_break_in_its_name_is_still_one() {
+    common::out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
     let main = dir.path().join("repo");
     repo_with_rules(&main);
@@ -3365,12 +3407,13 @@ fn a_worktree_with_a_line_break_in_its_name_is_still_one() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_worktree_whose_name_is_not_utf8_is_read_as_it_is() {
+    common::out_of_git_env!();
     use std::os::unix::ffi::OsStrExt;
     let dir = tempfile::tempdir().unwrap();
     let main = dir.path().join("repo");
     repo_with_rules(&main);
     let feat = dir.path().join(std::ffi::OsStr::from_bytes(b"fe\xffat"));
-    let ok = process::command("git")
+    let ok = common::command("git")
         .args(["worktree", "add", "-q", "-b", "feat"])
         .arg(&feat)
         .current_dir(&main)

@@ -2,9 +2,13 @@
 //! temporary git repository, with its database where `nomd init` puts it
 //! (`.git/nomd/state.db`). One test per operation.
 
+#[path = "../../nomd-core/tests/common/mod.rs"]
+mod common;
+
 use std::path::Path;
 use std::process::{Command, Output};
 
+use common::without_callers_git_env;
 use nomd_core::process;
 
 /// The nomd binary, out of the git environment of whoever runs the tests
@@ -39,27 +43,6 @@ fn state_dir() -> std::path::PathBuf {
 fn git_cmd() -> Command {
     let mut cmd = process::command("git");
     without_callers_git_env(&mut cmd);
-    cmd
-}
-
-/// Takes the git environment of whoever runs the tests off `cmd` (#420,
-/// from its fourth review, as in `tests/hooks.rs`): every `GIT_...` of
-/// this process. `cargo test` run from a git hook, by an alias or under
-/// `git -c` comes with them: `GIT_DIR` and `GIT_INDEX_FILE` would send a
-/// fixture's git commands and nomd's reads to another repository or index,
-/// and `GIT_CONFIG_COUNT` and `GIT_CONFIG_PARAMETERS` bring configuration
-/// to them. What a test gives after it (`GIT_EDITOR`,
-/// `GIT_SEQUENCE_EDITOR`, `GIT_COMMITTER_DATE`) stays.
-fn without_callers_git_env(cmd: &mut Command) -> &mut Command {
-    for (key, _) in std::env::vars_os() {
-        if key
-            .to_string_lossy()
-            .to_ascii_uppercase()
-            .starts_with("GIT_")
-        {
-            cmd.env_remove(key);
-        }
-    }
     cmd
 }
 

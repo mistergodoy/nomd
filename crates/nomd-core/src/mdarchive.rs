@@ -3556,7 +3556,7 @@ mod tests {
     }
 
     fn git(dir: &Path, args: &[&str]) {
-        let out = command("git").args(args).current_dir(dir).output().unwrap();
+        let out = git::git().args(args).current_dir(dir).output().unwrap();
         assert!(
             out.status.success(),
             "git {args:?}: {}",

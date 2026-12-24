@@ -1,11 +1,12 @@
+#[path = "../../nomd-core/tests/common/mod.rs"]
+mod common;
+
 use std::path::Path;
 use std::process::Output;
 use std::sync::{Arc, Mutex};
 
-use nomd_core::process;
-
 fn nomd(dir: &Path, db: &Path, args: &[&str]) -> Output {
-    process::command(env!("CARGO_BIN_EXE_nomd"))
+    common::command(env!("CARGO_BIN_EXE_nomd"))
         .env_remove("CLAUDE_CODE_SESSION_ID")
         .env("NOMD_KIND_JUDGE", "off")
         .env("NOMD_RELEVANCE", "off")
@@ -298,7 +299,7 @@ fn markdown_files_are_inventoried_archived_and_converted() {
     let d = dir.path();
     let git = |args: &[&str]| {
         assert!(
-            process::command("git")
+            common::command("git")
                 .args(args)
                 .current_dir(d)
                 .output()
@@ -407,7 +408,7 @@ fn a_development_build_does_not_migrate_the_database_it_found() {
     let db = d.join(".nomd").join("state.db");
     let old = old_database(&db);
     let found = |env: &[(&str, &str)]| {
-        let mut cmd = process::command(env!("CARGO_BIN_EXE_nomd"));
+        let mut cmd = common::command(env!("CARGO_BIN_EXE_nomd"));
         cmd.env_remove("CLAUDE_CODE_SESSION_ID")
             .env("NOMD_KIND_JUDGE", "off")
             .env_remove("NOMD_DB")
@@ -426,7 +427,7 @@ fn a_development_build_does_not_migrate_the_database_it_found() {
     assert!(err.contains("NOMD_ALLOW_MIGRATE=1"), "{err}");
     assert_eq!(version(&db), old, "nothing migrated");
     // Nor through init, which opens it too.
-    let out = process::command(env!("CARGO_BIN_EXE_nomd"))
+    let out = common::command(env!("CARGO_BIN_EXE_nomd"))
         .env_remove("NOMD_DB")
         .env_remove("NOMD_ALLOW_MIGRATE")
         .arg("init")
@@ -595,7 +596,7 @@ fn init_after_git_init_keeps_the_one_database() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let run = |args: &[&str]| {
-        process::command(env!("CARGO_BIN_EXE_nomd"))
+        common::command(env!("CARGO_BIN_EXE_nomd"))
             .env_remove("NOMD_DB")
             .env_remove("CLAUDE_CODE_SESSION_ID")
             .env("NOMD_KIND_JUDGE", "off")
@@ -608,7 +609,7 @@ fn init_after_git_init_keeps_the_one_database() {
     assert!(d.join(".nomd").join("state.db").is_file());
     assert!(run(&["add", "Before git"]).status.success());
     assert!(
-        process::command("git")
+        common::command("git")
             .args(["init", "-q"])
             .current_dir(d)
             .status()
@@ -640,7 +641,7 @@ fn init_in_a_subfolder_outside_git_keeps_the_one_database() {
     let sub = d.join("src");
     std::fs::create_dir(&sub).unwrap();
     let run = |cwd: &Path, args: &[&str]| {
-        process::command(env!("CARGO_BIN_EXE_nomd"))
+        common::command(env!("CARGO_BIN_EXE_nomd"))
             .env_remove("NOMD_DB")
             .env_remove("CLAUDE_CODE_SESSION_ID")
             .env("NOMD_KIND_JUDGE", "off")
@@ -697,7 +698,7 @@ fn in_a_subfolder_outside_git_the_root_is_the_folder_of_the_database() {
     let sub = d.join("sub");
     std::fs::create_dir(&sub).unwrap();
     let run = |cwd: &Path, args: &[&str], stdin: &str| {
-        let mut child = process::command(env!("CARGO_BIN_EXE_nomd"))
+        let mut child = common::command(env!("CARGO_BIN_EXE_nomd"))
             .env_remove("NOMD_DB")
             .env_remove("CLAUDE_CODE_SESSION_ID")
             .env("NOMD_KIND_JUDGE", "off")
@@ -921,7 +922,7 @@ fn add_brings_the_second_opinion_on_the_kind() {
     let d = dir.path();
     ok(d, &db, &["init"]);
     let add = |url: &str, args: &[&str]| {
-        let out = process::command(env!("CARGO_BIN_EXE_nomd"))
+        let out = common::command(env!("CARGO_BIN_EXE_nomd"))
             .env_remove("CLAUDE_CODE_SESSION_ID")
             .env("NOMD_RELEVANCE", "off")
             .env("NOMD_KIND_JUDGE", "jev")
@@ -1115,7 +1116,7 @@ fn add_refuses_what_is_already_recorded() {
             .into(),
     );
     let run = |args: &[&str]| {
-        process::command(env!("CARGO_BIN_EXE_nomd"))
+        common::command(env!("CARGO_BIN_EXE_nomd"))
             .env_remove("CLAUDE_CODE_SESSION_ID")
             .env("NOMD_RELEVANCE", "off")
             .env("NOMD_KIND_JUDGE", "jev")
@@ -1201,7 +1202,7 @@ fn a_decision_against_the_objective_goes_to_the_owner() {
     );
     let url = serve_always(r#"{"answers": {"objective": {"noul": 0.88}}}"#.into());
     let run = |args: &[&str]| {
-        process::command(env!("CARGO_BIN_EXE_nomd"))
+        common::command(env!("CARGO_BIN_EXE_nomd"))
             .env_remove("CLAUDE_CODE_SESSION_ID")
             .env("NOMD_RELEVANCE", "off")
             .env("NOMD_KIND_JUDGE", "jev")
@@ -1271,7 +1272,7 @@ fn a_decision_unchecked_against_the_objective_is_not_recorded() {
     // An answer without the objective's reading: the check did not run.
     let url = serve_always(r#"{"answers": {}}"#.into());
     let run = |args: &[&str]| {
-        process::command(env!("CARGO_BIN_EXE_nomd"))
+        common::command(env!("CARGO_BIN_EXE_nomd"))
             .env_remove("CLAUDE_CODE_SESSION_ID")
             .env("NOMD_RELEVANCE", "off")
             .env("NOMD_KIND_JUDGE", "jev")
@@ -1673,7 +1674,7 @@ fn an_item_made_a_decision_is_checked_against_the_objective() {
     // With Jev: what it reads decides, as for a new decision.
     let judged = |body: &str, args: &[&str]| {
         let url = serve_always(body.into());
-        process::command(env!("CARGO_BIN_EXE_nomd"))
+        common::command(env!("CARGO_BIN_EXE_nomd"))
             .env_remove("CLAUDE_CODE_SESSION_ID")
             .env("NOMD_RELEVANCE", "off")
             .env("NOMD_KIND_JUDGE", "jev")
@@ -1726,7 +1727,7 @@ fn import_md_checks_each_decision_against_the_objective() {
     .unwrap();
     let import = |db: &Path, body: &str| {
         let url = serve_always(body.into());
-        process::command(env!("CARGO_BIN_EXE_nomd"))
+        common::command(env!("CARGO_BIN_EXE_nomd"))
             .env_remove("CLAUDE_CODE_SESSION_ID")
             .env("NOMD_RELEVANCE", "off")
             .env("NOMD_KIND_JUDGE", "jev")
@@ -1838,7 +1839,7 @@ fn add_checks_the_item_before_asking_the_judge() {
             .into(),
     );
     let run = |args: &[&str]| {
-        process::command(env!("CARGO_BIN_EXE_nomd"))
+        common::command(env!("CARGO_BIN_EXE_nomd"))
             .env_remove("CLAUDE_CODE_SESSION_ID")
             .env("NOMD_RELEVANCE", "off")
             .env("NOMD_KIND_JUDGE", "jev")
@@ -1921,7 +1922,7 @@ fn add_names_what_to_link_and_the_topic_missing() {
             "topic": {"choice": "net", "probabilities": {"net": 0.88}}}}"#
             .into(),
     );
-    let out = process::command(env!("CARGO_BIN_EXE_nomd"))
+    let out = common::command(env!("CARGO_BIN_EXE_nomd"))
         .env_remove("CLAUDE_CODE_SESSION_ID")
         .env("NOMD_RELEVANCE", "off")
         .env("NOMD_KIND_JUDGE", "jev")
@@ -2090,7 +2091,7 @@ fn start_in_a_session_brings_only_what_changed_since_a_show() {
     // Where the session notes its databases (#449): not the user's own.
     let state = d.join("nomd-state");
     let in_session = |args: &[&str]| {
-        let out = process::command(env!("CARGO_BIN_EXE_nomd"))
+        let out = common::command(env!("CARGO_BIN_EXE_nomd"))
             .env("CLAUDE_CODE_SESSION_ID", "cc-493")
             .env("NOMD_STATE_DIR", &state)
             .env("NOMD_KIND_JUDGE", "off")
@@ -2149,7 +2150,7 @@ fn a_reader_that_closes_the_pipe_ends_the_output_quietly() {
     .unwrap();
     drop(s);
     for args in [&["export"][..], &["show", "1", "--full"]] {
-        let mut child = process::command(env!("CARGO_BIN_EXE_nomd"))
+        let mut child = common::command(env!("CARGO_BIN_EXE_nomd"))
             .env_remove("CLAUDE_CODE_SESSION_ID")
             .env("NOMD_DB", &db)
             .args(args)
@@ -2858,7 +2859,7 @@ fn jev_picks_the_priority_of_work_returned_from_the_cli() {
         ok(d, &db, &submit);
     }
     let with_jev = |url: &str, args: &[&str]| {
-        process::command(env!("CARGO_BIN_EXE_nomd"))
+        common::command(env!("CARGO_BIN_EXE_nomd"))
             .env_remove("CLAUDE_CODE_SESSION_ID")
             .env("NOMD_RELEVANCE", "off")
             .env("NOMD_KIND_JUDGE", "jev")
