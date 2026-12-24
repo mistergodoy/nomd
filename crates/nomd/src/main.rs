@@ -11,11 +11,14 @@
 #![warn(clippy::print_stdout)]
 
 mod admin;
+mod calibrate;
 mod codex;
 mod eval;
 mod harness;
 mod hook;
+mod json_file;
 mod judge;
+mod kimi;
 mod kind_judge;
 mod mcp;
 mod opencode;
@@ -30,6 +33,7 @@ mod summary;
 mod upkeep;
 mod usage;
 mod web;
+mod zcode;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -80,11 +84,13 @@ enum Command {
         /// installs the Claude Code hooks, as --hooks; `codex` the hooks and
         /// the MCP server of Codex (its CLI, IDE extension and the ChatGPT
         /// desktop app) in .codex/ of this worktree, which git is told to
-        /// leave out; `opencode` the plugin with the hooks and the MCP
-        /// server of OpenCode 2 in .opencode/plugins/nomd/, left out too;
-        /// for kimi and zcode, whose hooks this nomd does not install yet,
-        /// and dsh (DeepSeek Harness), it says how to register the MCP
-        /// server there.
+        /// leave out; `kimi` the MCP server of Kimi Code in .kimi-code/ of
+        /// this worktree and a plugin with its hooks, which it says how to
+        /// install; `zcode` both of ZCode's in .zcode/ of this worktree;
+        /// `opencode` the plugin with both of OpenCode 2's in
+        /// .opencode/plugins/nomd/ of this worktree; for dsh (DeepSeek
+        /// Harness), whose hooks this nomd does not install, it says how to
+        /// register the MCP server there.
         #[arg(long = "harness", value_enum, value_name = "HARNESS")]
         harnesses: Vec<Harness>,
         /// With --hooks (or --harness claude): leave Claude Code's auto
@@ -621,6 +627,31 @@ enum Command {
         /// measured.
         #[arg(long, value_name = "FILE", conflicts_with_all = ["judge", "record", "all"])]
         out: Option<PathBuf>,
+    },
+    /// Measure the token estimate against Claude's own count (#227): a
+    /// development command, never run by the hooks or the MCP server.
+    ///
+    /// Takes samples of the texts nomd injected, by kind, and prints what
+    /// it would count. With --send they go to Anthropic's API
+    /// (count_tokens, free of charge), their secrets masked, and it prints
+    /// the error of the estimate by kind and the ratio of characters per
+    /// token to write in the code. Reads the database only.
+    Calibrate {
+        /// Send the samples to Anthropic's API, with the key in the
+        /// environment variable ANTHROPIC_API_KEY.
+        #[arg(long)]
+        send: bool,
+        /// The model whose tokenizer counts.
+        #[arg(long, default_value = calibrate::DEFAULT_MODEL)]
+        model: String,
+        /// Samples of each kind of text, of about 6000 characters (1 or
+        /// more).
+        #[arg(long, default_value_t = 5, value_parser = at_least_one)]
+        samples: usize,
+        /// Count these files too (code, a README): shown, but the ratio
+        /// comes only from what nomd injects.
+        #[arg(long = "file", value_name = "FILE", num_args = 1..)]
+        files: Vec<PathBuf>,
     },
     /// Release an item's claim (whoever holds it).
     Release { id: i64 },
@@ -1594,6 +1625,14 @@ fn run(cli: Cli, name: &str) -> Result<()> {
             .contains(&Harness::OpenCode)
             .then(|| opencode::Setup::read(&cwd))
             .transpose()?;
+        let kimi = set
+            .contains(&Harness::Kimi)
+            .then(|| kimi::Setup::read(&cwd))
+            .transpose()?;
+        let zcode = set
+            .contains(&Harness::ZCode)
+            .then(|| zcode::Setup::read(&cwd))
+            .transpose()?;
         init(&path, &cwd, actor)?;
         // The hook before every shell command only when a rule needs it
         // (#202).
@@ -1617,6 +1656,12 @@ fn run(cli: Cli, name: &str) -> Result<()> {
         }
         if let Some(opencode) = opencode {
             opencode.install(shell()?)?;
+        }
+        if let Some(kimi) = kimi {
+            kimi.install()?;
+        }
+        if let Some(zcode) = zcode {
+            zcode.install(shell()?)?;
         }
         // The harnesses whose hooks this nomd does not install yet: what
         // is left to the user (#648).
@@ -1670,6 +1715,17 @@ fn run(cli: Cli, name: &str) -> Result<()> {
         // The owner's answers are its one write (#591): through the
         // store, as this terminal, with no session.
         return web::serve(store, port, web::Writes { db: path, actor });
+    }
+    if let Command::Calibrate {
+        send,
+        model,
+        samples,
+        files,
+    } = cli.command
+    {
+        let store = Store::open_read_only(&path)
+            .with_context(|| format!("opening {} read-only", path.display()))?;
+        return calibrate::run(&store, &model, samples, &files, send);
     }
     guard_migration(&path, explicit, None)?;
     let mut store =
@@ -1804,7 +1860,7 @@ fn command_line() -> String {
         .join(" ")
 }
 
-/// Runs a command other than init, hook, web, mcp and eval, on the
+/// Runs a command other than init, hook, web, mcp, eval and calibrate, on the
 /// database at `path`. Git and the project's files are read in `dir`, the
 /// worktree the database was found from ([`hook::locate`], #455), or given
 /// with `--db` (`explicit`); the paths the command line gives are from
@@ -1824,7 +1880,8 @@ fn dispatch(
         | Command::Hook { .. }
         | Command::Web { .. }
         | Command::Mcp { .. }
-        | Command::Eval { .. } => {
+        | Command::Eval { .. }
+        | Command::Calibrate { .. } => {
             unreachable!()
         }
         Command::SummarizeSession { id } => outln!("{}", summary::run(store, path, id)?),

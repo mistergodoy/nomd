@@ -48,6 +48,7 @@ fn nomd_cmd(dir: &Path, db: &Path) -> Command {
     }
     cmd.env_remove("CLAUDE_PROJECT_DIR")
         .env_remove("CODEX_HOME")
+        .env_remove("KIMI_CODE_HOME")
         .env_remove("CODEX_THREAD_ID")
         .env("NOMD_STATE_DIR", state_dir())
         .env("NOMD_UPKEEP", "wait")
@@ -437,6 +438,234 @@ fn codexs_start_is_cut_to_codexs_limit() {
         codex.matches("Rule ").count() < claude.matches("Rule ").count(),
         "{codex}"
     );
+}
+
+/// #650: in Kimi Code no SessionStart follows a compaction, nor opens a
+/// fork: PostCompact opens the new context window, and the next message
+/// brings the start, once. A subagent's message brings the subagent's
+/// guide, and its Stop and PostCompact are not the session's. The Stop hook
+/// keeps the turn going the way Kimi Code reads. A project with no database
+/// is none of nomd's: nothing is said there.
+#[test]
+fn kimi_codes_compaction_fork_and_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = project(d, &["Retry the upload on 503"]);
+    let guide = "memory lives in the nomd database";
+    let k = |session: &str, event: &str, name: &str, more: Value| {
+        hook(d, &db, Some("kimi"), event, &kimi(name, session, d, more))
+    };
+    let say = |session: &str, more: Value| {
+        let mut input = json!({"prompt": [{"type": "text", "text": "what is left in #1?"}],
+                               "is_steer": false});
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        k(session, "prompt", "UserPromptSubmit", input)
+    };
+    let start = k(
+        "k-1",
+        "session-start",
+        "SessionStart",
+        json!({"source": "startup"}),
+    );
+    assert!(context(&start).contains(guide), "{start}");
+    let first = say("k-1", json!({}));
+    assert!(!context(&first).contains(guide), "{first}");
+    assert!(context(&first).contains("Retry the upload"), "{first}");
+
+    // A subagent's compaction leaves the session's window as it is.
+    let sub = json!({"agent_id": "sub-1", "trigger": "auto"});
+    assert_eq!(k("k-1", "post-compact", "PostCompact", sub), Value::Null);
+    assert!(!context(&say("k-1", json!({}))).contains(guide));
+
+    let compact = json!({"trigger": "auto", "estimated_token_count": 9});
+    assert_eq!(
+        k("k-1", "post-compact", "PostCompact", compact),
+        Value::Null
+    );
+    let after = say("k-1", json!({}));
+    assert!(context(&after).contains(guide), "{after}");
+    assert!(context(&after).contains("Retry the upload"), "{after}");
+    assert!(!context(&say("k-1", json!({}))).contains(guide));
+
+    let by_sub = say("k-1", json!({"agent_id": "sub-1"}));
+    assert!(context(&by_sub).contains("You are a subagent"), "{by_sub}");
+    let again = say("k-1", json!({"agent_id": "sub-1"}));
+    assert!(!context(&again).contains("You are a subagent"), "{again}");
+
+    // Work of the session's, with no handoff yet.
+    ok(
+        d,
+        &db,
+        &["add", "Log each retry"],
+        &[("KIMI_CODE_SESSION_ID", "k-1")],
+    );
+    let stop = |more: Value| k("k-1", "stop", "Stop", more);
+    assert_eq!(
+        stop(json!({"agent_id": "sub-1", "stop_hook_active": false})),
+        Value::Null
+    );
+    let asked = stop(json!({"stop_hook_active": false}));
+    let out = &asked["hookSpecificOutput"];
+    assert_eq!(out["permissionDecision"], "deny", "{asked}");
+    assert!(
+        out["permissionDecisionReason"]
+            .as_str()
+            .unwrap()
+            .contains("record_session"),
+        "{asked}"
+    );
+    assert!(asked.get("decision").is_none(), "{asked}");
+
+    // A fork: a new session, with no start.
+    let fork = say("k-fork", json!({}));
+    assert!(context(&fork).contains(guide), "{fork}");
+
+    let elsewhere = tempfile::tempdir().unwrap();
+    let e = elsewhere.path();
+    for (harness, silent) in [("kimi", true), ("codex", false)] {
+        let input = kimi("UserPromptSubmit", "k-2", e, json!({"prompt": "hi"}));
+        let mut cmd = nomd_cmd(e, &db);
+        let mut child = cmd
+            .env_remove("NOMD_DB")
+            .args(["hook", "--harness", harness, "prompt"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(
+            out.stdout.is_empty() && out.stderr.is_empty(),
+            silent,
+            "{harness}: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+/// #652: `init --harness zcode` writes ZCode's file, kept as it is by a
+/// second run, and says of an `.agents/mcp.json` ZCode then ignores; its
+/// server points to the guide the start brings. ZCode's hooks work with its
+/// input, and a call in the session `_meta` names; a subagent, a session of
+/// its own to ZCode, gets its guide, opens none of nomd's, and its call is
+/// its parent session's, as its agent.
+#[test]
+fn zcodes_files_hooks_and_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = project(d, &["Retry the upload on 503", "Split the parser module"]);
+    std::fs::create_dir(d.join(".agents")).unwrap();
+    std::fs::write(
+        d.join(".agents").join("mcp.json"),
+        r#"{"mcpServers": {"mine": {"command": "x"}}}"#,
+    )
+    .unwrap();
+    let init = || ok(d, &db, &["init", "--harness", "zcode"], &[]);
+    let out = init();
+    assert!(out.contains("ZCode hooks installed"), "{out}");
+    assert!(out.contains("ZCode MCP server registered"), "{out}");
+    assert!(out.contains("note: ZCode ignores"), "{out}");
+    let config = d.join(".zcode").join("config.json");
+    let written = std::fs::read_to_string(&config).unwrap();
+    let out = init();
+    assert!(out.contains("ZCode hooks already installed"), "{out}");
+    assert!(!out.contains("note: ZCode ignores"), "{out}");
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), written);
+    let added = ok(
+        d,
+        &db,
+        &[
+            "rule",
+            "add",
+            "Tag only from main",
+            "--when-cmd",
+            "git tag*",
+        ],
+        &[],
+    );
+    assert!(added.contains("`nomd init --harness zcode`"), "{added}");
+    init();
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+    assert_eq!(v["hooks"]["events"]["PreToolUse"][0]["matcher"], "Bash");
+
+    let guide = "memory lives in the nomd database";
+    let z = |session: &str, event: &str, name: &str, more: Value| {
+        let mut input = json!({"hook_event_name": name, "hookEventName": name,
+                               "session_id": session, "sessionId": session,
+                               "cwd": d.to_str().unwrap(), "permission_mode": "default",
+                               "agent_type": "main"});
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        hook(d, &db, Some("zcode"), event, &input)
+    };
+    for source in ["startup", "compact"] {
+        let start = z(
+            "sess_a",
+            "session-start",
+            "SessionStart",
+            json!({"source": source}),
+        );
+        assert!(context(&start).contains(guide), "{source}: {start}");
+    }
+    let prompt = z(
+        "sess_a",
+        "prompt",
+        "UserPromptSubmit",
+        json!({"prompt": "what is left in #1?"}),
+    );
+    assert!(context(&prompt).contains("Retry the upload"), "{prompt}");
+
+    let child = "sess_subagent_agent_7";
+    let start = z(
+        child,
+        "session-start",
+        "SessionStart",
+        json!({"source": "startup"}),
+    );
+    assert!(context(&start).contains("You are a subagent"), "{start}");
+    assert_eq!(
+        z(child, "prompt", "UserPromptSubmit", json!({"prompt": "#2"})),
+        Value::Null
+    );
+    assert_eq!(z(child, "stop", "Stop", json!({})), Value::Null);
+
+    let (mut server, init) = Server::start(d, &db, &["--harness", "zcode"], &[]);
+    let instructions = init["instructions"].as_str().unwrap();
+    assert!(
+        instructions.contains("Its usage guide opens"),
+        "{instructions}"
+    );
+    server.call("claim", json!({"id": 1}), json!({"session_id": "sess_a"}));
+    server.call(
+        "claim",
+        json!({"id": 2}),
+        json!({"session_id": child, "root_session_id": "sess_a"}),
+    );
+    let holder = |id: i64| ok(d, &db, &["show", &id.to_string()], &[]);
+    assert!(holder(1).contains("session-1"), "{}", holder(1));
+    assert!(
+        holder(2).contains(&format!("session-1/{child}")),
+        "{}",
+        holder(2)
+    );
+    server.close();
+    assert_eq!(session_rows(&db).len(), 1, "the subagent opened none");
+
+    let asked = z("sess_a", "stop", "Stop", json!({"stop_hook_active": false}));
+    assert_eq!(asked["decision"], "block", "{asked}");
 }
 
 /// #649: on Windows Codex runs its `Bash` tool's commands with PowerShell,
@@ -1995,8 +2224,9 @@ fn only_claude_codes_transcript_is_noted() {
 }
 
 /// #648: `init --harness` is repeatable; `claude` installs what `--hooks`
-/// does, `codex` Codex's hooks and server (#649), `opencode` OpenCode's
-/// plugin (#651), and a harness whose hooks
+/// does, `codex` Codex's hooks and server (#649), `kimi` Kimi Code's server
+/// and a plugin with its hooks (#650), `opencode` OpenCode's plugin (#651),
+/// and a harness whose hooks
 /// this nomd does not install gets the database and what is left to do,
 /// with nothing of Claude Code's written. `--keep-auto-memory` is Claude
 /// Code's.
@@ -2025,11 +2255,12 @@ fn init_sets_up_each_harness_given() {
     assert_eq!(out.matches("Codex hooks installed").count(), 1, "{out}");
     assert!(!out.contains("Codex: this nomd does not install"), "{out}");
     assert!(d.join(".codex").join("hooks.json").is_file(), "{out}");
-    assert!(
-        out.contains("Kimi Code: this nomd does not install"),
-        "{out}"
-    );
-    assert!(out.contains("`nomd mcp --harness kimi`"), "{out}");
+    assert!(out.contains("Kimi Code MCP server registered"), "{out}");
+    assert!(out.contains("/plugins install "), "{out}");
+    let mcp = std::fs::read_to_string(d.join(".kimi-code").join("mcp.json")).unwrap();
+    assert!(mcp.contains("\"kimi\""), "{mcp}");
+    let plugin = state_dir().join("kimi-plugin").join("kimi.plugin.json");
+    assert!(plugin.is_file(), "{out}");
     assert!(!d.join(".claude").exists(), "{out}");
     assert!(db.is_file());
 

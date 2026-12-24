@@ -324,6 +324,18 @@
 //! Every injection records the signals that brought it (`injections.signals`),
 //! which feeds the hit/read/noise/miss metrics per signal (`metrics.rs`).
 //! The weights here are tuned from those numbers.
+//!
+//! # The token estimate
+//!
+//! Tokens are characters over a ratio ([`DEFAULT_COUNTER`]): no network
+//! and no key on the way of a message. The tokenizer changes with the
+//! model, so the ratio is measured again now and then, by hand (#227):
+//! `nomd calibrate` shows what it would count, and `nomd calibrate --send
+//! --model MODEL`, with a key of the Claude Console in
+//! `ANTHROPIC_API_KEY`, counts samples of `injections.text` with the API's
+//! `count_tokens` and says the error by kind of text and the ratio to
+//! write in [`DEFAULT_COUNTER`], whose comment keeps the date and the
+//! model.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
@@ -361,6 +373,7 @@ impl TokenCounter for CharRatio {
 /// over all. Portuguese tokenizes worse than English, and going over the
 /// budget is worse than staying under, so the ratio sits just under the
 /// lowest sample. The old 3.0 counted about 20% fewer tokens than real.
+/// `nomd calibrate` measures it again (see the module doc).
 pub const DEFAULT_COUNTER: CharRatio = CharRatio(2.2);
 /// The brief with the objective (#668) and the pending handoffs together,
 /// as the start of a session shows them: checked when they are written,

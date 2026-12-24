@@ -230,7 +230,10 @@ branch base main` a troca à mão.
   repete o valor, e mascarados como `[secret: <tipo>]` no que o nomd captura
   (as suas mensagens, o markdown importado, o handoff automático) e no que ele
   manda a um modelo (a sua mensagem ao juiz de relevância, a transcrição ao
-  resumo). O `nomd verify` acha os que uma versão anterior guardou.
+  resumo). O `nomd verify` acha os que uma versão anterior guardou; o `--fix`,
+  sem `--quick`, mascara os que estão no que o nomd capturou, no histórico e no
+  que nenhum comando reescreve (o resumo de um item, o que distingue um assunto
+  de outro, os textos de uma rodada de revisão).
 - Atualizações de esquema: um nomd mais novo migra o banco ao abri-lo, e os
   binários mais antigos passam a recusá-lo. Por isso os hooks avisam, em vez
   de bloquear as suas mensagens, quando o banco é mais novo que eles, e um
@@ -289,6 +292,14 @@ branch base main` a troca à mão.
   rede: as respostas do Jev ficam gravadas (`--judge jev --record
   crates/nomd/eval/jev.json` grava de novo), e o CI o roda com os testes.
   `--out eval.db` grava o banco do projeto, para os outros comandos lerem.
+- `nomd calibrate`: a estimativa de tokens contra a contagem do próprio
+  Claude, para quem desenvolve o nomd; nenhum hook o roda. Sozinho, mostra as
+  amostras que tiraria dos textos que o nomd injetou, e não envia nada.
+  `--send` as envia, com os segredos mascarados, ao `count_tokens` da
+  Anthropic (grátis; chave do Claude Console em `ANTHROPIC_API_KEY`, definida
+  só para este comando: o Claude Code lê a mesma variável) e imprime o erro
+  por tipo de texto e a razão para escrever no código. `--model` escolhe o
+  tokenizador.
 
 ## Instalação
 
@@ -501,10 +512,10 @@ elas, o agente é orientado a usar a CLI, que faz o mesmo, handoff inclusive
 
 ## Outros harnesses
 
-O `init --hooks` instala os hooks do Claude Code, e o `init --harness codex`
-os do Codex. Em qualquer outro harness que rode um servidor MCP stdio, o
-nomd funciona pelo servidor MCP: registre lá `nomd mcp --harness <h>`, e as
-instruções dele levam o guia de uso inteiro (onde o hook de início do nomd
+O `init --hooks` instala os hooks do Claude Code, e o `init --harness codex`,
+`kimi`, `zcode` ou `opencode`, os daquele harness. Em qualquer outro harness
+que rode um servidor MCP stdio, o nomd funciona pelo servidor MCP: registre
+lá `nomd mcp --harness <h>`, e as instruções dele levam o guia de uso inteiro (onde o hook de início do nomd
 roda, elas só apontam para o guia que esse hook traz).
 
 ### Codex (CLI, extensão de IDE, ChatGPT desktop)
@@ -588,6 +599,72 @@ o sandbox elevado ou não) passa a recusar todos os comandos do agente, por
 ser uma pasta gravável dentro de uma só de leitura o que ele "cannot
 reopen". O `init` não a escreve.
 
+### Kimi Code
+
+```sh
+cd seu-repo
+nomd init --harness kimi      # banco + .kimi-code/mcp.json + a pasta do plugin
+```
+
+O Kimi Code não tem hooks de projeto, só os seus e os dos plugins que você
+instala. Por isso o `init --harness kimi` grava o servidor MCP no
+`.kimi-code/mcp.json` da worktree, mesclado com o que já existe e deixado
+fora do git (`.git/info/exclude`), e um plugin com os hooks do nomd na pasta
+de usuário do nomd, e mostra o comando que o instala no Kimi Code:
+`/plugins install <pasta>`. Uma vez basta para todos os projetos: num que
+não tem banco do nomd, os hooks não fazem nada. O Kimi Code roda uma cópia
+própria, então instale de novo quando o `init` disser que ele mudou. Ele só
+lê o `.kimi-code/mcp.json` do projeto depois que você confia no projeto (o
+`kimi -p` precisa de `KIMI_CODE_TRUST_WORKSPACE=1`), e pergunta antes de cada
+chamada das ferramentas do nomd, a menos que uma regra de permissão sua
+libere `mcp__nomd__*`. Sem o plugin, o agente tem as ferramentas do nomd mas
+não o guia, porque o Kimi Code não lê as instruções de um servidor: diga a
+ele, no `AGENTS.md` do projeto, que chame `todo` primeiro e `record_session`
+antes de terminar.
+
+O Kimi Code recebe então o início, o contexto de cada mensagem e o pedido de
+handoff no fim do turno. O que muda lá:
+
+- Nenhum hook de início roda depois de uma compactação, nem numa sessão
+  bifurcada: a sua mensagem seguinte traz o início.
+- As regras disparadas por comandos de shell não chegam ao agente: o Kimi
+  Code não repassa nada do que um hook diz antes de um comando. Dê também
+  palavras a uma regra dessas.
+- O que espera por você não aparece no fim do turno; está no `nomd web` e no
+  `todo`.
+- Uma chamada de ferramenta não diz qual sessão a faz: com duas sessões
+  abertas na mesma worktree, o servidor trabalha na mais nova.
+
+### ZCode (Z.ai)
+
+```sh
+cd seu-repo
+nomd init --harness zcode     # banco + .zcode/config.json
+```
+
+O `init --harness zcode` grava os hooks e o servidor MCP do nomd no
+`.zcode/config.json` da worktree, mesclados com o que já existe e deixados
+fora do git (`.git/info/exclude`). O ZCode só os roda depois que você confia
+neles, em Settings > Hooks e Settings > MCP Servers, ou com `zcode hooks
+trust` para os hooks (um que muda pergunta de novo); depois abra uma sessão nova. Se o projeto guarda os servidores MCP em
+`.agents/mcp.json`, o ZCode ignora esse arquivo quando o
+`.zcode/config.json` tem algum: o `init` avisa, e diz para qual arquivo
+copiá-los. A memória própria do ZCode continua ligada, porque um projeto não
+consegue desligá-la.
+
+O ZCode recebe o que o Claude Code recebe: o início, também depois de uma
+compactação, o contexto de cada mensagem, as regras antes dos comandos de
+shell (rode o `init` de novo depois da primeira regra com gatilho de
+comando) e o pedido de handoff no fim do turno. Cada chamada de ferramenta
+nomeia a sessão dela no `_meta`, e a de um subagente também a de quem o
+abriu, onde ele trabalha com um id próprio. O ZCode não tem hook de fim de
+sessão: ela fica aberta até que o `verify` de um início a encerre, um dia
+depois.
+
+As configurações do Kimi Code (2.11.0) e do ZCode (0.18.4) seguem a
+documentação e o código-fonte deles, e ainda não foram rodadas nos programas
+de verdade.
+
 ### OpenCode
 
 ```sh
@@ -633,17 +710,14 @@ onde o servidor procura o banco. O dsh não diz ao servidor qual conversa faz
 a chamada, então as conversas de um mesmo dsh dividem uma sessão do nomd. As
 linhas seguem a documentação do dsh 0.4.0-alpha.1 e não foram testadas nele.
 
-### Kimi Code, ZCode
+### Onde o nomd não tem hooks
 
-```sh
-nomd init --harness kimi      # o banco, e o que falta fazer no Kimi Code
-```
-
-Lá o nomd funciona só pelo servidor MCP: o agente começa pelo `todo` e
+No DeepSeek Harness, ou em qualquer outro harness cujos hooks o nomd não
+instala, ele funciona só pelo servidor MCP: o agente começa pelo `todo` e
 termina com o `record_session`, como o guia pede, mas não recebe contexto a
 cada mensagem, nem o pedido de handoff no fim do turno, nem as regras antes
 dos comandos de shell. Onde o harness nomeia a conversa em cada chamada de
-ferramenta (OpenCode), cada conversa ganha uma sessão própria, aberta com
+ferramenta, cada conversa ganha uma sessão própria, aberta com
 esse nome; nos outros, o servidor trabalha na sessão mais nova que os hooks
 do nomd daquele harness abriram na worktree, ou numa própria. A sessão que
 um servidor abriu termina quando para o último servidor que trabalha nela:
@@ -654,18 +728,20 @@ de ele cair, a mantém aberta até lá.
 |---|---|---|---|
 | Claude Code | `claude mcp add nomd -- nomd mcp` | `nomd init --hooks` | `CLAUDE_CODE_SESSION_ID` |
 | Codex (CLI, extensão de IDE, ChatGPT desktop) | `nomd init --harness codex` (`.codex/config.toml`) | `nomd init --harness codex` (`.codex/hooks.json`) | `CODEX_SESSION_ID` |
-| Kimi Code | stdio, `--harness kimi`; ele não lê as instruções do servidor, então o guia não chega ao agente | ainda não | `KIMI_CODE_SESSION_ID` |
+| Kimi Code | `nomd init --harness kimi` (`.kimi-code/mcp.json`) | o plugin que o `nomd init --harness kimi` grava | `KIMI_CODE_SESSION_ID` |
 | OpenCode | `nomd init --harness opencode` (o plugin) | `nomd init --harness opencode` (o plugin) | `OPENCODE_SESSION_ID` |
-| ZCode (Z.ai) | stdio, `--harness zcode` | ainda não | `CLAUDE_CODE_SESSION_ID`, que o ZCode define |
+| ZCode (Z.ai) | `nomd init --harness zcode` (`.zcode/config.json`) | `nomd init --harness zcode` (`.zcode/config.json`) | `CLAUDE_CODE_SESSION_ID`, que o ZCode define |
 | DeepSeek Harness | stdio, `--harness dsh` | ainda não | `DSH_SESSION_ID` |
 | ChatGPT (web) | só servidores remotos: não suportado | nenhum | nenhuma |
 
 Os comandos `nomd` do agente tomam a sessão da primeira que estiver
 definida entre `NOMD_SESSION_ID` (a do nomd, para adaptadores),
 `CLAUDE_CODE_SESSION_ID`, `KIMI_CODE_SESSION_ID`, `OPENCODE_SESSION_ID`,
-`CODEX_SESSION_ID` e `DSH_SESSION_ID`; a chamada de ferramenta que nomeia a sessão no `_meta`
+`CODEX_SESSION_ID` e `DSH_SESSION_ID`; a chamada de ferramenta que nomeia a
+sessão no `_meta`
 (o `ai.opencode/sessionID` do OpenCode, o `openai/session` do ChatGPT, o
-`sessionId` do Codex para o `--harness codex`) trabalha nela, antes de
+`sessionId` do Codex para o `--harness codex`, o `session_id` do ZCode para
+o `--harness zcode`) trabalha nela, antes de
 qualquer variável, e o servidor a abre com esse id quando nenhum hook a tem
 aberta. Os hooks em si recebem a entrada de cada harness no formato que
 Codex, Kimi Code e ZCode copiaram do Claude Code, como `nomd hook --harness
@@ -1197,7 +1273,8 @@ As contagens de tokens são estimadas como caracteres / 2,2, atrás de um
 trait. Calibrada contra a contagem real do Claude (a mesma com Haiku, Sonnet
 e Opus): o contexto em português que o nomd injeta deu 2,24–2,41 caracteres
 por token, o README em inglês 2,81, então a estimativa erra para mais. A
-anterior, caracteres / 3, contava cerca de 20% a menos.
+anterior, caracteres / 3, contava cerca de 20% a menos. `nomd calibrate` a
+mede de novo.
 
 ## Compilando
 

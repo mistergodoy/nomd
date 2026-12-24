@@ -850,3 +850,95 @@ fn backup_keeps_what_it_is_told_and_export_writes_a_file() {
     assert_eq!(out.status.code(), Some(1), "{err}");
     assert!(err.contains("writing missing/state.txt"), "{err}");
 }
+
+/// #227: without --send nothing leaves the machine and no key is asked;
+/// with it, the samples go to the endpoint and the ratio comes out.
+#[test]
+fn calibrate_shows_the_samples_and_sends_them_only_when_told() {
+    use std::io::{BufRead, BufReader, Read, Write};
+
+    let tmp = repo();
+    let d = tmp.path();
+    let body = "Uma tarefa com texto em português. ".repeat(60);
+    ok(d, &["add", "Parser", "--body", &body]);
+    let err = |out: Output| String::from_utf8_lossy(&out.stderr).into_owned();
+    let out = run(d, &["calibrate"]);
+    assert!(err(out).contains("nothing to count"));
+
+    // The text of the item, as a session's agent would have pulled it.
+    let store =
+        nomd_core::Store::open(&d.join(".git/nomd/state.db"), nomd_core::Actor::default()).unwrap();
+    store
+        .connection()
+        .execute_batch(
+            "INSERT INTO sessions(started_at) VALUES ('2026-12-24T00:00:00Z');
+             INSERT INTO injections(session_id, origin, target_type, target_id, epoch, text)
+             SELECT max(s.id), 'pulled', 'item', i.id, 0, i.body
+               FROM sessions s, items i GROUP BY i.id;",
+        )
+        .unwrap();
+    drop(store);
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/count", listener.local_addr().unwrap());
+    let calibrate = |args: &[&str], key: &str| {
+        common::command(env!("CARGO_BIN_EXE_nomd"))
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("NOMD_DB")
+            .env("ANTHROPIC_API_KEY", key)
+            .env("NOMD_COUNT_TOKENS_URL", &url)
+            .arg("calibrate")
+            .args(args)
+            .current_dir(d)
+            .output()
+            .unwrap()
+    };
+    let out = calibrate(&[], "");
+    let shown = String::from_utf8(out.stdout).unwrap();
+    assert!(shown.contains("items"), "{shown}");
+    assert!(shown.contains("nothing sent"), "{shown}");
+    let out = calibrate(&["--send"], " ");
+    assert!(!out.status.success());
+    assert!(err(out).contains("ANTHROPIC_API_KEY is not set"));
+    // Neither called the endpoint.
+    listener.set_nonblocking(true).unwrap();
+    assert!(listener.accept().is_err(), "sent without --send or a key");
+    listener.set_nonblocking(false).unwrap();
+
+    // Two characters a token, and seven tokens around the text.
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let (mut line, mut length) = (String::new(), 0);
+            while line != "\r\n" {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let text = body["messages"][0]["content"].as_str().unwrap();
+            let answer = format!(
+                r#"{{"input_tokens":{}}}"#,
+                7 + (text.chars().count() / 2).max(1)
+            );
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                answer.len()
+            )
+            .unwrap();
+        }
+    });
+    let out = calibrate(&["--send", "--model", "some-model"], "test-key");
+    let shown = String::from_utf8(out.stdout.clone()).unwrap();
+    assert!(out.status.success(), "{shown}{}", err(out));
+    assert!(
+        shown.contains("CharRatio(2.0), measured with some-model"),
+        "{shown}"
+    );
+}

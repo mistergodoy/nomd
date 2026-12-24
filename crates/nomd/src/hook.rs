@@ -252,6 +252,10 @@ pub enum Event {
     SubagentStart,
     SubagentStop,
     SessionEnd,
+    /// After a compaction, where SessionStart does not run then (Kimi Code,
+    /// #650): it opens the new context window. No event of Claude Code's
+    /// install.
+    PostCompact,
 }
 
 impl Event {
@@ -266,6 +270,7 @@ impl Event {
             Event::SubagentStart => "SubagentStart",
             Event::SubagentStop => "SubagentStop",
             Event::SessionEnd => "SessionEnd",
+            Event::PostCompact => "PostCompact",
         }
     }
 
@@ -280,6 +285,7 @@ impl Event {
             Event::SubagentStart => "subagent-start",
             Event::SubagentStop => "subagent-stop",
             Event::SessionEnd => "session-end",
+            Event::PostCompact => "post-compact",
         }
     }
 
@@ -306,6 +312,7 @@ impl Event {
         }
     }
 
+    /// Claude Code's, which `init --hooks` installs.
     pub const ALL: [Event; 8] = [
         Event::SessionStart,
         Event::Prompt,
@@ -527,10 +534,18 @@ impl std::fmt::Display for BadInput {
 
 pub fn run(event: Event, harness: Harness, db: Option<PathBuf>) -> ExitCode {
     let mut pending = Pending::default();
-    let code = respond(
-        event,
-        read_input().and_then(|input| handle(event, harness, db, input, &mut pending)),
-    );
+    let mut result = read_input().and_then(|input| handle(event, harness, db, input, &mut pending));
+    // Hooks of the user's, not of a project's (Kimi Code, #650): a project
+    // with no database is one without nomd, which they have nothing to say
+    // of.
+    if harness.hooks_every_project()
+        && result
+            .as_ref()
+            .is_err_and(|e| e.downcast_ref::<NoDatabase>().is_some())
+    {
+        result = Ok(None);
+    }
+    let code = respond(event, result);
     finished(pending);
     code
 }
@@ -913,6 +928,14 @@ fn handle(
     if matches!(event, Event::SubagentStart | Event::SubagentStop) && input.agent_id.is_none() {
         return Ok(None);
     }
+    // Kimi Code runs these for a subagent too, with its id (#650): its turn
+    // is not the session's, nor is its context window.
+    if matches!(event, Event::Stop | Event::PostCompact)
+        && harness == Harness::Kimi
+        && input.agent_id.is_some()
+    {
+        return Ok(None);
+    }
     // A compaction is marked before anything can fail or wait on a
     // database, finding the session's one included (`locate` opens each
     // database it asks about the session): next to every one this hook
@@ -921,7 +944,8 @@ fn handle(
     // of a nested repository it left, where its MCP server stays). If this
     // hook goes no further, the next process of the session that opens
     // the database opens the context window this one did not (#449).
-    let compact = event == Event::SessionStart && input.source.as_deref() == Some("compact");
+    let compact = event == Event::PostCompact
+        || event == Event::SessionStart && input.source.as_deref() == Some("compact");
     let compaction = compact.then(|| {
         let token = compaction_token();
         let mut marked = candidates(&cwd, db.as_deref());
@@ -953,6 +977,15 @@ fn handle(
     // worktree whose database knows the session (#261).
     let explicit = place.explicit;
     let (path, mut store, cwd) = open(place, session, until, wait.whole)?;
+    // A subagent that is a session of its own (ZCode, #652): its guide, and
+    // nothing else. No session of nomd's: its tool calls work in its
+    // parent's (`harness::session_from_meta`).
+    if harness.child_session(session) {
+        return Ok(match event {
+            Event::SessionStart => context_output(event, &subagent_guide(&store)?),
+            _ => None,
+        });
+    }
     // When the hook started, for the session's log (#499).
     let mark = store.call_mark()?;
     // Only one the summarizer can read (`summary.rs`): another harness's
@@ -1181,8 +1214,12 @@ fn handle(
                 // the agent that started it wrote, with the subagent's id
                 // (#649): its context goes to the subagent's conversation,
                 // which SubagentStart opened, and it is not the session's
-                // last request.
-                let subagent = input.agent_id.clone().filter(|_| harness == Harness::Codex);
+                // last request. Kimi Code does too (#650), its SubagentStart
+                // bringing nothing.
+                let subagent = input
+                    .agent_id
+                    .clone()
+                    .filter(|_| matches!(harness, Harness::Codex | Harness::Kimi));
                 if subagent.is_some() {
                     store.set_agent(subagent.clone());
                 }
@@ -1214,8 +1251,21 @@ fn handle(
                 }
                 // Recorded before the message's context, as it goes before
                 // it.
+                let mut start = String::new();
                 let missed = match subagent {
-                    Some(_) => None,
+                    Some(_) => {
+                        if harness == Harness::Kimi && !store.guide_given()? {
+                            start = subagent_guide(&store)?;
+                            store.record_text(
+                                "start",
+                                Piece::Guide,
+                                Some("UserPromptSubmit"),
+                                &start,
+                                &DEFAULT_COUNTER,
+                            )?;
+                        }
+                        None
+                    }
                     // A start that decided to give its context still builds
                     // it: it records it as given, and Claude Code gives it a
                     // turn late. Told now that it did not come, the
@@ -1226,6 +1276,26 @@ fn handle(
                             "nomd: this session's start was still giving its context when the \
                              message stopped waiting for it: it comes a turn late"
                         );
+                        None
+                    }
+                    // No start runs after a compaction, nor in a fork
+                    // (Kimi Code, #650): the message brings it, whole. Read
+                    // and recorded in one transaction, as below: a start
+                    // that comes after finds its guide given.
+                    None if harness.message_brings_start() => {
+                        start = store.atomically(|store| {
+                            if store.guide_given()? {
+                                return Ok(String::new());
+                            }
+                            let ctx = store.context_start_within(
+                                false,
+                                START_BUDGET,
+                                START_CHARS,
+                                harness.hook_limit(),
+                                &DEFAULT_COUNTER,
+                            )?;
+                            Ok(ctx.text)
+                        })?;
                         None
                     }
                     // Read and recorded in one transaction (#707): a start
@@ -1253,7 +1323,10 @@ fn handle(
                     &DEFAULT_COUNTER,
                     judge.as_deref(),
                 )?;
-                let mut text = format!("{}{}", missed.unwrap_or_default(), ctx.text);
+                if !start.is_empty() && !start.ends_with('\n') {
+                    start.push('\n');
+                }
+                let mut text = format!("{start}{}{}", missed.unwrap_or_default(), ctx.text);
                 judged = Some(JudgeRun::of(&ctx, judge.is_some()));
                 if let Some(why) = &ctx.judge_declined {
                     eprintln!("nomd: {why}, so it went without it and nothing was left out");
@@ -1297,10 +1370,7 @@ fn handle(
                     STOP_REASON,
                     &DEFAULT_COUNTER,
                 )?;
-                let mut out = json!({
-                    "decision": "block",
-                    "reason": STOP_REASON,
-                });
+                let mut out = harness.keep_turn_open(STOP_REASON);
                 if let Some(m) = asked {
                     out["systemMessage"] = json!(m);
                 }
@@ -1380,6 +1450,17 @@ fn handle(
                     if store.sessions_to_summarize()?.contains(&id) {
                         crate::summary::spawn(&path, &[id]);
                     }
+                }
+                Ok(None)
+            }
+            // Taken on opening the database, by its mark, or here when the
+            // mark could not be made.
+            Event::PostCompact => {
+                if store.attach_session(session)?.is_none() {
+                    return Ok(None);
+                }
+                if let Some(token) = &compaction {
+                    store.take_compaction(session, token)?;
                 }
                 Ok(None)
             }
@@ -2449,8 +2530,10 @@ pub fn shell_hook_installed(root: &Path) -> bool {
 /// prints it and the MCP tools add it to their answer, in the same words
 /// (#256, #62). Where Codex's hooks are installed, its own hook before
 /// `Bash` is looked for too, and the note names `init --harness codex`
-/// for it (#649), and so with OpenCode's plugin (#651); Claude Code's is
-/// then asked for only if its hooks are there as well.
+/// for it (#649), and so with ZCode's (#652) and OpenCode's plugin (#651);
+/// Claude Code's is then asked for only if its hooks are there as well. In a
+/// project set up for Kimi Code, whose hooks cannot bring a rule before a
+/// command (`kimi.rs`), the note says so.
 pub fn shell_hook_note(root: &Path, triggers: &[nomd_core::RuleTrigger]) -> Option<String> {
     let command = triggers
         .iter()
@@ -2460,6 +2543,8 @@ pub fn shell_hook_note(root: &Path, triggers: &[nomd_core::RuleTrigger]) -> Opti
     }
     let codex = crate::codex::start_hook_installed(root);
     let opencode = crate::opencode::start_hook_installed(root);
+    let zcode = crate::zcode::start_hook_installed(root);
+    let kimi = crate::kimi::set_up(root);
     let missing = |harness: Harness, run: &str| {
         // Named by its tools: the PreToolUse on nomd's own MCP tools was
         // taken for this one (#708).
@@ -2469,7 +2554,8 @@ pub fn shell_hook_note(root: &Path, triggers: &[nomd_core::RuleTrigger]) -> Opti
         )
     };
     let mut hooks = Vec::new();
-    if (!(codex || opencode) || start_hook_installed(root)) && !shell_hook_installed(root) {
+    let others = codex || opencode || zcode || kimi;
+    if (!others || start_hook_installed(root)) && !shell_hook_installed(root) {
         hooks.push(missing(Harness::ClaudeCode, "nomd init --hooks"));
     }
     if codex && !crate::codex::shell_hook_installed(root) {
@@ -2478,13 +2564,26 @@ pub fn shell_hook_note(root: &Path, triggers: &[nomd_core::RuleTrigger]) -> Opti
     if opencode && !crate::opencode::shell_hook_installed(root) {
         hooks.push(missing(Harness::OpenCode, "nomd init --harness opencode"));
     }
-    (!hooks.is_empty()).then(|| {
-        format!(
+    if zcode && !crate::zcode::shell_hook_installed(root) {
+        hooks.push(missing(Harness::ZCode, "nomd init --harness zcode"));
+    }
+    let mut notes = Vec::new();
+    if !hooks.is_empty() {
+        notes.push(format!(
             "note: this command trigger will not fire: the hook that runs before shell commands \
              is not installed here (a PreToolUse on mcp__nomd__ tools is another hook). Missing: {}",
             hooks.join("; ")
-        )
-    })
+        ));
+    }
+    if kimi {
+        notes.push(
+            "note: in Kimi Code this command trigger never brings the rule: its hooks pass no \
+             context on before a command. Give the rule words too, or make it an always rule, if \
+             it matters there"
+                .to_owned(),
+        );
+    }
+    (!notes.is_empty()).then(|| notes.join("\n"))
 }
 
 fn hook_installed(root: &Path, event: Event, matcher: Option<&str>) -> bool {

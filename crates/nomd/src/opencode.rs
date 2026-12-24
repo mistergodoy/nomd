@@ -121,7 +121,8 @@ impl Setup {
     }
 
     /// Writes the plugin, when it is not there as this nomd writes it, and
-    /// leaves it out of git ([`exclude`]). `shell`: also the hook before
+    /// leaves it out of git (`codex::exclude`), alone: the rest of
+    /// `.opencode/` is the project's. `shell`: also the hook before
     /// every shell command.
     pub fn install(self, shell: bool) -> Result<()> {
         let path = file(&self.root);
@@ -139,55 +140,13 @@ impl Setup {
                 path.display()
             );
         }
-        if let Some(line) = exclude(&self.root)? {
-            outln!("{line}");
-        }
+        crate::codex::say_excluded(&self.root, DIR)?;
         outln!(
             "It takes OpenCode 2 (written for 2.6.7) and `nomd` in its PATH. Start a new session \
              in OpenCode; one that was already open gets nomd at its next message."
         );
         Ok(())
     }
-}
-
-/// [`DIR`] added to the repository's `info/exclude`, unless git already
-/// leaves it out or the line is there: the plugin is this machine's setup,
-/// and the rest of `.opencode/` the project's. What it did, to say.
-fn exclude(root: &Path) -> Result<Option<String>> {
-    let Some(common) = nomd_core::git::common_dir(root) else {
-        return Ok(None);
-    };
-    let ignored = || nomd_core::git::ignored(root, DIR);
-    if ignored() == Some(true) {
-        return Ok(None);
-    }
-    let file = common.join("info").join("exclude");
-    let mut text = if file.is_file() {
-        std::fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?
-    } else {
-        String::new()
-    };
-    let added = !text.lines().any(|l| l.trim_end() == DIR);
-    if added {
-        if let Some(dir) = file.parent() {
-            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        }
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push_str(DIR);
-        text.push('\n');
-        std::fs::write(&file, text).with_context(|| format!("writing {}", file.display()))?;
-    }
-    Ok(if ignored() == Some(false) {
-        Some(format!(
-            "note: {DIR} is in {}, but another line git reads takes it back in: git shows the \
-             plugin",
-            file.display()
-        ))
-    } else {
-        added.then(|| format!("{DIR} added to {}", file.display()))
-    })
 }
 
 #[cfg(test)]

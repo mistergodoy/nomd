@@ -79,7 +79,7 @@ pub(crate) const STATE_DIR_ENV: &str = "NOMD_STATE_DIR";
 /// `~/.local/state/nomd`. `None` when no variable says where (only
 /// absolute paths count): nothing is noted, and the start marks only what
 /// it finds from the session's folder.
-fn state_dir() -> Option<PathBuf> {
+pub(crate) fn state_dir() -> Option<PathBuf> {
     let var = |name: &str| {
         std::env::var_os(name)
             .map(PathBuf::from)
