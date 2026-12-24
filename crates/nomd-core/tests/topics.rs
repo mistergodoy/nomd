@@ -597,6 +597,34 @@ fn merging_moves_the_items_and_keeps_the_name_as_alias() {
     assert!(events >= 5, "{events}");
 }
 
+/// #370: `imported` says where an item came from, and import-md tags with
+/// that name: merged into a subject, it became its alias and the next import
+/// was tagged with the subject; the other way, the subject left the judge.
+#[test]
+fn the_import_marker_is_not_merged_either_way() {
+    let mut s = seeded();
+    let mut n = NewItem::new(Kind::Task, "Item trazido do TODO.md");
+    n.tags = vec![IMPORTED.into()];
+    let brought = s.create_item(n).unwrap();
+    let mut n = NewItem::new(Kind::Task, "Ordenar os resultados");
+    n.tags = vec!["busca".into()];
+    let sorted = s.create_item(n).unwrap();
+    let before = s.list_topics().unwrap();
+
+    for (from, into) in [
+        (IMPORTED, "busca"),
+        ("busca", IMPORTED),
+        ("Imported", "busca"),
+    ] {
+        let m = refused(s.merge_topic(from, into));
+        assert!(m.contains("import-md"), "{from} into {into}: {m}");
+    }
+
+    assert_eq!(s.list_topics().unwrap(), before);
+    assert_eq!(s.show(brought).unwrap().tags, [IMPORTED]);
+    assert_eq!(s.show(sorted).unwrap().tags, ["busca"]);
+}
+
 #[test]
 fn a_judged_synonym_is_refused_even_with_reasons() {
     let mut s = seeded();

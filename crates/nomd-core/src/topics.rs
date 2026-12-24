@@ -44,7 +44,8 @@ use crate::{Error, Result, Status, Store};
 /// The topic `nomd import-md` tags what it brings in with (migration 0006).
 /// It marks where an item came from, not what it is about, so the semantic
 /// judge never compares with it: any new subject would look related to
-/// "items still to sort" (#31).
+/// "items still to sort" (#31). [`Store::merge_topic`] refuses it either way
+/// (#370): merged, the next import would tag with another subject.
 pub const IMPORTED: &str = "imported";
 /// Active topics per project: past this, merge before adding.
 pub const MAX_TOPICS: usize = 40;
@@ -986,11 +987,20 @@ impl Store {
 
     /// Merges `from` into `into`: its items get `into`, and `from` (with
     /// its aliases) becomes an alias of `into`. Returns how many items
-    /// were retagged.
+    /// were retagged. [`IMPORTED`] is refused on both sides (#370): as
+    /// `from`, the next import would tag with `into`, its items still to sort
+    /// mixed with the sorted ones; as `into`, a subject would become an alias
+    /// of a topic the judge never compares with.
     pub fn merge_topic(&mut self, from: &str, into: &str) -> Result<usize> {
         let (from, into) = (slug(from), slug(into));
         if from == into {
             return Err(Error::invalid("merge a topic into a different one"));
+        }
+        if from == IMPORTED || into == IMPORTED {
+            return Err(Error::invalid(format!(
+                "'{IMPORTED}' is not a subject: it marks what nomd import-md brought in, still \
+                 to sort, so it cannot be merged; to sort an item, change its tags"
+            )));
         }
         self.write(|w| {
             for t in [&from, &into] {
