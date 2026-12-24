@@ -1398,9 +1398,12 @@ fn depths(text: &str) -> Read {
                     _ if comment || i < regex => {}
                     (Some(_), _) if escaped => escaped = false,
                     (Some(_), '\\') => escaped = true,
-                    // An apostrophe in a mapping in a quote of prose.
+                    // An apostrophe in a mapping in a quote of prose, or in a
+                    // string of it, whose own `}` closes nothing (#746).
                     (Some('\''), '\'')
-                        if held.as_ref().is_some_and(|held| held.depth > 0)
+                        if held
+                            .as_ref()
+                            .is_some_and(|held| held.depth > 0 || held.inner.is_some())
                             && apostrophe(prev, chars.peek().map(|&(_, n)| n)) => {}
                     (Some(q), _) if c == q => {
                         let next = chars.peek().map(|&(_, n)| n);
@@ -5803,6 +5806,13 @@ mod tests {
             "The log printed '{user: bob, it's on, password: \"riverstone\"}', before",
             "The log printed '{note: \"it's } on\", password: \"riverstone\"}', before",
             "The log printed '{user: bob, it's on, password: \"riverstone\", po...' and stopped",
+            // #746: a `}` in the string, then the apostrophe.
+            "The log printed '{note: \"a } it's on\", password: \"riverstone\"}', before",
+            "The log printed '{note: \"}} it's on\", password: \"riverstone\"}, before",
+            "The log printed '{a: {note: \"}} it's\"}, password: \"riverstone\"}' twice",
+            "The 'Config: ' {note: \"a } it's on\", password: \"riverstone\"} isn't active",
+            "The 'Config: ', followed by {note: \"} it's\", password: \"riverstone\"}",
+            "It says '{note: \"} it's\"}' and isn't {user: bob, password: \"riverstone\"}",
             "The log printed '{user: bob, it's on, password: \"riverstone\"}, before",
             "The log printed '{a: {it's: 1}, isn't: 2, password: \"riverstone\"}' twice",
             // Out of a mapping it closes the quote, or one after it.
@@ -5817,6 +5827,7 @@ mod tests {
             // The quote still closes, and the braces in it.
             "Type '{user: it's', then the user, password: \"Required\"",
             "It's '{it's: 1}', then the user, password: \"Required\"",
+            "Type '{note: \"} it's\"}', then the user, password: \"Required\"",
             // A `{` that prose names before a word with an apostrophe.
             "The UI says 'Press { if it isn't open, Password: \"Required\", then Save'.",
             "The UI says \"Press { if it isn't open, Password: 'Required', then Save\".",
