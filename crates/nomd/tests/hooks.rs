@@ -26,7 +26,11 @@ fn nomd(dir: &Path, db: &Path, args: &[&str], stdin: &str) -> Output {
 fn nomd_cmd() -> Command {
     let mut cmd = process::command(env!("CARGO_BIN_EXE_nomd"));
     without_callers_git_env(&mut cmd);
-    cmd.env("NOMD_STATE_DIR", state_dir());
+    let own = state_dir();
+    cmd.env("NOMD_STATE_DIR", &own);
+    // The user's `~/.claude/settings.json`, where the hooks are looked for
+    // too (#202), is not the developer's (#419).
+    cmd.env("USERPROFILE", &own).env("HOME", &own);
     // The start's slow checks run in it, not in a process left running
     // (#706), but where a test is about that.
     cmd.env("NOMD_UPKEEP", "wait");
@@ -2277,8 +2281,7 @@ fn a_session_that_ends_without_a_handoff_gets_one_from_its_transcript() {
         prompt.contains("created #1"),
         "the draft goes along: {prompt}"
     );
-    let log = std::fs::read_to_string(d.join("summary.log")).unwrap();
-    assert!(log.contains(&format!("session {sid}: summarized")), "{log}");
+    summary_logged(d, &format!("session {sid}: summarized"));
 
     // The next session gets it, marked automatic.
     let next = hook(
@@ -2290,6 +2293,164 @@ fn a_session_that_ends_without_a_handoff_gets_one_from_its_transcript() {
     let ctx = context(&next);
     assert!(ctx.contains("summarized from the transcript"), "{ctx}");
     assert!(ctx.contains("next: Ship it"), "{ctx}");
+}
+
+/// Waits for the line `line` in the `summary.log` of the folder `dir`, the
+/// last thing a summary writes.
+fn summary_logged(dir: &Path, line: &str) {
+    let from = std::time::Instant::now();
+    loop {
+        let log = std::fs::read_to_string(dir.join("summary.log")).unwrap_or_default();
+        if log.contains(line) {
+            return;
+        }
+        assert!(
+            from.elapsed() < std::time::Duration::from_secs(120),
+            "no {line:?} in summary.log: {log:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// Session `session` of Claude Code, with its transcript at `transcript`,
+/// that recorded an item and was left open, with no model to summarize it.
+fn session_with_a_transcript(d: &Path, db: &Path, session: &str, transcript: &Path) {
+    let input = json!({
+        "session_id": session, "cwd": d, "transcript_path": transcript,
+        "source": "startup", "prompt": "fix the parser",
+    });
+    hook(d, db, "session-start", input.clone());
+    hook(d, db, "prompt", input);
+    ok_as(d, db, &["add", &format!("Work of {session}")], session);
+}
+
+/// The id, the handoff and where it came from of session `session`.
+fn handoff_of(db: &Path, session: &str) -> (i64, Option<String>, Option<String>) {
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .query_row(
+            "SELECT id, summary, handoff_source FROM sessions WHERE external_id = ?1",
+            [session],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+}
+
+/// #419: a summary that fails (no transcript, a model that fails or says
+/// it did, an answer with no JSON) says why in `summary.log` and leaves
+/// the draft handoff, and is not tried again.
+#[test]
+fn a_summary_that_fails_keeps_the_draft_and_says_why() {
+    const LOGIN: &str = "Invalid API key: run /login";
+    let limited = json!({"is_error": true, "result": "rate limited"}).to_string();
+    type Fake<'a> = &'a dyn Fn(&Path) -> std::path::PathBuf;
+    let cases: [(&str, bool, Fake<'_>, &str); 4] = [
+        (
+            "no transcript",
+            false,
+            &|d| fake_claude(d, 0),
+            "reading the transcript",
+        ),
+        (
+            "claude fails",
+            true,
+            &|d| fake_claude_failing(d, LOGIN.as_bytes()),
+            LOGIN,
+        ),
+        (
+            "claude says it failed",
+            true,
+            &|d| fake_claude_printing(d, limited.as_bytes()),
+            "claude reported an error: rate limited",
+        ),
+        (
+            "no JSON",
+            true,
+            &|d| fake_claude_answering(d, "I fixed the parser."),
+            "the answer had no JSON",
+        ),
+    ];
+    for (case, transcript, fake, why) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let db = d.join("state.db");
+        ok(d, &db, &["init"]);
+        let path = d.join("transcript.jsonl");
+        if transcript {
+            let line = json!({"type": "user", "message": {"content": "fix the parser"}});
+            std::fs::write(&path, line.to_string()).unwrap();
+        }
+        session_with_a_transcript(d, &db, "cc-fail", &path);
+        hook(
+            d,
+            &db,
+            "session-end",
+            json!({"session_id": "cc-fail", "cwd": d}),
+        );
+        let (id, draft, source) = handoff_of(&db, "cc-fail");
+        assert!(draft.is_some(), "{case}");
+        assert_eq!(source.as_deref(), Some("draft"), "{case}");
+
+        let fake = fake(d);
+        let env = [
+            ("NOMD_SUMMARY", "claude"),
+            ("NOMD_SUMMARY_CMD", fake.to_str().unwrap()),
+        ];
+        let args = ["summarize-session", &id.to_string()];
+        let out = nomd_env(d, &db, &args, "", None, &env);
+        assert!(!out.status.success(), "{case}");
+        let log = std::fs::read_to_string(d.join("summary.log")).unwrap();
+        assert!(
+            log.contains(&format!("session {id}: failed: ")) && log.contains(why),
+            "{case}: {log}"
+        );
+        assert_eq!(handoff_of(&db, "cc-fail"), (id, draft, source), "{case}");
+
+        let again = nomd_env(d, &db, &args, "", None, &env);
+        let said = String::from_utf8_lossy(&again.stdout);
+        assert!(said.contains("nothing to do"), "{case}: {said}");
+    }
+}
+
+/// #419: a session whose process died, with no SessionEnd, is ended by the
+/// next start, which starts its summary.
+#[test]
+fn a_start_summarizes_the_dead_session_it_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    ok(d, &db, &["init"]);
+    let path = d.join("transcript.jsonl");
+    let line = json!({"type": "user", "message": {"content": "fix the parser"}});
+    std::fs::write(&path, line.to_string()).unwrap();
+    session_with_a_transcript(d, &db, "cc-dead", &path);
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "UPDATE sessions SET activity_at = strftime('%Y-%m-%dT%H:%M:%SZ','now','-2 days');
+             UPDATE calls SET at = strftime('%Y-%m-%dT%H:%M:%SZ','now','-2 days');",
+        )
+        .unwrap();
+    let fake = fake_claude(d, 0);
+    let env = [
+        ("NOMD_SUMMARY", "claude"),
+        ("NOMD_SUMMARY_CMD", fake.to_str().unwrap()),
+    ];
+    let input = json!({"session_id": "cc-next", "cwd": d, "source": "startup"}).to_string();
+    let out = nomd_env(d, &db, &["hook", "session-start"], &input, None, &env);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (id, ..) = handoff_of(&db, "cc-dead");
+    summary_logged(d, &format!("session {id}: summarized"));
+    let (_, summary, source) = handoff_of(&db, "cc-dead");
+    assert_eq!(source.as_deref(), Some("model"));
+    assert_eq!(
+        summary.as_deref(),
+        Some("Fixed the parser (from the transcript)")
+    );
 }
 
 /// #335: the summary the hook leaves running does not hold the hook's
@@ -4834,6 +4995,14 @@ fn an_sk_key_with_short_runs_is_masked_and_a_slug_kept() {
     );
 }
 
+/// A temporary folder that is a repository: a nomd given no database looks
+/// for one there and never above it (#290, #419).
+fn repo_of_its_own() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "-q", "-b", "main"]);
+    dir
+}
+
 /// The hook `event` of a nomd given no database (no `NOMD_DB`), in `dir`,
 /// with `env` on top of `nomd_cmd`'s: given none, it looks for one with
 /// git, from `dir`.
@@ -4868,10 +5037,12 @@ fn hook_without_database(dir: &Path, event: &str, env: &[(&str, String)]) -> Out
 /// Given none (`NOMD_DB`), the hook looks for one with git: its nomd comes
 /// out of the git environment of whoever runs the tests (`nomd_cmd`), whose
 /// `GIT_DIR` would lead it to another repository's database, to write in
-/// it (#420, from its third review).
+/// it (#420, from its third review). In a repository, which takes no
+/// database of a folder above it: a developer's `~/.nomd` is one, where
+/// the temporary folder is inside the home (#419).
 #[test]
 fn hooks_without_a_database_do_not_block() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = repo_of_its_own();
     let d = dir.path();
     let run = |event: &str| hook_without_database(d, event, &[]);
     let out = run("prompt");
@@ -4928,9 +5099,11 @@ fn a_refused_command_line_fails_as_its_hook_does() {
 
 /// #289: `NOMD_DB` set but empty is not set: the database found from the
 /// folder, for the hooks and every command, not an empty `--db` refused.
+/// In a repository, as [`hooks_without_a_database_do_not_block`]: outside
+/// git it would take a developer's `~/.nomd` (#419).
 #[test]
 fn an_empty_nomd_db_is_the_default_database() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = repo_of_its_own();
     let d = dir.path();
     let empty = [("NOMD_DB", "")];
     let run = |args: &[&str], stdin: &str| nomd_env(d, Path::new(""), args, stdin, None, &empty);
@@ -4943,9 +5116,8 @@ fn an_empty_nomd_db_is_the_default_database() {
         );
         String::from_utf8(out.stdout).unwrap()
     };
-    // Outside git: `.nomd/state.db`.
     ok(&["init"]);
-    assert!(d.join(".nomd").join("state.db").is_file());
+    assert!(d.join(".git").join("nomd").join("state.db").is_file());
     ok(&["add", "Found from the folder"]);
     assert!(ok(&["ls"]).contains("Found from the folder"));
 
