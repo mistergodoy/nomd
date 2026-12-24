@@ -97,7 +97,8 @@ fn is_nomds(hook: &Value, event: Event) -> bool {
 }
 
 /// Whether ZCode runs a group of `matcher` for `name`: all with none, blank
-/// or `*`; exact names split by `|`; a regular expression otherwise.
+/// or `*`; exact names split by `|`; a regular expression otherwise (one the
+/// regex crate cannot read takes in none, as in `hook::covers`).
 fn covers(matcher: Option<&str>, name: &str) -> bool {
     match matcher {
         None | Some("" | "*") => true,
@@ -140,19 +141,36 @@ fn missing(groups: &[Value], event: Event) -> Option<Vec<&'static str>> {
     (nomds.is_empty() || !left.is_empty()).then_some(left)
 }
 
-/// Whether the user turned nomd's hook of `event` off in `groups`: it is
-/// there with `enabled: false`, for something it must run for and no other
-/// group runs it for. Theirs to turn on again, not a hook that is missing.
-fn turned_off(groups: &[Value], event: Event) -> bool {
-    let Some(left) = missing(groups, event) else {
-        return false;
-    };
-    groups.iter().any(|g| {
-        g["hooks"].as_array().is_some_and(|hs| {
-            hs.iter()
-                .any(|h| h["enabled"] == json!(false) && is_nomds(h, event))
-        }) && (left.is_empty() || left.iter().any(|n| covers(g["matcher"].as_str(), n)))
-    })
+/// What the user turned nomd's hook of `event` off for in `groups`: the
+/// names of [`names`] a group of it with `enabled: false` takes in and no
+/// other group runs it for (none, for an event with no matcher). Theirs to
+/// turn on again, not a hook that is missing. `None` when it is not off.
+fn turned_off(groups: &[Value], event: Event) -> Option<Vec<&'static str>> {
+    let mut left = missing(groups, event)?;
+    let off: Vec<&Value> = groups
+        .iter()
+        .filter(|g| {
+            g["hooks"].as_array().is_some_and(|hs| {
+                hs.iter()
+                    .any(|h| h["enabled"] == json!(false) && is_nomds(h, event))
+            })
+        })
+        .collect();
+    if left.is_empty() {
+        return (!off.is_empty()).then_some(left);
+    }
+    left.retain(|n| off.iter().any(|g| covers(g["matcher"].as_str(), n)));
+    (!left.is_empty()).then_some(left)
+}
+
+/// How `init` names nomd's hook of `event` turned off for `off`: the event,
+/// with what it is off for when that is not all of it.
+fn off_label(event: Event, off: &[&str]) -> String {
+    if off.len() == names(event).len() {
+        event.name().to_owned()
+    } else {
+        format!("{} ({})", event.name(), off.join(", "))
+    }
 }
 
 /// What [`merge`] did.
@@ -164,15 +182,18 @@ struct Merged {
     woke: bool,
     /// The user's `hooks.enabled: false`.
     off: bool,
-    /// The events whose hook of nomd's the user turned off, left so.
-    left_off: Vec<&'static str>,
+    /// nomd's hooks the user turned off in the file, left so ([`off_label`]).
+    left_off: Vec<String>,
+    /// Those turned off in the user's own file ([`user_config`]).
+    user_left_off: Vec<String>,
     server: Server,
     changed: bool,
 }
 
 /// nomd's hooks and MCP server merged into the file's `value`. `shell`:
-/// also the hook before every shell command.
-fn merge(value: &mut Value, shell: bool) -> Result<Merged> {
+/// also the hook before every shell command. `user`: the user's own file
+/// ([`user_config`]), only read: what is turned off there is not added here.
+fn merge(value: &mut Value, shell: bool, user: Option<&Value>) -> Result<Merged> {
     let root = value.as_object_mut().context("it is not an object")?;
     let hooks = json_file::object(root, "hooks")?;
     let enabled = hooks.get("enabled").cloned();
@@ -185,6 +206,7 @@ fn merge(value: &mut Value, shell: bool) -> Result<Merged> {
         .any(|g| g.as_array().is_some_and(|g| !g.is_empty()));
     let mut added = 0;
     let mut left_off = Vec::new();
+    let mut user_left_off = Vec::new();
     for event in Harness::ZCode.events() {
         if event == Event::PreToolUse && !shell {
             continue;
@@ -194,13 +216,35 @@ fn merge(value: &mut Value, shell: bool) -> Result<Merged> {
             .or_insert_with(|| json!([]))
             .as_array_mut()
             .with_context(|| format!("its hooks.events.{} is not an array", event.name()))?;
-        if turned_off(groups, event) {
-            left_off.push(event.name());
-            continue;
-        }
-        let Some(left) = missing(groups, event) else {
+        let Some(mut left) = missing(groups, event) else {
             continue;
         };
+        let here = turned_off(groups, event);
+        let users = user
+            .and_then(|u| u["hooks"]["events"][event.name()].as_array())
+            .and_then(|g| turned_off(g, event));
+        if names(event).is_empty() {
+            if here.is_some() {
+                left_off.push(off_label(event, &[]));
+                continue;
+            }
+            if users.is_some() {
+                user_left_off.push(off_label(event, &[]));
+                continue;
+            }
+        } else {
+            for (off, said) in [(here, &mut left_off), (users, &mut user_left_off)] {
+                let mut off = off.unwrap_or_default();
+                off.retain(|n| left.contains(n));
+                if !off.is_empty() {
+                    left.retain(|n| !off.contains(n));
+                    said.push(off_label(event, &off));
+                }
+            }
+            if left.is_empty() {
+                continue;
+            }
+        }
         let mut group = serde_json::Map::new();
         // Every source of SessionStart: no matcher, which takes one ZCode
         // adds later too.
@@ -221,6 +265,7 @@ fn merge(value: &mut Value, shell: bool) -> Result<Merged> {
         woke: enabled.is_none() && others,
         off: enabled == Some(json!(false)),
         left_off,
+        user_left_off,
         server,
         changed: added > 0 || enabled.is_none() || server == Server::Added,
     })
@@ -230,6 +275,8 @@ fn merge(value: &mut Value, shell: bool) -> Result<Merged> {
 pub struct Setup {
     root: PathBuf,
     config: JsonFile,
+    /// The user's own file, if it is there and can be read.
+    user: Option<JsonFile>,
 }
 
 impl Setup {
@@ -240,20 +287,29 @@ impl Setup {
         let refused = "ZCode was not set up, and nothing was changed";
         let root = nomd_core::git::info(cwd).map_or_else(|| cwd.to_path_buf(), |g| g.toplevel);
         let config = JsonFile::read(root.join(CONFIG)).context(refused)?;
-        merge(&mut config.value.clone(), true)
-            .with_context(|| config.path.display().to_string())
-            .context(refused)?;
-        Ok(Setup { root, config })
+        let user = user_config().and_then(|path| JsonFile::read(path).ok());
+        merge(
+            &mut config.value.clone(),
+            true,
+            user.as_ref().map(|f| &f.value),
+        )
+        .with_context(|| config.path.display().to_string())
+        .context(refused)?;
+        Ok(Setup { root, config, user })
     }
 
     /// Writes what is missing and says what it did. `shell`: also the hook
     /// before every shell command.
     pub fn install(self, shell: bool) -> Result<()> {
-        let Setup { root, mut config } = self;
+        let Setup {
+            root,
+            mut config,
+            user,
+        } = self;
         let no_server = config.value["mcp"]["servers"]
             .as_object()
             .is_none_or(serde_json::Map::is_empty);
-        let done = merge(&mut config.value, shell)
+        let done = merge(&mut config.value, shell, user.as_ref().map(|f| &f.value))
             .with_context(|| format!("updating {}", config.path.display()))?;
         config.write(done.changed)?;
         let path = config.path.display();
@@ -268,11 +324,19 @@ impl Setup {
                  hooks, nomd's included, until you set it to true"
             );
         }
-        if !done.left_off.is_empty() {
-            outln!(
-                "note: nomd's hook of {} is turned off in {path} (enabled: false), and was left so",
-                done.left_off.join(", ")
-            );
+        for (off, file) in [
+            (&done.left_off, Some(&config)),
+            (&done.user_left_off, user.as_ref()),
+        ] {
+            if let Some(file) = file
+                && !off.is_empty()
+            {
+                outln!(
+                    "note: nomd's hook of {} is turned off in {} (enabled: false), and was left so",
+                    off.join(", "),
+                    file.path.display()
+                );
+            }
         }
         if done.woke {
             outln!(
@@ -303,18 +367,22 @@ impl Setup {
     }
 }
 
-/// The files ZCode reads hooks from for the worktree at `root`: its
-/// `.zcode/config.json` and the user's `~/.zcode/cli/config.json`.
-fn files(root: &Path) -> impl Iterator<Item = JsonFile> {
-    let home = std::env::var_os("USERPROFILE")
+/// The user's own file, for every project: `~/.zcode/cli/config.json`.
+fn user_config() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .map(|h| {
             PathBuf::from(h)
                 .join(".zcode")
                 .join("cli")
                 .join("config.json")
-        });
-    [Some(root.join(CONFIG)), home]
+        })
+}
+
+/// The files ZCode reads hooks from for the worktree at `root`: its
+/// `.zcode/config.json` and the user's ([`user_config`]).
+fn files(root: &Path) -> impl Iterator<Item = JsonFile> {
+    [Some(root.join(CONFIG)), user_config()]
         .into_iter()
         .flatten()
         .filter_map(|path| JsonFile::read(path).ok())
@@ -352,7 +420,7 @@ pub fn shell_hook_off(root: &Path) -> Option<PathBuf> {
         .find(|f| {
             f.value["hooks"]["events"][event.name()]
                 .as_array()
-                .is_some_and(|groups| turned_off(groups, event))
+                .is_some_and(|groups| turned_off(groups, event).is_some())
         })
         .map(|f| f.path)
 }
@@ -393,7 +461,7 @@ mod tests {
     #[test]
     fn the_hooks_and_the_server_go_in_once() {
         let mut file = json!({});
-        let done = merge(&mut file, false).unwrap();
+        let done = merge(&mut file, false, None).unwrap();
         assert_eq!((done.hooks, done.server), (3, Server::Added));
         assert!(!done.woke && !done.off);
         assert_eq!(
@@ -415,11 +483,11 @@ mod tests {
             })
         );
         let before = file.clone();
-        assert!(!merge(&mut file, false).unwrap().changed);
+        assert!(!merge(&mut file, false, None).unwrap().changed);
         assert_eq!(file, before);
-        assert_eq!(merge(&mut file, true).unwrap().hooks, 1);
+        assert_eq!(merge(&mut file, true, None).unwrap().hooks, 1);
         assert_eq!(file["hooks"]["events"]["PreToolUse"][0]["matcher"], "Bash");
-        assert!(!merge(&mut file, true).unwrap().changed);
+        assert!(!merge(&mut file, true, None).unwrap().changed);
     }
 
     /// What is there is kept, and only what no hook of nomd's runs for is
@@ -436,7 +504,7 @@ mod tests {
             }},
             "mcp": {"servers": {"nomd": {"command": "other"}, "mine": {"command": "x"}}},
         });
-        let done = merge(&mut file, true).unwrap();
+        let done = merge(&mut file, true, None).unwrap();
         assert!(done.off && !done.woke);
         assert_eq!((done.hooks, done.server), (3, Server::Other));
         let events = &file["hooks"]["events"];
@@ -454,22 +522,57 @@ mod tests {
         let groups = |matcher| json!([{"matcher": matcher, "hooks": [off]}]);
         let mut file =
             json!({"hooks": {"enabled": true, "events": {"PreToolUse": groups("Bash")}}});
-        let done = merge(&mut file, true).unwrap();
-        assert_eq!((done.hooks, done.left_off), (3, vec!["PreToolUse"]));
+        let done = merge(&mut file, true, None).unwrap();
+        assert_eq!(
+            (done.hooks, done.left_off),
+            (3, vec!["PreToolUse".to_owned()])
+        );
         assert_eq!(file["hooks"]["events"]["PreToolUse"], groups("Bash"));
         // Off for another tool, it says nothing of the shell's.
         file["hooks"]["events"]["PreToolUse"] = groups("Edit");
-        let done = merge(&mut file, true).unwrap();
+        let done = merge(&mut file, true, None).unwrap();
         assert_eq!((done.hooks, done.left_off), (1, vec![]));
 
+        // Off for one source, the others still go in (#796).
+        let mut off = nomds("session-start");
+        off["enabled"] = json!(false);
+        let startup = json!({"matcher": "startup", "hooks": [off]});
+        let mut file = json!({"hooks": {"enabled": true, "events": {"SessionStart": [startup]}}});
+        let done = merge(&mut file, false, None).unwrap();
+        assert_eq!(
+            (done.hooks, done.left_off),
+            (3, vec!["SessionStart (startup)".to_owned()])
+        );
+        let start = &file["hooks"]["events"]["SessionStart"];
+        assert_eq!(start[0], startup);
+        assert_eq!(start[1]["matcher"], "resume|fork|clear|compact");
+        assert!(!merge(&mut file, false, None).unwrap().changed);
+
+        // What the user's own file turns off is not added here (#796), with
+        // or without a matcher.
+        let mut stop = nomds("stop");
+        stop["enabled"] = json!(false);
+        let user = json!({"hooks": {"enabled": true, "events": {
+            "PreToolUse": groups("Bash"), "Stop": [{"hooks": [stop]}]}}});
+        let mut file = json!({});
+        let done = merge(&mut file, true, Some(&user)).unwrap();
+        assert_eq!((done.hooks, done.left_off), (2, vec![]));
+        assert_eq!(done.user_left_off, ["Stop", "PreToolUse"]);
+        // On in the project's file, it stays on.
+        let on = json!([{"matcher": "Bash", "hooks": [nomds("pre-tool-use")]}]);
+        file["hooks"]["events"]["PreToolUse"] = on.clone();
+        let done = merge(&mut file, true, Some(&user)).unwrap();
+        assert_eq!(done.user_left_off, ["Stop"]);
+        assert_eq!(file["hooks"]["events"]["PreToolUse"], on);
+
         let mut asleep = json!({"hooks": {"events": {"Stop": [{"hooks": [{"command": "x"}]}]}}});
-        assert!(merge(&mut asleep, false).unwrap().woke);
+        assert!(merge(&mut asleep, false, None).unwrap().woke);
         for odd in [
             json!({"hooks": []}),
             json!({"hooks": {"events": {"Stop": {}}}}),
             json!({"mcp": {"servers": 1}}),
         ] {
-            assert!(merge(&mut odd.clone(), false).is_err(), "{odd}");
+            assert!(merge(&mut odd.clone(), false, None).is_err(), "{odd}");
         }
     }
 

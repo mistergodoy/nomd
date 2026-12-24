@@ -2478,7 +2478,10 @@ fn to_exec(hook: &mut serde_json::Value, event: Event) {
 /// Whether Claude Code runs a group of `matcher` for the tool `name`, or
 /// it is `name` itself (nomd's own `mcp__nomd__.*`): every tool with none,
 /// blank or `*`; the names of a list split by `|` or `,` (`Bash|Monitor`);
-/// a regular expression otherwise.
+/// a regular expression otherwise. One the regex crate cannot read (JavaScript's
+/// lookahead) takes in none (#796): the group nomd then adds beside it is
+/// added once and runs the hook twice at worst, while taking it as covering
+/// could leave a tool without its rules and say nothing.
 fn covers(matcher: Option<&str>, name: &str) -> bool {
     match matcher {
         None | Some("" | "*") => true,
@@ -2543,6 +2546,9 @@ pub fn shell_hook_installed(root: &Path) -> bool {
 /// turned that hook off, that it was left so. `db` is the rule's database:
 /// where it is not the one the hooks at `root` open (another, given with
 /// `--db`, which no hook carries), nothing is added, and the note says why.
+/// Where only `NOMD_DB` names it and `root` has a database of its own, the
+/// hooks open the rule's only if the harness has the variable too, which is
+/// not known here: the hook is added, and a note says so (#796).
 pub fn ensure_shell_hook(
     root: &Path,
     db: &Path,
@@ -2554,10 +2560,12 @@ pub fn ensure_shell_hook(
     if !command {
         return None;
     }
-    let theirs = match std::env::var_os(crate::DB_ENV).filter(|v| !v.is_empty()) {
-        Some(set) => Some(PathBuf::from(set)),
-        None => location::find(root).ok().flatten(),
-    };
+    let own = location::find(root).ok().flatten();
+    let set = std::env::var_os(crate::DB_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let by_env = set.is_some();
+    let theirs = set.or_else(|| own.clone());
     if !theirs.as_deref().is_some_and(|t| same_file(t, db)) {
         let theirs = theirs.map_or_else(|| "none".to_owned(), |t| t.display().to_string());
         return Some(format!(
@@ -2638,6 +2646,16 @@ pub fn ensure_shell_hook(
         );
     }
     let mut notes = Vec::new();
+    if by_env && let Some(own) = own.filter(|own| !same_file(own, db)) {
+        notes.push(format!(
+            "note: the rule is in {}, which {} names: this command trigger fires in {} only where \
+             the harness has that variable too; without it, nomd's hooks there open {}",
+            db.display(),
+            crate::DB_ENV,
+            root.display(),
+            own.display()
+        ));
+    }
     if !added.is_empty() {
         notes.push(format!(
             "note: this command trigger needs the hook that runs before shell commands, which \

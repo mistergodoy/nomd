@@ -628,6 +628,26 @@ fn zcodes_files_hooks_and_server() {
         "{out}"
     );
     assert_eq!(std::fs::read_to_string(&config).unwrap(), off.to_string());
+    // So does `init` when it is off in the user's own file (#796).
+    let users = d.join(".zcode").join("cli").join("config.json");
+    std::fs::create_dir_all(users.parent().unwrap()).unwrap();
+    std::fs::write(&users, off.to_string()).unwrap();
+    let mut without = v.clone();
+    without["hooks"]["events"]["PreToolUse"] = json!([]);
+    std::fs::write(&config, without.to_string()).unwrap();
+    let out = init();
+    assert!(
+        out.contains(&format!(
+            "nomd's hook of PreToolUse is turned off in {}",
+            users.display()
+        )),
+        "{out}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&config).unwrap(),
+        without.to_string()
+    );
+    std::fs::remove_file(&users).unwrap();
     std::fs::write(&config, v.to_string()).unwrap();
 
     let guide = "memory lives in the nomd database";

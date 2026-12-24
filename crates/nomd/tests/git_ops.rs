@@ -1812,6 +1812,23 @@ fn a_command_trigger_adds_the_hook_where_the_call_comes_from() {
     assert_eq!(std::fs::read_to_string(settings(d)).unwrap(), start);
     let there = std::fs::read_to_string(settings(&wt)).unwrap();
     assert!(there.contains("PowerShell"), "{there}");
+
+    // Named by NOMD_DB (#796), which the harness may have too: added, with
+    // a note that names the database the hooks open without it. The
+    // project's own, named so, needs none.
+    let by_env = |db: &Path| {
+        let rule = ["rule", "add", "Push by hand", "--when-cmd", "git push*"];
+        ok_env(d, &rule, None, &[("NOMD_DB", db)])
+    };
+    let said = by_env(Path::new(db));
+    assert!(
+        said.contains("nomd added it: Claude Code") && said.contains("which NOMD_DB names"),
+        "{said}"
+    );
+    let own = d.join(".git").join("nomd").join("state.db");
+    assert!(own.is_file());
+    let said = by_env(&own);
+    assert!(!said.contains("which NOMD_DB names"), "{said}");
 }
 
 /// #261: a session that goes into a repository nested in its project (a
