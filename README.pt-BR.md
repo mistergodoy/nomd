@@ -230,7 +230,10 @@ branch base main` a troca à mão.
   repete o valor, e mascarados como `[secret: <tipo>]` no que o nomd captura
   (as suas mensagens, o markdown importado, o handoff automático) e no que ele
   manda a um modelo (a sua mensagem ao juiz de relevância, a transcrição ao
-  resumo). O `nomd verify` acha os que uma versão anterior guardou.
+  resumo). O `nomd verify` acha os que uma versão anterior guardou; o `--fix`,
+  sem `--quick`, mascara os que estão no que o nomd capturou, no histórico e no
+  que nenhum comando reescreve (o resumo de um item, o que distingue um assunto
+  de outro, os textos de uma rodada de revisão).
 - Atualizações de esquema: um nomd mais novo migra o banco ao abri-lo, e os
   binários mais antigos passam a recusá-lo. Por isso os hooks avisam, em vez
   de bloquear as suas mensagens, quando o banco é mais novo que eles, e um
