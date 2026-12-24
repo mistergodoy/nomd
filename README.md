@@ -1104,9 +1104,15 @@ characters / 3 counted about 20% too few.
 ## Building
 
 ```sh
-cargo test --workspace
+cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items
 ```
+
+The CI runs the same four. Without `--document-private-items`, `cargo doc`
+does not see a broken link in the documentation of a private item of
+`nomd-core`, and the CI fails on it.
 
 Rust 1.89 or newer. `crates/nomd-core` is the library (schema, migrations,
 operations, search, context, branches); `crates/nomd` is the binary (CLI, MCP

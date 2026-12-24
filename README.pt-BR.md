@@ -1127,9 +1127,15 @@ anterior, caracteres / 3, contava cerca de 20% a menos.
 ## Compilando
 
 ```sh
-cargo test --workspace
+cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items
 ```
+
+O CI roda os mesmos quatro. Sem o `--document-private-items`, o `cargo doc`
+não vê um link quebrado na documentação de um item privado do `nomd-core`, e o
+CI falha nele.
 
 Rust 1.89 ou mais novo. `crates/nomd-core` é a biblioteca (esquema,
 migrações, operações, busca, contexto, branches); `crates/nomd` é o binário
