@@ -340,11 +340,14 @@ fn the_skim_of_a_japanese_file_opens_with_whole_sentences() {
 /// in a list of indented items, the cut after each stop and the one where
 /// the next item starts came out of order, and all of them were sorted.
 ///
-/// Timed against itself, not against a clock (#632): each text is split
-/// at a length and at four times it, the fastest of a few runs each, so
-/// a busy machine slows both alike; four times the text must take under
-/// eight times as long, half the sixteen times a square of it would
-/// (measured in debug: from 2.3 to 4.6 times, ~100 ms the longest).
+/// Timed against itself, not against a clock (#632): a text split at once
+/// against eight splits of an eighth of it, half of them before and half
+/// after. The two sides do the same work when the time is linear, so they
+/// last about as long and a busy machine slows both alike; a square takes
+/// eight times as long at once. A round over the limit is measured again,
+/// the fastest of each side kept. Against four times one short split, the
+/// short one could fit in a quiet moment that the long one never got, and
+/// the test failed with the processor at 100% (#679).
 #[test]
 fn splitting_takes_time_in_proportion_to_the_text() {
     // A text of about `n` characters.
@@ -362,34 +365,35 @@ fn splitting_takes_time_in_proportion_to_the_text() {
         }),
         ("indented lines", |n| "Text.\n    ".repeat(n / 10)),
     ];
-    let n = 25_000;
+    let n = 100_000;
     for (name, make) in texts {
-        let fastest = |len: usize| {
-            let text = make(len);
-            (0..5)
-                .map(|_| {
-                    let clock = Instant::now();
-                    let parts = split_parts(&text, 1500);
-                    let took = clock.elapsed();
-                    let joined: String = parts.iter().map(|p| p.text.as_str()).collect();
-                    assert!(joined == text, "{name} {len}");
-                    assert!(parts.len() > 1, "{name} {len}");
-                    for p in &parts {
-                        assert!(p.text.chars().count() <= 1500 * 4, "{name} {len}");
-                    }
-                    took
-                })
-                .min()
-                .unwrap()
-                .max(Duration::from_micros(1))
+        let split = |text: &str| {
+            let clock = Instant::now();
+            let parts = split_parts(text, 1500);
+            let took = clock.elapsed();
+            let joined: String = parts.iter().map(|p| p.text.as_str()).collect();
+            assert!(joined == text, "{name} {}", text.len());
+            assert!(parts.len() > 1, "{name} {}", text.len());
+            for p in &parts {
+                assert!(p.text.chars().count() <= 1500 * 4, "{name}");
+            }
+            took
         };
-        let (short, long) = (fastest(n), fastest(4 * n));
-        let ratio = long.as_secs_f64() / short.as_secs_f64();
-        assert!(ratio < 8.0, "{name}: {short:?}, then {long:?} at 4 times");
+        let (short, long) = (make(n / 8), make(n));
+        let (mut eighths, mut whole) = (Duration::MAX, Duration::MAX);
+        let paced = (0..8).any(|_| {
+            let before: Duration = (0..4).map(|_| split(&short)).sum();
+            let took = split(&long);
+            let after: Duration = (0..4).map(|_| split(&short)).sum();
+            eighths = eighths.min(before + after);
+            whole = whole.min(took);
+            whole.as_secs_f64() < 2.5 * eighths.as_secs_f64()
+        });
+        assert!(paced, "{name}: {whole:?} at once, {eighths:?} in eighths");
     }
     // The same texts in parts of PART_CHARS, at the longer length.
     for (name, make) in texts {
-        let text = make(4 * n);
+        let text = make(n);
         let parts = split_parts(&text, PART_CHARS);
         let joined: String = parts.iter().map(|p| p.text.as_str()).collect();
         assert!(joined == text, "{name}");
