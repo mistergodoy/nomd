@@ -305,13 +305,21 @@ pub(crate) mod tests {
         head + &String::from_utf8(req).unwrap()
     }
 
+    /// The whole answer (#748): in pieces, since one write of megabytes may
+    /// find no room in the system's buffers under load, and closed only
+    /// once the client has gone, since a reset drops what it has not read.
     fn respond(mut stream: &TcpStream, status: &str, body: &str) {
-        write!(
-            stream,
-            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        let head = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
-        )
-        .unwrap();
+        );
+        stream.write_all(head.as_bytes()).unwrap();
+        for piece in body.as_bytes().chunks(16 * 1024) {
+            stream.write_all(piece).unwrap();
+        }
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = stream.read_to_end(&mut Vec::new());
     }
 
     /// Serves one HTTP response; the thread returns the request it got.

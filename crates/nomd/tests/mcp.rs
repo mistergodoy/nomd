@@ -1862,12 +1862,32 @@ fn read_request(stream: &std::net::TcpStream) -> String {
 }
 
 /// Answers the request on `stream` with the JSON `body`.
-fn answer_request(mut stream: std::net::TcpStream, body: &str) {
-    let _ = write!(
-        stream,
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+fn answer_request(stream: std::net::TcpStream, body: &str) {
+    answer_as(&stream, "200 OK", body);
+}
+
+/// Answers the request on `stream` with `status` and `body`, whole (#748):
+/// written in pieces, since one write of megabytes may find no room in the
+/// system's buffers under load, and closed only once the client has read
+/// it and gone, since a reset drops what it has not read. Either left it
+/// with a piece of the answer (ureq's "Peer disconnected"). A client gone
+/// before, killed by its test, is no failure.
+fn answer_as(mut stream: &std::net::TcpStream, status: &str, body: &str) {
+    use std::io::Read;
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n",
         body.len()
     );
+    for piece in std::iter::once(head.as_bytes()).chain(body.as_bytes().chunks(16 * 1024)) {
+        if let Err(e) = stream.write_all(piece) {
+            eprintln!("the fake Jev could not write its answer: {e}");
+            return;
+        }
+    }
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+    let _ = stream.read_to_end(&mut Vec::new());
 }
 
 /// A Jev that answers every request with `body` and tells, with its body,
@@ -4807,12 +4827,7 @@ fn a_return_over_mcp_sends_no_secret_and_is_of_the_submission_jev_read() {
         let stream = listener.accept().unwrap().0;
         read_request(&stream);
         let body = format!("{{\"detail\": \"bad input:\n{KEY}\"}}");
-        let _ = write!(
-            &stream,
-            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\n\
-             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
+        answer_as(&stream, "500 Internal Server Error", &body);
     });
     let mut b = jev(&url);
     b.ok("start", json!({"id": 2, "review": true}));
@@ -5013,12 +5028,7 @@ fn a_return_over_mcp_keeps_no_quoted_password_nor_the_typesafe_key() {
         }
         reader.read_exact(&mut vec![0; length]).unwrap();
         let body = format!("{{\"error\": \"upstream failed\", \"echo\": \"{auth}\"}}");
-        let _ = write!(
-            &stream,
-            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\n\
-             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
+        answer_as(&stream, "500 Internal Server Error", &body);
     });
     let mut b = jev(&url);
     b.ok("start", json!({"id": 2, "review": true}));
@@ -5048,12 +5058,7 @@ fn a_return_over_mcp_keeps_no_quoted_password_nor_the_typesafe_key() {
         let stream = listener.accept().unwrap().0;
         read_request(&stream);
         let body = "password=hunter22 ".repeat(400_000);
-        let _ = write!(
-            &stream,
-            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\n\
-             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
+        answer_as(&stream, "500 Internal Server Error", &body);
     });
     let mut b = jev(&url);
     b.ok("start", json!({"id": 3, "review": true}));
