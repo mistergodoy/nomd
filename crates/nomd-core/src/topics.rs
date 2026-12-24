@@ -518,7 +518,8 @@ fn check_seen(conn: &Connection, seen: Option<i64>) -> Result<()> {
         return Err(Error::invalid(format!(
             "read the current topics first: call list_topics (topics_version is {current}), \
              check that none of them already covers this subject, then retry with \
-             seen_version = {current}"
+             seen_version = {current}. Each topic created or changed moves the version on: \
+             make these calls one at a time, not in parallel"
         )));
     }
     Ok(())

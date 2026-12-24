@@ -1608,7 +1608,9 @@ impl Store {
     /// owner ([`Store::ask_owner`] gives the alternatives too). Returning
     /// work from review to in_progress or open requires one too: what the
     /// review found missing (#553); [`Store::return_review`] takes with it
-    /// the priority of what is left (#659). Any other change refuses one.
+    /// the priority of what is left (#659). `discarded` may take one, why
+    /// (#711), also later, on an item already discarded; any other change
+    /// refuses it.
     /// Closing releases a claim; reopening unarchives.
     /// A task, bug or debt moved to in_progress is claimed for the actor
     /// if no one holds it, and one closed as done goes through
@@ -4749,11 +4751,11 @@ impl Writer<'_> {
                 ));
             }
             (false, None) => None,
-            (false, Some(_)) if returning => None,
+            (false, Some(_)) if returning || status == Status::Discarded => None,
             (false, Some(_)) => {
                 return Err(Error::invalid(
-                    "a reason is only accepted with status blocked or awaiting_owner, or \
-                     to return work from review to in_progress or open",
+                    "a reason is only accepted with status blocked, awaiting_owner or \
+                     discarded, or to return work from review to in_progress or open",
                 ));
             }
         };
@@ -4774,6 +4776,9 @@ impl Writer<'_> {
             && cur.blocked_reason.as_deref() == wait
             && stored_choices == choices
             && ch.body.is_none()
+            && (status != Status::Discarded
+                || reason.is_none()
+                || cur.review_note.as_deref() == reason)
         {
             return Err(Error::invalid(format!("item {id} is already {status}")));
         }
@@ -4867,10 +4872,15 @@ impl Writer<'_> {
         let unarchive = !status.is_closed() && cur.archived;
         let resolution = ch.resolution.or(cur.resolution.as_deref());
         // What the review found missing stays until the work is
-        // submitted again, or closed.
-        let review_note = if returning {
+        // submitted again, or closed. Why an item was discarded (#711)
+        // stays, in the same field, until it is something else; discarded
+        // again with no reason keeps it.
+        let review_note = if returning || (status == Status::Discarded && reason.is_some()) {
             reason
-        } else if matches!(status, Status::Review | Status::Done | Status::Discarded) {
+        } else if status != cur.status
+            && (cur.status == Status::Discarded
+                || matches!(status, Status::Review | Status::Done | Status::Discarded))
+        {
             None
         } else {
             cur.review_note.as_deref()

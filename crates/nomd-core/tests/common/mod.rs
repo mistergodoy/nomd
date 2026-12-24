@@ -14,10 +14,12 @@ use std::process::Command;
 pub use git_env::{NO_GIT_CONFIG, without_callers_git_env};
 use nomd_core::process;
 
-/// `program` (git, or the nomd binary) out of both.
+/// `program` (git, or the nomd binary) out of both. nomd runs a start's
+/// slow checks itself (`NOMD_UPKEEP`, #706): no process outlives the test.
 pub fn command(program: impl AsRef<OsStr>) -> Command {
     let mut cmd = process::command(program);
     without_callers_git_env(&mut cmd);
+    cmd.env("NOMD_UPKEEP", "wait");
     cmd
 }
 

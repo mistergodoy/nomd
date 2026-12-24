@@ -1110,8 +1110,9 @@ fn an_mcp_call_works_in_the_session_its_meta_names() {
         (1, json!({"ai.opencode/sessionID": "ses_b"}), "session-2"),
         (2, json!({"ai.opencode/sessionID": "ses_a"}), "session-1"),
         (3, json!({"openai/session": "ses_b"}), "session-2"),
-        // The environment's, without one in `_meta`.
-        (4, json!({}), "session-3"),
+        // Without one in `_meta`, the newest its harness's hooks opened: the
+        // environment's is Claude Code's, inherited from its shell (#655).
+        (4, json!({}), "session-2"),
         // One no hook opened is opened under its id (#644), not left for
         // the environment's.
         (5, json!({"ai.opencode/sessionID": "ses_none"}), "session-4"),
@@ -1129,6 +1130,42 @@ fn an_mcp_call_works_in_the_session_its_meta_names() {
         );
     }
     server.close();
+}
+
+/// #655: a harness started from another's shell inherits its variable,
+/// which names that one's conversation: the server of `--harness` goes by
+/// its own harness's, or nomd's, and passes over the other's.
+#[test]
+fn a_server_passes_over_the_session_of_another_harness() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = project(d, &["A", "B", "C", "D"]);
+    let cwd = d.to_str().unwrap();
+    for (harness, session) in [(None, "cc-x"), (Some("kimi"), "k-a"), (Some("kimi"), "k-b")] {
+        let input = json!({"session_id": session, "cwd": cwd, "source": "startup"});
+        hook(d, &db, harness, "session-start", &input);
+    }
+    let cc = ("CLAUDE_CODE_SESSION_ID", "cc-x");
+    let kimi = ("KIMI_CODE_SESSION_ID", "k-a");
+    for (item, args, env, holder) in [
+        (1, &["--harness", "kimi"][..], &[cc, kimi][..], "session-2"),
+        (2, &["--harness", "codex"], &[cc], "session-4"),
+        (3, &["--harness", "zcode"], &[cc], "session-1"),
+        (
+            4,
+            &["--harness", "kimi"],
+            &[kimi, ("NOMD_SESSION_ID", "k-b")],
+            "session-3",
+        ),
+    ] {
+        let (mut server, _) = Server::start(d, &db, args, env);
+        let text = server.call("claim", json!({"id": item}), json!({}));
+        assert!(
+            text.starts_with(&format!("#{item} claimed by {holder}")),
+            "{args:?} {env:?}: {text}"
+        );
+        server.close();
+    }
 }
 
 /// #644 (review of #648): with no hook, each conversation one server

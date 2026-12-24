@@ -289,7 +289,8 @@ pub struct Item {
     /// v18, when the summary went into the body under a `Done:` line.
     pub resolution: Option<String>,
     /// What a review found missing when it returned the work (#553): shown
-    /// until it is submitted again.
+    /// until it is submitted again. On a discarded item, why it was
+    /// discarded (#711), shown until it is reopened.
     pub review_note: Option<String>,
     /// The alternatives put to the owner while it is `awaiting_owner`
     /// (#554), in order.

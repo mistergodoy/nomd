@@ -156,7 +156,7 @@ pub fn export(store: &Store) -> Result<String> {
             }
         }
         if let Some(n) = &i.review_note {
-            meta.push(format!("returned from review: {n}"));
+            meta.push(format!("{}: {n}", crate::render::note_label(i)));
         }
         // As `show` writes it (#247). A period without a date is refused
         // since v18; one left from before still shows.

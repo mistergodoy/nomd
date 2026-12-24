@@ -2356,7 +2356,11 @@ fn item(store: &Store, id: i64, q: &Query, refused: Option<&Refused>) -> Res {
         let _ = write!(
             c,
             "<dt>{}</dt><dd>{}</dd>",
-            t("Returned from review"),
+            if i.status == Status::Discarded {
+                t("Why discarded")
+            } else {
+                t("Returned from review")
+            },
             esc(n)
         );
     }
@@ -4510,7 +4514,11 @@ fn item_table_noted(
             let _ = write!(
                 out,
                 "<div class=\"note\">{}</div>",
-                tf("returned from review: {}", &[&esc(n)])
+                if i.status == Status::Discarded {
+                    tf("why discarded: {}", &[&esc(n)])
+                } else {
+                    tf("returned from review: {}", &[&esc(n)])
+                }
             );
         }
         if let Some(n) = notes.get(&i.id) {

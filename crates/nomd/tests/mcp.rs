@@ -728,7 +728,7 @@ fn set_status_reads_an_empty_option_as_not_given() {
         json!({"id": 1, "status": "done", "summary": "Fixed", "no_notes": "x", "reason": "r"}),
     );
     assert!(
-        err.contains("reason is only accepted with status blocked or awaiting_owner")
+        err.contains("reason is only accepted with status blocked, awaiting_owner or discarded")
             && err.contains("not done"),
         "{err}"
     );
@@ -6338,4 +6338,167 @@ fn another_call_is_answered_while_a_judge_reads() {
         );
         c.close();
     }
+}
+
+/// #539: with no hooks, the first call of a server does the maintenance
+/// the SessionStart hook would: the daily backup, and the end of a session
+/// whose server was killed, quiet for a day, with its claims. What it
+/// cannot repair comes once, in `todo`.
+#[test]
+fn a_server_without_hooks_does_the_maintenance_of_a_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let mut s = Store::open(&db, Actor::default()).unwrap();
+    for title in ["Write the lexer", "Write the parser"] {
+        s.create_item(nomd_core::NewItem::new(nomd_core::Kind::Task, title))
+            .unwrap();
+    }
+    let backups = || {
+        std::fs::read_dir(dir.path().join("backups")).map_or(0, |d| {
+            d.filter(|f| {
+                let name = f.as_ref().unwrap().file_name();
+                name.to_string_lossy().starts_with("daily-")
+            })
+            .count()
+        })
+    };
+    let mut dead = Client::spawn(&db);
+    dead.initialize();
+    // A health check opens no session, and does nothing.
+    assert_eq!(backups(), 0);
+    dead.ok("start", json!({"id": 1}));
+    assert_eq!(backups(), 1);
+    dead.kill();
+    // Two days later; and work in progress no one touched for a month.
+    s.set_status(2, nomd_core::Status::InProgress, None)
+        .unwrap();
+    s.connection()
+        .execute_batch(
+            "UPDATE sessions SET started_at = strftime('%Y-%m-%dT%H:%M:%SZ','now','-2 days'),
+                                 activity_at = NULL;
+             UPDATE calls SET at = strftime('%Y-%m-%dT%H:%M:%SZ','now','-2 days');
+             UPDATE items SET updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now','-30 days')
+              WHERE id = 2;",
+        )
+        .unwrap();
+    assert_eq!(
+        s.get_item(1).unwrap().claimed_by.as_deref(),
+        Some("session-1")
+    );
+
+    let mut c = Client::spawn(&db);
+    c.initialize();
+    c.ok("claim", json!({"id": 1}));
+    assert!(s.get_session(1).unwrap().unwrap().ended_at.is_some());
+    assert_eq!(
+        s.get_item(1).unwrap().claimed_by.as_deref(),
+        Some("session-2")
+    );
+    let todo = c.ok("todo", json!({}));
+    assert!(
+        todo.contains("## needs attention (nomd verify)") && todo.contains("[stale work]"),
+        "{todo}"
+    );
+    let again = c.ok("todo", json!({}));
+    assert!(!again.contains("needs attention"), "{again}");
+    c.close();
+}
+
+/// #520: `list_items` gives the first 100 unless asked otherwise, and says
+/// how many more there are and how to see them.
+#[test]
+fn list_items_is_cut_and_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let mut s = Store::open(&db, Actor::default()).unwrap();
+    for n in 1..=103 {
+        s.create_item(nomd_core::NewItem::new(
+            nomd_core::Kind::Task,
+            format!("Step {n}"),
+        ))
+        .unwrap();
+    }
+    drop(s);
+    let mut c = Client::spawn(&db);
+    c.initialize();
+    let how = " (filter by status, kind or tags; limit: 0 lists all)\n";
+    let list = c.ok("list_items", json!({}));
+    assert_eq!(list.lines().count(), 101, "{list}");
+    assert!(list.ends_with(&format!("... and 3 more{how}")), "{list}");
+    let list = c.ok("list_items", json!({"limit": 2}));
+    assert!(list.ends_with(&format!("... and 101 more{how}")), "{list}");
+    for limit in [0, 103] {
+        let list = c.ok("list_items", json!({"limit": limit}));
+        assert_eq!(list.lines().count(), 103, "{list}");
+        assert!(!list.contains(" more"), "{list}");
+    }
+    c.close();
+}
+
+/// #661: every tool says what it may do. Codex asks for approval before
+/// each call of one that neither only reads nor says it destroys nothing
+/// and stays in the project; only a merge of topics, which nothing undoes,
+/// is left for it to ask.
+#[test]
+fn every_tool_is_annotated() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    drop(Store::open(&db, Actor::default()).unwrap());
+    let mut c = Client::spawn(&db);
+    c.initialize();
+    let tools = c.request("tools/list", json!({}));
+    let (mut reads, mut destroys) = (Vec::new(), Vec::new());
+    for t in tools["result"]["tools"].as_array().unwrap() {
+        let (name, a) = (t["name"].as_str().unwrap(), &t["annotations"]);
+        assert_eq!(a["openWorldHint"], json!(false), "{t}");
+        if a["readOnlyHint"].as_bool().unwrap() {
+            reads.push(name);
+        } else if a["destructiveHint"].as_bool().unwrap() {
+            destroys.push(name);
+        }
+    }
+    reads.sort_unstable();
+    assert_eq!(
+        reads,
+        [
+            "list_items",
+            "list_rules",
+            "list_topics",
+            "md_read",
+            "search",
+            "show",
+            "todo"
+        ]
+    );
+    assert_eq!(destroys, ["merge_topic"]);
+    c.close();
+}
+
+/// #711: a discard takes its reason, shown with the item; and a topic
+/// refused for its version says that creations go one at a time.
+#[test]
+fn a_discard_takes_a_reason_and_a_topic_refusal_says_one_at_a_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    drop(Store::open(&db, Actor::default()).unwrap());
+    let mut c = Client::spawn(&db);
+    c.initialize();
+    c.ok("create_item", json!({"title": "Fix the parser"}));
+    c.ok(
+        "set_status",
+        json!({"id": 1, "status": "discarded", "reason": "the code already does it"}),
+    );
+    let show = c.ok("show", json!({"id": 1, "full": true, "history": true}));
+    assert!(
+        show.contains("why discarded: the code already does it")
+            && show.contains("review_note: - -> the code already does it"),
+        "{show}"
+    );
+    let err = c.refused(
+        "create_topic",
+        json!({"name": "net", "seen_version": 0,
+               "description": "Networking: uploads, retries, HTTP errors and timeouts."}),
+    );
+    assert!(err.contains("one at a time, not in parallel"), "{err}");
+    c.close();
 }

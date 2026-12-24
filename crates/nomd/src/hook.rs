@@ -1654,7 +1654,7 @@ const ATTENTION_CHARS: usize = 1500;
 /// The start's "needs attention" section for the `nomd verify` notes,
 /// within `ATTENTION_CHARS`: the notes that fit, then how many did not.
 /// Empty without notes.
-fn attention(notes: &[String]) -> String {
+pub(crate) fn attention(notes: &[String]) -> String {
     if notes.is_empty() {
         return String::new();
     }
@@ -1681,8 +1681,9 @@ fn attention(notes: &[String]) -> String {
 /// --fix`, after the daily backup if it is due and they repair something. Returns what the agent should know (problems left, branches to
 /// ask about), with what the slow checks after the last start left: this
 /// start's run once its context is out (#706, `upkeep.rs`). Never fails
-/// the hook: a failure here becomes a note.
-fn maintenance(store: &mut Store, db: &Path, cwd: &Path) -> Vec<String> {
+/// the hook: a failure here becomes a note. The MCP server runs it too, for
+/// a session it opens (#539).
+pub(crate) fn maintenance(store: &mut Store, db: &Path, cwd: &Path) -> Vec<String> {
     let mut notes = Vec::new();
     if let Err(e) = take_compactions(db, store, None) {
         notes.push(format!(

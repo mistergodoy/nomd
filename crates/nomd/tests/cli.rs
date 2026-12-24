@@ -1040,6 +1040,8 @@ fn add_brings_the_second_opinion_on_the_kind() {
 #[test]
 fn a_local_endpoint_is_called_without_the_proxy() {
     let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    ok(dir.path(), &db, &["init"]);
     let url = serve_once(
         r#"{"answers": {"kind": {"choice": "bug", "probabilities": {"bug": 0.9}}}}"#.into(),
     );
@@ -1058,7 +1060,7 @@ fn a_local_endpoint_is_called_without_the_proxy() {
         .env("NOMD_KIND_JUDGE", "jev")
         .env("NOMD_KIND_JUDGE_URL", &url)
         .env("TYPESAFE_API_KEY", "test-key")
-        .env("NOMD_DB", dir.path().join("state.db"))
+        .env("NOMD_DB", &db)
         .current_dir(dir.path())
         .args(["add", "Upload fails on 503", "--kind", "note"])
         .output()
@@ -1136,7 +1138,7 @@ fn status_reads_an_empty_option_as_not_given() {
     let out = nomd(d, &db, &[&done[..], &["--reason", "r"]].concat());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
-        err.contains("--reason is only accepted with blocked or awaiting_owner")
+        err.contains("--reason is only accepted with blocked, awaiting_owner or discarded")
             && err.contains("not done"),
         "{err}"
     );
