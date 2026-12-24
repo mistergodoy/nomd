@@ -190,3 +190,20 @@ fn the_readmes_list_the_tools_of_the_server() {
         assert_eq!(found[1], tools.len().to_string(), "how many, in {name}");
     }
 }
+
+/// The fixed cost of the tool list aged unseen in the READMEs, from 11 KB to
+/// 32 KB (#397): more than a fifth away, it is to be measured again (its
+/// tokens and its date with it).
+#[test]
+fn the_readmes_give_the_size_of_the_tool_list() {
+    let size = tools_list().to_string().chars().count() as f64 / 1000.0;
+    let given = Regex::new(r"~(\d+) KB (?:per session|por\s+sessão)").unwrap();
+    for name in ["README.md", "README.pt-BR.md"] {
+        let text = read(name);
+        let given: f64 = given.captures(&text).expect(name)[1].parse().unwrap();
+        assert!(
+            (given / size - 1.0).abs() <= 0.2,
+            "{name} gives the MCP tool list as ~{given} KB; it is {size:.1} KB"
+        );
+    }
+}

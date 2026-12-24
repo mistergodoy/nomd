@@ -1031,8 +1031,11 @@ módulo. As principais:
   contexto injetados, pegou uma tarefa e gravou o handoff custou US$ 0,014; a
   seguinte partiu daquele handoff, e o hook `Stop` a fez gravar o seu antes de
   terminar, US$ 0,007, um turno a mais.
-- **Custo fixo**: a lista de ferramentas MCP tem ~11 KB (~4 mil tokens) por
-  sessão. O brief e os handoffs pendentes são limitados a 3.500 tokens na
+- **Custo fixo**: a lista de ferramentas MCP (nomes, descrições e esquemas dos
+  argumentos) tem ~32 KB por sessão com as 26 ferramentas (24/12/2026): ~11 mil
+  tokens pelos 2,81 caracteres por token do README em inglês, ~14 mil pelos
+  2,2 da estimativa do nomd (os dois abaixo). Tinha ~11 KB com 19 ferramentas.
+  O brief e os handoffs pendentes são limitados a 3.500 tokens na
   gravação, cada mensagem recebe até 2.000, e uma mensagem sem relação com
   nada não injeta nada.
 - **Contra a mesma memória em markdown** (este repositório, 07/12/2026,
@@ -1041,8 +1044,8 @@ módulo. As principais:
   e NOTES.md, e o último handoff como um HANDOFF.md custariam **18.700
   tokens** para carregar no início de toda sessão, crescendo a cada decisão.
   O nomd injetou **~4.100 tokens por sessão** nas suas 13 primeiras sessões,
-  início e todas as mensagens incluídos (mais os ~4 mil fixos da lista de
-  ferramentas MCP).
+  início e todas as mensagens incluídos (mais a lista de ferramentas MCP, ~4
+  mil fixos na época).
 - **Juiz de relevância, Jev contra Haiku** (08/12/2026): 14 mensagens reais do
   dono, cada uma rodada contra uma cópia do banco como estava quando a
   mensagem foi enviada, para os itens criados a partir de uma mensagem não

@@ -1011,8 +1011,10 @@ The main ones:
   rules and context, claimed a task and recorded its handoff cost US$ 0.014;
   the next one started from that handoff, and the `Stop` hook made it record
   its own before finishing, US$ 0.007, one extra turn.
-- **Fixed cost**: the MCP tool list is ~11 KB (~4k tokens) per session. The
-  brief and the pending handoffs are held to 3,500 tokens when written, each
+- **Fixed cost**: the MCP tool list (names, descriptions and argument
+  schemas) is ~32 KB per session with its 26 tools (24/12/2026): ~11k tokens
+  at the 2.81 characters per token of the English README, ~14k at the 2.2 of
+  nomd's estimate (both below). It was ~11 KB with 19 tools. The brief and the pending handoffs are held to 3,500 tokens when written, each
   message gets up to 2,000, and an unrelated message injects nothing.
 - **Against the same memory in markdown** (this repository, 07/12/2026, real
   token counts): the brief and rules as a CLAUDE.md, the 7 open tasks as a
@@ -1020,7 +1022,7 @@ The main ones:
   the last handoff as a HANDOFF.md would cost **18,700 tokens** to load at
   the start of every session, growing with every decision. nomd injected
   **~4,100 tokens per session** over its first 13 sessions, start and every
-  message included (plus the fixed ~4k of the MCP tool list).
+  message included (plus the MCP tool list, a fixed ~4k at the time).
 - **Relevance judge, Jev against Haiku** (08/12/2026): 14 real messages
   from the owner, each run against a copy of the database as it was when
   the message was sent, so items created from a message don't show up in
