@@ -1,5 +1,6 @@
-//! Maintenance commands: verify, branch, backup, import-md, and how the CLI
-//! shows time.
+//! Maintenance commands: `verify`, `branch`, `backup`, `md scan` (with the
+//! note on Claude Code's auto memory `init --hooks` ends with), `import-md`
+//! and `stats`, and how the CLI and the web page show time.
 
 use std::path::{Path, PathBuf};
 

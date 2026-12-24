@@ -1,4 +1,11 @@
-//! `nomd`: command-line interface and MCP server.
+//! `nomd`: one binary with four roles: the command-line interface, the MCP
+//! server (`nomd mcp`), the hooks of the agent's harness (`nomd hook`) and
+//! the local web page (`nomd web`).
+//!
+//! Here are the command line and its dispatch to the modules, and what the
+//! roles share: how times are shown ([`main_on_big_stack`]) and the refusal
+//! of a development build to migrate a database it found by itself
+//! ([`guard_migration`]).
 
 // A command writes its output with `out!`/`outln!` (#376, see `output`).
 #![warn(clippy::print_stdout)]
@@ -511,8 +518,8 @@ enum Command {
         /// The concrete next step for whoever continues.
         #[arg(long, requires = "summary")]
         next: Option<String>,
-        /// Close the pending handoff of this session (its next step is done
-        /// or dropped).
+        /// Close the pending handoff left by session SESSION, usually an
+        /// earlier one (its next step is done or dropped).
         #[arg(long, value_name = "SESSION", conflicts_with = "summary")]
         close: Option<i64>,
     },
@@ -709,11 +716,11 @@ enum Command {
         #[arg(long = "baseline", num_args = 1..)]
         baseline: Vec<PathBuf>,
     },
-    /// Local web page over the database (rules, handoff, to-do, items with
-    /// filters, topics), on 127.0.0.1. It writes only through its forms:
-    /// the owner's answers on Waiting on you, on an item's page its
-    /// fields, status, links and claim (#667), and on Rules each rule
-    /// (#717), as this terminal writes.
+    /// Local web page over the database (rules, handoff, sessions, to-do,
+    /// items with filters, rounds, topics, and docs of every command), on
+    /// 127.0.0.1. It writes only through its forms: the owner's answers on
+    /// Waiting on you, on an item's page its fields, status, links and
+    /// claim (#667), and on Rules each rule (#717), as this terminal writes.
     Web {
         #[arg(long, default_value_t = web::DEFAULT_PORT)]
         port: u16,
