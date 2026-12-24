@@ -176,23 +176,26 @@ pub const SESSION_ENV: &str = "CODEX_SESSION_ID";
 /// Whether this process runs in the shell of Codex's agent, in Codex's
 /// sandbox when the session has one ([`shell_in`] of the environment).
 pub fn in_shell() -> bool {
-    shell_in(|name| std::env::var(name).ok())
+    shell_in(
+        |name| std::env::var(name).ok(),
+        crate::harness::session_from_env(),
+    )
 }
 
-/// Whether the environment `var` gives is the shell of Codex's agent: the
-/// session the command works in (`harness::session_in`, the first of
-/// `harness::SESSION_ENV` with text) is the one [`SESSION_ENV`] names.
-/// Another harness's variable before it, with another session, wins
-/// (review of b8ff3e4): a `CODEX_SESSION_ID` left in a terminal where
+/// Whether the environment `var` gives is the shell of Codex's agent:
+/// `session`, the one the command works in (`harness::session_from_env`),
+/// is the one [`SESSION_ENV`] names. Not when it works in another
+/// harness's (review of b8ff3e4; of several open, the one opened last,
+/// #655): a `CODEX_SESSION_ID` left in a terminal where
 /// Claude Code's agent runs nomd (`CLAUDE_CODE_SESSION_ID`), or under an
 /// adapter's `NOMD_SESSION_ID`, is not Codex's sandbox, and what nomd
 /// fails to write there is said as anywhere else. `NOMD_SESSION_ID` set to
 /// Codex's own session names it: Codex's.
-fn shell_in(var: impl Fn(&str) -> Option<String>) -> bool {
+fn shell_in(var: impl Fn(&str) -> Option<String>, session: Option<String>) -> bool {
     let codexs = var(SESSION_ENV)
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty());
-    codexs.is_some() && crate::harness::session_in(&var) == codexs
+    codexs.is_some() && session == codexs
 }
 
 /// What nomd adds, in the shell of Codex's agent, to the error of a write
@@ -2124,12 +2127,13 @@ mod tests {
                 .iter()
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect();
-            shell_in(move |name| {
+            let var = |name: &str| {
                 pairs
                     .iter()
                     .find(|(k, _)| k == name)
                     .map(|(_, v)| v.clone())
-            })
+            };
+            shell_in(var, crate::harness::session_in(var))
         };
         let codex = (SESSION_ENV, "019b-cx");
         assert!(shell(&[codex]));
@@ -2157,5 +2161,13 @@ mod tests {
             ("CLAUDE_CODE_SESSION_ID", "cc-1"),
             (SESSION_ENV, "other")
         ]));
+        // #655: Codex's session, opened last, chosen over an inherited one.
+        let var = |name: &str| match name {
+            "CLAUDE_CODE_SESSION_ID" => Some("cc-1".to_owned()),
+            SESSION_ENV => Some("019b-cx".to_owned()),
+            _ => None,
+        };
+        assert!(shell_in(var, Some("019b-cx".to_owned())));
+        assert!(!shell_in(var, Some("cc-1".to_owned())));
     }
 }

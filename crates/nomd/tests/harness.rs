@@ -1100,10 +1100,11 @@ fn a_hook_given_a_database_that_is_not_there_fails_as_claude_codes_does() {
 }
 
 /// #648: the agent's commands work in the session its harness names in the
-/// environment, read in the list's order (`harness::SESSION_ENV`): nomd's
-/// own variable first, then Claude Code's, Kimi Code's, OpenCode's and
-/// Codex's (#649: `CODEX_SESSION_ID`, its hooks' `session_id`, not a
-/// subagent's `CODEX_THREAD_ID`); one set but blank is passed over.
+/// environment (`harness::SESSION_ENV`): nomd's own variable first, then
+/// Claude Code's, Kimi Code's, OpenCode's and Codex's (#649:
+/// `CODEX_SESSION_ID`, its hooks' `session_id`, not a subagent's
+/// `CODEX_THREAD_ID`); one set but blank is passed over. Of several
+/// harnesses', the session opened last (#655).
 #[test]
 fn the_agents_commands_join_the_session_their_harness_names() {
     let dir = tempfile::tempdir().unwrap();
@@ -1129,7 +1130,7 @@ fn the_agents_commands_join_the_session_their_harness_names() {
                 ("KIMI_CODE_SESSION_ID", "kimi-b"),
                 ("CLAUDE_CODE_SESSION_ID", "cc-a"),
             ],
-            "session-1",
+            "session-3",
         ),
         (
             4,
@@ -1145,7 +1146,7 @@ fn the_agents_commands_join_the_session_their_harness_names() {
                 ("OPENCODE_SESSION_ID", "oc-c"),
                 ("KIMI_CODE_SESSION_ID", "kimi-b"),
             ],
-            "session-2",
+            "session-3",
         ),
         (
             6,
@@ -1166,7 +1167,7 @@ fn the_agents_commands_join_the_session_their_harness_names() {
                 ("CODEX_SESSION_ID", "019b-cx-e"),
                 ("OPENCODE_SESSION_ID", "oc-c"),
             ],
-            "session-3",
+            "session-5",
         ),
     ] {
         let out = ok(d, &db, &["start", &item.to_string()], env);
@@ -1175,6 +1176,40 @@ fn the_agents_commands_join_the_session_their_harness_names() {
             "{env:?}: {out}"
         );
     }
+}
+
+/// #655: a Kimi Code started from the shell of Claude Code's agent has both
+/// variables: its agent's commands, the handoff too, work in Kimi Code's
+/// session, opened last. Once that one ended, or when it is not open here,
+/// the one still open; with none open, the first variable is the one named.
+#[test]
+fn a_harness_started_from_anothers_shell_works_in_its_own_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = project(d, &["A", "B"]);
+    let input = |s: &str| json!({"session_id": s, "cwd": d.to_str().unwrap(), "source": "startup"});
+    hook(d, &db, None, "session-start", &input("cc-out"));
+    hook(d, &db, Some("kimi"), "session-start", &input("k-in"));
+    let both = [
+        ("CLAUDE_CODE_SESSION_ID", "cc-out"),
+        ("KIMI_CODE_SESSION_ID", "k-in"),
+    ];
+    let start = |item: &str, env: &[(&str, &str)], holder: &str| {
+        let out = ok(d, &db, &["start", item], env);
+        let claimed = format!("#{item} -> in_progress, claimed by {holder}\n");
+        assert!(out.starts_with(&claimed), "{out}");
+    };
+    start("1", &both, "session-2");
+    let handoff = ["handoff", "--summary", "done", "--next", "more"];
+    let out = ok(d, &db, &handoff, &both);
+    assert!(out.starts_with("session 2 recorded"), "{out}");
+
+    hook(d, &db, Some("kimi"), "session-end", &input("k-in"));
+    start("2", &both, "session-1");
+    hook(d, &db, None, "session-end", &input("cc-out"));
+    let out = run(d, &db, &handoff, "", &both);
+    let said = String::from_utf8(out.stdout).unwrap();
+    assert!(said.contains("a session of its own"), "{said}");
 }
 
 /// #651: an OpenCode subagent is a session of its own there, whose id is

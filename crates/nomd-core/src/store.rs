@@ -5997,6 +5997,33 @@ impl Store {
         Ok(id)
     }
 
+    /// Which of `external_ids` leads to the session opened last among those
+    /// still open, without joining it (#655): an agent whose environment
+    /// names several sessions, its own and those inherited from the harness
+    /// it was started from. An id is a session's, or a subagent's that the
+    /// hooks recorded as the origin of its calls ([`Store::call_origin`],
+    /// #651). `None` when none leads to an open session. A session resumed
+    /// keeps its place: it was opened when it first started.
+    pub fn newest_open_among<'a>(&self, external_ids: &'a [String]) -> Result<Option<&'a str>> {
+        let mut newest: Option<(i64, &str)> = None;
+        for ext in external_ids {
+            let id: Option<i64> = self.conn.query_row(
+                "SELECT COALESCE(
+                    (SELECT id FROM sessions WHERE external_id = ?1 AND ended_at IS NULL),
+                    (SELECT s.id FROM tool_calls c JOIN sessions s ON s.id = c.session_id
+                      WHERE c.tool_use_id = ?1 AND s.ended_at IS NULL))",
+                [ext.trim()],
+                |r| r.get(0),
+            )?;
+            if let Some(id) = id
+                && newest.is_none_or(|(n, _)| id > n)
+            {
+                newest = Some((id, ext));
+            }
+        }
+        Ok(newest.map(|(_, ext)| ext))
+    }
+
     /// The actor's session. If it has none, or its session has ended, it
     /// joins the newest open session Claude Code's hooks started for the
     /// same worktree; failing that, it starts a new one: see

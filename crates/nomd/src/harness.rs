@@ -91,13 +91,14 @@
 //! the middle of a turn: the start hook opens the new context window there
 //! as in Claude Code.
 //!
-//! The session a command or the MCP server runs in comes from the first of
-//! [`SESSION_ENV`] set ([`session_from_env`]), in that order: a variable
-//! of nomd's own, which an adapter may set, then each
-//! harness's. A harness started from another's shell inherits that one's
-//! variable: the first in the list wins, so an adapter sets the neutral
-//! one; the MCP server knows its harness (`--harness`) and passes over the
-//! others' ([`Harness::session_env`], #655). The processes nomd starts (the judges' `claude -p`, the summary)
+//! The session a command or the MCP server runs in comes from
+//! [`SESSION_ENV`]: a variable of nomd's own, which an adapter may set and
+//! which wins, then each harness's. A harness started from another's shell
+//! inherits that one's variable (#655): of several, a command takes the one
+//! whose session was opened last in the database and is still open,
+//! usually the inner harness's ([`sessions_from_env`], [`work_in`]), or the
+//! first in the list when none is open; the MCP server knows its harness
+//! (`--harness`) and passes over the others' ([`Harness::session_env`]). The processes nomd starts (the judges' `claude -p`, the summary)
 //! go without any of them ([`without_session`]): they are no session's.
 //! A tool call can also name its session in `_meta` ([`session_from_meta`]:
 //! [`META_SESSION`] for any harness, Codex's `sessionId` for Codex's
@@ -124,6 +125,7 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use clap::ValueEnum;
@@ -532,9 +534,9 @@ pub const CODEX_SESSION_END_WAIT: Duration = Duration::from_secs(2);
 /// shell, the root's and a subagent's. Codex gives it to the commands the
 /// agent runs, not to the MCP server, which takes the session from each
 /// call's `_meta`. A Codex started from a Claude Code session's shell
-/// passes that one's `CLAUDE_CODE_SESSION_ID` on too, which comes first:
-/// its agent's nomd then works in that session, and is not taken for
-/// Codex's agent's (`codex::in_shell`, #663).
+/// passes that one's `CLAUDE_CODE_SESSION_ID` on too: its agent's nomd
+/// works in the session opened last of the two ([`work_in`], #655), and is
+/// taken for Codex's agent's when that is Codex's (`codex::in_shell`, #663).
 pub const SESSION_ENV: [&str; 6] = [
     "NOMD_SESSION_ID",
     "CLAUDE_CODE_SESSION_ID",
@@ -544,10 +546,50 @@ pub const SESSION_ENV: [&str; 6] = [
     "DSH_SESSION_ID",
 ];
 
-/// The session this command runs in, from its environment
-/// ([`SESSION_ENV`]); the MCP server's is [`Harness::session_from_env`].
+/// The session this command works in, once chosen among several
+/// ([`work_in`]).
+static CHOSEN: OnceLock<String> = OnceLock::new();
+
+/// The session this command runs in, from its environment: the one chosen
+/// among those it names ([`work_in`]), or before that, and when none of
+/// them is open, the first of [`SESSION_ENV`]. The MCP server's is
+/// [`Harness::session_from_env`].
 pub fn session_from_env() -> Option<String> {
-    session_in(|name| std::env::var(name).ok())
+    CHOSEN
+        .get()
+        .cloned()
+        .or_else(|| session_in(|name| std::env::var(name).ok()))
+}
+
+/// The sessions this command's environment names, in [`SESSION_ENV`]'s
+/// order ([`sessions_in`]).
+pub fn sessions_from_env() -> Vec<String> {
+    sessions_in(|name| std::env::var(name).ok())
+}
+
+/// From here on, this command works in `session`, one of
+/// [`sessions_from_env`]: what asks later ([`session_from_env`],
+/// `codex::in_shell`) gets the same answer. The first choice stays.
+pub fn work_in(session: &str) {
+    let _ = CHOSEN.set(session.to_owned());
+}
+
+/// The sessions `var` names, each once: nomd's own variable alone when it
+/// has text (an adapter's word on the session), otherwise every harness's.
+fn sessions_in(var: impl Fn(&str) -> Option<String>) -> Vec<String> {
+    let (own, harnesses) = SESSION_ENV.split_at(1);
+    if let Some(session) = first_in(own, &var) {
+        return vec![session];
+    }
+    let mut sessions = Vec::new();
+    for name in harnesses {
+        if let Some(session) = first_in(&[*name], &var)
+            && !sessions.contains(&session)
+        {
+            sessions.push(session);
+        }
+    }
+    sessions
 }
 
 /// Whether this command runs in DeepSeek Harness's shell: the session comes
@@ -706,6 +748,33 @@ pub(crate) mod tests {
         assert!(only(&["DSH_SESSION_ID"]));
         assert!(!only(&["DSH_SESSION_ID", "CLAUDE_CODE_SESSION_ID"]));
         assert!(!only(&[]));
+    }
+
+    /// #655: every session the environment names, in the list's order, each
+    /// once; nomd's own variable alone.
+    #[test]
+    fn the_environment_names_several_sessions() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            sessions_in(move |name| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| (*v).to_owned())
+            })
+        };
+        assert_eq!(
+            env(&[
+                ("CODEX_SESSION_ID", "cc"),
+                ("KIMI_CODE_SESSION_ID", " k1\n"),
+                ("OPENCODE_SESSION_ID", " "),
+                ("CLAUDE_CODE_SESSION_ID", "cc"),
+                ("NOMD_SESSION_ID", ""),
+            ]),
+            ["cc", "k1"]
+        );
+        let own = env(&[("CLAUDE_CODE_SESSION_ID", "cc"), ("NOMD_SESSION_ID", "n")]);
+        assert_eq!(own, ["n"]);
+        assert!(env(&[]).is_empty());
     }
 
     /// #648: the processes nomd starts go without every variable of the

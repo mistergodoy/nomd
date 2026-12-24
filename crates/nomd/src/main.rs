@@ -1692,16 +1692,18 @@ fn run(cli: Cli, name: &str) -> Result<()> {
     // session's; so does a folder on the way that cannot be read, where it
     // may be. Anyone else: the nearest database (#196), or the error of
     // the folder that hides it.
-    // The MCP server reads only its harness's variable (#655).
-    let session = match cli.command {
-        Command::Mcp { harness } => harness.session_from_env(),
-        _ => harness::session_from_env(),
+    // The MCP server reads only its harness's variable (#655); a command,
+    // every harness's: one started from another's shell has both.
+    let sessions = match cli.command {
+        Command::Mcp { harness } => harness.session_from_env().into_iter().collect(),
+        _ => harness::sessions_from_env(),
     };
+    let named: Vec<&str> = sessions.iter().map(String::as_str).collect();
     let hook::Place {
         db: path,
         dir,
         explicit,
-    } = hook::locate(&cwd, cli.db, session.as_deref(), true, None).map_err(|e| {
+    } = hook::locate(&cwd, cli.db, &named, true, None).map_err(|e| {
         if e.is::<hook::NoDatabase>() {
             anyhow!("no nomd database found here; run `nomd init`")
         } else {
@@ -1740,8 +1742,16 @@ fn run(cli: Cli, name: &str) -> Result<()> {
             | Command::Context { .. }
             | Command::SummarizeSession { .. }
             | Command::Upkeep { .. }
-    ) && let Some(ext) = harness::session_from_env()
+    ) && !sessions.is_empty()
     {
+        // Of several, the one opened last is the inner harness's (#655);
+        // with none open, the first named, as with one.
+        if sessions.len() > 1
+            && let Some(ext) = store.newest_open_among(&sessions)?
+        {
+            harness::work_in(ext);
+        }
+        let ext = harness::session_from_env().unwrap_or_default();
         // An OpenCode subagent's is its own id, not the session's: its start
         // recorded it as the origin of its calls (#651).
         if store.join_open_session(&ext)?.is_none()

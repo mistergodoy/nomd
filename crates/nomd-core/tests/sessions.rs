@@ -26,6 +26,27 @@ fn sessions_are_started_lazily_and_tag_events() {
     assert_eq!(sess.worktree.as_deref(), Some("/repo"));
 }
 
+/// #655: among the sessions an environment names, the one opened last that
+/// is still open; a subagent's id counts as its session, and on a tie the
+/// first named stays.
+#[test]
+fn the_newest_open_session_among_the_named() {
+    let mut s = store();
+    let ids = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+    s.start_session(Some("outer")).unwrap();
+    let inner = s.start_session(Some("inner")).unwrap();
+    s.record_call("kid", Some("kid"), None, None).unwrap();
+    let both = ids(&["outer", "inner"]);
+    assert_eq!(s.newest_open_among(&both).unwrap(), Some("inner"));
+    let kid = ids(&["outer", "gone", "kid", "inner"]);
+    assert_eq!(s.newest_open_among(&kid).unwrap(), Some("kid"));
+    s.close_session(inner, None).unwrap();
+    assert_eq!(s.newest_open_among(&both).unwrap(), Some("outer"));
+    assert_eq!(s.newest_open_among(&kid).unwrap(), Some("outer"));
+    assert_eq!(s.newest_open_among(&ids(&["gone"])).unwrap(), None);
+    assert_eq!(s.newest_open_among(&[]).unwrap(), None);
+}
+
 #[test]
 fn external_id_resumes_the_same_session() {
     let mut s = store();

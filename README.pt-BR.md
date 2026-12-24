@@ -750,9 +750,9 @@ fora o que uma leitura grava de lado (o log da sessão, a leitura que o
 `show` conta, os handoffs que o `nomd handoff` lê), e uma escrita falha
 dizendo para usar as ferramentas MCP do nomd, que o Codex roda fora do
 sandbox e que escrevem. O nomd toma o comando pelo do agente do Codex
-quando a sessão vem do `CODEX_SESSION_ID`: um que ficou num terminal sob a
-variável de outra sessão (`CLAUDE_CODE_SESSION_ID`, `NOMD_SESSION_ID`) não
-muda nada ali. Abrir a pasta do
+quando a sessão vem do `CODEX_SESSION_ID`: um que ficou num terminal,
+enquanto o comando trabalha em outra sessão (`CLAUDE_CODE_SESSION_ID`,
+`NOMD_SESSION_ID`), não muda nada ali. Abrir a pasta do
 banco para o sandbox (`writable_roots = ["<repo>/.git/nomd"]` em
 `[sandbox_workspace_write]`) não funciona no Windows: o Codex (0.178.0, com
 o sandbox elevado ou não) passa a recusar todos os comandos do agente, por
@@ -894,10 +894,13 @@ de ele cair, a mantém aberta até lá.
 | DeepSeek Harness | stdio, `--harness dsh` | ainda não | `DSH_SESSION_ID` |
 | ChatGPT (web) | só servidores remotos: não suportado | nenhum | nenhuma |
 
-Os comandos `nomd` do agente tomam a sessão da primeira que estiver
-definida entre `NOMD_SESSION_ID` (a do nomd, para adaptadores),
-`CLAUDE_CODE_SESSION_ID`, `KIMI_CODE_SESSION_ID`, `OPENCODE_SESSION_ID`,
-`CODEX_SESSION_ID` e `DSH_SESSION_ID`; a chamada de ferramenta que nomeia a
+Os comandos `nomd` do agente tomam a sessão do `NOMD_SESSION_ID` (a do
+nomd, para adaptadores) ou, sem ele, do `CLAUDE_CODE_SESSION_ID`,
+`KIMI_CODE_SESSION_ID`, `OPENCODE_SESSION_ID`, `CODEX_SESSION_ID` e
+`DSH_SESSION_ID`. Um harness aberto do shell de outro tem as duas
+variáveis: vale a sessão aberta por último que ainda está aberta, em geral
+a do harness de dentro (não quando ela é uma sessão antiga retomada); sem
+nenhuma aberta, a primeira nessa ordem. A chamada de ferramenta que nomeia a
 sessão no `_meta`
 (o `ai.opencode/sessionID` do OpenCode, o `openai/session` do ChatGPT, o
 `sessionId` do Codex para o `--harness codex`, o `session_id` do ZCode para

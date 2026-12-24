@@ -735,9 +735,9 @@ records on the side (the session's log, the pull `show` counts, the
 handoffs `nomd handoff` read), and a write fails saying to use nomd's MCP
 tools, which Codex runs outside the sandbox and which write. nomd takes
 its command for Codex's agent's when the session comes from
-`CODEX_SESSION_ID`: one left in a terminal under another session's
-variable (`CLAUDE_CODE_SESSION_ID`, `NOMD_SESSION_ID`) changes nothing
-there. Opening the database's folder to the sandbox
+`CODEX_SESSION_ID`: one left in a terminal, while the command works in
+another session (`CLAUDE_CODE_SESSION_ID`, `NOMD_SESSION_ID`), changes
+nothing there. Opening the database's folder to the sandbox
 (`writable_roots = ["<repo>/.git/nomd"]` under `[sandbox_workspace_write]`)
 does not work on Windows: Codex (0.178.0, elevated sandbox or not) then
 refuses to run any of the agent's commands, a writable folder inside a
@@ -876,10 +876,13 @@ died, keeps it open until then.
 | DeepSeek Harness | stdio, `--harness dsh` | not yet | `DSH_SESSION_ID` |
 | ChatGPT (web) | remote servers only: not supported | none | none |
 
-The agent's `nomd` commands take their session from the first of
-`NOMD_SESSION_ID` (nomd's own, for adapters), `CLAUDE_CODE_SESSION_ID`,
+The agent's `nomd` commands take their session from `NOMD_SESSION_ID`
+(nomd's own, for adapters) or, without it, from `CLAUDE_CODE_SESSION_ID`,
 `KIMI_CODE_SESSION_ID`, `OPENCODE_SESSION_ID`, `CODEX_SESSION_ID` and
-`DSH_SESSION_ID` that is set; a tool call that names its session in `_meta`
+`DSH_SESSION_ID`. A harness started from another's shell has both variables:
+the session opened last that is still open wins, usually the inner
+harness's (not when that one is an older session resumed); with none open,
+the first in that order. A tool call that names its session in `_meta`
 (OpenCode's `ai.opencode/sessionID`, ChatGPT's `openai/session`, Codex's `sessionId` to
 `--harness codex`, ZCode's `session_id` to `--harness zcode`) works in it,
 before any variable, and the server opens it under that id when no hook has

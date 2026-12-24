@@ -965,7 +965,8 @@ fn handle(
     // (#455).
     let new = event == Event::SessionStart
         && matches!(input.source.as_deref(), Some("startup" | "clear"));
-    let place = locate(&cwd, db, (!new).then_some(session), true, Some(until))?;
+    let asked: &[&str] = if new { &[] } else { &[session] };
+    let place = locate(&cwd, db, asked, true, Some(until))?;
     // Found only with git, none of the candidates.
     if let Some((token, marked)) = &compaction
         && !marked.contains(&place.db)
@@ -1876,7 +1877,8 @@ pub(crate) struct Place {
 /// repository's. A session no database knows yet (its start) or that
 /// started inside the nested repository keeps the nearest database, or
 /// has none (#196). The command its agent runs (`CLAUDE_CODE_SESSION_ID`,
-/// #61) finds it the same way (#455); one with no session (`None`: a
+/// #61) finds it the same way (#455), by any of the sessions its
+/// environment names (#655); one with no session (`sessions` empty: a
 /// person at a terminal, or a session that has just started, which no
 /// database knows) the nearest. `git`: the database is found with git
 /// ([`location::find`]); otherwise from the `.git` entries, with git only
@@ -1908,7 +1910,7 @@ pub(crate) struct Place {
 pub(crate) fn locate(
     cwd: &Path,
     db: Option<PathBuf>,
-    session: Option<&str>,
+    sessions: &[&str],
     git: bool,
     until: Option<Instant>,
 ) -> Result<Place> {
@@ -1931,10 +1933,10 @@ pub(crate) fn locate(
         location::git_set_by_env(cwd)
     };
     // Past the folder's own places only for a session.
-    let reach = if session.is_some() {
-        location::Reach::All
-    } else {
+    let reach = if sessions.is_empty() {
         location::Reach::Own
+    } else {
+        location::Reach::All
     };
     let location::Places { list, own } = location::places(cwd, info.as_ref(), reach);
     // Each database once, where it first comes; a place that cannot be
@@ -1962,11 +1964,15 @@ pub(crate) fn locate(
     let mut nearest = None;
     for (first, found) in places {
         let found = found?;
-        let Some(session) = session else {
+        if sessions.is_empty() {
             nearest = first.then_some(found.db);
             break;
-        };
-        if (alone && first) || knows(&found.db, session)? {
+        }
+        let mut known = alone && first;
+        for session in sessions {
+            known = known || knows(&found.db, session)?;
+        }
+        if known {
             return Ok(if first {
                 here(found.db, false)
             } else {
@@ -2383,7 +2389,7 @@ fn open_without_git(
     session: &str,
     until: Instant,
 ) -> Result<(Store, PathBuf)> {
-    let place = locate(cwd, db, Some(session), false, Some(until))?;
+    let place = locate(cwd, db, &[session], false, Some(until))?;
     crate::guard_migration(&place.db, place.explicit, Some(until))?;
     let mut store = Store::open_until(&place.db, Actor::default(), until)
         .with_context(|| format!("opening {}", place.db.display()))?;
@@ -2972,7 +2978,7 @@ mod tests {
             )
             .unwrap();
         let started = Instant::now();
-        let Err(err) = locate(&inner, None, Some("s"), false, Some(soon())) else {
+        let Err(err) = locate(&inner, None, &["s"], false, Some(soon())) else {
             panic!("found");
         };
         quick("the search for the session's database", started, err);
