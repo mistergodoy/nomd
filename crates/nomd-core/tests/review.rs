@@ -2374,6 +2374,37 @@ fn done_and_review_see_the_item_as_their_write_finds_it() {
     assert!(i.resolution.unwrap().starts_with("lexer written elsewhere"));
 }
 
+/// Start reads the item under the lock of its write (#321): work another
+/// process puts to the owner between the call and
+/// its write (here, as the write is about to start) is refused with what it
+/// waits for, not started over it.
+#[test]
+fn start_sees_the_item_as_its_write_finds_it() {
+    use std::sync::{Arc, Mutex};
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("state.db");
+    let mut s = Store::open(&path, Actor::default()).unwrap();
+    s.set_base_branch("main").unwrap();
+    let a = task(&mut s, "Parser");
+    let other = Arc::new(Mutex::new(Store::open(&path, Actor::default()).unwrap()));
+
+    let ask = Mutex::new(Some(Arc::clone(&other)));
+    s.set_interrupt(Some(Arc::new(move || {
+        if let Some(o) = ask.lock().unwrap().take() {
+            o.lock()
+                .unwrap()
+                .ask_owner(a, "which grammar?", &choices(&[("LL", ""), ("LR", "")]))
+                .unwrap();
+        }
+        false
+    })));
+    let e = invalid(s.start_item(Some(a), "session-1"));
+    s.set_interrupt(None);
+    assert!(e.contains("waits on the owner: which grammar?"), "{e}");
+    let i = s.get_item(a).unwrap();
+    assert_eq!((i.status, i.claimed_by), (Status::AwaitingOwner, None));
+}
+
 /// What was submitted for review and not approved is not shown as done
 /// before (#619): returned, put to the owner or discarded. Work done and
 /// reopened is, also after a review of it that a branch discard reverted.

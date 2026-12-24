@@ -1978,10 +1978,20 @@ impl Store {
     /// list (the worktree's focus applies) that no other holder has
     /// ([`Store::start_next`] with no topic). Claims it for `by` and moves
     /// it to in_progress. Returns its id.
+    ///
+    /// The item is read, claimed and moved in one write transaction
+    /// (#321): checked first and claimed after, an item another process
+    /// put to the owner in between was started over the question; and a
+    /// status change that failed left the item claimed and not started.
     pub fn start_item(&mut self, id: Option<i64>, by: &str) -> Result<i64> {
-        let Some(id) = id else {
-            return self.start_next(by, &[], false, false);
-        };
+        match id {
+            Some(id) => self.atomically(|s| s.start_locked(id, by)),
+            None => self.start_next(by, &[], false, false),
+        }
+    }
+
+    /// [`Store::start_item`] of item `id`, under the write lock.
+    fn start_locked(&mut self, id: i64, by: &str) -> Result<i64> {
         // Nothing is claimed for work that cannot start.
         let cur = self.get_item(id)?;
         match cur.status {
@@ -3639,16 +3649,20 @@ impl Writer<'_> {
     }
 
     /// Marks a pending handoff as taken over by session `by` (`None`:
-    /// closed outside a session).
+    /// closed outside a session). One already taken over stays as it is,
+    /// with no event: nothing changed (#321).
     pub(crate) fn take_over(&self, id: i64, by: Option<i64>) -> Result<()> {
         let at: String = self
             .conn
             .query_row(&format!("SELECT {NOW}"), [], |r| r.get(0))?;
-        self.conn.execute(
+        let n = self.conn.execute(
             "UPDATE sessions SET taken_over_at = ?1, taken_over_by = ?2
               WHERE id = ?3 AND taken_over_at IS NULL",
             params![at, by, id],
         )?;
+        if n == 0 {
+            return Ok(());
+        }
         let by = by.map(|b| b.to_string());
         self.event(
             "session",
@@ -6188,8 +6202,15 @@ impl Store {
     }
 
     /// Closes a pending handoff by hand (its next step was done or dropped),
-    /// on behalf of the current session, if any.
+    /// on behalf of the current session, if any. Checked and closed in one
+    /// write transaction (#321): one that another session takes over
+    /// meanwhile is refused, not reported as closed here.
     pub fn close_handoff(&mut self, id: i64) -> Result<()> {
+        self.atomically(|s| s.close_handoff_locked(id))
+    }
+
+    /// [`Store::close_handoff`] under the write lock.
+    fn close_handoff_locked(&mut self, id: i64) -> Result<()> {
         let s = self
             .get_session(id)?
             .filter(|s| s.summary.is_some())

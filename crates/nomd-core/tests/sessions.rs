@@ -916,6 +916,40 @@ fn a_handoff_can_be_closed_by_hand() {
     );
 }
 
+/// Whether the handoff is pending is read under the lock of the write that
+/// closes it (#321): one another session takes over between the call and
+/// its write is refused, and its history keeps that take-over alone.
+#[test]
+fn closing_a_handoff_sees_it_as_its_write_finds_it() {
+    use std::sync::{Arc, Mutex};
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("state.db");
+    let mut s = Store::open(&path, Actor::default()).unwrap();
+    let a = s.record_session("did A", "do B").unwrap();
+    s.set_session(None);
+    let mut other = Store::open(&path, Actor::default()).unwrap();
+    let b = other.start_session(Some("b")).unwrap();
+    let mark = Arc::new(Mutex::new(0));
+
+    let (take, after) = (Mutex::new(Some(other)), Arc::clone(&mark));
+    s.set_interrupt(Some(Arc::new(move || {
+        if let Some(mut o) = take.lock().unwrap().take() {
+            o.close_handoff(a).unwrap();
+            *after.lock().unwrap() = o.event_mark().unwrap();
+        }
+        false
+    })));
+    let e = s.close_handoff(a).unwrap_err().to_string();
+    s.set_interrupt(None);
+    assert!(
+        e.contains(&format!("already taken over by session {b}")),
+        "{e}"
+    );
+    let got = s.get_session(a).unwrap().unwrap();
+    assert_eq!(got.taken_over_by, Some(b));
+    assert_eq!(s.event_mark().unwrap(), *mark.lock().unwrap());
+}
+
 #[test]
 fn the_brief_is_one_text_with_its_history() {
     let mut s = store();
