@@ -564,13 +564,14 @@ nomd context --prompt "fix the upload retry" # mostra o que o juiz aceitou e rec
 - **Nada gravado duas vezes**: antes de um item ser criado, os itens vivos do
   mesmo tipo mais próximos em palavras (até 5) vão ao Jev com ele. Quando o
   Jev o lê como a mesma coisa que um deles, ele não é criado: a resposta
-  nomeia aquele item, para ser complementado no lugar (`update_item`, ou `nomd
+  mostra aquele item, com o começo do corpo (até 1.500 caracteres) para
+  comparar os dois, e ele é complementado no lugar (`update_item`, ou `nomd
   update N --append` na CLI), e o assunto fica num item só. O item é conferido
   antes: um que o nomd recusaria (um segredo, sobretudo, um título vazio, uma
   tag que não é assunto) é recusado antes de qualquer coisa ir ao Jev.
   `not_same_as` (`--not-same-as` na CLI) o cria assim mesmo depois de o agente
-  ter olhado. `nomd similar 12` mostra o que a checagem vê. Com os itens deste
-  projeto, itens novos reescritos a partir de 30 existentes acharam a origem
+  ter comparado os dois. `nomd similar 12` mostra o que a checagem vê. Com os
+  itens deste projeto, itens novos reescritos a partir de 30 existentes acharam a origem
   58 vezes em 60; entre os itens reais, 7% nomearam outro.
 - **Ligações entre itens**: a mesma requisição pergunta quais itens de
   qualquer tipo próximos em palavras (até 6, trabalho concluído incluído) têm

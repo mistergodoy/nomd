@@ -262,6 +262,14 @@ fn a_round_from_the_command_line_asks_the_judge_only_at_the_promotion() {
         out.contains("C1 not promoted: Jev reads it as the same thing"),
         "{out}"
     );
+    // What it is read as comes with the start of its body, if any (#778).
+    assert!(
+        out.contains(
+            "  #1 (0.93) bug: Lexer drops the final token on files without a newline\n    (no \
+             body)\n"
+        ),
+        "{out}"
+    );
     assert!(
         out.contains("nomd round verdict 1 duplicate --item 1"),
         "{out}"

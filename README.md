@@ -544,13 +544,14 @@ nomd context --prompt "fix the upload retry" # shows what the judge kept and dro
   if Jev fails or takes over 10 seconds, the item is created all the same.
 - **Nothing recorded twice**: before an item is created, the live items of
   its kind closest in words (up to 5) go to Jev with it. When Jev reads it
-  as the same thing as one of them, it is not created: the answer names
-  that item, to be complemented instead (`update_item`, or `nomd update N
+  as the same thing as one of them, it is not created: the answer shows
+  that item, with the start of its body (up to 1,500 characters) to compare
+  the two, to be complemented instead (`update_item`, or `nomd update N
   --append` in the CLI), so a subject stays in one item.
   The item is checked first: one nomd would refuse (a secret above all, an
   empty title, a tag that is not a topic) is refused before anything goes
   to Jev. `not_same_as` (`--not-same-as` in the CLI) creates it anyway once the
-  agent has looked. `nomd similar 12` shows what the check sees. With the
+  agent has compared them. `nomd similar 12` shows what the check sees. With the
   items of this project, new items rewritten from 30 existing ones found
   their source 58 times out of 60; among the real items, 7% named another.
 - **Links between items**: the same request asks which items of any kind

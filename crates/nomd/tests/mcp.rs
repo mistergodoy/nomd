@@ -6281,7 +6281,10 @@ fn create_item_refuses_what_the_judge_reads_as_already_recorded() {
     let err = c.refused("create_item", args.clone());
     assert!(
         err.starts_with("not created: Jev reads it as the same thing")
-            && err.contains("#1 (0.93) task: Retry the upload on 503 errors")
+            && err.contains(
+                "#1 (0.93) task: Retry the upload on 503 errors\n  | The upload fails with 503 \
+                 from the server: retry it three times.\nCompare the two."
+            )
             && err.contains("complement it (update_item")
             && err.contains("create it again with not_same_as: [1]"),
         "{err}"

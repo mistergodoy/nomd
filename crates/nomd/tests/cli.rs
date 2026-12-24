@@ -1236,7 +1236,10 @@ fn add_refuses_what_is_already_recorded() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("not created"), "{err}");
     assert!(
-        err.contains("#1 (0.93) task: Retry the upload on 503 errors"),
+        err.contains(
+            "#1 (0.93) task: Retry the upload on 503 errors\n  | The upload fails with 503 from \
+             the server: retry it three times.\nCompare the two."
+        ),
         "{err}"
     );
     assert!(err.contains("--not-same-as 1"), "{err}");

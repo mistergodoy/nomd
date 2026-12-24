@@ -814,8 +814,11 @@ fn promote(store: &mut Store, round: i64, dry_run: bool) -> Result<()> {
                 not_same.extend(&siblings);
                 let same: Vec<String> = f
                     .same(&not_same)
-                    .map(|(i, p)| {
-                        format!("  #{} ({p:.2}) {}: {}", i.id, i.kind, one_line(&i.title))
+                    .flat_map(|(i, p)| {
+                        similar::recorded(i, *p, Via::Cli)
+                            .lines()
+                            .map(|l| format!("  {l}"))
+                            .collect::<Vec<_>>()
                     })
                     .collect();
                 if !same.is_empty() {

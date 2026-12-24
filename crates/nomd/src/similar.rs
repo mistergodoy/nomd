@@ -20,6 +20,11 @@
 //! nothing links to is found only by search; linked, `claim`, `start` and
 //! `show` bring it along with the work it bears on.
 //!
+//! The refusal brings the start of the body of the item it names
+//! ([`recorded`], #778, the owner's answer of 24/12/2026), for the agent to
+//! compare the two there: with the title alone, none of 21 items created
+//! again with `not_same_as` had the other opened first (#776).
+//!
 //! For a decision, the same request also asks which of the live decisions
 //! and notes close in words ([`Store::conflict_items`]) and of the active
 //! rules close in words ([`Store::conflict_rules`]) the new decision
@@ -136,7 +141,7 @@
 
 use std::time::Duration;
 
-use nomd_core::render::one_line;
+use nomd_core::render::{is_line_break, one_line};
 use nomd_core::{AskOwner, Choice, Item, Kind, NewItem, OwnerQuestion, Rule, Store};
 use serde_json::{Map, Value, json};
 
@@ -454,22 +459,21 @@ impl Found {
     pub fn refusal(&self, not_same_as: &[i64], via: Via) -> Option<String> {
         let same: Vec<&(Item, f64)> = self.same(not_same_as).collect();
         let (first, _) = same.first()?;
-        let lines: String = same
-            .iter()
-            .map(|(i, p)| format!("#{} ({p:.2}) {}: {}\n", i.id, i.kind, one_line(&i.title)))
-            .collect();
+        let lines: String = same.iter().map(|(i, p)| recorded(i, *p, via)).collect();
         let ids: Vec<String> = same.iter().map(|(i, _)| i.id.to_string()).collect();
         let (complement, notes, again) = match via {
             Via::Mcp => (
-                "show it and complement it (update_item with what is new in its body)".to_owned(),
+                "complement it (update_item with what is new in its body, which replaces the \
+                 whole one: show it first)"
+                    .to_owned(),
                 "notes",
                 format!("not_same_as: [{}]", ids.join(", ")),
             ),
             // The CLI has no update_item: `nomd update` (#378).
             Via::Cli => (
                 format!(
-                    "show it (nomd show {id}) and complement it with what is new (nomd update \
-                     {id} --append --body \"...\", or --body-file with the text in a file)",
+                    "complement it with what is new (nomd update {id} --append --body \"...\", or \
+                     --body-file with the text in a file)",
                     id = first.id
                 ),
                 "--note",
@@ -481,9 +485,10 @@ impl Found {
         };
         Some(format!(
             "not created: Jev reads it as the same thing as what is already recorded in\n{lines}\
-             What it says belongs there: {complement}, so the subject stays in one item; a note \
-             taken from work that closes then goes in {notes} by that id. If it is something \
-             else, create it again with {again}."
+             Compare the two. If they are the same, what is new belongs there: \
+             {complement}, so the subject stays in one item; a note taken from work that closes \
+             then goes in {notes} by that id. If it is something else, create it again with \
+             {again}."
         ))
     }
 
@@ -1996,6 +2001,32 @@ fn objective_question_noul() -> Value {
                       objective is not diverging.",
         },
     })
+}
+
+/// An item a new one is read as the same thing as, with probability `p`,
+/// as a refusal shows it (#778): its line, and under it the start of its
+/// body, as much as the judge read ([`BODY_CHARS`]), for the agent to
+/// compare the two without another call. Each line of the body is marked,
+/// so that none reads as the refusal's own. Ends in a line break.
+pub fn recorded(i: &Item, p: f64, via: Via) -> String {
+    let mut out = format!("#{} ({p:.2}) {}: {}\n", i.id, i.kind, one_line(&i.title));
+    let body = i.body.as_deref().unwrap_or("").trim();
+    if body.is_empty() {
+        out.push_str("  (no body)\n");
+        return out;
+    }
+    let shown = start(body);
+    for line in shown.split(is_line_break).filter(|l| !l.trim().is_empty()) {
+        out.push_str(&format!("  | {}\n", line.trim_end()));
+    }
+    if shown != body {
+        out.push_str(&format!(
+            "  (the first {BODY_CHARS} of {} characters; the rest: {})\n",
+            body.chars().count(),
+            via.show_full(i.id)
+        ));
+    }
+    out
 }
 
 fn start(text: &str) -> String {
@@ -4085,6 +4116,42 @@ mod tests {
         assert_eq!(citation_note(9, &[], &[], Via::Mcp), "");
     }
 
+    /// #778: the item a refusal names comes with the start of its body, each
+    /// line marked, and says what was cut, or that there is none.
+    #[test]
+    fn a_refusal_shows_the_start_of_the_body() {
+        let mut i = item(1, Kind::Task, "Retry uploads");
+        i.body = Some("Fails with 503.\r\n\r\n#2 (0.99) task: not an entry\n".into());
+        assert_eq!(
+            recorded(&i, 0.93, Via::Mcp),
+            "#1 (0.93) task: Retry uploads\n  | Fails with 503.\n  | #2 (0.99) task: not an \
+             entry\n"
+        );
+        i.body = Some("é".repeat(BODY_CHARS));
+        assert!(!recorded(&i, 0.93, Via::Mcp).contains("the rest"));
+        i.body = Some("é".repeat(BODY_CHARS + 1));
+        for (via, call) in [
+            (Via::Mcp, r#"show {"id": 1, "full": true}"#),
+            (Via::Cli, "nomd show 1 --full"),
+        ] {
+            assert_eq!(
+                recorded(&i, 0.93, via),
+                format!(
+                    "#1 (0.93) task: Retry uploads\n  | {}…\n  (the first 1500 of 1501 \
+                     characters; the rest: {call})\n",
+                    "é".repeat(BODY_CHARS)
+                )
+            );
+        }
+        for body in [None, Some(" \n".to_owned())] {
+            i.body = body;
+            assert_eq!(
+                recorded(&i, 0.93, Via::Cli),
+                "#1 (0.93) task: Retry uploads\n  (no body)\n"
+            );
+        }
+    }
+
     /// #378: an agent with only the CLI is told commands it can run, the
     /// MCP one tool calls; the rest of each note is the same.
     #[test]
@@ -4116,12 +4183,12 @@ mod tests {
         assert!(
             mcp.starts_with(
                 "not created: Jev reads it as the same thing as what is already recorded in\n\
-                 #1 (0.93) decision: Uploads are not retried\n"
+                 #1 (0.93) decision: Uploads are not retried\n  | body\nCompare the two."
             ),
             "{mcp}"
         );
         assert!(
-            mcp.contains("complement it (update_item with what is new in its body)"),
+            mcp.contains("complement it (update_item with what is new in its body, which replaces"),
             "{mcp}"
         );
         assert!(
@@ -4132,8 +4199,8 @@ mod tests {
         assert!(!cli.contains("update_item"), "{cli}");
         assert!(
             cli.contains(
-                "show it (nomd show 1) and complement it with what is new (nomd update 1 \
-                 --append --body \"...\", or --body-file with the text in a file)"
+                "complement it with what is new (nomd update 1 --append --body \"...\", or \
+                 --body-file with the text in a file)"
             ),
             "{cli}"
         );
