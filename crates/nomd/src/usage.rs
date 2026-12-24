@@ -43,8 +43,8 @@ pub const CLI: &[Entry] = &[
         examples: &[
             ex(
                 "nomd init --hooks",
-                "Database plus the Claude Code hooks and the /handoff skill in this worktree.",
-                "O banco, mais os hooks do Claude Code e a skill /handoff nesta worktree.",
+                "Database plus the Claude Code hooks in this worktree.",
+                "O banco, mais os hooks do Claude Code nesta worktree.",
             ),
             ex(
                 "nomd init",

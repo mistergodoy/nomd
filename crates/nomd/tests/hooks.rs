@@ -187,7 +187,7 @@ fn install_merges_into_existing_settings() {
 /// -Encoding UTF8` writes in PowerShell 5.1), empty or only whitespace
 /// takes the hooks, read as Claude Code reads it, and keeps its mark. One
 /// the hooks cannot go into stops `init --hooks` before anything is made:
-/// no database, no skill, the file as it was, and the message says so.
+/// no database, the file as it was, and the message says so.
 #[test]
 fn init_hooks_reads_the_settings_as_claude_code_does() {
     let permissions = r#"{"permissions":{"allow":["Bash(ls)"]}}"#;
@@ -244,10 +244,6 @@ fn init_hooks_reads_the_settings_as_claude_code_does() {
         assert!(err.contains(why), "{raw:?}: {err}");
         assert!(out.stdout.is_empty(), "{raw:?}");
         assert!(!db.exists(), "no database made: {raw:?}");
-        assert!(
-            !d.join(".claude").join("skills").exists(),
-            "no skill made: {raw:?}"
-        );
         assert_eq!(std::fs::read_to_string(&settings).unwrap(), raw);
     }
 }
@@ -1944,22 +1940,60 @@ fn stop_shows_the_owner_what_the_turn_left_waiting_on_them() {
     assert_eq!(hook(d, &db, "stop", input), Value::Null);
 }
 
+/// The handoff skill's file, as every nomd before #521 wrote it.
+const OLD_SKILL: &str = r#"---
+name: handoff
+description: Record this session's nomd handoff now, before a /clear or a break.
+disable-model-invocation: true
+---
+
+Record this session's handoff in nomd now: the user is about to clear the
+conversation (/clear) or stop, and what is not recorded is lost.
+
+1. Call the nomd tool `record_session`: `summary` is what this session did,
+   decided and left unfinished; `next_step` is the concrete next step for
+   whoever continues. Include what is still open from the handoffs this
+   session received: recording takes them over. Without the tool, run
+   `nomd handoff --summary "..." --next "..."`.
+2. Next steps that are real work also go in as tasks (`search` first: no
+   duplicates).
+3. Do not write a handoff file. Then tell the user, in one line, that the
+   handoff is recorded and they can run /clear.
+"#;
+
+/// #521: the MCP server serves the skill; `init --hooks` writes no file, and
+/// takes out the one an earlier nomd wrote, unless it was changed.
 #[test]
-fn init_hooks_installs_the_handoff_skill_once() {
+fn init_hooks_takes_out_the_handoff_skill_file_it_used_to_write() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let db = d.join("state.db");
-    let skill = d.join(".claude/skills/handoff/SKILL.md");
+    let folder = d.join(".claude/skills/handoff");
+    let skill = folder.join("SKILL.md");
 
-    assert!(ok(d, &db, &["init", "--hooks"]).contains("skill installed"));
-    let text = std::fs::read_to_string(&skill).unwrap();
-    assert!(text.starts_with("---\nname: handoff\n"), "{text}");
-    assert!(text.contains("disable-model-invocation: true"));
-    assert!(text.contains("record_session"));
+    assert!(!ok(d, &db, &["init", "--hooks"]).contains("skill"));
+    assert!(!d.join(".claude/skills").exists());
 
-    // The user's own version is kept.
+    for text in [OLD_SKILL.to_owned(), OLD_SKILL.replace('\n', "\r\n")] {
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(&skill, text).unwrap();
+        let out = ok(d, &db, &["init", "--hooks"]);
+        assert!(out.contains("skill file removed"), "{out}");
+        assert!(out.contains("/nomd:handoff"), "{out}");
+        assert!(!folder.exists());
+    }
+
+    // What else is in the folder stays.
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(&skill, OLD_SKILL).unwrap();
+    std::fs::write(folder.join("more.md"), "mine").unwrap();
+    ok(d, &db, &["init", "--hooks"]);
+    assert!(!skill.exists() && folder.join("more.md").exists());
+
+    // So does the user's own version.
     std::fs::write(&skill, "mine").unwrap();
-    assert!(!ok(d, &db, &["init", "--hooks"]).contains("skill installed"));
+    let out = ok(d, &db, &["init", "--hooks"]);
+    assert!(out.contains("skill file kept"), "{out}");
     assert_eq!(std::fs::read_to_string(&skill).unwrap(), "mine");
 }
 

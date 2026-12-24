@@ -146,6 +146,8 @@
 //! `todo` or when it calls again (the owner's answer on #314: left so).
 //! `create_item` writes after its judges: what is left is the few
 //! milliseconds of the write and the reads after it.
+//!
+//! Besides the tools, it serves the handoff skill (`skill.rs`, #521).
 
 use std::collections::BTreeMap;
 use std::panic::AssertUnwindSafe;
@@ -3383,10 +3385,55 @@ impl ServerHandler for Nomd {
         }
     }
 
+    async fn list_skills(
+        &self,
+        _: Option<rmcp::model::PaginatedRequestParams>,
+        _: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::ListSkillsResult, rmcp::ErrorData> {
+        Ok(rmcp::model::ListSkillsResult::with_all_items(vec![
+            crate::skill::entry(),
+        ]))
+    }
+
+    async fn get_skill(
+        &self,
+        request: rmcp::model::GetSkillRequestParams,
+        _: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::GetSkillResult, rmcp::ErrorData> {
+        if request.uri != crate::skill::URI {
+            return Err(rmcp::ErrorData::invalid_params(
+                format!("no skill at {}", request.uri),
+                None,
+            ));
+        }
+        Ok(rmcp::model::GetSkillResult::new(crate::skill::entry()))
+    }
+
+    /// The skill's file, the one resource there is.
+    async fn read_resource(
+        &self,
+        request: rmcp::model::ReadResourceRequestParams,
+        _: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::ReadResourceResponse, rmcp::ErrorData> {
+        use rmcp::model::{ReadResourceResult, ResourceContents};
+        if request.uri != crate::skill::URI {
+            return Err(rmcp::ErrorData::resource_not_found(
+                format!("no resource at {}", request.uri),
+                None,
+            ));
+        }
+        let file = ResourceContents::text(crate::skill::text(), request.uri)
+            .with_mime_type("text/markdown");
+        Ok(ReadResourceResult::new(vec![file]).into())
+    }
+
     fn get_info(&self) -> rmcp::model::ServerConfig {
         rmcp::model::ServerConfig::new(
             rmcp::model::ServerCapabilities::builder()
                 .enable_tools()
+                // The Skills extension rides on resources.
+                .enable_resources()
+                .enable_skills()
                 .build(),
         )
         .with_server_info(rmcp::model::Implementation::new(

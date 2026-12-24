@@ -650,12 +650,18 @@ claude mcp add nomd -- nomd mcp      # as ferramentas MCP para o agente
 Já usa arquivos markdown? A próxima seção leva o conteúdo deles para o banco.
 
 O `init --hooks` também desliga a memória automática do Claude Code naquele
-projeto, para o banco ser a única memória (`--keep-auto-memory` a mantém), e
-acrescenta uma skill `/handoff` em `.claude/skills/handoff/`: digite
-`/handoff` antes do `/clear` e o agente grava o handoff enquanto ainda tem o
-contexto. Um arquivo que já exista ali nunca é sobrescrito. O que a memória
-automática já guarda do projeto também deixa de ser carregado: o `init` avisa,
-e o `nomd md scan` (próxima seção) converte isso também.
+projeto, para o banco ser a única memória (`--keep-auto-memory` a mantém). O
+que a memória automática já guarda do projeto também deixa de ser carregado: o
+`init` avisa, e o `nomd md scan` (próxima seção) converte isso também.
+
+O servidor MCP também traz uma skill: digite `/nomd:handoff` antes do `/clear`
+e o agente grava o handoff enquanto ainda tem o contexto. Ela pede o Claude
+Code 2.1.331 ou mais novo, onde as [skills de servidores
+MCP](https://code.claude.com/docs/en/mcp#use-skills-from-mcp-servers) estão
+disponíveis (no `claude -p`, por exemplo, não); sem ela, peça ao agente que
+grave o handoff. As versões anteriores do nomd gravavam a skill em
+`.claude/skills/handoff/`: o `init --hooks` remove esse arquivo se ele está
+como o nomd o gravou, e mantém o que você editou.
 
 Os hooks são gravados na forma exec (`"command": "nomd", "args": ["hook",
 "<evento>"]`), que o Claude Code 2.1.139 ou mais novo inicia sem shell no

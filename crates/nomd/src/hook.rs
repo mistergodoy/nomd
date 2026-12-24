@@ -78,8 +78,8 @@
 //!   end (#703). Claude Code has no hook before `/clear` in which the
 //!   agent can still act (its SessionEnd cannot block, and the model never
 //!   sees its output), so the handoff must already be current when a turn
-//!   ends; the `/handoff` skill that `init --hooks` installs asks for one
-//!   by hand. When the turn left items waiting on the owner (#554), it
+//!   ends; the `/nomd:handoff` skill the MCP server serves (`skill.rs`)
+//!   asks for one by hand. When the turn left items waiting on the owner (#554), it
 //!   also shows them to the owner, without blocking: a `systemMessage`
 //!   with each question and its alternatives ([`owner_notice`]).
 //! - `pre-compact` (PreCompact, manual or automatic): prints instructions
@@ -2408,32 +2408,6 @@ fn context_output(event: Event, text: &str) -> Option<String> {
         .to_string()
     })
 }
-
-/// Where `init --hooks` writes the `/handoff` skill, under the worktree.
-pub const HANDOFF_SKILL_PATH: [&str; 4] = [".claude", "skills", "handoff", "SKILL.md"];
-
-/// The `/handoff` skill: the user asks for the handoff before a `/clear`,
-/// the one moment no hook gives the agent. Only the user invokes it.
-pub const HANDOFF_SKILL: &str = "\
----
-name: handoff
-description: Record this session's nomd handoff now, before a /clear or a break.
-disable-model-invocation: true
----
-
-Record this session's handoff in nomd now: the user is about to clear the
-conversation (/clear) or stop, and what is not recorded is lost.
-
-1. Call the nomd tool `record_session`: `summary` is what this session did,
-   decided and left unfinished; `next_step` is the concrete next step for
-   whoever continues. Include what is still open from the handoffs this
-   session received: recording takes them over. Without the tool, run
-   `nomd handoff --summary \"...\" --next \"...\"`.
-2. Next steps that are real work also go in as tasks (`search` first: no
-   duplicates).
-3. Do not write a handoff file. Then tell the user, in one line, that the
-   handoff is recorded and they can run /clear.
-";
 
 /// The program a nomd hook runs.
 pub(crate) const PROGRAM: &str = "nomd";

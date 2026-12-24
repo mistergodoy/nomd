@@ -195,6 +195,85 @@ impl Client {
     }
 }
 
+/// #521: the handoff skill over MCP (SEP-2640), as a client of the
+/// 2026-07-28 revision asks for it: no `initialize`, the version and the
+/// client in each request's `_meta`. The client refuses a skill whose file
+/// does not match the entry, so what they say is compared here.
+#[test]
+fn the_handoff_skill_is_served_over_mcp() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    drop(Store::open(&db, Actor::default()).unwrap());
+    let mut c = Client::spawn(&db);
+    let mut ask = |method: &str, mut params: Value| {
+        params["_meta"] = json!({
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": {"name": "nomd-test", "version": "0"},
+            "io.modelcontextprotocol/clientCapabilities": {}
+        });
+        c.request(method, params)
+    };
+
+    let found = ask("server/discover", json!({}));
+    let capabilities = &found["result"]["capabilities"];
+    assert!(capabilities["tools"].is_object(), "{found}");
+    assert!(capabilities["resources"].is_object(), "{found}");
+    assert!(
+        capabilities["extensions"]["io.modelcontextprotocol/skills"].is_object(),
+        "{found}"
+    );
+
+    let uri = "skill://handoff/SKILL.md";
+    let listed = ask("skills/list", json!({}));
+    let skills = listed["result"]["skills"].as_array().unwrap();
+    assert_eq!(skills.len(), 1, "{listed}");
+    let skill = &skills[0];
+    assert_eq!(skill["uri"], uri);
+    let got = ask("skills/get", json!({"uri": uri}));
+    assert_eq!(&got["result"]["skill"], skill, "{got}");
+
+    let read = ask("resources/read", json!({"uri": uri}));
+    let file = &read["result"]["contents"][0];
+    assert_eq!(file["mimeType"], "text/markdown", "{read}");
+    let text = file["text"].as_str().unwrap();
+    assert!(text.contains("record_session"), "{text}");
+    let manifest = &skill["resources"];
+    assert_eq!(manifest.as_array().unwrap().len(), 1, "{manifest}");
+    assert_eq!(
+        manifest[0],
+        json!({
+            "uri": uri,
+            "digest": rmcp::model::sha256_digest(text.as_bytes()),
+            "size": text.len()
+        })
+    );
+    // The frontmatter, one `key: value` a line, field by field.
+    let head = text
+        .strip_prefix("---\n")
+        .and_then(|t| t.split_once("\n---\n"))
+        .unwrap()
+        .0;
+    let fields: serde_json::Map<String, Value> = head
+        .lines()
+        .map(|l| {
+            let (key, value) = l.split_once(": ").unwrap();
+            let value = match value {
+                "true" => json!(true),
+                text => json!(text),
+            };
+            (key.to_owned(), value)
+        })
+        .collect();
+    assert_eq!(skill["frontmatter"], Value::Object(fields));
+    assert_eq!(skill["frontmatter"]["disable-model-invocation"], true);
+
+    for method in ["skills/get", "resources/read"] {
+        let none = ask(method, json!({"uri": "skill://other/SKILL.md"}));
+        assert_eq!(none["error"]["code"], -32602, "{method}: {none}");
+    }
+    c.close();
+}
+
 #[test]
 fn full_agent_flow_over_stdio() {
     let dir = tempfile::tempdir().unwrap();

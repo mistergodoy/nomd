@@ -29,6 +29,7 @@ mod relevance;
 mod round;
 mod session_dbs;
 mod similar;
+mod skill;
 mod summary;
 mod upkeep;
 mod usage;
@@ -77,8 +78,7 @@ enum Command {
     ))]
     Init {
         /// Also install the Claude Code hooks in .claude/settings.local.json
-        /// of this worktree, and the /handoff skill in .claude/skills/ (as
-        /// `--harness claude`).
+        /// of this worktree (as `--harness claude`).
         #[arg(long)]
         hooks: bool,
         /// Set nomd up for this agent harness too (repeatable): `claude`
@@ -1641,7 +1641,7 @@ fn run(cli: Cli, name: &str) -> Result<()> {
         guard_migration(&path, explicit, None)?;
         let actor = actor_in(&cwd)?;
         // Read before anything is made: settings the hooks cannot go into
-        // stop `init --hooks` with no database and no skill made (#375);
+        // stop `init --hooks` with no database made (#375);
         // Codex's files too (#649).
         let settings = claude.then(|| LocalSettings::read(&cwd)).transpose()?;
         let codex = set
@@ -3152,7 +3152,7 @@ fn ensure_shell_hook(root: &Path, db: &Path, triggers: &[nomd_core::RuleTrigger]
 /// where `init --hooks` installs the hooks, read before anything is made
 /// (#375).
 struct LocalSettings {
-    /// The worktree's root, where the `/handoff` skill goes too.
+    /// The worktree's root, where an earlier nomd wrote the handoff skill too.
     root: PathBuf,
     path: PathBuf,
     /// What is in it; an empty object when there is no file, or nothing
@@ -3194,8 +3194,8 @@ impl LocalSettings {
 }
 
 /// Adds the nomd hooks to the worktree's `.claude/settings.local.json`
-/// ([`LocalSettings`]), keeping whatever else is there, and the `/handoff`
-/// skill.
+/// ([`LocalSettings`]), keeping whatever else is there, and takes out the
+/// handoff skill's file of an earlier nomd.
 fn install_hooks(settings: LocalSettings, no_auto_memory: bool, shell: bool) -> Result<()> {
     let LocalSettings {
         root,
@@ -3203,7 +3203,7 @@ fn install_hooks(settings: LocalSettings, no_auto_memory: bool, shell: bool) -> 
         value: mut settings,
         bom,
     } = settings;
-    install_handoff_skill(&root)?;
+    retire_handoff_skill(&root)?;
     let hook::Installed { added, converted } = hook::install(&mut settings, shell)
         .with_context(|| format!("updating {}", path.display()))?;
     // Claude Code's auto memory would be a second memory beside the
@@ -3246,25 +3246,23 @@ fn install_hooks(settings: LocalSettings, no_auto_memory: bool, shell: bool) -> 
     Ok(())
 }
 
-/// Writes the `/handoff` skill under the worktree's `.claude/skills/`. An
-/// existing file is never overwritten: it may be the user's own skill, or
-/// one they edited.
-fn install_handoff_skill(root: &Path) -> Result<()> {
-    let path = hook::HANDOFF_SKILL_PATH
-        .iter()
-        .fold(root.to_path_buf(), |p, part| p.join(part));
-    if path.exists() {
-        return Ok(());
+/// Takes out the handoff skill's file an earlier `init --hooks` wrote: the
+/// MCP server serves the skill now ([`skill`], #521). One that is not as
+/// nomd wrote it stays, and is named.
+fn retire_handoff_skill(root: &Path) -> Result<()> {
+    match skill::retire_file(root)? {
+        Some(skill::Retired::Removed(path)) => outln!(
+            "skill file removed: {} (the MCP server serves it now, as /nomd:handoff: Claude Code \
+             2.1.331 or newer)",
+            path.display()
+        ),
+        Some(skill::Retired::Kept(path)) => outln!(
+            "skill file kept, not as nomd wrote it: {} (the MCP server serves nomd's as \
+             /nomd:handoff, Claude Code 2.1.331 or newer; delete the file if you do not want both)",
+            path.display()
+        ),
+        None => {}
     }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    }
-    std::fs::write(&path, hook::HANDOFF_SKILL)
-        .with_context(|| format!("writing {}", path.display()))?;
-    outln!(
-        "skill installed: {} (type /handoff before /clear to record the handoff)",
-        path.display()
-    );
     Ok(())
 }
 
