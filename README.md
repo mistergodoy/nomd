@@ -503,7 +503,8 @@ nomd context --prompt "fix the upload retry" # shows what the judge kept and dro
   - On work returned from review: the item's title and whole body, what was
     submitted and what the review found missing. The same
     `NOMD_KIND_JUDGE=off`.
-  - On a new topic: the names and descriptions of the topics.
+  - On a new topic, or a new description or alias of one: the names,
+    aliases and descriptions of the topics, the new ones included.
     `NOMD_JUDGE=off`.
 
   Two parts go to Anthropic, through the Claude Code CLI: the topics, when
@@ -520,11 +521,11 @@ nomd context --prompt "fix the upload retry" # shows what the judge kept and dro
   (or what is left of the message hook's time, if less), the message keeps
   the mechanical selection.
 - **Topics too**: with the key, Jev is also the judge that compares a new
-  topic with the existing ones. Without it, Haiku through the Claude Code
-  CLI does it, as before; `NOMD_JUDGE=claude` keeps Haiku with the key
-  (and a Claude model in `NOMD_JUDGE_MODEL` needs it), `NOMD_JUDGE=jev`
-  wants Jev only, `NOMD_JUDGE=off` turns the check off. Only topic names
-  and descriptions go out.
+  topic, description or alias with the existing topics. Without it, Haiku
+  through the Claude Code CLI does it, as before; `NOMD_JUDGE=claude` keeps
+  Haiku with the key (and a Claude model in `NOMD_JUDGE_MODEL` needs it),
+  `NOMD_JUDGE=jev` wants Jev only, `NOMD_JUDGE=off` turns the check off.
+  Only topic names, aliases and descriptions go out.
 - **A second opinion on new items**: when an item is created
   (`create_item`, `nomd add`), Jev reads its title and whole body, before
   the item is written and at the same time as the check below: a creation
@@ -1448,9 +1449,9 @@ characters / 3 counted about 20% too few. `nomd calibrate` measures it again.
 
 ```sh
 cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items --locked
 ```
 
 The CI runs the same four. Without `--document-private-items`, `cargo doc`
@@ -1469,8 +1470,8 @@ checks in `verify.rs`, topics in `topics.rs`, the page in `web.rs`
 A development build (a debug build, or one run from `target/`) does not
 migrate the database it finds by itself: once migrated, the installed nomd
 that your hooks run could no longer open it. Point it at a copy with `--db`
-or `NOMD_DB`, install the build first (`cargo install --path crates/nomd`),
-or set `NOMD_ALLOW_MIGRATE=1`.
+or `NOMD_DB`, install the build first
+(`cargo install --locked --path crates/nomd`), or set `NOMD_ALLOW_MIGRATE=1`.
 
 ## License
 

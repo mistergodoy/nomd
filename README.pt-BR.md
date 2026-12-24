@@ -522,8 +522,8 @@ nomd context --prompt "fix the upload retry" # mostra o que o juiz aceitou e rec
   - Num trabalho devolvido da revisão: o título e o corpo inteiro do item, o
     que foi enviado e o que a revisão achou faltando. O mesmo
     `NOMD_KIND_JUDGE=off`.
-  - Num assunto novo: os nomes e as descrições dos assuntos.
-    `NOMD_JUDGE=off`.
+  - Num assunto novo, ou numa descrição ou apelido novo de um: os nomes,
+    os apelidos e as descrições dos assuntos, com os novos. `NOMD_JUDGE=off`.
 
   Duas partes vão para a Anthropic, pela CLI do Claude Code: os assuntos,
   quando não há chave (também `NOMD_JUDGE=off`), e, com a chave ou sem ela, o
@@ -539,11 +539,12 @@ nomd context --prompt "fix the upload retry" # mostra o que o juiz aceitou e rec
   15 segundos (ou do que sobra do tempo do hook da mensagem, se for menos), a
   mensagem fica com a seleção mecânica.
 - **Assuntos também**: com a chave, o Jev também é o juiz que compara um
-  assunto novo com os existentes. Sem ela, quem compara é o Haiku pela CLI
-  do Claude Code, como antes; `NOMD_JUDGE=claude` mantém o Haiku com a
-  chave (e um modelo do Claude no `NOMD_JUDGE_MODEL` precisa dele),
-  `NOMD_JUDGE=jev` quer só o Jev, `NOMD_JUDGE=off` desliga a checagem. Só os
-  nomes e as descrições dos assuntos saem.
+  assunto, uma descrição ou um apelido novo com os assuntos existentes. Sem
+  ela, quem compara é o Haiku pela CLI do Claude Code, como antes;
+  `NOMD_JUDGE=claude` mantém o Haiku com a chave (e um modelo do Claude no
+  `NOMD_JUDGE_MODEL` precisa dele), `NOMD_JUDGE=jev` quer só o Jev,
+  `NOMD_JUDGE=off` desliga a checagem. Só os nomes, os apelidos e as
+  descrições dos assuntos saem.
 - **Uma segunda opinião sobre itens novos**: quando um item é criado
   (`create_item`, `nomd add`), o Jev lê o título e o corpo inteiro, antes de o
   item ser gravado e ao mesmo tempo que a checagem abaixo: a criação espera a
@@ -1481,9 +1482,9 @@ mede de novo.
 
 ```sh
 cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items --locked
 ```
 
 O CI roda os mesmos quatro. Sem o `--document-private-items`, o `cargo doc`
@@ -1503,8 +1504,8 @@ de branches em `branch.rs`, as checagens em `verify.rs`, os assuntos em
 Um build de desenvolvimento (um build de debug, ou um rodado de `target/`) não
 migra sozinho o banco que encontra: depois de migrado, o nomd instalado que os
 seus hooks rodam não o abriria mais. Aponte-o para uma cópia com `--db` ou
-`NOMD_DB`, instale o build antes (`cargo install --path crates/nomd`), ou
-defina `NOMD_ALLOW_MIGRATE=1`.
+`NOMD_DB`, instale o build antes (`cargo install --locked --path crates/nomd`),
+ou defina `NOMD_ALLOW_MIGRATE=1`.
 
 ## Licença
 

@@ -149,8 +149,9 @@ const RETRY_WAIT: Duration = Duration::from_secs(1);
 
 /// POSTs a request to the System One API; retries once on 429 (rate
 /// limit) and 529 (overloaded), as TypeSafe asks. Also used by the
-/// relevance judge (`relevance.rs`), the kind judge (`kind_judge.rs`) and
-/// the check for an item already recorded (`similar.rs`).
+/// relevance judge (`relevance.rs`), the kind judge (`kind_judge.rs`), the
+/// check for an item already recorded (`similar.rs`) and the priority of
+/// work a review returns (`priority_judge.rs`).
 ///
 /// `timeout` is the whole call's, the retry included (#388): the retry
 /// gets only what the first try left, and is made only when, after the

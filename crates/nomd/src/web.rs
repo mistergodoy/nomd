@@ -202,9 +202,11 @@ pub fn serve(store: Store, port: u16, writes: Writes) -> Result<()> {
 
 /// The database at `path`, read-only, for one request; or the page that
 /// says why not. Opened by the time the page was started, what a request
-/// finds otherwise is most often a newer nomd's doing (#429).
+/// finds otherwise is most often a newer nomd's doing (#429). Why goes to
+/// the terminal too, as an image that cannot be read does (#783).
 fn read(path: &Path) -> std::result::Result<Store, Page> {
     Store::open_read_only(path).map_err(|e| {
+        eprintln!("nomd web: opening the database: {e}");
         let restart = match e {
             Error::SchemaTooNew { .. } | Error::Invalid(_) => {
                 "\nIf nomd was updated since this page was started, stop nomd web (Ctrl+C) and \
@@ -1184,8 +1186,9 @@ fn start(store: &Store) -> Res {
              objective, the always-on rules and the pending handoffs in full; the other open \
              sessions; the work in progress, in review, waiting on you or on something outside \
              and the first to-do items (at least 5, most urgent, then oldest) as one title line \
-             each. Not shown here: the current time, what is due soon, the Markdown files to \
-             convert and one line for each rule that is not always on (they are on Rules).",
+             each. Not shown here: the current time, what is due soon, the \"needs attention\" \
+             section (what nomd verify found), the Markdown files to convert and one line for \
+             each rule that is not always on (they are on Rules).",
         ),
         &c,
     ))

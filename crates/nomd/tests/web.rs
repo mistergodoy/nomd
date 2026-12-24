@@ -57,6 +57,11 @@ fn get(port: u16, target: &str) -> String {
 
 /// Starts `nomd web` on a free port; returns the server and the port.
 fn serve(d: &Path, db: &Path) -> (Server, u16) {
+    serve_saying(d, db, Stdio::inherit())
+}
+
+/// [`serve`], with what it says on the terminal's stderr going to `stderr`.
+fn serve_saying(d: &Path, db: &Path, stderr: Stdio) -> (Server, u16) {
     let mut child = common::command(env!("CARGO_BIN_EXE_nomd"))
         // Inside a Claude Code session the page still joins none.
         .env("CLAUDE_CODE_SESSION_ID", "web-test")
@@ -64,6 +69,7 @@ fn serve(d: &Path, db: &Path) -> (Server, u16) {
         .current_dir(d)
         .env("NOMD_DB", db)
         .stdout(Stdio::piped())
+        .stderr(stderr)
         .spawn()
         .unwrap();
     let stdout = child.stdout.take().unwrap();
@@ -194,7 +200,8 @@ fn attached_images_show_on_the_item_page() {
 
 /// A database that a newer nomd migrated, or reindexed, with the page open
 /// is refused with word to start it again (#429), a form too, which would
-/// reindex it back; before, it was read by the rules of the older one.
+/// reindex it back; before, it was read by the rules of the older one. The
+/// terminal says why too, a line for each request refused (#783).
 #[test]
 fn a_database_a_newer_nomd_changed_is_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -202,9 +209,16 @@ fn a_database_a_newer_nomd_changed_is_refused() {
     let db = d.join("state.db");
     nomd(d, &db, &["init"]);
     nomd(d, &db, &["add", "Write the parser"]);
-    let (_server, port) = serve(d, &db);
+    let log = d.join("stderr.txt");
+    let stderr = std::fs::File::create(&log).unwrap();
+    let (_server, port) = serve_saying(d, &db, stderr.into());
+    let said = || {
+        let log = std::fs::read_to_string(&log).unwrap();
+        log.matches("nomd web: opening the database: ").count()
+    };
     let page = get(port, "/owner");
     assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+    assert_eq!(said(), 0);
     let rule = get(port, "/item/1");
     let token = rule.split("name=\"token\" value=\"").nth(1).unwrap();
     let token = token.split('"').next().unwrap();
@@ -243,7 +257,7 @@ fn a_database_a_newer_nomd_changed_is_refused() {
         ),
     ] {
         sql(&newer);
-        let before = index();
+        let (before, lines) = (index(), said());
         for out in [get(port, "/todo"), get(port, "/files/x.png"), post()] {
             assert!(out.starts_with("HTTP/1.1 500"), "{newer}: {out}");
             assert!(
@@ -252,6 +266,7 @@ fn a_database_a_newer_nomd_changed_is_refused() {
             );
         }
         assert_eq!(index(), before, "not reindexed back");
+        assert_eq!(said(), lines + 3);
         sql(&back);
         assert!(get(port, "/todo").starts_with("HTTP/1.1 200"));
     }
