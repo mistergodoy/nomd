@@ -1964,10 +1964,17 @@ fn answer_as(mut stream: &std::net::TcpStream, status: &str, body: &str) {
     let _ = stream.read_to_end(&mut Vec::new());
 }
 
+/// How long a test waits for what always comes when nomd is right: only a
+/// failure takes it whole. Long, since the machine may be busy: at 10 s,
+/// a loaded one failed two tests whose judge was still to be asked (#804).
+const LOADED: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// A Jev that answers every request with `body` and tells, with its body,
 /// when one arrives. The first is answered only when the test lets it go
-/// (the sender), or after 10 s: a server that read nothing while it waits
-/// fails the test instead of hanging it.
+/// (the sender), or after [`LOADED`]. nomd's own limit on a judge (10 s for
+/// the kind and the priority, 15 s for the relevance, 30 s for a topic)
+/// ends before it: a server that read nothing while it waits fails the
+/// test instead of hanging it.
 fn serve_held(
     body: &'static str,
 ) -> (
@@ -1984,7 +1991,7 @@ fn serve_held(
             let stream = stream.unwrap();
             let _ = arrived.send(read_request(&stream));
             if n == 0 {
-                let _ = released.recv_timeout(std::time::Duration::from_secs(10));
+                let _ = released.recv_timeout(LOADED);
             }
             answer_request(stream, body);
         }
@@ -1993,9 +2000,9 @@ fn serve_held(
 }
 
 /// The calls of session `sid` in its log once one named `tool` is there
-/// (10 s at most): a call is logged when its work is over.
+/// ([`LOADED`] at most): a call is logged when its work is over.
 fn calls_once_logged(db: &Path, sid: i64, tool: &str) -> Vec<nomd_core::session_log::Call> {
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let until = std::time::Instant::now() + LOADED;
     loop {
         let calls = Store::open(db, Actor::default())
             .unwrap()
@@ -2496,7 +2503,7 @@ fn a_decision_read_against_an_objective_changed_since_is_not_created() {
         }}
     }));
     arrivals
-        .recv_timeout(std::time::Duration::from_secs(10))
+        .recv_timeout(LOADED)
         .expect("the judge was not asked");
     // The owner rewrites the objective while Jev reads the decision.
     let rewritten = "Ship fast, whatever is lost.";
@@ -2561,8 +2568,7 @@ fn an_item_recorded_while_another_is_judged_is_checked_too() {
             "params": {"name": "create_item", "arguments": {"kind": "bug", "title": title}}
         }));
         // Nothing recorded yet: only the kind judge is asked.
-        let wait = std::time::Duration::from_secs(10);
-        let first = arrivals.recv_timeout(wait).expect("no judge was asked");
+        let first = arrivals.recv_timeout(LOADED).expect("no judge was asked");
         assert!(!first.contains("#1"), "{first}");
         Store::open(&db, Actor::default())
             .unwrap()
@@ -2693,7 +2699,7 @@ fn an_item_made_a_decision_against_an_objective_changed_since_is_not_changed() {
         "params": {"name": "update_item", "arguments": {"id": 1, "kind": "decision"}}
     }));
     let asked = arrivals
-        .recv_timeout(std::time::Duration::from_secs(10))
+        .recv_timeout(LOADED)
         .expect("the judge was not asked");
     assert!(
         asked.contains("Uploads are dropped after one failure"),
@@ -2750,7 +2756,7 @@ fn an_item_whose_text_changes_while_it_is_checked_is_not_made_a_decision() {
         "params": {"name": "update_item", "arguments": {"id": 1, "kind": "decision"}}
     }));
     let asked = arrivals
-        .recv_timeout(std::time::Duration::from_secs(10))
+        .recv_timeout(LOADED)
         .expect("the judge was not asked");
     assert!(!asked.contains("dropped when the process stops"), "{asked}");
     // Another process adds to the body while Jev reads the item.
@@ -2783,7 +2789,7 @@ fn an_item_whose_text_changes_while_it_is_checked_is_not_made_a_decision() {
     let out = c.ok("update_item", json!({"id": 1, "kind": "decision"}));
     assert_eq!(out, "updated #1");
     let again = arrivals
-        .recv_timeout(std::time::Duration::from_secs(10))
+        .recv_timeout(LOADED)
         .expect("the judge was not asked again");
     assert!(again.contains(rewritten), "{again}");
     c.close();
@@ -2890,7 +2896,7 @@ fn an_item_another_write_makes_a_decision_while_it_is_checked_is_not_overwritten
         }}
     }));
     let asked = arrivals
-        .recv_timeout(std::time::Duration::from_secs(10))
+        .recv_timeout(LOADED)
         .expect("the judge was not asked");
     assert!(asked.contains(diverging), "{asked}");
     // Another process makes it a decision while Jev reads it.
@@ -4121,7 +4127,7 @@ fn a_create_item_cancelled_while_judged_creates_nothing() {
         }}
     }));
     let asked = arrivals
-        .recv_timeout(std::time::Duration::from_secs(10))
+        .recv_timeout(LOADED)
         .expect("the judge was not asked");
     assert!(asked.contains("from CI"), "{asked}");
     c.send(json!({
@@ -4205,7 +4211,7 @@ fn a_create_item_cancelled_during_the_second_opinion_creates_nothing() {
         }}
     }));
     let asked = arrivals
-        .recv_timeout(std::time::Duration::from_secs(10))
+        .recv_timeout(LOADED)
         .expect("the second opinion was not asked");
     let asked: Value = serde_json::from_str(&asked).unwrap();
     assert!(asked["questions"].get("kind").is_some(), "{asked}");
@@ -4277,7 +4283,7 @@ fn a_show_cancelled_while_judged_leaves_the_item_not_given() {
         "params": {"name": "show", "arguments": {"id": 1}}
     }));
     arrivals
-        .recv_timeout(std::time::Duration::from_secs(10))
+        .recv_timeout(LOADED)
         .expect("the judge was not asked");
     c.send(json!({
         "jsonrpc": "2.0", "method": "notifications/cancelled",
@@ -4859,7 +4865,7 @@ fn jev_picks_the_priority_of_work_returned_over_mcp() {
         }}
     }));
     arrivals
-        .recv_timeout(std::time::Duration::from_secs(10))
+        .recv_timeout(LOADED)
         .expect("the judge was not asked");
     Store::open(&db, Actor::default())
         .unwrap()
@@ -5052,7 +5058,7 @@ fn a_return_over_mcp_sends_no_secret_and_is_of_the_submission_jev_read() {
         }}
     }));
     arrivals
-        .recv_timeout(std::time::Duration::from_secs(10))
+        .recv_timeout(LOADED)
         .expect("the judge was not asked");
     let mut other = Store::open(&db, Actor::default()).unwrap();
     let read = other.get_item(4).unwrap();
@@ -6504,7 +6510,7 @@ fn another_call_is_answered_while_a_judge_reads() {
             "params": {"name": tool, "arguments": args}
         }));
         arrivals
-            .recv_timeout(std::time::Duration::from_secs(10))
+            .recv_timeout(LOADED)
             .unwrap_or_else(|e| panic!("{tool}: the judge was not asked: {e}"));
         c.ok("list_items", json!({}));
         assert!(
