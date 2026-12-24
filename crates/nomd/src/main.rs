@@ -1171,7 +1171,7 @@ fn answer_owner(
     let via = if store.actor().session_id.is_some() {
         "chat"
     } else {
-        "cli"
+        nomd_core::Event::AT_TERMINAL
     };
     let r = store.answer_owner(id, &given, via, start)?;
     outln!("{}", mcp::answered_line(id, &given, &r));
@@ -2467,6 +2467,11 @@ fn dispatch(
                     store.finish_item(id, summary.as_deref(), kept.as_ref())?;
                     if before.status == Status::Review {
                         done = format!("#{id} -> done: approved");
+                        if store.actor().session_id.is_none() {
+                            done.push_str(" by the owner (");
+                            done.push_str(nomd_core::Event::AT_TERMINAL);
+                            done.push(')');
+                        }
                     }
                 } else {
                     store.submit_review(id, summary.as_deref(), kept.as_ref())?;

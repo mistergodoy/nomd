@@ -1204,7 +1204,11 @@ Dois status evitam que trabalho termine, ou pare, fora de vista:
   Devolvido com `open`, fica `open` não importa quem enviou. Na lista,
   uma worktree cujo foco, `nomd focus`, não tem nenhum dos tópicos dele o
   deixa fora do `todo` e do `start` sem id ali, e a resposta diz esse
-  foco). Você aprova ou devolve pela CLI.
+  foco). Você aprova ou devolve pela CLI ou na página do item no
+  `nomd web`. Uma aprovação, ou uma resposta sua, dada por um `nomd` rodado
+  fora de sessão fica marcada `terminal, no session` (terminal, sem sessão)
+  no item e no histórico: o nomd a toma como sua, mas um agente que rode o
+  `nomd` sem a variável da sessão também passaria por você.
 
   A devolução também define a prioridade do que sobrou: a parte urgente
   costuma ser a que foi corrigida, e o que a revisão achou faltando pode

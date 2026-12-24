@@ -372,6 +372,9 @@ pub struct Store {
     /// Inside [`Store::atomically`], the transaction it holds: each write
     /// is a savepoint of it.
     atomic: Option<Atomic>,
+    /// What it writes comes from a form of `nomd web`
+    /// ([`Store::set_on_web`]).
+    on_web: bool,
 }
 
 /// The transaction [`Store::atomically`] holds (the outermost one, when
@@ -522,6 +525,7 @@ impl Store {
             context_via: None,
             interrupt: None,
             atomic: None,
+            on_web: false,
         })
     }
 
@@ -899,6 +903,12 @@ impl Store {
     #[cfg(test)]
     pub(crate) fn connection_mut(&mut self) -> &mut Connection {
         &mut self.conn
+    }
+
+    /// What this store writes comes from a form of `nomd web`: an approval
+    /// says so, instead of a terminal with no session (#593).
+    pub fn set_on_web(&mut self) {
+        self.on_web = true;
     }
 
     pub fn actor(&self) -> &Actor {
@@ -2094,7 +2104,10 @@ impl Store {
     /// by another conversation than the one that submitted it, or by a
     /// person (no session). `summary` is then what the review checked,
     /// added to the resolution with who reviewed; `kept` is optional, the
-    /// notes the review itself recorded.
+    /// notes the review itself recorded. Without a session, who reviewed
+    /// is the owner and where from (#593): an agent's `nomd` run without
+    /// its session's variable passes for them, so the item says it came
+    /// from a terminal ([`Event::AT_TERMINAL`]) and not from the web page.
     pub fn finish_item(
         &mut self,
         id: i64,
@@ -2206,6 +2219,11 @@ impl Store {
     /// left review since), and its status and the links to the notes go
     /// together, so a refusal of either leaves it in review.
     fn approve(&mut self, id: i64, summary: &str, kept: Option<&Kept>) -> Result<()> {
+        let from = if self.on_web {
+            "web"
+        } else {
+            Event::AT_TERMINAL
+        };
         self.write(|w| {
             let cur = get_item(w.conn, id)?;
             if cur.status != Status::Review {
@@ -2229,7 +2247,7 @@ impl Store {
             let who = if w.actor.session_id.is_some() {
                 by
             } else {
-                "the owner".to_owned()
+                format!("the owner ({from})")
             };
             let mut resolution = cur.resolution.clone().unwrap_or_default();
             resolution.push_str(&format!("\n\nReviewed by {who}: {summary}"));
@@ -2478,9 +2496,9 @@ impl Store {
     }
 
     /// Records the owner's answer to an item waiting on them (#554), in
-    /// its body with the question (`via`: where it was given, as `web` or
-    /// `chat`), and sends the item back to work: open, in the to-do list,
-    /// or, with `start`, in progress for the actor. An alternative is what
+    /// its body with the question (`via`: where it was given, as `web`,
+    /// `chat` or [`Event::AT_TERMINAL`]), and sends the item back to work:
+    /// open, in the to-do list, or, with `start`, in progress for the actor. An alternative is what
     /// to do; another answer ([`OwnerAnswer::Other`]) asks for the
     /// proposal to be made again with it. The owner's answer is theirs to
     /// give in any conversation: a claim on the item does not stop it.

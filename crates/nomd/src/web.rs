@@ -585,7 +585,10 @@ fn post<S: Borrow<Store>>(
         // Read, checked against what the form was made from and written
         // in one transaction: no other writer lands in between.
         Form::Item(id) => writes()
-            .and_then(|mut w| w.atomically(|w| item_change(w, id, &form)))
+            .and_then(|mut w| {
+                w.set_on_web();
+                w.atomically(|w| item_change(w, id, &form))
+            })
             .map(|done| format!("{lang}/item/{id}?{done}")),
     };
     match written {
@@ -4885,6 +4888,11 @@ fn event_table(events: &[Event], item: i64, returns: &[(i64, ReturnedPriority)])
                 return_said(r)
             );
         }
+        // An approval or answer of the owner's from a terminal with no
+        // session (#593).
+        if let Some(a) = e.at_terminal(events) {
+            let _ = write!(changed, " <span class=\"muted\">({})</span>", t(a.said()));
+        }
         let _ = write!(
             out,
             "<tr{reverted}><td class=\"when\">{}</td><td>{what}</td><td>{changed}</td><td>{}</td><td>{}</td></tr>",
@@ -8025,6 +8033,58 @@ mod tests {
         );
     }
 
+    /// #593: the history of an item's page marks an approval and an answer
+    /// given by a `nomd` with no session, and not those of the web page or
+    /// of a session's conversation.
+    #[test]
+    fn the_history_marks_what_came_from_a_terminal_with_no_session() {
+        let mut s = Store::open_in_memory(Actor::default()).unwrap();
+        let ask = [Choice::new("SQLite", None), Choice::new("Postgres", None)];
+        let kept = nomd_core::Kept::Nothing("a test".into());
+        for id in 1..=2 {
+            s.create_item(NewItem::new(Kind::Task, format!("Task {id}")))
+                .unwrap();
+            s.start_item(Some(id), "cli").unwrap();
+            s.ask_owner(id, "Which?", &ask).unwrap();
+            let via = if id == 1 {
+                nomd_core::Event::AT_TERMINAL
+            } else {
+                "chat"
+            };
+            s.answer_owner(id, &OwnerAnswer::Choice(0, None), via, true)
+                .unwrap();
+            s.submit_review(id, Some("written"), Some(&kept)).unwrap();
+            if id == 2 {
+                s.set_on_web();
+            }
+            s.finish_item(id, Some("read it"), None).unwrap();
+        }
+        let page = get(&s, "/item/1").body;
+        assert!(
+            page.contains("(approved at the terminal, no session)"),
+            "{page}"
+        );
+        assert!(
+            page.contains("(answered at the terminal, no session)"),
+            "{page}"
+        );
+        let page = get(&s, "/pt/item/1").body;
+        assert!(
+            page.contains("(aprovado pelo terminal, sem sessão)"),
+            "{page}"
+        );
+        assert!(
+            page.contains("(respondido pelo terminal, sem sessão)"),
+            "{page}"
+        );
+        let page = get(&s, "/item/2").body;
+        assert!(
+            page.contains("Reviewed by the owner (web): read it"),
+            "{page}"
+        );
+        assert!(!page.contains("at the terminal, no session"), "{page}");
+    }
+
     /// What the owner told to wait (#664) stays on `/owner`, with a form
     /// to release it, and the lists of what waits outside point there;
     /// released, it goes back to the to-do list, the release in its body,
@@ -8982,7 +9042,7 @@ mod tests {
         assert!(
             i.resolution
                 .unwrap()
-                .ends_with("Reviewed by the owner: ran the tests"),
+                .ends_with("Reviewed by the owner (web): ran the tests"),
         );
         let r = send(
             3,

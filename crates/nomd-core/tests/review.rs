@@ -1667,7 +1667,10 @@ fn required_review_refuses_a_direct_done() {
         .unwrap();
     s.finish_item(a, Some("checked by hand"), None).unwrap();
     let r = s.get_item(a).unwrap().resolution.unwrap();
-    assert!(r.ends_with("Reviewed by the owner: checked by hand"), "{r}");
+    assert!(
+        r.ends_with("Reviewed by the owner (terminal, no session): checked by hand"),
+        "{r}"
+    );
 
     // Off again.
     assert!(s.set_review_kinds(&[]).unwrap().is_empty());
@@ -2353,7 +2356,10 @@ fn done_and_review_see_the_item_as_their_write_finds_it() {
     assert_eq!(i.status, Status::Done);
     let r = i.resolution.unwrap();
     assert!(r.starts_with("parser written, commit abc"), "{r}");
-    assert!(r.ends_with("Reviewed by the owner: ran the tests"), "{r}");
+    assert!(
+        r.ends_with("Reviewed by the owner (terminal, no session): ran the tests"),
+        "{r}"
+    );
 
     // Closed as review is about to write.
     let close = Mutex::new(Some(Arc::clone(&other)));

@@ -1180,7 +1180,11 @@ Two statuses keep work from ending, or stalling, out of sight:
   with `open` instead, it is left `open` whoever submitted it. In the
   list, a worktree whose focus, `nomd focus`, has none of its topics
   leaves it out of `todo` and of `start` without an id there, and the
-  reply names that focus). You approve or return from the CLI.
+  reply names that focus). You approve or return from the CLI or on the
+  item's page in `nomd web`. An approval, or an answer of yours, given by
+  a `nomd` run in no session is marked `terminal, no session` in the item
+  and in its history: nomd takes it as yours, but an agent that runs `nomd`
+  without its session's variable would pass for you too.
 
   A return also sets the priority of what is left: the urgent part is
   often what was fixed, and what the review found missing may be worth

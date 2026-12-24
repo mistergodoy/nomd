@@ -442,7 +442,13 @@ pub fn detail_with(d: &ItemDetail, history: History) -> String {
                     .find(|(event, _)| *event == e.id)
                     .map(|(_, r)| format!("  ({})", r.said()))
                     .unwrap_or_default();
-                format!("{f}: {old} -> {new}{returned}")
+                // An approval or answer of the owner's from a terminal with
+                // no session (#593).
+                let terminal = e
+                    .at_terminal(&d.events)
+                    .map(|a| format!("  ({})", a.said()))
+                    .unwrap_or_default();
+                format!("{f}: {old} -> {new}{returned}{terminal}")
             }
             (None, "item") => e.action.clone(),
             // The target, masked (#498): a reference's holds its value as

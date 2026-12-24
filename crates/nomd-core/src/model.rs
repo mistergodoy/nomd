@@ -457,6 +457,68 @@ pub struct Event {
     pub reverted_at: Option<String>,
 }
 
+/// What the owner did at a terminal, by [`Event::at_terminal`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtTerminal {
+    /// Approved work in review.
+    Approved,
+    /// Answered a question, or released what they had told to wait.
+    Answered,
+}
+
+impl AtTerminal {
+    /// As the history says it.
+    pub fn said(self) -> &'static str {
+        match self {
+            AtTerminal::Approved => "approved at the terminal, no session",
+            AtTerminal::Answered => "answered at the terminal, no session",
+        }
+    }
+}
+
+impl Event {
+    /// Where an approval or an owner's answer came from when a `nomd` with
+    /// no session gave it (#593). It passes for the owner, but an agent
+    /// that runs `nomd` without its session's variable does too: the item
+    /// says it, so that it shows.
+    pub const AT_TERMINAL: &'static str = "terminal, no session";
+
+    /// Whether this status change is an approval or an owner's answer
+    /// given at a terminal, with no session (#593). Read from what the same
+    /// write added after it in `events` (the item's, oldest first): the
+    /// `Reviewed by` of the resolution, or the answer in the body.
+    pub fn at_terminal(&self, events: &[Event]) -> Option<AtTerminal> {
+        let is = |e: &Event, field: &str| {
+            e.target_type == "item"
+                && e.target_id == self.target_id
+                && e.field.as_deref() == Some(field)
+        };
+        if self.session_id.is_some() || !is(self, "status") {
+            return None;
+        }
+        let (did, field) = match (self.old_value.as_deref()?, self.new_value.as_deref()?) {
+            ("review", "done") => (AtTerminal::Approved, "resolution"),
+            ("awaiting_owner" | "blocked", _) => (AtTerminal::Answered, "body"),
+            _ => return None,
+        };
+        let written = events
+            .iter()
+            .filter(|e| e.id > self.id)
+            .take_while(|e| !is(e, "status"))
+            .find(|e| is(e, field))?;
+        let old = written.old_value.as_deref().unwrap_or_default();
+        let added = written.new_value.as_deref()?.strip_prefix(old.trim_end())?;
+        let heads: &[&str] = match did {
+            AtTerminal::Approved => &["Reviewed by the owner ("],
+            AtTerminal::Answered => &["Owner's answer (", "Released by the owner ("],
+        };
+        let added = added.trim_start();
+        let from = heads.iter().find_map(|h| added.strip_prefix(h))?;
+        let (from, _) = from.split_once(')')?;
+        from.ends_with(Self::AT_TERMINAL).then_some(did)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ItemDetail {
     pub item: Item,

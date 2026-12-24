@@ -2565,7 +2565,9 @@ fn review_and_the_owners_answer_from_the_cli() {
     assert!(r.contains("#2 -> open: the owner chose a"), "{r}");
     let shown = ok(d, &db, &["show", "2"]);
     assert!(
-        shown.contains("cli) to: Which storage?\na) SQLite: one file\nkeep it small"),
+        shown.contains(
+            "terminal, no session) to: Which storage?\na) SQLite: one file\nkeep it small"
+        ),
         "{shown}"
     );
 
@@ -2641,7 +2643,7 @@ fn review_and_the_owners_answer_from_the_cli() {
     );
     let shown = ok(d, &db, &["show", "3"]);
     assert!(
-        shown.contains("cli) from: the owner chose to wait (")
+        shown.contains("terminal, no session) from: the owner chose to wait (")
             && shown.contains("\nthe licenses are in"),
         "{shown}"
     );
@@ -2653,7 +2655,27 @@ fn review_and_the_owners_answer_from_the_cli() {
     // The owner approves at a terminal (no session).
     let r = ok(d, &db, &["status", "1", "done", "--summary", "read it"]);
     assert!(r.contains("#1 -> done: approved"), "{r}");
-    assert!(ok(d, &db, &["show", "1"]).contains("Reviewed by the owner: read it"));
+    // The item and its history say where it came from (#593).
+    assert!(r.contains("(terminal, no session)"), "{r}");
+    let shown = ok(d, &db, &["show", "1", "--history"]);
+    assert!(
+        shown.contains("Reviewed by the owner (terminal, no session): read it"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("status: review -> done  (approved at the terminal, no session)"),
+        "{shown}"
+    );
+    let shown = ok(d, &db, &["show", "2", "--history"]);
+    assert!(
+        shown.contains("awaiting_owner -> open  (answered at the terminal, no session)"),
+        "{shown}"
+    );
+    let shown = ok(d, &db, &["show", "3", "--history"]);
+    assert!(
+        shown.contains("blocked -> open  (answered at the terminal, no session)"),
+        "{shown}"
+    );
     assert!(ok(d, &db, &["review", "off"]).contains("review: off"));
 }
 

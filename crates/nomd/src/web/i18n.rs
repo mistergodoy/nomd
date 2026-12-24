@@ -564,6 +564,8 @@ pub fn pt(en: &str) -> Option<&'static str> {
         "Priority of what is left" => "Prioridade do que sobra",
         "priority of what is left: P{} kept" => "prioridade do que sobra: P{} mantida",
         "priority of what is left: P{} -> P{}" => "prioridade do que sobra: P{} -> P{}",
+        "approved at the terminal, no session" => "aprovado pelo terminal, sem sessão",
+        "answered at the terminal, no session" => "respondido pelo terminal, sem sessão",
         ", given with the return" => ", dada com a devolução",
         ", Jev's pick ({})" => ", escolha do Jev ({})",
         "Reopen" => "Reabrir",
