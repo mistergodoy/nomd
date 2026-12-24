@@ -1,22 +1,25 @@
 //! `nomd import-md`: brings the markdown files nomd replaces into the
-//! database. The file name says what a file is:
+//! database. The file name says what a file is, by the first line of this
+//! table that has a word in it (`api-overview.md` is a brief, not notes;
+//! `rules-overview.md` too, not rules):
 //!
 //! | file name has | becomes |
 //! |---|---|
+//! | `brief`, `overview` | the project brief, read at the start of every session; a note when it is too long for one; one that fits is skipped when the project already has a brief |
 //! | `claude`, `agents`, `rules`, `conventions`, `guidelines` | `always` rules: one per bullet or paragraph |
-//! | `todo`, `task`, `backlog`, `roadmap` | tasks: one per bullet; `[x]`, or a "done" heading over a plain bullet, closes them |
-//! | `debt`, `divida` | debts, the same way |
-//! | `bug`, `issue` | bugs, the same way |
-//! | `decision`, `adr`, `decis` | decisions: one per section (heading + text) |
 //! | `handoff`, `progress`, `session`, `status` | a past session's handoff (shown by `todo` and at session start) |
+//! | `debt`, `divida`, `dívida` | debts: one per bullet; `[x]`, or a "done" heading over a plain bullet, closes them |
+//! | `bug`, `issue` | bugs, the same way |
+//! | `todo`, `task`, `tarefa`, `backlog`, `roadmap` | tasks, the same way |
+//! | `decision`, `adr`, `decis` | decisions: one per section (heading + text) |
 //! | anything else (memory, notes, context…) | notes: one per section |
 //!
 //! A folder of decision records (`adr`, `decisions`, `decisoes`…) speaks
 //! where the name does not (#597): a file in it whose name says nothing is
 //! decisions, and so is a numbered one (`0004-session-tokens.md`, as
-//! adr-tools names them) whatever words follow the number, which are the
-//! title of the decision. Its `README.md`, `index.md` and `template.md`
-//! are none.
+//! adr-tools names them) whatever words follow the number, `overview`
+//! included: they are the title of the decision. Its `README.md`,
+//! `index.md` and `template.md` are none.
 //!
 //! Checkboxes (`- [ ]`, `- [x]`) become tasks in any file, nested ones as
 //! subtasks; the box alone says whether one is done, whatever the heading
@@ -712,7 +715,8 @@ pub fn parse(class: FileClass, stem: &str, text: &str) -> Vec<Entry> {
             flush(&mut para, &mut out);
         }
         FileClass::Sections(kind) => {
-            // One entry per heading of the most used level among 1 and 2.
+            // One entry per heading of level 2 when the file has any, of
+            // level 1 otherwise.
             let levels: Vec<usize> = rest
                 .iter()
                 .filter_map(|(_, read)| read.heading.map(|h| h.0))
@@ -1328,6 +1332,25 @@ mod tests {
         );
         assert_eq!(classify("MEMORY.md"), FileClass::Sections(Kind::Note));
         assert_eq!(classify("projectbrief.md"), FileClass::Brief);
+    }
+
+    /// #356: a name with words of two classes is the first of them in the
+    /// table at the top of the module.
+    #[test]
+    fn classify_takes_the_first_class_the_name_has_a_word_of() {
+        for (source, class) in [
+            ("docs/api-overview.md", FileClass::Brief),
+            ("rules-overview.md", FileClass::Brief),
+            ("agents-status.md", FileClass::Rules),
+            ("debt-status.md", FileClass::Handoff),
+            ("bug-debt.md", FileClass::List(Kind::Debt)),
+            ("dívida.md", FileClass::List(Kind::Debt)),
+            ("todo-bugs.md", FileClass::List(Kind::Bug)),
+            ("tarefas-decisions.md", FileClass::List(Kind::Task)),
+            ("adr/0001-overview.md", FileClass::Sections(Kind::Decision)),
+        ] {
+            assert_eq!(classify(source), class, "{source}");
+        }
     }
 
     /// #597: the ADRs of adr-tools have no word for a decision in their

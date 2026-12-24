@@ -673,8 +673,8 @@ enum Command {
     /// `decisions` folder too, when it is numbered or its name says nothing);
     /// HANDOFF/progress/status → a past session's handoff (a "next step"
     /// section becomes its next step);
-    /// brief/overview → the project brief, if there is none yet and it fits,
-    /// otherwise a note;
+    /// brief/overview → the project brief (skipped when there is one already),
+    /// or a note when it is too long for one;
     /// anything else → one note per section.
     ///
     /// Checkboxes become tasks in any file. Everything gets the `imported`
