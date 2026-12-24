@@ -2456,7 +2456,7 @@ fn dispatch(
             start,
         } => answer_owner(store, id, choice, text, release, start)?,
         Command::Review { action } => review(store, action)?,
-        Command::Round { command } => round::run(store, command)?,
+        Command::Round { command } => round::run(store, command, root)?,
         Command::Link { src, kind, dst } => {
             store.link(src, kind, dst)?;
             outln!("#{src} {kind} #{dst}");
@@ -2750,6 +2750,24 @@ fn dispatch(
                     outln!();
                 }
                 out!("{}", render::handoff(s));
+            }
+            // Those that ended after the oldest pending one, with no room
+            // left at the start by them (#489): no session is told of them.
+            if let Some(oldest) = pending.last() {
+                let left: Vec<String> = store
+                    .handoffs_without_room()?
+                    .range(oldest.id..)
+                    .map(ToString::to_string)
+                    .collect();
+                if !left.is_empty() {
+                    outln!(
+                        "\nleft out of the start, with no room for them beside the ones above: \
+                         session(s) {} (the Handoff page of `nomd web` has them; closing the \
+                         ones above already done, `nomd handoff --close N`, makes room for the \
+                         next)",
+                        left.join(", ")
+                    );
+                }
             }
             // Inside a session: recording its own takes these over. Not in
             // Codex's sandbox, where the database is read-only (#663, review

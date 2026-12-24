@@ -203,11 +203,14 @@ pub fn pt(en: &str) -> Option<&'static str> {
         "duplicated by" => "duplicado por",
 
         // Start.
-        "What an agent gets when a session starts: the usage guide, the project brief and objective, the always-on rules and the pending handoffs in full; the work in progress, what waits on something outside and the first to-do items (at least 5, most urgent, then oldest) as one title line each." => {
+        "What an agent gets when a session starts: the usage guide, the project brief and objective, the always-on rules and the pending handoffs in full; the other open sessions; the work in progress, in review, waiting on you or on something outside and the first to-do items (at least 5, most urgent, then oldest) as one title line each. Not shown here: the current time, what is due soon, the Markdown files to convert and one line for each rule that is not always on (they are on Rules)." => {
             "O que um agente recebe quando a sessão começa: o guia de uso, o brief e o objetivo do \
-             projeto, as regras sempre ativas e os handoffs pendentes, inteiros; o trabalho em \
-             andamento, o que espera algo de fora e os primeiros itens a fazer (pelo menos 5, os \
-             mais urgentes e, depois, os mais antigos), uma linha de título cada."
+             projeto, as regras sempre ativas e os handoffs pendentes, inteiros; as outras \
+             sessões abertas; o trabalho em andamento, em revisão, à sua espera ou à espera de \
+             algo de fora e os primeiros itens a fazer (pelo menos 5, os mais urgentes e, \
+             depois, os mais antigos), uma linha de título cada. Não aparecem aqui: a hora, o \
+             que está para vencer, os arquivos Markdown a converter e uma linha para cada regra \
+             que não é sempre ativa (elas estão em Regras)."
         }
         "Usage guide" => "Guia de uso",
         "Built into this nomd version, the same in every project: it opens every session and is the MCP server's instructions." => {
@@ -304,6 +307,7 @@ pub fn pt(en: &str) -> Option<&'static str> {
         "pending" => "pendente",
         "taken over by {} {}" => "assumido pela {} em {}",
         "closed {}" => "fechado em {}",
+        "left out {}: no room at the start" => "deixado de fora em {}: sem espaço no início",
         "automatic" => "automático",
         "by the agent" => "pelo agente",
         "none" => "nenhum",

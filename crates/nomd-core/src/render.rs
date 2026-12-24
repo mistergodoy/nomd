@@ -731,11 +731,10 @@ pub fn open_session(s: &Session, d: &crate::draft::Draft) -> String {
         .as_deref()
         .map(|b| format!(" on {b}"))
         .unwrap_or_default();
-    let seen = s.activity_at.as_deref().unwrap_or(&s.started_at);
     format!(
         "session {} open{branch}, last seen {}: {}",
         s.id,
-        time(seen),
+        time(&d.seen),
         d.line()
     )
 }

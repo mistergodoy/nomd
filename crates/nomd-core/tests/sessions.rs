@@ -2828,11 +2828,16 @@ fn automatic_handoffs_never_take_the_start_past_its_budget() {
         )
         .unwrap();
     assert_eq!(why, "no room at the start");
+    // Told apart from one closed by hand (#489).
+    let without = s.handoffs_without_room().unwrap();
+    assert_eq!(without.len(), closed);
+    assert!(without.contains(&last) && !without.contains(&a));
     let text = start(&mut s, "b");
     assert!(!text.contains(&format!("session {last} (")), "{text}");
 
     // Room again: the next one is pending.
     s.close_handoff(a).unwrap();
+    assert_eq!(s.handoffs_without_room().unwrap(), without);
     let next = ends_without_a_handoff(&mut s, 11);
     assert!(pending(&s).contains(&next));
     assert!(start_tokens(&s) <= START_BUDGET);

@@ -6,7 +6,7 @@
 //!
 //! | Page | Stands for | Content |
 //! |---|---|---|
-//! | `/` (Start) | what was read at start | the usage guide built into the binary, brief, objective (#668), `always` rules, pending handoffs, open sessions, items in progress, in review and waiting on the owner, items blocked from outside, the to-do list and how many wait on another item |
+//! | `/` (Start) | what was read at start | the usage guide built into the binary, brief, objective (#668), `always` rules, pending handoffs, open sessions; items in progress, in review, waiting on the owner and blocked from outside, and the first of the to-do list, one title line each (#92), with how many wait on another item. The start's other lines are left out, and the page says so: the time, what is due, the Markdown files to convert, the index of the other rules (#201, on `/rules`) |
 //! | `/owner` (Waiting on you) | — | the items waiting on the owner (#554), each with its question and alternatives in a form, then the ones the owner told to wait (#664), each with a form to release it: the answer or the release is written to the database (see below) |
 //! | `/rules` | AGENTS.md / CLAUDE.md | rules grouped: always, `project`/`global`, by path; each with what brings it (the words of a message and the commands of its triggers, #408); inactive ones marked, each with the form that changes it (#717, see below) |
 //! | `/handoff` | HANDOFF.md | pending handoffs (automatic ones marked), open sessions with their draft, taken-over ones; filter by branch |
@@ -23,8 +23,8 @@
 //! | `/files/<name>` | — | an image attached to an item (`nomd attach`, see `nomd_core::images`); 404 for any name no item has |
 //!
 //! Item bodies are rendered from the Markdown agents already write in them
-//! ([`markdown`]: paragraphs, lists, fences, headings, code, bold, http(s)
-//! links, `![alt](name)` for attached images), escaped throughout; other
+//! ([`markdown`]: paragraphs, lists, tables, fences, headings, code, bold,
+//! http(s) links, `![alt](name)` for attached images), escaped throughout; other
 //! texts (rules, handoffs) stay plain with line breaks kept. The context
 //! injected into the agent is never rendered: it carries the text.
 //!
@@ -43,7 +43,10 @@
 //! **Reads read-only for real**: the database is opened with
 //! `SQLITE_OPEN_READ_ONLY` for every page, so the page does not migrate or
 //! reindex (it refuses and says which command to run), joins no session
-//! and records nothing in `injections`.
+//! and records nothing in `injections`. Each request opens it anew: a page
+//! slow to draw holds no other up (#623), and a database that a newer nomd
+//! migrated or reindexed meanwhile is refused, with word to start `nomd
+//! web` again (#429), not read by rules it no longer follows.
 //!
 //! **Writes only through its forms** (decision #670, which widens #592,
 //! the exception to #63): a form is a POST to the page it is on, and only
@@ -111,13 +114,13 @@
 //! forms to it only), `frame-ancestors 'none'`, `nosniff`, `no-referrer`
 //! and `no-store`.
 
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Take, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -173,7 +176,9 @@ impl Writes {
     }
 }
 
-/// Serves until the process is stopped.
+/// Serves until the process is stopped. `store` is the database opened
+/// before anything is served, for what keeps it from opening to be said on
+/// the terminal; the requests open their own ([`read`]).
 pub fn serve(store: Store, port: u16, writes: Writes) -> Result<()> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).with_context(|| {
         format!("listening on 127.0.0.1:{port} (another port: nomd web --port N)")
@@ -181,21 +186,34 @@ pub fn serve(store: Store, port: u16, writes: Writes) -> Result<()> {
     let port = listener.local_addr()?.port();
     outln!("nomd web: http://127.0.0.1:{port}/  (writes only through its forms; Ctrl+C stops it)");
     std::io::stdout().flush()?;
-    // A connection waits for its request without holding the database:
-    // browsers open idle connections ahead of time.
-    let store = Arc::new(Mutex::new(store));
     let writes = Arc::new(writes);
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
-        let store = Arc::clone(&store);
         let writes = Arc::clone(&writes);
         std::thread::spawn(move || {
-            if let Err(e) = handle(&store, &writes, &stream, port) {
+            if let Err(e) = handle(&writes, &stream, port) {
                 eprintln!("nomd web: {e}");
             }
         });
     }
+    drop(store);
     Ok(())
+}
+
+/// The database at `path`, read-only, for one request; or the page that
+/// says why not. Opened by the time the page was started, what a request
+/// finds otherwise is most often a newer nomd's doing (#429).
+fn read(path: &Path) -> std::result::Result<Store, Page> {
+    Store::open_read_only(path).map_err(|e| {
+        let restart = match e {
+            Error::SchemaTooNew { .. } | Error::Invalid(_) => {
+                "\nIf nomd was updated since this page was started, stop nomd web (Ctrl+C) and \
+                 start it again: it is still the older one."
+            }
+            _ => "",
+        };
+        Page::plain(500, &format!("{e}{restart}"))
+    })
 }
 
 /// The headers a request is answered by.
@@ -205,42 +223,45 @@ struct Headers {
     origin: Option<String>,
     fetch_site: Option<String>,
     content_type: Option<String>,
-    content_length: Option<u64>,
+    /// As it was sent: [`body_len`] reads it.
+    content_length: Option<String>,
 }
 
-fn handle(
-    store: &Mutex<Store>,
-    writes: &Writes,
-    stream: &TcpStream,
-    port: u16,
-) -> std::io::Result<()> {
+fn handle(writes: &Writes, stream: &TcpStream, port: u16) -> std::io::Result<()> {
     stream.set_write_timeout(Some(TIMEOUT))?;
     let until = Instant::now() + TIMEOUT;
     let mut reader = BufReader::new(Read::take(Until { stream, until }, MAX_REQUEST));
-    let (request_line, h) = match read_head(&mut reader)? {
-        Received::Whole(head) => head,
+    let mut request_line = Vec::new();
+    let received = read_head(&mut reader, &mut request_line)?;
+    // A refusal answers a HEAD with its headers alone too (#618).
+    let head = request_line.starts_with(b"HEAD ");
+    let h = match received {
+        Received::Whole(h) => h,
         Received::Nothing => return Ok(()), // opened and closed without a request
-        Received::Cut => return write_page(stream, &Page::plain(400, CUT), false),
-        Received::TooLarge => return refuse(stream, Page::plain(431, HEADERS_TOO_LARGE)),
+        Received::Cut => return write_page(stream, &Page::plain(400, CUT), head),
+        Received::TooLarge => return refuse(stream, &Page::plain(431, HEADERS_TOO_LARGE), head),
     };
     // Not knowing the method, a body may still be coming.
     let Ok(request_line) = String::from_utf8(request_line) else {
-        return refuse(stream, Page::plain(400, NOT_UTF8));
+        return refuse(stream, &Page::plain(400, NOT_UTF8), head);
     };
-    let lock = || store.lock().unwrap_or_else(|p| p.into_inner());
+    let store = || read(&writes.db);
     let (page, head) = if request_line.starts_with("POST ") {
-        let body = match read_body(&mut reader, h.content_length.unwrap_or(0))? {
+        let Some(len) = body_len(h.content_length.as_deref()) else {
+            return refuse(stream, &Page::plain(400, BAD_LENGTH), false);
+        };
+        let body = match read_body(&mut reader, len)? {
             Received::Whole(body) => body,
             Received::Nothing | Received::Cut => {
                 return write_page(stream, &Page::plain(400, CUT), false);
             }
-            Received::TooLarge => return refuse(stream, Page::plain(413, BODY_TOO_LARGE)),
+            Received::TooLarge => return refuse(stream, &Page::plain(413, BODY_TOO_LARGE), false),
         };
         let body = String::from_utf8_lossy(&body);
-        let page = post(&request_line, &h, &body, port, lock, || writes.open());
+        let page = post(&request_line, &h, &body, port, store, || writes.open());
         (page, false)
     } else {
-        answer(&request_line, h.host.as_deref(), port, lock)
+        answer(&request_line, h.host.as_deref(), port, store)
     };
     write_page(stream, &page, head)
 }
@@ -249,6 +270,7 @@ const CUT: &str = "the request ended before it was whole";
 const HEADERS_TOO_LARGE: &str = "the request's headers pass 16 KiB (cookies set by other servers \
                                  on localhost count: a cookie is sent to every port)";
 const BODY_TOO_LARGE: &str = "the form passes 256 KiB";
+const BAD_LENGTH: &str = "the Content-Length is not a number";
 const NOT_UTF8: &str = "the request line is not UTF-8 (a link's address goes percent-encoded)";
 
 /// What came of reading a request, or the body of one.
@@ -268,7 +290,8 @@ enum Received<T> {
 
 /// The request line and the headers, up to the blank line after them, out
 /// of what is left of [`MAX_REQUEST`] in `reader`. Running out of it is
-/// [`Received::TooLarge`], not the end of the headers (#401).
+/// [`Received::TooLarge`], not the end of the headers (#401). The request
+/// line goes in `request_line`, what came of it when it is refused too.
 ///
 /// Lines are read as bytes (#402): a header is bytes, and one this server
 /// does not read (a cookie in Latin-1 that another server on localhost
@@ -278,7 +301,8 @@ enum Received<T> {
 /// this machine's (403).
 fn read_head<R: Read>(
     reader: &mut BufReader<Take<R>>,
-) -> std::io::Result<Received<(Vec<u8>, Headers)>> {
+    request_line: &mut Vec<u8>,
+) -> std::io::Result<Received<Headers>> {
     // A line with no line break: the reader came to its end.
     let ended = |reader: &BufReader<Take<R>>| {
         if reader.get_ref().limit() == 0 {
@@ -287,8 +311,7 @@ fn read_head<R: Read>(
             Received::Cut
         }
     };
-    let mut request_line = Vec::new();
-    if let Err(e) = reader.read_until(b'\n', &mut request_line) {
+    if let Err(e) = reader.read_until(b'\n', request_line) {
         // Silent until the deadline, not a byte sent: a connection opened
         // ahead and not used, as one that closes (#403). A request begun
         // and not ended in time is still an error.
@@ -312,7 +335,7 @@ fn read_head<R: Read>(
         let line = String::from_utf8_lossy(&line);
         let line = line.trim_end();
         if line.is_empty() {
-            return Ok(Received::Whole((request_line, h)));
+            return Ok(Received::Whole(h));
         }
         if let Some((name, value)) = line.split_once(':') {
             let value = Some(value.trim().to_owned());
@@ -321,11 +344,21 @@ fn read_head<R: Read>(
                 "origin" => h.origin = value,
                 "sec-fetch-site" => h.fetch_site = value,
                 "content-type" => h.content_type = value,
-                "content-length" => h.content_length = value.and_then(|v| v.parse().ok()),
+                "content-length" => h.content_length = value,
                 _ => {}
             }
         }
     }
+}
+
+/// The bytes of body a `Content-Length` says: none without one, and `None`
+/// when it is not a number (#618: it was read as no body, and the form
+/// came empty). A number past `u64` is the largest one: too large.
+fn body_len(content_length: Option<&str>) -> Option<u64> {
+    let Some(v) = content_length else {
+        return Some(0);
+    };
+    (!v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())).then(|| v.parse().unwrap_or(u64::MAX))
 }
 
 /// A form's body of `len` bytes, up to [`MAX_FORM`] (#667), a limit of
@@ -385,9 +418,9 @@ impl Read for Until<'_> {
 }
 
 /// Refuses a request whose rest is still coming: the answer, then
-/// [`linger`].
-fn refuse(stream: &TcpStream, page: Page) -> std::io::Result<()> {
-    write_page(stream, &page, false)?;
+/// [`linger`]. `head`: headers only.
+fn refuse(stream: &TcpStream, page: &Page, head: bool) -> std::io::Result<()> {
+    write_page(stream, page, head)?;
     linger(stream);
     Ok(())
 }
@@ -406,12 +439,13 @@ fn linger(stream: &TcpStream) {
     let _ = std::io::copy(&mut rest.take(LINGER_MAX), &mut std::io::sink());
 }
 
-/// The page for one request; `head`: send headers only.
-fn answer<S: std::ops::Deref<Target = Store>>(
+/// The page for one request, read from `store` or the one it refuses with;
+/// `head`: send headers only.
+fn answer<S: Borrow<Store>>(
     request_line: &str,
     host: Option<&str>,
     port: u16,
-    store: impl FnOnce() -> S,
+    store: impl FnOnce() -> std::result::Result<S, Page>,
 ) -> (Page, bool) {
     let mut parts = request_line.split_whitespace();
     let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
@@ -427,8 +461,14 @@ fn answer<S: std::ops::Deref<Target = Store>>(
         return (Page::plain(403, "unexpected Host header"), head);
     }
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let store = store();
-    (route(&store, &decode(path), &Query::parse(query)), head)
+    let store = match store() {
+        Ok(store) => store,
+        Err(refused) => return (refused, head),
+    };
+    (
+        route(store.borrow(), &decode(path), &Query::parse(query)),
+        head,
+    )
 }
 
 /// What a POST is refused with on any other path, and a method other
@@ -476,13 +516,15 @@ struct Refused<'a> {
 /// through a store `writes` opens for it. Anything else is refused:
 /// another path (405), another host, origin or site (403), a body that
 /// is not the form, or a token that is not this process's (the page is
-/// reloaded and the form sent again).
-fn post<S: std::ops::Deref<Target = Store>>(
+/// reloaded and the form sent again). So is a database `store` does not
+/// open for reading: opened for writing, one a newer nomd reindexed would
+/// be reindexed back (#429).
+fn post<S: Borrow<Store>>(
     request_line: &str,
     h: &Headers,
     body: &str,
     port: u16,
-    store: impl FnOnce() -> S,
+    store: impl FnOnce() -> std::result::Result<S, Page>,
     writes: impl FnOnce() -> nomd_core::Result<Store>,
 ) -> Page {
     let target = request_line.split_whitespace().nth(1).unwrap_or("");
@@ -522,6 +564,10 @@ fn post<S: std::ops::Deref<Target = Store>>(
             "the form is from an earlier nomd web: reload the page and send it again",
         );
     }
+    let store = match store() {
+        Ok(store) => store,
+        Err(refused) => return refused,
+    };
     let lang = if path.starts_with("/pt/") { "/pt" } else { "" };
     let written = match to {
         Form::Owner => owner_answer(&form).and_then(|(id, given)| {
@@ -545,14 +591,13 @@ fn post<S: std::ops::Deref<Target = Store>>(
     match written {
         Ok(to) => Page::redirect(&to),
         Err(e) => {
-            let store = store();
             // Why, masked: an error may quote what the form carried (a
             // value it could not read), and the page shows no secret (#498).
             let refused = Refused {
                 why: masked_why(&e.to_string(), &form),
                 form: &form,
             };
-            let mut page = route_with(&store, &path, &Query::default(), Some(&refused));
+            let mut page = route_with(store.borrow(), &path, &Query::default(), Some(&refused));
             if page.status == 200 {
                 page.status = 400;
             }
@@ -727,23 +772,31 @@ impl Page {
 }
 
 /// `/files/<name>`: an image attached to some item. Any other name, or a
-/// file gone from `files/`, is 404.
+/// file gone from `files/`, is 404; a database that cannot say, or a file
+/// that is there and cannot be read, is 500 and a line on the terminal
+/// (#409).
 fn image(store: &Store, name: &str) -> Page {
-    let found = store
-        .image_path(name)
-        .ok()
-        .flatten()
-        .zip(images::mime(name))
-        .and_then(|(path, mime)| std::fs::read(path).ok().map(|b| (b, mime)));
-    match found {
-        Some((bytes, mime)) => Page {
+    let failed = |why: String| {
+        eprintln!("nomd web: /files/{name}: {why}");
+        Page::plain(500, &why)
+    };
+    let found = match store.image_path(name) {
+        Ok(found) => found.zip(images::mime(name)),
+        Err(e) => return failed(e.to_string()),
+    };
+    let Some((path, mime)) = found else {
+        return Page::plain(404, "no such image");
+    };
+    match std::fs::read(path) {
+        Ok(bytes) => Page {
             status: 200,
             content_type: mime,
             body: String::new(),
             image: Some(bytes),
             location: None,
         },
-        None => Page::plain(404, "no such image"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Page::plain(404, "no such image"),
+        Err(e) => failed(format!("reading the image: {e}")),
     }
 }
 
@@ -1030,7 +1083,7 @@ fn start(store: &Store) -> Res {
         let _ = write!(c, "<p class=\"empty\">{}</p>", t("No pending handoff."));
     }
     for s in &pending {
-        c.push_str(&session_card(s));
+        c.push_str(&session_card(s, false));
     }
     let _ = write!(
         c,
@@ -1125,9 +1178,11 @@ fn start(store: &Store) -> Res {
         "start",
         t(
             "What an agent gets when a session starts: the usage guide, the project brief and \
-             objective, the always-on rules and the pending handoffs in full; the work in \
-             progress, what waits on something outside and the first to-do items (at least 5, \
-             most urgent, then oldest) as one title line each.",
+             objective, the always-on rules and the pending handoffs in full; the other open \
+             sessions; the work in progress, in review, waiting on you or on something outside \
+             and the first to-do items (at least 5, most urgent, then oldest) as one title line \
+             each. Not shown here: the current time, what is due soon, the Markdown files to \
+             convert and one line for each rule that is not always on (they are on Rules).",
         ),
         &c,
     ))
@@ -1464,7 +1519,7 @@ fn handoff(store: &Store, q: &Query) -> Res {
         let _ = write!(c, "<p class=\"empty\">{}</p>", t("No pending handoff."));
     }
     for s in pending {
-        c.push_str(&session_card(s));
+        c.push_str(&session_card(s, false));
     }
     c.push_str("</section>");
     c.push_str(&open_sessions_section(store, branch)?);
@@ -1486,8 +1541,9 @@ fn handoff(store: &Store, q: &Query) -> Res {
             t("None among the sessions shown.")
         );
     }
+    let no_room = store.handoffs_without_room()?;
     for s in taken {
-        c.push_str(&session_card(s));
+        c.push_str(&session_card(s, no_room.contains(&s.id)));
     }
     c.push_str("</section>");
     Ok(layout(
@@ -3248,7 +3304,13 @@ fn item_change(w: &mut Store, id: i64, form: &Query) -> nomd_core::Result<String
     match form.get("do").unwrap_or_default() {
         "edit" => {
             let d = w.show(id)?;
-            let patch = edit_patch(&d, form)?;
+            let mut patch = edit_patch(&d, form)?;
+            // The files as the CLI records them (#722), from the root of the
+            // worktree the page was started in.
+            let root = w.actor().worktree.clone().map(PathBuf::from);
+            if let Some(root) = root.or_else(|| std::env::current_dir().ok()) {
+                w.place_files(id, &mut patch, &root, None)?;
+            }
             let text = patch.title.is_some() || patch.body.is_some();
             if patch.is_empty() || !w.update_item(id, patch)? {
                 return Ok("done=same".to_owned());
@@ -3544,7 +3606,7 @@ fn session(store: &Store, id: i64, q: &Query) -> Res {
     c.push_str(&if s.ended_at.is_none() && s.summary.is_none() {
         open_session_card(store, &s)?
     } else {
-        session_card(&s)
+        session_card(&s, store.handoffs_without_room()?.contains(&id))
     });
 
     let _ = write!(
@@ -4629,7 +4691,9 @@ fn rule_triggers(triggers: &[RuleTrigger]) -> String {
     out
 }
 
-fn session_card(s: &Session) -> String {
+/// Session `s` and its handoff. `no_room`: nomd recorded it closed, with
+/// no room at the start (#489), and it says so instead of "closed".
+fn session_card(s: &Session, no_room: bool) -> String {
     let pending = s.taken_over_at.is_none();
     let mut head = format!(
         "<strong><a href=\"/session/{}\">{}</a></strong>",
@@ -4664,10 +4728,15 @@ fn session_card(s: &Session) -> String {
             );
         }
         (Some(at), None) => {
+            let at = esc(&render::time(at));
             let _ = write!(
                 head,
                 " <span class=\"badge st-done\">{}</span>",
-                tf("closed {}", &[&esc(&render::time(at))])
+                if no_room {
+                    tf("left out {}: no room at the start", &[&at])
+                } else {
+                    tf("closed {}", &[&at])
+                }
             );
         }
     }
@@ -4726,15 +4795,17 @@ fn session_card(s: &Session) -> String {
 /// A session still open: what its draft says so far.
 fn open_session_card(store: &Store, s: &Session) -> Res {
     let d = store.draft(s.id)?;
-    let mut out = session_card(s);
+    let mut out = session_card(s, false);
     out.truncate(out.len() - "</article>".len());
-    let seen = s.activity_at.as_deref().unwrap_or(&s.started_at);
     let _ = write!(
         out,
         "<h3>{} <span class=\"muted\">{}</span></h3>\
          <div class=\"body\">{}</div></article>",
         t("So far"),
-        tf("(nomd's draft, last seen {})", &[&esc(&render::time(seen))]),
+        tf(
+            "(nomd's draft, last seen {})",
+            &[&esc(&render::time(&d.seen))]
+        ),
         text(&d.summary())
     );
     Ok(out)
@@ -5817,7 +5888,7 @@ mod tests {
             "GET /pt/%2F%2Fevil.example/x HTTP/1.1",
             Some("127.0.0.1:7700"),
             7700,
-            || &s,
+            || Ok(&s),
         );
         assert_eq!(p.status, 404);
         assert_eq!(lang_href(&p), "/evil.example/x");
@@ -5850,6 +5921,11 @@ mod tests {
         assert!(p.body.contains("Did the first part"));
         assert!(p.body.contains("Write the rest"));
         assert_eq!(ids(&p), vec![1]);
+        // What a start brings and this page leaves out is said (#410).
+        assert!(
+            p.body
+                .contains("one line for each rule that is not always on")
+        );
     }
 
     #[test]
@@ -5981,6 +6057,44 @@ mod tests {
         );
         assert!(rest.contains("badge st-open"));
         assert!(get(&s, "/").body.contains("Open sessions"));
+    }
+
+    /// A handoff nomd recorded closed, with no room at the start, says so
+    /// (#489): "closed" read as someone having closed it.
+    #[test]
+    fn a_handoff_left_out_of_the_start_says_why() {
+        let mut s = store();
+        let by_hand = s.handoffs(1).unwrap()[0].id;
+        s.set_session(None);
+        s.close_handoff(by_hand).unwrap();
+        // Handoffs until none fits, however short.
+        for words in [1000, 100, 10, 1] {
+            loop {
+                s.start_session(None).unwrap();
+                let full = s.record_session(&"word ".repeat(words), "go on").is_err();
+                s.end_session(None).unwrap();
+                if full {
+                    break;
+                }
+            }
+        }
+        let left = s.start_session(Some("ext-left")).unwrap();
+        s.create_item(NewItem::new(Kind::Task, "Left behind"))
+            .unwrap();
+        s.end_session(None).unwrap();
+        assert!(s.handoffs_without_room().unwrap().contains(&left));
+
+        for target in ["/handoff?limit=1000".to_owned(), format!("/session/{left}")] {
+            let body = get(&s, &target).body;
+            let card = body.split(&format!("id=\"s-{left}\"")).nth(1).unwrap();
+            let card = card.split("</header>").next().unwrap();
+            assert!(card.contains(": no room at the start</span>"), "{card}");
+        }
+        let body = get(&s, &format!("/session/{by_hand}")).body;
+        assert!(body.contains("badge st-done\">closed "), "{body}");
+        assert!(!body.contains("no room at the start"), "{body}");
+        let pt = get(&s, &format!("/pt/session/{left}")).body;
+        assert!(pt.contains(": sem espaço no início</span>"), "{pt}");
     }
 
     #[test]
@@ -6680,8 +6794,12 @@ mod tests {
     /// (minified JSON), a `](` at every few and no `)`, or `[a](http://x`
     /// repeated up to one ` )` (every target sharing that `)` and that
     /// space), was read to its end at each one: minutes for the item page,
-    /// with the store locked for every other tab. Now each line is read a
-    /// bounded number of times.
+    /// and, then, every other tab waiting. Now each line is read a bounded
+    /// number of times. Timed against itself, not a clock (#743: 5 s were
+    /// passed on a busy machine): a line at once against eight of an eighth
+    /// of it, half before and half after, which take as long when the time
+    /// is linear and an eighth as long when it is quadratic; a round over
+    /// the limit is measured again, the fastest of each side kept.
     #[test]
     fn long_lines_of_brackets_render_in_linear_time() {
         for (unit, end) in [
@@ -6691,12 +6809,24 @@ mod tests {
             ("[a](http://x", " )"),
             ("![a](x", " )"),
         ] {
-            let line = unit.repeat((1 << 20) / unit.len()) + end;
-            let start = Instant::now();
-            let html = markdown(&line);
-            let took = start.elapsed();
-            assert_eq!(html, format!("<p>{line}</p>"), "{unit}");
-            assert!(took < Duration::from_secs(5), "{unit}: {took:?}");
+            let run = |size: usize| {
+                let line = unit.repeat(size / unit.len()) + end;
+                let start = Instant::now();
+                let html = markdown(&line);
+                let took = start.elapsed();
+                assert_eq!(html, format!("<p>{line}</p>"), "{unit}");
+                took
+            };
+            let size = 1 << 18;
+            let (mut shorts, mut long) = (Duration::MAX, Duration::MAX);
+            let linear = (0..6).any(|_| {
+                let four = || (0..4).map(|_| run(size / 8)).sum::<Duration>();
+                let before = four();
+                long = long.min(run(size));
+                shorts = shorts.min(before + four());
+                long.as_secs_f64() < 1.75 * shorts.as_secs_f64()
+            });
+            assert!(linear, "{unit}: {long:?}, against {shorts:?} in eight");
         }
     }
 
@@ -7432,7 +7562,13 @@ mod tests {
         let max = MAX_REQUEST as usize;
         let head = |raw: &str| {
             let mut r = BufReader::new(Read::take(raw.as_bytes(), MAX_REQUEST));
-            read_head(&mut r).unwrap()
+            let mut line = Vec::new();
+            match read_head(&mut r, &mut line).unwrap() {
+                Received::Whole(h) => Received::Whole((line, h)),
+                Received::Nothing => Received::Nothing,
+                Received::Cut => Received::Cut,
+                Received::TooLarge => Received::TooLarge,
+            }
         };
         let host = "Host: 127.0.0.1:7700\r\n";
         let ok = format!("GET /todo HTTP/1.1\r\n{host}\r\n");
@@ -7471,7 +7607,7 @@ mod tests {
         // whole or cut, and never past what it says it is.
         let form = |raw: &str, len: u64| {
             let mut r = BufReader::new(Read::take(raw.as_bytes(), MAX_REQUEST));
-            let Received::Whole(_) = read_head(&mut r).unwrap() else {
+            let Received::Whole(_) = read_head(&mut r, &mut Vec::new()).unwrap() else {
                 panic!("{raw}")
             };
             read_body(&mut r, len).unwrap()
@@ -7494,8 +7630,9 @@ mod tests {
     fn bytes_that_are_not_utf8_are_read() {
         let head = |raw: &[u8]| {
             let mut r = BufReader::new(Read::take(raw, MAX_REQUEST));
-            match read_head(&mut r).unwrap() {
-                Received::Whole(head) => head,
+            let mut line = Vec::new();
+            match read_head(&mut r, &mut line).unwrap() {
+                Received::Whole(h) => (line, h),
                 other => panic!("{other:?}"),
             }
         };
@@ -7540,7 +7677,7 @@ mod tests {
             },
             MAX_REQUEST,
         ));
-        let err = read_head(&mut r).unwrap_err();
+        let err = read_head(&mut r, &mut Vec::new()).unwrap_err();
         let took = start.elapsed();
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
         assert!(
@@ -7579,7 +7716,7 @@ mod tests {
                 },
                 MAX_REQUEST,
             ));
-            let got = read_head(&mut r);
+            let got = read_head(&mut r, &mut Vec::new());
             assert!(start.elapsed() >= Duration::from_millis(300));
             drop(done);
             client.join().unwrap();
@@ -7590,10 +7727,56 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
     }
 
+    /// A `Content-Length` that is no number is told from one that is not
+    /// there (#618), and one no `u64` holds is too large, not nothing.
+    #[test]
+    fn a_content_length_is_a_number_or_refused() {
+        for (sent, len) in [
+            (None, Some(0)),
+            (Some("0"), Some(0)),
+            (Some("13"), Some(13)),
+            (Some("99999999999999999999999"), Some(u64::MAX)),
+            (Some(""), None),
+            (Some("+5"), None),
+            (Some("-1"), None),
+            (Some("1\u{fffd}"), None),
+            (Some("5, 5"), None),
+        ] {
+            assert_eq!(body_len(sent), len, "{sent:?}");
+        }
+    }
+
+    /// The names of this machine, any case, on this port; on port 80 a
+    /// browser leaves the port out (#411). Anything else is refused, the
+    /// spellings no link of this page has too (a final dot, IPv6).
+    #[test]
+    fn only_the_names_of_this_machine_are_served() {
+        for (host, port, ok) in [
+            ("127.0.0.1:7700", 7700, true),
+            ("LocalHost:7700", 7700, true),
+            ("127.0.0.1", 80, true),
+            ("LOCALHOST", 80, true),
+            ("localhost:80", 80, true),
+            ("localhost", 7700, false),
+            ("localhost:80", 7700, false),
+            ("localhost:77000", 7700, false),
+            ("localhost.:7700", 7700, false),
+            ("localhost.", 80, false),
+            ("[::1]:7700", 7700, false),
+            ("[::1]", 80, false),
+            ("localhost:7700.evil.example", 7700, false),
+            ("evil.example", 80, false),
+            ("", 80, false),
+        ] {
+            assert_eq!(host_ok(Some(host), port), ok, "{host:?} on {port}");
+        }
+        assert!(!host_ok(None, 80));
+    }
+
     #[test]
     fn requests_are_checked() {
         let s = store();
-        let get_page = |line: &str, host: Option<&str>| answer(line, host, 7700, || &s);
+        let get_page = |line: &str, host: Option<&str>| answer(line, host, 7700, || Ok(&s));
         let (p, head) = get_page("GET /todo HTTP/1.1", Some("127.0.0.1:7700"));
         assert_eq!((p.status, head), (200, false));
         let (p, head) = get_page("HEAD / HTTP/1.1", Some("localhost:7700"));
@@ -7675,7 +7858,7 @@ mod tests {
                 h,
                 body,
                 7700,
-                || &read,
+                || Ok(&read),
                 || Store::open(&path, Actor::default()),
             )
         };
@@ -7828,7 +8011,7 @@ mod tests {
             &h,
             &format!("token={}&id=1&choice=b", form_token()),
             7700,
-            || &read,
+            || Ok(&read),
             || Store::open(&path, Actor::default()),
         );
         assert_eq!(p.status, 303, "{}", p.body);
@@ -7913,7 +8096,7 @@ mod tests {
                 &h,
                 &format!("token={}&{body}", form_token()),
                 7700,
-                || &read,
+                || Ok(&read),
                 || Store::open(&path, Actor::default()),
             )
         };
@@ -8104,7 +8287,7 @@ mod tests {
                 &form_headers(),
                 body,
                 7700,
-                || &read,
+                || Ok(&read),
                 || Store::open(&path, Actor::default()),
             )
         };
@@ -8244,7 +8427,7 @@ mod tests {
                 &form_headers(),
                 body,
                 7700,
-                || &read,
+                || Ok(&read),
                 || Store::open(&path, Actor::default()),
             )
         };
@@ -8325,7 +8508,7 @@ mod tests {
                 &form_headers(),
                 body,
                 7700,
-                || &read,
+                || Ok(&read),
                 || Store::open(&path, Actor::default()),
             )
         };
@@ -8376,6 +8559,23 @@ mod tests {
         assert_eq!(d.item.priority, 1);
         assert_eq!(d.tags, ["search"]);
         assert_eq!(d.refs, [(RefKind::File, "src/b.rs".to_owned())]);
+        // A file is recorded from the root however it is typed (#722): one
+        // the item has is not added again.
+        let page = get(&read, "/item/1").body;
+        for (files, done) in [
+            ("src/b.rs\r\n./src/b.rs", "same"),
+            ("src/b.rs\r\n./src/../src/c.rs", "edit"),
+        ] {
+            let p = send(
+                "/item/1",
+                &browser_form(&page, "edit", 0, &[("files", files)]),
+            );
+            assert_eq!(p.location, Some(format!("/item/1?done={done}")), "{files}");
+        }
+        assert_eq!(
+            read.show(1).unwrap().refs,
+            ["src/b.rs", "src/c.rs"].map(|f| (RefKind::File, f.to_owned()))
+        );
         let after = get(&read, "/item/1?done=edit&cites=2").body;
         assert!(after.contains("<p class=\"done\">Saved.</p>"), "{after}");
         assert!(
@@ -8445,7 +8645,7 @@ mod tests {
             &cross,
             &body,
             7700,
-            || &read,
+            || Ok(&read),
             || Store::open(&path, Actor::default()),
         );
         assert_eq!(p.status, 403);
@@ -8484,7 +8684,7 @@ mod tests {
                 &form_headers(),
                 body,
                 7700,
-                || &read,
+                || Ok(&read),
                 || Store::open(&path, Actor::default()),
             )
         };
@@ -8566,7 +8766,7 @@ mod tests {
                 &form_headers(),
                 body,
                 7700,
-                || &read,
+                || Ok(&read),
                 || Store::open(&path, Actor::default()),
             )
         };
@@ -8727,7 +8927,7 @@ mod tests {
                 &form_headers(),
                 body,
                 7700,
-                || &read,
+                || Ok(&read),
                 || Store::open(&path, Actor::default()),
             )
         };
@@ -8867,7 +9067,7 @@ mod tests {
                 &form_headers(),
                 body,
                 7700,
-                || &read,
+                || Ok(&read),
                 || Store::open(&path, Actor::default()),
             )
         };
@@ -8947,7 +9147,7 @@ mod tests {
             &glued,
             &body,
             7700,
-            || &read,
+            || Ok(&read),
             || Store::open(&path, Actor::default()),
         );
         assert_eq!(p.status, 400);
@@ -8993,7 +9193,7 @@ mod tests {
                 &form_headers(),
                 body,
                 7700,
-                || &read,
+                || Ok(&read),
                 || Store::open(&path, Actor::default()),
             )
         };

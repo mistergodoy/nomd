@@ -181,6 +181,115 @@ fn attached_images_show_on_the_item_page() {
     // Nothing outside files/, nothing not attached.
     assert!(get(port, "/files/..%2Fstate.db").starts_with("HTTP/1.1 404"));
     assert!(get(port, "/files/0000000000000000-other.png").starts_with("HTTP/1.1 404"));
+    // Gone from files/: 404. There and not readable (a directory in its
+    // place): 500, not "no such image" (#409).
+    let file = d.join("files").join(&name);
+    std::fs::remove_file(&file).unwrap();
+    assert!(get(port, &format!("/files/{name}")).starts_with("HTTP/1.1 404"));
+    std::fs::create_dir(&file).unwrap();
+    let out = get(port, &format!("/files/{name}"));
+    assert!(out.starts_with("HTTP/1.1 500"), "{out}");
+    assert!(out.contains("reading the image"), "{out}");
+}
+
+/// A database that a newer nomd migrated, or reindexed, with the page open
+/// is refused with word to start it again (#429), a form too, which would
+/// reindex it back; before, it was read by the rules of the older one.
+#[test]
+fn a_database_a_newer_nomd_changed_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    nomd(d, &db, &["init"]);
+    nomd(d, &db, &["add", "Write the parser"]);
+    let (_server, port) = serve(d, &db);
+    let page = get(port, "/owner");
+    assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+    let rule = get(port, "/item/1");
+    let token = rule.split("name=\"token\" value=\"").nth(1).unwrap();
+    let token = token.split('"').next().unwrap();
+    let post = || {
+        let body = format!("token={token}&id=1&text=x");
+        request(
+            port,
+            &format!(
+                "POST /owner HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: \
+                 application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+    };
+    let store = nomd_core::Store::open(&db, nomd_core::Actor::default()).unwrap();
+    let sql = |sql: &str| store.connection().execute_batch(sql).unwrap();
+    let index = || -> String {
+        store
+            .connection()
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'search_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    let (version, indexed) = (nomd_core::db::schema_version(), index());
+    for (newer, back) in [
+        (
+            "PRAGMA user_version = 9999".to_owned(),
+            format!("PRAGMA user_version = {version}"),
+        ),
+        (
+            "UPDATE meta SET value = '9999' WHERE key = 'search_version'".to_owned(),
+            format!("UPDATE meta SET value = '{indexed}' WHERE key = 'search_version'"),
+        ),
+    ] {
+        sql(&newer);
+        let before = index();
+        for out in [get(port, "/todo"), get(port, "/files/x.png"), post()] {
+            assert!(out.starts_with("HTTP/1.1 500"), "{newer}: {out}");
+            assert!(
+                out.contains("stop nomd web (Ctrl+C) and start it again"),
+                "{out}"
+            );
+        }
+        assert_eq!(index(), before, "not reindexed back");
+        sql(&back);
+        assert!(get(port, "/todo").starts_with("HTTP/1.1 200"));
+    }
+}
+
+/// Every answer, a page, a refusal or an error, carries the
+/// headers that keep other sites and scripts out (#411).
+#[test]
+fn every_answer_carries_the_security_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    nomd(d, &db, &["init"]);
+    let (_server, port) = serve(d, &db);
+    let host = format!("Host: 127.0.0.1:{port}\r\n");
+    for (raw, status) in [
+        (format!("GET / HTTP/1.1\r\n{host}\r\n"), "200"),
+        (format!("HEAD / HTTP/1.1\r\n{host}\r\n"), "200"),
+        (format!("GET /none HTTP/1.1\r\n{host}\r\n"), "404"),
+        (format!("GET /files/none HTTP/1.1\r\n{host}\r\n"), "404"),
+        (format!("PUT / HTTP/1.1\r\n{host}\r\n"), "405"),
+        ("GET / HTTP/1.1\r\nHost: evil.example\r\n\r\n".into(), "403"),
+    ] {
+        let out = request(port, &raw);
+        let (head, body) = out.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with(&format!("HTTP/1.1 {status} ")), "{head}");
+        assert_eq!(body.is_empty(), raw.starts_with("HEAD"), "{raw}");
+        for header in [
+            "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; \
+             img-src 'self'; form-action 'self'; frame-ancestors 'none'",
+            "X-Content-Type-Options: nosniff",
+            "Referrer-Policy: no-referrer",
+            "Cache-Control: no-store",
+            "Connection: close",
+        ] {
+            assert!(head.lines().any(|l| l == header), "{header}: {head}");
+        }
+    }
 }
 
 /// Past its limit the request is refused (#401): headers past 16 KiB with
@@ -246,6 +355,34 @@ fn requests_past_their_limit_are_refused_whole() {
         "{large}"
     );
     assert!(large.ends_with("the form passes 256 KiB\n"), "{large}");
+    // A length past what a number holds is too large, and one that is no
+    // number is refused, not read as an empty form (#618).
+    for (length, answer) in [
+        (
+            "99999999999999999999999",
+            "HTTP/1.1 413 Content Too Large\r\n",
+        ),
+        ("12x", "HTTP/1.1 400 Bad Request\r\n"),
+    ] {
+        let out = request(
+            port,
+            &format!(
+                "POST /owner HTTP/1.1\r\n{host}Content-Length: {length}\r\n\r\n{}",
+                "a".repeat(100_000)
+            ),
+        );
+        assert!(out.starts_with(answer), "{out}");
+    }
+    // A HEAD is refused with the headers alone (#618).
+    let head = request(
+        port,
+        &format!(
+            "HEAD /todo HTTP/1.1\r\n{host}Cookie: {}\r\n\r\n",
+            "a".repeat(40_000)
+        ),
+    );
+    assert!(head.starts_with("HTTP/1.1 431 "), "{head}");
+    assert!(head.ends_with("\r\n\r\n"), "{head}");
     // The headers' end not sent before the client stops: 400.
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
     s.write_all(format!("GET /todo HTTP/1.1\r\n{host}").as_bytes())

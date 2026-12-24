@@ -151,10 +151,13 @@ fn a_round_from_the_command_line_asks_the_judge_only_at_the_promotion() {
           {"title": "Qwxzylo buffer grows without bound", "kind": "debt", "lead": true,
            "severity": "low", "unit": "src/buffer.rs", "related": ["C1"]},
           {"title": "Final token lost by the lexer when the file has no newline at the end",
-           "files": ["src/lexer.rs"]}
+           "files": ["./src/lexer.rs", "src/x/../lexer.rs"]}
         ]"##,
     );
     assert!(out.starts_with("added C1, C2, C3 to round 1"), "{out}");
+    // Recorded from the root, however they came (#722).
+    let third = ok(&["round", "show", "C3"]);
+    assert!(third.contains("files: src/lexer.rs\n"), "{third}");
     // The same finding twice: the second writer is told at once.
     assert!(out.contains("C3 is close in words to"), "{out}");
     // A secret is refused at the entry, never echoed, and nothing added.

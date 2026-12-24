@@ -461,7 +461,7 @@ fn minutes_ago(minutes: i64) -> String {
 /// (`calls`, #499), whichever came later. A client of the MCP server with
 /// no hooks leaves only calls: by the hooks alone, its session was dead a
 /// day after it opened, however busy (#296).
-const SEEN: &str = "max(coalesce(activity_at, started_at),
+pub(crate) const SEEN: &str = "max(coalesce(activity_at, started_at),
                         coalesce((SELECT max(c.at) FROM calls c
                                    WHERE c.session_id = sessions.id), ''))";
 
