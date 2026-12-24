@@ -341,6 +341,8 @@ const CAPTURED: &[(&str, &str)] = &[
     ("calls", "error"),
     ("calls", "commits"),
     ("rounds", "title"),
+    // The units of its candidates, joined (#749).
+    ("round_batches", "label"),
     ("round_candidates", "title"),
     ("round_candidates", "body"),
     ("round_candidates", "category"),
@@ -1867,7 +1869,7 @@ mod tests {
             ],
         ),
         (
-            "ids and names (of agents, reviewers, batches and topics)",
+            "ids and names (of agents, reviewers and topics)",
             &[
                 "calls.agent",
                 "compactions.token",
@@ -1877,7 +1879,6 @@ mod tests {
                 "md_reads.agent",
                 "meta.key",
                 "round_batches.holder",
-                "round_batches.label",
                 "round_candidates.added_by",
                 "round_candidates.verdict_by",
                 "rounds.opened_by",

@@ -513,7 +513,8 @@ fn verify_finds_a_secret_in_every_text_that_can_be_rewritten() {
 }
 
 /// #733: no command writes a review round's texts again, so the full run
-/// masks them, as it does what was captured.
+/// masks them, as it does what was captured; and the name of a batch, which
+/// is made of the units (#749).
 #[test]
 fn verify_masks_the_texts_of_a_review_round() {
     let mut s = Store::open_in_memory(Actor::default()).unwrap();
@@ -522,6 +523,7 @@ fn verify_masks_the_texts_of_a_review_round() {
         .execute_batch(&format!(
             "INSERT INTO rounds(id, item_id, title, opened_by)
                SELECT 1, id, 'round {GH}', 'me' FROM items;
+             INSERT INTO round_batches(round_id, label) VALUES (1, 'a, u {GH}');
              INSERT INTO round_candidates(round_id, kind, title, body, severity, category,
                                           evidence, scenario, unit, added_by, verdict,
                                           verdict_note, verdict_by, verdict_at)
@@ -536,10 +538,17 @@ fn verify_masks_the_texts_of_a_review_round() {
             .find(|f| f.check == "secrets")
     };
     let found = secrets(false).expect("reported");
-    assert!(found.message.starts_with("8 captured"), "{found:?}");
+    assert!(found.message.starts_with("9 captured"), "{found:?}");
     assert!(found.fixable && !found.fixed, "{found:?}");
     assert!(secrets(true).expect("reported").fixed);
     assert_eq!(secrets(false), None);
+    assert_eq!(
+        count(
+            &s,
+            "SELECT count(*) FROM round_batches WHERE label = 'a, u [secret: a GitHub token]'"
+        ),
+        1
+    );
     assert_eq!(
         count(
             &s,
