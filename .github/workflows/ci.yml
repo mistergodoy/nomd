@@ -91,3 +91,20 @@ jobs:
           toolchain: "1.89"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo check --workspace --all-targets --locked
+
+  package:
+    name: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # A version published without them cannot be corrected (#395). Copies,
+      # not links: on Windows git checks a link out as a text file.
+      - name: Each crate carries both licenses
+        run: |
+          for crate in nomd-core nomd-win nomd; do
+            files=$(cargo package --list --locked -p "$crate")
+            for license in LICENSE-MIT LICENSE-APACHE; do
+              cmp "$license" "crates/$crate/$license"
+              grep -qx "$license" <<< "$files" || { echo "::error::$crate is packaged without $license"; exit 1; }
+            done
+          done
