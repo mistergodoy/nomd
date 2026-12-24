@@ -3189,20 +3189,42 @@ mod tests {
         scan(text).first().map(|s| s.kind)
     }
 
-    /// What `run` gives, and how long it took.
-    fn timed<T>(run: impl FnOnce() -> T) -> (T, Duration) {
-        let clock = Instant::now();
-        let out = run();
-        (out, clock.elapsed())
+    /// The time the processor gave this thread so far: what it did, not what
+    /// it waited for while others ran (#759). On Windows, where std has no
+    /// such clock and this crate forbids `unsafe`, the time that went by.
+    #[cfg(unix)]
+    fn worked() -> Duration {
+        let t = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+        Duration::try_from(t).unwrap()
     }
+
+    #[cfg(not(unix))]
+    fn worked() -> Duration {
+        static START: std::sync::LazyLock<std::time::Instant> =
+            std::sync::LazyLock::new(std::time::Instant::now);
+        START.elapsed()
+    }
+
+    /// What `run` gives, and how long this thread worked on it ([`worked`]).
+    fn timed<T>(run: impl FnOnce() -> T) -> (T, Duration) {
+        let start = worked();
+        let out = run();
+        (out, worked() - start)
+    }
+
+    /// How many times [`assert_keeps_pace`] measures before it fails (#759:
+    /// after 6, what is linear was at 1.88 on a machine that built others).
+    const ROUNDS: usize = 20;
 
     /// Fails when `long` takes over 1.75 times as long as `times` runs of
     /// `short`. Timed against each other, not against a clock (#699): the
     /// two sides do about the same work, so they last about as long and a
     /// busy machine slows both alike (one short run could fit in a quiet
-    /// moment that a long one never gets). The short runs go half before
+    /// moment that a long one never gets), and by the work of the thread, not
+    /// the time that went by ([`worked`]). The short runs go half before
     /// and half after the long one, and a round over the limit is measured
-    /// again, the fastest of each side kept. Measured in a debug build with
+    /// again, the fastest of each side kept, up to [`ROUNDS`] times: what is
+    /// slower only by chance gets there, what grows faster never does. Measured in a debug build with
     /// the CPU at 100%: up to 1.26 for what is linear; from 2.2 with the
     /// search of df63ddd put back in [`scan`] (a square on top of a linear
     /// part).
@@ -3213,7 +3235,7 @@ mod tests {
         long: impl Fn() -> Duration,
     ) {
         let (mut shorts, mut longest) = (Duration::MAX, Duration::MAX);
-        for _ in 0..6 {
+        for _ in 0..ROUNDS {
             let before: Duration = (0..times / 2).map(|_| short()).sum();
             let took = long();
             let after: Duration = (times / 2..times).map(|_| short()).sum();
@@ -3232,6 +3254,28 @@ mod tests {
     /// quadratic ([`assert_keeps_pace`]).
     fn assert_linear(what: &str, n: usize, run: impl Fn(usize) -> Duration) {
         assert_keeps_pace(what, 8, || run(n / 8), || run(n));
+    }
+
+    /// The rule of [`assert_linear`], with made-up times: slowed three times
+    /// but in its last round, what is linear passes; what has a square that
+    /// takes the long run to 2.2 times the short ones fails.
+    #[test]
+    fn a_slow_machine_is_told_from_a_square() {
+        let runs = Cell::new(0);
+        assert_linear("linear", 8_000, |n| {
+            // Nine runs a round, the fifth of them the long one.
+            let run = runs.replace(runs.get() + 1);
+            let slow = run % 9 == 4 && run / 9 < ROUNDS - 1;
+            Duration::from_micros(n as u64 * if slow { 3 } else { 1 })
+        });
+        assert_eq!(runs.get(), 9 * ROUNDS);
+        let square = std::panic::catch_unwind(|| {
+            assert_linear("a square", 8_000, |n| {
+                let n = n as u64;
+                Duration::from_nanos(1000 * n + n * n / 5)
+            });
+        });
+        assert!(square.is_err());
     }
 
     const GH: &str = "ghp_1234567890abcdefghijABCDEFGHIJ123456";
