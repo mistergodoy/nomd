@@ -1919,15 +1919,17 @@ fn a_link_is_not_put_back_beside_its_mirror() {
 #[test]
 fn removing_a_repeated_link_is_not_the_branchs_work() {
     // Where the later link and the one that stays were made, where the
-    // removal is recorded, and the links left once feat is discarded.
-    for (later, stays, recorded, left) in [
-        ("main", "main", "main", "2-1"),
-        ("feat", "main", "feat", "2-1"),
-        ("main", "feat", "feat", "1-2"),
-        ("feat", "feat", "feat", ""),
-        ("other", "feat", "feat", "1-2"),
+    // removal is recorded, the branch then discarded and the links left.
+    for (later, stays, recorded, discarded, left) in [
+        ("main", "main", "main", "", "2-1"),
+        ("feat", "main", "feat", "feat", "2-1"),
+        ("main", "feat", "feat", "feat", "1-2"),
+        ("feat", "feat", "feat", "feat", ""),
+        ("other", "feat", "feat", "feat", "1-2"),
+        // The link other made is gone already: no conflict (#803).
+        ("other", "feat", "feat", "other", "2-1"),
     ] {
-        let case = format!("{later}, {stays}");
+        let case = format!("{later}, {stays}, discarding {discarded:?}");
         let mut s = store();
         let a = task(&mut s, Kind::Decision, "Use X");
         let b = task(&mut s, Kind::Decision, "Use Y");
@@ -1981,11 +1983,52 @@ fn removing_a_repeated_link_is_not_the_branchs_work() {
         assert_eq!(removed, recorded, "{case}");
 
         on(&mut s, "main");
-        if [later, stays].contains(&"feat") {
-            let d = s.discard_branch("feat").unwrap();
+        if !discarded.is_empty() {
+            let d = s.discard_branch(discarded).unwrap();
             assert!(d.conflicts.is_empty(), "{case}: {:?}", d.conflicts);
         }
         assert_eq!(related(&s), left, "{case}");
+    }
+}
+
+/// #803: a link already as it was before the branch, by a change made
+/// elsewhere since, is nothing to undo: no conflict says it was kept. One
+/// changed elsewhere that is not as it was still conflicts, and stays.
+#[test]
+fn a_link_already_as_it_was_before_the_branch_is_no_conflict() {
+    // Whether the link was there before feat, how many times main turned it
+    // over after feat did, and the conflicts of the discard.
+    for (there, turns, conflicts) in [(false, 1, 0), (true, 1, 0), (false, 2, 1), (true, 2, 1)] {
+        let case = format!("{there}, {turns}");
+        let mut s = store();
+        let a = task(&mut s, Kind::Task, "One");
+        let b = task(&mut s, Kind::Task, "Two");
+        let turn = |s: &mut Store| {
+            if related(s).is_empty() {
+                s.link(a, LinkKind::Related, b).unwrap();
+            } else {
+                s.unlink(a, LinkKind::Related, b).unwrap();
+            }
+        };
+        if there {
+            turn(&mut s);
+        }
+        on(&mut s, "feat");
+        turn(&mut s);
+        on(&mut s, "main");
+        for _ in 0..turns {
+            turn(&mut s);
+        }
+        let now = related(&s);
+
+        let plan = s.discard_plan("feat").unwrap();
+        let d = s.discard_branch("feat").unwrap();
+        assert_eq!(d.conflicts, plan.conflicts, "{case}");
+        assert_eq!(d.conflicts.len(), conflicts, "{case}: {:?}", d.conflicts);
+        assert_eq!(related(&s), now, "{case}");
+        if conflicts == 0 {
+            assert_eq!(unreverted(&s, "feat"), 0, "{case}");
+        }
     }
 }
 

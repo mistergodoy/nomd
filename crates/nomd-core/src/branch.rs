@@ -77,6 +77,9 @@
 //!   as the history holds values, #176).
 //!   An item created on the branch and changed outside it is a conflict
 //!   too, and is not discarded.
+//!   A link follows the same rule, unless it is already as it was before
+//!   the branch (one it made that was removed elsewhere since, #803): then
+//!   there is nothing to undo, and no conflict.
 //! - An `old_value` with a masked secret (`[secret: …]`) is a conflict
 //!   too (#344): text from before #169, or that the detector learned to
 //!   flag since, is in the history only masked, and the original is
@@ -698,14 +701,16 @@ fn plan(conn: &Connection, branch: &str) -> Result<DiscardPlan> {
             recreate: levs[0].action == "delete",
         };
         let ids: Vec<i64> = levs.iter().map(|e| e.id).collect();
+        // As it was before the branch already: nothing to keep or undo,
+        // whoever else changed it since (#803).
+        if link_exists(conn, &change)? == change.recreate {
+            p.noop_events.extend(ids);
+            continue;
+        }
         if touched_elsewhere(conn, branch, "link", lid, None, levs[0].id)? {
             p.conflicts.push(format!(
                 "link #{src} {kind} #{dst}: changed elsewhere after {branch}; kept"
             ));
-            continue;
-        }
-        if link_exists(conn, &change)? == change.recreate {
-            p.noop_events.extend(ids);
             continue;
         }
         // Made the other way round elsewhere since (#331); one the branch
