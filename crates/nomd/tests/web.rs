@@ -192,6 +192,71 @@ fn attached_images_show_on_the_item_page() {
     assert!(out.contains("reading the image"), "{out}");
 }
 
+/// A database that a newer nomd migrated, or reindexed, with the page open
+/// is refused with word to start it again (#429), a form too, which would
+/// reindex it back; before, it was read by the rules of the older one.
+#[test]
+fn a_database_a_newer_nomd_changed_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    nomd(d, &db, &["init"]);
+    nomd(d, &db, &["add", "Write the parser"]);
+    let (_server, port) = serve(d, &db);
+    let page = get(port, "/owner");
+    assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+    let rule = get(port, "/item/1");
+    let token = rule.split("name=\"token\" value=\"").nth(1).unwrap();
+    let token = token.split('"').next().unwrap();
+    let post = || {
+        let body = format!("token={token}&id=1&text=x");
+        request(
+            port,
+            &format!(
+                "POST /owner HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: \
+                 application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+    };
+    let store = nomd_core::Store::open(&db, nomd_core::Actor::default()).unwrap();
+    let sql = |sql: &str| store.connection().execute_batch(sql).unwrap();
+    let index = || -> String {
+        store
+            .connection()
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'search_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    let (version, indexed) = (nomd_core::db::schema_version(), index());
+    for (newer, back) in [
+        (
+            "PRAGMA user_version = 9999".to_owned(),
+            format!("PRAGMA user_version = {version}"),
+        ),
+        (
+            "UPDATE meta SET value = '9999' WHERE key = 'search_version'".to_owned(),
+            format!("UPDATE meta SET value = '{indexed}' WHERE key = 'search_version'"),
+        ),
+    ] {
+        sql(&newer);
+        let before = index();
+        for out in [get(port, "/todo"), get(port, "/files/x.png"), post()] {
+            assert!(out.starts_with("HTTP/1.1 500"), "{newer}: {out}");
+            assert!(
+                out.contains("stop nomd web (Ctrl+C) and start it again"),
+                "{out}"
+            );
+        }
+        assert_eq!(index(), before, "not reindexed back");
+        sql(&back);
+        assert!(get(port, "/todo").starts_with("HTTP/1.1 200"));
+    }
+}
+
 /// Every answer, a page, a refusal or an error, carries the
 /// headers that keep other sites and scripts out (#411).
 #[test]

@@ -43,7 +43,10 @@
 //! **Reads read-only for real**: the database is opened with
 //! `SQLITE_OPEN_READ_ONLY` for every page, so the page does not migrate or
 //! reindex (it refuses and says which command to run), joins no session
-//! and records nothing in `injections`.
+//! and records nothing in `injections`. Each request opens it anew: a page
+//! slow to draw holds no other up (#623), and a database that a newer nomd
+//! migrated or reindexed meanwhile is refused, with word to start `nomd
+//! web` again (#429), not read by rules it no longer follows.
 //!
 //! **Writes only through its forms** (decision #670, which widens #592,
 //! the exception to #63): a form is a POST to the page it is on, and only
@@ -111,13 +114,13 @@
 //! forms to it only), `frame-ancestors 'none'`, `nosniff`, `no-referrer`
 //! and `no-store`.
 
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Take, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -173,7 +176,9 @@ impl Writes {
     }
 }
 
-/// Serves until the process is stopped.
+/// Serves until the process is stopped. `store` is the database opened
+/// before anything is served, for what keeps it from opening to be said on
+/// the terminal; the requests open their own ([`read`]).
 pub fn serve(store: Store, port: u16, writes: Writes) -> Result<()> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).with_context(|| {
         format!("listening on 127.0.0.1:{port} (another port: nomd web --port N)")
@@ -181,21 +186,34 @@ pub fn serve(store: Store, port: u16, writes: Writes) -> Result<()> {
     let port = listener.local_addr()?.port();
     outln!("nomd web: http://127.0.0.1:{port}/  (writes only through its forms; Ctrl+C stops it)");
     std::io::stdout().flush()?;
-    // A connection waits for its request without holding the database:
-    // browsers open idle connections ahead of time.
-    let store = Arc::new(Mutex::new(store));
     let writes = Arc::new(writes);
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
-        let store = Arc::clone(&store);
         let writes = Arc::clone(&writes);
         std::thread::spawn(move || {
-            if let Err(e) = handle(&store, &writes, &stream, port) {
+            if let Err(e) = handle(&writes, &stream, port) {
                 eprintln!("nomd web: {e}");
             }
         });
     }
+    drop(store);
     Ok(())
+}
+
+/// The database at `path`, read-only, for one request; or the page that
+/// says why not. Opened by the time the page was started, what a request
+/// finds otherwise is most often a newer nomd's doing (#429).
+fn read(path: &Path) -> std::result::Result<Store, Page> {
+    Store::open_read_only(path).map_err(|e| {
+        let restart = match e {
+            Error::SchemaTooNew { .. } | Error::Invalid(_) => {
+                "\nIf nomd was updated since this page was started, stop nomd web (Ctrl+C) and \
+                 start it again: it is still the older one."
+            }
+            _ => "",
+        };
+        Page::plain(500, &format!("{e}{restart}"))
+    })
 }
 
 /// The headers a request is answered by.
@@ -209,12 +227,7 @@ struct Headers {
     content_length: Option<String>,
 }
 
-fn handle(
-    store: &Mutex<Store>,
-    writes: &Writes,
-    stream: &TcpStream,
-    port: u16,
-) -> std::io::Result<()> {
+fn handle(writes: &Writes, stream: &TcpStream, port: u16) -> std::io::Result<()> {
     stream.set_write_timeout(Some(TIMEOUT))?;
     let until = Instant::now() + TIMEOUT;
     let mut reader = BufReader::new(Read::take(Until { stream, until }, MAX_REQUEST));
@@ -232,7 +245,7 @@ fn handle(
     let Ok(request_line) = String::from_utf8(request_line) else {
         return refuse(stream, &Page::plain(400, NOT_UTF8), head);
     };
-    let lock = || store.lock().unwrap_or_else(|p| p.into_inner());
+    let store = || read(&writes.db);
     let (page, head) = if request_line.starts_with("POST ") {
         let Some(len) = body_len(h.content_length.as_deref()) else {
             return refuse(stream, &Page::plain(400, BAD_LENGTH), false);
@@ -245,10 +258,10 @@ fn handle(
             Received::TooLarge => return refuse(stream, &Page::plain(413, BODY_TOO_LARGE), false),
         };
         let body = String::from_utf8_lossy(&body);
-        let page = post(&request_line, &h, &body, port, lock, || writes.open());
+        let page = post(&request_line, &h, &body, port, store, || writes.open());
         (page, false)
     } else {
-        answer(&request_line, h.host.as_deref(), port, lock)
+        answer(&request_line, h.host.as_deref(), port, store)
     };
     write_page(stream, &page, head)
 }
@@ -426,12 +439,13 @@ fn linger(stream: &TcpStream) {
     let _ = std::io::copy(&mut rest.take(LINGER_MAX), &mut std::io::sink());
 }
 
-/// The page for one request; `head`: send headers only.
-fn answer<S: std::ops::Deref<Target = Store>>(
+/// The page for one request, read from `store` or the one it refuses with;
+/// `head`: send headers only.
+fn answer<S: Borrow<Store>>(
     request_line: &str,
     host: Option<&str>,
     port: u16,
-    store: impl FnOnce() -> S,
+    store: impl FnOnce() -> std::result::Result<S, Page>,
 ) -> (Page, bool) {
     let mut parts = request_line.split_whitespace();
     let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
@@ -447,8 +461,14 @@ fn answer<S: std::ops::Deref<Target = Store>>(
         return (Page::plain(403, "unexpected Host header"), head);
     }
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let store = store();
-    (route(&store, &decode(path), &Query::parse(query)), head)
+    let store = match store() {
+        Ok(store) => store,
+        Err(refused) => return (refused, head),
+    };
+    (
+        route(store.borrow(), &decode(path), &Query::parse(query)),
+        head,
+    )
 }
 
 /// What a POST is refused with on any other path, and a method other
@@ -496,13 +516,15 @@ struct Refused<'a> {
 /// through a store `writes` opens for it. Anything else is refused:
 /// another path (405), another host, origin or site (403), a body that
 /// is not the form, or a token that is not this process's (the page is
-/// reloaded and the form sent again).
-fn post<S: std::ops::Deref<Target = Store>>(
+/// reloaded and the form sent again). So is a database `store` does not
+/// open for reading: opened for writing, one a newer nomd reindexed would
+/// be reindexed back (#429).
+fn post<S: Borrow<Store>>(
     request_line: &str,
     h: &Headers,
     body: &str,
     port: u16,
-    store: impl FnOnce() -> S,
+    store: impl FnOnce() -> std::result::Result<S, Page>,
     writes: impl FnOnce() -> nomd_core::Result<Store>,
 ) -> Page {
     let target = request_line.split_whitespace().nth(1).unwrap_or("");
@@ -542,6 +564,10 @@ fn post<S: std::ops::Deref<Target = Store>>(
             "the form is from an earlier nomd web: reload the page and send it again",
         );
     }
+    let store = match store() {
+        Ok(store) => store,
+        Err(refused) => return refused,
+    };
     let lang = if path.starts_with("/pt/") { "/pt" } else { "" };
     let written = match to {
         Form::Owner => owner_answer(&form).and_then(|(id, given)| {
@@ -565,14 +591,13 @@ fn post<S: std::ops::Deref<Target = Store>>(
     match written {
         Ok(to) => Page::redirect(&to),
         Err(e) => {
-            let store = store();
             // Why, masked: an error may quote what the form carried (a
             // value it could not read), and the page shows no secret (#498).
             let refused = Refused {
                 why: masked_why(&e.to_string(), &form),
                 form: &form,
             };
-            let mut page = route_with(&store, &path, &Query::default(), Some(&refused));
+            let mut page = route_with(store.borrow(), &path, &Query::default(), Some(&refused));
             if page.status == 200 {
                 page.status = 400;
             }
@@ -5839,7 +5864,7 @@ mod tests {
             "GET /pt/%2F%2Fevil.example/x HTTP/1.1",
             Some("127.0.0.1:7700"),
             7700,
-            || &s,
+            || Ok(&s),
         );
         assert_eq!(p.status, 404);
         assert_eq!(lang_href(&p), "/evil.example/x");
@@ -7673,7 +7698,7 @@ mod tests {
     #[test]
     fn requests_are_checked() {
         let s = store();
-        let get_page = |line: &str, host: Option<&str>| answer(line, host, 7700, || &s);
+        let get_page = |line: &str, host: Option<&str>| answer(line, host, 7700, || Ok(&s));
         let (p, head) = get_page("GET /todo HTTP/1.1", Some("127.0.0.1:7700"));
         assert_eq!((p.status, head), (200, false));
         let (p, head) = get_page("HEAD / HTTP/1.1", Some("localhost:7700"));
@@ -7755,7 +7780,7 @@ mod tests {
                 h,
                 body,
                 7700,
-                || &read,
+                || Ok(&read),
                 || Store::open(&path, Actor::default()),
             )
         };
@@ -7908,7 +7933,7 @@ mod tests {
             &h,
             &format!("token={}&id=1&choice=b", form_token()),
             7700,
-            || &read,
+            || Ok(&read),
             || Store::open(&path, Actor::default()),
         );
         assert_eq!(p.status, 303, "{}", p.body);
@@ -7993,7 +8018,7 @@ mod tests {
                 &h,
                 &format!("token={}&{body}", form_token()),
                 7700,
-                || &read,
+                || Ok(&read),
                 || Store::open(&path, Actor::default()),
             )
         };
@@ -8184,7 +8209,7 @@ mod tests {
                 &form_headers(),
                 body,
                 7700,
-                || &read,
+                || Ok(&read),
                 || Store::open(&path, Actor::default()),
             )
         };
@@ -8324,7 +8349,7 @@ mod tests {
                 &form_headers(),
                 body,
                 7700,
-                || &read,
+                || Ok(&read),
                 || Store::open(&path, Actor::default()),
             )
         };
@@ -8405,7 +8430,7 @@ mod tests {
                 &form_headers(),
                 body,
                 7700,
-                || &read,
+                || Ok(&read),
                 || Store::open(&path, Actor::default()),
             )
         };
@@ -8525,7 +8550,7 @@ mod tests {
             &cross,
             &body,
             7700,
-            || &read,
+            || Ok(&read),
             || Store::open(&path, Actor::default()),
         );
         assert_eq!(p.status, 403);
@@ -8564,7 +8589,7 @@ mod tests {
                 &form_headers(),
                 body,
                 7700,
-                || &read,
+                || Ok(&read),
                 || Store::open(&path, Actor::default()),
             )
         };
@@ -8646,7 +8671,7 @@ mod tests {
                 &form_headers(),
                 body,
                 7700,
-                || &read,
+                || Ok(&read),
                 || Store::open(&path, Actor::default()),
             )
         };
@@ -8807,7 +8832,7 @@ mod tests {
                 &form_headers(),
                 body,
                 7700,
-                || &read,
+                || Ok(&read),
                 || Store::open(&path, Actor::default()),
             )
         };
@@ -8947,7 +8972,7 @@ mod tests {
                 &form_headers(),
                 body,
                 7700,
-                || &read,
+                || Ok(&read),
                 || Store::open(&path, Actor::default()),
             )
         };
@@ -9027,7 +9052,7 @@ mod tests {
             &glued,
             &body,
             7700,
-            || &read,
+            || Ok(&read),
             || Store::open(&path, Actor::default()),
         );
         assert_eq!(p.status, 400);
@@ -9073,7 +9098,7 @@ mod tests {
                 &form_headers(),
                 body,
                 7700,
-                || &read,
+                || Ok(&read),
                 || Store::open(&path, Actor::default()),
             )
         };
