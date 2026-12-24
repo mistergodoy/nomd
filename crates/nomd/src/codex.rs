@@ -12,8 +12,8 @@
 //!   (`mcp__nomd__.*`), and on `Bash` once a rule has a command trigger
 //!   (#202): before that, it would put a shell of Codex's and a nomd
 //!   before each command of the agent's for nothing (`cmd /C` on Windows,
-//!   a login shell elsewhere, which reads the user's profile), and the
-//!   note of a new command trigger names `init` (`hook::shell_hook_note`).
+//!   a login shell elsewhere, which reads the user's profile), and a
+//!   new command trigger adds it (`hook::ensure_shell_hook`).
 //!   SessionEnd asks for the most Codex gives it, [`SESSION_END_TIMEOUT`]
 //!   seconds (its default is 1); the others for `hook::TIMEOUT`. A hook that brings context asks for no
 //!   `additionalContextLimit` (0): Codex would otherwise put what passes
@@ -96,6 +96,7 @@ use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value};
 
 use crate::harness::Harness;
 use crate::hook::{self, Event, PROGRAM};
+use crate::json_file::{self, JsonFile};
 use crate::output::outln;
 
 /// The project's folder for Codex, at the worktree's root.
@@ -1219,9 +1220,32 @@ pub fn start_hook_installed(root: &Path) -> bool {
 /// at `root`, where [`start_hook_installed`] looks and as it reads them: a
 /// group of the user's whose matcher covers `Bash` too
 /// (`Bash|mcp__nomd__.*`, `*`) counts. `init --harness codex` adds it once
-/// a rule has a command trigger (#202).
+/// a rule has a command trigger (#202), and a new trigger too
+/// ([`add_shell_hook`]).
 pub fn shell_hook_installed(root: &Path) -> bool {
     shell_needs().all(|need| hook_installed(root, Event::PreToolUse, &need))
+}
+
+/// Adds that hook alone to the `.codex/hooks.json` of the worktree at
+/// `root`, in a group at the end, and gives the file back (#708): the other
+/// hooks, and the MCP server, may be in Codex's home.
+pub fn add_shell_hook(root: &Path) -> Result<PathBuf> {
+    let mut file = JsonFile::read(root.join(DIR).join(HOOKS_FILE))?;
+    let top = file.value.as_object_mut().context("it is not an object")?;
+    let event = Event::PreToolUse;
+    let groups = json_file::object(top, "hooks")?
+        .entry(event.name())
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .with_context(|| format!("its hooks.{} is not a JSON array", event.name()))?;
+    for need in shell_needs() {
+        if !hook_installed(root, event, &need) {
+            groups.push(json!({"matcher": need.matcher, "hooks": [handler(event)]}));
+        }
+    }
+    exclude(root, EXCLUDED)?;
+    file.write(true)?;
+    Ok(file.path)
 }
 
 fn hook_installed(root: &Path, event: Event, need: &Need) -> bool {

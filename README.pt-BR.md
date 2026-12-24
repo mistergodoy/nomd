@@ -250,7 +250,9 @@ não a conversa; assim cada subagente recebe inteiros os itens que ainda não
 viu, mesmo que a conversa principal já os tenha.
 
 Com regras de comando, roda também antes de cada comando de shell (as
-ferramentas `Bash`, `PowerShell` e `Monitor`): traz as regras que o comando
+ferramentas `Bash`, `PowerShell` e `Monitor`; a primeira regra dessas
+acrescenta esse hook às configurações, onde os hooks do nomd estão
+instalados): traz as regras que o comando
 dispara e registra de qual conversa é cada `nomd` do comando, para que o
 `nomd` que um subagente roda no shell também conte como dele (o shell só
 conhece a sessão).
@@ -811,8 +813,8 @@ consegue desligá-la.
 
 O ZCode recebe o que o Claude Code recebe: o início, também depois de uma
 compactação, o contexto de cada mensagem, as regras antes dos comandos de
-shell (rode o `init` de novo depois da primeira regra com gatilho de
-comando) e o pedido de handoff no fim do turno. Cada chamada de ferramenta
+shell (a primeira regra com gatilho de comando acrescenta esse hook, que o
+ZCode pede para você confiar) e o pedido de handoff no fim do turno. Cada chamada de ferramenta
 nomeia a sessão dela no `_meta`, e a de um subagente também a de quem o
 abriu, onde ele trabalha com um id próprio. O ZCode não tem hook de fim de
 sessão: ela fica aberta até que o `verify` de um início a encerre, um dia
@@ -836,9 +838,9 @@ registra o servidor MCP, a não ser que o seu `opencode.json`, em que o
 `init` não mexe, já tenha um chamado `nomd`. A pasta do plugin entra no
 `.git/info/exclude` do repositório, a não ser que o git já a deixe de fora.
 Rodar o `init` de novo atualiza o plugin; um arquivo ali que o nomd não
-escreveu o interrompe, sem mudar nada. Rode de novo também depois da
-primeira regra com gatilho de comando: só então o nomd roda antes de cada
-comando de shell.
+escreveu o interrompe, sem mudar nada. O nomd só roda antes de cada comando
+de shell quando uma regra tem gatilho de comando: a primeira liga isso no
+plugin.
 
 Com o plugin, o OpenCode recebe o início, o contexto de cada mensagem, o
 pedido de handoff no fim do turno, o início de novo depois de uma

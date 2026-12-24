@@ -722,10 +722,10 @@ impl Nomd {
     }
 
     /// `text` with the note the CLI prints when a command trigger needs
-    /// the hook on shell commands and it is not installed in this worktree
-    /// (#256, [`crate::hook::shell_hook_note`]).
+    /// the hook on shell commands and it was not installed in this worktree:
+    /// added now, or how to (#256, #708, [`crate::hook::ensure_shell_hook`]).
     fn with_hook_note(&self, text: String, triggers: &[nomd_core::RuleTrigger]) -> String {
-        match crate::hook::shell_hook_note(&self.root, triggers) {
+        match crate::hook::ensure_shell_hook(&self.root, triggers) {
             Some(note) => format!("{text}\n{note}"),
             None => text,
         }
@@ -2889,7 +2889,7 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Create a rule: a standing instruction for future sessions. when / when_command: the words of the owner's message or the shell commands that bring it at the right moment (see set_rule_triggers).",
+        description = "Create a rule: a standing instruction for future sessions. when / when_command: the words of the owner's message or the shell commands that bring it at the right moment (see set_rule_triggers, also for the hook when_command installs).",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -2939,7 +2939,7 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Replace what brings a rule at the right moment: when, words or phrases of the owner's message (matched by their stems); when_command, patterns of the shell command the agent is about to run (`*` any characters: \"git tag*\"; each is matched with every command of a line on its own, so one with `&`, `|`, `;`, braces or parentheses is refused), brought before it runs once `nomd init --hooks` installed the hook on shell commands. Both empty: the rule comes by search only.",
+        description = "Replace what brings a rule at the right moment: when, words or phrases of the owner's message (matched by their stems); when_command, patterns of the shell command the agent is about to run (`*` any characters: \"git tag*\"; each is matched with every command of a line on its own, so one with `&`, `|`, `;`, braces or parentheses is refused), brought before it runs by the hook on shell commands, which this adds to the project's harness settings where nomd's hooks are installed without it. Both empty: the rule comes by search only.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,

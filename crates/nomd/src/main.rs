@@ -2621,7 +2621,7 @@ fn dispatch(
                 let id = store.create_rule_with(&scope, &text, always, &triggers)?;
                 outln!("created rule R{id}");
                 unused_words_note(store, id)?;
-                shell_hook_note(&root(), &triggers);
+                ensure_shell_hook(&root(), &triggers);
             }
             RuleCommand::Edit {
                 id,
@@ -2661,7 +2661,7 @@ fn dispatch(
                     outln!("R{id} comes with: {}", list.join(", "));
                 }
                 unused_words_note(store, id)?;
-                shell_hook_note(&root(), &triggers);
+                ensure_shell_hook(&root(), &triggers);
             }
             RuleCommand::Ls { all } => out!("{}", render::rule_list(&store.list_rules(all)?)),
             RuleCommand::Off { id } => {
@@ -3091,11 +3091,10 @@ fn unused_words_note(store: &Store, id: i64) -> Result<()> {
     Ok(())
 }
 
-/// A command trigger needs the hook on shell commands, which `init
-/// --hooks` installs only for rules that have one (#202): the note when
-/// it is missing ([`hook::shell_hook_note`]).
-fn shell_hook_note(root: &Path, triggers: &[nomd_core::RuleTrigger]) {
-    if let Some(note) = hook::shell_hook_note(root, triggers) {
+/// A command trigger needs the hook on shell commands: added where nomd's
+/// hooks are, and the note about it ([`hook::ensure_shell_hook`]).
+fn ensure_shell_hook(root: &Path, triggers: &[nomd_core::RuleTrigger]) {
+    if let Some(note) = hook::ensure_shell_hook(root, triggers) {
         outln!("{note}");
     }
 }

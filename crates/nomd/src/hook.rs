@@ -2522,57 +2522,105 @@ pub fn shell_hook_installed(root: &Path) -> bool {
         .all(|&tool| hook_installed(root, Event::PreToolUse, Some(tool)))
 }
 
-/// The note that goes with a rule's new triggers when one of them is a
-/// shell command and the hook on shell commands is not installed for the
-/// worktree at `root` ([`shell_hook_installed`]): `init --hooks` adds that
-/// hook only once a rule has a command trigger (#202), so in the usual
-/// order (hooks first, rule later) the trigger would never fire. The CLI
-/// prints it and the MCP tools add it to their answer, in the same words
-/// (#256, #62). Where Codex's hooks are installed, its own hook before
-/// `Bash` is looked for too, and the note names `init --harness codex`
-/// for it (#649), and so with ZCode's (#652) and OpenCode's plugin (#651);
-/// Claude Code's is then asked for only if its hooks are there as well. In a
+/// What a rule's new triggers need when one of them is a shell command: the
+/// hook on shell commands, which `init` installs only once a rule has a
+/// command trigger (#202). In the usual order (hooks first, rule later) the
+/// trigger would never fire, so where a harness's nomd hooks run for the
+/// worktree at `root` without that one, it is added here (#708), alone.
+/// The answer is the note that says so, or, where it was not added (no
+/// nomd hooks there, a file nomd cannot merge into), what is missing and
+/// the `init` that adds it. The CLI prints it and the MCP tools add it to
+/// their answer, in the same words (#256, #62). Each harness is looked for
+/// by its own hooks: Codex (#649), ZCode (#652), OpenCode's plugin (#651),
+/// and Claude Code, also named when no harness's hooks are there. In a
 /// project set up for Kimi Code, whose hooks cannot bring a rule before a
 /// command (`kimi.rs`), the note says so.
-pub fn shell_hook_note(root: &Path, triggers: &[nomd_core::RuleTrigger]) -> Option<String> {
+pub fn ensure_shell_hook(root: &Path, triggers: &[nomd_core::RuleTrigger]) -> Option<String> {
     let command = triggers
         .iter()
         .any(|t| matches!(t, nomd_core::RuleTrigger::Command(_)));
     if !command {
         return None;
     }
+    let claude = start_hook_installed(root);
     let codex = crate::codex::start_hook_installed(root);
     let opencode = crate::opencode::start_hook_installed(root);
     let zcode = crate::zcode::start_hook_installed(root);
     let kimi = crate::kimi::set_up(root);
-    let missing = |harness: Harness, run: &str| {
+    let mut added = Vec::new();
+    let mut missing = Vec::new();
+    // `then`: what the harness still asks for before it runs a new hook.
+    let mut ensure = |harness: Harness,
+                      hooks: bool,
+                      add: fn(&Path) -> Result<PathBuf>,
+                      run: &str,
+                      then: &str| {
         // Named by its tools: the PreToolUse on nomd's own MCP tools was
         // taken for this one (#708).
-        format!(
-            "PreToolUse on {}: run `{run}` to add it",
-            harness.shell_tools().join(", ")
-        )
+        let hook = format!("PreToolUse on {}", harness.shell_tools().join(", "));
+        let failed = match hooks.then(|| add(root)) {
+            Some(Ok(path)) => {
+                added.push(format!(
+                    "{} ({hook}) in {}{then}",
+                    harness.label(),
+                    path.display()
+                ));
+                return;
+            }
+            Some(Err(e)) => format!(" (nomd could not add it now: {e:#})"),
+            None => String::new(),
+        };
+        missing.push(format!("{hook}: run `{run}` to add it{failed}"));
     };
-    let mut hooks = Vec::new();
-    let others = codex || opencode || zcode || kimi;
-    if (!others || start_hook_installed(root)) && !shell_hook_installed(root) {
-        hooks.push(missing(Harness::ClaudeCode, "nomd init --hooks"));
+    if (claude || !(codex || opencode || zcode || kimi)) && !shell_hook_installed(root) {
+        ensure(
+            Harness::ClaudeCode,
+            claude,
+            add_shell_hook,
+            "nomd init --hooks",
+            "",
+        );
     }
     if codex && !crate::codex::shell_hook_installed(root) {
-        hooks.push(missing(Harness::Codex, "nomd init --harness codex"));
+        ensure(
+            Harness::Codex,
+            true,
+            crate::codex::add_shell_hook,
+            "nomd init --harness codex",
+            ", which Codex runs once the user reviews it there (/hooks), in a new session",
+        );
     }
     if opencode && !crate::opencode::shell_hook_installed(root) {
-        hooks.push(missing(Harness::OpenCode, "nomd init --harness opencode"));
+        ensure(
+            Harness::OpenCode,
+            true,
+            crate::opencode::add_shell_hook,
+            "nomd init --harness opencode",
+            ", from a new session on",
+        );
     }
     if zcode && !crate::zcode::shell_hook_installed(root) {
-        hooks.push(missing(Harness::ZCode, "nomd init --harness zcode"));
+        ensure(
+            Harness::ZCode,
+            true,
+            crate::zcode::add_shell_hook,
+            "nomd init --harness zcode",
+            ", which ZCode runs once the user trusts it there (zcode hooks trust), in a new session",
+        );
     }
     let mut notes = Vec::new();
-    if !hooks.is_empty() {
+    if !added.is_empty() {
+        notes.push(format!(
+            "note: this command trigger needs the hook that runs before shell commands, which \
+             was not installed here; nomd added it: {}",
+            added.join("; ")
+        ));
+    }
+    if !missing.is_empty() {
         notes.push(format!(
             "note: this command trigger will not fire: the hook that runs before shell commands \
              is not installed here (a PreToolUse on mcp__nomd__ tools is another hook). Missing: {}",
-            hooks.join("; ")
+            missing.join("; ")
         ));
     }
     if kimi {
@@ -2584,6 +2632,36 @@ pub fn shell_hook_note(root: &Path, triggers: &[nomd_core::RuleTrigger]) -> Opti
         );
     }
     (!notes.is_empty()).then(|| notes.join("\n"))
+}
+
+/// Adds the hook on shell commands to the `.claude/settings.local.json` of
+/// the worktree at `root`, for each tool no hook of nomd's runs for in any
+/// of Claude Code's files ([`hook_installed`]), and nothing else: what
+/// `init --hooks` writes besides may be in another of them. The file, which
+/// it returns, keeps its byte order mark (#576).
+fn add_shell_hook(root: &Path) -> Result<PathBuf> {
+    let path = root.join(".claude").join("settings.local.json");
+    let raw = crate::codex::read_or_empty(&path)?;
+    let mut settings =
+        parse_settings(&raw).with_context(|| format!("{} is not valid JSON", path.display()))?;
+    let event = Event::PreToolUse;
+    let groups = event_groups(settings_hooks(&mut settings)?, event)?;
+    for &tool in Harness::ClaudeCode.shell_tools() {
+        if !hook_installed(root, event, Some(tool)) {
+            groups.push(group(event, Some(tool)));
+        }
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    let bom = if raw.starts_with('\u{feff}') {
+        "\u{feff}"
+    } else {
+        ""
+    };
+    let text = format!("{bom}{}\n", serde_json::to_string_pretty(&settings)?);
+    std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
+    Ok(path)
 }
 
 fn hook_installed(root: &Path, event: Event, matcher: Option<&str>) -> bool {
@@ -2628,6 +2706,40 @@ pub struct Installed {
     pub converted: usize,
 }
 
+/// The `hooks` object of the settings, made if missing.
+fn settings_hooks(
+    settings: &mut serde_json::Value,
+) -> Result<&mut serde_json::Map<String, serde_json::Value>> {
+    settings
+        .as_object_mut()
+        .context("the settings file is not a JSON object")?
+        .entry("hooks")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .context("\"hooks\" in the settings file is not a JSON object")
+}
+
+/// The groups of `event` in the `hooks` object, made if missing.
+fn event_groups(
+    hooks: &mut serde_json::Map<String, serde_json::Value>,
+    event: Event,
+) -> Result<&mut Vec<serde_json::Value>> {
+    hooks
+        .entry(event.name())
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .with_context(|| format!("hooks.{} is not a JSON array", event.name()))
+}
+
+/// The hook group nomd writes for `event`, under `matcher`.
+fn group(event: Event, matcher: Option<&str>) -> serde_json::Value {
+    let mut group = json!({ "hooks": [entry(event)] });
+    if let Some(m) = matcher {
+        group["matcher"] = json!(m);
+    }
+    group
+}
+
 /// Hook settings for Claude Code, merged into the JSON object `settings`,
 /// in exec form ([`Form::Exec`], #519). Existing nomd hooks stay where they
 /// are; those in shell form, from an earlier `init --hooks`, move to exec
@@ -2639,21 +2751,10 @@ pub struct Installed {
 /// process runs before every shell command. The events are Claude Code's
 /// ([`Harness::events`]): all of them.
 pub fn install(settings: &mut serde_json::Value, shell: bool) -> Result<Installed> {
-    let Some(root) = settings.as_object_mut() else {
-        bail!("the settings file is not a JSON object");
-    };
-    let hooks = root
-        .entry("hooks")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-        .context("\"hooks\" in the settings file is not a JSON object")?;
+    let hooks = settings_hooks(settings)?;
     let mut done = Installed::default();
     for event in Harness::ClaudeCode.events() {
-        let groups = hooks
-            .entry(event.name())
-            .or_insert_with(|| json!([]))
-            .as_array_mut()
-            .with_context(|| format!("hooks.{} is not a JSON array", event.name()))?;
+        let groups = event_groups(hooks, event)?;
         // Every group's, also of a matcher this install does not add.
         for hook in groups
             .iter_mut()
@@ -2669,11 +2770,7 @@ pub fn install(settings: &mut serde_json::Value, shell: bool) -> Result<Installe
             if has_command(groups, event, matcher) {
                 continue;
             }
-            let mut group = json!({ "hooks": [entry(event)] });
-            if let Some(m) = matcher {
-                group["matcher"] = json!(m);
-            }
-            groups.push(group);
+            groups.push(group(event, matcher));
             done.added += 1;
         }
     }

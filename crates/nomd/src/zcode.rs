@@ -33,7 +33,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use serde_json::{Value, json};
 
 use crate::harness::Harness;
@@ -296,6 +296,35 @@ pub fn start_hook_installed(root: &Path) -> bool {
 /// Whether nomd's hook before shell commands is (#202).
 pub fn shell_hook_installed(root: &Path) -> bool {
     installed(root, Event::PreToolUse)
+}
+
+/// Adds that hook alone to the `.zcode/config.json` of the worktree at
+/// `root`, and gives the file back (#708): the other hooks may be in the
+/// user's file. Refused where it would not run, or would wake hooks of the
+/// user's: a file with hooks and no `hooks.enabled: true`.
+pub fn add_shell_hook(root: &Path) -> Result<PathBuf> {
+    let mut config = JsonFile::read(root.join(CONFIG))?;
+    let event = Event::PreToolUse;
+    let top = config
+        .value
+        .as_object_mut()
+        .context("it is not an object")?;
+    if !top.contains_key("hooks") {
+        top.insert("hooks".to_owned(), json!({"enabled": true}));
+    }
+    let hooks = json_file::object(top, "hooks")?;
+    if hooks.get("enabled") != Some(&json!(true)) {
+        bail!("hooks.enabled is not true in {}", config.path.display());
+    }
+    json_file::object(hooks, "events")?
+        .entry(event.name())
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .with_context(|| format!("its hooks.events.{} is not an array", event.name()))?
+        .push(json!({"matcher": names(event).join("|"), "hooks": [handler(event)]}));
+    crate::codex::exclude(root, CONFIG)?;
+    config.write(true)?;
+    Ok(config.path)
 }
 
 #[cfg(test)]

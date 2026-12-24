@@ -3649,8 +3649,84 @@ fn hints_come_once_per_conversation() {
     c.close();
 }
 
+/// #708: where nomd's hooks are installed, a command trigger adds the one on
+/// shell commands itself, once, and nothing else: the file's other content
+/// and its byte order mark stay. A file it cannot merge into is left as it
+/// is, and the answer says why; the rule stands.
+#[test]
+fn a_command_trigger_adds_the_hook_on_shell_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    drop(Store::open(&db, Actor::default()).unwrap());
+    let claude = dir.path().join(".claude");
+    let local = claude.join("settings.local.json");
+    std::fs::create_dir_all(&claude).unwrap();
+    let start = json!({"hooks": [{"type": "command", "command": "nomd",
+                                  "args": ["hook", "session-start"]}]});
+    let mine = json!({"matcher": "Edit", "hooks": [{"type": "command", "command": "mine"}]});
+    let before = json!({"model": "opus", "hooks": {"SessionStart": [start], "PreToolUse": [mine]}});
+    std::fs::write(&local, format!("\u{feff}{before}")).unwrap();
+
+    let mut c = Client::spawn(&db);
+    c.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "nomd-test", "version": "0"}
+        }),
+    );
+    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let rule = json!({"text": "Tag by hand", "when_command": ["git tag*"]});
+    c.ok("create_rule", json!({"text": "Words", "when": ["tag"]}));
+    assert_eq!(
+        std::fs::read_to_string(&local).unwrap(),
+        format!("\u{feff}{before}"),
+        "words need no hook"
+    );
+    let said = c.ok("create_rule", rule.clone());
+    assert!(
+        said.contains("nomd added it: Claude Code (PreToolUse on Bash, PowerShell, Monitor) in "),
+        "{said}"
+    );
+    let raw = std::fs::read_to_string(&local).unwrap();
+    let after: Value = serde_json::from_str(raw.strip_prefix('\u{feff}').unwrap()).unwrap();
+    let mut expected = before;
+    for tool in ["Bash", "PowerShell", "Monitor"] {
+        expected["hooks"]["PreToolUse"]
+            .as_array_mut()
+            .unwrap()
+            .push(
+                json!({"matcher": tool, "hooks": [{"type": "command", "command": "nomd",
+                         "args": ["hook", "pre-tool-use"], "timeout": 30}]}),
+            );
+    }
+    assert_eq!(after, expected);
+    assert_eq!(c.ok("create_rule", rule), "created rule R3");
+    assert_eq!(std::fs::read_to_string(&local).unwrap(), raw, "once");
+
+    // The hooks in the project's shared file, and a local one nomd cannot
+    // merge into.
+    let shared = json!({"hooks": {"SessionStart": [start]}}).to_string();
+    std::fs::write(claude.join("settings.json"), shared).unwrap();
+    std::fs::write(&local, "{\"hooks\":").unwrap();
+    let said = c.ok(
+        "set_rule_triggers",
+        json!({"id": 1, "when_command": ["git push*"]}),
+    );
+    assert!(
+        said.contains("will not fire")
+            && said.contains("nomd could not add it now")
+            && said.contains("is not valid JSON"),
+        "{said}"
+    );
+    assert_eq!(std::fs::read_to_string(&local).unwrap(), "{\"hooks\":");
+    c.close();
+}
+
 /// #256: a command trigger needs the hook on shell commands, which `init
-/// --hooks` adds only once a rule has one (#202). Without it (or with it
+/// --hooks` adds only once a rule has one (#202). Where nomd's start hook is
+/// not installed, nothing is added to the settings (#708). Without it (or with it
 /// on Bash only, #264), create_rule and set_rule_triggers say so, in the
 /// CLI's words; with it, or with words only, nothing is added.
 #[test]

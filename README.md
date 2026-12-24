@@ -243,7 +243,8 @@ it, but not its conversation, so each subagent gets whole the items it has not
 seen yet, even if the main conversation has them.
 
 With rules on commands, it also runs before each shell command (the `Bash`,
-`PowerShell` and `Monitor` tools): it brings the rules the command triggers,
+`PowerShell` and `Monitor` tools; the first such rule adds this hook to the
+settings, where nomd's hooks are installed): it brings the rules the command triggers,
 and records whose conversation each `nomd` in the command is, so the `nomd` a
 subagent runs in the shell counts as that subagent's too (its shell knows only
 the session).
@@ -794,8 +795,8 @@ one: `init` says so, and which file to copy them to. ZCode's own memory
 stays on, since a project cannot turn it off.
 
 ZCode gets what Claude Code gets: the start, also after a compaction, the
-context of each message, the rules before shell commands (run `init` again
-after the first rule with a command trigger) and the handoff asked for at
+context of each message, the rules before shell commands (the first
+rule with a command trigger adds that hook, which ZCode asks you to trust) and the handoff asked for at
 the end of a turn. Each tool call names its session in `_meta`, and a
 subagent's its parent's too, where it works under its own id. ZCode has no
 hook for the end of a session: one stays open until a start's `verify` ends
@@ -819,8 +820,8 @@ MCP server, unless your `opencode.json`, which `init` does not touch,
 already has one named `nomd`. The plugin's folder goes into the repository's
 `.git/info/exclude`, unless git already leaves it out. Running `init` again
 updates the plugin; a file there that nomd did not write stops it, with
-nothing changed. Run it again too after the first rule with a command
-trigger: only then does nomd run before each shell command.
+nothing changed. nomd runs before each shell command only once a rule has a
+command trigger: the first one turns that on in the plugin.
 
 With the plugin, OpenCode gets the start, the context of each message, the
 handoff asked for at the end of a turn, the start again after a compaction

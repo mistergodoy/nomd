@@ -32,7 +32,7 @@
 //!   waits on the owner (#554) is not shown;
 //! - PreToolUse passes no context on, so the rules a shell command triggers
 //!   (#202) cannot reach the agent there: it is not installed, and
-//!   `hook::shell_hook_note` says so;
+//!   `hook::ensure_shell_hook` says so;
 //! - an MCP call names neither its session nor its id: the server works in
 //!   the newest session nomd's hooks opened in the worktree.
 

@@ -594,8 +594,9 @@ fn zcodes_files_hooks_and_server() {
         ],
         &[],
     );
-    assert!(added.contains("`nomd init --harness zcode`"), "{added}");
-    init();
+    assert!(added.contains("nomd added it: ZCode"), "{added}");
+    let out = init();
+    assert!(out.contains("ZCode hooks already installed"), "{out}");
     let v: Value = serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
     assert_eq!(v["hooks"]["events"]["PreToolUse"][0]["matcher"], "Bash");
 
@@ -2398,8 +2399,7 @@ fn init_writes_codexs_files_keeping_what_is_there() {
     assert_eq!(std::fs::read_to_string(&hooks_path).unwrap(), raw);
     assert_eq!(std::fs::read_to_string(&config_path).unwrap(), toml);
 
-    // A rule with a command trigger: the note names Codex's init, which
-    // adds the hook before Bash.
+    // A rule with a command trigger adds the hook before Bash (#708).
     let rule = |text: &str| {
         ok(
             d,
@@ -2410,12 +2410,12 @@ fn init_writes_codexs_files_keeping_what_is_there() {
     };
     let note = rule("Tag only from main");
     assert!(
-        note.contains("run `nomd init --harness codex` to add it"),
+        note.contains("nomd added it: Codex (PreToolUse on Bash)") && note.contains("/hooks"),
         "{note}"
     );
     assert!(!note.contains("--hooks"), "{note}");
     let out = ok(d, &db, &["init", "--harness", "codex"], &[]);
-    assert!(out.contains("Codex hooks installed"), "{out}");
+    assert!(out.contains("Codex hooks already installed"), "{out}");
     let hooks: Value =
         serde_json::from_str(&std::fs::read_to_string(&hooks_path).unwrap()).unwrap();
     let pre = hooks["hooks"]["PreToolUse"].as_array().unwrap();

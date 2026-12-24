@@ -5199,7 +5199,8 @@ fn an_empty_nomd_db_is_the_default_database() {
 
 /// #202: a rule with a command trigger comes before the agent runs the
 /// command (PreToolUse on shell commands), once per conversation; `init
-/// --hooks` adds the hook on shell commands only once a rule needs it.
+/// --hooks` adds the hook on shell commands only once a rule needs it, and
+/// a rule made after it adds it itself (#708).
 /// #264: for every tool that runs one (Bash, PowerShell, Monitor), and an
 /// install with only `Bash` gets the others. #458: each tool's command
 /// read as its shell writes it.
@@ -5250,7 +5251,10 @@ fn a_command_brings_its_rule_before_it_runs() {
             "git tag*",
         ],
     );
-    assert!(out.contains("nomd init --hooks"), "{out}");
+    assert!(
+        out.contains("nomd added it: Claude Code (PreToolUse on Bash, PowerShell, Monitor)"),
+        "{out}"
+    );
     assert!(ok(d, &db, &["rule", "ls"]).contains("comes with: \"release\", `git tag*`"));
     let shell_groups = || -> Vec<Value> {
         let groups = read()["hooks"]["PreToolUse"].as_array().unwrap().clone();
@@ -5265,6 +5269,8 @@ fn a_command_brings_its_rule_before_it_runs() {
             .collect()
     };
     let all = vec![json!("Bash"), json!("PowerShell"), json!("Monitor")];
+    // The rule added the hook itself (#708).
+    assert_eq!(shell_groups(), all);
     ok(d, &db, &["init", "--hooks"]);
     assert_eq!(shell_groups(), all);
     ok(d, &db, &["init", "--hooks"]);
@@ -5279,8 +5285,8 @@ fn a_command_brings_its_rule_before_it_runs() {
     let out = when(&["--cmd", "gh release*"]);
     assert!(!out.contains("nomd init --hooks"), "{out}");
 
-    // An install from before #264: only Bash. A new command trigger says
-    // the hook is missing, and `init --hooks` adds the other tools.
+    // An install from before #264: only Bash. A new command trigger adds
+    // the other tools.
     let mut old = read();
     old["hooks"]["PreToolUse"]
         .as_array_mut()
@@ -5289,7 +5295,8 @@ fn a_command_brings_its_rule_before_it_runs() {
     std::fs::write(&settings, old.to_string()).unwrap();
     assert_eq!(shell_groups(), vec![json!("Bash")]);
     let out = when(&[]);
-    assert!(out.contains("nomd init --hooks"), "{out}");
+    assert!(out.contains("nomd added it"), "{out}");
+    assert_eq!(shell_groups(), all);
     ok(d, &db, &["init", "--hooks"]);
     assert_eq!(shell_groups(), all);
 

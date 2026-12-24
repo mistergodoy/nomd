@@ -3801,8 +3801,8 @@ fn a_git_that_does_not_end_does_not_hold_the_hook() {
 }
 
 /// #651: `init --harness opencode` writes OpenCode's plugin, out of git,
-/// once; a command trigger made after it says what to run, and that turns
-/// the hook before shell commands on.
+/// once; a command trigger made after it turns the hook before shell
+/// commands on (#708).
 #[test]
 fn opencodes_plugin_is_left_out_of_git_and_follows_the_rules() {
     let tmp = repo();
@@ -3826,9 +3826,10 @@ fn opencodes_plugin_is_left_out_of_git_and_follows_the_rules() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(said.contains("`nomd init --harness opencode`"), "{said}");
+    assert!(said.contains("nomd added it: OpenCode"), "{said}");
     assert!(!said.contains("--hooks"), "{said}");
-    ok(d, &init);
+    let out = ok(d, &init);
+    assert!(out.contains("OpenCode plugin already installed"), "{out}");
     let text = std::fs::read_to_string(&plugin).unwrap();
     assert!(text.contains("const SHELL_RULES = true"), "{text}");
 }

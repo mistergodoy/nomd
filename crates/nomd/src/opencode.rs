@@ -98,6 +98,20 @@ pub fn shell_hook_installed(root: &Path) -> bool {
     installed(root).is_some_and(|t| t.contains(SHELL_ON))
 }
 
+/// Turns that on in the plugin at `root`, the rest of it as it is, and
+/// gives the file back (#708).
+pub fn add_shell_hook(root: &Path) -> Result<PathBuf> {
+    let path = file(root);
+    let text =
+        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    if !text.contains(SHELL_OFF) {
+        bail!("{} is not as this nomd writes it", path.display());
+    }
+    std::fs::write(&path, text.replace(SHELL_OFF, SHELL_ON))
+        .with_context(|| format!("writing {}", path.display()))?;
+    Ok(path)
+}
+
 /// The plugin's place, looked at before anything is made.
 pub struct Setup {
     root: PathBuf,
