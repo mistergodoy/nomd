@@ -2336,6 +2336,42 @@ mod tests {
         );
     }
 
+    /// Every class of file, for what holds whatever the class.
+    const CLASSES: [FileClass; 5] = [
+        FileClass::Brief,
+        FileClass::Rules,
+        FileClass::Handoff,
+        FileClass::List(Kind::Task),
+        FileClass::Sections(Kind::Note),
+    ];
+
+    /// #357: a file with CRLF gives the entries the same file with LF
+    /// does.
+    #[test]
+    fn a_file_with_crlf_gives_the_entries_of_the_same_one_with_lf() {
+        let md = "# Título\n\nUm parágrafo\nem duas linhas.\n\n## Feito\n\n\
+                  - [x] Um item quebrado\n  em duas linhas\n\n  Detalhe do item.\n\
+                  \x20 - [ ] Um filho\n- Um item sem caixa\n  continuado\n\n\
+                  ```sh\n# não é título\n\nls\n```\n\n## Próximos passos\n\nSeguir.\n";
+        let crlf = md.replace('\n', "\r\n");
+        for class in CLASSES {
+            let lf = parse(class, "x", md);
+            assert!(lf.len() > 2, "{class:?}: {lf:?}");
+            assert_eq!(parse(class, "x", &crlf), lf, "{class:?}");
+        }
+    }
+
+    /// #357: a file with nothing but blank space in it, or a byte order
+    /// mark, has no entries.
+    #[test]
+    fn an_empty_file_has_no_entries() {
+        for class in CLASSES {
+            for text in ["", "\n", " \r\n\t\r\n", "\u{feff}", "\u{feff}\r\n"] {
+                assert_eq!(parse(class, "x", text), [], "{class:?} {text:?}");
+            }
+        }
+    }
+
     #[test]
     fn handoff_splits_next_step() {
         let md = "# Handoff\n\nFiz o parser.\n\n## Próximos passos\n\nEscrever testes.\n";

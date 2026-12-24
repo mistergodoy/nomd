@@ -129,6 +129,58 @@ fn a_hard_cut_keeps_a_multibyte_space_and_character_whole() {
     assert!(last.text.chars().count() <= 1500 * 4);
 }
 
+/// #357: a sentence may end in `…` and be followed by a space of more
+/// than one byte. The cut falls past both, whole, never inside a
+/// character (#470).
+#[test]
+fn a_sentence_cut_keeps_a_multibyte_stop_and_the_space_after_it_whole() {
+    for stop in ['…', '.', '!', '?'] {
+        for space in [" ", "\u{a0}", "\u{202f}", "\u{3000}", "\u{a0}\u{3000} "] {
+            let text: String = (1..=200)
+                .map(|n| format!("A {n}ª ação não terminou{stop}{space}"))
+                .collect();
+            let parts = split_parts(&text, 300);
+            assert!(parts.len() > 10, "{stop:?} {space:?}: {}", parts.len());
+            let joined: String = parts.iter().map(|p| p.text.as_str()).collect();
+            assert_eq!(joined, text, "{stop:?} {space:?}");
+            for p in &parts {
+                assert!(
+                    p.text.starts_with("A ") && p.text.ends_with(&format!("{stop}{space}")),
+                    "{stop:?} {space:?}: {:?}",
+                    p.text
+                );
+                assert!(p.text.chars().count() <= 300, "{stop:?} {space:?}");
+            }
+        }
+    }
+}
+
+/// #357: a file with CRLF is split where the same file with LF is, with
+/// the same lines and headings, and keeps its line breaks.
+#[test]
+fn a_file_with_crlf_is_split_as_the_same_one_with_lf() {
+    // Each section is under a part, so the one character more per line
+    // moves no cut: the parts close at the sections.
+    let lf: String = (1..=8)
+        .map(|n| {
+            format!(
+                "## Seção {n}\n\n{}\n\n- um\n- dois\n\n```sh\n# não é título\n\nls\n```\n\n",
+                "Uma frase da seção. ".repeat(40).trim_end()
+            )
+        })
+        .collect();
+    let crlf = lf.replace('\n', "\r\n");
+    let (a, b) = (split_parts(&lf, 1000), split_parts(&crlf, 1000));
+    assert_eq!((a.len(), b.len()), (8, 8));
+    for (a, b) in a.iter().zip(&b) {
+        assert_eq!(a.text.replace('\n', "\r\n"), b.text);
+        assert_eq!(
+            (a.first_line, a.last_line, &a.under),
+            (b.first_line, b.last_line, &b.under)
+        );
+    }
+}
+
 /// A long paragraph in Japanese, then one in Chinese: numbered sentences
 /// that end in `。`, `！？`, `？` or `！` with no space after them, some
 /// closing a quote or a bracket, one in five followed by U+3000.
@@ -2219,6 +2271,52 @@ fn outside_git_a_folder_link_is_not_followed_and_a_dangling_link_is_left_out() {
     let found = mdarchive::scan(&s, root, &[]).unwrap();
     let paths: Vec<&str> = found.iter().map(|f| f.path.as_str()).collect();
     assert_eq!(paths, ["notes.md"]);
+}
+
+/// #357: outside git nothing says what is ignored, so the walk leaves out
+/// the hidden folders but `.claude`, `target` and `node_modules`, at any
+/// depth, and gives the rest in order.
+#[test]
+fn outside_git_the_walk_leaves_out_hidden_and_build_folders() {
+    common::out_of_git_env!();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    if nomd_core::git::ls_files(root).is_some() {
+        eprintln!("skipped: the temporary folder is inside a git worktree");
+        return;
+    }
+    for path in [
+        "TODO.md",
+        "docs/api/ação.md",
+        "docs/targets/a.md",
+        ".claude/CLAUDE.md",
+        "pkg/.claude/rules/db.md",
+        ".hidden.md",
+        // Left out.
+        ".venv/a.md",
+        "pkg/.cache/a.md",
+        "target/doc/a.md",
+        "pkg/target/a.md",
+        "node_modules/x/README.md",
+        "pkg/node_modules/x/README.md",
+        "docs/plain.txt",
+    ] {
+        write(root, path, &format!("# {path}\n"));
+    }
+    let s = Store::open_in_memory(Actor::default()).unwrap();
+    let found = mdarchive::scan(&s, root, &[]).unwrap();
+    let paths: Vec<&str> = found.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            ".claude/CLAUDE.md",
+            ".hidden.md",
+            "TODO.md",
+            "docs/api/ação.md",
+            "docs/targets/a.md",
+            "pkg/.claude/rules/db.md",
+        ]
+    );
 }
 
 /// The copies of `path` (content `text`) in `archive`: each in a folder of

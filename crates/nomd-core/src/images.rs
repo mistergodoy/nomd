@@ -256,6 +256,70 @@ mod tests {
         assert_eq!(read(PNG, 8).0.unwrap(), (PNG.to_vec(), "png"));
     }
 
+    /// A store on disk in `dir`, with one item, and an image outside
+    /// `files/`.
+    fn store_in(dir: &Path) -> (Store, i64, PathBuf) {
+        let mut s = Store::open(&dir.join("state.db"), crate::Actor::default()).unwrap();
+        let id = s
+            .create_item(crate::NewItem::new(crate::Kind::Task, "Login screen"))
+            .unwrap();
+        let src = dir.join("tela.png");
+        std::fs::write(&src, b"\x89PNG\r\n\x1a\npixels").unwrap();
+        (s, id, src)
+    }
+
+    /// #357: an image over the limit leaves neither a file nor a reference.
+    #[test]
+    fn an_image_over_the_limit_is_not_attached() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, id, src) = store_in(dir.path());
+        let file = File::options().write(true).open(&src).unwrap();
+        file.set_len(MAX_BYTES as u64 + 1).unwrap();
+        let err = s.attach_image(id, &src).unwrap_err().to_string();
+        assert!(
+            err.contains(&format!("is {} bytes", MAX_BYTES + 1)),
+            "{err}"
+        );
+        assert!(!dir.path().join("files").exists());
+        let refs: i64 = s
+            .connection()
+            .query_row("SELECT count(*) FROM refs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(refs, 0);
+    }
+
+    /// #357: a reference whose file is gone from `files/` is told, by
+    /// `verify` too, until the image is attached again.
+    #[test]
+    fn a_reference_whose_file_is_gone_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, id, src) = store_in(dir.path());
+        let said = |s: &mut Store| -> Vec<String> {
+            let check = crate::verify::VerifyOptions {
+                full: true,
+                fix: false,
+            };
+            s.verify(None, check)
+                .unwrap()
+                .into_iter()
+                .filter(|f| f.check == "images")
+                .map(|f| f.message)
+                .collect()
+        };
+        let name = s.attach_image(id, &src).unwrap();
+        assert_eq!(s.missing_images().unwrap(), []);
+        assert!(said(&mut s).is_empty());
+
+        std::fs::remove_file(dir.path().join("files").join(&name)).unwrap();
+        assert_eq!(s.missing_images().unwrap(), [(id, name.clone())]);
+        let told = said(&mut s);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains(&format!("#{id} {name}")), "{told:?}");
+
+        assert_eq!(s.attach_image(id, &src).unwrap(), name);
+        assert_eq!(s.missing_images().unwrap(), []);
+    }
+
     #[test]
     fn stored_names_stay_in_files() {
         assert!(is_stored_name("00ff00ff00ff00ff-tela-de-login.png"));
