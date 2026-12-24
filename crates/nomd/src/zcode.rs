@@ -16,6 +16,9 @@
 //!   it is set; a `false` of the user's is theirs, and `init` says so.
 //! - `mcp.servers.nomd`: `nomd mcp --harness zcode`. ZCode starts one per
 //!   session, in the project's folder.
+//! - Not the memory of ZCode's own: its schema of a project's file drops
+//!   `features` and `memory` (`projectConfigFileSchema`), so only the user
+//!   turns it off, and `init` says where (#788).
 //! - `.zcode/config.json` in the repository's `info/exclude`
 //!   (`codex::exclude`): only the file, since a project may version its
 //!   own `.zcode/` commands and skills.
@@ -30,6 +33,10 @@
 //! own id ([`child_session`]) and no word of the parent's: its start gives
 //! the subagent's guide, and its other hooks nothing (`hook::handle`). Its
 //! tool calls name the parent's session too, and work in it, as its agent.
+//!
+//! ZCode shows the user nothing of a Stop hook's `systemMessage` (#554): it
+//! drops it, or, beside a `decision: block`, gives it to the agent
+//! (`processHookOutput`, #788).
 
 use std::path::{Path, PathBuf};
 
@@ -52,8 +59,9 @@ const SOURCES: [&str; 5] = ["startup", "resume", "fork", "clear", "compact"];
 const TRUST: &str = "ZCode runs a project's hooks and MCP servers only once you trust them: in \
                      ZCode, Settings > Hooks and Settings > MCP Servers, trust nomd's (one that \
                      changes asks again); in the CLI, zcode hooks trust review, then grant. It reads them when a session starts: open a new one. \
-                     ZCode's own memory stays on; a project cannot turn it off, only you, in \
-                     ZCode's settings.";
+                     ZCode's own memory is yours to turn off, not a project's: in the app it is off unless \
+                     you turned it on (Settings > Memory); in the CLI it is on, until \
+                     ~/.zcode/cli/config.json has \"features\": {\"memory\": false}.";
 
 /// Whether `session` is a ZCode subagent's or workflow actor's
 /// (`createSessionId` of `subagent/runner.ts` and `workflow-facade.ts`).

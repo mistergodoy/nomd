@@ -801,14 +801,17 @@ Settings > Hooks and Settings > MCP Servers, or with `zcode hooks trust` for
 the hooks (one that changes asks again);
 then start a new session. If the project keeps its MCP servers in
 `.agents/mcp.json`, ZCode ignores that file once `.zcode/config.json` has
-one: `init` says so, and which file to copy them to. ZCode's own memory
-stays on, since a project cannot turn it off.
+one: `init` says so, and which file to copy them to. A project cannot turn
+ZCode's own memory off, only you: in the app it is off unless you turned it
+on (Settings > Memory); in the CLI it is on, until `~/.zcode/cli/config.json`
+has `"features": {"memory": false}`.
 
 ZCode gets what Claude Code gets: the start, also after a compaction, the
 context of each message, the rules before shell commands (the first
 rule with a command trigger adds that hook, which ZCode asks you to trust) and the handoff asked for at
 the end of a turn. Each tool call names its session in `_meta`, and a
-subagent's its parent's too, where it works under its own id. ZCode has no
+subagent's its parent's too, where it works under its own id. What waits on
+you is not shown at the end of a turn; `nomd web` and `todo` have it. ZCode has no
 hook for the end of a session: one stays open until a start's `verify` ends
 it, a day later.
 

@@ -818,15 +818,18 @@ neles, em Settings > Hooks e Settings > MCP Servers, ou com `zcode hooks
 trust` para os hooks (um que muda pergunta de novo); depois abra uma sessão nova. Se o projeto guarda os servidores MCP em
 `.agents/mcp.json`, o ZCode ignora esse arquivo quando o
 `.zcode/config.json` tem algum: o `init` avisa, e diz para qual arquivo
-copiá-los. A memória própria do ZCode continua ligada, porque um projeto não
-consegue desligá-la.
+copiá-los. Um projeto não consegue desligar a memória própria do ZCode, só
+você: no app ela vem desligada, a menos que você a tenha ligado (Settings >
+Memory); na CLI vem ligada, até o `~/.zcode/cli/config.json` ter
+`"features": {"memory": false}`.
 
 O ZCode recebe o que o Claude Code recebe: o início, também depois de uma
 compactação, o contexto de cada mensagem, as regras antes dos comandos de
 shell (a primeira regra com gatilho de comando acrescenta esse hook, que o
 ZCode pede para você confiar) e o pedido de handoff no fim do turno. Cada chamada de ferramenta
 nomeia a sessão dela no `_meta`, e a de um subagente também a de quem o
-abriu, onde ele trabalha com um id próprio. O ZCode não tem hook de fim de
+abriu, onde ele trabalha com um id próprio. O que espera por você não aparece
+no fim do turno; está no `nomd web` e no `todo`. O ZCode não tem hook de fim de
 sessão: ela fica aberta até que o `verify` de um início a encerre, um dia
 depois.
 
