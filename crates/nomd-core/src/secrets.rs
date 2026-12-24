@@ -173,7 +173,11 @@ fn scan_with(text: &str, braces: &Braces<'_>) -> Vec<Secret> {
         .iter()
         .enumerate()
         .filter(|(_, (_, tok))| tok.contains(['=', ':']))
-        .flat_map(|(i, &(pos, tok))| named_pairs(text, pos, tok).map(move |pair| (i, pair)))
+        .flat_map(|(i, &(pos, tok))| {
+            named_pairs(text, pos, tok)
+                .into_iter()
+                .map(move |pair| (i, pair))
+        })
         .collect();
     let mut assigning: Vec<(usize, usize)> = Vec::new();
     for &(i, _) in &named {
@@ -748,11 +752,22 @@ fn tokens(text: &str) -> Vec<(usize, &str)> {
     out
 }
 
+/// How many characters of a name, from its end, [`secret_name`] reads: more
+/// than any name it knows and what comes before it to set it apart.
+const NAME_TAIL: usize = 64;
+
 /// Whether `key` names a secret: one of [`SECRET_NAMES`], alone or as the
 /// last words of the name, set apart by `_`, `-`, `.` or the capitals of
 /// camelCase (`dbPassword`, `clientSecret`, #359), or one of
 /// [`GLUED_NAMES`] at its end (`PGPASSWORD`).
 fn secret_name(key: &str) -> bool {
+    // Only its end tells: a name asked for at each pair of a word, lowercased
+    // whole each time, cost the square of the word's length (#695).
+    let key = key
+        .char_indices()
+        .rev()
+        .nth(NAME_TAIL - 1)
+        .map_or(key, |(at, _)| &key[at..]);
     let key = key.trim_start_matches(['-', '$', '@']);
     let plain = key.to_lowercase().replace('-', "_");
     let glued = GLUED_NAMES.iter().any(|n| {
@@ -936,16 +951,13 @@ fn assignment_spaced(
     None
 }
 
-/// The `name=value` pairs of a word, with their byte offsets (#281): the
-/// word itself, whose value runs to its end (`password=a&b#c` is one
-/// value; but see [`form_value`]), then what follows each `?`, `&` or `#` up to the next `&` (a
-/// query string, a form body: `user=bob&password=…`, `?api_key=…&page=2`).
-fn pairs(t: &str) -> impl Iterator<Item = (usize, &str)> {
-    std::iter::once((0, t)).chain(t.match_indices(['?', '&', '#']).map(|(i, s)| {
-        let start = i + s.len();
-        let rest = &t[start..];
-        (start, &rest[..rest.find('&').unwrap_or(rest.len())])
-    }))
+/// Where the `name=value` pairs of a word start (#281): the word itself,
+/// whose value runs to its end (`password=a&b#c` is one value; but see
+/// [`form_value`]), then what follows each `?`, `&` or `#`, up to the next
+/// `&` (a query string, a form body: `user=bob&password=…`,
+/// `?api_key=…&page=2`).
+fn pairs(t: &str) -> impl Iterator<Item = usize> + '_ {
+    std::iter::once(0).chain(t.match_indices(['?', '&', '#']).map(|(i, s)| i + s.len()))
 }
 
 /// A pair of a word whose name sounds secret ([`named_pairs`]).
@@ -964,20 +976,60 @@ struct Pair {
 /// The pairs of the word `tok`, at `pos` in `text`, whose name sounds secret: those of [`pairs`],
 /// then those after a prefix ([`prefixed_pairs`]). The separator is not that
 /// of a path: `token::decode` is none (#283).
-fn named_pairs<'a>(text: &'a str, pos: usize, tok: &'a str) -> impl Iterator<Item = Pair> + 'a {
-    pairs(tok)
-        .filter_map(|(at, pair)| {
-            let sep_at = pair.find(['=', ':'])?;
-            let (key, rest) = pair.split_at(sep_at);
+///
+/// In a word of more than [`MANY_PAIRS`] of them, the value of each ends
+/// before the next, as after a prefix: read to the end of the word at each
+/// pair, a word of many (`#senha:…#senha:…`) cost the square of its length
+/// (#695).
+fn named_pairs(text: &str, pos: usize, tok: &str) -> Vec<Pair> {
+    // Where the separators of a name and the `&` are, each found once: looked
+    // for from each pair on, they were read to the end of the word again.
+    let separators: Vec<usize> = tok.match_indices(['=', ':']).map(|(i, _)| i).collect();
+    let amps: Vec<usize> = tok.match_indices('&').map(|(i, _)| i).collect();
+    let next = |found: &[usize], from: usize| {
+        found
+            .get(found.partition_point(|&i| i < from))
+            .copied()
+            .unwrap_or(tok.len())
+    };
+    let mut out: Vec<Pair> = pairs(tok)
+        .filter_map(|at| {
+            let sep = next(&separators, at);
+            // A pair further on ends at its `&`: its name is before it.
+            if sep == tok.len() || (at > 0 && sep > next(&amps, at)) {
+                return None;
+            }
+            let (key, rest) = (&tok[at..sep], &tok[sep..]);
             (!key.is_empty() && secret_name(key) && !rest.starts_with("::")).then_some(Pair {
                 at,
-                sep_at,
+                sep_at: sep - at,
                 amp: at > 0,
                 until: None,
             })
         })
-        .chain(prefixed_pairs(text, pos, tok))
+        .collect();
+    out.extend(prefixed_pairs(text, pos, tok));
+    if out.len() > MANY_PAIRS {
+        let mut starts: Vec<usize> = out.iter().map(|pair| pair.at).collect();
+        starts.sort_unstable();
+        for pair in &mut out {
+            // The next one past the separator: a name may hold a `#`, after
+            // which another pair starts within it.
+            let after = starts.partition_point(|&at| at <= pair.at + pair.sep_at + 1);
+            if let Some(&at) = starts.get(after) {
+                pair.until = Some(pair.until.map_or(at - 1, |until| until.min(at - 1)));
+            }
+        }
+    }
+    out
 }
+
+/// Above how many pairs that name a secret the value of each pair of a word
+/// ends before the next ([`named_pairs`]). Up to it, the value of the first
+/// runs to the end of its word (`password=a&b#pwd=c` is one value): more is
+/// no query string of a real page, and what reading each value costs stays
+/// within this many times the word.
+const MANY_PAIRS: usize = 8;
 
 /// The pairs of the word `tok`, at `pos` in `text`, that start after a `:` in it and whose name
 /// sounds secret (#690: `config:senha=…`, `1:file:password=…`), but not
@@ -5332,6 +5384,37 @@ mod tests {
             assert_eq!(found.len(), times + 1);
             took
         });
+    }
+
+    /// #695: each pair after a `?`, `&` or `#` in one word read the value to
+    /// the end of the word, and its name from the pair to the next `&`.
+    #[test]
+    fn many_pairs_in_one_word_take_linear_time() {
+        for unit in [
+            "#password=hunter22",
+            "#senha:riverstone",
+            "#password=$x",
+            "?token=hunter22",
+            "#password=ab",
+            "#a",
+            "#a_token",
+            "&a",
+        ] {
+            assert_linear(unit, 20_000, |times| {
+                let text = format!("{}=x", unit.repeat(times));
+                let (found, took) = timed(|| scan(&text));
+                assert!(found.len() <= times + 1, "{unit:?}");
+                took
+            });
+        }
+        // Many pairs: each value on its own, all masked; few: the first one
+        // takes the rest of the word, as before.
+        let a = "[secret: a password or token assigned to a name]";
+        assert_eq!(
+            mask(&"#password=hunter22".repeat(MANY_PAIRS + 2)),
+            format!("#password={a}").repeat(MANY_PAIRS + 2)
+        );
+        assert_eq!(mask("password=a&b#pwd=hunter22"), format!("password={a}"));
     }
 
     /// #691, the review of 27c7322: each container of a line looked for the
