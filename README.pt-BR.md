@@ -330,11 +330,36 @@ nomd context --prompt "fix the upload retry" # mostra o que o juiz aceitou e rec
   (3 a 6 segundos por mensagem, e mais frouxo: 29 entradas desnecessárias), e
   `NOMD_RELEVANCE=off` desliga o juiz. Qualquer outro valor, ou `claude` sem
   o comando, conta como um juiz que falhou: o agente é avisado.
-- **O que sai da máquina**: a mensagem do usuário, o handoff mais recente, e o
-  título e os primeiros 400 caracteres de cada entrada candidata, para
-  `api.typesafe.ai`. Nada mais do banco, e nada quando nenhuma entrada precisa
-  de julgamento (a maioria das mensagens que citam `#12` ou dizem
-  "continua").
+- **O que sai da máquina**: com a chave definida, cada parte abaixo vai para
+  `api.typesafe.ai` sozinha, e tem o seu interruptor.
+  - Numa mensagem: a mensagem, o começo do handoff mais recente, e o título e
+    os primeiros 400 caracteres de cada item candidato (até 12) e o texto de
+    cada regra candidata (até 12); nada quando nenhuma entrada precisa de
+    julgamento (a maioria das mensagens que citam `#12` ou dizem "continua").
+    Quando um trabalho é pego ou mostrado pela primeira vez, o título e os
+    primeiros 400 caracteres do item vão no lugar da mensagem.
+    `NOMD_RELEVANCE=off` desliga.
+  - Num item novo: o título e o corpo inteiro dele, os nomes e as descrições
+    dos assuntos do projeto, e o título e os primeiros 1.500 caracteres de até
+    11 itens próximos. Numa decisão, também até 6 decisões e notas, do mesmo
+    jeito, os primeiros 1.500 caracteres de até 3 regras e o objetivo inteiro
+    (um item que vira decisão vai só com o objetivo). `NOMD_KIND_JUDGE=off`
+    desliga tudo isso: a segunda opinião, a checagem de itens repetidos, as
+    ligações sugeridas, as contradições e a leitura do Jev contra o objetivo.
+  - Num trabalho devolvido da revisão: o título e o corpo inteiro do item, o
+    que foi enviado e o que a revisão achou faltando. O mesmo
+    `NOMD_KIND_JUDGE=off`.
+  - Num assunto novo: os nomes e as descrições dos assuntos.
+    `NOMD_JUDGE=off`.
+
+  Duas partes vão para a Anthropic, pela CLI do Claude Code: os assuntos,
+  quando não há chave (também `NOMD_JUDGE=off`), e, com a chave ou sem ela, o
+  fim da transcrição de uma sessão que não deixou handoff
+  (`NOMD_SUMMARY=off`). `NOMD_RELEVANCE=claude`, `NOMD_KIND_JUDGE=claude` e
+  `NOMD_JUDGE=claude` mandam para lá o que esses juízes leem (o de tipo, só o
+  item novo e os assuntos: as outras checagens precisam do Jev).
+  `NOMD_RELEVANCE_URL`, `NOMD_KIND_JUDGE_URL` e `NOMD_JUDGE_URL` trocam o
+  endereço do Jev, para um proxy seu: a chave vai para lá também.
 - **Custo e tempo**: cerca de US$ 0,04 por milhão de tokens de entrada, saída
   grátis. Uma mensagem com 12 candidatas dá cerca de 6.500 tokens, ou seja,
   uns US$ 0,0003, respondida em 0,3 a 0,5 segundo. Se o Jev falha ou passa de
