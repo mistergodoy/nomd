@@ -1019,6 +1019,8 @@ enum TopicCommand {
         remove_aliases: Vec<String>,
         #[arg(long = "distinct", value_parser = parse_distinct)]
         distinct_from: Vec<(String, String)>,
+        /// topics_version printed by `nomd topic ls`: required with
+        /// --description.
         #[arg(long = "seen")]
         seen_version: Option<i64>,
     },

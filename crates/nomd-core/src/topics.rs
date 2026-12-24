@@ -6,7 +6,10 @@
 //! new topic (or alias) goes through three gates:
 //!
 //! 1. **Read the list first**: the caller passes the `topics_version` it got
-//!    from [`Store::list_topics`]; any topic change since bumps it.
+//!    from [`Store::list_topics`]; any topic change since bumps it. For an
+//!    alias of a topic that exists it may be left out (#369): the alias is
+//!    compared with every topic here, and the version read before that
+//!    stands for it.
 //! 2. **Same name**: once normalized like the search (accents, plurals,
 //!    stem), a name equal to an existing topic or alias is refused
 //!    outright. So is a kind or status (`bugs`, `Decisões`, `em andamento`),
@@ -23,7 +26,8 @@
 //! whether the new topic is the same subject as an existing one (refused,
 //! like gate 2) or related to some (added to gate 3). It runs before the
 //! write transaction (it takes seconds) and the write checks the version
-//! again. Without a judge, or when it fails, the lexical gates still apply
+//! again, for a new alias too: a verdict on topics that changed meanwhile
+//! is not used. Without a judge, or when it fails, the lexical gates still apply
 //! and the result carries a note saying the semantic check did not run.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -122,7 +126,10 @@ pub struct TopicPatch {
     pub remove_aliases: Vec<String>,
     /// As in [`NewTopic`], when the new description is close to another topic.
     pub distinct_from: Vec<(String, String)>,
-    /// Required with a new description.
+    /// Required with a new description. With new aliases alone, optional:
+    /// given, it must be the current one; left out, the version read before
+    /// the checks takes its place, and the write is refused if the topics
+    /// changed since (#369).
     pub seen_version: Option<i64>,
 }
 
@@ -881,11 +888,21 @@ impl Store {
         // topics, and each new alias.
         let mut semantic = Semantic::default();
         let mut note = None;
+        // What the aliases are checked against. Read before the topics: one
+        // created between the two reads leaves the version old, and the
+        // write refuses.
+        let seen = match patch.seen_version {
+            Some(v) => v,
+            None => version(self.connection())?,
+        };
         {
             let all = known(self.connection())?;
             let Some(cur) = all.iter().find(|k| k.name == name) else {
                 return Err(Error::invalid(format!("no topic '{name}'")));
             };
+            if !patch.add_aliases.is_empty() {
+                check_seen(self.connection(), Some(seen))?;
+            }
             let others: Vec<&Known> = all.iter().filter(|k| k.name != name).collect();
             if let Some(d) = description.as_ref().filter(|d| **d != cur.description) {
                 check_seen(self.connection(), patch.seen_version)?;
@@ -907,6 +924,9 @@ impl Store {
             let Some(cur) = all.iter().find(|k| k.name == name) else {
                 return Err(Error::invalid(format!("no topic '{name}'")));
             };
+            if !patch.add_aliases.is_empty() {
+                check_seen(w.conn, Some(seen))?;
+            }
             let mut changed = false;
             if let Some(d) = description.filter(|d| *d != cur.description) {
                 check_seen(w.conn, patch.seen_version)?;

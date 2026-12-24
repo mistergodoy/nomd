@@ -1568,6 +1568,7 @@ pub struct UpdateTopic {
     remove_aliases: Vec<String>,
     #[serde(default)]
     distinct_from: std::collections::BTreeMap<String, String>,
+    /// topics_version from your last list_topics: required with description.
     #[serde(default)]
     seen_version: Option<i64>,
 }

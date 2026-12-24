@@ -859,6 +859,60 @@ impl TopicJudge for Asked {
     }
 }
 
+/// A judge that, while it answers, has another connection register a topic.
+struct Meanwhile(std::path::PathBuf);
+
+impl TopicJudge for Meanwhile {
+    fn judge(&self, _: &[(String, String)], _: &str, _: &str) -> Result<Verdict, String> {
+        let mut other = Store::open(&self.0, Actor::default()).unwrap();
+        create(
+            &mut other,
+            topic("query", "Perguntas SQL feitas ao banco de dados"),
+        )
+        .unwrap();
+        Ok(Verdict::default())
+    }
+}
+
+/// #369: a new alias is judged against the topics of that moment. One
+/// created while the judge answers was never compared with it, so the write
+/// refuses, with or without a `seen_version`; the retry is judged again.
+#[test]
+fn an_alias_judged_on_topics_that_changed_is_refused() {
+    for given in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        let mut s = Store::open(&db, Actor::default()).unwrap();
+        create(&mut s, topic("busca", "Achar itens pelo texto que contêm")).unwrap();
+        let patch = TopicPatch {
+            add_aliases: vec!["consulta".into()],
+            seen_version: given.then(|| version(&s)),
+            ..Default::default()
+        };
+        let m = refused(s.update_topic("busca", patch.clone(), &Meanwhile(db)));
+        assert!(m.contains("list_topics"), "{m}");
+        let (now, topics) = s.list_topics().unwrap();
+        assert!(topics.iter().any(|t| t.name == "query"));
+        assert!(topics.iter().all(|t| t.aliases.is_empty()), "not written");
+
+        // A version given is checked before the judge is asked, too.
+        let judge = Asked::default();
+        let r = s.update_topic("busca", patch.clone(), &judge);
+        if given {
+            assert!(refused(r).contains("list_topics"));
+            assert!(judge.0.borrow().is_empty());
+            let patch = TopicPatch {
+                seen_version: Some(now),
+                ..patch
+            };
+            assert!(s.update_topic("busca", patch, &judge).unwrap().value);
+        } else {
+            assert!(r.unwrap().value);
+        }
+        assert_eq!(*judge.0.borrow(), ["consulta"]);
+    }
+}
+
 /// #373: an alias given twice, as written or in another spelling of its
 /// slug, is added and judged once; the second insert hit the table's key
 /// and the request failed with SQLite's message. Removed twice, it is
