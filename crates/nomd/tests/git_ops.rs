@@ -400,7 +400,6 @@ fn hook_run_env(
     more: serde_json::Value,
     env: GitEnv<'_>,
 ) -> Output {
-    use std::io::Write;
     use std::process::Stdio;
     let mut input = serde_json::json!({
         "session_id": session,
@@ -425,12 +424,7 @@ fn hook_run_env(
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
+    common::feed(&mut child, &input);
     child.wait_with_output().unwrap()
 }
 

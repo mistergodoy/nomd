@@ -73,12 +73,7 @@ fn run(dir: &Path, db: &Path, args: &[&str], stdin: &str, env: &[(&str, &str)]) 
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(stdin.as_bytes())
-        .unwrap();
+    common::feed(&mut child, stdin);
     child.wait_with_output().unwrap()
 }
 
@@ -547,12 +542,7 @@ fn kimi_codes_compaction_fork_and_stop() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(input.to_string().as_bytes())
-            .unwrap();
+        common::feed(&mut child, &input.to_string());
         let out = child.wait_with_output().unwrap();
         assert!(out.status.success());
         assert_eq!(
@@ -990,6 +980,31 @@ fn a_hook_for_a_harness_this_nomd_does_not_know_never_blocks() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+/// #801: a refused line exits without reading its stdin, and the input
+/// these tests write to it may come after: here it always does.
+#[test]
+fn input_written_to_a_nomd_already_gone_fails_no_test() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = project(d, &[]);
+    let mut child = nomd_cmd(d, &db)
+        .args(["hook", "--harness", "cursor", "prompt"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Not `wait`, which closes the stdin first.
+    while child.try_wait().unwrap().is_none() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    common::feed(&mut child, "{}");
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("has no harness `cursor`"), "{err}");
 }
 
 /// #648 (review of 9fab4ef): a hook's command line that clap refuses and

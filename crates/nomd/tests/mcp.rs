@@ -1506,12 +1506,7 @@ fn pre_tool_use(db: &Path, session: &str, call: &str, agent: Option<&str>) {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.to_string().as_bytes())
-        .unwrap();
+    common::feed(&mut child, &input.to_string());
     let out = child.wait_with_output().unwrap();
     assert!(
         out.status.success() && out.stdout.is_empty(),

@@ -9,7 +9,8 @@
 mod git_env;
 
 use std::ffi::OsStr;
-use std::process::Command;
+use std::io::{ErrorKind, Write as _};
+use std::process::{Child, Command};
 
 pub use git_env::{NO_GIT_CONFIG, without_callers_git_env};
 use nomd_core::process;
@@ -21,6 +22,17 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
     without_callers_git_env(&mut cmd);
     cmd.env("NOMD_UPKEEP", "wait");
     cmd
+}
+
+/// Writes `input` to the piped stdin of `child` and closes it. A command
+/// that does not read it (a line it refuses) may be gone already, and the
+/// write fails with `BrokenPipe` (#801): what the command did is for the
+/// test to check. Any other failure is the test's.
+pub fn feed(child: &mut Child, input: &str) {
+    let written = child.stdin.take().unwrap().write_all(input.as_bytes());
+    if let Err(e) = written {
+        assert_eq!(e.kind(), ErrorKind::BrokenPipe, "writing the stdin: {e}");
+    }
 }
 
 /// Set in the child that `runs_without_git_config` runs a test in.

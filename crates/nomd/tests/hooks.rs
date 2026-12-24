@@ -4,7 +4,6 @@
 #[path = "../../nomd-core/tests/common/mod.rs"]
 mod common;
 
-use std::io::Write as _;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
@@ -87,12 +86,7 @@ fn nomd_env(
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(stdin.as_bytes())
-        .unwrap();
+    common::feed(&mut child, stdin);
     child.wait_with_output().unwrap()
 }
 
@@ -3427,12 +3421,7 @@ impl Compacting {
         if !read {
             drop(child.stdout.take());
         }
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(input.to_string().as_bytes())
-            .unwrap();
+        common::feed(&mut child, &input.to_string());
         child
     }
 
@@ -3953,12 +3942,7 @@ fn a_failing_relevance_judge_is_said_once_and_recorded() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(input.to_string().as_bytes())
-            .unwrap();
+        common::feed(&mut child, &input.to_string());
         let out = child.wait_with_output().unwrap();
         let err = String::from_utf8(out.stderr).unwrap();
         assert!(out.status.success(), "hook {event}: {err}");
@@ -4227,12 +4211,7 @@ fn a_key_in_the_message_never_reaches_the_relevance_judge() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(stdin.as_bytes())
-            .unwrap();
+        common::feed(&mut child, stdin);
         let out = child.wait_with_output().unwrap();
         assert!(
             out.status.success(),
@@ -5108,16 +5087,10 @@ fn hook_without_database(dir: &Path, event: &str, env: &[(&str, String)]) -> Out
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(
-            json!({"session_id": "cc-1", "cwd": dir, "prompt": "hi"})
-                .to_string()
-                .as_bytes(),
-        )
-        .unwrap();
+    common::feed(
+        &mut child,
+        &json!({"session_id": "cc-1", "cwd": dir, "prompt": "hi"}).to_string(),
+    );
     child.wait_with_output().unwrap()
 }
 

@@ -691,7 +691,6 @@ fn init_in_a_subfolder_outside_git_keeps_the_one_database() {
 /// files, scanned and imported markdown are from it.
 #[test]
 fn in_a_subfolder_outside_git_the_root_is_the_folder_of_the_database() {
-    use std::io::Write;
     use std::process::Stdio;
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
@@ -710,8 +709,7 @@ fn in_a_subfolder_outside_git_the_root_is_the_folder_of_the_database() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        // A command that does not read it may be gone already.
-        let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
+        common::feed(&mut child, stdin);
         let out = child.wait_with_output().unwrap();
         assert!(
             out.status.success(),

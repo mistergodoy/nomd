@@ -30,12 +30,7 @@ fn run(dir: &Path, db: &Path, args: &[&str], stdin: &str, env: &[(&str, &str)]) 
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(stdin.as_bytes())
-        .unwrap();
+    common::feed(&mut child, stdin);
     child.wait_with_output().unwrap()
 }
 
