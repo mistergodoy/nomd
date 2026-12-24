@@ -112,6 +112,9 @@ pub struct Secret {
 /// What a masked secret becomes: `[secret: <kind>]`.
 pub const MASK_PREFIX: &str = "[secret: ";
 
+/// Within how many bytes a mask closes: more than any kind has.
+const MASK_MAX: usize = 200;
+
 /// The kind of a PEM private key.
 const PRIVATE_KEY: &str = "a private key";
 
@@ -920,13 +923,26 @@ fn assignment_spaced(
     assigning: &[(usize, usize)],
 ) -> Option<(usize, usize)> {
     let (pos, tok) = toks[i];
-    let at = last_name(tok)?;
+    // The word itself, when all of it names a secret (`#db_password`, #750):
+    // read as a prefix, what comes before its last name hid where it stands.
+    let at = if !tok.contains(['=', ':']) && secret_name(tok) {
+        0
+    } else {
+        last_name(tok)?
+    };
     let name = &tok[at..];
     if secret_name(name) {
         let (spos, s) = *toks.get(i + 1)?;
         let before = &text[pos + tok.len()..spos];
-        if (s == "=" || s == ":") && adjacent(before) {
-            let rest = &text[spos + 1..];
+        // `:=` gives a value as `=` does. A `=` may have the value glued to
+        // it (`password =hunter22`, #750), but is not part of another
+        // operator (`==`, `=>`, `=~`).
+        let glued = s.strip_prefix('=').is_some_and(|value| {
+            !value.starts_with(['=', '~']) && !text[spos + 1..].starts_with('>')
+        });
+        let sep_len = if s == ":=" { 2 } else { 1 };
+        if (glued || s == ":" || s == ":=") && adjacent(before) {
+            let rest = &text[spos + sep_len..];
             // A separator in quotes of its own is grammar, not an
             // assignment: `token "=" ( token / quoted-string )`. The quote
             // of `"key":` is the key's.
@@ -937,11 +953,14 @@ fn assignment_spaced(
                 return None;
             }
             let after = Value {
-                at: spos + 1,
-                sep: s.as_bytes()[0],
+                at: spos + sep_len,
+                sep: if s == ":" { b':' } else { b'=' },
                 amp: false,
                 until: None,
-                spaced: before.contains([' ', '\t']) && rest.starts_with([' ', '\t']),
+                // With the value glued to the `=`, a word of letters reads
+                // as code too.
+                spaced: before.contains([' ', '\t'])
+                    && (s.len() > sep_len || rest.starts_with([' ', '\t'])),
                 // The quote that closes the name: `"password":`.
                 quoted_name: before.starts_with(['"', '\'']),
                 name: (at == 0).then_some(pos),
@@ -2526,7 +2545,10 @@ fn extent(
         return Some((body, end, Some(first), false));
     }
     let (from, cut) = if rest.starts_with(MASK_PREFIX) {
-        (rest.find(']').map_or(rest.len(), |i| i + 1), None)
+        // One not closed where a mask is holds no value (#750: looked for to
+        // the end of the text at each, many cost the square of their number).
+        let close = rest.bytes().take(MASK_MAX).position(|b| b == b']')?;
+        (close + 1, None)
     } else if is_delim(first) {
         return None;
     } else {
@@ -6545,6 +6567,72 @@ mod tests {
             "arn:aws:secretsmanager:us-east-1:123456789012:secret : db-a1B2c3",
         ] {
             assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
+        }
+    }
+
+    /// #750: a word with `#`, `&` or `?` that names a secret as a whole
+    /// starts its line or its entry, as before #739; a `=` glued to its value
+    /// and `:=` assign as `=` does, after a prefix or not.
+    #[test]
+    fn assignments_with_spaces_of_a_whole_word_and_other_operators() {
+        let a = "[secret: a password or token assigned to a name]";
+        for (text, want) in [
+            (
+                "#db_password : \"riverstone\"",
+                format!("#db_password : \"{a}\""),
+            ),
+            (
+                "a&db_password : 'riverstone'",
+                format!("a&db_password : '{a}'"),
+            ),
+            (
+                "{x: 1, ?api_token : \"riverstone\"}",
+                format!("{{x: 1, ?api_token : \"{a}\"}}"),
+            ),
+            ("password =hunter22", format!("password ={a}")),
+            (
+                "config.py:12:password =hunter22",
+                format!("config.py:12:password ={a}"),
+            ),
+            ("password =\"riverstone\"", format!("password =\"{a}\"")),
+            ("password := \"riverstone\"", format!("password := \"{a}\"")),
+            (
+                "main.go:12:password := \"riverstone\"",
+                format!("main.go:12:password := \"{a}\""),
+            ),
+            ("token := hunter22", format!("token := {a}")),
+        ] {
+            assert_eq!(mask(text), want, "{text}");
+            assert!(scan(&want).is_empty(), "{want}: {:?}", scan(&want));
+        }
+        for text in [
+            "the a&db_password : \"expired\" field",
+            "if token ==abcd1234",
+            "token =~ hunter22",
+            "token =~hunter22",
+            "password => 'riverstone'",
+            "password =>hunter22",
+            "o token =metade",
+            "token := accessToken",
+            "token := req.Header.Get(\"X-Token\")",
+            "main.go:12:token := os.Getenv(\"TOKEN\")",
+            "password :=",
+        ] {
+            assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
+        }
+    }
+
+    /// #750: the `]` of a mask left open was looked for to the end of the
+    /// text at each one.
+    #[test]
+    fn many_masks_left_open_take_linear_time() {
+        for unit in ["password=[secret: ", "password = [secret: a "] {
+            assert_linear(unit, 40_000, |times| {
+                let text = unit.repeat(times);
+                let (found, took) = timed(|| scan(&text));
+                assert!(found.len() <= times, "{unit:?}");
+                took
+            });
         }
     }
 
