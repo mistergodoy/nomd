@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:lang="pt-BR" viewBox="0 0 840 586" width="840" height="586" role="img">
+  <title>O que cada hook faz ao longo de uma sessão</title>
+  <style>
+    svg { color-scheme: light dark; }
+    text { font-family: -apple-system, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; font-size: 13px; fill: #1f2328; }
+    .t { font-size: 14px; font-weight: 600; }
+    .n { fill: #57606a; }
+    .m { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; }
+    .bg { fill: #ffffff; stroke: #d0d7de; }
+    .frame { fill: #f6f8fa; stroke: #d0d7de; }
+    .box { fill: #ffffff; stroke: #8c959f; }
+    .a { fill: #ddf4ff; stroke: #0969da; }
+    .g { fill: #dafbe1; stroke: #1a7f37; }
+    .y { fill: #fff8c5; stroke: #9a6700; }
+    .r { fill: #ffebe9; stroke: #cf222e; }
+    .l { fill: none; stroke: #57606a; stroke-width: 1.5; }
+    .d { stroke-dasharray: 5 4; }
+    .h { fill: #57606a; }
+    @media (prefers-color-scheme: dark) {
+      text { fill: #e6edf3; }
+      .n { fill: #b7bfc8; }
+      .bg { fill: #0d1117; stroke: #30363d; }
+      .frame { fill: #161b22; stroke: #30363d; }
+      .box { fill: #0d1117; stroke: #6e7681; }
+      .a { fill: #0c2d6b; stroke: #4493f8; }
+      .g { fill: #033a16; stroke: #3fb950; }
+      .y { fill: #4b2900; stroke: #d29922; }
+      .r { fill: #5d0f12; stroke: #f85149; }
+      .l { stroke: #9198a1; }
+      .h { fill: #9198a1; }
+    }
+  </style>
+  <defs>
+    <marker id="e" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path class="h" d="M0 0 10 5 0 10z"/>
+    </marker>
+  </defs>
+  <rect class="bg" x="0.5" y="0.5" width="839" height="585" rx="10"/>
+  <rect class="a" x="120" y="20" width="600" height="66" rx="8"/>
+  <text x="420" y="39.5" class="m" text-anchor="middle">SessionStart</text>
+  <text x="420" y="57.5" class="n" text-anchor="middle">abre a sessão e traz o guia, o brief, as regras always,</text>
+  <text x="420" y="75.5" class="n" text-anchor="middle">os handoffs pendentes e a lista do que fazer</text>
+  <rect class="frame" x="20" y="112" width="800" height="192" rx="8"/>
+  <text x="420" y="133" class="t" text-anchor="middle">A cada turno</text>
+  <path class="l" d="M145 86V146" marker-end="url(#e)"/>
+  <rect class="a" x="36" y="148" width="210" height="92" rx="8"/>
+  <text x="141" y="180.5" class="m" text-anchor="middle">UserPromptSubmit</text>
+  <text x="141" y="198.5" class="n" text-anchor="middle">traz o que a mensagem</text>
+  <text x="141" y="216.5" class="n" text-anchor="middle">pede, até 2.000 tokens</text>
+  <rect class="a" x="282" y="148" width="262" height="92" rx="8"/>
+  <text x="413" y="171.5" class="m" text-anchor="middle">PreToolUse</text>
+  <text x="413" y="189.5" class="n" text-anchor="middle">ferramentas do nomd: quem chama;</text>
+  <text x="413" y="207.5" class="n" text-anchor="middle">comandos de shell: traz</text>
+  <text x="413" y="225.5" class="n" text-anchor="middle">as regras que eles disparam</text>
+  <rect class="a" x="586" y="148" width="218" height="92" rx="8"/>
+  <text x="695" y="171.5" class="m" text-anchor="middle">Stop</text>
+  <text x="695" y="189.5" class="n" text-anchor="middle">pede o handoff, se a sessão</text>
+  <text x="695" y="207.5" class="n" text-anchor="middle">gravou ou commitou</text>
+  <text x="695" y="225.5" class="n" text-anchor="middle">depois do último</text>
+  <path class="l" d="M246 194H280" marker-end="url(#e)"/>
+  <path class="l" d="M544 194H584" marker-end="url(#e)"/>
+  <path class="l" d="M640 240V276H145V242" marker-end="url(#e)"/>
+  <text x="392" y="294" class="n" text-anchor="middle">próxima mensagem</text>
+  <path class="l" d="M745 240V328" marker-end="url(#e)"/>
+  <rect class="a" x="220" y="330" width="600" height="66" rx="8"/>
+  <text x="520" y="349.5" class="m" text-anchor="middle">SessionEnd</text>
+  <text x="520" y="367.5" class="n" text-anchor="middle">libera os claims; sem handoff gravado, escreve um</text>
+  <text x="520" y="385.5" class="n" text-anchor="middle">a partir do rascunho da sessão</text>
+  <rect class="frame" x="20" y="418" width="392" height="148" rx="8"/>
+  <text x="216" y="440" class="t" text-anchor="middle">Quando o contexto é compactado</text>
+  <rect class="a" x="34" y="456" width="164" height="94" rx="8"/>
+  <text x="116" y="480.5" class="m" text-anchor="middle">PreCompact</text>
+  <text x="116" y="498.5" class="n" text-anchor="middle">diz ao resumo quais</text>
+  <text x="116" y="516.5" class="n" text-anchor="middle">itens a conversa</text>
+  <text x="116" y="534.5" class="n" text-anchor="middle">tem</text>
+  <rect class="a" x="234" y="456" width="164" height="94" rx="8"/>
+  <text x="316" y="480.5" class="m" text-anchor="middle">SessionStart</text>
+  <text x="316" y="498.5" class="n" text-anchor="middle">abre outra janela:</text>
+  <text x="316" y="516.5" class="n" text-anchor="middle">tudo pode vir</text>
+  <text x="316" y="534.5" class="n" text-anchor="middle">de novo</text>
+  <path class="l" d="M198 503H232" marker-end="url(#e)"/>
+  <rect class="frame" x="428" y="418" width="392" height="148" rx="8"/>
+  <text x="624" y="440" class="t" text-anchor="middle">Quando um subagente roda</text>
+  <rect class="a" x="442" y="456" width="164" height="94" rx="8"/>
+  <text x="524" y="489.5" class="m" text-anchor="middle">SubagentStart</text>
+  <text x="524" y="507.5" class="n" text-anchor="middle">dá a ele um guia</text>
+  <text x="524" y="525.5" class="n" text-anchor="middle">curto do nomd</text>
+  <rect class="a" x="642" y="456" width="164" height="94" rx="8"/>
+  <text x="724" y="489.5" class="m" text-anchor="middle">SubagentStop</text>
+  <text x="724" y="507.5" class="n" text-anchor="middle">libera os claims</text>
+  <text x="724" y="525.5" class="n" text-anchor="middle">que ainda segura</text>
+  <path class="l" d="M606 503H640" marker-end="url(#e)"/>
+</svg>

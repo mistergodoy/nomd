@@ -54,12 +54,7 @@ the selection is mechanical only.
 
 ## How it works
 
-```
- agent ──MCP──▶ nomd mcp ─┐
-                          ├──▶ nomd-core ──▶ <git-common-dir>/nomd/state.db
- you ───CLI──▶ nomd ──────┤                  (SQLite, WAL, FTS5)
- Claude Code ─hooks──▶ nomd hook ─┘
-```
+![Your agent through MCP, you through the CLI and the web page, and the harness through hooks all reach nomd-core, the one write path, which keeps the state.db SQLite database of the repository.](docs/images/architecture.svg)
 
 - **One database per repository**, at `<git-common-dir>/nomd/state.db`: inside
   `.git`, shared by every worktree, never committed. Outside git:
@@ -114,16 +109,173 @@ the selection is mechanical only.
 
 Claude Code hooks run `nomd hook <event>`:
 
-| Hook | What nomd does |
-| --- | --- |
-| `SessionStart` | Opens the session; injects a short guide to working with nomd, the current time (local and UTC) and what is overdue or due within 3 days, the project brief, the `always` rules, the pending handoffs with their age, one line per other open session, what is in progress or waiting and since when, the to-do list (one line each) and which items wait on another one, all of it whole: the brief and the pending handoffs share a 3,500-token budget that is checked when they are written (a handoff or brief past it is refused, an automatic handoff is cut to fit, or recorded closed when too little room is left; a discarded branch puts back the other branches' handoffs it closed even past it), so nothing recorded is cut when read; only the title lists have a room of their own, and a line says when they are cut. The whole text stays under the 10,000 characters Claude Code passes on in full (past that the agent gets only a file path and the first 2,000): the title lists give way first, and a recorded piece that still does not fit is left out whole and named (the first eight of a kind by id, then how many more, if any), for `todo` (brief, handoffs) or the next message (rules) to bring. After a compaction it opens a new context window, in which everything may come again: before it opens any database, it marks the compaction next to every one it may work in (the session's may be busy, or another one above or below it) and next to every one the session worked in, found from where it is now or not (a nested repository with a database of its own that it left, where its MCP server stays), so that if it fails before it gets there, whatever of the session gets to each database next opens the window there: another of its hooks (the message's, the one before nomd's tools or, with rules on commands, before shell commands, any other), the MCP server at its next call or the nomd the agent runs. The databases a session worked in are noted outside them, one small file per session and database, in nomd's folder of the user (`NOMD_STATE_DIR`; by default `%LOCALAPPDATA%\nomd` on Windows, `$XDG_STATE_HOME/nomd` or `~/.local/state/nomd` elsewhere): each process of the session notes the database it opens before it gives anything from it. While the start runs, its mark is there too, one per start, for the first message to wait for (see `UserPromptSubmit`); it goes only once the start's output is written. Each compaction opens one window, whichever takes its mark; marks that cannot be read fail the hook (the message's blocks) and the call, instead of letting them go by a window the conversation may have lost. The daily backup and the slow checks of `nomd verify --quick --fix` (integrity, search index, branches, worktrees, secrets) run after it, in a background process, so the start does not wait for them (`NOMD_UPKEEP=wait` makes it wait); what they could not repair goes into the next start's "needs attention" section, with what the start's own quick checks found. |
-| `UserPromptSubmit` | Scores items against the message: `#12` cited (100), a file path in the message (8), a file in the git diff (4), full-text match (up to 5), plus blockers and parents. Injects what passes the threshold (2), urgent and in-progress work first, up to 2,000 tokens, never the same item twice in a context window (it starts over after a compaction). What only a text match or the diff brought goes past a relevance judge first (below). A broken database blocks the message instead of letting the agent work blind. A start still running when the first message comes (Claude Code's desktop app sends it on after about 5 s) is waited for: a start that ends before the message's hook still reaches the first request, while one that ends after it would be held back to the next turn. The message waits up to 10 s for the start to decide whether it gives its context, and 3 s more for one that does to write it; one that has not decided by then gives nothing and records nothing as given, and leaves the message's turn alone. Which of the two decides is whichever first makes the start's decision (a file made only if it is not there yet), never the clock. If the start never reached the conversation (the `SessionStart` hook failed, timed out or was waited for no more), the next message says so, once, and points to `todo`, which brings the guide, the brief, the handoffs and the line on the markdown files to convert that the conversation did not get. A start that gets to record its context after that notice (the message found none running) gives nothing either: Claude Code would show it a turn late. A resume that begins after the notice gives its start as usual. A notice whose hook ended before writing it out is told again by the next message. The relevance judge answers within what is left of the hook's 30 s by then, counted from the hook's start, so a long wait (for the start, the database or git) cuts the judge's time, never the hook's; with less than 5 s left when the judge would be asked, the message goes without it. A message Claude Code writes itself (a subagent's report, a background task's notification) gets nothing. |
-| `Stop` | If the session changed the database or committed after its last handoff, asks the agent to call `record_session` before stopping. Once. What a subagent still running wrote counts only once it finishes. A commit or a file changed between its turns (by another session in the same folder, or by you) is not the session's. Claude Code gives the agent no turn before a `/clear`, so the handoff has to be current when each turn ends. |
-| `PreCompact` | Before a compaction (manual or automatic), tells the summary which nomd items the conversation has, with each one's current state: name them by number with what the work needed, and do not rebuild them from older versions or the changes sent since. nomd sends them again after the compaction. |
-| `PreToolUse` | On nomd's own MCP tools: records which conversation makes the call, and from which folder, so the MCP server works in it and on the branch of the worktree it is in, not the one the server started in. Its process outlives a `/clear`, after which Claude Code goes on in another session, and another conversation in the same worktree may have started since. A subagent shares the session and the MCP server with the agent that started it, but not its conversation, so each subagent gets whole the items it has not seen yet, even if the main conversation has them. With rules on commands, it also runs before each shell command (the `Bash`, `PowerShell` and `Monitor` tools): it brings the rules the command triggers, and records whose conversation each `nomd` in the command is, so the `nomd` a subagent runs in the shell counts as that subagent's too (its shell knows only the session). |
-| `SubagentStart` | Gives the subagent a short guide to nomd: its conversation starts without the session's context, it claims what it changes, and it leaves the handoff to the agent that started it. |
-| `SubagentStop` | Releases the claims the subagent still holds. A subagent claims as `session-N/<agent>`, so two subagents of one session keep off each other's items; `nomd stats` counts subagents apart. |
-| `SessionEnd` | Closes the session with the commit it ended on and releases its claims. If it left no handoff, nomd writes one from the session's draft (below), and a model rewrites it from the transcript in the background. |
+![A session: SessionStart, then each turn with UserPromptSubmit, PreToolUse and Stop, then SessionEnd. Around a compaction, PreCompact and SessionStart again; around a subagent, SubagentStart and SubagentStop.](docs/images/session.svg)
+
+What each hook does, in detail (click to open):
+
+<details>
+<summary><b>SessionStart</b>: opens the session and brings its context</summary>
+
+Opens the session; injects a short guide to working with nomd, the current
+time (local and UTC) and what is overdue or due within 3 days, the project
+brief, the `always` rules, the pending handoffs with their age, one line per
+other open session, what is in progress or waiting and since when, the to-do
+list (one line each) and which items wait on another one, all of it whole: the
+brief and the pending handoffs share a 3,500-token budget that is checked when
+they are written (a handoff or brief past it is refused, an automatic handoff
+is cut to fit, or recorded closed when too little room is left; a discarded
+branch puts back the other branches' handoffs it closed even past it), so
+nothing recorded is cut when read; only the title lists have a room of their
+own, and a line says when they are cut.
+
+The whole text stays under the 10,000 characters Claude Code passes on in full
+(past that the agent gets only a file path and the first 2,000): the title
+lists give way first, and a recorded piece that still does not fit is left out
+whole and named (the first eight of a kind by id, then how many more, if any),
+for `todo` (brief, handoffs) or the next message (rules) to bring.
+
+After a compaction it opens a new context window, in which everything may come
+again: before it opens any database, it marks the compaction next to every one
+it may work in (the session's may be busy, or another one above or below it)
+and next to every one the session worked in, found from where it is now or not
+(a nested repository with a database of its own that it left, where its MCP
+server stays), so that if it fails before it gets there, whatever of the
+session gets to each database next opens the window there: another of its
+hooks (the message's, the one before nomd's tools or, with rules on commands,
+before shell commands, any other), the MCP server at its next call or the nomd
+the agent runs.
+
+The databases a session worked in are noted outside them, one small file per
+session and database, in nomd's folder of the user (`NOMD_STATE_DIR`; by
+default `%LOCALAPPDATA%\nomd` on Windows, `$XDG_STATE_HOME/nomd` or
+`~/.local/state/nomd` elsewhere): each process of the session notes the
+database it opens before it gives anything from it. While the start runs, its
+mark is there too, one per start, for the first message to wait for (see
+`UserPromptSubmit`); it goes only once the start's output is written.
+
+Each compaction opens one window, whichever takes its mark; marks that cannot
+be read fail the hook (the message's blocks) and the call, instead of letting
+them go by a window the conversation may have lost.
+
+The daily backup and the slow checks of `nomd verify --quick --fix`
+(integrity, search index, branches, worktrees, secrets) run after the start, in a
+background process, so the start does not wait for them (`NOMD_UPKEEP=wait`
+makes it wait); what they could not repair goes into the next start's "needs
+attention" section, with what the start's own quick checks found.
+
+</details>
+
+<details>
+<summary><b>UserPromptSubmit</b>: brings what the message needs</summary>
+
+Scores items against the message: `#12` cited (100), a file path in the
+message (8), a file in the git diff (4), full-text match (up to 5), plus
+blockers and parents. Injects what passes the threshold (2), urgent and
+in-progress work first, up to 2,000 tokens, never the same item twice in a
+context window (it starts over after a compaction).
+
+What only a text match or the diff brought goes past a relevance judge first
+(below). A broken database blocks the message instead of letting the agent
+work blind.
+
+A start still running when the first message comes (Claude Code's desktop app
+sends it on after about 5 s) is waited for: a start that ends before the
+message's hook still reaches the first request, while one that ends after it
+would be held back to the next turn. The message waits up to 10 s for the
+start to decide whether it gives its context, and 3 s more for one that does
+to write it; one that has not decided by then gives nothing and records
+nothing as given, and leaves the message's turn alone. Which of the two
+decides is whichever first makes the start's decision (a file made only if it
+is not there yet), never the clock.
+
+If the start never reached the conversation (the `SessionStart` hook failed,
+timed out or was waited for no more), the next message says so, once, and
+points to `todo`, which brings the guide, the brief, the handoffs and the line
+on the markdown files to convert that the conversation did not get. A start
+that gets to record its context after that notice (the message found none
+running) gives nothing either: Claude Code would show it a turn late. A resume
+that begins after the notice gives its start as usual. A notice whose hook
+ended before writing it out is told again by the next message.
+
+The relevance judge answers within what is left of the hook's 30 s by then,
+counted from the hook's start, so a long wait (for the start, the database or
+git) cuts the judge's time, never the hook's; with less than 5 s left when the
+judge would be asked, the message goes without it.
+
+A message Claude Code writes itself (a subagent's report, a background task's
+notification) gets nothing.
+
+</details>
+
+<details>
+<summary><b>Stop</b>: asks for the handoff</summary>
+
+If the session changed the database or committed after its last handoff, asks
+the agent to call `record_session` before stopping. Once. What a subagent
+still running wrote counts only once it finishes. A commit or a file changed
+between its turns (by another session in the same folder, or by you) is not
+the session's. Claude Code gives the agent no turn before a `/clear`, so the
+handoff has to be current when each turn ends.
+
+</details>
+
+<details>
+<summary><b>PreCompact</b>: prepares the summary of a compaction</summary>
+
+Before a compaction (manual or automatic), tells the summary which nomd items
+the conversation has, with each one's current state: name them by number with
+what the work needed, and do not rebuild them from older versions or the
+changes sent since. nomd sends them again after the compaction.
+
+</details>
+
+<details>
+<summary><b>PreToolUse</b>: says who is calling, and brings the rules of a command</summary>
+
+On nomd's own MCP tools: records which conversation makes the call, and from
+which folder, so the MCP server works in it and on the branch of the worktree
+it is in, not the one the server started in.
+Its process outlives a `/clear`, after which Claude Code goes on in another
+session, and another conversation in the same worktree may have started since.
+
+A subagent shares the session and the MCP server with the agent that started
+it, but not its conversation, so each subagent gets whole the items it has not
+seen yet, even if the main conversation has them.
+
+With rules on commands, it also runs before each shell command (the `Bash`,
+`PowerShell` and `Monitor` tools): it brings the rules the command triggers,
+and records whose conversation each `nomd` in the command is, so the `nomd` a
+subagent runs in the shell counts as that subagent's too (its shell knows only
+the session).
+
+</details>
+
+<details>
+<summary><b>SubagentStart</b>: guides a subagent</summary>
+
+Gives the subagent a short guide to nomd: its conversation starts without the
+session's context, it claims what it changes, and it leaves the handoff to the
+agent that started it.
+
+</details>
+
+<details>
+<summary><b>SubagentStop</b>: releases the subagent’s claims</summary>
+
+Releases the claims the subagent still holds. A subagent claims as
+`session-N/<agent>`, so two subagents of one session keep off each other's
+items; `nomd stats` counts subagents apart.
+
+</details>
+
+<details>
+<summary><b>SessionEnd</b>: closes the session</summary>
+
+Closes the session with the commit it ended on and releases its claims. If it
+left no handoff, nomd writes one from the session's draft (below), and a model
+rewrites it from the transcript in the background.
+
+</details>
 
 Every hook but `PreToolUse`, `SubagentStart` and `SubagentStop` also keeps a
 **draft** of the session: the user's last message (cut), the files changed,
@@ -137,6 +289,8 @@ new one when it ends again if it wrote to the database, committed or changed
 files since; otherwise the old one stays. When the brief and the pending handoffs leave less
 room than 200 characters of each part, the automatic handoff is recorded
 whole but closed: it is on the web page, not at the start.
+
+![What you pointed at (a cited item, a file path, a trigger word) goes in without a judge; what only a text match or the git diff brought needs a score of 2 and the relevance judge. Blockers and parents come along, and all of it fits a budget of 2,000 tokens.](docs/images/selection.svg)
 
 Words are a weak signal: "continuar" matches every item that says
 "continua", and two common words of the project match half the database. So
@@ -502,10 +656,11 @@ agent is told to use the CLI, which does the same, handoff included
 ## Other harnesses
 
 `init --hooks` installs Claude Code's hooks, and `init --harness codex`,
-`kimi` or `zcode` that harness's. In any other harness that runs a stdio MCP server, nomd works
-through its MCP server: register `nomd mcp --harness <h>` there, and its
-instructions carry the whole usage guide (where nomd's start hook runs, they
-only point to the guide that hook brings).
+`kimi`, `zcode` or `opencode` that harness's. In any other harness that runs
+a stdio MCP server, nomd works through its MCP server: register `nomd mcp
+--harness <h>` there, and its instructions carry the whole usage guide
+(where nomd's start hook runs, they only point to the guide that hook
+brings).
 
 ### Codex (CLI, IDE extension, ChatGPT desktop)
 
@@ -653,14 +808,56 @@ programs.
 ### OpenCode
 
 ```sh
-nomd init --harness opencode  # the database, and what is left to do in OpenCode
+cd your-repo
+nomd init --harness opencode  # database + .opencode/plugins/nomd/index.ts
 ```
 
-There nomd works through the MCP server alone: the agent starts from
+OpenCode 2 has no hooks that run a command: `init --harness opencode` writes
+a plugin, which OpenCode loads from the project with nothing to install. It
+runs nomd's hooks (`nomd hook --harness opencode <event>`) and registers the
+MCP server, unless your `opencode.json`, which `init` does not touch,
+already has one named `nomd`. The plugin's folder goes into the repository's
+`.git/info/exclude`, unless git already leaves it out. Running `init` again
+updates the plugin; a file there that nomd did not write stops it, with
+nothing changed. Run it again too after the first rule with a command
+trigger: only then does nomd run before each shell command.
+
+With the plugin, OpenCode gets the start, the context of each message, the
+handoff asked for at the end of a turn, the start again after a compaction
+and the rules of a shell command, which reach the agent right after the
+command, not before it. A subagent, which in OpenCode is a session of its
+own, works in its parent's session, under its own id. Two things differ from
+Claude Code: when nomd fails, the message goes on with a note saying so,
+since a plugin has no way to hold it back; and what the Stop hook tells you
+alone (the items waiting on your decision) is not shown.
+
+The plugin was written for OpenCode 2.6.7, against its documentation and
+source, and tried only outside OpenCode; its API for sessions is still
+marked experimental there. In a remote workspace the plugin does nothing.
+
+### DeepSeek Harness
+
+```sh
+nomd init --harness dsh       # the database, and the lines for dsh's YAML
+```
+
+In DeepSeek Harness (`dsh`, a preview) nomd works through the MCP server
+alone: the bridge that would run its hooks is still experimental. The server
+goes in `~/.dsh/cordis.patch.yml`, which is yours, for every project: `init`
+says the lines and writes nothing there. Start `dsh` in the project's
+folder, where the server looks for the database. dsh does not tell the
+server which conversation makes a call, so the conversations of one dsh
+share one session of nomd's. The lines follow the documentation of dsh
+0.4.0-alpha.1 and were not tried in it.
+
+### Where nomd has no hooks
+
+In DeepSeek Harness, or any other harness whose hooks nomd does not install,
+it works through the MCP server alone: the agent starts from
 `todo` and ends with `record_session`, as the guide asks, but gets no
 context per message, no handoff asked for at the end of a turn and no rules
 before shell commands. Where the harness names the conversation in each
-tool call (OpenCode), each conversation gets a session of its own, opened
+tool call, each conversation gets a session of its own, opened
 under that name; elsewhere the server works in the newest session that
 harness's nomd hooks opened in the worktree, or in one of its own. A session
 a server opened ends when the last server working in it stops: a
@@ -672,15 +869,16 @@ died, keeps it open until then.
 | Claude Code | `claude mcp add nomd -- nomd mcp` | `nomd init --hooks` | `CLAUDE_CODE_SESSION_ID` |
 | Codex (CLI, IDE extension, ChatGPT desktop) | `nomd init --harness codex` (`.codex/config.toml`) | `nomd init --harness codex` (`.codex/hooks.json`) | `CODEX_SESSION_ID` |
 | Kimi Code | `nomd init --harness kimi` (`.kimi-code/mcp.json`) | the plugin `nomd init --harness kimi` writes | `KIMI_CODE_SESSION_ID` |
-| OpenCode | stdio, `--harness opencode` | not yet (it takes a plugin) | `OPENCODE_SESSION_ID` |
+| OpenCode | `nomd init --harness opencode` (its plugin) | `nomd init --harness opencode` (its plugin) | `OPENCODE_SESSION_ID` |
 | ZCode (Z.ai) | `nomd init --harness zcode` (`.zcode/config.json`) | `nomd init --harness zcode` (`.zcode/config.json`) | `CLAUDE_CODE_SESSION_ID`, which ZCode sets |
+| DeepSeek Harness | stdio, `--harness dsh` | not yet | `DSH_SESSION_ID` |
 | ChatGPT (web) | remote servers only: not supported | none | none |
 
 The agent's `nomd` commands take their session from the first of
 `NOMD_SESSION_ID` (nomd's own, for adapters), `CLAUDE_CODE_SESSION_ID`,
-`KIMI_CODE_SESSION_ID`, `OPENCODE_SESSION_ID` and `CODEX_SESSION_ID` that is
-set; a tool call that names its session in `_meta` (OpenCode's
-`ai.opencode/sessionID`, ChatGPT's `openai/session`, Codex's `sessionId` to
+`KIMI_CODE_SESSION_ID`, `OPENCODE_SESSION_ID`, `CODEX_SESSION_ID` and
+`DSH_SESSION_ID` that is set; a tool call that names its session in `_meta`
+(OpenCode's `ai.opencode/sessionID`, ChatGPT's `openai/session`, Codex's `sessionId` to
 `--harness codex`, ZCode's `session_id` to `--harness zcode`) works in it,
 before any variable, and the server opens it under that id when no hook has
 it open. The hooks themselves take each
@@ -691,6 +889,34 @@ event, the hook is refused: an older nomd would block the message on it).
 DeepSeek and GLM are models: used through Claude Code, Codex or OpenCode,
 nomd works as that harness allows.
 
+### DeepSeek and GLM as models
+
+DeepSeek and Z.ai document how to use their models in Claude Code, Codex and
+OpenCode. The hooks, the MCP server and the session are the harness's,
+whatever the model: set nomd up for the harness, as above.
+
+What changes is where nomd's own questions to a model go. The judges that
+run through the Claude Code CLI, and the summary of a session that left no
+handoff, use the environment of the Claude Code they run in: with
+`ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN` and
+`ANTHROPIC_DEFAULT_HAIKU_MODEL` set as the provider says, they ask that
+provider, with the model it gives for Haiku. nomd leaves
+`CLAUDE_CODE_EFFORT_LEVEL` out of them: DeepSeek's recipe sets it to `max`,
+more than a judge's short answer needs.
+
+- In a terminal, outside Claude Code, variables that are only in the `env` of
+  `~/.claude/settings.json` do not reach them: they run without your
+  settings, and go to Anthropic or fail. Set the variables in the shell too.
+- In Codex and OpenCode the judges still use the Claude Code CLI, if there is
+  one, with what the shell gives them, not the harness's provider.
+- Z.ai limits its Coding Plan to the tools it lists as supported. nomd runs
+  Claude Code, which is one, but Z.ai does not say whether automated
+  requests like these are allowed: `NOMD_SUMMARY=off` and `NOMD_JUDGE=off`
+  turn them off.
+
+This follows the providers' documentation of December 2026; it was not tried
+with their endpoints.
+
 ## Migrating from markdown to the database
 
 > [!IMPORTANT]
@@ -698,6 +924,8 @@ nomd works as that harness allows.
 > `CLAUDE.md` may hold decisions, a `README` instructions for the agent, a
 > `notes.md` tasks. Every `.md` is archived (inside `.git`, never deleted)
 > and stays archived; you decide what comes back.
+
+![The migration: scan, archive, a new session where the agent converts the files in a fixed order and puts each piece where it belongs, then you check the result, put back what you want and commit.](docs/images/migration.svg)
 
 **Before you start:** nomd installed, `nomd init --hooks` and
 `claude mcp add nomd -- nomd mcp` done (the [quick start](#quick-start-claude-code)),
@@ -930,6 +1158,8 @@ nomd status 13 done --summary "Renamed the flag (def5678)" --no-notes "a rename"
 ### Review, and questions only you answer
 
 Two statuses keep work from ending, or stalling, out of sight:
+
+![The statuses of a task, bug or debt: open, in progress, then done, or review first where it is on. Review returns work with what is missing; work in progress may wait on the owner or be blocked.](docs/images/status.svg)
 
 - **`review`**: where review is on (`nomd review on`; `nomd review on bug`
   for some kinds only; off by default), a task, bug or debt is not done

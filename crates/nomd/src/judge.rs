@@ -219,7 +219,12 @@ pub(crate) fn run_claude(program: &Path, model: &str, prompt: &str) -> Result<St
 /// The Claude Code CLI `program` asked once with `model`, isolated: no
 /// tools, no MCP, no settings (so no hooks), no saved session, out of every
 /// project (the temporary folder), and in no session of the one that runs
-/// it (`harness::without_session`): a nomd it ran would join it.
+/// it (`harness::without_session`): a nomd it ran would join it. Its
+/// endpoint, key and models are the caller's environment's, so in a Claude
+/// Code that runs DeepSeek or GLM it asks that provider (#653); not the
+/// caller's effort: DeepSeek's recipe sets `CLAUDE_CODE_EFFORT_LEVEL=max`,
+/// which would have the short answers of a judge, with seconds to give
+/// them, thought over at length. The model then has its default.
 fn claude_command(program: &Path, model: &str) -> Command {
     let mut cmd = nomd_core::process::command(program);
     cmd.args([
@@ -237,6 +242,7 @@ fn claude_command(program: &Path, model: &str) -> Command {
     ]);
     crate::harness::without_session(&mut cmd)
         .env("NOMD_JUDGE", "off")
+        .env_remove("CLAUDE_CODE_EFFORT_LEVEL")
         .current_dir(std::env::temp_dir());
     cmd
 }
@@ -518,6 +524,20 @@ mod tests {
     fn the_judge_runs_in_no_session() {
         let cmd = claude_command(Path::new("claude"), "haiku");
         crate::harness::tests::assert_removed(&cmd);
+    }
+
+    /// #653: nor with the effort of whoever asks, which DeepSeek's recipe
+    /// sets to the most; the endpoint and its key stay, so the judge asks
+    /// the provider the user's Claude Code does.
+    #[test]
+    fn the_judge_has_its_own_effort_and_the_callers_endpoint() {
+        let cmd = claude_command(Path::new("claude"), "haiku");
+        let set: Vec<_> = cmd.get_envs().collect();
+        assert!(set.contains(&("CLAUDE_CODE_EFFORT_LEVEL".as_ref(), None)));
+        assert!(
+            !set.iter()
+                .any(|(k, _)| k.to_string_lossy().starts_with("ANTHROPIC_"))
+        );
     }
 
     /// A prompt far past a pipe's buffer (64 KiB on Linux; on Windows 60 KB

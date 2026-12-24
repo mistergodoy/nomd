@@ -56,12 +56,7 @@ chave, a seleção é só mecânica.
 
 ## Como funciona
 
-```
- agente ──MCP──▶ nomd mcp ─┐
-                           ├──▶ nomd-core ──▶ <git-common-dir>/nomd/state.db
- você ────CLI──▶ nomd ─────┤                  (SQLite, WAL, FTS5)
- Claude Code ─hooks──▶ nomd hook ─┘
-```
+![Seu agente pelo MCP, você pela CLI e pela página web, e o harness pelos hooks chegam todos ao nomd-core, o único caminho de escrita, que guarda o banco SQLite state.db do repositório.](docs/images/architecture.pt-BR.svg)
 
 - **Um banco por repositório**, em `<git-common-dir>/nomd/state.db`: dentro do
   `.git`, compartilhado por todas as worktrees, nunca commitado. Fora do git:
@@ -118,16 +113,176 @@ chave, a seleção é só mecânica.
 
 Os hooks do Claude Code rodam `nomd hook <evento>`:
 
-| Hook | O que o nomd faz |
-| --- | --- |
-| `SessionStart` | Abre a sessão; injeta um guia curto de como trabalhar com o nomd, a hora atual (local e UTC) e o que está vencido ou vence em até 3 dias, o brief do projeto, as regras `always`, os handoffs pendentes com a idade de cada um, uma linha por outra sessão aberta, o que está em andamento ou esperando e desde quando, a lista do que fazer (uma linha cada) e quais itens esperam por outro, tudo inteiro: o brief e os handoffs pendentes dividem um orçamento de 3.500 tokens conferido na gravação (handoff ou brief que passaria dele é recusado, e o handoff automático é cortado até caber, ou gravado já fechado quando sobra pouco espaço; a branch descartada devolve os handoffs de outras branches que fechou mesmo passando dele), então nada gravado é cortado na leitura; só as listas de títulos têm espaço próprio, e uma linha avisa quando são cortadas. O texto inteiro fica abaixo dos 10.000 caracteres que o Claude Code repassa inteiros (acima disso o agente recebe só o caminho de um arquivo e os 2.000 primeiros): as listas de títulos cedem primeiro, e a peça gravada que ainda não couber fica de fora inteira e nomeada (as oito primeiras de cada tipo pelo id, depois quantas mais, se houver), para o `todo` (brief, handoffs) ou a próxima mensagem (regras) trazerem. Depois de uma compactação, abre uma janela de contexto nova, em que tudo pode vir de novo: antes de abrir qualquer banco, marca a compactação ao lado de cada um em que pode trabalhar (o da sessão pode estar ocupado, ou ser outro acima ou abaixo dele) e de cada um em que a sessão trabalhou, achado ou não de onde ela está agora (o de um repositório aninhado de onde ela saiu, em que o servidor MCP dela fica), para que, se falhar antes de chegar lá, o que da sessão chegar primeiro a cada banco abra a janela nele: outro hook dela (o da mensagem, o de antes das ferramentas do nomd ou, com regras de comando, o de antes dos comandos de shell, qualquer outro), o servidor MCP na chamada seguinte ou o nomd que o agente roda. Os bancos em que uma sessão trabalhou ficam anotados fora deles, um arquivo pequeno por sessão e banco, na pasta do nomd do usuário (`NOMD_STATE_DIR`; por padrão `%LOCALAPPDATA%\nomd` no Windows, `$XDG_STATE_HOME/nomd` ou `~/.local/state/nomd` nos outros): cada processo da sessão anota o banco que abre antes de entregar algo dele. Enquanto o início roda, a marca dele também fica ali, uma por início, para a primeira mensagem esperar por ele (veja `UserPromptSubmit`); ela só sai depois que a saída do início foi escrita. Cada compactação abre uma janela só, seja qual for quem toma a marca; marcas que não se leem fazem falhar o hook (o da mensagem bloqueia) e a chamada, em vez de deixá-los seguir numa janela que a conversa pode ter perdido. O backup diário e as checagens demoradas do `nomd verify --quick --fix` (integridade, índice de busca, branches, worktrees, segredos) rodam depois, num processo em segundo plano, para o início não esperar por eles (`NOMD_UPKEEP=wait` faz esperar); o que não puderam reparar vai para a seção "precisa de atenção" do início seguinte, com o que as checagens rápidas do próprio início acharam. |
-| `UserPromptSubmit` | Pontua os itens contra a mensagem: `#12` citado (100), caminho de arquivo na mensagem (8), arquivo no diff do git (4), busca de texto (até 5), mais bloqueios e pais. Injeta o que passa do limiar (2), o urgente e o em andamento primeiro, até 2.000 tokens, nunca o mesmo item duas vezes numa janela de contexto (recomeça depois de uma compactação). O que só a busca de texto ou o diff trouxe passa antes por um juiz de relevância (abaixo). Um banco quebrado bloqueia a mensagem em vez de deixar o agente trabalhar às cegas. Um início ainda rodando quando chega a primeira mensagem (o aplicativo desktop do Claude Code a manda depois de uns 5 s) é esperado: um início que termina antes do hook da mensagem ainda chega à primeira requisição, e um que termina depois dele ficaria retido até o turno seguinte. A mensagem espera até 10 s o início decidir se entrega o contexto, e mais 3 s para um que entrega escrevê-lo; um que não decidiu até lá não entrega nada e não registra nada como entregue, e deixa o turno da mensagem em paz. Quem decide entre os dois é o primeiro a tomar a decisão do início (um arquivo criado só se ainda não existe), nunca o relógio. Se o início não chegou à conversa (o hook `SessionStart` falhou, estourou o tempo ou não foi mais esperado), a mensagem seguinte avisa, uma vez, e aponta o `todo`, que traz o guia, o brief, os handoffs e a linha sobre os arquivos markdown a converter que a conversa não recebeu. Um início que só consegue registrar o contexto depois desse aviso (a mensagem não achou nenhum rodando) também não entrega nada: o Claude Code o mostraria um turno atrasado. Uma retomada que começa depois do aviso entrega o início como sempre. Um aviso cujo hook terminou antes de escrevê-lo é dito de novo pela mensagem seguinte. O juiz de relevância responde dentro do que sobra dos 30 s do hook àquela altura, contados do começo do hook, então uma espera longa (pelo início, pelo banco ou pelo git) corta o tempo do juiz, nunca o do hook; com menos de 5 s sobrando quando o juiz seria chamado, a mensagem segue sem ele. Mensagem que o próprio Claude Code escreve (o relatório de um subagente, a notificação de uma tarefa em segundo plano) não recebe nada. |
-| `Stop` | Se a sessão mudou o banco ou commitou depois do último handoff, pede ao agente que chame `record_session` antes de parar. Uma vez. O que um subagente ainda rodando gravou só conta quando ele termina. Commit ou arquivo mudado entre os turnos dela (por outra sessão na mesma pasta, ou por você) não é da sessão. O Claude Code não dá um turno ao agente antes de um `/clear`, então o handoff precisa estar em dia ao fim de cada turno. |
-| `PreCompact` | Antes de uma compactação (manual ou automática), diz ao resumo quais itens do nomd a conversa tem, com o estado atual de cada um: citá-los pelo número com o que o trabalho precisava, sem reconstruí-los a partir de versões antigas ou das mudanças enviadas depois. O nomd os manda de novo depois da compactação. |
-| `PreToolUse` | Nas ferramentas MCP do próprio nomd: registra qual conversa faz a chamada, e de qual pasta, para o servidor MCP trabalhar nela e na branch da worktree em que ela está, não na da pasta em que o servidor começou. O processo dele sobrevive a um `/clear`, depois do qual o Claude Code segue em outra sessão, e outra conversa na mesma worktree pode ter começado nesse meio-tempo. O subagente divide a sessão e o servidor MCP com o agente que o lançou, mas não a conversa; assim cada subagente recebe inteiros os itens que ainda não viu, mesmo que a conversa principal já os tenha. Com regras de comando, roda também antes de cada comando de shell (as ferramentas `Bash`, `PowerShell` e `Monitor`): traz as regras que o comando dispara e registra de qual conversa é cada `nomd` do comando, para que o `nomd` que um subagente roda no shell também conte como dele (o shell só conhece a sessão). |
-| `SubagentStart` | Dá ao subagente um guia curto do nomd: a conversa dele começa sem o contexto da sessão, ele faz claim do que muda e deixa o handoff para o agente que o lançou. |
-| `SubagentStop` | Libera os claims que o subagente ainda segura. Um subagente faz claim como `session-N/<agente>`, então dois subagentes da mesma sessão não pegam o item um do outro; o `nomd stats` conta os subagentes à parte. |
-| `SessionEnd` | Fecha a sessão com o commit em que ela terminou e libera os claims. Se ela não deixou handoff, o nomd escreve um a partir do rascunho da sessão (abaixo), e um modelo o reescreve a partir da transcrição, em segundo plano. |
+![Uma sessão: SessionStart, depois cada turno com UserPromptSubmit, PreToolUse e Stop, e por fim SessionEnd. Em volta de uma compactação, PreCompact e SessionStart de novo; em volta de um subagente, SubagentStart e SubagentStop.](docs/images/session.pt-BR.svg)
+
+O que cada hook faz, em detalhe (clique para abrir):
+
+<details>
+<summary><b>SessionStart</b>: abre a sessão e traz o contexto dela</summary>
+
+Abre a sessão; injeta um guia curto de como trabalhar com o nomd, a hora atual
+(local e UTC) e o que está vencido ou vence em até 3 dias, o brief do projeto,
+as regras `always`, os handoffs pendentes com a idade de cada um, uma linha
+por outra sessão aberta, o que está em andamento ou esperando e desde quando,
+a lista do que fazer (uma linha cada) e quais itens esperam por outro, tudo
+inteiro: o brief e os handoffs pendentes dividem um orçamento de 3.500 tokens
+conferido na gravação (handoff ou brief que passaria dele é recusado, e o
+handoff automático é cortado até caber, ou gravado já fechado quando sobra
+pouco espaço; a branch descartada devolve os handoffs de outras branches que
+fechou mesmo passando dele), então nada gravado é cortado na leitura; só as
+listas de títulos têm espaço próprio, e uma linha avisa quando são cortadas.
+
+O texto inteiro fica abaixo dos 10.000 caracteres que o Claude Code repassa
+inteiros (acima disso o agente recebe só o caminho de um arquivo e os 2.000
+primeiros): as listas de títulos cedem primeiro, e a peça gravada que ainda
+não couber fica de fora inteira e nomeada (as oito primeiras de cada tipo pelo
+id, depois quantas mais, se houver), para o `todo` (brief, handoffs) ou a
+próxima mensagem (regras) trazerem.
+
+Depois de uma compactação, abre uma janela de contexto nova, em que tudo pode
+vir de novo: antes de abrir qualquer banco, marca a compactação ao lado de
+cada um em que pode trabalhar (o da sessão pode estar ocupado, ou ser outro
+acima ou abaixo dele) e de cada um em que a sessão trabalhou, achado ou não de
+onde ela está agora (o de um repositório aninhado de onde ela saiu, em que o
+servidor MCP dela fica), para que, se falhar antes de chegar lá, o que da
+sessão chegar primeiro a cada banco abra a janela nele: outro hook dela (o da
+mensagem, o de antes das ferramentas do nomd ou, com regras de comando, o de
+antes dos comandos de shell, qualquer outro), o servidor MCP na chamada
+seguinte ou o nomd que o agente roda.
+
+Os bancos em que uma sessão trabalhou ficam anotados fora deles, um arquivo
+pequeno por sessão e banco, na pasta do nomd do usuário (`NOMD_STATE_DIR`; por
+padrão `%LOCALAPPDATA%\nomd` no Windows, `$XDG_STATE_HOME/nomd` ou
+`~/.local/state/nomd` nos outros): cada processo da sessão anota o banco que
+abre antes de entregar algo dele. Enquanto o início roda, a marca dele também
+fica ali, uma por início, para a primeira mensagem esperar por ele (veja
+`UserPromptSubmit`); ela só sai depois que a saída do início foi escrita.
+
+Cada compactação abre uma janela só, seja qual for quem toma a marca; marcas
+que não se leem fazem falhar o hook (o da mensagem bloqueia) e a chamada, em
+vez de deixá-los seguir numa janela que a conversa pode ter perdido.
+
+O backup diário e as checagens demoradas do `nomd verify --quick --fix`
+(integridade, índice de busca, branches, worktrees, segredos) rodam depois,
+num processo em segundo plano, para o início não esperar por eles
+(`NOMD_UPKEEP=wait` faz esperar); o que não puderam reparar vai para a seção
+"precisa de atenção" do início seguinte, com o que as checagens rápidas do
+próprio início acharam.
+
+</details>
+
+<details>
+<summary><b>UserPromptSubmit</b>: traz o que a mensagem pede</summary>
+
+Pontua os itens contra a mensagem: `#12` citado (100), caminho de arquivo na
+mensagem (8), arquivo no diff do git (4), busca de texto (até 5), mais
+bloqueios e pais. Injeta o que passa do limiar (2), o urgente e o em andamento
+primeiro, até 2.000 tokens, nunca o mesmo item duas vezes numa janela de
+contexto (recomeça depois de uma compactação).
+
+O que só a busca de texto ou o diff trouxe passa antes por um juiz de
+relevância (abaixo). Um banco quebrado bloqueia a mensagem em vez de deixar o
+agente trabalhar às cegas.
+
+Um início ainda rodando quando chega a primeira mensagem (o aplicativo desktop
+do Claude Code a manda depois de uns 5 s) é esperado: um início que termina
+antes do hook da mensagem ainda chega à primeira requisição, e um que termina
+depois dele ficaria retido até o turno seguinte. A mensagem espera até 10 s o
+início decidir se entrega o contexto, e mais 3 s para um que entrega
+escrevê-lo; um que não decidiu até lá não entrega nada e não registra nada
+como entregue, e deixa o turno da mensagem em paz. Quem decide entre os dois é
+o primeiro a tomar a decisão do início (um arquivo criado só se ainda não
+existe), nunca o relógio.
+
+Se o início não chegou à conversa (o hook `SessionStart` falhou, estourou o
+tempo ou não foi mais esperado), a mensagem seguinte avisa, uma vez, e aponta
+o `todo`, que traz o guia, o brief, os handoffs e a linha sobre os arquivos
+markdown a converter que a conversa não recebeu. Um início que só consegue
+registrar o contexto depois desse aviso (a mensagem não achou nenhum rodando)
+também não entrega nada: o Claude Code o mostraria um turno atrasado. Uma
+retomada que começa depois do aviso entrega o início como sempre. Um aviso
+cujo hook terminou antes de escrevê-lo é dito de novo pela mensagem seguinte.
+
+O juiz de relevância responde dentro do que sobra dos 30 s do hook àquela
+altura, contados do começo do hook, então uma espera longa (pelo início, pelo
+banco ou pelo git) corta o tempo do juiz, nunca o do hook; com menos de 5 s
+sobrando quando o juiz seria chamado, a mensagem segue sem ele.
+
+Mensagem que o próprio Claude Code escreve (o relatório de um subagente, a
+notificação de uma tarefa em segundo plano) não recebe nada.
+
+</details>
+
+<details>
+<summary><b>Stop</b>: pede o handoff</summary>
+
+Se a sessão mudou o banco ou commitou depois do último handoff, pede ao agente
+que chame `record_session` antes de parar. Uma vez. O que um subagente ainda
+rodando gravou só conta quando ele termina. Commit ou arquivo mudado entre os
+turnos dela (por outra sessão na mesma pasta, ou por você) não é da sessão. O
+Claude Code não dá um turno ao agente antes de um `/clear`, então o handoff
+precisa estar em dia ao fim de cada turno.
+
+</details>
+
+<details>
+<summary><b>PreCompact</b>: prepara o resumo de uma compactação</summary>
+
+Antes de uma compactação (manual ou automática), diz ao resumo quais itens do
+nomd a conversa tem, com o estado atual de cada um: citá-los pelo número com o
+que o trabalho precisava, sem reconstruí-los a partir de versões antigas ou
+das mudanças enviadas depois. O nomd os manda de novo depois da compactação.
+
+</details>
+
+<details>
+<summary><b>PreToolUse</b>: diz quem chama, e traz as regras de um comando</summary>
+
+Nas ferramentas MCP do próprio nomd: registra qual conversa faz a chamada, e
+de qual pasta, para o servidor MCP trabalhar nela e na branch da worktree em
+que ela está, não na da pasta em que o servidor começou.
+O processo dele sobrevive a um `/clear`, depois do qual o Claude Code segue em
+outra sessão, e outra conversa na mesma worktree pode ter começado nesse
+meio-tempo.
+
+O subagente divide a sessão e o servidor MCP com o agente que o lançou, mas
+não a conversa; assim cada subagente recebe inteiros os itens que ainda não
+viu, mesmo que a conversa principal já os tenha.
+
+Com regras de comando, roda também antes de cada comando de shell (as
+ferramentas `Bash`, `PowerShell` e `Monitor`): traz as regras que o comando
+dispara e registra de qual conversa é cada `nomd` do comando, para que o
+`nomd` que um subagente roda no shell também conte como dele (o shell só
+conhece a sessão).
+
+</details>
+
+<details>
+<summary><b>SubagentStart</b>: orienta um subagente</summary>
+
+Dá ao subagente um guia curto do nomd: a conversa dele começa sem o contexto
+da sessão, ele faz claim do que muda e deixa o handoff para o agente que o
+lançou.
+
+</details>
+
+<details>
+<summary><b>SubagentStop</b>: libera os claims do subagente</summary>
+
+Libera os claims que o subagente ainda segura. Um subagente faz claim como
+`session-N/<agente>`, então dois subagentes da mesma sessão não pegam o item
+um do outro; o `nomd stats` conta os subagentes à parte.
+
+</details>
+
+<details>
+<summary><b>SessionEnd</b>: fecha a sessão</summary>
+
+Fecha a sessão com o commit em que ela terminou e libera os claims. Se ela não
+deixou handoff, o nomd escreve um a partir do rascunho da sessão (abaixo), e
+um modelo o reescreve a partir da transcrição, em segundo plano.
+
+</details>
 
 Todo hook, menos o `PreToolUse`, o `SubagentStart` e o `SubagentStop`, também
 mantém um **rascunho** da sessão: a última mensagem do usuário (cortada),
@@ -142,6 +297,8 @@ commitou ou mudou arquivos desde ele; senão, o antigo fica. Quando o brief e os
 handoffs pendentes deixam menos espaço que 200 caracteres de cada parte, o
 handoff automático é gravado inteiro, mas já fechado: fica na página web,
 não no início.
+
+![O que você apontou (um item citado, um caminho de arquivo, uma palavra que aciona regra) entra sem juiz; o que só a busca de texto ou o diff do git trouxe precisa de pontuação 2 e do juiz de relevância. Bloqueios e pais vêm junto, e tudo cabe num orçamento de 2.000 tokens.](docs/images/selection.pt-BR.svg)
 
 Palavras são um sinal fraco: "continuar" casa com todo item que diz
 "continua", e duas palavras comuns do projeto casam com metade do banco.
@@ -513,9 +670,9 @@ elas, o agente é orientado a usar a CLI, que faz o mesmo, handoff inclusive
 ## Outros harnesses
 
 O `init --hooks` instala os hooks do Claude Code, e o `init --harness codex`,
-`kimi` ou `zcode`, os daquele harness. Em qualquer outro harness que rode um servidor MCP stdio, o
-nomd funciona pelo servidor MCP: registre lá `nomd mcp --harness <h>`, e as
-instruções dele levam o guia de uso inteiro (onde o hook de início do nomd
+`kimi`, `zcode` ou `opencode`, os daquele harness. Em qualquer outro harness
+que rode um servidor MCP stdio, o nomd funciona pelo servidor MCP: registre
+lá `nomd mcp --harness <h>`, e as instruções dele levam o guia de uso inteiro (onde o hook de início do nomd
 roda, elas só apontam para o guia que esse hook traz).
 
 ### Codex (CLI, extensão de IDE, ChatGPT desktop)
@@ -668,14 +825,56 @@ de verdade.
 ### OpenCode
 
 ```sh
-nomd init --harness opencode  # o banco, e o que falta fazer no OpenCode
+cd seu-repo
+nomd init --harness opencode  # banco + .opencode/plugins/nomd/index.ts
 ```
 
-Lá o nomd funciona só pelo servidor MCP: o agente começa pelo `todo` e
+O OpenCode 2 não tem hooks que rodem um comando: o `init --harness opencode`
+escreve um plugin, que o OpenCode carrega do projeto sem nada a instalar.
+Ele roda os hooks do nomd (`nomd hook --harness opencode <evento>`) e
+registra o servidor MCP, a não ser que o seu `opencode.json`, em que o
+`init` não mexe, já tenha um chamado `nomd`. A pasta do plugin entra no
+`.git/info/exclude` do repositório, a não ser que o git já a deixe de fora.
+Rodar o `init` de novo atualiza o plugin; um arquivo ali que o nomd não
+escreveu o interrompe, sem mudar nada. Rode de novo também depois da
+primeira regra com gatilho de comando: só então o nomd roda antes de cada
+comando de shell.
+
+Com o plugin, o OpenCode recebe o início, o contexto de cada mensagem, o
+pedido de handoff no fim do turno, o início de novo depois de uma
+compactação e as regras de um comando de shell, que chegam ao agente logo
+depois do comando, não antes. Um subagente, que no OpenCode é uma sessão
+própria, trabalha na sessão de quem o iniciou, com o id dele. Duas coisas
+diferem do Claude Code: quando o nomd falha, a mensagem segue com um aviso
+disso, porque um plugin não tem como segurá-la; e o que o hook de Stop diz
+só a você (os itens à espera da sua decisão) não aparece.
+
+O plugin foi escrito para o OpenCode 2.6.7, pela documentação e pelo código
+dele, e testado só fora do OpenCode; a API de sessões ainda está marcada
+como experimental lá. Num workspace remoto o plugin não faz nada.
+
+### DeepSeek Harness
+
+```sh
+nomd init --harness dsh       # o banco, e as linhas para o YAML do dsh
+```
+
+No DeepSeek Harness (`dsh`, uma prévia) o nomd funciona só pelo servidor
+MCP: a ponte que rodaria os hooks dele ainda é experimental. O servidor vai
+no `~/.dsh/cordis.patch.yml`, que é seu, para todos os projetos: o `init`
+diz as linhas e não escreve nada lá. Inicie o `dsh` na pasta do projeto,
+onde o servidor procura o banco. O dsh não diz ao servidor qual conversa faz
+a chamada, então as conversas de um mesmo dsh dividem uma sessão do nomd. As
+linhas seguem a documentação do dsh 0.4.0-alpha.1 e não foram testadas nele.
+
+### Onde o nomd não tem hooks
+
+No DeepSeek Harness, ou em qualquer outro harness cujos hooks o nomd não
+instala, ele funciona só pelo servidor MCP: o agente começa pelo `todo` e
 termina com o `record_session`, como o guia pede, mas não recebe contexto a
 cada mensagem, nem o pedido de handoff no fim do turno, nem as regras antes
 dos comandos de shell. Onde o harness nomeia a conversa em cada chamada de
-ferramenta (OpenCode), cada conversa ganha uma sessão própria, aberta com
+ferramenta, cada conversa ganha uma sessão própria, aberta com
 esse nome; nos outros, o servidor trabalha na sessão mais nova que os hooks
 do nomd daquele harness abriram na worktree, ou numa própria. A sessão que
 um servidor abriu termina quando para o último servidor que trabalha nela:
@@ -687,14 +886,16 @@ de ele cair, a mantém aberta até lá.
 | Claude Code | `claude mcp add nomd -- nomd mcp` | `nomd init --hooks` | `CLAUDE_CODE_SESSION_ID` |
 | Codex (CLI, extensão de IDE, ChatGPT desktop) | `nomd init --harness codex` (`.codex/config.toml`) | `nomd init --harness codex` (`.codex/hooks.json`) | `CODEX_SESSION_ID` |
 | Kimi Code | `nomd init --harness kimi` (`.kimi-code/mcp.json`) | o plugin que o `nomd init --harness kimi` grava | `KIMI_CODE_SESSION_ID` |
-| OpenCode | stdio, `--harness opencode` | ainda não (pede um plugin) | `OPENCODE_SESSION_ID` |
+| OpenCode | `nomd init --harness opencode` (o plugin) | `nomd init --harness opencode` (o plugin) | `OPENCODE_SESSION_ID` |
 | ZCode (Z.ai) | `nomd init --harness zcode` (`.zcode/config.json`) | `nomd init --harness zcode` (`.zcode/config.json`) | `CLAUDE_CODE_SESSION_ID`, que o ZCode define |
+| DeepSeek Harness | stdio, `--harness dsh` | ainda não | `DSH_SESSION_ID` |
 | ChatGPT (web) | só servidores remotos: não suportado | nenhum | nenhuma |
 
 Os comandos `nomd` do agente tomam a sessão da primeira que estiver
 definida entre `NOMD_SESSION_ID` (a do nomd, para adaptadores),
-`CLAUDE_CODE_SESSION_ID`, `KIMI_CODE_SESSION_ID`, `OPENCODE_SESSION_ID` e
-`CODEX_SESSION_ID`; a chamada de ferramenta que nomeia a sessão no `_meta`
+`CLAUDE_CODE_SESSION_ID`, `KIMI_CODE_SESSION_ID`, `OPENCODE_SESSION_ID`,
+`CODEX_SESSION_ID` e `DSH_SESSION_ID`; a chamada de ferramenta que nomeia a
+sessão no `_meta`
 (o `ai.opencode/sessionID` do OpenCode, o `openai/session` do ChatGPT, o
 `sessionId` do Codex para o `--harness codex`, o `session_id` do ZCode para
 o `--harness zcode`) trabalha nela, antes de
@@ -707,6 +908,35 @@ nomd mais antigo bloquearia a mensagem com ele). DeepSeek e GLM são
 modelos: usados pelo Claude Code, pelo Codex ou pelo OpenCode, o nomd
 funciona como aquele harness permite.
 
+### DeepSeek e GLM como modelos
+
+A DeepSeek e a Z.ai documentam como usar os modelos delas no Claude Code, no
+Codex e no OpenCode. Os hooks, o servidor MCP e a sessão são os do harness,
+qualquer que seja o modelo: configure o nomd para o harness, como acima.
+
+O que muda é para onde vão as perguntas que o próprio nomd faz a um modelo.
+Os juízes que rodam pela CLI do Claude Code, e o resumo de uma sessão que
+não deixou handoff, usam o ambiente do Claude Code em que rodam: com
+`ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN` e
+`ANTHROPIC_DEFAULT_HAIKU_MODEL` definidas como o provedor diz, eles
+perguntam a esse provedor, com o modelo que ele dá para o Haiku. O nomd tira
+deles a `CLAUDE_CODE_EFFORT_LEVEL`: a receita da DeepSeek a põe em `max`,
+mais do que a resposta curta de um juiz pede.
+
+- Num terminal, fora do Claude Code, as variáveis que estão só no `env` do
+  `~/.claude/settings.json` não chegam a eles: eles rodam sem as suas
+  configurações, e vão para a Anthropic ou falham. Defina as variáveis no
+  shell também.
+- No Codex e no OpenCode os juízes continuam usando a CLI do Claude Code, se
+  houver uma, com o que o shell lhes dá, não o provedor do harness.
+- A Z.ai limita o Coding Plan às ferramentas que ela lista como suportadas.
+  O nomd roda o Claude Code, que é uma delas, mas a Z.ai não diz se pedidos
+  automáticos como esses são permitidos: `NOMD_SUMMARY=off` e
+  `NOMD_JUDGE=off` os desligam.
+
+Isto segue a documentação dos provedores de dezembro de 2026; não foi
+testado com os endpoints deles.
+
 ## Migração do markdown para o banco
 
 > [!IMPORTANT]
@@ -714,6 +944,8 @@ funciona como aquele harness permite.
 > arquivo: um `CLAUDE.md` pode ter decisões, um `README` instruções para o
 > agente, um `notes.md` tarefas. Todo `.md` é arquivado (dentro do `.git`,
 > nunca apagado) e continua arquivado; você decide o que volta.
+
+![A migração: scan, arquivamento, uma sessão nova em que o agente converte os arquivos em ordem fixa e põe cada pedaço onde pertence, e então você confere o resultado, traz de volta o que quiser e commita.](docs/images/migration.pt-BR.svg)
 
 **Antes de começar:** nomd instalado, `nomd init --hooks` e
 `claude mcp add nomd -- nomd mcp` feitos (o [início rápido](#início-rápido-claude-code)),
@@ -950,6 +1182,8 @@ nomd status 13 done --summary "Renomeada a opção (def5678)" --no-notes "um ren
 ### Revisão, e perguntas que só você responde
 
 Dois status evitam que trabalho termine, ou pare, fora de vista:
+
+![Os status de uma tarefa, bug ou dívida: a fazer, em andamento e depois fechado, passando antes pela revisão onde ela está ligada. A revisão devolve o trabalho com o que falta; o que está em andamento pode esperar o dono ou ficar bloqueado.](docs/images/status.pt-BR.svg)
 
 - **`review`**: onde a revisão está ligada (`nomd review on`;
   `nomd review on bug` para só alguns tipos; desligada por padrão), uma

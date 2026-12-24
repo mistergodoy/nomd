@@ -3153,6 +3153,7 @@ impl Nomd {
         let call_id = call.clone();
         let session = crate::harness::session_from_meta(&context.meta, self.harness);
         let agent = crate::harness::agent_from_meta(&context.meta, self.harness);
+        let named = session.clone().map(|s| (s, agent.clone()));
         let tool = request.name.clone();
         let args = request.arguments.as_ref().map(call_args);
         let misplaced = misplaced(&tool, request.arguments.as_ref());
@@ -3182,7 +3183,7 @@ impl Nomd {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()
-            .or_else(|| self.refused_call(call_id.as_deref()));
+            .or_else(|| self.refused_call(call_id.as_deref(), named));
         if let Some(started) = started {
             self.log_call(started, &tool, args.as_deref(), &answer, cancelled());
         }
@@ -3191,8 +3192,14 @@ impl Nomd {
 
     /// The conversation of a call refused before [`Nomd::with`] (its
     /// arguments did not parse), as the PreToolUse hook recorded it, so the
-    /// session's log has it too; `None` without that record.
-    fn refused_call(&self, call: Option<&str>) -> Option<Started> {
+    /// session's log has it too; without that record, the session the
+    /// call's `_meta` names (`named`, with its subagent), if it is open
+    /// (#651); `None` with neither.
+    fn refused_call(
+        &self,
+        call: Option<&str>,
+        named: Option<(String, Option<String>)>,
+    ) -> Option<Started> {
         let mut guard = self.state.lock().unwrap_or_else(|poisoned| {
             self.state.clear_poison();
             poisoned.into_inner()
@@ -3202,10 +3209,23 @@ impl Nomd {
         // The mark is read with nothing stranded, as every call reads
         // (review of 55f359a).
         store.settle().ok()?;
-        let origin = store.call_origin(call?).ok()??;
+        let origin = match call {
+            Some(call) => store.call_origin(call).ok()?,
+            None => None,
+        };
+        let (session, agent) = match origin {
+            Some(o) => (o.session, o.agent),
+            None => {
+                let before = store.actor().session_id;
+                let (ext, agent) = named?;
+                let open = store.join_open_session(&ext);
+                store.set_session(before);
+                (open.ok()??, agent)
+            }
+        };
         Some(Started {
-            session: origin.session,
-            agent: origin.agent,
+            session,
+            agent,
             mark: store.call_mark().ok()?,
         })
     }

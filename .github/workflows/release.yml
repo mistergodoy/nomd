@@ -105,6 +105,9 @@ jobs:
           name="nomd-${GITHUB_REF_NAME}-${{ matrix.target }}"
           mkdir -p "dist/$name"
           cp README.md LICENSE-MIT LICENSE-APACHE "dist/$name/"
+          # The diagrams README.md shows, at the path it names them by.
+          mkdir -p "dist/$name/docs"
+          cp -r docs/images "dist/$name/docs/"
           if [[ "${{ matrix.target }}" == *windows* ]]; then
             cp "target/${{ matrix.target }}/release/nomd.exe" "dist/$name/"
             (cd dist && 7z a -tzip "$name.zip" "$name" >/dev/null)

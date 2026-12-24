@@ -18,12 +18,13 @@ use serde_json::{Value, json};
 /// Every variable a harness puts its session in, the ones nomd reads
 /// (`harness::SESSION_ENV`). None reaches a nomd of these tests from
 /// whoever runs them: a test gives the ones it means.
-const SESSION_VARS: [&str; 5] = [
+const SESSION_VARS: [&str; 6] = [
     "NOMD_SESSION_ID",
     "CLAUDE_CODE_SESSION_ID",
     "KIMI_CODE_SESSION_ID",
     "OPENCODE_SESSION_ID",
     "CODEX_SESSION_ID",
+    "DSH_SESSION_ID",
 ];
 
 /// nomd's folder of the user (`NOMD_STATE_DIR`, #449), one per test (its
@@ -782,6 +783,8 @@ fn each_harness_brings_the_rules_of_its_own_shell_tools() {
         (Some("zcode"), "Bash", true),
         (Some("opencode"), "shell", true),
         (Some("opencode"), "Bash", false),
+        (Some("dsh"), "bash", true),
+        (Some("dsh"), "Bash", false),
     ]
     .into_iter()
     .enumerate()
@@ -1155,6 +1158,121 @@ fn the_agents_commands_join_the_session_their_harness_names() {
     }
 }
 
+/// #651: an OpenCode subagent is a session of its own there, whose id is
+/// all its MCP calls (`_meta`) and its shell (`OPENCODE_SESSION_ID`) have.
+/// Once SubagentStart has run, both work in its parent's session, as its
+/// subagent; when it stops, what it held is released, and no session of
+/// nomd's was opened for it.
+#[test]
+fn an_opencode_subagent_works_in_its_parents_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = project(d, &["A", "B", "C"]);
+    let start = json!({"session_id": "ses_p", "cwd": d.to_str().unwrap(), "source": "startup"});
+    hook(d, &db, Some("opencode"), "session-start", &start);
+    let sub = json!({"session_id": "ses_p", "cwd": d.to_str().unwrap(),
+                     "agent_id": "ses_kid", "agent_type": "explore"});
+    let out = hook(d, &db, Some("opencode"), "subagent-start", &sub);
+    assert!(context(&out).contains("You are a subagent"), "{out}");
+
+    let (mut server, _) = Server::start(d, &db, &["--harness", "opencode"], &[]);
+    claim_in(&mut server, 1, "ses_kid", "session-1/ses_kid");
+    claim_in(&mut server, 2, "ses_p", "session-1\n");
+    let out = ok(
+        d,
+        &db,
+        &["start", "3"],
+        &[("OPENCODE_SESSION_ID", "ses_kid")],
+    );
+    assert!(
+        out.starts_with("#3 -> in_progress, claimed by session-1/ses_kid\n"),
+        "{out}"
+    );
+    hook(d, &db, Some("opencode"), "subagent-stop", &sub);
+    assert_eq!(
+        holders(&db),
+        [(1, None), (2, Some("session-1".to_owned())), (3, None)]
+    );
+    server.close();
+    assert_eq!(session_rows(&db).len(), 1);
+}
+
+/// #651: the rules read OpenCode's command the way the shell its plugin
+/// names writes it: a here-document is Bash's, and in PowerShell the line in it is
+/// a command.
+#[test]
+fn opencodes_command_is_read_as_the_shell_its_plugin_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = project(d, &[]);
+    let rule = [
+        "rule",
+        "add",
+        "Tag only from main",
+        "--when-cmd",
+        "git tag*",
+    ];
+    ok(d, &db, &rule, &[]);
+    for (shell, brings) in [("bash", false), ("pwsh", true), ("powershell", true)] {
+        let input = json!({"session_id": shell, "cwd": d.to_str().unwrap()});
+        hook(d, &db, Some("opencode"), "session-start", &input);
+        let mut call = input.clone();
+        call["tool_name"] = json!("shell");
+        call["tool_input"] = json!({"command": "cat <<EOF\ngit tag v1.2\nEOF", "shell": shell});
+        let out = hook(d, &db, Some("opencode"), "pre-tool-use", &call);
+        assert_eq!(
+            context(&out).contains("Tag only from main"),
+            brings,
+            "{shell}: {out}"
+        );
+    }
+}
+
+/// #651: `init --harness opencode` is refused, with no database made, when
+/// a file of the user's is where the plugin goes; with the plugin, the MCP
+/// server points to the start's guide.
+#[test]
+fn init_installs_opencodes_plugin_but_not_over_the_users() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    let plugin = d.join(".opencode/plugins/nomd/index.ts");
+    let init = ["init", "--harness", "opencode"];
+    std::fs::create_dir_all(plugin.parent().unwrap()).unwrap();
+    let users = "export default {}\n";
+    std::fs::write(&plugin, users).unwrap();
+    let out = run(d, &db, &init, "", &[]);
+    assert!(!out.status.success() && !db.exists());
+    assert_eq!(std::fs::read_to_string(&plugin).unwrap(), users);
+    std::fs::remove_file(&plugin).unwrap();
+
+    ok(d, &db, &init, &[]);
+    assert!(plugin.is_file());
+    let (server, info) = Server::start(d, &db, &["--harness", "opencode"], &[]);
+    let guide = info["instructions"].as_str().unwrap();
+    assert!(guide.contains("opens every session"), "{guide}");
+    server.close();
+}
+
+/// #656: DeepSeek Harness has nomd's MCP server alone: `init` says the row
+/// for its YAML and writes nothing of it, and a handoff from its agent's
+/// shell never goes into the session of another harness.
+#[test]
+fn deepseek_harness_has_the_server_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    let out = ok(d, &db, &["init", "--harness", "dsh"], &[]);
+    assert!(out.contains("args: ['mcp', '--harness', 'dsh']"), "{out}");
+    assert!(!d.join(".dsh").exists());
+
+    let input = json!({"session_id": "cc", "cwd": d.to_str().unwrap(), "source": "startup"});
+    hook(d, &db, None, "session-start", &input);
+    let handoff = ["handoff", "--summary", "done", "--next", "more"];
+    let out = ok(d, &db, &handoff, &[("DSH_SESSION_ID", "dsh-1")]);
+    assert!(out.starts_with("session 2 recorded"), "{out}");
+}
+
 /// An MCP client talking to `nomd mcp` over stdio.
 struct Server {
     child: Child,
@@ -1329,8 +1447,9 @@ fn claim_in(server: &mut Server, item: i64, session: &str, holder: &str) {
 /// each call naming its session in `_meta` (`ai.opencode/sessionID`; also
 /// ChatGPT's `openai/session`): it works in that session, before the
 /// session of its environment; one no hook opened is opened under its id
-/// (#644). The record of nomd's PreToolUse hook still comes first (#254,
-/// #454).
+/// (#644). The record of its hooks still comes first (#254, #454): in
+/// OpenCode a subagent's, by its own session's id (#651); a call's id under
+/// Claude Code's name is not read there.
 #[test]
 fn an_mcp_call_works_in_the_session_its_meta_names() {
     let dir = tempfile::tempdir().unwrap();
@@ -1365,11 +1484,10 @@ fn an_mcp_call_works_in_the_session_its_meta_names() {
         // One no hook opened is opened under its id (#644), not left for
         // the environment's.
         (5, json!({"ai.opencode/sessionID": "ses_none"}), "session-4"),
-        // The hook's record of the call first.
         (
             6,
             json!({"claudecode/toolUseId": "toolu_x", "ai.opencode/sessionID": "ses_a"}),
-            "session-3",
+            "session-1",
         ),
     ] {
         let text = server.call("claim", json!({"id": item}), meta.clone());
@@ -2107,7 +2225,8 @@ fn only_claude_codes_transcript_is_noted() {
 
 /// #648: `init --harness` is repeatable; `claude` installs what `--hooks`
 /// does, `codex` Codex's hooks and server (#649), `kimi` Kimi Code's server
-/// and a plugin with its hooks (#650), and a harness whose hooks
+/// and a plugin with its hooks (#650), `opencode` OpenCode's plugin (#651),
+/// and a harness whose hooks
 /// this nomd does not install gets the database and what is left to do,
 /// with nothing of Claude Code's written. `--keep-auto-memory` is Claude
 /// Code's.
@@ -2162,10 +2281,7 @@ fn init_sets_up_each_harness_given() {
         &[],
     );
     assert_eq!(out.matches("hooks installed").count(), 1, "{out}");
-    assert!(
-        out.contains("OpenCode: this nomd does not install"),
-        "{out}"
-    );
+    assert!(out.contains("OpenCode plugin installed"), "{out}");
     let settings = d.join(".claude").join("settings.local.json");
     let v: Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
     assert_eq!(

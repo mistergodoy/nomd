@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:lang="pt-BR" viewBox="0 0 840 286" width="840" height="286" role="img">
+  <title>Como o nomd é montado</title>
+  <style>
+    svg { color-scheme: light dark; }
+    text { font-family: -apple-system, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; font-size: 13px; fill: #1f2328; }
+    .t { font-size: 14px; font-weight: 600; }
+    .n { fill: #57606a; }
+    .m { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; }
+    .bg { fill: #ffffff; stroke: #d0d7de; }
+    .frame { fill: #f6f8fa; stroke: #d0d7de; }
+    .box { fill: #ffffff; stroke: #8c959f; }
+    .a { fill: #ddf4ff; stroke: #0969da; }
+    .g { fill: #dafbe1; stroke: #1a7f37; }
+    .y { fill: #fff8c5; stroke: #9a6700; }
+    .r { fill: #ffebe9; stroke: #cf222e; }
+    .l { fill: none; stroke: #57606a; stroke-width: 1.5; }
+    .d { stroke-dasharray: 5 4; }
+    .h { fill: #57606a; }
+    @media (prefers-color-scheme: dark) {
+      text { fill: #e6edf3; }
+      .n { fill: #b7bfc8; }
+      .bg { fill: #0d1117; stroke: #30363d; }
+      .frame { fill: #161b22; stroke: #30363d; }
+      .box { fill: #0d1117; stroke: #6e7681; }
+      .a { fill: #0c2d6b; stroke: #4493f8; }
+      .g { fill: #033a16; stroke: #3fb950; }
+      .y { fill: #4b2900; stroke: #d29922; }
+      .r { fill: #5d0f12; stroke: #f85149; }
+      .l { stroke: #9198a1; }
+      .h { fill: #9198a1; }
+    }
+  </style>
+  <defs>
+    <marker id="e" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path class="h" d="M0 0 10 5 0 10z"/>
+    </marker>
+  </defs>
+  <rect class="bg" x="0.5" y="0.5" width="839" height="285" rx="10"/>
+  <rect class="box" x="20" y="24" width="160" height="64" rx="8"/>
+  <text x="100" y="51.5" class="t" text-anchor="middle">Seu agente</text>
+  <text x="100" y="69.5" class="n" text-anchor="middle">qualquer harness MCP</text>
+  <rect class="a" x="256" y="24" width="180" height="64" rx="8"/>
+  <text x="346" y="51.5" class="m" text-anchor="middle">nomd mcp</text>
+  <text x="346" y="69.5" class="n" text-anchor="middle">servidor, em stdio</text>
+  <path class="l" d="M180 56H254" marker-end="url(#e)"/>
+  <text x="217" y="48" class="n" text-anchor="middle">MCP</text>
+  <path class="l" d="M436 56H466V140"/>
+  <rect class="box" x="20" y="108" width="160" height="64" rx="8"/>
+  <text x="100" y="135.5" class="t" text-anchor="middle">Você</text>
+  <text x="100" y="153.5" class="n" text-anchor="middle">terminal, navegador</text>
+  <rect class="a" x="256" y="108" width="180" height="64" rx="8"/>
+  <text x="346" y="135.5" class="m" text-anchor="middle">nomd</text>
+  <text x="346" y="153.5" class="n" text-anchor="middle">e nomd web</text>
+  <path class="l" d="M180 140H254" marker-end="url(#e)"/>
+  <text x="217" y="132" class="n" text-anchor="middle">CLI</text>
+  <path class="l" d="M436 140H498" marker-end="url(#e)"/>
+  <rect class="box" x="20" y="192" width="160" height="64" rx="8"/>
+  <text x="100" y="219.5" class="t" text-anchor="middle">Claude Code, Codex</text>
+  <text x="100" y="237.5" class="n" text-anchor="middle">Kimi, OpenCode, ZCode</text>
+  <rect class="a" x="256" y="192" width="180" height="64" rx="8"/>
+  <text x="346" y="219.5" class="m" text-anchor="middle">nomd hook &lt;evento&gt;</text>
+  <text x="346" y="237.5" class="n" text-anchor="middle">início, mensagem, fim…</text>
+  <path class="l" d="M180 224H254" marker-end="url(#e)"/>
+  <text x="217" y="216" class="n" text-anchor="middle">hooks</text>
+  <path class="l" d="M436 224H466V140"/>
+  <rect class="g" x="500" y="84" width="144" height="112" rx="8"/>
+  <text x="572" y="117.5" class="t" text-anchor="middle">nomd-core</text>
+  <text x="572" y="135.5" class="n" text-anchor="middle">um só caminho</text>
+  <text x="572" y="153.5" class="n" text-anchor="middle">de escrita: valida,</text>
+  <text x="572" y="171.5" class="n" text-anchor="middle">grava, registra</text>
+  <path class="l" d="M644 140H676" marker-end="url(#e)"/>
+  <path class="y" d="M678 92V188C678 210 822 210 822 188V92C822 70 678 70 678 92Z"/><path class="y" d="M678 92C678 114 822 114 822 92" style="fill:none"/>
+  <text x="750" y="136" class="t" text-anchor="middle">state.db</text>
+  <text x="750" y="156" class="n" text-anchor="middle">SQLite, WAL, FTS5</text>
+  <text x="750" y="176" class="n" text-anchor="middle">um por repositório</text>
+  <text x="750" y="232" class="n" text-anchor="middle">dentro do .git, ou .nomd,</text>
+  <text x="750" y="250" class="n" text-anchor="middle">comum às worktrees</text>
+</svg>

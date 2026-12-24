@@ -1403,6 +1403,21 @@ fn handle(
                 }
                 store.set_agent(input.agent_id.clone());
                 args.clone_from(&input.agent_type);
+                // An OpenCode subagent is a session of its own there, whose
+                // id is all its MCP calls and its shell have: recorded as
+                // the origin of its calls, in the folder it works in (#651).
+                if let Some(agent) = input
+                    .agent_id
+                    .as_deref()
+                    .filter(|_| harness == Harness::OpenCode)
+                {
+                    store.record_call(
+                        agent,
+                        Some(agent),
+                        input.agent_type.as_deref(),
+                        Some(&cwd.to_string_lossy()),
+                    )?;
+                }
                 let guide = subagent_guide(&store)?;
                 store.record_text(
                     "start",
@@ -2308,7 +2323,8 @@ fn command_rules(
     // Monitor's runs "in the same shell environment as Bash" (its
     // description in Claude Code); Codex's Bash, PowerShell on Windows
     // (#649).
-    let shell = harness.command_shell(input.tool_name.as_deref().unwrap_or_default());
+    let named = input.tool_input.as_ref().and_then(|t| t["shell"].as_str());
+    let shell = harness.command_shell(input.tool_name.as_deref().unwrap_or_default(), named);
     if let Err(e) = store.record_shell_call(command, shell) {
         eprintln!("nomd: recording the runs of nomd of the command for its conversation: {e}");
     }
@@ -2514,10 +2530,10 @@ pub fn shell_hook_installed(root: &Path) -> bool {
 /// prints it and the MCP tools add it to their answer, in the same words
 /// (#256, #62). Where Codex's hooks are installed, its own hook before
 /// `Bash` is looked for too, and the note names `init --harness codex`
-/// for it (#649), and ZCode's the same way (#652); Claude Code's is then
-/// asked for only if its hooks are there as well. In a project set up for
-/// Kimi Code, whose hooks cannot bring a rule before a command (`kimi.rs`),
-/// the note says so.
+/// for it (#649), and so with ZCode's (#652) and OpenCode's plugin (#651);
+/// Claude Code's is then asked for only if its hooks are there as well. In a
+/// project set up for Kimi Code, whose hooks cannot bring a rule before a
+/// command (`kimi.rs`), the note says so.
 pub fn shell_hook_note(root: &Path, triggers: &[nomd_core::RuleTrigger]) -> Option<String> {
     let command = triggers
         .iter()
@@ -2526,6 +2542,7 @@ pub fn shell_hook_note(root: &Path, triggers: &[nomd_core::RuleTrigger]) -> Opti
         return None;
     }
     let codex = crate::codex::start_hook_installed(root);
+    let opencode = crate::opencode::start_hook_installed(root);
     let zcode = crate::zcode::start_hook_installed(root);
     let kimi = crate::kimi::set_up(root);
     let missing = |harness: Harness, run: &str| {
@@ -2537,11 +2554,15 @@ pub fn shell_hook_note(root: &Path, triggers: &[nomd_core::RuleTrigger]) -> Opti
         )
     };
     let mut hooks = Vec::new();
-    if (!(codex || zcode || kimi) || start_hook_installed(root)) && !shell_hook_installed(root) {
+    let others = codex || opencode || zcode || kimi;
+    if (!others || start_hook_installed(root)) && !shell_hook_installed(root) {
         hooks.push(missing(Harness::ClaudeCode, "nomd init --hooks"));
     }
     if codex && !crate::codex::shell_hook_installed(root) {
         hooks.push(missing(Harness::Codex, "nomd init --harness codex"));
+    }
+    if opencode && !crate::opencode::shell_hook_installed(root) {
+        hooks.push(missing(Harness::OpenCode, "nomd init --harness opencode"));
     }
     if zcode && !crate::zcode::shell_hook_installed(root) {
         hooks.push(missing(Harness::ZCode, "nomd init --harness zcode"));

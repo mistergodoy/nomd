@@ -23,13 +23,15 @@
 //!   trigger (#202, [`Harness::shell_tools`]): Bash, PowerShell and Monitor
 //!   in Claude Code; Bash in Codex, Kimi Code (Git Bash on Windows) and
 //!   ZCode; `shell` in OpenCode 2, whose plugin gives the command as
-//!   `tool_input.command`;
+//!   `tool_input.command`; `bash` and `pwsh` in DeepSeek Harness;
 //! - which shell writes that command ([`Harness::command_shell`]): Codex's
-//!   `Bash` runs PowerShell on Windows, as Claude Code's `PowerShell` does;
+//!   `Bash` runs PowerShell on Windows, as Claude Code's `PowerShell` does,
+//!   and OpenCode's `shell` the one its plugin names;
 //! - where the PreToolUse input has the call's id ([`Harness::call_id`]):
 //!   `tool_use_id`, or `tool_call_id` in Kimi Code; and where the MCP
 //!   server gets it back, in the call's `_meta` ([`Harness::meta_call_id`]):
-//!   `claudecode/toolUseId`, or Codex's `callId`;
+//!   `claudecode/toolUseId`, or Codex's `callId`. OpenCode sends no call
+//!   id, but its session's: a subagent's, which SubagentStart records;
 //! - which messages the harness writes itself ([`Harness::automatic`]):
 //!   only Claude Code's are known. Codex runs UserPromptSubmit on what the
 //!   user (or, in a subagent's thread, the agent that started it) writes,
@@ -55,7 +57,8 @@
 //!   the whole guide and a pointer to it in the MCP server's instructions
 //!   ([`Harness::start_hook_installed`]): Claude Code's in its settings,
 //!   Codex's in its `hooks.json` (`codex.rs`), ZCode's in its
-//!   `config.json` (`zcode.rs`), Kimi Code's in its plugins (`kimi.rs`);
+//!   `config.json` (`zcode.rs`), Kimi Code's in its plugins (`kimi.rs`),
+//!   OpenCode's in the plugin nomd writes (`opencode.rs`);
 //!   `nomd mcp --harness <h>` gives the whole guide to every other one;
 //! - where the start comes from after a compaction: SessionStart, or in
 //!   Kimi Code, which marks it with PostCompact, the next message
@@ -70,8 +73,19 @@
 //! extension and the ChatGPT desktop app, which runs it, read them. Kimi
 //! Code's are in a plugin the user installs, and its server in the
 //! project's `.kimi-code/` (`kimi.rs`, #650); ZCode's in the project's
-//! `.zcode/` (`zcode.rs`, #652). For OpenCode, whose integration is still
-//! to come (#651), `init --harness <h>` makes the database and says what is left
+//! `.zcode/` (`zcode.rs`, #652).
+//!
+//! OpenCode's plugin, which runs the hooks and registers the MCP server, is
+//! what `nomd init --harness opencode` writes (`opencode.rs`, #651).
+//! DeepSeek Harness (`dsh`, a preview) has nomd's MCP server alone (#656):
+//! its bridge for Claude Code's hooks is still experimental, and its
+//! configuration is the user's (`~/.dsh`), which `init` does not write but
+//! says. It names no session in `_meta` and gives the server none of its `DSH_*` variables: one server, which its
+//! conversations share, works in a session of its own. The agent's shell
+//! has `DSH_SESSION_ID`.
+//!
+//! For a harness whose hooks it does not install (DeepSeek Harness),
+//! `init --harness <h>` makes the database and says what is left
 //! ([`Harness::left_to_do`]). Codex compacts under SessionStart's
 //! `compact`, which it runs before the next request to the model, even in
 //! the middle of a turn: the start hook opens the new context window there
@@ -79,7 +93,7 @@
 //!
 //! The session a command or the MCP server runs in comes from the first of
 //! [`SESSION_ENV`] set ([`session_from_env`]), in that order: a variable
-//! of nomd's own, which adapters (OpenCode's plugin) set, then each
+//! of nomd's own, which an adapter may set, then each
 //! harness's. A harness started from another's shell inherits that one's
 //! variable: the first in the list wins, so an adapter sets the neutral
 //! one; the MCP server knows its harness (`--harness`) and passes over the
@@ -137,6 +151,10 @@ pub enum Harness {
     /// Z.ai's ZCode.
     #[value(name = "zcode")]
     ZCode,
+    /// DeepSeek Harness, DeepSeek's own agent (`dsh`): nomd's MCP server
+    /// alone.
+    #[value(name = "dsh")]
+    Dsh,
 }
 
 /// Where the PreToolUse input has the call's id ([`Harness::call_id`]).
@@ -158,6 +176,7 @@ impl Harness {
             Harness::Kimi => "kimi",
             Harness::OpenCode => "opencode",
             Harness::ZCode => "zcode",
+            Harness::Dsh => "dsh",
         }
     }
 
@@ -169,6 +188,7 @@ impl Harness {
             Harness::Kimi => "Kimi Code",
             Harness::OpenCode => "OpenCode",
             Harness::ZCode => "ZCode",
+            Harness::Dsh => "DeepSeek Harness",
         }
     }
 
@@ -189,6 +209,7 @@ impl Harness {
             Harness::Codex | Harness::Kimi | Harness::ZCode => &["Bash"],
             // OpenCode 2's tool (`bash` in OpenCode 1).
             Harness::OpenCode => &["shell"],
+            Harness::Dsh => &["bash", "pwsh"],
         }
     }
 
@@ -200,9 +221,17 @@ impl Harness {
     /// is not told (`shell_detect.rs` and `unified_exec.rs`, Codex
     /// rust-v0.178.0). Bash everywhere else: Claude Code's Monitor runs in
     /// Bash's environment, Kimi Code's Bash is Git Bash on Windows.
-    pub fn command_shell(self, tool: &str) -> Shell {
+    /// OpenCode's `shell` runs the shell the user has, which its plugin
+    /// names (`named`, #651); with none named, PowerShell on Windows, the
+    /// first OpenCode looks for there.
+    pub fn command_shell(self, tool: &str, named: Option<&str>) -> Shell {
         match (self, tool) {
-            (Harness::ClaudeCode, "PowerShell") => Shell::PowerShell,
+            (Harness::ClaudeCode, "PowerShell") | (Harness::Dsh, "pwsh") => Shell::PowerShell,
+            (Harness::OpenCode, _) => match named {
+                Some("pwsh" | "powershell") => Shell::PowerShell,
+                None if cfg!(windows) => Shell::PowerShell,
+                _ => Shell::Bash,
+            },
             (Harness::Codex, _) if cfg!(windows) => Shell::PowerShell,
             _ => Shell::Bash,
         }
@@ -221,6 +250,7 @@ impl Harness {
             Harness::Kimi => &["NOMD_SESSION_ID", "KIMI_CODE_SESSION_ID"],
             Harness::OpenCode => &["NOMD_SESSION_ID", "OPENCODE_SESSION_ID"],
             Harness::ZCode => &["NOMD_SESSION_ID", "CLAUDE_CODE_SESSION_ID"],
+            Harness::Dsh => &["NOMD_SESSION_ID", "DSH_SESSION_ID"],
         }
     }
 
@@ -243,9 +273,14 @@ impl Harness {
     /// harnesses' servers read as before; Codex's `callId`, the call's
     /// `call_id`, which its PreToolUse gives as `tool_use_id`
     /// (`mcp_tool_call.rs` and `tools/registry.rs`, rust-v0.178.0).
+    /// OpenCode sends no call id: the session that makes the call, which
+    /// for a subagent is its own, and which its SubagentStart recorded as
+    /// the origin of its calls (#651). The main conversation's has no such
+    /// record, and is the session itself ([`session_from_meta`]).
     pub fn meta_call_id(self) -> &'static str {
         match self {
             Harness::Codex => "callId",
+            Harness::OpenCode => META_SESSION[0],
             _ => "claudecode/toolUseId",
         }
     }
@@ -306,23 +341,27 @@ impl Harness {
     /// The events nomd's hooks cover in this harness, in the order Claude
     /// Code's settings list them: what its install writes. PreCompact only
     /// where it instructs the summary ([`Harness::pre_compact_instructs`]);
-    /// SubagentStart and SubagentStop where the harness has them (an
-    /// OpenCode subagent is a session of its own, and ZCode has none);
-    /// SessionEnd where it has one (OpenCode's plugin and ZCode have none
-    /// of nomd's). Kimi Code's by what it does with their output
-    /// (`kimi.rs`): it drops SubagentStart's and PreToolUse's, and
-    /// PostCompact marks what SessionStart's `compact` does elsewhere.
+    /// SubagentStart and SubagentStop where the harness has them (ZCode has
+    /// none); SessionEnd where it has one (ZCode has none). OpenCode's are
+    /// the ones its plugin runs; DeepSeek Harness has none. Kimi Code's by
+    /// what it does with their output (`kimi.rs`): it drops SubagentStart's
+    /// and PreToolUse's, and PostCompact marks what SessionStart's `compact`
+    /// does elsewhere.
     pub fn events(self) -> Vec<Event> {
-        if self == Harness::Kimi {
-            return vec![
-                Event::SessionStart,
-                Event::Prompt,
-                Event::Stop,
-                Event::PostCompact,
-                Event::SessionEnd,
-            ];
+        match self {
+            Harness::Kimi => {
+                return vec![
+                    Event::SessionStart,
+                    Event::Prompt,
+                    Event::Stop,
+                    Event::PostCompact,
+                    Event::SessionEnd,
+                ];
+            }
+            Harness::Dsh => return Vec::new(),
+            _ => {}
         }
-        let subagents = matches!(self, Harness::ClaudeCode | Harness::Codex);
+        let subagents = self != Harness::ZCode;
         Event::ALL
             .into_iter()
             .filter(|e| match e {
@@ -419,33 +458,49 @@ impl Harness {
     /// settings (`hook::start_hook_installed`), Codex's in its `hooks.json`
     /// (`codex::start_hook_installed`), ZCode's in its `config.json`
     /// (`zcode::start_hook_installed`), Kimi Code's in the user's plugins
-    /// (`kimi::start_hook_installed`): this nomd installs no other's.
+    /// (`kimi::start_hook_installed`), OpenCode's in nomd's plugin
+    /// (`opencode::start_hook_installed`): this nomd installs no other's.
     pub fn start_hook_installed(self, root: &Path) -> bool {
         match self {
             Harness::ClaudeCode => crate::hook::start_hook_installed(root),
             Harness::Codex => crate::codex::start_hook_installed(root),
             Harness::Kimi => crate::kimi::start_hook_installed(),
             Harness::ZCode => crate::zcode::start_hook_installed(root),
-            Harness::OpenCode => false,
+            Harness::OpenCode => crate::opencode::start_hook_installed(root),
+            Harness::Dsh => false,
         }
     }
 
     /// What `nomd init --harness <h>` says of a harness whose hooks this
-    /// nomd does not install (OpenCode): how nomd works there meanwhile, and
-    /// what the user does. `None` for the others, whose setup says it.
+    /// nomd does not install (DeepSeek Harness): how nomd works there
+    /// meanwhile, and what the user does. `None` for the others, whose setup
+    /// says it.
     pub fn left_to_do(self) -> Option<String> {
-        if self != Harness::OpenCode {
-            return None;
-        }
-        let (label, name) = (self.label(), self.name());
-        Some(format!(
-            "{label}: this nomd does not install its hooks for {label} yet, so there nomd works \
-             through its MCP server alone (no context per message, no handoff asked for at the \
-             end of a turn). Register in {label} a stdio MCP server named nomd that runs `nomd \
-             mcp --harness {name}`, then start a new session."
-        ))
+        (self == Harness::Dsh).then(|| DSH_LEFT.to_owned())
     }
 }
+
+/// What `init --harness dsh` leaves to the user (#656): the MCP server's row
+/// in dsh's own YAML, which is the user's, for every project of theirs. As
+/// dsh 0.4.0-alpha.1 documents its MCP client. The server starts in the
+/// folder dsh runs in, whose database it then finds; of the environment, dsh
+/// keeps from it the names with KEY, TOKEN, SECRET or PASSWORD.
+const DSH_LEFT: &str = "\
+DeepSeek Harness: there nomd works through its MCP server alone (no context per message, no \
+handoff asked for at the end of a turn). Register it in ~/.dsh/cordis.patch.yml ($DSH_HOME, if \
+you set it), beside what the file already has, then start dsh again in the project's folder:
+- insert:
+    - id: mcp-nomd
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: nomd
+        transport: stdio
+        command: nomd
+        args: ['mcp', '--harness', 'dsh']
+        cwd: !!js process.cwd()
+With TypeSafe AI's judge, also under config, since dsh keeps keys from the server:
+        env:
+          TYPESAFE_API_KEY: !!js process.env.TYPESAFE_API_KEY";
 
 /// How long a hook waits for the locks on its database
 /// ([`Harness::db_wait`]).
@@ -470,7 +525,7 @@ pub const CODEX_SESSION_END_WAIT: Duration = Duration::from_secs(2);
 /// a nomd command or the MCP server, in the order they are read
 /// ([`session_from_env`]): nomd's own, which its adapters set and which
 /// wins; then Claude Code's (which ZCode also sets), Kimi Code's,
-/// OpenCode's and Codex's. Each is the id the harness's hooks get as
+/// OpenCode's, Codex's and DeepSeek Harness's. Each is the id the harness's hooks get as
 /// `session_id`: Codex's `CODEX_SESSION_ID` the root session's, which a
 /// subagent shares, as its hooks give it (module doc; its
 /// `CODEX_THREAD_ID` is a subagent's own), seen so in a real Codex's
@@ -480,18 +535,31 @@ pub const CODEX_SESSION_END_WAIT: Duration = Duration::from_secs(2);
 /// passes that one's `CLAUDE_CODE_SESSION_ID` on too, which comes first:
 /// its agent's nomd then works in that session, and is not taken for
 /// Codex's agent's (`codex::in_shell`, #663).
-pub const SESSION_ENV: [&str; 5] = [
+pub const SESSION_ENV: [&str; 6] = [
     "NOMD_SESSION_ID",
     "CLAUDE_CODE_SESSION_ID",
     "KIMI_CODE_SESSION_ID",
     "OPENCODE_SESSION_ID",
     crate::codex::SESSION_ENV,
+    "DSH_SESSION_ID",
 ];
 
 /// The session this command runs in, from its environment
 /// ([`SESSION_ENV`]); the MCP server's is [`Harness::session_from_env`].
 pub fn session_from_env() -> Option<String> {
     session_in(|name| std::env::var(name).ok())
+}
+
+/// Whether this command runs in DeepSeek Harness's shell: the session comes
+/// from its variable, the last of [`SESSION_ENV`]. No hook of nomd's opens
+/// a session there (#656), so one that is open is another harness's.
+pub fn in_dsh() -> bool {
+    dsh_in(|name| std::env::var(name).ok())
+}
+
+/// [`in_dsh`], with the environment in `var`.
+fn dsh_in(var: impl Fn(&str) -> Option<String>) -> bool {
+    first_in(&["DSH_SESSION_ID"], &var).is_some() && first_in(&SESSION_ENV[..5], &var).is_none()
 }
 
 /// The value of the first of [`SESSION_ENV`] that `var` gives with text,
@@ -600,6 +668,7 @@ pub(crate) mod tests {
             })
         };
         let all = [
+            ("DSH_SESSION_ID", "dsh"),
             ("CODEX_SESSION_ID", "cx"),
             ("OPENCODE_SESSION_ID", "oc"),
             ("KIMI_CODE_SESSION_ID", "kimi"),
@@ -607,10 +676,11 @@ pub(crate) mod tests {
             ("NOMD_SESSION_ID", "nomd"),
         ];
         assert_eq!(env(&all).as_deref(), Some("nomd"));
-        assert_eq!(env(&all[..4]).as_deref(), Some("cc"));
-        assert_eq!(env(&all[..3]).as_deref(), Some("kimi"));
-        assert_eq!(env(&all[..2]).as_deref(), Some("oc"));
-        assert_eq!(env(&all[..1]).as_deref(), Some("cx"));
+        assert_eq!(env(&all[..5]).as_deref(), Some("cc"));
+        assert_eq!(env(&all[..4]).as_deref(), Some("kimi"));
+        assert_eq!(env(&all[..3]).as_deref(), Some("oc"));
+        assert_eq!(env(&all[..2]).as_deref(), Some("cx"));
+        assert_eq!(env(&all[..1]).as_deref(), Some("dsh"));
         assert_eq!(env(&[]), None);
         // Blank is not set; the id is trimmed, as the database keeps it.
         assert_eq!(
@@ -628,6 +698,14 @@ pub(crate) mod tests {
         );
         assert_eq!(env(&[("CODEX_THREAD_ID", "t")]), None);
         assert_eq!(SESSION_ENV[0], "NOMD_SESSION_ID");
+        // #656: DeepSeek Harness's shell only with no other's session.
+        assert_eq!(SESSION_ENV[5], "DSH_SESSION_ID");
+        let only = |set: &'static [&'static str]| {
+            dsh_in(move |name| set.contains(&name).then(|| "s".to_owned()))
+        };
+        assert!(only(&["DSH_SESSION_ID"]));
+        assert!(!only(&["DSH_SESSION_ID", "CLAUDE_CODE_SESSION_ID"]));
+        assert!(!only(&[]));
     }
 
     /// #648: the processes nomd starts go without every variable of the
@@ -743,7 +821,8 @@ pub(crate) mod tests {
     }
 
     /// #649: the call's id in `_meta` is Claude Code's key for every server
-    /// but Codex's, which reads `callId`.
+    /// but Codex's, which reads `callId`, and OpenCode's, which reads the
+    /// session that makes the call (#651).
     #[test]
     fn a_calls_meta_has_its_id_where_its_harness_puts_it() {
         let meta = json!({"claudecode/toolUseId": "toolu_1", "callId": "call_1"});
@@ -752,14 +831,17 @@ pub(crate) mod tests {
             Harness::Codex.call_from_meta(meta).as_deref(),
             Some("call_1")
         );
-        for h in [
-            Harness::ClaudeCode,
-            Harness::Kimi,
-            Harness::OpenCode,
-            Harness::ZCode,
-        ] {
+        for h in [Harness::ClaudeCode, Harness::Kimi, Harness::ZCode] {
             assert_eq!(h.call_from_meta(meta).as_deref(), Some("toolu_1"), "{h:?}");
         }
+        assert_eq!(Harness::OpenCode.call_from_meta(meta), None);
+        let child = json!({"ai.opencode/sessionID": "ses_c"});
+        assert_eq!(
+            Harness::OpenCode
+                .call_from_meta(child.as_object().unwrap())
+                .as_deref(),
+            Some("ses_c")
+        );
         let odd = json!({"callId": 7});
         assert_eq!(
             Harness::Codex.call_from_meta(odd.as_object().unwrap()),
@@ -778,20 +860,35 @@ pub(crate) mod tests {
         } else {
             Shell::Bash
         };
-        assert_eq!(Harness::Codex.command_shell("Bash"), windows);
+        assert_eq!(Harness::Codex.command_shell("Bash", None), windows);
         assert_eq!(
-            Harness::ClaudeCode.command_shell("PowerShell"),
+            Harness::ClaudeCode.command_shell("PowerShell", None),
             Shell::PowerShell
         );
+        // OpenCode's plugin names the shell (#651).
+        for (named, shell) in [
+            (None, windows),
+            (Some("pwsh"), Shell::PowerShell),
+            (Some("powershell"), Shell::PowerShell),
+            (Some("bash"), Shell::Bash),
+            (Some("zsh"), Shell::Bash),
+        ] {
+            assert_eq!(
+                Harness::OpenCode.command_shell("shell", named),
+                shell,
+                "{named:?}"
+            );
+        }
+        assert_eq!(Harness::Dsh.command_shell("pwsh", None), Shell::PowerShell);
         for (h, tool) in [
             (Harness::ClaudeCode, "Bash"),
             (Harness::ClaudeCode, "Monitor"),
             (Harness::Kimi, "Bash"),
             (Harness::ZCode, "Bash"),
-            (Harness::OpenCode, "shell"),
+            (Harness::Dsh, "bash"),
             (Harness::Kimi, "PowerShell"),
         ] {
-            assert_eq!(h.command_shell(tool), Shell::Bash, "{h:?} {tool}");
+            assert_eq!(h.command_shell(tool, None), Shell::Bash, "{h:?} {tool}");
         }
         assert_eq!(Harness::Codex.hook_limit(), HookLimit::Codex);
         for h in [
@@ -885,7 +982,8 @@ pub(crate) mod tests {
                 Event::SessionEnd,
             ]
         );
-        assert_eq!(Harness::OpenCode.events(), core);
+        assert_eq!(Harness::OpenCode.events(), with_subagents);
+        assert_eq!(Harness::Dsh.events(), []);
         assert_eq!(Harness::ZCode.events(), core);
     }
 
@@ -904,18 +1002,15 @@ pub(crate) mod tests {
             assert!(!h.automatic(report), "{h:?}");
             assert!(!h.claude_transcript(), "{h:?}");
         }
-        assert!(
-            Harness::OpenCode
-                .left_to_do()
-                .unwrap()
-                .contains("`nomd mcp --harness opencode`")
-        );
+        let dsh = Harness::Dsh.left_to_do().unwrap();
+        assert!(dsh.contains("args: ['mcp', '--harness', 'dsh']"), "{dsh}");
         assert!(Harness::ClaudeCode.claude_transcript());
-        // Their hooks this nomd installs (#649, #650, #652).
+        // Their hooks this nomd installs (#649 to #652).
         for h in [
             Harness::ClaudeCode,
             Harness::Codex,
             Harness::Kimi,
+            Harness::OpenCode,
             Harness::ZCode,
         ] {
             assert_eq!(h.left_to_do(), None, "{h:?}");
