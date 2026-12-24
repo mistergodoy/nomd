@@ -4229,6 +4229,11 @@ fn change_row(ch: &Change, miss: bool) -> String {
         match object {
             Some(_) if e.target_type == "link" => String::new(),
             Some(o) => o,
+            // What a topic merge keeps as the value before is the id of its
+            // first event (#756), for the metrics: nothing to show (#779).
+            None if e.target_type == "topic" && e.field.as_deref() == Some("merged_into") => {
+                change(None, e.new_value.as_deref())
+            }
             None => change(e.old_value.as_deref(), e.new_value.as_deref()),
         }
     )
@@ -7261,6 +7266,30 @@ mod tests {
             ),
             "{b}"
         );
+    }
+
+    /// A topic merge in the session's log shows the topic it went into, not
+    /// the event id it keeps as the value before (#756, #779).
+    #[test]
+    fn a_topic_merge_in_the_session_log_shows_no_event_id() {
+        let mut s = store();
+        let (v, _) = s.list_topics().unwrap();
+        s.create_topic(
+            NewTopic {
+                name: "network".into(),
+                description: "Sockets, retries and timeouts.".into(),
+                seen_version: Some(v),
+                ..NewTopic::default()
+            },
+            &NoJudge,
+        )
+        .unwrap();
+        s.merge_topic("network", "parser").unwrap();
+        let sid = s.actor().session_id.unwrap();
+        let b = get(&s, &format!("/session/{sid}")).body;
+        let row = "topic network <span class=\"muted\">delete <code>merged_into</code></span> \
+                   <span class=\"body\">parser</span></td>";
+        assert!(b.contains(row), "{b}");
     }
 
     /// What the history reads from an event's target is escaped and
