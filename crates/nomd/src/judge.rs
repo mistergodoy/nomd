@@ -565,6 +565,49 @@ mod tests {
         );
     }
 
+    /// #393: the topic judge on the CLI fails with why, whatever goes wrong:
+    /// it exits with an error, or answers something else.
+    #[test]
+    fn the_topic_judge_on_the_cli_says_why_it_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = [("busca".to_owned(), "Text search".to_owned())];
+        for (windows, unix, says) in [
+            (
+                "echo not signed in 1>&2\r\nexit /b 1",
+                "echo 'not signed in' >&2\nexit 1",
+                "claude exited with ",
+            ),
+            (
+                "echo hello",
+                "cat > /dev/null\necho hello",
+                "unexpected output",
+            ),
+            (
+                "echo {\"result\": \"none of them\"}",
+                "cat > /dev/null\necho '{\"result\": \"none of them\"}'",
+                "the answer had no JSON",
+            ),
+            (
+                "echo {\"is_error\": true, \"result\": \"rate limited\"}",
+                "cat > /dev/null\necho '{\"is_error\": true, \"result\": \"rate limited\"}'",
+                "claude reported an error: rate limited",
+            ),
+        ] {
+            let judge = Claude {
+                program: fake_claude(dir.path(), windows, unix),
+                model: DEFAULT_MODEL.to_owned(),
+            };
+            let e = judge.judge(&existing, "lexer", "Tokenizer").unwrap_err();
+            assert!(e.contains(says), "{says}: {e}");
+        }
+        let gone = Claude {
+            program: dir.path().join("gone"),
+            model: DEFAULT_MODEL.to_owned(),
+        };
+        let e = gone.judge(&existing, "lexer", "Tokenizer").unwrap_err();
+        assert!(e.starts_with("could not start "), "{e}");
+    }
+
     /// #386: what the pipes bring that is not UTF-8 (`ã` in CP850, as
     /// `cmd.exe` writes it) is read with losses, not dropped: the failure
     /// says why, and an answer with such a byte is still read. `type` and

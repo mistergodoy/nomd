@@ -158,7 +158,8 @@ const RETRY_WAIT: Duration = Duration::from_secs(1);
 /// it: Claude Code kills the hook at its own limit (#265).
 ///
 /// The key goes as it is, whatever its length: an endpoint of one's own
-/// (`NOMD_JUDGE_URL` and the like) may take one TypeSafe would not (#691,
+/// (`NOMD_JUDGE_URL` and the like) may take one TypeSafe would not; one on
+/// this machine is called without the environment's proxy ([`local`]) (#691,
 /// the review of 2a26637). An error keeps what the API answered with the
 /// key masked, as it is and as JSON writes it ([`shown`]).
 pub(crate) fn post(url: &str, key: &str, body: &Value, timeout: Duration) -> Result<Value, String> {
@@ -174,10 +175,11 @@ fn post_waiting(
     retry_wait: Duration,
 ) -> Result<Value, String> {
     let deadline = Instant::now() + timeout;
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .build()
-        .into();
+    let mut config = ureq::Agent::config_builder().http_status_as_error(false);
+    if local(url) {
+        config = config.proxy(None);
+    }
+    let agent: ureq::Agent = config.build().into();
     let body = body.to_string();
     let auth = format!("Bearer {key}");
     let mut attempt = 0;
@@ -222,6 +224,21 @@ fn post_waiting(
             }
         }
     }
+}
+
+/// Whether `url` is on this machine. The proxy ureq takes from the
+/// environment (`HTTP_PROXY`, `ALL_PROXY`) does not reach it: the call would
+/// go to the proxy's own loopback (#393).
+fn local(url: &str) -> bool {
+    let Ok(uri) = url.parse::<ureq::http::Uri>() else {
+        return false;
+    };
+    let host = uri.host().unwrap_or_default();
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// How many characters of an error's body go into the error.
@@ -366,6 +383,55 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(answer, json!({"answers": {}}));
         assert_eq!(count.load(Ordering::SeqCst), 2);
+    }
+
+    /// #393: busy again at the retry, the error says so: there is no third
+    /// try. An answer of 200 that is not JSON is an error too.
+    #[test]
+    fn a_second_busy_answer_and_an_unreadable_one_are_errors() {
+        for status in ["429 Too Many Requests", BUSY] {
+            let (url, count) = serve_steps(vec![
+                Step::Answer(Duration::ZERO, status),
+                Step::Answer(Duration::ZERO, status),
+                Step::Answer(Duration::ZERO, "200 OK"),
+            ]);
+            let e = post_waiting(
+                &url,
+                "test-key",
+                &json!({}),
+                Duration::from_secs(10),
+                Duration::from_millis(50),
+            )
+            .unwrap_err();
+            assert!(
+                e.starts_with(&format!("Jev answered {}", &status[..3])),
+                "{e}"
+            );
+            assert_eq!(count.load(Ordering::SeqCst), 2, "{status}");
+        }
+        let (url, server) = serve("200 OK", "<html>maintenance</html>".into());
+        let e = jev(url).judge(&pool(), "x", "y").unwrap_err();
+        server.join().unwrap();
+        assert!(e.starts_with("unreadable answer from Jev"), "{e}");
+    }
+
+    #[test]
+    fn only_an_endpoint_on_this_machine_is_local() {
+        for url in [
+            "http://127.0.0.1:8080/v1",
+            "http://localhost/v1",
+            "http://[::1]:80/v1",
+        ] {
+            assert!(local(url), "{url}");
+        }
+        for url in [
+            URL,
+            "http://127.0.0.1.example.com/",
+            "http://10.0.0.1/",
+            "no url",
+        ] {
+            assert!(!local(url), "{url}");
+        }
     }
 
     /// #388: the retry gets what the first try left, not the whole limit

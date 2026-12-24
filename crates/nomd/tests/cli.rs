@@ -1022,16 +1022,52 @@ fn add_brings_the_second_opinion_on_the_kind() {
     let out = add(&url, &["add", "List only open items in the TODO"]);
     assert!(out.contains("as also holding a decision (0.90)"), "{out}");
 
-    // Jev out of reach: the item is there all the same.
-    let out = add(
-        "http://127.0.0.1:9/v1/systemone",
-        &["add", "Write the docs"],
-    );
+    // Jev out of reach (it hangs up on every call): the item is there all
+    // the same.
+    let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1/systemone", gone.local_addr().unwrap());
+    std::thread::spawn(move || gone.incoming().for_each(drop));
+    let out = add(&url, &["add", "Write the docs"]);
     assert!(
         out.starts_with("created #3\nnote: the second opinion on the kind did not run"),
         "{out}"
     );
     assert!(ok(d, &db, &["show", "3"]).contains("Write the docs"));
+}
+
+/// #393: a judge's endpoint on this machine is reached with a proxy in the
+/// environment, which would look for it on its own.
+#[test]
+fn a_local_endpoint_is_called_without_the_proxy() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = serve_once(
+        r#"{"answers": {"kind": {"choice": "bug", "probabilities": {"bug": 0.9}}}}"#.into(),
+    );
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = format!("http://{}", proxy.local_addr().unwrap());
+    std::thread::spawn(move || proxy.incoming().for_each(drop));
+    let mut cmd = common::command(env!("CARGO_BIN_EXE_nomd"));
+    for var in ["NO_PROXY", "no_proxy", "CLAUDE_CODE_SESSION_ID"] {
+        cmd.env_remove(var);
+    }
+    for var in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+        cmd.env(var, &at);
+    }
+    let out = cmd
+        .env("NOMD_RELEVANCE", "off")
+        .env("NOMD_KIND_JUDGE", "jev")
+        .env("NOMD_KIND_JUDGE_URL", &url)
+        .env("TYPESAFE_API_KEY", "test-key")
+        .env("NOMD_DB", dir.path().join("state.db"))
+        .current_dir(dir.path())
+        .args(["add", "Upload fails on 503", "--kind", "note"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("note: Jev reads #1 as a bug (0.90)"),
+        "{text}"
+    );
 }
 
 /// Work closes with the notes taken from it, linked to it (#236).
