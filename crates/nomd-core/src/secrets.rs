@@ -67,7 +67,7 @@
 //!   quotes too (`{"password":"…"}`, JSON, a dict) or it ends the entry of
 //!   a key: the line of a name that starts it (`password: "…"`, YAML, a
 //!   comment after it included, `#1 …` too; on the next line, indented
-//!   deeper), or an entry in braces left open, after the `{` or a `,` or
+//!   deeper; also after the place grep prints, `app.yml:12:`, #772), or an entry in braces left open, after the `{` or a `,` or
 //!   starting a line in them, opened on its line or one before, counted out
 //!   of strings, of comments in them and of markdown's code (`{user: bob,
 //!   password: "…"}`, `{user: bob,\n password: "…", port: 5432}`). That is a
@@ -890,14 +890,22 @@ fn assignments(
                 until: pair.until.map(|until| pos + until),
                 spaced: false,
                 quoted_name: false,
-                name: (at == 0).then_some(pos),
-                capitalized: at == 0 && capitalized(&tok[..sep_at]),
+                name: name_place(tok, at).then_some(pos + at),
+                capitalized: capitalized(&tok[at..at + sep_at]),
                 assigning,
             };
             value_span(text, after, braces)
         })
         .chain(assignment_spaced(text, toks, i, braces, assigning))
         .collect()
+}
+
+/// Whether the place of the name at byte `at` of the word `tok` is read
+/// ([`key_at`]): it starts the word, or comes after a `:` in it, which may
+/// be that of the place grep prints before a line (`app.yml:12:password: …`,
+/// #772).
+fn name_place(tok: &str, at: usize) -> bool {
+    at == 0 || tok[..at].ends_with(':')
 }
 
 /// Where the name that a separator after the word `tok` would assign to
@@ -965,8 +973,8 @@ fn assignment_spaced(
                     && (s.len() > sep_len || rest.starts_with([' ', '\t'])),
                 // The quote that closes the name: `"password":`.
                 quoted_name: before.starts_with(['"', '\'']),
-                name: (at == 0).then_some(pos),
-                capitalized: at == 0 && capitalized(name),
+                name: name_place(tok, at).then_some(pos + at),
+                capitalized: capitalized(name),
                 assigning,
             };
             return value_span(text, after, braces);
@@ -1139,7 +1147,7 @@ fn arn_resource(before: &str) -> bool {
 /// …`, not `token=…`); `quoted_name`, after a name in quotes (`"token":`);
 /// `name`, the byte where a name out of quotes starts, whose place
 /// ([`key_at`]) is read only when a value in quotes after `:` asks it, none
-/// in a pair further on in a word; `capitalized`, after a name written as
+/// in a pair of a query string ([`name_place`]); `capitalized`, after a name written as
 /// the first word of a sentence ([`capitalized`]); `assigning`, where the
 /// words of the text that assign to a secret name start (a pair of
 /// [`named_pairs`]), in order, which a value out of quotes does not reach
@@ -1165,7 +1173,8 @@ enum Key {
     /// After other words: a label in a sentence.
     Prose,
     /// Starting its line, as the key of a YAML mapping: before it, only
-    /// spaces, tabs and a list's `-` or `*`; not in braces left open.
+    /// spaces, tabs and a list's `-` or `*`, and the place grep prints
+    /// ([`grep_prefix`]); not in braces left open.
     Block,
     /// In braces left open ([`Braces`]), right after the `{` or a `,`: a
     /// YAML mapping in flow, an object of JS or Ruby (`{user: bob,
@@ -1186,10 +1195,13 @@ enum Key {
 /// not a key of YAML's block (the review of df63ddd: read as one first,
 /// another field after its value on the line failed the end of its entry,
 /// and a password of letters went to Jev as it was).
+///
+/// The place grep prints before a line (`app.yml:12:`, [`grep_prefix`]) is
+/// not part of it: a name right after it, or after the indentation grep
+/// keeps, starts the line (#772).
 fn key_at(text: &str, at: usize, braces: &Braces<'_>) -> Key {
     let lead = text[..at].trim_end_matches([' ', '\t']);
-    let line = lead.trim_end_matches([' ', '\t', '-', '*']);
-    let starts_line = line.is_empty() || line.ends_with(['\n', '\r']);
+    let starts_line = starts_line(lead) || grep_prefix(lead);
     if (starts_line || lead.ends_with(['{', ','])) && braces.open_at(at) {
         Key::Flow
     } else if starts_line {
@@ -1197,6 +1209,43 @@ fn key_at(text: &str, at: usize, braces: &Braces<'_>) -> Key {
     } else {
         Key::Prose
     }
+}
+
+/// Whether what comes after `before` starts its line, but for spaces, tabs
+/// and a list's `-` or `*`.
+fn starts_line(before: &str) -> bool {
+    let line = before.trim_end_matches([' ', '\t', '-', '*']);
+    line.is_empty() || line.ends_with(['\n', '\r'])
+}
+
+/// Whether `before` is, from the start of its line, what grep prints before
+/// one (#772): the number of the line, after the path of the file or not,
+/// each with its `:` (`app.yml:12:`, `C:\app\app.yml:12:`, `12:`), then the
+/// indentation of the line and a list's `-` or `*`. Not a path with spaces:
+/// `see item 3:12: password: "…"` is a sentence. Nor a path with no number
+/// (`app.yml:`), which reads as a label.
+///
+/// It reads back no further than the quote before, and is asked only of a
+/// name with a value in quotes: a line of many names is read once.
+fn grep_prefix(before: &str) -> bool {
+    let line = before.trim_end_matches([' ', '\t', '-', '*']);
+    let Some(numbered) = line.strip_suffix(':') else {
+        return false;
+    };
+    let place = numbered.trim_end_matches(|c: char| c.is_ascii_digit());
+    if place.len() == numbered.len() {
+        return false;
+    }
+    if starts_line(place) {
+        return true;
+    }
+    place.strip_suffix(':').is_some_and(|path| {
+        path.char_indices()
+            .rev()
+            .take_while(|&(_, c)| !c.is_whitespace() && !matches!(c, '"' | '\'' | '`'))
+            .last()
+            .is_some_and(|(from, _)| starts_line(&path[..from]))
+    })
 }
 
 /// Where braces stand open in a text (#691, the review of e8c3a09), and its
@@ -6620,6 +6669,60 @@ mod tests {
             "arn:aws:secretsmanager:us-east-1:123456789012:secret : db-a1B2c3",
         ] {
             assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
+        }
+    }
+
+    /// #772: a literal of letters in quotes, in a line of YAML as grep
+    /// prints it: its name starts the line, after the place of it.
+    #[test]
+    fn a_yaml_value_in_quotes_in_what_grep_prints() {
+        let a = "[secret: a password or token assigned to a name]";
+        for (before, after) in [
+            ("app.yml:12:password: \"", "\""),
+            ("app.yml:12:password : \"", "\""),
+            ("app.yml:12:  password: \"", "\""),
+            ("app.yml:12:\tdb_password: '", "' # prod"),
+            ("app.yml:12:  - password: \"", "\""),
+            ("app.js:12:  password: \"", "\","),
+            ("C:\\app\\app.yml:12:password: \"", "\""),
+            ("src/app.yml:12:5:  password: \"", "\""),
+            ("12:password: \"", "\""),
+            ("12:  password: \"", "\""),
+            ("found:\n- app.yml:12:  password: \"", "\"\nsee it"),
+            ("app.yml:12:{user: bob, password: \"", "\", port: 5432}"),
+        ] {
+            let text = format!("{before}correct horse{after}");
+            let want = format!("{before}{a}{after}");
+            assert_eq!(mask(&text), want, "{text}");
+            assert!(scan(&want).is_empty(), "{want}: {:?}", scan(&want));
+            assert!(refuse("the body", &text).is_err(), "{text}");
+        }
+        for text in [
+            // The line goes on: a sentence.
+            r#"docs.md:3:password: "expired" shows twice"#,
+            r#"docs.md:3:the password: "expired""#,
+            // A label of a form, as without the prefix.
+            r#"docs.md:3:Password: "Required""#,
+            r#"docs.md:3:  Password : "Required""#,
+            // No place of a line before the name, or not at its start.
+            r#"see item 3:12: password: "expired""#,
+            r#"docs.md:x:password: "expired""#,
+            r#"Login: password: "expired""#,
+            r#"docs.md:3:password: "$DB_PASSWORD""#,
+        ] {
+            assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
+        }
+    }
+
+    /// #772: what comes before a name is read back once, also in a line of
+    /// many after a place.
+    #[test]
+    fn many_names_after_the_place_of_a_line_take_linear_time() {
+        for unit in ["a:1:password:\"x y\",", "a:1:1:1:password:'$x':1:"] {
+            assert_linear(unit, 40_000, |times| {
+                let text = unit.repeat(times);
+                timed(|| scan(&text)).1
+            });
         }
     }
 

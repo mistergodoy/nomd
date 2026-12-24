@@ -28,7 +28,9 @@
 //! that are not topics, active rules whose scope is not a valid glob, which
 //! no path brings (stored before they were refused, #308), and
 //! keys, tokens or passwords stored before nomd refused them ([`crate::secrets`]):
-//! in what was written on purpose always, in the captured messages, injected
+//! in what was written on purpose always (reported, to be written again
+//! without the value; the texts no command writes again, `UNWRITABLE`, are
+//! masked by `--fix` in the full run, #769), in the captured messages, injected
 //! texts, log of calls, review rounds and history only in the full run (`--fix` masks them; for the
 //! history, append-only by a trigger, the trigger is dropped and created
 //! again around the masking, in one transaction, #177; older backups keep
@@ -61,7 +63,8 @@
 //!   dropping the focus of a worktree that is gone, and ending the sessions
 //!   left open in one;
 //! - in the full run (not with `--quick`): masking secrets in the captured
-//!   text and the review rounds (`CAPTURED`) and in the history
+//!   text and the review rounds (`CAPTURED`), in the summary of an item and
+//!   the distinctions of a topic (`UNWRITABLE`) and in the history
 //!   (`HISTORY`), which rewrites those values, and, with a repository,
 //!   moving file references to a renamed file.
 //!
@@ -366,17 +369,33 @@ fn epoch(conn: &Connection) -> Result<i64> {
 /// lock ([`UpkeepRound`]): otherwise it was killed or failed to start.
 const UPKEEP_SECONDS: i64 = 120;
 
+/// A column of text written on purpose, as [`WRITTEN`] gives it.
+type Written = (&'static str, &'static str, &'static str, &'static str);
+
+/// The text written on purpose that no command writes again as it is (#769),
+/// as [`WRITTEN`] gives it: the summary of closed work, short of reopening
+/// it, and what tells a topic from another, which stays when its description
+/// changes. A secret is reported by name in any run, as in those, and masked
+/// by `--fix` in the full one ([`Store::mask_unwritable`]): not by the quick
+/// one that follows a session's start, which nobody asked for.
+const UNWRITABLE: &[Written] = &[
+    ("items", "resolution", "'item #' || id", "summary"),
+    ("topics", "distinctions", "'topic ' || name", "distinctions"),
+];
+
+/// What is said, short of `--fix`, of a secret in [`UNWRITABLE`].
+const FIX_MASKS: &str = "nomd verify --fix masks it";
+
 /// The text written on purpose that can be written again without the value,
 /// where a secret is reported ([`Store::secrets_written`]): table, column,
 /// the SQL that names the row (NULL: a row that is not such text) and what
 /// the column is called there.
 ///
-/// Every text column of the schema is here, in [`CAPTURED`], in [`HISTORY`]
-/// or in the test's list of those left out, with why (#733).
-const WRITTEN: &[(&str, &str, &str, &str)] = &[
+/// Every text column of the schema is here, in [`UNWRITABLE`], in
+/// [`CAPTURED`], in [`HISTORY`] or in the test's list of those left out, with why (#733).
+const WRITTEN: &[Written] = &[
     ("items", "title", "'item #' || id", "title"),
     ("items", "body", "'item #' || id", "body"),
-    ("items", "resolution", "'item #' || id", "summary"),
     (
         "items",
         "blocked_reason",
@@ -403,7 +422,6 @@ const WRITTEN: &[(&str, &str, &str, &str)] = &[
         "handoff next step",
     ),
     ("topics", "description", "'topic ' || name", "description"),
-    ("topics", "distinctions", "'topic ' || name", "distinctions"),
     ("md_files", "summary", "'md #' || id", "summary"),
     ("md_files", "note", "'md #' || id", "note"),
 ];
@@ -438,6 +456,9 @@ const HISTORY: &[(&str, &[&str])] = &[
     ("events", &["old_value", "new_value", "target_id"]),
     ("review_returns", &["why"]),
 ];
+
+/// What to do with a secret in [`WRITTEN`].
+const REWRITE: &str = "rewrite it without the value";
 
 const STALE_IN_PROGRESS_DAYS: i64 = 14;
 /// Work waits in review this long before verify names it (#553): finished
@@ -928,7 +949,16 @@ impl Store {
                     Some(at) => now + &n.text[at..],
                     None => now,
                 }),
-                "secrets" => again(Severity::Warning, "secrets", self.secrets_message()?),
+                "secrets" if n.text.ends_with(FIX_MASKS) => again(
+                    Severity::Warning,
+                    "secrets",
+                    self.secrets_message(UNWRITABLE, FIX_MASKS)?,
+                ),
+                "secrets" => again(
+                    Severity::Warning,
+                    "secrets",
+                    self.secrets_message(WRITTEN, REWRITE)?,
+                ),
                 _ => Some(n.text),
             });
         }
@@ -1623,8 +1653,17 @@ impl Store {
         }
 
         // ---- secrets stored before #169 (or written outside the core)
-        if slow && let Some(message) = self.secrets_message()? {
-            push(Severity::Warning, "secrets", message, Repair::None);
+        if slow {
+            if let Some(message) = self.secrets_message(WRITTEN, REWRITE)? {
+                push(Severity::Warning, "secrets", message, Repair::None);
+            }
+            // The quick run only says what the full one masks.
+            let fix = opts.fix && opts.full;
+            let what = if fix { "masked" } else { FIX_MASKS };
+            if let Some(message) = self.secrets_message(UNWRITABLE, what)? {
+                let repair = Repair::run(fix, || self.mask_unwritable());
+                push(Severity::Warning, "secrets", message, repair);
+            }
         }
         // The captured text, larger: in the full run only (not at
         // SessionStart).
@@ -1671,23 +1710,60 @@ impl Store {
         Ok((out, about))
     }
 
-    /// What is said of the secrets in what was written on purpose
-    /// ([`Store::secrets_written`]), if any.
-    fn secrets_message(&self) -> Result<Option<String>> {
-        let written = self.secrets_written()?;
+    /// What is said of the secrets in what was written on purpose, in
+    /// `columns` ([`Store::secrets_written`]), if any, and `what` to do or done
+    /// about them.
+    fn secrets_message(&self, columns: &[Written], what: &str) -> Result<Option<String>> {
+        let written = self.secrets_written(columns)?;
         Ok((!written.is_empty()).then(|| {
             format!(
-                "possible key, token or password in {}: rewrite it without the value",
+                "possible key, token or password in {}: {what}",
                 written.join(", ")
             )
         }))
     }
 
-    /// Where text written on purpose holds a secret: `item #12 body (a
-    /// GitHub token)`. Never the value.
-    fn secrets_written(&self) -> Result<Vec<String>> {
+    /// Masks the secrets in [`UNWRITABLE`]. What an item is searched by holds
+    /// its summary (#288), and is written with it. A text changed since it
+    /// was read is left for the next run.
+    fn mask_unwritable(&self) -> Result<()> {
+        use std::borrow::Cow;
+
+        let conn = self.connection();
+        let summaries: Vec<(i64, Option<String>, String)> = conn
+            .prepare("SELECT id, body, resolution FROM items WHERE resolution IS NOT NULL")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (id, body, text) in summaries {
+            if let Cow::Owned(masked) = crate::secrets::mask(&text) {
+                let searched = search_body(body.as_deref(), Some(&masked));
+                conn.execute(
+                    "UPDATE items SET resolution = ?1, search_body = ?2
+                      WHERE id = ?3 AND resolution = ?4 AND body IS ?5",
+                    rusqlite::params![masked, searched, id, text, body],
+                )?;
+            }
+        }
+        let distinctions: Vec<(String, String)> = conn
+            .prepare("SELECT name, distinctions FROM topics WHERE distinctions IS NOT NULL")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (name, text) in distinctions {
+            if let Cow::Owned(masked) = crate::secrets::mask(&text) {
+                conn.execute(
+                    "UPDATE topics SET distinctions = ?1 WHERE name = ?2 AND distinctions = ?3",
+                    [masked, name, text],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Where text written on purpose, in `columns`, holds a secret: `item
+    /// #12 body (a GitHub token)`. Never the value.
+    fn secrets_written(&self, columns: &[Written]) -> Result<Vec<String>> {
         let mut out = Vec::new();
-        for (table, column, place, field) in WRITTEN {
+        for (table, column, place, field) in columns {
             let rows: Vec<(String, String)> = self
                 .connection()
                 .prepare(&format!(
@@ -1875,7 +1951,7 @@ impl SearchProblem {
 
 #[cfg(test)]
 mod tests {
-    use super::{CAPTURED, HISTORY, WRITTEN};
+    use super::{CAPTURED, HISTORY, UNWRITABLE, WRITTEN};
 
     /// The text columns no secret is looked for in, by why.
     const LEFT_OUT: &[(&str, &[&str])] = &[
@@ -2023,7 +2099,7 @@ mod tests {
     ];
 
     /// #733: a text column added to the schema says whether a secret is
-    /// looked for in it: in [`WRITTEN`], [`CAPTURED`] or
+    /// looked for in it: in [`WRITTEN`], [`UNWRITABLE`], [`CAPTURED`] or
     /// [`HISTORY`], or left out here.
     #[test]
     fn every_text_column_is_looked_at_or_left_out() {
@@ -2044,6 +2120,7 @@ mod tests {
             .unwrap();
         let mut known: Vec<String> = WRITTEN
             .iter()
+            .chain(UNWRITABLE)
             .map(|(t, c, ..)| format!("{t}.{c}"))
             .chain(CAPTURED.iter().map(|(t, c)| format!("{t}.{c}")))
             .chain(
@@ -2061,7 +2138,7 @@ mod tests {
         let missing: Vec<_> = schema.iter().filter(|c| !known.contains(c)).collect();
         assert!(
             missing.is_empty(),
-            "text columns in none of WRITTEN, CAPTURED, HISTORY and LEFT_OUT: {missing:#?}"
+            "text columns in none of WRITTEN, UNWRITABLE, CAPTURED, HISTORY and LEFT_OUT: {missing:#?}"
         );
         let gone: Vec<_> = known.iter().filter(|c| !schema.contains(c)).collect();
         assert!(gone.is_empty(), "not text columns of the schema: {gone:?}");

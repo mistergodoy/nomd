@@ -477,9 +477,11 @@ fn verify_finds_what_an_older_nomd_stored() {
 }
 
 /// #733: the summary of closed work, a rule's scope and triggers and a
-/// topic's distinctions are written on purpose too: reported by name.
+/// topic's distinctions are written on purpose too: reported by name. No
+/// command writes the first and the last again as they are, so it is said
+/// that `--fix` masks them (#769).
 #[test]
-fn verify_finds_a_secret_in_every_text_that_can_be_rewritten() {
+fn verify_finds_a_secret_in_every_text_written_on_purpose() {
     let mut s = Store::open_in_memory(Actor::default()).unwrap();
     let id = s.create_item(NewItem::new(Kind::Task, "Deploy")).unwrap();
     s.connection()
@@ -504,11 +506,79 @@ fn verify_finds_a_secret_in_every_text_that_can_be_rewritten() {
         .collect();
     assert_eq!(
         found,
-        [format!(
-            "possible key, token or password in item #{id} summary (a GitHub token), \
-             rule R1 scope (a GitHub token), rule R1 triggers (a GitHub token), \
-             topic deploys distinctions (a GitHub token): rewrite it without the value"
-        )]
+        [
+            "possible key, token or password in rule R1 scope (a GitHub token), \
+             rule R1 triggers (a GitHub token): rewrite it without the value"
+                .to_owned(),
+            format!(
+                "possible key, token or password in item #{id} summary (a GitHub token), \
+                 topic deploys distinctions (a GitHub token): nomd verify --fix masks it"
+            )
+        ]
+    );
+}
+
+/// #769: the summary of an item and the distinctions of a topic are masked
+/// by the full run with `fix`, the search with them; the quick one, which
+/// follows a session's start, only says so, and its note goes once they are.
+#[test]
+fn verify_masks_what_no_command_writes_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Store::open(&dir.path().join("state.db"), Actor::default()).unwrap();
+    let mut new = NewItem::new(Kind::Task, "Deploy");
+    new.body = Some("to the server".into());
+    let id = s.create_item(new).unwrap();
+    s.connection()
+        .execute_batch(&format!(
+            "UPDATE items SET resolution = 'finished with {GH}';
+             INSERT INTO topics(name, description, distinctions)
+               VALUES ('deploys', 'what goes to the server', 'other: {GH}');"
+        ))
+        .unwrap();
+    s.reindex().unwrap();
+
+    let round = s.begin_upkeep(false).unwrap().unwrap();
+    s.run_upkeep(round, None).unwrap();
+    let notes = s.upkeep_notes().unwrap();
+    assert!(
+        matches!(notes.as_slice(), [note] if note.ends_with("nomd verify --fix masks it")),
+        "{notes:?}"
+    );
+    let held = format!("finished with {GH}");
+    assert_eq!(s.get_item(id).unwrap().resolution, Some(held));
+
+    let mut run = |fix| {
+        s.verify(None, VerifyOptions { full: true, fix })
+            .unwrap()
+            .into_iter()
+            .filter(|f| f.check == "secrets" || f.check == "search index")
+            .collect::<Vec<_>>()
+    };
+    let found = run(false);
+    assert!(
+        matches!(found.as_slice(), [f] if f.fixable && !f.fixed),
+        "{found:?}"
+    );
+    let found = run(true);
+    assert!(
+        matches!(found.as_slice(), [f] if f.fixed && f.message.ends_with(": masked")),
+        "{found:?}"
+    );
+    // Nor is the search index left behind.
+    assert_eq!(run(false), []);
+    assert_eq!(s.upkeep_notes().unwrap(), Vec::<String>::new());
+
+    let item = s.get_item(id).unwrap();
+    let mask = "[secret: a GitHub token]";
+    assert_eq!(item.resolution, Some(format!("finished with {mask}")));
+    assert_eq!(item.body.as_deref(), Some("to the server"));
+    assert_eq!(s.search("finished", 5).unwrap().len(), 1);
+    assert_eq!(
+        count(
+            &s,
+            &format!("SELECT count(*) FROM topics WHERE distinctions = 'other: {mask}'")
+        ),
+        1
     );
 }
 
