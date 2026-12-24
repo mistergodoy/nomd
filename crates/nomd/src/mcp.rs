@@ -2780,20 +2780,15 @@ async fn unpanicked(
 /// each text's secrets masked and each long text cut (a body is in the
 /// item's history already). Masked before the cut (#311): cut first, a key
 /// across the cut loses its shape, and `log_call`, which masks the JSON,
-/// kept its start.
+/// kept its start. Masked as JSON, with the names at hand (#737): each text
+/// on its own, that of a name of a secret was cut as any other, and what a
+/// cut leaves (`…`) reads as a placeholder.
 fn call_args(args: &rmcp::model::JsonObject) -> String {
     fn shorten(v: &mut serde_json::Value) {
         match v {
             serde_json::Value::String(s) => {
-                let kept = match nomd_core::secrets::mask(s) {
-                    m if m.chars().count() > ARG_CHARS => {
-                        Some(nomd_core::draft::cut(&m, ARG_CHARS))
-                    }
-                    std::borrow::Cow::Owned(m) => Some(m),
-                    std::borrow::Cow::Borrowed(_) => None,
-                };
-                if let Some(k) = kept {
-                    *s = k;
+                if s.chars().count() > ARG_CHARS {
+                    *s = nomd_core::draft::cut(s, ARG_CHARS);
                 }
             }
             serde_json::Value::Array(a) => a.iter_mut().for_each(shorten),
@@ -2801,7 +2796,11 @@ fn call_args(args: &rmcp::model::JsonObject) -> String {
             _ => {}
         }
     }
-    let mut v = serde_json::Value::Object(args.clone());
+    let json = serde_json::Value::Object(args.clone()).to_string();
+    let masked = nomd_core::secrets::mask_json(&json);
+    // Only strings change, so it is still JSON; if it were not, nothing of
+    // it would be kept.
+    let mut v: serde_json::Value = serde_json::from_str(&masked).unwrap_or_default();
     shorten(&mut v);
     v.to_string()
 }
@@ -3208,6 +3207,15 @@ mod tests {
         assert_eq!(kept["files"][0], "token=[secret: a GitHub token]");
         assert_eq!(kept["title"], format!("{}…", "z".repeat(ARG_CHARS)));
         assert_eq!(kept["id"], 7);
+        // #737: the text of a name of a secret, longer than the cut, is
+        // masked whole, at any depth.
+        let long = "correct horse battery ".repeat(10);
+        let args = serde_json::json!({ "password": long, "auth": { "api_key": long } });
+        let kept: serde_json::Value =
+            serde_json::from_str(&call_args(args.as_object().unwrap())).unwrap();
+        let a = "[secret: a password or token assigned to a name]";
+        assert_eq!(kept["password"], a);
+        assert_eq!(kept["auth"]["api_key"], a);
     }
 
     /// #644 (review of 0b253b4): server B comes to session `ses_a`, which

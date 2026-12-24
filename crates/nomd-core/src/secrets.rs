@@ -628,13 +628,16 @@ fn outside_strings(text: &str) -> bool {
 }
 
 /// The kind of the secret that `raw`, the string of `name` (in its quotes)
-/// in a JSON object, is by its name.
+/// in a JSON object, is by its name. The spaces at its ends are not in what
+/// [`value_span`] gives (#737: asked for the whole string, a value with one
+/// went as it was).
 fn named_secret(name: &str, raw: &str) -> Option<&'static str> {
     let pair = format!("{{{name}:\"{raw}\"}}");
-    let start = name.len() + 3;
+    let value = raw.trim();
+    let start = name.len() + 3 + (raw.len() - raw.trim_start().len());
     scan(&pair)
         .into_iter()
-        .find(|s| s.start == start && s.end >= start + raw.len())
+        .find(|s| s.start == start && s.end >= start + value.len())
         .map(|s| s.kind)
 }
 

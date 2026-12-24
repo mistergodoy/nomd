@@ -632,6 +632,15 @@ fn the_arguments_of_a_logged_call_are_masked_string_by_string() {
             r#"{"password":"hunter \"22\"","id":-1.5e3}"#.to_owned(),
             format!(r#"{{"password":"{named}","id":-1.5e3}}"#),
         ),
+        // With spaces at its ends (#737).
+        (
+            r#"{"password":" riverstone","id":1}"#.to_owned(),
+            format!(r#"{{"password":"{named}","id":1}}"#),
+        ),
+        (
+            r#"{"id":1,"password":"  correct horse "}"#.to_owned(),
+            format!(r#"{{"id":1,"password":"{named}"}}"#),
+        ),
         // Cut by the log, in a string and out of one.
         (
             format!(r#"{{"id":1,"body":"a\n{GH} b…"#),
@@ -672,7 +681,7 @@ fn the_arguments_of_a_logged_call_are_masked_string_by_string() {
             .find(|f| f.check == "secrets")
     };
     let found = captured(true).expect("reported");
-    assert!(found.message.starts_with("8 captured"), "{found:?}");
+    assert!(found.message.starts_with("10 captured"), "{found:?}");
     assert_eq!(captured(false), None);
     let calls = s.session_calls(id).unwrap();
     for (call, (_, want)) in calls.iter().zip(&cases) {
