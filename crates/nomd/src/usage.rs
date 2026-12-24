@@ -193,6 +193,27 @@ pub const CLI: &[Entry] = &[
         ],
     },
     Entry {
+        name: "watch",
+        pt: "Espera o trabalho de outra conversa: imprime como um item terminou quando ele fecha, ou uma linha por item que entra num assunto",
+        examples: &[
+            ex(
+                "nomd watch --item 12",
+                "Ends when #12 is done or discarded, with its conclusion: in Claude Code, run it with Bash in the background.",
+                "Termina quando o #12 é concluído ou descartado, com a conclusão: no Claude Code, rode pelo Bash em segundo plano.",
+            ),
+            ex(
+                "nomd watch --topic upload",
+                "A line per item that enters the topic, until it is stopped: in Claude Code, the Monitor tool.",
+                "Uma linha por item que entra no assunto, até ser parado: no Claude Code, a ferramenta Monitor.",
+            ),
+            ex(
+                "nomd watch --topic upload --since 5123",
+                "Goes on from the event the last line ended with: nothing is lost in between.",
+                "Continua do evento com que a última linha terminou: nada se perde no intervalo.",
+            ),
+        ],
+    },
+    Entry {
         name: "show",
         pt: "Mostra um item com links, referências, assuntos e datas",
         examples: &[

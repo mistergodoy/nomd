@@ -432,3 +432,60 @@ fn sessions_starting_at_once_take_each_item_once() {
         assert_eq!(taken, all, "reviewing: {reviewing}");
     }
 }
+
+#[test]
+fn items_that_enter_a_topic() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let mut s = Store::open(&db, actor("/repo/main")).unwrap();
+    topic(&mut s, "parser", "Lexer, parser and syntax errors");
+    topic(&mut s, "cli", "Command line flags and terminal output");
+    let old = item(&mut s, "Already there", &["parser"]);
+    let start = s.event_mark().unwrap();
+    let entered = |s: &Store, topics: &[&str], after: i64| -> Vec<i64> {
+        let topics: Vec<String> = topics.iter().map(|t| (*t).to_owned()).collect();
+        s.entered_topics(&topics, after, s.event_mark().unwrap())
+            .unwrap()
+            .into_iter()
+            .map(|(_, i)| i.id)
+            .collect()
+    };
+    assert_eq!(entered(&s, &["parser"], start), Vec::<i64>::new());
+
+    // Created in it, tagged later; one of another topic, or taken out
+    // since, does not come, nor does another change of an item in it.
+    let new = item(&mut s, "Fix the lexer", &["parser", "cli"]);
+    let later = item(&mut s, "Add --json", &["cli"]);
+    let gone = item(&mut s, "Wrong topic", &["parser"]);
+    s.remove_tag(gone, "parser").unwrap();
+    s.set_status(old, nomd_core::Status::InProgress, None)
+        .unwrap();
+    assert_eq!(entered(&s, &["parser"], start), [new]);
+    s.add_tag(later, "parser").unwrap();
+    assert_eq!(entered(&s, &["parser"], start), [new, later]);
+    assert_eq!(
+        entered(&s, &["parser", "cli"], start),
+        [new, later],
+        "each once"
+    );
+
+    // The event it comes with is where the next look goes on from.
+    let first = s
+        .entered_topics(&["parser".into()], start, s.event_mark().unwrap())
+        .unwrap()[0]
+        .0;
+    assert_eq!(entered(&s, &["parser"], first), [later]);
+
+    // In a session, not what its own conversation tagged; its subagent's
+    // and another session's come.
+    let mark = s.event_mark().unwrap();
+    s.start_session(Some("one")).unwrap();
+    item(&mut s, "Mine", &["cli"]);
+    s.set_agent(Some("kid".into()));
+    let kids = item(&mut s, "My subagent's", &["cli"]);
+    s.set_agent(None);
+    let mut other = Store::open(&db, actor("/repo/main")).unwrap();
+    other.start_session(Some("two")).unwrap();
+    let theirs = item(&mut other, "Another session's", &["cli"]);
+    assert_eq!(entered(&s, &["cli"], mark), [kids, theirs]);
+}

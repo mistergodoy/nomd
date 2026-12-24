@@ -1116,6 +1116,8 @@ nomd todo 3                          # só os 3 próximos, e quantos mais há
 nomd todo --tag upload               # só os itens de um assunto
 nomd start --tag upload              # pega e começa o próximo item de um assunto
 nomd focus upload retry              # esta worktree trabalha nesses assuntos
+nomd watch --item 12                 # espera o #12 fechar e imprime como ele terminou
+nomd watch --topic upload            # uma linha por item que entra no assunto
 nomd rule add "Rodar cargo test antes de todo commit" --always
 nomd rule edit 4 "Rodar cargo test e clippy antes de todo commit"   # o texto; --scope e --always também
 nomd rule add "As notas da release são um resumo" --when release --when-cmd "git tag*"   # trazida por uma palavra ou um comando
@@ -1264,6 +1266,19 @@ O `claim` também responde com as decisões e notas de que o trabalho no item
 precisa, uma linha de título cada: as ligadas a ele, mais as que dividem um
 arquivo ou assunto com ele ou combinam com o texto dele e que o juiz de
 relevância aceita. `nomd context --claim N` mostra a lista antes.
+
+### Esperar o trabalho de outra sessão
+
+O `nomd watch` avisa o agente quando o trabalho que ele espera chegou, sem
+que precise perguntar: rodando em segundo plano, acorda uma sessão parada do
+Claude Code. `nomd watch --item 12` termina quando o item é concluído ou
+descartado e imprime a conclusão (para o Bash em segundo plano); trabalho em
+revisão ainda não está concluído. `nomd watch --topic upload` imprime uma
+linha por item criado no assunto ou etiquetado com ele depois, menos pela
+própria conversa que espera (para a ferramenta `Monitor`, que para depois de
+30 minutos no máximo: reaberta com o `--since` com que a última linha
+termina, traz primeiro o que entrou no intervalo). Nada é gravado: a espera
+acaba com a sessão.
 
 ### Rodadas de revisão por agentes
 

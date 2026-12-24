@@ -1091,6 +1091,8 @@ nomd todo 3                          # only the next 3, and how many more
 nomd todo --tag upload               # only the items of a topic
 nomd start --tag upload              # claim and start the next item of a topic
 nomd focus upload retry              # this worktree works on these topics
+nomd watch --item 12                 # wait until #12 closes, then print how it ended
+nomd watch --topic upload            # a line per item that enters the topic
 nomd rule add "Run cargo test before every commit" --always
 nomd rule edit 4 "Run cargo test and clippy before every commit"   # the text; --scope and --always too
 nomd rule add "Release notes are a summary" --when release --when-cmd "git tag*"   # brought by a word or a command
@@ -1240,6 +1242,18 @@ review, waiting on you, waiting on something outside, then the to-do list.
 needs, one title line each: the ones linked to it, plus those sharing a file
 or topic with it or matching its text that the relevance judge keeps.
 `nomd context --claim N` previews the list.
+
+### Waiting for another session's work
+
+`nomd watch` lets an agent know when work it waits for is there, without
+asking: left running in the background, it wakes an idle Claude Code
+session. `nomd watch --item 12` ends when the item is done or discarded and
+prints its conclusion (for Bash in the background); work in review is not
+done yet. `nomd watch --topic upload` prints a line per item created in the
+topic or tagged with it later, except by the conversation that watches (for
+the `Monitor` tool, which stops after 30 minutes at most: opened again with
+the `--since` its last line ends with, it brings first what entered
+meanwhile). Nothing is recorded: the wait ends with the session.
 
 ### Review rounds by agents
 

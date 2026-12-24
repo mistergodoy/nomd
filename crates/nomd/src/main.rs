@@ -32,6 +32,7 @@ mod similar;
 mod summary;
 mod upkeep;
 mod usage;
+mod watch;
 mod web;
 mod zcode;
 
@@ -241,6 +242,31 @@ enum Command {
         /// Remove the focus.
         #[arg(long, conflicts_with = "topics")]
         clear: bool,
+    },
+    /// Wait for another conversation's work: print how an item ended once
+    /// it is done or discarded, or a line per item that enters a topic.
+    ///
+    /// For an agent to leave running in the background, which wakes its
+    /// session when there is news. `--item` prints the conclusion and
+    /// exits (at once if the item is already closed; work in review is not
+    /// done yet): in Claude Code, Bash with run_in_background. `--topic`
+    /// runs until it is stopped: there, the Monitor tool, which ends after
+    /// 30 minutes at most; open it again with the `--since` of the last
+    /// line, and what entered meanwhile comes first. In a session, what
+    /// its own conversation put in the topic is left out.
+    #[command(group(clap::ArgGroup::new("target").required(true)))]
+    Watch {
+        /// The item to wait for.
+        #[arg(long, value_name = "ID", group = "target")]
+        item: Option<i64>,
+        /// The topic to watch (repeatable): items created in it, or tagged
+        /// with it later.
+        #[arg(long = "topic", value_name = "TOPIC", group = "target")]
+        topics: Vec<String>,
+        /// With --topic: start after this event, the one a line of the
+        /// watch before ends with. Default: from now on.
+        #[arg(long, value_name = "EVENT", conflicts_with = "item")]
+        since: Option<i64>,
     },
     /// Show an item with its links, references, tags and dates.
     ///
@@ -2376,6 +2402,14 @@ fn dispatch(
                 outln!("focus: {}", focus.join(", "));
             }
         }
+        Command::Watch {
+            item,
+            topics,
+            since,
+        } => match item {
+            Some(id) => watch::item(store, id)?,
+            None => watch::topics(store, &topics, since)?,
+        },
         Command::Show {
             id,
             history,

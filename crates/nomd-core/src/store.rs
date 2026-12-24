@@ -3159,6 +3159,42 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// The items that entered one of `topics` (names as stored) in the
+    /// events after `after` up to `upto`, created in it or tagged later,
+    /// and are still in it: each once, in order, with the event it entered
+    /// by (#497). In a session, what this conversation tagged itself is
+    /// left out; its subagents' and other sessions' come.
+    pub fn entered_topics(
+        &self,
+        topics: &[String],
+        after: i64,
+        upto: i64,
+    ) -> Result<Vec<(i64, Item)>> {
+        let found: Vec<(i64, i64, String)> = self
+            .conn
+            .prepare(
+                "SELECT e.id, t.item_id, t.name
+                   FROM events e JOIN tags t ON e.target_id = t.item_id || ':' || t.name
+                  WHERE e.id > ?1 AND e.id <= ?2
+                    AND e.target_type = 'tag' AND e.action = 'create'
+                    AND e.reverted_at IS NULL
+                    AND NOT (?3 IS NOT NULL AND e.session_id IS ?3 AND e.agent IS ?4)
+                  ORDER BY e.id",
+            )?
+            .query_map(
+                params![after, upto, self.actor.session_id, self.actor.agent],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut entered: Vec<(i64, Item)> = Vec::new();
+        for (event, id, topic) in found {
+            if topics.contains(&topic) && entered.iter().all(|(_, i)| i.id != id) {
+                entered.push((event, get_item(&self.conn, id)?));
+            }
+        }
+        Ok(entered)
+    }
+
     /// Full-text search over title, body and resolution (#288), most
     /// relevant first.
     /// Includes closed and archived items.
@@ -4239,7 +4275,10 @@ impl Writer<'_> {
                     Some(by),
                 )
             }
-            Some(holder) => Err(Error::invalid(format!("item {id} is claimed by {holder}"))),
+            Some(holder) => Err(Error::invalid(format!(
+                "item {id} is claimed by {holder} (to know when it closes, leave `nomd watch \
+                 --item {id}` running in the background)"
+            ))),
             None => Err(Error::invalid(format!("item {id} is {}", cur.status))),
         }
     }
