@@ -82,6 +82,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::context::{DEFAULT_COUNTER, START_BUDGET, TokenCounter};
 use crate::model::Session;
 use crate::store::{NOW, SESSION_COLUMNS, Writer, session_from_row};
+use crate::verify::SEEN;
 use crate::{Result, Store, session_holder};
 
 /// How much of the user's last message is kept.
@@ -109,6 +110,10 @@ pub struct Activity<'a> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Draft {
     pub session: i64,
+    /// When it was last seen: its last hook or its last call, whichever
+    /// came later (`SEEN`, in `verify`). A client of the MCP server
+    /// with no hooks leaves only calls (#530).
+    pub seen: String,
     pub last_prompt: Option<String>,
     /// Items it created, changed (and did not close) and closed.
     pub created: Vec<i64>,
@@ -316,17 +321,29 @@ fn own_files(start_files: Option<&str>, files: Option<&str>) -> Vec<String> {
 /// The draft of session `id`.
 pub(crate) fn load(conn: &Connection, id: i64) -> Result<Draft> {
     type Row = (
+        String,
         Option<String>,
         Option<String>,
         Option<String>,
         Option<String>,
         Option<String>,
     );
-    let (last_prompt, start_commit, commit, start_files, files): Row = conn.query_row(
-        "SELECT last_prompt, start_commit, commit_hash, start_files, files
-           FROM sessions WHERE id = ?1",
+    let (seen, last_prompt, start_commit, commit, start_files, files): Row = conn.query_row(
+        &format!(
+            "SELECT {SEEN}, last_prompt, start_commit, commit_hash, start_files, files
+               FROM sessions WHERE id = ?1"
+        ),
         [id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        },
     )?;
     let files = own_files(start_files.as_deref(), files.as_deref());
 
@@ -398,6 +415,7 @@ pub(crate) fn load(conn: &Connection, id: i64) -> Result<Draft> {
     let in_review = left("review")?;
     let asked = left("awaiting_owner")?;
     Ok(Draft {
+        seen,
         session: id,
         last_prompt,
         created: created.into_iter().collect(),

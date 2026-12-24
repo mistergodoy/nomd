@@ -294,6 +294,39 @@ fn a_session_without_hooks_is_seen_by_its_calls() {
     );
 }
 
+/// #530: the line of another open session says when it was last seen by its
+/// last call too: one with no hooks was "last seen" when it opened.
+#[test]
+fn an_open_session_without_hooks_is_last_seen_at_its_last_call() {
+    let mut s = store();
+    let id = s.start_session(None).unwrap();
+    s.set_session(None);
+    sql(
+        &s,
+        &format!("UPDATE sessions SET started_at = '2026-01-02T03:04:05Z' WHERE id = {id}"),
+    );
+    let line = |s: &Store| {
+        let open = s.open_sessions().unwrap();
+        nomd_core::render::open_session(&open[0], &s.draft(id).unwrap())
+    };
+    assert_eq!(s.draft(id).unwrap().seen, "2026-01-02T03:04:05Z");
+    assert!(line(&s).contains("last seen 2026-01-02"), "{}", line(&s));
+    call(&mut s, id, "-1 minutes");
+    let at: String = s
+        .connection()
+        .query_row("SELECT max(at) FROM calls", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(s.draft(id).unwrap().seen, at);
+    let seen = format!("last seen {}", nomd_core::render::time(&at));
+    assert!(line(&s).contains(&seen), "{}", line(&s));
+    // A hook after it counts as before.
+    sql(
+        &s,
+        &format!("UPDATE sessions SET activity_at = '2999-01-01T00:00:00Z' WHERE id = {id}"),
+    );
+    assert_eq!(s.draft(id).unwrap().seen, "2999-01-01T00:00:00Z");
+}
+
 #[test]
 fn sessions_whose_transcript_was_deleted_are_ended() {
     let tmp = tempfile::tempdir().unwrap();

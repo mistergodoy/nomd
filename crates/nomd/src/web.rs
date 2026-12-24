@@ -4775,13 +4775,15 @@ fn open_session_card(store: &Store, s: &Session) -> Res {
     let d = store.draft(s.id)?;
     let mut out = session_card(s);
     out.truncate(out.len() - "</article>".len());
-    let seen = s.activity_at.as_deref().unwrap_or(&s.started_at);
     let _ = write!(
         out,
         "<h3>{} <span class=\"muted\">{}</span></h3>\
          <div class=\"body\">{}</div></article>",
         t("So far"),
-        tf("(nomd's draft, last seen {})", &[&esc(&render::time(seen))]),
+        tf(
+            "(nomd's draft, last seen {})",
+            &[&esc(&render::time(&d.seen))]
+        ),
         text(&d.summary())
     );
     Ok(out)
