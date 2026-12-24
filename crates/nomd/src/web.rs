@@ -6732,8 +6732,12 @@ mod tests {
     /// (minified JSON), a `](` at every few and no `)`, or `[a](http://x`
     /// repeated up to one ` )` (every target sharing that `)` and that
     /// space), was read to its end at each one: minutes for the item page,
-    /// with the store locked for every other tab. Now each line is read a
-    /// bounded number of times.
+    /// and, then, every other tab waiting. Now each line is read a bounded
+    /// number of times. Timed against itself, not a clock (#743: 5 s were
+    /// passed on a busy machine): a line at once against eight of an eighth
+    /// of it, half before and half after, which take as long when the time
+    /// is linear and an eighth as long when it is quadratic; a round over
+    /// the limit is measured again, the fastest of each side kept.
     #[test]
     fn long_lines_of_brackets_render_in_linear_time() {
         for (unit, end) in [
@@ -6743,12 +6747,24 @@ mod tests {
             ("[a](http://x", " )"),
             ("![a](x", " )"),
         ] {
-            let line = unit.repeat((1 << 20) / unit.len()) + end;
-            let start = Instant::now();
-            let html = markdown(&line);
-            let took = start.elapsed();
-            assert_eq!(html, format!("<p>{line}</p>"), "{unit}");
-            assert!(took < Duration::from_secs(5), "{unit}: {took:?}");
+            let run = |size: usize| {
+                let line = unit.repeat(size / unit.len()) + end;
+                let start = Instant::now();
+                let html = markdown(&line);
+                let took = start.elapsed();
+                assert_eq!(html, format!("<p>{line}</p>"), "{unit}");
+                took
+            };
+            let size = 1 << 18;
+            let (mut shorts, mut long) = (Duration::MAX, Duration::MAX);
+            let linear = (0..6).any(|_| {
+                let four = || (0..4).map(|_| run(size / 8)).sum::<Duration>();
+                let before = four();
+                long = long.min(run(size));
+                shorts = shorts.min(before + four());
+                long.as_secs_f64() < 1.75 * shorts.as_secs_f64()
+            });
+            assert!(linear, "{unit}: {long:?}, against {shorts:?} in eight");
         }
     }
 
