@@ -176,6 +176,12 @@
 //! all, or what the harness leaves it ([`Harness::db_wait`]: Codex kills
 //! its SessionEnd at 3 s, so there no wait goes past that deadline, to the
 //! hook's end).
+//! Nor does a git that never ends hold a hook to the harness's limit
+//! (#629, `git::end_by`): its git calls end when the relevance judge must
+//! have answered (Codex's SessionEnd: when its waits for the database do),
+//! and it goes on without what they did not say, which it leaves for the
+//! session's next hook to record ([`GIT_CUT_SHORT`]); without the branch,
+//! it gives only [`git_failed`].
 //! Other failures exit 1: Claude Code shows them and carries on. A command
 //! line clap refuses, such as an event this nomd does not know (hooks a
 //! newer one installed), fails as its event does, not with clap's 2, which
@@ -823,6 +829,13 @@ fn git_failed(failed: &anyhow::Error) -> String {
     )
 }
 
+/// What a hook says when a git call did not end in the time it has
+/// ([`git::end_by`], #629) but it could tell the branch: the start to the
+/// agent, the others on stderr.
+const GIT_CUT_SHORT: &str = "git did not end in the time this hook has for it, so the changed \
+files and the commits were not read. `git status` is probably stuck in this worktree (a \
+core.fsmonitor hook, a network drive): tell the user";
+
 /// The most characters of git's error in [`git_failed`].
 const GIT_ERROR_CHARS: usize = 1000;
 
@@ -858,6 +871,15 @@ fn handle(
     // The same, by the clock the session's hooks share (#700).
     let began_at = SystemTime::now();
     let until = began + wait.within;
+    // Nor a git call (#629), past when the relevance judge must have
+    // answered: what the hook has by then still goes out.
+    git::end_by(if gate_open("git-ends-soon") {
+        began + Duration::from_secs(2)
+    } else if wait.whole {
+        until
+    } else {
+        crate::relevance::deadline(began)
+    });
     let Some(session) = input.session_id.as_deref().filter(|s| !s.trim().is_empty()) else {
         return Err(anyhow!("it has no session_id").context(BadInput));
     };
@@ -952,6 +974,11 @@ fn handle(
             let done = "reading git does not panic";
             (files.join().expect(done), head, amended.join().expect(done))
         });
+        if git::cut_short() {
+            eprintln!("nomd: {GIT_CUT_SHORT}");
+            store.note_without_git(prompt, transcript)?;
+            return Ok((None, Vec::new()));
+        }
         let before = match store.actor().session_id {
             Some(id) => store.get_session(id)?.and_then(|s| s.commit_hash),
             None => None,
@@ -1015,7 +1042,10 @@ fn handle(
                 // First: it closes dead sessions, whose drafts become handoffs
                 // this start then shows. What it writes is signed by no session:
                 // not this one's work (#285).
-                let notes = maintenance(&mut store, &path, &cwd);
+                let mut notes = maintenance(&mut store, &path, &cwd);
+                if git::cut_short() {
+                    notes.push(GIT_CUT_SHORT.to_owned());
+                }
                 // The notes go after the context, in the same text, which
                 // must stay under the harness's limit, in its measure
                 // (#244, #649): the context gets what they leave.

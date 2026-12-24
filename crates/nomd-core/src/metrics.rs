@@ -369,6 +369,9 @@ struct Change {
     /// (`id:name`, `id:kind:value`); the topic's name for a merge.
     target: String,
     action: String,
+    /// For a merge, its first event (`None` in those recorded before it was
+    /// kept, #756).
+    old_value: Option<String>,
     /// For a merge, the topic the other went into.
     new_value: Option<String>,
     at: String,
@@ -391,7 +394,10 @@ impl Change {
 
 /// Takes out the topic merges and the tags they swapped. A merge writes, in
 /// one transaction (so with ids in a row), each item's old tag out and, if
-/// the item did not have it, the new one in, then the topic's removal.
+/// the item did not have it, the new one in, then the topic's removal, which
+/// says where they begin. One recorded before it said so goes by the shape
+/// of the events before it, where the same change made by hand right before
+/// the merge cannot be told from the merge's (#756).
 fn without_merges(changes: Vec<Change>) -> Vec<Change> {
     let mut keep = vec![true; changes.len()];
     for (m, merge) in changes.iter().enumerate() {
@@ -399,6 +405,12 @@ fn without_merges(changes: Vec<Change>) -> Vec<Change> {
             continue;
         }
         keep[m] = false;
+        let first: Option<i64> = merge.old_value.as_deref().and_then(|v| v.parse().ok());
+        if let Some(first) = first {
+            let begin = changes[..m].partition_point(|c| c.event < first);
+            keep[begin..m].fill(false);
+            continue;
+        }
         let from = merge.target.as_str();
         let into = merge.new_value.as_deref().unwrap_or_default();
         // Whether `i` is the merge's, its next one being so.
@@ -599,7 +611,7 @@ fn stats_of(
     let mut changed_here: BTreeMap<i64, (i64, String)> = BTreeMap::new();
     let mut created: BTreeSet<i64> = BTreeSet::new();
     let mut stmt = conn.prepare(
-        "SELECT id, target_type, target_id, action, new_value, at, agent FROM events
+        "SELECT id, target_type, target_id, action, old_value, new_value, at, agent FROM events
           WHERE session_id = ?1
             AND (target_type IN ('item', 'tag', 'ref')
                  OR (target_type = 'topic' AND field = 'merged_into'))
@@ -612,9 +624,10 @@ fn stats_of(
                 target_type: r.get(1)?,
                 target: r.get(2)?,
                 action: r.get(3)?,
-                new_value: r.get(4)?,
-                at: r.get(5)?,
-                agent: r.get(6)?,
+                old_value: r.get(4)?,
+                new_value: r.get(5)?,
+                at: r.get(6)?,
+                agent: r.get(7)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;

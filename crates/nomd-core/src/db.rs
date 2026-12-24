@@ -979,7 +979,7 @@ pub fn backup_dir(conn: &Connection) -> Option<PathBuf> {
 /// have: [`backups`] and `nomd backup --list` pass over it.
 const UNFINISHED: &str = "tmp";
 /// How long since its last write an unfinished copy is left by a process
-/// that died, not being written by another.
+/// that died, not being written by another. The same for its journal.
 const UNFINISHED_KEEP: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 /// Consistent copy with `VACUUM INTO` (never a file copy: the WAL may hold
@@ -1005,12 +1005,16 @@ pub fn backup(conn: &Connection, prefix: &str, keep: usize) -> Result<PathBuf> {
     Ok(file)
 }
 
-/// The first free name for a copy, `<stem>.db` or `<stem>-<n>.db`, and the
-/// empty file it is written in. Creating that file is what takes the name:
-/// of two processes, one does; and as the copy leaves it only by becoming
+/// A free name for a copy, `<stem>.db` or `<stem>-<n>.db`, and the empty
+/// file it is written in. Creating that file is what takes the name: of
+/// two processes, one does; and as the copy leaves it only by becoming
 /// `<name>.db`, whoever creates it next sees that one.
+///
+/// The counter goes on from the highest there is: a lower name the
+/// rotation freed would make the new copy the oldest of its second, the
+/// first the rotation takes (#765).
 fn reserve(dir: &Path, stem: &str) -> Result<(PathBuf, PathBuf)> {
-    let mut n = 1;
+    let mut n = last_counter(dir, stem)? + 1;
     loop {
         let name = match n {
             1 => format!("{stem}.db"),
@@ -1026,6 +1030,25 @@ fn reserve(dir: &Path, stem: &str) -> Result<(PathBuf, PathBuf)> {
         }
         n += 1;
     }
+}
+
+/// The highest counter among the copies named `stem`, whole or being
+/// written (1 for the name without one, 0 with no copy).
+fn last_counter(dir: &Path, stem: &str) -> Result<u64> {
+    let mut last = 0;
+    for entry in std::fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        let counter = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(stem))
+            .and_then(|rest| rest.split_once(".db"))
+            .and_then(|(counter, _)| match counter {
+                "" => Some(1),
+                n => n.strip_prefix('-')?.parse().ok(),
+            });
+        last = last.max(counter.unwrap_or(0));
+    }
+    Ok(last)
 }
 
 /// Copies the database into `unfinished` (empty, which `VACUUM INTO`
@@ -1045,15 +1068,17 @@ fn write_copy(conn: &Connection, unfinished: &Path, file: &Path) -> Result<()> {
 }
 
 /// Removes the copies processes that died left halfway
-/// ([`UNFINISHED_KEEP`]). One that cannot be removed does not keep a new
-/// copy from being made: the next backup tries again.
+/// ([`UNFINISHED_KEEP`]), and the rollback journal SQLite keeps beside one
+/// while `VACUUM INTO` writes it (#754). One that cannot be removed does
+/// not keep a new copy from being made: the next backup tries again.
 fn remove_unfinished(dir: &Path) {
-    let suffix = format!(".db.{UNFINISHED}");
+    let copy = format!(".db.{UNFINISHED}");
+    let journal = format!("{copy}-journal");
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let ours = entry
             .file_name()
             .to_str()
-            .is_some_and(|n| n.ends_with(&suffix));
+            .is_some_and(|n| n.ends_with(&copy) || n.ends_with(&journal));
         let left = || {
             let written = entry.metadata().and_then(|m| m.modified()).ok()?;
             Some(written.elapsed().ok()? > UNFINISHED_KEEP)

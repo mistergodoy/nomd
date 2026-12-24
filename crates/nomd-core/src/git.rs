@@ -21,8 +21,22 @@
 //! its branch and be definitive in silence, and `nomd init` would make a
 //! second database. The others give `None` either way.
 
+//! A git that never ends (a stuck `core.fsmonitor` hook, a network drive
+//! gone) would hold a hook to the limit of its harness, which kills it and
+//! takes nothing from it (#629). So a hook sets the moment by which all its
+//! git calls must have ended ([`end_by`]): one that has not by then is
+//! killed, and the others do not start. Such a call failed: [`read`] and
+//! [`list_files`] give [`Failed`], the others what they give outside git,
+//! and [`cut_short`] says that it happened, so that nothing read then is
+//! taken for what the worktree holds. A command and the MCP server set
+//! none: there a large repository may take its time.
+
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{OnceLock, mpsc};
+use std::time::{Duration, Instant};
 
 #[cfg(test)]
 #[path = "../tests/common/git_env.rs"]
@@ -45,6 +59,99 @@ pub(crate) fn git() -> Command {
     git_env::without_callers_git_env(&mut cmd);
     cmd.env("GIT_OPTIONAL_LOCKS", "0");
     cmd
+}
+
+/// When every git call of this process must have ended ([`end_by`]).
+static END_BY: OnceLock<Instant> = OnceLock::new();
+/// Whether one did not ([`cut_short`]).
+static CUT_SHORT: AtomicBool = AtomicBool::new(false);
+
+/// Every git call of this process ends by `until` (#629), for its whole
+/// life: for a hook, whose harness kills it at a limit. The first call
+/// sets it.
+pub fn end_by(until: Instant) {
+    let _ = END_BY.set(until);
+}
+
+/// Whether a git call of this process was killed, or not made, for the
+/// moment [`end_by`] set.
+pub fn cut_short() -> bool {
+    CUT_SHORT.load(Ordering::SeqCst)
+}
+
+/// What `cmd` wrote and how it ended, as std's `output`, by the moment
+/// [`end_by`] set.
+fn output(cmd: &mut Command) -> io::Result<Output> {
+    output_by(cmd, END_BY.get().copied())
+}
+
+fn output_by(cmd: &mut Command, until: Option<Instant>) -> io::Result<Output> {
+    let Some(at) = until else {
+        return cmd.output();
+    };
+    if Instant::now() >= at {
+        return Err(out_of_time());
+    }
+    let child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    collect(child, until)
+}
+
+/// What `child` writes in its pipes and how it ends; killed at `until`.
+fn collect(mut child: Child, until: Option<Instant>) -> io::Result<Output> {
+    let Some(until) = until else {
+        return child.wait_with_output();
+    };
+    let left = || until.saturating_duration_since(Instant::now());
+    // Not joined: what git started (an fsmonitor hook) may outlive it with
+    // the pipes open.
+    let stdout = read_aside(child.stdout.take());
+    let stderr = read_aside(child.stderr.take());
+    if let Ok(stdout) = stdout.recv_timeout(left())
+        && let Ok(stderr) = stderr.recv_timeout(left())
+    {
+        let (stdout, stderr) = (stdout?, stderr?);
+        // Its pipes closed, it is ending.
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
+            if left().is_zero() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    // Not waited for: one stuck in the system may not die at once.
+    let _ = child.kill();
+    let _ = child.try_wait();
+    Err(out_of_time())
+}
+
+/// Reads `pipe` to its end in a thread of its own.
+fn read_aside(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<io::Result<Vec<u8>>> {
+    let (to, from) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut all = Vec::new();
+        let read = pipe.map_or(Ok(0), |mut p| p.read_to_end(&mut all));
+        let _ = to.send(read.map(|_| all));
+    });
+    from
+}
+
+fn out_of_time() -> io::Error {
+    CUT_SHORT.store(true, Ordering::SeqCst);
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "it did not end in the time a hook has for git",
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,21 +182,21 @@ pub struct Failed {
     pub why: String,
 }
 
+/// [`answer_bytes`], as text.
+fn answer(dir: &Path, args: &[&str]) -> Result<Option<String>, Failed> {
+    Ok(answer_bytes(dir, args)?.map(|out| String::from_utf8_lossy(&out).into_owned()))
+}
+
 /// Stdout of a git command in `dir`, telling its failures apart: `None`
 /// when there is no worktree there. Git's messages are read in English
 /// (`LC_ALL`), so that the two that say so are known. When git says
 /// anything else, or does not run, the `.git` entries say whether there is
 /// a repository ([`crate::location::in_repository`]): with none, a machine
 /// without git, or with a configuration git cannot read, is outside git.
-fn answer(dir: &Path, args: &[&str]) -> Result<Option<String>, Failed> {
-    let why = match git()
-        .args(args)
-        .current_dir(dir)
-        .env("LC_ALL", "C")
-        .output()
-    {
+fn answer_bytes(dir: &Path, args: &[&str]) -> Result<Option<Vec<u8>>, Failed> {
+    let why = match output(git().args(args).current_dir(dir).env("LC_ALL", "C")) {
         Ok(out) if out.status.success() => {
-            return Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()));
+            return Ok(Some(out.stdout));
         }
         Ok(out) => {
             let said = String::from_utf8_lossy(&out.stderr).trim().to_owned();
@@ -107,6 +214,7 @@ fn answer(dir: &Path, args: &[&str]) -> Result<Option<String>, Failed> {
         }
         // A worktree removed under a session: the error is of the folder.
         Err(_) if !dir.is_dir() => "the folder is not there".to_owned(),
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => e.to_string(),
         Err(e) => format!("it could not be run ({e})"),
     };
     if !crate::location::in_repository(dir) {
@@ -131,7 +239,7 @@ fn run_raw(dir: &Path, args: &[&str]) -> Option<String> {
 /// Stdout as git wrote it, byte for byte: on Unix a path is any bytes,
 /// and read as text one that is not UTF-8 would come back another (#421).
 fn run_bytes(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let out = git().args(args).current_dir(dir).output().ok()?;
+    let out = output(git().args(args).current_dir(dir)).ok()?;
     if !out.status.success() {
         return None;
     }
@@ -173,31 +281,54 @@ pub fn info(dir: &Path) -> Option<GitInfo> {
     read(dir).ok().flatten()
 }
 
+/// An option `git rev-parse` does not know, which it writes as it came, on
+/// a line of its own: between two paths, it says where the first ends.
+const BETWEEN: &str = "--nomd-between";
+
+/// The two paths of a `git rev-parse` with [`BETWEEN`] between them, byte
+/// for byte: each ends with the line break git writes after it, and may
+/// have others, or end in a space (#634).
+fn two_paths(out: &[u8]) -> Option<(PathBuf, PathBuf)> {
+    let between = format!("\n{BETWEEN}\n");
+    let at = out
+        .windows(between.len())
+        .position(|w| w == between.as_bytes())?;
+    let (first, second) = (&out[..at], &out[at + between.len()..]);
+    let second = second.strip_suffix(b"\n").unwrap_or(second);
+    (!first.is_empty() && !second.is_empty()).then(|| {
+        (
+            path_from_bytes(first.to_vec()),
+            path_from_bytes(second.to_vec()),
+        )
+    })
+}
+
 /// What git says about `dir`: `None` when it is not inside a git worktree,
 /// and [`Failed`] when it is in a repository and git did not answer.
 pub fn read(dir: &Path) -> Result<Option<GitInfo>, Failed> {
-    let Some(paths) = answer(
+    // Both in one call: every hook makes it.
+    let Some(paths) = answer_bytes(
         dir,
         &[
             "rev-parse",
             "--path-format=absolute",
             "--git-common-dir",
+            BETWEEN,
             "--show-toplevel",
         ],
     )?
     else {
         return Ok(None);
     };
-    let mut lines = paths.trim().lines();
-    let (Some(common_dir), Some(toplevel)) = (lines.next(), lines.next()) else {
+    let Some((common_dir, toplevel)) = two_paths(&paths) else {
         return Ok(None);
     };
     let branch = answer(dir, &["branch", "--show-current"])?
         .map(|b| b.trim().to_owned())
         .filter(|b| !b.is_empty());
     Ok(Some(GitInfo {
-        common_dir: PathBuf::from(common_dir),
-        toplevel: PathBuf::from(toplevel),
+        common_dir,
+        toplevel,
         branch,
     }))
 }
@@ -291,7 +422,7 @@ pub fn grep(dir: &Path, texts: &[&str]) -> Option<Vec<(String, usize, String)>> 
     for t in texts {
         cmd.args(["-e", t]);
     }
-    let out = cmd.current_dir(dir).output().ok()?;
+    let out = output(cmd.current_dir(dir)).ok()?;
     // 1: no line has them.
     if !out.status.success() && out.status.code() != Some(1) {
         return None;
@@ -324,15 +455,13 @@ pub fn grep(dir: &Path, texts: &[&str]) -> Option<Vec<(String, usize, String)>> 
 /// exist. `None` when git does not answer (outside a repository, or no
 /// git).
 pub fn ignored(dir: &Path, path: &str) -> Option<bool> {
-    let status = git()
-        .args(["check-ignore", "-q", "--no-index", "--", path])
-        .current_dir(dir)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .ok()?;
-    match status.code() {
+    let out = output(
+        git()
+            .args(["check-ignore", "-q", "--no-index", "--", path])
+            .current_dir(dir),
+    )
+    .ok()?;
+    match out.status.code() {
         Some(0) => Some(true),
         Some(1) => Some(false),
         _ => None,
@@ -1016,7 +1145,6 @@ fn picked_into(dir: &Path, branch: &str) -> Vec<String> {
 /// commit all zeros for a bare diff.
 fn patch_ids(dir: &Path, patches: &str) -> Option<Vec<(String, String)>> {
     use std::io::Write as _;
-    use std::process::Stdio;
     if patches.trim().is_empty() {
         return None;
     }
@@ -1033,7 +1161,7 @@ fn patch_ids(dir: &Path, patches: &str) -> Option<Vec<(String, String)>> {
     let mut stdin = child.stdin.take()?;
     let input = patches.to_owned();
     let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
-    let out = child.wait_with_output().ok()?;
+    let out = collect(child, END_BY.get().copied()).ok()?;
     writer.join().ok()?.ok()?;
     if !out.status.success() {
         return None;
@@ -1092,11 +1220,12 @@ pub fn head_moves(dir: &Path, old: &str, new: &str, max: usize) -> Vec<String> {
 
 /// Whether commit `a` is contained in `b`.
 pub fn is_ancestor(dir: &Path, a: &str, b: &str) -> bool {
-    git()
-        .args(["merge-base", "--is-ancestor", a, b])
-        .current_dir(dir)
-        .output()
-        .is_ok_and(|o| o.status.success())
+    output(
+        git()
+            .args(["merge-base", "--is-ancestor", a, b])
+            .current_dir(dir),
+    )
+    .is_ok_and(|o| o.status.success())
 }
 
 /// The branch the repository treats as base: `origin/HEAD` when known,
@@ -1147,5 +1276,93 @@ mod tests {
             ]
         );
         assert!(parse_worktree_list(b"").is_empty());
+    }
+
+    /// #629: a git that does not end is killed at the moment given, and
+    /// none starts after it; one that ends in time gives what it wrote,
+    /// however much, and its failure.
+    #[test]
+    fn a_git_that_does_not_end_is_cut_short() {
+        // Waits for the input that never comes.
+        let mut stuck = git()
+            .args(["hash-object", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = stuck.stdin.take();
+        let from = Instant::now();
+        let e = collect(stuck, Some(from + Duration::from_millis(300))).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        assert!(from.elapsed() < Duration::from_secs(20), "{from:?}");
+        assert!(cut_short());
+        drop(input);
+
+        let e = output_by(git().arg("--version"), Some(Instant::now())).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+
+        let soon = || Some(Instant::now() + Duration::from_secs(60));
+        let help = output_by(git().args(["help", "-a"]), soon()).unwrap();
+        assert!(help.status.success());
+        assert_eq!(
+            help.stdout,
+            output_by(git().args(["help", "-a"]), None).unwrap().stdout
+        );
+        let bad = output_by(git().arg("no-such-command"), soon()).unwrap();
+        assert!(!bad.status.success() && !bad.stderr.is_empty(), "{bad:?}");
+    }
+
+    /// #634: a root with a line break in its name, or a space at its end,
+    /// is that root.
+    #[test]
+    fn two_paths_of_one_call_are_read_whole() {
+        let two = |out: &str| two_paths(out.as_bytes());
+        let paths = |a: &str, b: &str| Some((PathBuf::from(a), PathBuf::from(b)));
+        assert_eq!(
+            two("/r/m/.git\n--nomd-between\n/r/w\n"),
+            paths("/r/m/.git", "/r/w")
+        );
+        assert_eq!(
+            two("/r/m\nx/.git\n--nomd-between\n/r/w\ny \n"),
+            paths("/r/m\nx/.git", "/r/w\ny ")
+        );
+        assert_eq!(two("/r/m/.git\n--nomd-between\n"), None);
+        assert_eq!(two(""), None);
+    }
+
+    /// #634: what git answers in such a worktree (no such name on
+    /// Windows).
+    #[cfg(unix)]
+    #[test]
+    fn a_worktree_with_a_line_break_in_its_name_is_read_whole() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let (main, other) = (root.join("main\nrepo"), root.join("work\ntree "));
+        std::fs::create_dir(&main).unwrap();
+        let run = |args: &[&str]| {
+            let out = git().args(args).current_dir(&main).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+        };
+        run(&["init", "-q", "-b", "main"]);
+        run(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "a",
+        ]);
+        let to = other.to_str().unwrap();
+        run(&["worktree", "add", "-q", "-b", "w", to]);
+        for (dir, branch) in [(&main, "main"), (&other, "w")] {
+            let info = info(dir).unwrap();
+            assert_eq!(info.common_dir, main.join(".git"));
+            assert_eq!(&info.toplevel, dir);
+            assert_eq!(info.branch.as_deref(), Some(branch));
+        }
     }
 }

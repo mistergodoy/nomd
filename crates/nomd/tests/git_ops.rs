@@ -3711,3 +3711,84 @@ fn a_git_that_does_not_answer_is_not_a_folder_outside_git() {
     ok_env(plain.path(), &["add", "Kept"], None, no_git);
     assert!(plain.path().join(".nomd").join("state.db").is_file());
 }
+
+/// #629: a git that does not end (here `git status`, held by the
+/// `core.fsmonitor` hook it runs) holds a hook no longer than the time it
+/// has for git: the context goes out all the same, the start says so, and
+/// what git did not say is not taken for a worktree with nothing changed.
+#[test]
+fn a_git_that_does_not_end_does_not_hold_the_hook() {
+    let tmp = repo();
+    let d = tmp.path();
+    ok(d, &["add", "Parser of the files"]);
+    let outside = tempfile::tempdir().unwrap();
+    let gates = outside.path().join("gates");
+    std::fs::create_dir(&gates).unwrap();
+    for open in ["git-ends-soon", "start-decides", "start-ends"] {
+        std::fs::write(gates.join(format!("{open}.go")), "").unwrap();
+    }
+    let env: GitEnv<'_> = &[("NOMD_TEST_GATES", &gates)];
+    let files = || -> (Option<String>, Option<String>, Option<String>) {
+        rusqlite::Connection::open(d.join(".git/nomd/state.db"))
+            .unwrap()
+            .query_row(
+                "SELECT start_files, files, last_prompt FROM sessions",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+    };
+    let hook = |event: &str, more: serde_json::Value, env: GitEnv<'_>| {
+        let from = std::time::Instant::now();
+        let out = hook_run_env(d, event, "cc-1", more, env);
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(0), "{said}{err}");
+        (said, err, from.elapsed())
+    };
+    std::fs::write(d.join("before.txt"), "").unwrap();
+    hook(
+        "session-start",
+        serde_json::json!({"source": "startup"}),
+        &[],
+    );
+    hook("prompt", serde_json::json!({"prompt": "first"}), &[]);
+    std::fs::write(d.join("own.txt"), "").unwrap();
+    hook("stop", serde_json::json!({}), &[]);
+    let read = (Some("before.txt".into()), Some("own.txt".into()));
+    let (start, own, _) = files();
+    assert_eq!((start, own), read);
+
+    // Longer than a hook may take, so that only the cut ends it in time.
+    let stuck = outside.path().join("stuck.sh");
+    std::fs::write(&stuck, "#!/bin/sh\nsleep 40\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = format!("'{}'", stuck.to_str().unwrap().replace('\\', "/"));
+    git(d, &["config", "core.fsmonitor", &path]);
+    std::fs::write(d.join("later.txt"), "").unwrap();
+
+    let within = std::time::Duration::from_secs(25);
+    let (said, err, took) = hook("prompt", serde_json::json!({"prompt": "see #1"}), env);
+    assert!(took < within, "{took:?}");
+    assert!(said.contains("Parser of the files"), "{said}");
+    assert!(err.contains("git did not end in the time"), "{err}");
+    let (start, own, prompt) = files();
+    assert_eq!((start, own), read);
+    assert_eq!(prompt.as_deref(), Some("see #1"));
+
+    let more = serde_json::json!({"source": "resume"});
+    let (said, _, took) = hook("session-start", more, env);
+    assert!(took < within, "{took:?}");
+    assert!(said.contains("git did not end in the time"), "{said}");
+
+    // Unstuck, the next hook records what it left.
+    git(d, &["config", "--unset", "core.fsmonitor"]);
+    hook("prompt", serde_json::json!({"prompt": "on"}), &[]);
+    let (start, own, _) = files();
+    let seen = format!("{}\n{}", start.unwrap(), own.unwrap());
+    assert!(seen.contains("later.txt"), "{seen}");
+}

@@ -778,6 +778,36 @@ impl Store {
         Ok(())
     }
 
+    /// [`Store::note_activity`] of a hook whose git did not end in time
+    /// (#629, [`crate::git::cut_short`]): the message and the transcript.
+    /// What it read of HEAD and the files is no sign of what they are: an
+    /// empty list would take from the session the files it changed, or make
+    /// every change of the worktree its own. They wait for the next hook.
+    pub fn note_without_git(
+        &mut self,
+        prompt: Option<&str>,
+        transcript: Option<&str>,
+    ) -> Result<()> {
+        let Some(id) = self.actor().session_id else {
+            return Ok(());
+        };
+        self.check_atomic()?;
+        let prompt = prompt
+            .map(|p| cut(&crate::secrets::mask(p), PROMPT_CHARS))
+            .filter(|p| !p.is_empty());
+        let transcript = transcript.map(str::trim).filter(|t| !t.is_empty());
+        self.connection().execute(
+            &format!(
+                "UPDATE sessions SET activity_at = {NOW},
+                        last_prompt = coalesce(?1, last_prompt),
+                        transcript = coalesce(?2, transcript)
+                  WHERE id = ?3"
+            ),
+            params![prompt, transcript, id],
+        )?;
+        Ok(())
+    }
+
     /// HEAD is `head`, made by `git commit --amend` from each of `amended`
     /// in turn (newest first, `git::amended_from`): if the handoff named one
     /// of them, it names `head` now (#190). The commit was rewritten, not

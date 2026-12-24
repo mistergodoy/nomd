@@ -38,6 +38,21 @@ fn backups_are_consistent_copies_and_rotate() {
     );
 }
 
+/// #765: the name the rotation freed is not taken again within the second,
+/// where the new copy would count as the oldest and be removed at once.
+#[test]
+fn the_copy_just_made_is_never_the_one_rotated() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(&tmp.path().join("state.db"), Actor::default()).unwrap();
+    let dir = db::backup_dir(s.connection()).unwrap();
+    for keep in [2, 2, 2, 1, 1, 1] {
+        let made = db::backup(s.connection(), "manual", keep).unwrap();
+        let kept = db::backups(&dir, "manual").unwrap();
+        assert_eq!(kept.first(), Some(&made), "{kept:?}");
+        assert!(kept.len() <= keep, "{kept:?}");
+    }
+}
+
 #[test]
 fn backups_sort_by_time_then_counter() {
     let tmp = tempfile::tempdir().unwrap();
@@ -158,7 +173,8 @@ fn a_copy_stopped_midway_is_no_backup() {
 }
 
 /// #298: the half copy of a process that died does not count as the day's
-/// backup; it is removed once no process can still be writing it.
+/// backup; it is removed, with its journal (#754), once no process can
+/// still be writing it.
 #[test]
 fn a_half_copy_left_behind_is_not_the_backup_of_the_day() {
     let tmp = tempfile::tempdir().unwrap();
@@ -166,23 +182,29 @@ fn a_half_copy_left_behind_is_not_the_backup_of_the_day() {
     let conn = s.connection();
     let dir = db::backup_dir(conn).unwrap();
     std::fs::create_dir_all(&dir).unwrap();
-    let (old, recent) = (
+    let old = [
         "daily-29991231-000000.db.tmp",
+        "daily-29991231-000000.db.tmp-journal",
+    ];
+    let recent = [
         "daily-29991231-000001.db.tmp",
-    );
-    for name in [old, recent] {
+        "daily-29991231-000001.db.tmp-journal",
+    ];
+    for name in old.iter().chain(&recent) {
         std::fs::write(dir.join(name), "half").unwrap();
     }
-    std::fs::File::options()
-        .write(true)
-        .open(dir.join(old))
-        .unwrap()
-        .set_modified(SystemTime::now() - Duration::from_secs(2 * 60 * 60))
-        .unwrap();
+    for name in old {
+        std::fs::File::options()
+            .write(true)
+            .open(dir.join(name))
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(2 * 60 * 60))
+            .unwrap();
+    }
 
     let made = db::daily_backup(conn).unwrap().expect("still due");
     let made = made.file_name().unwrap().to_str().unwrap();
-    assert_eq!(names(&dir), [made, recent]);
+    assert_eq!(names(&dir), [made, recent[0], recent[1]]);
 }
 
 /// #298: backups at the same moment each get their own name, and are whole.
