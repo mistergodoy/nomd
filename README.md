@@ -440,7 +440,10 @@ main` after an init on `master`), `nomd verify --fix` follows the rename;
   secrets masked, to Anthropic's `count_tokens` (free; a Claude Console key
   in `ANTHROPIC_API_KEY`, set for this command only: Claude Code reads the
   same variable) and prints the error by kind of text and the ratio to write
-  in the code. `--model` picks the tokenizer.
+  in the code. `--model` picks the tokenizer. `--file` counts files too, to
+  compare: with `--send`, their contents are sent as well, masked the same
+  way. `NOMD_COUNT_TOKENS_URL` changes the address the texts go to, and the
+  key goes there with them.
 
 ## Install
 

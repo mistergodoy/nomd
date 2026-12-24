@@ -459,7 +459,10 @@ branch base main` a troca à mão.
   Anthropic (grátis; chave do Claude Console em `ANTHROPIC_API_KEY`, definida
   só para este comando: o Claude Code lê a mesma variável) e imprime o erro
   por tipo de texto e a razão para escrever no código. `--model` escolhe o
-  tokenizador.
+  tokenizador. `--file` conta também arquivos, para comparar: com `--send`, o
+  conteúdo deles também é enviado, mascarado do mesmo jeito.
+  `NOMD_COUNT_TOKENS_URL` muda o endereço para onde os textos vão, e a chave
+  vai junto.
 
 ## Instalação
 

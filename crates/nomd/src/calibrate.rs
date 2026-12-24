@@ -35,7 +35,8 @@
 //! - `ANTHROPIC_API_KEY`: a key of the Claude Console. Set it for this
 //!   command only: Claude Code reads the same variable, and would use the
 //!   key instead of the subscription.
-//! - `NOMD_COUNT_TOKENS_URL`: the endpoint (default the API's; tests).
+//! - `NOMD_COUNT_TOKENS_URL`: the endpoint (default the API's; tests). The
+//!   texts and the key go to it.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
