@@ -569,7 +569,8 @@ fn kimi_codes_compaction_fork_and_stop() {
 /// second run, and says of an `.agents/mcp.json` ZCode then ignores; its
 /// server points to the guide the start brings. ZCode's hooks work with its
 /// input, and a call in the session `_meta` names; a subagent, a session of
-/// its own to ZCode, gets its guide, opens none of nomd's, and its call is
+/// its own to ZCode, gets its guide and the rules its shell commands
+/// trigger (#795), opens none of nomd's, and its call is
 /// its parent session's, as its agent.
 #[test]
 fn zcodes_files_hooks_and_server() {
@@ -671,6 +672,23 @@ fn zcodes_files_hooks_and_server() {
         Value::Null
     );
     assert_eq!(z(child, "stop", "Stop", json!({})), Value::Null);
+    // The rules of its shell commands (#795): each time, since no session
+    // records them given; the main conversation gets them once.
+    let run = |session: &str, command: &str| {
+        let call = json!({"tool_name": "Bash", "tool_use_id": "call_1",
+                          "tool_input": {"command": command}});
+        z(session, "pre-tool-use", "PreToolUse", call)
+    };
+    for session in [child, child, "sess_workflow_w1", "sess_a"] {
+        let rules = run(session, "git tag v1.2");
+        assert!(
+            context(&rules).contains("Tag only from main"),
+            "{session}: {rules}"
+        );
+    }
+    assert_eq!(run("sess_a", "git tag v1.3"), Value::Null);
+    assert_eq!(run(child, "git status"), Value::Null);
+    assert_eq!(run("sess_unknown", "git tag v1.2"), Value::Null);
 
     let (mut server, init) = Server::start(d, &db, &["--harness", "zcode"], &[]);
     let instructions = init["instructions"].as_str().unwrap();

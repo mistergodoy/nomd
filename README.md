@@ -810,7 +810,9 @@ ZCode gets what Claude Code gets: the start, also after a compaction, the
 context of each message, the rules before shell commands (the first
 rule with a command trigger adds that hook, which ZCode asks you to trust) and the handoff asked for at
 the end of a turn. Each tool call names its session in `_meta`, and a
-subagent's its parent's too, where it works under its own id. What waits on
+subagent's its parent's too, where it works under its own id. ZCode's hooks
+do not say whose subagent it is, so a subagent gets a rule with a command
+trigger before every command that matches it, not only the first. What waits on
 you is not shown at the end of a turn; `nomd web` and `todo` have it. ZCode has no
 hook for the end of a session: one stays open until a start's `verify` ends
 it, a day later.

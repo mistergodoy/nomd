@@ -979,7 +979,8 @@ fn handle(
     let explicit = place.explicit;
     let (path, mut store, cwd) = open(place, session, until, wait.whole)?;
     // A subagent that is a session of its own (ZCode, #652): its guide, and
-    // nothing else. No session of nomd's: its tool calls work in its
+    // nothing else here (the rules before its shell commands came above,
+    // `command_rules`). No session of nomd's: its tool calls work in its
     // parent's (`harness::session_from_meta`).
     if harness.child_session(session) {
         return Ok(match event {
@@ -2297,6 +2298,11 @@ pub(crate) fn take_compactions(db: &Path, store: &mut Store, session: Option<&st
 /// for a command no rule names. A session the hooks did not open, or a
 /// call without a command (a Monitor on a WebSocket), gets nothing.
 ///
+/// But for a subagent that is a session of its own (ZCode,
+/// [`Harness::child_session`]): nomd has no session of it, and its hook
+/// does not name its parent's (#795). It gets the rules with nothing
+/// recorded, so before every command they match, not once.
+///
 /// It also records the conversation of each run of nomd the command has,
 /// a subagent's or the main one's (#525, `nomd_core::shell_calls`): the
 /// nomd it starts knows the session from its environment, not the
@@ -2320,7 +2326,7 @@ fn command_rules(
         return Ok(None);
     };
     let (mut store, _) = open_without_git(cwd, db, session, until)?;
-    if store.attach_session(session)?.is_none() {
+    if store.attach_session(session)?.is_none() && !harness.child_session(session) {
         return Ok(None);
     }
     store.set_agent(input.agent_id.clone());

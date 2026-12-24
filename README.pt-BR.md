@@ -828,7 +828,9 @@ compactação, o contexto de cada mensagem, as regras antes dos comandos de
 shell (a primeira regra com gatilho de comando acrescenta esse hook, que o
 ZCode pede para você confiar) e o pedido de handoff no fim do turno. Cada chamada de ferramenta
 nomeia a sessão dela no `_meta`, e a de um subagente também a de quem o
-abriu, onde ele trabalha com um id próprio. O que espera por você não aparece
+abriu, onde ele trabalha com um id próprio. Os hooks do ZCode não dizem de
+quem é o subagente; por isso ele recebe uma regra com gatilho de comando antes
+de cada comando que casa com ela, e não só do primeiro. O que espera por você não aparece
 no fim do turno; está no `nomd web` e no `todo`. O ZCode não tem hook de fim de
 sessão: ela fica aberta até que o `verify` de um início a encerre, um dia
 depois.
