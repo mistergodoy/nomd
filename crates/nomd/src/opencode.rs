@@ -25,7 +25,10 @@
 //! - `shell.hook("create.before")`: the agent's commands go without the
 //!   session of a harness that started OpenCode, so that their
 //!   `OPENCODE_SESSION_ID` decides (#655);
-//! - the event `session.deleted`, and the plugin's end: SessionEnd.
+//! - the event `session.deleted`, and the plugin's end: SessionEnd;
+//! - `session.hook("compaction")` and the events of a turn that failed or was
+//!   interrupted (#790): what tells the plugin to look for a compaction, and
+//!   that a turn with no idle hook is over.
 //!
 //! A subagent is a session of its own in OpenCode (`parentID`). For nomd it
 //! is its parent's subagent, as in every other harness: the plugin gives

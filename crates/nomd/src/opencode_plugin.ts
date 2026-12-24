@@ -17,8 +17,15 @@ const TIMEOUT_MS = 30_000
 // commands would take for their own.
 const INHERITED = ["NOMD_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "KIMI_CODE_SESSION_ID", "CODEX_SESSION_ID"]
 
-// Runs one of nomd's hooks: its output, or why it failed. Never rejects.
-function run(event, input) {
+// Runs one of nomd's hooks: its output, or why it failed, which also goes to
+// OpenCode's log. Never rejects.
+async function run(event, input) {
+  const result = await execute(event, input)
+  if (result.error) console.error(`nomd: ${event}: ${result.error}`)
+  return result
+}
+
+function execute(event, input) {
   return new Promise((resolve) => {
     let done = false
     let timer
@@ -74,8 +81,14 @@ export default {
     const known = new Map()
     // Context waiting for the session's next step.
     const pending = new Map()
-    // Sessions compacted since their last step.
-    const compacted = new Set()
+    // Starts under way: whoever needs the session meanwhile waits for it.
+    const starting = new Map()
+    // Starts that failed, with their source: tried again at the next message.
+    const failed = new Map()
+    // Sessions whose conversation may have been compacted since looked at.
+    const suspect = new Set()
+    // The compaction each session's conversation begins with, as last seen.
+    const seen = new Map()
     // Sessions forked here, with no start of their own yet.
     const forked = new Set()
     // Sessions already asked for their handoff in this turn.
@@ -92,10 +105,6 @@ export default {
     // Runs a hook of a session, its context left for the next step.
     const hook = async (event, sessionID, input) => {
       const result = await run(event, input)
-      if (result.error) {
-        console.error(`nomd: ${event}: ${result.error}`)
-        return result
-      }
       const text = result.output?.hookSpecificOutput?.additionalContext
       if (text) push(sessionID, { text })
       return result
@@ -112,26 +121,52 @@ export default {
       return { session_id: root.id, cwd, agent_id: sessionID, agent_type: info.agent ?? "subagent" }
     }
 
-    // Opens the session for nomd, once, and again after a compaction.
-    const begin = async (sessionID) => {
-      const compact = compacted.delete(sessionID)
+    // The compaction a conversation begins with, if it was ever compacted:
+    // OpenCode gives it from the last one on.
+    const compactionOf = ([first]) =>
+      first?.type === "compaction" && first.status === "completed" ? first.id : undefined
+
+    // Whether the session was compacted since its start was last given. Read
+    // from the conversation: the event of its end can come after the step.
+    const compacted = async (sessionID) => {
+      if (!suspect.has(sessionID)) return false
+      const id = compactionOf(await ctx.session.context({ sessionID }))
+      // Still being written, or failed: looked at again in the next step.
+      if (!id || id === seen.get(sessionID)) return false
+      suspect.delete(sessionID)
+      seen.set(sessionID, id)
+      return true
+    }
+
+    // Opens the session for nomd, once, and again after a compaction or a
+    // start that failed.
+    const begin = (sessionID) => {
+      const running = starting.get(sessionID)
+      if (running) return running
+      const start = open(sessionID).finally(() => starting.delete(sessionID))
+      starting.set(sessionID, start)
+      return start
+    }
+
+    const open = async (sessionID) => {
       const before = known.get(sessionID)
-      if (before && !compact) return before
+      let source = before && ((await compacted(sessionID)) ? "compact" : failed.get(sessionID))
+      if (before && !source) return before
       const input = before ?? (await place(sessionID))
-      // Another call began it meanwhile (two of its subagents starting).
-      if (!before && known.has(sessionID)) return known.get(sessionID)
-      known.set(sessionID, input)
-      if (input.agent_id) {
-        if (!known.has(input.session_id)) await begin(input.session_id)
-        await hook("subagent-start", sessionID, input)
-        return input
-      }
-      let source = "compact"
-      if (!compact) {
+      // A subagent's start goes into its parent's session, open by then.
+      if (input.agent_id) await begin(input.session_id)
+      if (!source) {
+        const messages = await ctx.session.context({ sessionID })
+        seen.set(sessionID, compactionOf(messages))
         if (forked.delete(sessionID)) source = "fork"
-        else source = (await ctx.session.context({ sessionID })).length > 0 ? "resume" : "startup"
+        else source = messages.length > 0 ? "resume" : "startup"
       }
-      await hook("session-start", sessionID, { ...input, source })
+      known.set(sessionID, input)
+      const result = input.agent_id
+        ? await hook("subagent-start", sessionID, input)
+        : await hook("session-start", sessionID, { ...input, source })
+      if (result.error) failed.set(sessionID, source)
+      else failed.delete(sessionID)
       return input
     }
 
@@ -139,7 +174,7 @@ export default {
     const finish = async (sessionID) => {
       const input = known.get(sessionID)
       known.delete(sessionID)
-      for (const kept of [pending, compacted, forked, asked, working]) kept.delete(sessionID)
+      for (const kept of [pending, failed, suspect, seen, forked, asked, working]) kept.delete(sessionID)
       if (input) await run(input.agent_id ? "subagent-stop" : "session-end", input)
     }
 
@@ -185,10 +220,18 @@ export default {
       }),
     )
 
+    // Before a summary is written, also one written ahead in the background.
+    await ctx.session.hook(
+      "compaction",
+      safely("compaction", (event) => {
+        if (known.has(event.sessionID)) suspect.add(event.sessionID)
+      }),
+    )
+
     await ctx.session.hook(
       "experimental.step",
       safely("step", async (event) => {
-        if (compacted.has(event.sessionID)) await begin(event.sessionID)
+        if (suspect.has(event.sessionID)) await safely("compaction", begin)(event.sessionID)
         const messages = pending.get(event.sessionID)
         pending.delete(event.sessionID)
         if (messages) event.messages.push(...messages)
@@ -242,12 +285,15 @@ export default {
 
     const events = new AbortController()
     const listen = safely("events", async () => {
-      const types = ["session.compaction.ended", "session.deleted"]
+      const types = ["session.execution.failed", "session.execution.interrupted", "session.deleted"]
       for await (const event of ctx.event.subscribe({ types, signal: events.signal })) {
         const sessionID = event.data?.sessionID
         if (!known.has(sessionID)) continue
-        if (event.type === "session.compaction.ended") compacted.add(sessionID)
-        else await finish(sessionID)
+        // One stopped by OpenCode's own end goes on when it is back.
+        if (event.data.reason === "shutdown") continue
+        // A turn that fails or is interrupted ends with no idle hook.
+        if (event.type === "session.deleted" || known.get(sessionID).agent_id) await finish(sessionID)
+        else working.delete(sessionID)
       }
     })
     void listen()
