@@ -1869,7 +1869,7 @@ impl Nomd {
                     ));
                 }
                 Some(Err(e)) => warn = crate::similar::not_run(kind, &e),
-                None => {}
+                None => warn = crate::similar::unknown_judge(kind),
             }
             let written = self.with(true, |s| {
                 // A decision that diverges from the objective goes to the

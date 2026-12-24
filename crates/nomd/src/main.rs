@@ -1990,7 +1990,7 @@ fn dispatch(
                         anyhow::bail!("{}", similar::objective_not_run(&e, similar::Act::Create));
                     }
                     Some(Err(e)) => warn = similar::not_run(kind, &e),
-                    None => {}
+                    None => warn = similar::unknown_judge(kind),
                 }
                 // A decision that diverges from the objective goes to the owner
                 // in the same write (#668); with no judge, the agent's reading
@@ -2201,6 +2201,7 @@ fn dispatch(
                     if c.objective.is_some() {
                         outln!("the project objective");
                     }
+                    out!("{}", similar::unknown_judge(kind));
                     outln!("(no judge: close in words only)");
                 }
             }

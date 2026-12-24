@@ -73,8 +73,9 @@
 //!
 //! Same switch as the kind judge (`NOMD_KIND_JUDGE`, `NOMD_KIND_JUDGE_MODEL`,
 //! `NOMD_KIND_JUDGE_URL`): Jev by default, with `TYPESAFE_API_KEY`; with
-//! `off`, or `claude`, or without the key, no check. With no judge, while
-//! the project has an objective, the agent checks a new decision (the
+//! `off`, or `claude`, or without the key, no check; with an unknown value,
+//! none either, and the answer says so ([`unknown_judge`], #390). With no
+//! judge, while the project has an objective, the agent checks a new decision (the
 //! owner's answer of 20/12/2026 on #668): `create_item` and `nomd add`
 //! (and `update_item` and `nomd update` making an item a decision) refuse
 //! it without the agent's own reading against the objective
@@ -140,6 +141,7 @@ use nomd_core::{AskOwner, Choice, Item, Kind, NewItem, OwnerQuestion, Rule, Stor
 use serde_json::{Map, Value, json};
 
 use crate::judge::jev;
+use crate::kind_judge::{Which, picked_from_env};
 
 const JEV_URL: &str = "https://api.typesafe.ai/v1/systemone";
 const JEV_MODEL: &str = "jev-latest";
@@ -288,8 +290,7 @@ pub trait SimilarJudge {
 
 /// The judge the creation uses, if any.
 pub fn from_env() -> Option<Box<dyn SimilarJudge>> {
-    let choice = std::env::var("NOMD_KIND_JUDGE").unwrap_or_default();
-    if !matches!(choice.trim().to_ascii_lowercase().as_str(), "" | "jev") {
+    if picked_from_env() != Ok(Some(Which::Jev)) {
         return None;
     }
     let key = std::env::var("TYPESAFE_API_KEY").ok()?;
@@ -1160,6 +1161,18 @@ pub fn not_run(kind: Kind, why: &str) -> String {
         "the check for the same item already recorded"
     };
     format!("note: {what} did not run: {why}\n")
+}
+
+/// [`not_run`] when there is no judge because `NOMD_KIND_JUDGE` has an
+/// unknown value (#390); empty when it was turned off, or has no key. Not a
+/// judge that fails: a decision would then be refused while the project has
+/// an objective, where with no judge the agent's own reading does
+/// ([`undeclared`]).
+pub fn unknown_judge(kind: Kind) -> String {
+    picked_from_env()
+        .err()
+        .map(|why| not_run(kind, &why))
+        .unwrap_or_default()
 }
 
 /// Why a decision is not created, or an item not made one, or a candidate

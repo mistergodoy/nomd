@@ -12,7 +12,10 @@
 //!   the key, no judge;
 //! - `claude` or `haiku`: the Claude Code CLI, isolated as the topic judge
 //!   (`judge.rs`), model `haiku`;
-//! - `off`: no judge, the mechanical selection only.
+//!   Without the command, the judge fails with that reason;
+//! - `off`: no judge, the mechanical selection only;
+//! - anything else: the judge fails saying the value is unknown (#390), and
+//!   the message hook tells the conversation, as of any failure.
 //!
 //! `NOMD_RELEVANCE_MODEL` changes the model of the judge `NOMD_RELEVANCE`
 //! picks; `nomd context --judge` gives it to that judge too, and leaves
@@ -39,7 +42,8 @@ use nomd_core::context::{Candidate, RelevanceAsk, RelevanceJudge};
 use serde_json::{Map, Value, json};
 
 use crate::hook;
-use crate::judge::{answer_json, find_claude, jev, run_claude_within};
+use crate::judge::{CLAUDE_MISSING, answer_json, find_claude, jev, run_claude_within};
+use crate::kind_judge::unknown_value;
 
 const JEV_URL: &str = "https://api.typesafe.ai/v1/systemone";
 const JEV_MODEL: &str = "jev-latest";
@@ -108,20 +112,48 @@ pub enum Which {
 
 impl Which {
     /// The judge a value of `NOMD_RELEVANCE` picks: unset or `jev`, Jev;
-    /// `claude` or `haiku`, the CLI; `off` (or anything else), none.
-    fn picked(choice: &str) -> Option<Which> {
+    /// `claude` or `haiku`, the CLI; `off`, none. `Err`, an unknown value,
+    /// with what to say of it (#390).
+    fn picked(choice: &str) -> Result<Option<Which>, String> {
         match choice.trim().to_ascii_lowercase().as_str() {
-            "" | "jev" => Some(Which::Jev),
-            "claude" | "haiku" => Some(Which::Claude),
-            _ => None,
+            "" | "jev" => Ok(Some(Which::Jev)),
+            "claude" | "haiku" => Ok(Some(Which::Claude)),
+            "off" => Ok(None),
+            _ => Err(unknown_value("NOMD_RELEVANCE", choice)),
         }
+    }
+}
+
+/// A judge asked for that cannot run, and why: it fails with it, so the
+/// selection stays whole and the reason is told as any failure's (#390).
+struct Unavailable(String);
+
+impl RelevanceJudge for Unavailable {
+    fn relevant(&self, _: &RelevanceAsk<'_>) -> Result<Vec<String>, String> {
+        Err(self.0.clone())
+    }
+}
+
+/// The judge `NOMD_RELEVANCE` picks, answering by `by` if given. None when
+/// it is off, or is Jev without the key (no judge by default, #596); one
+/// that fails with the reason for an unknown value, or without the CLI it
+/// names (#390).
+fn picked_by(by: Option<Instant>) -> Option<Box<dyn RelevanceJudge>> {
+    let choice = std::env::var("NOMD_RELEVANCE").unwrap_or_default();
+    let which = match Which::picked(&choice) {
+        Ok(which) => which?,
+        Err(why) => return Some(Box::new(Unavailable(why))),
+    };
+    match (named_by(which, by), which) {
+        (Ok(judge), _) => Some(judge),
+        (Err(_), Which::Jev) => None,
+        (Err(why), Which::Claude) => Some(Box::new(Unavailable(why))),
     }
 }
 
 /// The judge `nomd context` uses, if any.
 pub fn from_env() -> Option<Box<dyn RelevanceJudge>> {
-    let choice = std::env::var("NOMD_RELEVANCE").unwrap_or_default();
-    named_by(Which::picked(&choice)?, None).ok()
+    picked_by(None)
 }
 
 /// When the relevance judge of a message hook that began at `began` must
@@ -141,8 +173,7 @@ pub(crate) fn deadline(began: Instant) -> Instant {
 /// asked ([`Time::declines`]): the mechanical selection goes, unfiltered,
 /// and the hook says so on stderr.
 pub(crate) fn from_env_by(by: Instant) -> Option<Box<dyn RelevanceJudge>> {
-    let choice = std::env::var("NOMD_RELEVANCE").unwrap_or_default();
-    named_by(Which::picked(&choice)?, Some(by)).ok()
+    picked_by(Some(by))
 }
 
 /// That judge, with the model the hook would give it (#377); `Err` says
@@ -215,7 +246,7 @@ impl Time {
 /// default, since a Jev model means nothing to the Claude CLI and the
 /// reverse.
 fn model_for(which: Which, choice: &str, model: Option<String>) -> Option<String> {
-    model.filter(|_| Which::picked(choice) == Some(which))
+    model.filter(|_| Which::picked(choice) == Ok(Some(which)))
 }
 
 /// Jev, if the key is set, answering within `time`.
@@ -239,7 +270,7 @@ fn claude(model: Option<String>, time: Time) -> Result<Box<dyn RelevanceJudge>, 
     let program = std::env::var_os("NOMD_JUDGE_CMD")
         .map(PathBuf::from)
         .or_else(find_claude)
-        .ok_or("the claude command was not found in the PATH (nor NOMD_JUDGE_CMD)")?;
+        .ok_or(CLAUDE_MISSING)?;
     Ok(Box::new(Claude {
         program,
         model: model.unwrap_or_else(|| CLAUDE_MODEL.to_owned()),
@@ -473,6 +504,7 @@ mod tests {
             ("claude", false, true),
             ("Haiku", false, true),
             ("off", false, false),
+            ("on", false, false),
         ] {
             assert_eq!(
                 model_for(Which::Jev, choice, model()).is_some(),

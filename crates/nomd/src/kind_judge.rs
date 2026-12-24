@@ -40,8 +40,11 @@
 //!   probability: its notes name the model that read (Haiku) and show no
 //!   number, and every reading other than the agent's is a note, since the
 //!   thresholds, measured on Jev's probabilities, have nothing to filter
-//!   there (#387);
-//! - `off`: no second opinion.
+//!   there (#387). Without the command, the answer says the check did not
+//!   run, and why;
+//! - `off`: no second opinion;
+//! - anything else: none either, and the answer says so ([`picked`], #390):
+//!   a value meant to turn the judge on (`on`, `true`) turned it off unseen.
 //!
 //! `NOMD_KIND_JUDGE_MODEL` changes the model, `NOMD_KIND_JUDGE_URL` the Jev
 //! endpoint (tests, a recording proxy). A failure or a timeout never stops
@@ -77,7 +80,7 @@ use std::time::Duration;
 use nomd_core::Kind;
 use serde_json::{Map, Value, json};
 
-use crate::judge::{answer_json, find_claude, jev, run_claude_within};
+use crate::judge::{CLAUDE_MISSING, answer_json, find_claude, jev, run_claude_within};
 use crate::similar::Via;
 
 const JEV_URL: &str = "https://api.typesafe.ai/v1/systemone";
@@ -196,12 +199,56 @@ pub fn topics(store: &nomd_core::Store) -> nomd_core::Result<Vec<(String, String
         .collect())
 }
 
+/// One of the two judges `NOMD_KIND_JUDGE` names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Which {
+    Jev,
+    Claude,
+}
+
+/// The judge a value of `NOMD_KIND_JUDGE` picks: unset or `jev`, Jev;
+/// `claude` or `haiku`, the CLI; `off`, none. `Err`, an unknown value, with
+/// what to say of it (#390).
+fn picked(choice: &str) -> Result<Option<Which>, String> {
+    match choice.trim().to_ascii_lowercase().as_str() {
+        "" | "jev" => Ok(Some(Which::Jev)),
+        "claude" | "haiku" => Ok(Some(Which::Claude)),
+        "off" => Ok(None),
+        _ => Err(unknown_value("NOMD_KIND_JUDGE", choice)),
+    }
+}
+
+/// What is said of a `value` of `var` that names no judge (#390). Masked: a
+/// key pasted in the wrong variable does not go into an answer.
+pub(crate) fn unknown_value(var: &str, value: &str) -> String {
+    let value = nomd_core::secrets::mask_cut(value.trim(), CHOICE_CHARS);
+    format!("unknown {var}={value:?} (use jev, claude or off)")
+}
+
+/// [`picked`] with the value of the environment.
+pub fn picked_from_env() -> Result<Option<Which>, String> {
+    picked(&std::env::var("NOMD_KIND_JUDGE").unwrap_or_default())
+}
+
+/// A judge asked for that cannot run, and why: the reading fails with it,
+/// which becomes the note in the answer (#390).
+struct Unavailable(String);
+
+impl KindJudge for Unavailable {
+    fn judge(&self, _: &Ask<'_>) -> Result<Opinion, String> {
+        Err(self.0.clone())
+    }
+}
+
 /// The judge `create_item` and `nomd add` use, if any.
 pub fn from_env() -> Option<Box<dyn KindJudge>> {
     let model = std::env::var("NOMD_KIND_JUDGE_MODEL").ok();
-    let choice = std::env::var("NOMD_KIND_JUDGE").unwrap_or_default();
-    match choice.trim().to_ascii_lowercase().as_str() {
-        "" | "jev" => {
+    let which = match picked_from_env() {
+        Ok(which) => which?,
+        Err(why) => return Some(Box::new(Unavailable(why))),
+    };
+    match which {
+        Which::Jev => {
             let key = std::env::var("TYPESAFE_API_KEY").ok()?;
             let key = key.trim();
             (!key.is_empty()).then(|| {
@@ -213,16 +260,18 @@ pub fn from_env() -> Option<Box<dyn KindJudge>> {
                 }) as Box<dyn KindJudge>
             })
         }
-        "claude" | "haiku" => {
+        Which::Claude => {
             let program = std::env::var_os("NOMD_JUDGE_CMD")
                 .map(PathBuf::from)
-                .or_else(find_claude)?;
-            Some(Box::new(Claude {
-                program,
-                model: model.unwrap_or_else(|| CLAUDE_MODEL.to_owned()),
-            }))
+                .or_else(find_claude);
+            Some(match program {
+                Some(program) => Box::new(Claude {
+                    program,
+                    model: model.unwrap_or_else(|| CLAUDE_MODEL.to_owned()),
+                }),
+                None => Box::new(Unavailable(CLAUDE_MISSING.to_owned())),
+            })
         }
-        _ => None,
     }
 }
 
@@ -669,6 +718,25 @@ fn claude_parse(stdout: &str, model: &str) -> Result<Opinion, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #390: an unknown value is not `off`: it says so, a key in it masked.
+    #[test]
+    fn an_unknown_value_of_the_switch_is_said() {
+        for v in ["", " JEV "] {
+            assert_eq!(picked(v), Ok(Some(Which::Jev)), "{v:?}");
+        }
+        for v in ["claude", "Haiku"] {
+            assert_eq!(picked(v), Ok(Some(Which::Claude)), "{v:?}");
+        }
+        assert_eq!(picked("off"), Ok(None));
+        assert_eq!(
+            picked(" On "),
+            Err("unknown NOMD_KIND_JUDGE=\"On\" (use jev, claude or off)".to_owned())
+        );
+        let key = format!("ghp_{}", "aB3dE6gH9".repeat(4));
+        let said = picked(&key).unwrap_err();
+        assert!(!said.contains(&key), "{said}");
+    }
 
     struct Fake(Result<Opinion, String>);
 

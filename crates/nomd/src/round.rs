@@ -723,6 +723,9 @@ fn promote(store: &mut Store, round: i64, dry_run: bool) -> Result<()> {
         return Ok(());
     }
     let judge = if dry_run { None } else { similar::from_env() };
+    if !dry_run {
+        out!("{}", similar::unknown_judge(Kind::Task));
+    }
     let (mut made, mut left) = (0, 0);
     for c in to {
         let item = store.promotion_item(c)?;

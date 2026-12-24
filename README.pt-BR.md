@@ -309,7 +309,8 @@ nomd context --prompt "fix the upload retry" # mostra o que o juiz aceitou e rec
   em 14 mensagens; sem juiz, todas as 118 entradas que ele leu seriam
   candidatas. `NOMD_RELEVANCE=claude` usa o Haiku pela CLI do Claude Code
   (3 a 6 segundos por mensagem, e mais frouxo: 29 entradas desnecessárias), e
-  `NOMD_RELEVANCE=off` desliga o juiz.
+  `NOMD_RELEVANCE=off` desliga o juiz. Qualquer outro valor, ou `claude` sem
+  o comando, conta como um juiz que falhou: o agente é avisado.
 - **O que sai da máquina**: a mensagem do usuário, o handoff mais recente, e o
   título e os primeiros 400 caracteres de cada entrada candidata, para
   `api.typesafe.ai`. Nada mais do banco, e nada quando nenhuma entrada precisa

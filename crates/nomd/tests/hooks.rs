@@ -4037,6 +4037,86 @@ fn a_key_in_the_message_never_reaches_the_relevance_judge() {
     jev_got();
 }
 
+/// #390: a judge asked for that cannot run is said, not taken for `off`: an
+/// unknown value of NOMD_KIND_JUDGE or NOMD_RELEVANCE, and `claude` without
+/// the command. The item is created, and the message gets the mechanical
+/// selection.
+#[test]
+fn a_judge_asked_for_that_cannot_run_is_said() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    let cwd = d.to_str().unwrap();
+    ok(d, &db, &["init"]);
+    ok(d, &db, &["add", "Parser de configuração", "--kind", "note"]);
+    // The PATH without the folders that have a claude.
+    let dirs: Vec<_> = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .filter(|p| {
+            !["claude", "claude.exe", "claude.cmd"]
+                .iter()
+                .any(|n| p.join(n).is_file())
+        })
+        .collect();
+    let path = std::env::join_paths(dirs).unwrap();
+    let base = [
+        ("PATH", path.to_str().unwrap()),
+        ("USERPROFILE", cwd),
+        ("HOME", cwd),
+        ("TYPESAFE_API_KEY", ""),
+    ];
+    let run = |args: &[&str], stdin: &str, env: (&str, &str)| -> String {
+        let out = nomd_env(d, &db, args, stdin, None, &[&base[..], &[env]].concat());
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "nomd {args:?}: {err}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let missing = "the claude command was not found in the PATH";
+    let kind = "the second opinion on the kind did not run: ";
+    let same = "the check for the same item already recorded did not run: ";
+    let unknown = "unknown NOMD_KIND_JUDGE=\"on\" (use jev, claude or off)";
+
+    let add = |title: &str, judge: &str| {
+        let out = run(&["add", title], "", ("NOMD_KIND_JUDGE", judge));
+        assert!(out.contains("created #"), "{out}");
+        out
+    };
+    let out = add("Lexer drops the BOM", "on");
+    assert!(out.contains(&format!("{kind}{unknown}")), "{out}");
+    assert!(out.contains(&format!("{same}{unknown}")), "{out}");
+    let out = add("Upload retries forever", "claude");
+    assert!(out.contains(&format!("{kind}{missing}")), "{out}");
+    // Off, and the default without its key, stay silent.
+    for judge in ["off", "", "jev"] {
+        let out = add(&format!("Quiet one {judge}"), judge);
+        assert!(!out.contains("did not run"), "{judge:?}: {out}");
+    }
+
+    let message = |session: &str, judge: &str| {
+        let input = json!({"session_id": session, "cwd": cwd, "prompt": "parser de configuração"});
+        let out = run(
+            &["hook", "prompt"],
+            &input.to_string(),
+            ("NOMD_RELEVANCE", judge),
+        );
+        let v: Value = serde_json::from_str(&out).unwrap();
+        let text = context(&v).to_owned();
+        assert!(text.contains("Parser de configuração"), "{judge:?}: {text}");
+        text
+    };
+    let failed = "the relevance judge failed on this message";
+    let out = message("cc-1", "on");
+    assert!(
+        out.contains(&format!("{failed} (unknown NOMD_RELEVANCE=\"on\"")),
+        "{out}"
+    );
+    let out = message("cc-2", "claude");
+    assert!(out.contains(&format!("{failed} ({missing}")), "{out}");
+    for (session, judge) in [("cc-3", "off"), ("cc-4", "")] {
+        let out = message(session, judge);
+        assert!(!out.contains(failed), "{judge:?}: {out}");
+    }
+}
+
 /// #384: a model's answer with a `}` before its first `{` and none after
 /// it is a judge that failed, not a panic: the item and the topic are
 /// created with the note that says why, and the message gets the

@@ -314,7 +314,8 @@ nomd context --prompt "fix the upload retry" # shows what the judge kept and dro
   over 14 messages; without a judge, all 118 entries it read were
   candidates. `NOMD_RELEVANCE=claude` uses Haiku through the Claude Code CLI
   instead (3 to 6 seconds a message, and looser: 29 unneeded entries), and
-  `NOMD_RELEVANCE=off` turns the judge off.
+  `NOMD_RELEVANCE=off` turns the judge off. Any other value, or `claude`
+  without the command, counts as a judge that failed: the agent is told.
 - **What leaves the machine**: the user's message, the newest handoff, and
   the title and first 400 characters of each candidate entry, to
   `api.typesafe.ai`. Nothing else from the database, and nothing when no
@@ -345,7 +346,9 @@ nomd context --prompt "fix the upload retry" # shows what the judge kept and dro
   tag to add, since work on a subject finds items by topic.
   `NOMD_KIND_JUDGE=claude` uses Haiku, whose notes name it and show no
   probability (it answers yes or no, so each reading other than the
-  agent's is a note); `NOMD_KIND_JUDGE=off` turns it off;
+  agent's is a note); `NOMD_KIND_JUDGE=off` turns it off
+  (with any other value, or `claude` without the command, the answer says
+  the check did not run);
   if Jev fails or takes over 10 seconds, the item is created all the same.
 - **Nothing recorded twice**: before an item is created, the live items of
   its kind closest in words (up to 5) go to Jev with it. When Jev reads it

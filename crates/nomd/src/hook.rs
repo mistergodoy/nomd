@@ -1549,7 +1549,7 @@ const JUDGE_ERROR_CHARS: usize = 300;
 
 /// What the message hook says, after the message's context, the first
 /// time in the conversation's epoch that the relevance judge fails (#291):
-/// that nothing was filtered, why, and that every message waits for it
+/// that nothing was filtered, why, and that every message waits for it to fail
 /// until it is fixed or turned off. Without it the failure went unseen:
 /// the mechanical selection looked like the judge's. Later failures go to
 /// stderr and mark the entries (`judge_failed`), which `nomd stats`
@@ -1559,8 +1559,9 @@ fn judge_failed(error: &str) -> String {
     format!(
         "nomd: the relevance judge failed on this message ({reason}), so nothing was left out: \
          what only a text match or a changed file brought went in unfiltered. Tell the user: \
-         until the judge is fixed or turned off (NOMD_RELEVANCE=off), every message waits for \
-         it and gets the unfiltered selection; `nomd stats` counts the messages it failed on.\n"
+         until the judge is fixed or turned off (NOMD_RELEVANCE=off), every message it should \
+         read waits for it to fail and gets the unfiltered selection; `nomd stats` counts the \
+         messages it failed on.\n"
     )
 }
 

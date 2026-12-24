@@ -32,6 +32,10 @@ use serde_json::Value;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_MODEL: &str = "haiku";
+/// Why a judge asked to run on the Claude Code CLI does not (the kind
+/// judge, the relevance judge).
+pub(crate) const CLAUDE_MISSING: &str =
+    "the claude command was not found in the PATH (nor NOMD_JUDGE_CMD)";
 
 /// The judge the CLI and the MCP server use.
 pub fn from_env() -> Box<dyn TopicJudge> {

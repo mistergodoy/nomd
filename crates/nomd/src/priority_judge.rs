@@ -74,6 +74,7 @@ use nomd_core::{Item, JudgedPriority, ReturnPriority};
 use serde_json::{Map, Value, json};
 
 use crate::judge::jev;
+use crate::kind_judge::{Which, picked_from_env};
 
 const JEV_URL: &str = "https://api.typesafe.ai/v1/systemone";
 const JEV_MODEL: &str = "jev-latest";
@@ -128,15 +129,12 @@ pub trait PriorityJudge {
 
 /// The judge a return asks, or why there is none.
 pub fn from_env() -> Result<Box<dyn PriorityJudge>, String> {
-    let choice = std::env::var("NOMD_KIND_JUDGE").unwrap_or_default();
-    match choice.trim().to_ascii_lowercase().as_str() {
-        "" | "jev" => {}
-        "off" => return Err("turned off by NOMD_KIND_JUDGE=off".to_owned()),
-        other => {
-            return Err(format!(
-                "NOMD_KIND_JUDGE={other}: only Jev picks it (unset or jev)"
-            ));
+    match picked_from_env()? {
+        Some(Which::Jev) => {}
+        Some(Which::Claude) => {
+            return Err("NOMD_KIND_JUDGE=claude: only Jev picks it (unset or jev)".to_owned());
         }
+        None => return Err("turned off by NOMD_KIND_JUDGE=off".to_owned()),
     }
     let key = std::env::var("TYPESAFE_API_KEY").unwrap_or_default();
     let key = key.trim();
