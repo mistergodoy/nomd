@@ -1820,6 +1820,25 @@ fn a_change_in_the_same_second_as_the_delivery_is_not_lost() {
     assert!(!p.contains("Written after"), "{p}");
 }
 
+/// #430: a tag or a reference another session puts on an item this one
+/// created is a change, as on an item it was given: the item comes again.
+/// Its own do not count.
+#[test]
+fn a_reference_another_session_adds_to_an_item_written_here_brings_it_again() {
+    let mut s = store();
+    s.start_session(Some("b")).unwrap();
+    s.start_session(Some("a")).unwrap();
+    let id = item(&mut s, Kind::Note, "Retry the upload", None, &[]);
+    s.add_ref(id, RefKind::File, "src/mine.rs").unwrap();
+    let p = prompt(&mut s, &format!("about #{id}"));
+    assert!(!p.contains("Retry the upload"), "written here: {p}");
+    s.start_session(Some("b")).unwrap();
+    s.add_ref(id, RefKind::File, "src/x.rs").unwrap();
+    s.start_session(Some("a")).unwrap();
+    let p = prompt(&mut s, &format!("about #{id} again"));
+    assert!(p.contains("Retry the upload"), "{p}");
+}
+
 /// The PreCompact instructions (#129) carry each item's current state, so
 /// the summary does not rebuild it from a delivery and the changes after
 /// it (#128); after the compaction the conversation has none of them.
