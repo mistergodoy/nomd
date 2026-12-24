@@ -27,8 +27,8 @@ conversa, e é em torno disso que o nomd foi construído:
   filhos) e aos arquivos de que tratam, então "o que dá para fazer agora" e
   "o que esta mudança afeta" são consultas, não leitura;
 - **pesa**: um `#12` citado, um caminho de arquivo na mensagem, um arquivo no
-  diff do git, uma coincidência de texto, a prioridade, os bloqueios e os
-  pais, cada um pontua;
+  diff do git, uma coincidência de texto, os bloqueios e os pais, cada um
+  pontua; a prioridade e o trabalho em andamento só ordenam o que passou;
 - **seleciona**: a cada mensagem, o que passa do limiar entra, até 2.000
   tokens, nunca duas vezes na mesma janela de
   contexto; o que só as palavras ou o diff trouxeram passa antes por um juiz
@@ -93,7 +93,9 @@ chave, a seleção é só mecânica.
   `BEGIN IMMEDIATE` que valida, grava e acrescenta um evento (quem, qual
   sessão, qual branch).
 - **Itens** são tarefas, bugs, dívida técnica, decisões e notas, com status,
-  prioridade, pai, ligações `blocks` / `relates` (ciclos recusados), arquivos
+  prioridade, pai, ligações `blocks` / `relates` (ciclos recusados; só uma
+  tarefa, um bug ou uma dívida bloqueiam, já que uma decisão ou nota nunca
+  termina), arquivos
   de que tratam, tags, claims (qual sessão está trabalhando nele) e um prazo
   opcional, recorrente se tiver período (`nomd due 2 2026-12-13 --every 7`;
   depois da revisão, `nomd due 2 --reviewed` avança o prazo e mantém a
@@ -105,16 +107,8 @@ chave, a seleção é só mecânica.
   assume os handoffs dessa branch. Um **brief do projeto** curto (o que é o
   projeto, a stack, onde fica cada coisa) abre toda sessão, e abaixo dele o
   **objetivo**: aonde o projeto quer chegar, nas suas palavras. Uma decisão
-  nova que diverge dele vai para você como pergunta (uma tarefa esperando
-  você, com três respostas: manter a decisão, descartá-la ou mudar o
-  objetivo). O juiz lê cada decisão nova contra o objetivo antes de
-  gravá-la (as do `import-md`, a nota que vira decisão e a decisão
-  promovida de uma rodada de revisão também), e a que ele não pôde ler não
-  é gravada. Sem juiz configurado, quem lê é o agente, e a leitura dele
-  nomeia a versão do objetivo que leu (e, na nota que vira decisão, a do
-  texto dela): objetivo ou nota reescritos depois recusam a leitura; o
-  `import-md` e a promoção de rodada, onde nenhum agente lê cada uma,
-  gravam toda decisão com a pergunta, e você a lê depois.
+  nova que diverge dele vai para você como pergunta (veja Contradições,
+  abaixo).
 - **Busca** que funciona em português e em inglês: sem acentos, plurais
   reduzidos, substantivos em -ção juntos do verbo, radicais do Snowball, sobre
   o FTS5 do SQLite com BM25. Sem
@@ -126,8 +120,8 @@ Os hooks do Claude Code rodam `nomd hook <evento>`:
 
 | Hook | O que o nomd faz |
 | --- | --- |
-| `SessionStart` | Abre a sessão; injeta um guia curto de como trabalhar com o nomd, a hora atual (local e UTC) e o que está vencido ou vence em até 3 dias, o brief do projeto, as regras `always`, os handoffs pendentes com a idade de cada um, uma linha por outra sessão aberta, o que está em andamento ou esperando e desde quando, a lista do que fazer (uma linha cada) e quais itens esperam por outro, tudo inteiro: o brief e os handoffs pendentes dividem um orçamento de 3.500 tokens conferido na gravação (handoff ou brief que passaria dele é recusado, e o handoff automático é cortado até caber, ou gravado já fechado quando sobra pouco espaço; a branch descartada devolve os handoffs de outras branches que fechou mesmo passando dele), então nada gravado é cortado na leitura; só as listas de títulos têm espaço próprio, e uma linha avisa quando são cortadas. O texto inteiro fica abaixo dos 10.000 caracteres que o Claude Code repassa inteiros (acima disso o agente recebe só o caminho de um arquivo e os 2.000 primeiros): as listas de títulos cedem primeiro, e a peça gravada que ainda não couber fica de fora inteira e nomeada (as oito primeiras de cada tipo pelo id, depois quantas mais, se houver), para o `todo` (brief, handoffs) ou a próxima mensagem (regras) trazerem. Depois de uma compactação, abre uma janela de contexto nova, em que tudo pode vir de novo: antes de abrir qualquer banco, marca a compactação ao lado de cada um em que pode trabalhar (o da sessão pode estar ocupado, ou ser outro acima ou abaixo dele) e de cada um em que a sessão trabalhou, achado ou não de onde ela está agora (o de um repositório aninhado de onde ela saiu, em que o servidor MCP dela fica), para que, se falhar antes de chegar lá, o que da sessão chegar primeiro a cada banco abra a janela nele: outro hook dela (o da mensagem, o de antes das ferramentas do nomd ou, com regras de comando, o de antes dos comandos de shell, qualquer outro), o servidor MCP na chamada seguinte ou o nomd que o agente roda. Os bancos em que uma sessão trabalhou ficam anotados fora deles, um arquivo pequeno por sessão e banco, na pasta do nomd do usuário (`NOMD_STATE_DIR`; por padrão `%LOCALAPPDATA%\nomd` no Windows, `$XDG_STATE_HOME/nomd` ou `~/.local/state/nomd` nos outros): cada processo da sessão anota o banco que abre antes de entregar algo dele. Cada compactação abre uma janela só, seja qual for quem toma a marca; marcas que não se leem fazem falhar o hook (o da mensagem bloqueia) e a chamada, em vez de deixá-los seguir numa janela que a conversa pode ter perdido. Backup diário e uma checagem rápida de integridade; o que sobrar vai para uma seção "precisa de atenção". |
-| `UserPromptSubmit` | Pontua os itens contra a mensagem: `#12` citado (100), caminho de arquivo na mensagem (8), arquivo no diff do git (4), busca de texto (até 5), mais bloqueios, pais e prioridade. Injeta o que passa do limiar, até 2.000 tokens, nunca o mesmo item duas vezes numa janela de contexto (recomeça depois de uma compactação). O que só a busca de texto ou o diff trouxe passa antes por um juiz de relevância (abaixo). Um banco quebrado bloqueia a mensagem em vez de deixar o agente trabalhar às cegas. Se o início não chegou à conversa (o hook `SessionStart` falhou ou estourou o tempo), a mensagem seguinte avisa, uma vez, e aponta o `todo`, que traz o guia, o brief e os handoffs que a conversa não recebeu. Mensagem que o próprio Claude Code escreve (o relatório de um subagente, a notificação de uma tarefa em segundo plano) não recebe nada. |
+| `SessionStart` | Abre a sessão; injeta um guia curto de como trabalhar com o nomd, a hora atual (local e UTC) e o que está vencido ou vence em até 3 dias, o brief do projeto, as regras `always`, os handoffs pendentes com a idade de cada um, uma linha por outra sessão aberta, o que está em andamento ou esperando e desde quando, a lista do que fazer (uma linha cada) e quais itens esperam por outro, tudo inteiro: o brief e os handoffs pendentes dividem um orçamento de 3.500 tokens conferido na gravação (handoff ou brief que passaria dele é recusado, e o handoff automático é cortado até caber, ou gravado já fechado quando sobra pouco espaço; a branch descartada devolve os handoffs de outras branches que fechou mesmo passando dele), então nada gravado é cortado na leitura; só as listas de títulos têm espaço próprio, e uma linha avisa quando são cortadas. O texto inteiro fica abaixo dos 10.000 caracteres que o Claude Code repassa inteiros (acima disso o agente recebe só o caminho de um arquivo e os 2.000 primeiros): as listas de títulos cedem primeiro, e a peça gravada que ainda não couber fica de fora inteira e nomeada (as oito primeiras de cada tipo pelo id, depois quantas mais, se houver), para o `todo` (brief, handoffs) ou a próxima mensagem (regras) trazerem. Depois de uma compactação, abre uma janela de contexto nova, em que tudo pode vir de novo: antes de abrir qualquer banco, marca a compactação ao lado de cada um em que pode trabalhar (o da sessão pode estar ocupado, ou ser outro acima ou abaixo dele) e de cada um em que a sessão trabalhou, achado ou não de onde ela está agora (o de um repositório aninhado de onde ela saiu, em que o servidor MCP dela fica), para que, se falhar antes de chegar lá, o que da sessão chegar primeiro a cada banco abra a janela nele: outro hook dela (o da mensagem, o de antes das ferramentas do nomd ou, com regras de comando, o de antes dos comandos de shell, qualquer outro), o servidor MCP na chamada seguinte ou o nomd que o agente roda. Os bancos em que uma sessão trabalhou ficam anotados fora deles, um arquivo pequeno por sessão e banco, na pasta do nomd do usuário (`NOMD_STATE_DIR`; por padrão `%LOCALAPPDATA%\nomd` no Windows, `$XDG_STATE_HOME/nomd` ou `~/.local/state/nomd` nos outros): cada processo da sessão anota o banco que abre antes de entregar algo dele. Enquanto o início roda, a marca dele também fica ali, uma por início, para a primeira mensagem esperar por ele (veja `UserPromptSubmit`); ela só sai depois que a saída do início foi escrita. Cada compactação abre uma janela só, seja qual for quem toma a marca; marcas que não se leem fazem falhar o hook (o da mensagem bloqueia) e a chamada, em vez de deixá-los seguir numa janela que a conversa pode ter perdido. O backup diário e as checagens demoradas do `nomd verify --quick --fix` (integridade, índice de busca, branches, worktrees, segredos) rodam depois, num processo em segundo plano, para o início não esperar por eles (`NOMD_UPKEEP=wait` faz esperar); o que não puderam reparar vai para a seção "precisa de atenção" do início seguinte, com o que as checagens rápidas do próprio início acharam. |
+| `UserPromptSubmit` | Pontua os itens contra a mensagem: `#12` citado (100), caminho de arquivo na mensagem (8), arquivo no diff do git (4), busca de texto (até 5), mais bloqueios e pais. Injeta o que passa do limiar (2), o urgente e o em andamento primeiro, até 2.000 tokens, nunca o mesmo item duas vezes numa janela de contexto (recomeça depois de uma compactação). O que só a busca de texto ou o diff trouxe passa antes por um juiz de relevância (abaixo). Um banco quebrado bloqueia a mensagem em vez de deixar o agente trabalhar às cegas. Um início ainda rodando quando chega a primeira mensagem (o aplicativo desktop do Claude Code a manda depois de uns 5 s) é esperado: um início que termina antes do hook da mensagem ainda chega à primeira requisição, e um que termina depois dele ficaria retido até o turno seguinte. A mensagem espera até 10 s o início decidir se entrega o contexto, e mais 3 s para um que entrega escrevê-lo; um que não decidiu até lá não entrega nada e não registra nada como entregue, e deixa o turno da mensagem em paz. Quem decide entre os dois é o primeiro a tomar a decisão do início (um arquivo criado só se ainda não existe), nunca o relógio. Se o início não chegou à conversa (o hook `SessionStart` falhou, estourou o tempo ou não foi mais esperado), a mensagem seguinte avisa, uma vez, e aponta o `todo`, que traz o guia, o brief, os handoffs e a linha sobre os arquivos markdown a converter que a conversa não recebeu. Um início que só consegue registrar o contexto depois desse aviso (a mensagem não achou nenhum rodando) também não entrega nada: o Claude Code o mostraria um turno atrasado. Uma retomada que começa depois do aviso entrega o início como sempre. Um aviso cujo hook terminou antes de escrevê-lo é dito de novo pela mensagem seguinte. O juiz de relevância responde dentro do que sobra dos 30 s do hook àquela altura, contados do começo do hook, então uma espera longa (pelo início, pelo banco ou pelo git) corta o tempo do juiz, nunca o do hook; com menos de 5 s sobrando quando o juiz seria chamado, a mensagem segue sem ele. Mensagem que o próprio Claude Code escreve (o relatório de um subagente, a notificação de uma tarefa em segundo plano) não recebe nada. |
 | `Stop` | Se a sessão mudou o banco ou commitou depois do último handoff, pede ao agente que chame `record_session` antes de parar. Uma vez. O que um subagente ainda rodando gravou só conta quando ele termina. Commit ou arquivo mudado entre os turnos dela (por outra sessão na mesma pasta, ou por você) não é da sessão. O Claude Code não dá um turno ao agente antes de um `/clear`, então o handoff precisa estar em dia ao fim de cada turno. |
 | `PreCompact` | Antes de uma compactação (manual ou automática), diz ao resumo quais itens do nomd a conversa tem, com o estado atual de cada um: citá-los pelo número com o que o trabalho precisava, sem reconstruí-los a partir de versões antigas ou das mudanças enviadas depois. O nomd os manda de novo depois da compactação. |
 | `PreToolUse` | Nas ferramentas MCP do próprio nomd: registra qual conversa faz a chamada, e de qual pasta, para o servidor MCP trabalhar nela e na branch da worktree em que ela está, não na da pasta em que o servidor começou. O processo dele sobrevive a um `/clear`, depois do qual o Claude Code segue em outra sessão, e outra conversa na mesma worktree pode ter começado nesse meio-tempo. O subagente divide a sessão e o servidor MCP com o agente que o lançou, mas não a conversa; assim cada subagente recebe inteiros os itens que ainda não viu, mesmo que a conversa principal já os tenha. Com regras de comando, roda também antes de cada comando de shell (as ferramentas `Bash`, `PowerShell` e `Monitor`): traz as regras que o comando dispara e registra de qual conversa é cada `nomd` do comando, para que o `nomd` que um subagente roda no shell também conte como dele (o shell só conhece a sessão). |
@@ -229,6 +223,19 @@ branch base main` a troca à mão.
   diárias, 10 manuais, 3 antes de cada migração de esquema).
 - `nomd export`: o banco inteiro como texto determinístico, para ler e
   comparar.
+- Sem segredos: chaves, tokens e senhas (formatos conhecidos como `sk-`,
+  `ghp_` ou chaves da AWS, atribuições no estilo `password=`, chaves
+  privadas, textos aleatórios longos) são recusados no que um agente grava (as
+  referências de um item inclusive), com um erro que nomeia o campo mas nunca
+  repete o valor, e mascarados como `[secret: <tipo>]` no que o nomd captura
+  (as suas mensagens, o markdown importado, o handoff automático) e no que ele
+  manda a um modelo (a sua mensagem ao juiz de relevância, a transcrição ao
+  resumo). O `nomd verify` acha os que uma versão anterior guardou.
+- Atualizações de esquema: um nomd mais novo migra o banco ao abri-lo, e os
+  binários mais antigos passam a recusá-lo. Por isso os hooks avisam, em vez
+  de bloquear as suas mensagens, quando o banco é mais novo que eles, e um
+  servidor MCP em execução recusa as chamadas até você reiniciá-lo (`/mcp`)
+  com o binário novo.
 - `nomd web`: uma página em `http://127.0.0.1:7700/`, organizada
   como os arquivos que o nomd substitui (regras, handoff, TODO, decisões,
   dívidas, notas, assuntos), com filtros por tipo, status, assunto,
@@ -243,14 +250,26 @@ branch base main` a troca à mão.
   que veio (sinais, pontuação), os tokens e o que foi feito dela, e cada
   mudança que a sessão gravou; com filtro por tipo, item e conversa (a
   principal ou um subagente), uma página por vez. Uma aba Docs lista cada
-  comando e ferramenta MCP com um
-  resumo e, aberto, o uso e os argumentos, lidos das próprias definições do
-  binário. Toda página também existe em português, em `/pt/`, com um link
-  para trocar. Ela só lê, menos numa aba: **Esperando você** lista as
-  perguntas que os agentes deixaram para você, cada uma um formulário cuja
-  resposta é gravada no banco, e depois o que você mandou esperar, cada um
-  com um formulário para liberar (só desta máquina e desta página: o
-  `Host`, o `Origin` e um token por processo são conferidos).
+  comando e ferramenta MCP com um resumo e, aberto, o uso e os argumentos,
+  lidos das próprias definições do binário. Toda página também existe em
+  português, em `/pt/`, com um link para trocar. Ela só grava pelos
+  formulários (só desta máquina e desta página: o `Host`, o `Origin` e um
+  token por processo são conferidos), como a CLI grava, cada mudança no
+  histórico do item: **Esperando você** lista as perguntas que os agentes
+  deixaram para você, cada uma um formulário cuja resposta é gravada no banco,
+  e depois o que você mandou esperar, cada um com um formulário para liberar;
+  e a página de um item edita os campos (título, corpo, tipo, prioridade,
+  pai, prazo, assuntos, arquivos), muda o status pelos caminhos que cabem no
+  status em que ele está (desbloquear, bloquear, voltar para a lista, fechar
+  como done, aprovar ou devolver trabalho em revisão, reabrir, descartar),
+  acrescenta e remove ligações e solta um claim. Em **Regras**, o texto, o
+  escopo, os gatilhos, o always e o ativa de cada regra são editados do mesmo
+  jeito. Um formulário feito antes de um agente mudar o item não desfaz essa
+  mudança: os campos que você não tocou são deixados em paz, um que você mudou
+  e o agente também mudou é recusado, mantido o que você digitou, e o mesmo
+  vale para uma troca de status ou uma liberação de claim a partir de um
+  status ou de um dono que o item não tem mais. A conferência e a gravação são
+  uma transação só.
 - `nomd attach 12 tela.png`: uma imagem (PNG, JPEG, GIF, WebP) para um item,
   copiada para `files/` ao lado do banco; o corpo a cita como
   `![alt](nome)`. A página a mostra; o contexto do agente leva só o texto.
@@ -311,21 +330,143 @@ nomd context --prompt "fix the upload retry" # mostra o que o juiz aceitou e rec
   (3 a 6 segundos por mensagem, e mais frouxo: 29 entradas desnecessárias), e
   `NOMD_RELEVANCE=off` desliga o juiz. Qualquer outro valor, ou `claude` sem
   o comando, conta como um juiz que falhou: o agente é avisado.
-- **O que sai da máquina**: a mensagem do usuário, o handoff mais recente, e o
-  título e os primeiros 400 caracteres de cada entrada candidata, para
-  `api.typesafe.ai`. Nada mais do banco, e nada quando nenhuma entrada precisa
-  de julgamento (a maioria das mensagens que citam `#12` ou dizem
-  "continua").
+- **O que sai da máquina**: com a chave definida, cada parte abaixo vai para
+  `api.typesafe.ai` sozinha, e tem o seu interruptor.
+  - Numa mensagem: a mensagem, o começo do handoff mais recente, e o título e
+    os primeiros 400 caracteres de cada item candidato (até 12) e o texto de
+    cada regra candidata (até 12); nada quando nenhuma entrada precisa de
+    julgamento (a maioria das mensagens que citam `#12` ou dizem "continua").
+    Quando um trabalho é pego ou mostrado pela primeira vez, o título e os
+    primeiros 400 caracteres do item vão no lugar da mensagem.
+    `NOMD_RELEVANCE=off` desliga.
+  - Num item novo: o título e o corpo inteiro dele, os nomes e as descrições
+    dos assuntos do projeto, e o título e os primeiros 1.500 caracteres de até
+    11 itens próximos. Numa decisão, também até 6 decisões e notas, do mesmo
+    jeito, os primeiros 1.500 caracteres de até 3 regras e o objetivo inteiro
+    (um item que vira decisão vai só com o objetivo). `NOMD_KIND_JUDGE=off`
+    desliga tudo isso: a segunda opinião, a checagem de itens repetidos, as
+    ligações sugeridas, as contradições e a leitura do Jev contra o objetivo.
+  - Num trabalho devolvido da revisão: o título e o corpo inteiro do item, o
+    que foi enviado e o que a revisão achou faltando. O mesmo
+    `NOMD_KIND_JUDGE=off`.
+  - Num assunto novo: os nomes e as descrições dos assuntos.
+    `NOMD_JUDGE=off`.
+
+  Duas partes vão para a Anthropic, pela CLI do Claude Code: os assuntos,
+  quando não há chave (também `NOMD_JUDGE=off`), e, com a chave ou sem ela, o
+  fim da transcrição de uma sessão que não deixou handoff
+  (`NOMD_SUMMARY=off`). `NOMD_RELEVANCE=claude`, `NOMD_KIND_JUDGE=claude` e
+  `NOMD_JUDGE=claude` mandam para lá o que esses juízes leem (o de tipo, só o
+  item novo e os assuntos: as outras checagens precisam do Jev).
+  `NOMD_RELEVANCE_URL`, `NOMD_KIND_JUDGE_URL` e `NOMD_JUDGE_URL` trocam o
+  endereço do Jev, para um proxy seu: a chave vai para lá também.
 - **Custo e tempo**: cerca de US$ 0,04 por milhão de tokens de entrada, saída
   grátis. Uma mensagem com 12 candidatas dá cerca de 6.500 tokens, ou seja,
   uns US$ 0,0003, respondida em 0,3 a 0,5 segundo. Se o Jev falha ou passa de
-  15 segundos, a mensagem fica com a seleção mecânica.
+  15 segundos (ou do que sobra do tempo do hook da mensagem, se for menos), a
+  mensagem fica com a seleção mecânica.
 - **Assuntos também**: com a chave, o Jev também é o juiz que compara um
   assunto novo com os existentes. Sem ela, quem compara é o Haiku pela CLI
   do Claude Code, como antes; `NOMD_JUDGE=claude` mantém o Haiku com a
   chave (e um modelo do Claude no `NOMD_JUDGE_MODEL` precisa dele),
   `NOMD_JUDGE=jev` quer só o Jev, `NOMD_JUDGE=off` desliga a checagem. Só os
   nomes e as descrições dos assuntos saem.
+- **Uma segunda opinião sobre itens novos**: quando um item é criado
+  (`create_item`, `nomd add`), o Jev lê o título e o corpo inteiro, antes de o
+  item ser gravado e ao mesmo tempo que a checagem abaixo: a criação espera a
+  mais lenta das duas, e uma cancelada nesse meio-tempo (Esc) não cria nada. O
+  item é sempre criado como pedido; a resposta acrescenta uma nota quando o Jev
+  o lê como de outro tipo (uma nota que descreve um defeito é um bug) ou como
+  contendo outro item próprio: uma decisão numa tarefa, um bug num relatório
+  de teste, uma dívida numa tarefa. Gravado só ali dentro, ele não chega ao
+  trabalho posterior como o que é (uma tarefa fecha e a decisão dela junto),
+  então a nota pede ao agente que o grave como item à parte, ligado ao
+  primeiro. Ele também escolhe o assunto do projeto de que o item trata
+  principalmente: um item sem assunto, ou cujo assunto principal (a partir de
+  0,8) não está nas tags, ganha uma nota com a tag a acrescentar, já que o
+  trabalho num assunto acha os itens pelo assunto. `NOMD_KIND_JUDGE=claude`
+  usa o Haiku, cujas notas o nomeiam e não mostram probabilidade (ele responde
+  sim ou não, então toda leitura diferente da do agente é uma nota);
+  `NOMD_KIND_JUDGE=off` desliga (com qualquer outro valor, ou `claude` sem o
+  comando, a resposta diz que a checagem não rodou); se o Jev falha ou passa
+  de 10 segundos, o item é criado assim mesmo.
+- **Nada gravado duas vezes**: antes de um item ser criado, os itens vivos do
+  mesmo tipo mais próximos em palavras (até 5) vão ao Jev com ele. Quando o
+  Jev o lê como a mesma coisa que um deles, ele não é criado: a resposta
+  nomeia aquele item, para ser complementado no lugar (`update_item`, ou `nomd
+  update N --append` na CLI), e o assunto fica num item só. O item é conferido
+  antes: um que o nomd recusaria (um segredo, sobretudo, um título vazio, uma
+  tag que não é assunto) é recusado antes de qualquer coisa ir ao Jev.
+  `not_same_as` (`--not-same-as` na CLI) o cria assim mesmo depois de o agente
+  ter olhado. `nomd similar 12` mostra o que a checagem vê. Com os itens deste
+  projeto, itens novos reescritos a partir de 30 existentes acharam a origem
+  58 vezes em 60; entre os itens reais, 7% nomearam outro.
+- **Ligações entre itens**: a mesma requisição pergunta quais itens de
+  qualquer tipo próximos em palavras (até 6, trabalho concluído incluído) têm
+  a ver com o novo. Depois que ele é criado, a resposta sugere os que o Jev lê
+  como relacionados a partir de 0,9, com o `link` a fazer; o Jev só sugere, o
+  agente confere e decide (um item ligado vem junto quando o trabalho a que
+  diz respeito é pego ou mostrado). Nos itens deste projeto, o Jev achou 50
+  das 57 ligações já feitas entre as candidatas. Dos 110 pares que sugeriu sem
+  ligação, lidos um a um: a partir de 0,95, 52 de 56 certos e nenhum errado
+  (em 49, um item já cita o outro pelo número); entre 0,9 e 0,95, 43 de 54
+  certos, 9 discutíveis e 2 errados. Um texto que cita `#N` sem ligação (um
+  item novo, um corpo editado, um resumo de done) também ganha a sugestão de
+  ligação, sem juiz: este projeto tinha 464 citações assim. `nomd citations`
+  lista as já escritas, item por item, para revisar: não liga nada.
+- **Contradições**: quando o item novo é uma decisão, a mesma requisição manda
+  também as decisões e notas vivas mais próximas em palavras (até 6, como
+  acima) e as regras ativas mais próximas (até 3, os primeiros 1.500
+  caracteres de cada), e pergunta se a decisão nova diverge de cada uma ou a
+  contradiz. A decisão é criada assim mesmo; a resposta nomeia cada uma que o
+  Jev lê assim a partir de 0,7, para o agente olhar as duas e decidir:
+  descartar a antiga e ligar `supersedes`, corrigir uma delas, ou deixar as
+  duas. Neste projeto, 15 decisões escritas para contradizer uma já gravada
+  (uma decisão, uma nota ou uma regra) a nomearam a partir de 0,81 em duas
+  execuções; 15 escritas para concordar com uma nunca passaram de 0,61; as 82
+  decisões vivas, cada uma contra as suas candidatas, deram duas notas, uma
+  delas uma divergência real entre duas decisões.
+- **O objetivo**: quando o projeto tem um (`nomd objective --set`, aonde quer
+  chegar, nas suas palavras), a mesma requisição o manda inteiro também com
+  uma decisão nova e pergunta se a decisão diverge dele. Aqui quem decide é
+  você, não o agente: uma decisão que o Jev lê assim a partir de 0,6 é criada
+  junto com uma pergunta para você, uma tarefa esperando você (o `nomd web` a
+  mostra em Esperando você) com três respostas: manter a decisão, descartá-la
+  ou mudar o objetivo. Enquanto há um objetivo, uma decisão sobre a qual o Jev
+  foi consultado e que não pôde ler não é gravada: se o Jev não responde, ou o
+  objetivo muda enquanto ele lê (ou o texto do item, quando um item vira
+  decisão), a decisão é recusada e o agente tenta de novo. Sem juiz nenhum
+  configurado, quem confere é o agente: uma decisão é recusada até ele dar a
+  própria leitura contra o objetivo (`--objective agrees|diverges`,
+  `objective` no `create_item`), e a que ele lê como divergente vai para você
+  do mesmo jeito. A leitura nomeia a versão do objetivo de que é (mostrada com
+  o objetivo: `--objective-version`, `objective_version`), e a de uma versão
+  que você já reescreveu, ou apagou, é recusada, com o objetivo como está. O
+  `nomd import-md` confere cada decisão que traz do mesmo jeito, e também
+  transformar um item em decisão (`nomd update --kind decision`,
+  `update_item`; um item descartado é reaberto antes, e a leitura do agente
+  nomeia também a versão do texto do item, `--item-version`, `item_version`,
+  recusada depois que outra escrita o reescreve) e promover uma decisão de uma
+  rodada de revisão (`nomd round promote`). Sem juiz, uma importação e uma
+  promoção, onde nenhum agente lê cada decisão, gravam todas com a pergunta
+  para você, e você a lê depois. Contra um objetivo escrito para o teste, 12
+  decisões escritas para divergir dele deram a partir de 0,64 em duas
+  execuções (dez a partir de 0,87); 12 escritas para concordar com ele, ou
+  para resolver o que ele não diz, nunca passaram de 0,47; as 104 decisões
+  vivas deste projeto, no máximo 0,50.
+- **A prioridade do trabalho devolvido da revisão**: quando um revisor devolve
+  uma tarefa, bug ou dívida sem dar a prioridade do que sobrou, o Jev a
+  escolhe, na devolução, a partir do item, do que o envio diz que foi feito e
+  do que a revisão achou faltando (uma de P0 a P4, seja qual for a
+  probabilidade, que a resposta e o histórico mostram). Uma prioridade que o
+  revisor dá, ou você na página web, é a decisão no lugar. Se o Jev falha,
+  passa de 10 segundos ou responde sem probabilidade, ou o item muda enquanto
+  ele lê, a devolução é gravada assim mesmo e a prioridade fica, dizendo por
+  quê. Se outra pessoa devolveu o item e ele foi submetido de novo enquanto o
+  Jev lia, a devolução é recusada: o que a revisão achou faltando era da
+  submissão anterior. Uma chave que um item antigo ainda guarde vai ao Jev
+  mascarada, e o porquê de a prioridade ter ficado nunca mostra uma chave, nem
+  a sua da TypeSafe, mesmo quando o erro do Jev a repete.
 
 ## Início rápido (Claude Code)
 
@@ -341,7 +482,9 @@ O `init --hooks` também desliga a memória automática do Claude Code naquele
 projeto, para o banco ser a única memória (`--keep-auto-memory` a mantém), e
 acrescenta uma skill `/handoff` em `.claude/skills/handoff/`: digite
 `/handoff` antes do `/clear` e o agente grava o handoff enquanto ainda tem o
-contexto. Um arquivo que já exista ali nunca é sobrescrito.
+contexto. Um arquivo que já exista ali nunca é sobrescrito. O que a memória
+automática já guarda do projeto também deixa de ser carregado: o `init` avisa,
+e o `nomd md scan` (próxima seção) converte isso também.
 
 Os hooks são gravados na forma exec (`"command": "nomd", "args": ["hook",
 "<evento>"]`), que o Claude Code 2.1.139 ou mais novo inicia sem shell no
@@ -522,12 +665,23 @@ skills e os agentes em `.agents` (Codex, Kimi Code, OpenCode) e em
 ainda lê). Uma pasta dessas fica em qualquer nível, então a de um pacote
 (`packages/web/.claude/skills`) fica também. `AGENTS.override.md` (Codex) e
 `AGENTS.local.md` são convertidos primeiro, como o `AGENTS.md` e o
-`CLAUDE.md`. Para manter
-mais coisa onde está:
+`CLAUDE.md`. Um arquivo que
+não se leria inteiro como texto também fica, com o ponto em que falha:
+salvo numa codificação antiga (CP1252, Latin-1), precisa ser salvo como
+UTF-8 e varrido de novo. UTF-16 com marca de ordem de bytes, o que o `>`
+grava no Windows PowerShell 5.1, é lido como texto. Para manter mais coisa
+onde está:
 
 ```sh
 nomd md scan --exclude "docs/site/**"
 ```
+
+A lista termina com a memória automática do Claude Code para o projeto
+(`~/.claude/projects/<projeto>/memory/`, ou sob `CLAUDE_CONFIG_DIR`), que o
+`init --hooks` para de carregar. Esses arquivos são copiados para o arquivo
+morto e convertidos como os outros, e os originais ficam onde estão. Deixe-os
+de fora com `--exclude "~/**"`. Uma pasta definida por `autoMemoryDirectory`
+não é achada.
 
 Abaixo da lista vêm os arquivos versionados que citam algum dos que serão
 arquivados, com as linhas: código, testes, scripts, skills. Os que o citam em
@@ -549,7 +703,8 @@ para ali, dizendo qual. Um arquivo trazido de volta enquanto é arquivado
 conteúdo (dois scans ao mesmo tempo podem registrá-lo duas vezes), fica
 onde está, e o scan diz isso. Um arquivo com o mesmo conteúdo de outro ainda arquivado também é
 arquivado, mas o agente o lê uma vez só (a cópia de um conteúdo que foi
-trazido de volta é lida de novo). O Claude Code deixa de carregá-los,
+trazido de volta é lida de novo); um vazio (só linhas em branco, ou nada) é
+arquivado como já convertido, pois não há nada nele para ler. O Claude Code deixa de carregá-los,
 então nada vem em dobro. Os arquivos versionados aparecem como apagados no
 `git status`; o histórico ainda os tem.
 
@@ -571,6 +726,11 @@ ordem fixa:
 4. os de decisões e notas;
 5. os de trabalho a fazer;
 6. os demais.
+
+A ordem é imposta: uma parte de um arquivo é recusada enquanto um arquivo de
+um passo anterior ainda está aberto, ou enquanto algum não foi classificado, e
+a recusa diz o que falta. Arquivos do mesmo passo podem ser lidos ao mesmo
+tempo por vários subagentes, e uma lida rápida é livre a qualquer momento.
 
 A categoria só ordena o trabalho: cada pedaço continua indo para onde
 pertence. Para cada arquivo, o agente:
@@ -624,7 +784,8 @@ resposta diz qual.
 **7. Commite** a remoção dos arquivos markdown (e o que você trouxe de volta).
 
 O `nomd import-md` continua disponível para uma importação mecânica, pelo nome
-do arquivo, sem mover nada.
+do arquivo (e, para registros de decisão, pela pasta: `adr/`, `decisions/`),
+sem mover nada.
 
 ## Trabalhando com o nomd
 
@@ -640,6 +801,9 @@ nomd todo --tag upload               # só os itens de um assunto
 nomd start --tag upload              # pega e começa o próximo item de um assunto
 nomd focus upload retry              # esta worktree trabalha nesses assuntos
 nomd rule add "Rodar cargo test antes de todo commit" --always
+nomd rule edit 4 "Rodar cargo test e clippy antes de todo commit"   # o texto; --scope e --always também
+nomd rule add "As notas da release são um resumo" --when release --when-cmd "git tag*"   # trazida por uma palavra ou um comando
+nomd rule when 5 --word release --word deploy   # troca o que traz uma regra
 nomd handoff                         # handoffs pendentes: onde as sessões pararam
 nomd brief --set "..."               # o brief do projeto, lido por toda sessão
 nomd objective --set "..."           # aonde o projeto quer chegar: decisão que diverge vai para você
@@ -669,13 +833,14 @@ funciona do mesmo jeito para os itens abertos sobre aquele arquivo:
 nos 2.000 tokens da mensagem, o resto vem como linhas de título e o agente
 chama `show` para eles.
 
-O agente recebe 25 ferramentas MCP:
+O agente recebe 26 ferramentas MCP:
 
 - itens: `create_item`, `update_item`, `set_status`, `link`, `claim`,
   `start`, `todo`, `list_items`, `search`, `show`;
 - sessões, o brief e o objetivo: `record_session`, `close_handoff`,
   `set_brief`, `set_objective`;
-- regras: `list_rules`, `create_rule`, `set_rule_active`, `set_rule_triggers`;
+- regras: `list_rules`, `create_rule`, `update_rule`, `set_rule_active`,
+  `set_rule_triggers`;
 - assuntos: `list_topics`, `create_topic`, `update_topic`, `merge_topic`;
 - a migração do markdown: `md_read`, `md_classify`, `md_done`.
 
@@ -688,6 +853,21 @@ branch e a sessão, e o valor de antes e o de depois (valores longos cortados,
 `full_history` para todos inteiros), para o agente responder "quando isso
 mudou?" ou "o que era antes?" pelo banco, pagando pelo histórico só quando
 pede.
+
+Uma tarefa, um bug ou uma dívida só fecha como done a partir de em andamento:
+comece antes com `start` (`nomd start 12`), que faz o claim para a sessão.
+Fechar pede um `summary` do que foi feito e do que fica para lembrar: antes de
+fechar, o agente grava como notas o que o trabalho achou que vale guardar (uma
+medição, como algo se comportou, a causa de um defeito) e passa os ids em
+`notes`, ligadas ao item; ou diz por que não há nada em `no_notes`. O item
+fecha, e um achado escrito só nele deixaria de chegar ao trabalho posterior.
+
+```sh
+nomd start 12
+nomd status 12 done --summary "Corrigido o parser (abc1234)" --note 30
+nomd start 13
+nomd status 13 done --summary "Renomeada a opção (def5678)" --no-notes "um rename"
+```
 
 ### Revisão, e perguntas que só você responde
 
@@ -719,17 +899,13 @@ Dois status evitam que trabalho termine, ou pare, fora de vista:
   outros juízes), a não ser que o revisor dê uma (`priority` no
   `set_status`, `--priority` no `nomd status`); na página web você a
   escolhe no formulário da devolução. Sem juiz, ou quando o Jev falha ou
-  responde sem probabilidade, a atual fica e a resposta diz por quê. Se
-  outra pessoa devolveu o item e ele foi submetido de novo enquanto o Jev
-  lia, a devolução é recusada: o que a revisão achou faltando era da
-  submissão anterior. Uma chave que um item antigo ainda guarde vai ao Jev
-  mascarada, e o porquê de a prioridade ter ficado nunca mostra uma chave,
-  nem a sua da TypeSafe, mesmo quando o erro do Jev a repete. A mudança fica no histórico com a devolução, e quem decidiu. O `start` de um trabalho devolvido diz a
-  prioridade que a devolução deixou (a escolha do Jev, como tal), a de
-  antes quando a revisão a mudou, e a de agora quando ela mudou depois;
-  quando ninguém decidiu, para ser reavaliada. Quando o que sobrou é um
-  pedaço independente, aprove o item e registre o resto como um débito
-  com prioridade própria.
+  responde sem probabilidade, a atual fica e a resposta diz por quê. A
+  mudança fica no histórico com a devolução, e quem decidiu.
+  O `start` de um trabalho devolvido diz a prioridade que a devolução deixou
+  (a escolha do Jev, como tal), a de antes quando a revisão a mudou, e a de
+  agora quando ela mudou depois; quando ninguém decidiu, para ser reavaliada.
+  Quando o que sobrou é um pedaço independente, aprove o item e registre o
+  resto como um débito com prioridade própria.
 
   ```sh
   nomd status 12 open --reason "falta teste de entrada vazia" --priority 3
@@ -766,6 +942,36 @@ O `claim` também responde com as decisões e notas de que o trabalho no item
 precisa, uma linha de título cada: as ligadas a ele, mais as que dividem um
 arquivo ou assunto com ele ou combinam com o texto dele e que o juiz de
 relevância aceita. `nomd context --claim N` mostra a lista antes.
+
+### Rodadas de revisão por agentes
+
+Uma revisão do código inteiro por uma equipe de subagentes acha muita coisa, e
+boa parte se mostra errada ou dita duas vezes. O `nomd round` mantém o que
+eles acham fora dos itens até ser conferido: os candidatos ficam em tabelas
+próprias, então a lista a fazer, o contexto, a busca, os juízes e o export
+nunca os veem, e só os confirmados viram itens, na promoção.
+
+```sh
+nomd round open --for 112                        # uma rodada para a tarefa de revisão #112
+nomd round add 1 --as finder-3 < finding.json    # cada achado em JSON: título, severidade, arquivos, evidência...
+nomd round batch 1 --size 10                     # lotes a conferir, os achados de uma unidade juntos
+nomd round next 1 --as checker-2                 # pega um lote (depois de um corte, o mesmo nome o retoma)
+nomd round verdict C12 confirmed --note "reproduzido" --as checker-2
+nomd round verdict C14 duplicate --of C12
+nomd round status 1                              # em que pé está, quem segura o quê
+nomd round promote 1 --dry-run                   # o que cada um viraria; nada gravado, nenhum juiz consultado
+nomd round promote 1                             # os itens; rodar de novo não cria nada duas vezes
+nomd round summary 1                             # o texto da nota que resume a rodada
+```
+
+Cada passo é um comando por achado ou veredito, então nada é reescrito e um
+revisor cortado pelo limite de uso não perde nada. Um segredo é recusado
+quando o achado entra, não no fim. O mesmo achado escrito duas vezes é
+apontado quando é acrescentado (`nomd round similar` lista os mais próximos);
+o juiz do que já está gravado roda só na promoção, contra os itens que
+existiam. Um subagente aberto enquanto há uma rodada aberta é avisado de onde
+vão os achados dele, e um que cria um item em vez disso é lembrado. As rodadas
+e os candidatos estão na página **Rodadas** do `nomd web`.
 
 ## Comparado com
 
@@ -830,8 +1036,9 @@ módulo. As principais:
 
 - As regras deixam de aparecer em diffs do git: `nomd export` dá o banco
   inteiro como texto determinístico.
-- Editar à mão passa pela CLI (o `nomd web` lê, e só recebe as suas
-  respostas às perguntas dos agentes).
+- Editar à mão passa pela CLI ou pelo `nomd web` (a página de um item, e as
+  regras em Regras); o brief, os assuntos, regras novas e itens novos só pela
+  CLI.
 - Um agente ou uma pessoa sem o binário não vê nada: um `AGENTS.md` de uma
   linha apontando para `nomd context` ajuda, se precisar.
 - O banco fica fora do git, então não viaja sozinho entre máquinas;
@@ -849,8 +1056,11 @@ módulo. As principais:
   contexto injetados, pegou uma tarefa e gravou o handoff custou US$ 0,014; a
   seguinte partiu daquele handoff, e o hook `Stop` a fez gravar o seu antes de
   terminar, US$ 0,007, um turno a mais.
-- **Custo fixo**: a lista de ferramentas MCP tem ~11 KB (~4 mil tokens) por
-  sessão. O brief e os handoffs pendentes são limitados a 3.500 tokens na
+- **Custo fixo**: a lista de ferramentas MCP (nomes, descrições e esquemas dos
+  argumentos) tem ~32 KB por sessão com as 26 ferramentas (24/12/2026): ~11 mil
+  tokens pelos 2,81 caracteres por token do README em inglês, ~14 mil pelos
+  2,2 da estimativa do nomd (os dois abaixo). Tinha ~11 KB com 19 ferramentas.
+  O brief e os handoffs pendentes são limitados a 3.500 tokens na
   gravação, cada mensagem recebe até 2.000, e uma mensagem sem relação com
   nada não injeta nada.
 - **Contra a mesma memória em markdown** (este repositório, 07/12/2026,
@@ -859,8 +1069,8 @@ módulo. As principais:
   e NOTES.md, e o último handoff como um HANDOFF.md custariam **18.700
   tokens** para carregar no início de toda sessão, crescendo a cada decisão.
   O nomd injetou **~4.100 tokens por sessão** nas suas 13 primeiras sessões,
-  início e todas as mensagens incluídos (mais os ~4 mil fixos da lista de
-  ferramentas MCP).
+  início e todas as mensagens incluídos (mais a lista de ferramentas MCP, ~4
+  mil fixos na época).
 - **Juiz de relevância, Jev contra Haiku** (08/12/2026): 14 mensagens reais do
   dono, cada uma rodada contra uma cópia do banco como estava quando a
   mensagem foi enviada, para os itens criados a partir de uma mensagem não
@@ -917,9 +1127,15 @@ anterior, caracteres / 3, contava cerca de 20% a menos.
 ## Compilando
 
 ```sh
-cargo test --workspace
+cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items
 ```
+
+O CI roda os mesmos quatro. Sem o `--document-private-items`, o `cargo doc`
+não vê um link quebrado na documentação de um item privado do `nomd-core`, e o
+CI falha nele.
 
 Rust 1.89 ou mais novo. `crates/nomd-core` é a biblioteca (esquema,
 migrações, operações, busca, contexto, branches); `crates/nomd` é o binário
@@ -930,6 +1146,12 @@ ele inicia). A documentação de cada módulo explica
 como a sua parte funciona: a seleção de contexto em `context.rs`, a reversão
 de branches em `branch.rs`, as checagens em `verify.rs`, os assuntos em
 `topics.rs`, a página em `web.rs` (`cargo doc --open`).
+
+Um build de desenvolvimento (um build de debug, ou um rodado de `target/`) não
+migra sozinho o banco que encontra: depois de migrado, o nomd instalado que os
+seus hooks rodam não o abriria mais. Aponte-o para uma cópia com `--db` ou
+`NOMD_DB`, instale o build antes (`cargo install --path crates/nomd`), ou
+defina `NOMD_ALLOW_MIGRATE=1`.
 
 ## Licença
 

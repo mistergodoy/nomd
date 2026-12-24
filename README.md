@@ -316,10 +316,36 @@ nomd context --prompt "fix the upload retry" # shows what the judge kept and dro
   instead (3 to 6 seconds a message, and looser: 29 unneeded entries), and
   `NOMD_RELEVANCE=off` turns the judge off. Any other value, or `claude`
   without the command, counts as a judge that failed: the agent is told.
-- **What leaves the machine**: the user's message, the newest handoff, and
-  the title and first 400 characters of each candidate entry, to
-  `api.typesafe.ai`. Nothing else from the database, and nothing when no
-  entry needs judging (most messages that cite `#12` or say "continue").
+- **What leaves the machine**: with the key set, each part below goes to
+  `api.typesafe.ai` by itself, and has its switch.
+  - On a message: the message, the start of the newest handoff, and the
+    title and first 400 characters of each candidate item (up to 12) and the
+    text of each candidate rule (up to 12); nothing when no entry needs
+    judging (most messages that cite `#12` or say "continue"). When work is
+    claimed or first shown, the item's title and first 400 characters go in
+    place of the message. `NOMD_RELEVANCE=off` turns it off.
+  - On a new item: its title and whole body, the names and descriptions of
+    the project's topics, and the title and first 1,500 characters of up to
+    11 items close to it. For a decision, also up to 6 decisions and notes,
+    the same way, the first 1,500 characters of up to 3 rules, and the whole
+    objective (an item made a decision goes with the objective alone).
+    `NOMD_KIND_JUDGE=off` turns all of it off: the second opinion, the check
+    for repeated items, the suggested links, the contradictions and Jev's
+    reading against the objective.
+  - On work returned from review: the item's title and whole body, what was
+    submitted and what the review found missing. The same
+    `NOMD_KIND_JUDGE=off`.
+  - On a new topic: the names and descriptions of the topics.
+    `NOMD_JUDGE=off`.
+
+  Two parts go to Anthropic, through the Claude Code CLI: the topics, when
+  there is no key (`NOMD_JUDGE=off` too), and, with the key or without it,
+  the end of the transcript of a session that left no handoff
+  (`NOMD_SUMMARY=off`). `NOMD_RELEVANCE=claude`, `NOMD_KIND_JUDGE=claude`
+  and `NOMD_JUDGE=claude` send there what those judges read (the kind judge
+  only the new item and the topics: the other checks need Jev).
+  `NOMD_RELEVANCE_URL`, `NOMD_KIND_JUDGE_URL` and `NOMD_JUDGE_URL` replace
+  Jev's address, for a proxy of your own: the key goes there too.
 - **Cost and time**: about US$ 0.04 per million input tokens, output free.
   A message with 12 candidates is about 6,500 tokens, so about US$ 0.0003,
   answered in 0.3 to 0.5 seconds. If Jev fails or takes over 15 seconds
@@ -759,6 +785,8 @@ nomd start --tag upload              # claim and start the next item of a topic
 nomd focus upload retry              # this worktree works on these topics
 nomd rule add "Run cargo test before every commit" --always
 nomd rule edit 4 "Run cargo test and clippy before every commit"   # the text; --scope and --always too
+nomd rule add "Release notes are a summary" --when release --when-cmd "git tag*"   # brought by a word or a command
+nomd rule when 5 --word release --word deploy   # replaces what brings a rule
 nomd handoff                         # pending handoffs: where sessions stopped
 nomd brief --set "..."               # the project brief read by every session
 nomd objective --set "..."           # where the project wants to go: a decision that diverges goes to you
@@ -808,15 +836,19 @@ before and after (long values cut, `full_history` for all of them), so the
 agent can answer "when did this change?" or "what was it before?" from the
 database, and pays for the history only when it asks.
 
-Closing a task, bug or debt as done takes a `summary` of what was done and
-what it leaves to remember: before closing, the agent records as notes what
-the work found that is worth keeping (a measurement, how something
-behaved, the cause of a defect) and passes their ids in `notes`, linked to
-the item; or says why there is nothing in `no_notes`. The item closes, and
-a finding written only in it would stop reaching later work.
+A task, bug or debt closes as done only from in progress: `start` it first
+(`nomd start 12`), which claims it for the session. Closing takes a
+`summary` of what was done and what it leaves to remember: before closing,
+the agent records as notes what the work found that is worth keeping (a
+measurement, how something behaved, the cause of a defect) and passes their
+ids in `notes`, linked to the item; or says why there is nothing in
+`no_notes`. The item closes, and a finding written only in it would stop
+reaching later work.
 
 ```sh
+nomd start 12
 nomd status 12 done --summary "Fixed the parser (abc1234)" --note 30
+nomd start 13
 nomd status 13 done --summary "Renamed the flag (def5678)" --no-notes "a rename"
 ```
 
@@ -1005,8 +1037,10 @@ The main ones:
   rules and context, claimed a task and recorded its handoff cost US$ 0.014;
   the next one started from that handoff, and the `Stop` hook made it record
   its own before finishing, US$ 0.007, one extra turn.
-- **Fixed cost**: the MCP tool list is ~11 KB (~4k tokens) per session. The
-  brief and the pending handoffs are held to 3,500 tokens when written, each
+- **Fixed cost**: the MCP tool list (names, descriptions and argument
+  schemas) is ~32 KB per session with its 26 tools (24/12/2026): ~11k tokens
+  at the 2.81 characters per token of the English README, ~14k at the 2.2 of
+  nomd's estimate (both below). It was ~11 KB with 19 tools. The brief and the pending handoffs are held to 3,500 tokens when written, each
   message gets up to 2,000, and an unrelated message injects nothing.
 - **Against the same memory in markdown** (this repository, 07/12/2026, real
   token counts): the brief and rules as a CLAUDE.md, the 7 open tasks as a
@@ -1014,7 +1048,7 @@ The main ones:
   the last handoff as a HANDOFF.md would cost **18,700 tokens** to load at
   the start of every session, growing with every decision. nomd injected
   **~4,100 tokens per session** over its first 13 sessions, start and every
-  message included (plus the fixed ~4k of the MCP tool list).
+  message included (plus the MCP tool list, a fixed ~4k at the time).
 - **Relevance judge, Jev against Haiku** (08/12/2026): 14 real messages
   from the owner, each run against a copy of the database as it was when
   the message was sent, so items created from a message don't show up in
@@ -1070,9 +1104,15 @@ characters / 3 counted about 20% too few.
 ## Building
 
 ```sh
-cargo test --workspace
+cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items
 ```
+
+The CI runs the same four. Without `--document-private-items`, `cargo doc`
+does not see a broken link in the documentation of a private item of
+`nomd-core`, and the CI fails on it.
 
 Rust 1.89 or newer. `crates/nomd-core` is the library (schema, migrations,
 operations, search, context, branches); `crates/nomd` is the binary (CLI, MCP
