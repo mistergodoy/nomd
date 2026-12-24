@@ -9,6 +9,8 @@ on:
   push:
     tags: ["v*"]
 
+# Actions pinned to a commit, as in ci.yml: what runs here makes the
+# binaries people download.
 permissions:
   contents: read
 
@@ -20,7 +22,7 @@ jobs:
     name: tag
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The history of main too, for the ancestry check.
           fetch-depth: 0
@@ -59,9 +61,10 @@ jobs:
           - { target: x86_64-apple-darwin, os: macos-latest }
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
       # musl-dev brings <arch>-linux-musl-gcc, the C compiler the cc crate
       # looks for when aws-lc-sys builds for a musl target.
@@ -110,7 +113,7 @@ jobs:
             tar -C dist -czf "dist/$name.tar.gz" "$name"
           fi
           rm -rf "dist/$name"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.target }}
           path: dist/*
@@ -122,7 +125,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           merge-multiple: true
