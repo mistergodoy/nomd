@@ -405,10 +405,9 @@ fn splitting_takes_time_in_proportion_to_the_text() {
 /// indentation, as an item after no stop does; the cut past the stop's
 /// whitespace, inside the indentation, made a piece of indentation alone.
 /// A line indented with no item is cut past the whitespace, as before.
-/// (The `.` of a numbered item's `1. ` is still read as a stop: #641.)
 #[test]
 fn a_sentence_before_an_indented_item_is_cut_at_the_start_of_its_line() {
-    let cases: [(&str, &[&str]); 5] = [
+    let cases: [(&str, &[&str]); 10] = [
         ("A.\n  - B.\n  - C.", &["A.\n", "  - B.\n", "  - C."]),
         (
             "A!\r\n\t* B?\n\t+ C…\n",
@@ -420,6 +419,20 @@ fn a_sentence_before_an_indented_item_is_cut_at_the_start_of_its_line() {
         ),
         ("A\n  - B\n  - C\n", &["A\n", "  - B\n", "  - C\n"]),
         ("A.\n  B.\n  C.", &["A.\n  ", "B.\n  ", "C."]),
+        // #641: the number of an item stays with its text, after a stop,
+        // after none, after a wide one and at the start of the block; a
+        // number that ends a sentence is still its end.
+        (
+            "A.\n  1. B.\n  2. C.\n",
+            &["A.\n", "  1. B.\n", "  2. C.\n"],
+        ),
+        ("A\n1. B\n12. C\n", &["A\n", "1. B\n", "12. C\n"]),
+        (
+            "甲。\n 1. 乙。\n 2. 丙。",
+            &["甲。\n", " 1. 乙。\n", " 2. 丙。"],
+        ),
+        ("1. Um.\n2. Dois.", &["1. Um.\n", "2. Dois."]),
+        ("1. B 2. C.", &["1. B 2. ", "C."]),
     ];
     for (text, want) in cases {
         let got: Vec<String> = split_parts(text, 3).into_iter().map(|p| p.text).collect();

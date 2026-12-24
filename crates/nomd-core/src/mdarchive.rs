@@ -198,7 +198,8 @@
 //! with no space after it, with the `」` or `）` it closes, but not at a
 //! `．` before a digit or a Latin letter, as in `３．１４`: #471) or at
 //! the start of a line that starts a list item, its indentation included
-//! (one cut there, when a sentence ends just before it), and a
+//! (one cut there, when a sentence ends just before it; the `.` of the
+//! item's number, as in `12. `, ends no sentence: #641), and a
 //! single sentence longer than a part stays whole up to four times a
 //! part. Past that (minified text, a table in one line, a paragraph with
 //! no stop it knows) it is cut just past a space, or between any two
@@ -2446,7 +2447,9 @@ fn after_stop(c: char, next: Option<char>) -> bool {
 /// whitespace after a stop runs into a line that starts a list item
 /// (`A.\n  - B.`), the two are one cut, at the start of that line: the
 /// item keeps its indentation, as an item after no stop does, and no
-/// piece is indentation alone.
+/// piece is indentation alone. The `.` of a numbered item's marker
+/// (`12. `) ends no sentence, so the number stays with the item's text
+/// (#641).
 ///
 /// In time proportional to `text`, whatever it holds (#471): each
 /// character is looked at a bounded number of times, and the offsets come
@@ -2471,44 +2474,58 @@ fn sentence_ends(text: &str) -> Vec<usize> {
     };
     let space = |w: char, _: Option<char>| w.is_whitespace();
     let at = |j: usize| chars.get(j).map_or(text.len(), |x| x.0);
-    // Whether the line that starts at byte `i` starts a list item, read
-    // past its indentation only: in a block, only blank lines follow a
-    // blank one, so none of them starts an item further down.
+    // The byte of the last character of the list marker (the `-`, the `.`
+    // of `12.`) on the line that starts at byte `i`, when it starts an
+    // item; read past its indentation only: in a block, only blank lines
+    // follow a blank one, so none of them starts an item further down.
     let item = |i: usize| {
         let t = text[i..].trim_start_matches(|w: char| w != '\n' && w.is_whitespace());
         let digits = t.len() - t.trim_start_matches(|d: char| d.is_ascii_digit()).len();
-        t.starts_with("- ")
-            || t.starts_with("* ")
-            || t.starts_with("+ ")
-            || (digits > 0 && t[digits..].starts_with(". "))
+        let bullet = t.starts_with("- ") || t.starts_with("* ") || t.starts_with("+ ");
+        let numbered = digits > 0 && t[digits..].starts_with(". ");
+        (bullet || numbered).then_some(text.len() - t.len() + digits)
     };
     // The cut after a stop whose whitespace starts at `k`, and the index
     // past that whitespace. Of the lines that start in it, only the last
     // may start an item (the others are blank): then the cut is at the
-    // start of that line, and else past the whitespace.
+    // start of that line, with its marker as `item` gives it, and else
+    // past the whitespace.
     let cut_after = |k: usize| {
         let end = past(k, &space);
         let line = chars[k..end].iter().rev().find(|x| x.1 == '\n');
-        let cut = line.map(|x| x.0 + 1).filter(|&l| item(l));
-        (cut.unwrap_or_else(|| at(end)), end)
+        let start = line.map(|x| x.0 + 1);
+        match start.and_then(|l| Some((l, item(l)?))) {
+            Some((l, m)) => (l, end, Some(m)),
+            None => (at(end), end, None),
+        }
     };
+    // The marker of the last item the loop came to: its `.` is no stop.
+    let mut marker = item(0);
     let mut k = 0;
     while let Some(&(i, c)) = chars.get(k) {
         let after = next(k);
         k += 1;
+        if marker == Some(i) {
+            continue;
+        }
         let cut = if matches!(c, '.' | '!' | '?' | '…') && after.is_some_and(char::is_whitespace)
         {
             // Past the punctuation and the whitespace after it.
-            let (cut, end) = cut_after(k);
+            let (cut, end, m) = cut_after(k);
             k = end;
+            marker = m.or(marker);
             Some(cut)
         } else if wide_stop(c, after) {
             // Past the stop, what closes with it and any whitespace; the
             // offset where the next character starts, never `i + 1` (#470).
-            let (cut, end) = cut_after(past(k, &after_stop));
+            let (cut, end, m) = cut_after(past(k, &after_stop));
             k = end;
+            marker = m.or(marker);
             Some(cut)
-        } else if c == '\n' && item(i + 1) {
+        } else if c == '\n'
+            && let Some(m) = item(i + 1)
+        {
+            marker = Some(m);
             Some(i + 1)
         } else {
             None
