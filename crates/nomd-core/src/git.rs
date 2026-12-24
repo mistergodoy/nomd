@@ -53,7 +53,8 @@ pub struct GitInfo {
     pub common_dir: PathBuf,
     /// Root of the current worktree.
     pub toplevel: PathBuf,
-    /// Current branch; `None` when HEAD is detached.
+    /// Current branch, also before its first commit, when no ref has it yet;
+    /// `None` when HEAD is detached.
     pub branch: Option<String>,
 }
 
@@ -205,8 +206,9 @@ pub fn read(dir: &Path) -> Result<Option<GitInfo>, Failed> {
 /// ([`write_branch`]).
 pub const DETACHED: &str = "detached@";
 
-/// The branch a write in `dir` belongs to (#184). The current branch;
-/// with a detached HEAD, the branch a rebase in progress is rewriting
+/// The branch a write in `dir` belongs to (#184). The current branch,
+/// also before its first commit (#343): one other than the base is then
+/// registered with no `start_commit`, and its writes are pending. With a detached HEAD, the branch a rebase in progress is rewriting
 /// (`rebase-merge/head-name`, `rebase-apply/head-name`) or the one a
 /// bisect started from (`BISECT_START`), since both come back to it; a
 /// plain checkout of a commit gives `detached@<commit>`, a branch no ref

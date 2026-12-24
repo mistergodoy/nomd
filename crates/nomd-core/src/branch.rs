@@ -300,6 +300,8 @@ pub struct BranchInfo {
     pub worktree: Option<String>,
     /// `active`, `merged` or `discarded`.
     pub state: String,
+    /// HEAD at its first write; `None` when there was no commit yet (#343)
+    /// or git did not give one.
     pub start_commit: Option<String>,
     pub created_at: String,
     pub resolved_at: Option<String>,

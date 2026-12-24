@@ -1205,6 +1205,53 @@ fn repository(tmp: &tempfile::TempDir) -> (std::path::PathBuf, Store, String) {
     (repo, s, first)
 }
 
+/// #343: before the first commit a write belongs to the branch HEAD is on,
+/// which no ref has yet. One other than the base is registered with no
+/// start, its writes pending; no review judges it while the base has no
+/// commit, and it is merged once the base has its commits.
+#[test]
+fn a_branch_before_the_first_commit_is_tracked_without_a_start() {
+    common::out_of_git_env!();
+    let _limit = time_limit(LIMIT);
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = &tmp.path().join("repo");
+    std::fs::create_dir(repo).unwrap();
+    git(repo, &["init", "-q", "-b", "main"]);
+    git(repo, &["config", "user.name", "t"]);
+    git(repo, &["config", "user.email", "t@example.invalid"]);
+    let write_branch = || {
+        let info = nomd_core::git::read(repo).unwrap().unwrap();
+        nomd_core::git::write_branch(repo, &info).unwrap()
+    };
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    s.set_base_branch("main").unwrap();
+    let wt = repo.display().to_string();
+
+    assert_eq!(write_branch(), "main");
+    s.set_location(Some(write_branch()), Some(wt.clone()));
+    task(&mut s, Kind::Task, "On the base");
+    assert!(s.list_branches().unwrap().is_empty());
+
+    git(repo, &["switch", "-q", "-c", "feat"]);
+    assert_eq!(write_branch(), "feat");
+    s.set_location(Some(write_branch()), Some(wt));
+    let id = task(&mut s, Kind::Task, "On the branch");
+    let branches = s.list_branches().unwrap();
+    assert_eq!(branches.len(), 1);
+    assert_eq!(branches[0].name, "feat");
+    assert_eq!(branches[0].state, "active");
+    assert_eq!(branches[0].start_commit, None);
+    let plan = s.discard_plan("feat").unwrap();
+    assert_eq!(plan.discard.iter().map(|i| i.id).collect::<Vec<_>>(), [id]);
+    assert!(s.review_branches(repo).unwrap().is_empty());
+
+    commit(repo, "a");
+    assert!(s.review_branches(repo).unwrap().is_empty());
+    git(repo, &["branch", "-q", "main"]);
+    let commit = nomd_core::git::head_commit(repo).unwrap();
+    assert_eq!(verdict(&s, repo, "feat"), Verdict::Merged { commit });
+}
+
 /// What `review_branches` says of branch `name`.
 fn verdict(s: &Store, dir: &Path, name: &str) -> Verdict {
     s.review_branches(dir)
