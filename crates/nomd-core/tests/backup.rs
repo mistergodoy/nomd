@@ -38,6 +38,21 @@ fn backups_are_consistent_copies_and_rotate() {
     );
 }
 
+/// #765: the name the rotation freed is not taken again within the second,
+/// where the new copy would count as the oldest and be removed at once.
+#[test]
+fn the_copy_just_made_is_never_the_one_rotated() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(&tmp.path().join("state.db"), Actor::default()).unwrap();
+    let dir = db::backup_dir(s.connection()).unwrap();
+    for keep in [2, 2, 2, 1, 1, 1] {
+        let made = db::backup(s.connection(), "manual", keep).unwrap();
+        let kept = db::backups(&dir, "manual").unwrap();
+        assert_eq!(kept.first(), Some(&made), "{kept:?}");
+        assert!(kept.len() <= keep, "{kept:?}");
+    }
+}
+
 #[test]
 fn backups_sort_by_time_then_counter() {
     let tmp = tempfile::tempdir().unwrap();

@@ -800,6 +800,8 @@ fn backup_keeps_what_it_is_told_and_export_writes_a_file() {
     assert_eq!(kept(), [first, second.clone()].into());
     let third = backup("2");
     assert_eq!(kept(), [second, third].into());
+    let fourth = backup("1");
+    assert_eq!(kept(), [fourth].into());
 
     assert_eq!(
         ok(d, &["export", "-o", "state.txt"]),

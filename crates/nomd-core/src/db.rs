@@ -1005,12 +1005,16 @@ pub fn backup(conn: &Connection, prefix: &str, keep: usize) -> Result<PathBuf> {
     Ok(file)
 }
 
-/// The first free name for a copy, `<stem>.db` or `<stem>-<n>.db`, and the
-/// empty file it is written in. Creating that file is what takes the name:
-/// of two processes, one does; and as the copy leaves it only by becoming
+/// A free name for a copy, `<stem>.db` or `<stem>-<n>.db`, and the empty
+/// file it is written in. Creating that file is what takes the name: of
+/// two processes, one does; and as the copy leaves it only by becoming
 /// `<name>.db`, whoever creates it next sees that one.
+///
+/// The counter goes on from the highest there is: a lower name the
+/// rotation freed would make the new copy the oldest of its second, the
+/// first the rotation takes (#765).
 fn reserve(dir: &Path, stem: &str) -> Result<(PathBuf, PathBuf)> {
-    let mut n = 1;
+    let mut n = last_counter(dir, stem)? + 1;
     loop {
         let name = match n {
             1 => format!("{stem}.db"),
@@ -1026,6 +1030,25 @@ fn reserve(dir: &Path, stem: &str) -> Result<(PathBuf, PathBuf)> {
         }
         n += 1;
     }
+}
+
+/// The highest counter among the copies named `stem`, whole or being
+/// written (1 for the name without one, 0 with no copy).
+fn last_counter(dir: &Path, stem: &str) -> Result<u64> {
+    let mut last = 0;
+    for entry in std::fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        let counter = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(stem))
+            .and_then(|rest| rest.split_once(".db"))
+            .and_then(|(counter, _)| match counter {
+                "" => Some(1),
+                n => n.strip_prefix('-')?.parse().ok(),
+            });
+        last = last.max(counter.unwrap_or(0));
+    }
+    Ok(last)
 }
 
 /// Copies the database into `unfinished` (empty, which `VACUUM INTO`
