@@ -2142,31 +2142,48 @@ fn a_handoff_from_a_terminal_is_not_the_open_sessions() {
     assert!(apart != agent && external.is_none() && ended, "{out}");
 }
 
+/// How long the model of [`fake_claude`], `held`, waits to be let go.
+const HELD_SECS: u32 = 120;
+
 /// A stand-in for the `claude` CLI: saves the prompt it reads next to
-/// itself and, `wait` seconds later, answers like `claude -p
-/// --output-format json`. On Windows a `.cmd`, as npm installs it: the
-/// answer comes from a process under `cmd.exe`.
-fn fake_claude(dir: &Path, wait: u32) -> std::path::PathBuf {
+/// itself and answers like `claude -p --output-format json`. `held`, only
+/// once the file `go` is next to it; after [`HELD_SECS`] without it, it
+/// writes `gave-up` there and answers all the same. On Windows a `.cmd`,
+/// as npm installs it: the answer comes from a process under `cmd.exe`.
+fn fake_claude(dir: &Path, held: bool) -> std::path::PathBuf {
     let answer = r#"{"is_error":false,"result":"{\"done\": \"Fixed the parser (from the transcript)\", \"next\": \"Ship it\"}"}"#;
     if cfg!(windows) {
         let p = dir.join("fake-claude.cmd");
-        let pause = if wait > 0 {
-            format!("ping -n {} 127.0.0.1 > nul\r\n", wait + 1)
+        let wait = if held {
+            format!(
+                "set n=0\r\n:wait\r\nif exist \"%~dp0go\" goto answer\r\nset /a n+=1\r\n\
+                 if %n% gtr {HELD_SECS} goto late\r\nping -n 2 127.0.0.1 > nul\r\ngoto wait\r\n\
+                 :late\r\necho late > \"%~dp0gave-up\"\r\n:answer\r\n"
+            )
         } else {
             String::new()
         };
         std::fs::write(
             &p,
-            format!("@echo off\r\nfindstr \"^\" > \"%~dp0prompt.txt\"\r\n{pause}echo {answer}\r\n"),
+            format!("@echo off\r\nfindstr \"^\" > \"%~dp0prompt.txt\"\r\n{wait}echo {answer}\r\n"),
         )
         .unwrap();
         p
     } else {
         let p = dir.join("fake-claude");
+        let wait = if held {
+            format!(
+                "n=0\nwhile [ ! -e \"$d/go\" ]; do\n  n=$((n+1))\n  \
+                 if [ $n -gt {HELD_SECS} ]; then echo late > \"$d/gave-up\"; break; fi\n  \
+                 sleep 1\ndone\n"
+            )
+        } else {
+            String::new()
+        };
         std::fs::write(
             &p,
             format!(
-                "#!/bin/sh\ncat > \"$(dirname \"$0\")/prompt.txt\"\nsleep {wait}\necho '{answer}'\n"
+                "#!/bin/sh\nd=$(dirname \"$0\")\ncat > \"$d/prompt.txt\"\n{wait}echo '{answer}'\n"
             ),
         )
         .unwrap();
@@ -2195,7 +2212,7 @@ fn a_session_that_ends_without_a_handoff_gets_one_from_its_transcript() {
         .join("\n"),
     )
     .unwrap();
-    let fake = fake_claude(d, 0);
+    let fake = fake_claude(d, false);
     let env = [
         ("NOMD_SUMMARY", "claude"),
         ("NOMD_SUMMARY_CMD", fake.to_str().unwrap()),
@@ -2348,7 +2365,7 @@ fn a_summary_that_fails_keeps_the_draft_and_says_why() {
         (
             "no transcript",
             false,
-            &|d| fake_claude(d, 0),
+            &|d| fake_claude(d, false),
             "reading the transcript",
         ),
         (
@@ -2431,7 +2448,7 @@ fn a_start_summarizes_the_dead_session_it_ends() {
              UPDATE calls SET at = strftime('%Y-%m-%dT%H:%M:%SZ','now','-2 days');",
         )
         .unwrap();
-    let fake = fake_claude(d, 0);
+    let fake = fake_claude(d, false);
     let env = [
         ("NOMD_SUMMARY", "claude"),
         ("NOMD_SUMMARY_CMD", fake.to_str().unwrap()),
@@ -2455,10 +2472,12 @@ fn a_start_summarizes_the_dead_session_it_ends() {
 
 /// #335: the summary the hook leaves running does not hold the hook's
 /// stdout and stderr. Claude Code reads them to the end: they close when
-/// the hook exits, not when the model answers.
+/// the hook exits, not when the model answers. Told by the order, not by a
+/// limit on the hook's time, which a loaded machine went past (#632): the
+/// model answers only once the test, with the hook's output closed, lets
+/// it.
 #[test]
 fn the_summary_left_running_does_not_hold_the_hooks_output() {
-    const MODEL_SECS: u32 = 6;
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let db = d.join("state.db");
@@ -2469,7 +2488,7 @@ fn the_summary_left_running_does_not_hold_the_hooks_output() {
         r#"{"type":"user","message":{"role":"user","content":"fix the parser"}}"#,
     )
     .unwrap();
-    let fake = fake_claude(d, MODEL_SECS);
+    let fake = fake_claude(d, true);
     let env = [
         ("NOMD_SUMMARY", "claude"),
         ("NOMD_SUMMARY_CMD", fake.to_str().unwrap()),
@@ -2492,34 +2511,18 @@ fn the_summary_left_running_does_not_hold_the_hooks_output() {
     run("prompt", Some("fix the parser"));
     ok_as(d, &db, &["add", "Parser drops BOM", "-k", "bug"], "cc-slow");
 
-    // `nomd_env` reads stdout and stderr to the end, as Claude Code does.
-    let start = std::time::Instant::now();
+    // `nomd_env` reads stdout and stderr to the end, as Claude Code does:
+    // held by the model, they would close only once it gave up.
     run("session-end", None);
-    let took = start.elapsed();
+    let gave_up = d.join("gave-up").exists();
+    let (id, _, source) = handoff_of(&db, "cc-slow");
+    std::fs::write(d.join("go"), "").unwrap();
 
     // The summary still ends, and before the directory goes.
-    let store = Store::open(&db, Actor::default()).unwrap();
-    let summarized = || {
-        store
-            .connection()
-            .query_row(
-                "SELECT handoff_source = 'model' FROM sessions WHERE external_id = 'cc-slow'",
-                [],
-                |r| r.get::<_, bool>(0),
-            )
-            .unwrap()
-    };
-    for _ in 0..300 {
-        if summarized() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    assert!(summarized(), "the model's handoff never came");
-    assert!(
-        took < std::time::Duration::from_secs(u64::from(MODEL_SECS) / 2),
-        "the hook's output closed after {took:?}: it waited for the model"
-    );
+    summary_logged(d, &format!("session {id}: summarized"));
+    assert_eq!(handoff_of(&db, "cc-slow").2.as_deref(), Some("model"));
+    assert!(!gave_up, "the hook's output waited for the model");
+    assert_eq!(source.as_deref(), Some("draft"));
 }
 
 /// The text recorded in `injections` after row `after`, in order, and the
@@ -4797,7 +4800,7 @@ fn keys_written_in_the_draft_reach_the_summary_as_written() {
         .join("\n"),
     )
     .unwrap();
-    let fake = fake_claude(d, 0);
+    let fake = fake_claude(d, false);
     let env = [
         ("NOMD_SUMMARY", "claude"),
         ("NOMD_SUMMARY_CMD", fake.to_str().unwrap()),
