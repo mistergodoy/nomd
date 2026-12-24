@@ -19,8 +19,10 @@
 //!
 //! `NOMD_RELEVANCE_MODEL` changes the model of the judge `NOMD_RELEVANCE`
 //! picks; `nomd context --judge` gives it to that judge too, and leaves
-//! the other with its default (#377). A failure or a timeout keeps
-//! the mechanical selection: the message is never left without context
+//! the other with its default (#377). `NOMD_RELEVANCE_URL` changes the Jev
+//! endpoint (tests, a recording proxy): what goes out, below, and the key
+//! then go to it. A failure or a timeout keeps the mechanical selection:
+//! the message is never left without context
 //! because the judge did not answer. For that the judge's time limit (15 s
 //! for Jev, its retry included; 20 s for the CLI) stays well under the
 //! hook's (30 s): Claude Code kills a hook that passes its own, and the
