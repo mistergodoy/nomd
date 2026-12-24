@@ -778,8 +778,7 @@ first and `record_session` before ending.
 Kimi Code then gets the start, the context of each message and the handoff
 asked for at the end of a turn. What differs there:
 
-- No start hook runs after a compaction, nor in a forked session: your next
-  message brings the start.
+- No start hook runs after a compaction: your next message brings the start.
 - The rules triggered by shell commands do not reach the agent: Kimi Code
   passes on nothing a hook says before a command. Give such a rule words
   too.

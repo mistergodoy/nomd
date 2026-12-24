@@ -440,9 +440,10 @@ fn codexs_start_is_cut_to_codexs_limit() {
     );
 }
 
-/// #650: in Kimi Code no SessionStart follows a compaction, nor opens a
-/// fork: PostCompact opens the new context window, and the next message
-/// brings the start, once. A subagent's message brings the subagent's
+/// #650: in Kimi Code no SessionStart follows a compaction: PostCompact
+/// opens the new context window, and the next message brings the start,
+/// once. A fork is a new session opened as a resume (#787): it gets the
+/// start whole, from SessionStart or, without it, from the message. A subagent's message brings the subagent's
 /// guide, and its Stop and PostCompact are not the session's. The Stop hook
 /// keeps the turn going the way Kimi Code reads. A project with no database
 /// is none of nomd's: nothing is said there.
@@ -519,9 +520,19 @@ fn kimi_codes_compaction_fork_and_stop() {
     );
     assert!(asked.get("decision").is_none(), "{asked}");
 
-    // A fork: a new session, with no start.
-    let fork = say("k-fork", json!({}));
+    // A fork: a new session, opened as a resume.
+    let fork = k(
+        "k-fork",
+        "session-start",
+        "SessionStart",
+        json!({"source": "resume"}),
+    );
     assert!(context(&fork).contains(guide), "{fork}");
+    assert!(!context(&say("k-fork", json!({}))).contains(guide));
+
+    // A session whose start did not run.
+    let unstarted = say("k-unstarted", json!({}));
+    assert!(context(&unstarted).contains(guide), "{unstarted}");
 
     let elsewhere = tempfile::tempdir().unwrap();
     let e = elsewhere.path();

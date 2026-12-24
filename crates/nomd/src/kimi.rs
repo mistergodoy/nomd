@@ -19,10 +19,12 @@
 //! ([`Harness::hooks_every_project`]).
 //!
 //! What differs from Claude Code's hooks, by Kimi Code's source:
-//! - SessionStart does not run after a compaction, nor for a fork.
-//!   PostCompact marks the compaction (`hook::Event::PostCompact`), and the
-//!   next message of the user's brings the start again, before its own
-//!   context ([`Harness::message_brings_start`]);
+//! - SessionStart does not run after a compaction. PostCompact marks it
+//!   (`hook::Event::PostCompact`), and the next message of the user's
+//!   brings the start again, before its own context
+//!   ([`Harness::message_brings_start`]). A fork is a new session that says
+//!   `resume` when it is opened (#787): its start comes whole, from
+//!   SessionStart or, if that did not run, from the message;
 //! - SubagentStart takes no output, so a subagent's guide is in the
 //!   plugin's `systemPrompt`, which also says to call `todo` where the
 //!   start is missing (a compaction in the middle of a turn). A subagent

@@ -1279,8 +1279,8 @@ fn handle(
                         );
                         None
                     }
-                    // No start runs after a compaction, nor in a fork
-                    // (Kimi Code, #650): the message brings it, whole. Read
+                    // No start runs after a compaction (Kimi Code, #650):
+                    // the message brings it, whole. Read
                     // and recorded in one transaction, as below: a start
                     // that comes after finds its guide given.
                     None if harness.message_brings_start() => {

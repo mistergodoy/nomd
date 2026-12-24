@@ -794,8 +794,8 @@ antes de terminar.
 O Kimi Code recebe então o início, o contexto de cada mensagem e o pedido de
 handoff no fim do turno. O que muda lá:
 
-- Nenhum hook de início roda depois de uma compactação, nem numa sessão
-  bifurcada: a sua mensagem seguinte traz o início.
+- Nenhum hook de início roda depois de uma compactação: a sua mensagem
+  seguinte traz o início.
 - As regras disparadas por comandos de shell não chegam ao agente: o Kimi
   Code não repassa nada do que um hook diz antes de um comando. Dê também
   palavras a uma regra dessas.

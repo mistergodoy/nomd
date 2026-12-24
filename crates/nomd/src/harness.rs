@@ -376,7 +376,7 @@ impl Harness {
 
     /// Whether the user's message brings the start its conversation lacks,
     /// whole, instead of saying that it did not come (`hook::MISSED_START`):
-    /// Kimi Code runs no SessionStart after a compaction, nor for a fork.
+    /// Kimi Code runs no SessionStart after a compaction.
     pub fn message_brings_start(self) -> bool {
         self == Harness::Kimi
     }
