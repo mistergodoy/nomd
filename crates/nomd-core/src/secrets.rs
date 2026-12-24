@@ -40,7 +40,8 @@
 //!   `*` (`AWS_ACCESS_KEY_ID=AKIA…`, a token as the user of a URL,
 //!   `**ghp_…**`);
 //! - assignments to a secret-sounding name (`password=`, `senha:`,
-//!   `api_key=`, `GITHUB_TOKEN=`...), also in a pair after `?`, `&` or `#`
+//!   `api_key=`, `GITHUB_TOKEN=`..., in camelCase too, `clientSecret:`, and
+//!   `PGPASSWORD=`, #359), also in a pair after `?`, `&` or `#`
 //!   (a query string, a form body: `?api_key=…`, `user=bob&password=…`),
 //!   whose value ends at the next `&`, as that of a word's first pair does
 //!   when only pairs of a form follow it (`password=…&page=2`, #498), and
@@ -87,7 +88,7 @@
 //! Not secrets: commit hashes, UUIDs and other hex strings (session ids,
 //! sha256), Claude Code's call and agent ids (`toolu_`, `msg_`, `agent_`),
 //! placeholders (`$TOKEN`, `<token>`, `***`, `${VAR}`), the name of a
-//! secret, or `pass`, in its place (#361: `postgres://user:password@localhost`,
+//! secret in its place (#361: `postgres://user:password@localhost`,
 //! `mysql://root:pass@localhost`, `f(token=token)`) and text this module
 //! already masked. But a value an older nomd masked only up to its first
 //! space or delimiter (before #360) is masked whole: what follows the mask
@@ -115,10 +116,16 @@ pub const MASK_PREFIX: &str = "[secret: ";
 const PRIVATE_KEY: &str = "a private key";
 
 /// Names whose value is a secret, compared lowercased with `-` as `_`;
-/// `x_token` and `x.token` count as `token`.
+/// `x_token`, `x.token` and `xToken` count as `token` ([`secret_name`]).
+///
+/// Not `credentials` (#359): what it is given is mostly the path of a file
+/// (`GOOGLE_APPLICATION_CREDENTIALS=/etc/key.json`) or a mode
+/// (`credentials: "include"`, of `fetch`).
 const SECRET_NAMES: &[&str] = &[
     "password",
+    "passphrase",
     "passwd",
+    "pass",
     "pwd",
     "senha",
     "secret",
@@ -130,6 +137,11 @@ const SECRET_NAMES: &[&str] = &[
     "private_key",
     "client_secret",
 ];
+
+/// The [`SECRET_NAMES`] that count also glued to the word before them
+/// (`PGPASSWORD`, `dbpassword`, #359): no other word ends in them, as
+/// `compass` does in `pass` and `desenha` in `senha`.
+const GLUED_NAMES: &[&str] = &["password", "passphrase", "passwd"];
 
 /// Prefixes of ids that look random and are not secrets.
 const NOT_SECRET_PREFIXES: &[&str] = &["toolu_", "srvtoolu_", "msg_", "req_", "agent_"];
@@ -736,30 +748,68 @@ fn tokens(text: &str) -> Vec<(usize, &str)> {
     out
 }
 
+/// Whether `key` names a secret: one of [`SECRET_NAMES`], alone or as the
+/// last words of the name, set apart by `_`, `-`, `.` or the capitals of
+/// camelCase (`dbPassword`, `clientSecret`, #359), or one of
+/// [`GLUED_NAMES`] at its end (`PGPASSWORD`).
 fn secret_name(key: &str) -> bool {
-    let key = key
-        .trim_start_matches(['-', '$', '@'])
-        .to_lowercase()
-        .replace('-', "_");
+    let key = key.trim_start_matches(['-', '$', '@']);
+    let plain = key.to_lowercase().replace('-', "_");
+    let glued = GLUED_NAMES.iter().any(|n| {
+        plain
+            .strip_suffix(n)
+            .is_some_and(|rest| rest.ends_with(char::is_alphanumeric))
+    });
+    // As it is written too: `apiKey` is `apikey`, `PassWord` is `password`.
+    glued || ends_in_name(&plain) || ends_in_name(&snake_case(key))
+}
+
+/// Whether `key`, in snake_case, is one of [`SECRET_NAMES`] or ends in one
+/// after a `_` or a `.`.
+fn ends_in_name(key: &str) -> bool {
     SECRET_NAMES.iter().any(|n| {
-        key == *n
-            || key
-                .strip_suffix(n)
-                .is_some_and(|rest| rest.ends_with('_') || rest.ends_with('.'))
+        key.strip_suffix(n)
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with(['_', '.']))
     })
+}
+
+/// `name` lowercased, with `-` as `_` and a `_` where camelCase starts a
+/// word: at a capital after a lower case letter or a digit (`dbPassword`,
+/// `oauth2Token`), and at the last of a run of capitals before a lower case
+/// letter (`DBPassword`, `APIToken`).
+fn snake_case(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 4);
+    let mut prev = '_';
+    let mut chars = name.chars().peekable();
+    while let Some(c) = chars.next() {
+        let starts = c.is_uppercase()
+            && (prev.is_lowercase()
+                || prev.is_numeric()
+                || (prev.is_uppercase() && chars.peek().is_some_and(|n| n.is_lowercase())));
+        if starts {
+            out.push('_');
+        }
+        if c == '-' {
+            out.push('_');
+        } else {
+            out.extend(c.to_lowercase());
+        }
+        prev = c;
+    }
+    out
 }
 
 /// A value that stands for the secret instead of holding it: `$VAR`,
 /// `<x>`, `***`, `${X}`, `your_…`, a word like `example` or `changeme`, or
-/// the name of a secret, or `pass`, in its place (#361): the password of
+/// the name of a secret in its place (#361): the password of
 /// `postgres://user:password@localhost`, `mysql://root:pass@…`,
-/// `f(token=token)`.
+/// `f(token=token)`, `f(clientSecret=clientSecret)`.
 fn placeholder(v: &str) -> bool {
     let lower = v.to_lowercase();
     let word = lower.replace('-', "_");
     v.starts_with(['$', '%', '<', '{', '*', '['])
-        || word == "pass"
         || SECRET_NAMES.contains(&word.as_str())
+        || SECRET_NAMES.contains(&snake_case(v).as_str())
         || v.contains("...")
         || v.contains('…')
         || v.chars().all(|c| c == v.chars().next().unwrap_or(' '))
@@ -3811,6 +3861,74 @@ mod tests {
             "secret: the reason why",
             "max_tokens=1024",
             "senha:",
+        ] {
+            assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
+        }
+    }
+
+    #[test]
+    fn common_names_of_a_secret() {
+        // #359: names without a `_` before the word that tells a secret.
+        let a = "[secret: a password or token assigned to a name]";
+        for name in [
+            "PGPASSWORD",
+            "dbpassword",
+            "DB_PASS",
+            "SMTP-PASS",
+            "pass",
+            "passphrase",
+            "SSH_PASSPHRASE",
+            "keyPassphrase",
+            "dbPassword",
+            "DBPassword",
+            "dbPass",
+            "accessToken",
+            "refreshToken",
+            "oauth2Token",
+            "APIToken",
+            "clientSecret",
+            "ClientSecret",
+            "secretKey",
+            "apiKey",
+            "awsSecretAccessKey",
+            "spring.datasource.dbPassword",
+            "minhaSenha",
+        ] {
+            for (before, after) in [
+                (format!("{name}="), " psql -h db"),
+                (format!("{name} = \""), "\""),
+                (format!("{{\"{name}\":\""), "\"}"),
+                (format!("{name}: "), ""),
+                (format!("https://h/?a=b&{name}="), "&page=2"),
+            ] {
+                let text = format!("{before}hunter22{after}");
+                assert_eq!(mask(&text), format!("{before}{a}{after}"));
+                assert!(refuse("the body", &text).is_err(), "{text}");
+            }
+        }
+        // Words that only end in the same letters, a name that goes on after
+        // the secret's, and what a name is given in code and prose.
+        for text in [
+            "compass=north22a",
+            "bypass=enabled1",
+            "COMPASS: north22a",
+            "desenha=quadro22",
+            "tokenCount=1024",
+            "maxTokens=1024",
+            "accessTokenUrl=https://h/token",
+            "passwordHint=hunter22",
+            "passphrases=hunter22",
+            "GOOGLE_APPLICATION_CREDENTIALS=/etc/app/key.json",
+            r#"fetch(url, { credentials: "include" })"#,
+            "all tests pass: 1024 of them",
+            "accessToken: string",
+            "clientSecret=clientSecret",
+            "dbPassword=$DB_PASSWORD",
+            "PGPASSWORD=<password>",
+            "const accessToken = await getToken();",
+            "accessToken={props.token}",
+            "dbPass = config.dbPass",
+            "mysql://root:passphrase@localhost/app",
         ] {
             assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
         }
