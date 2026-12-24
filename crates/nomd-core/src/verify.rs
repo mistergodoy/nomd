@@ -218,11 +218,14 @@ impl Finding {
     pub fn note(&self) -> String {
         let note = note(self.severity, self.check, &self.message);
         match &self.repair_error {
-            Some(why) => format!("{note} (repair failed: {why})"),
+            Some(why) => format!("{note}{REPAIR_FAILED}{why})"),
             None => note,
         }
     }
 }
+
+/// Before why the repair failed, at the end of a finding's note.
+const REPAIR_FAILED: &str = " (repair failed: ";
 
 fn note(severity: Severity, check: &str, message: &str) -> String {
     format!("{severity} [{check}]: {message}")
@@ -919,8 +922,11 @@ impl Store {
                     "search index",
                     self.search_problem()?.map(|p| p.message()),
                 )
-                // As noted: with why its repair failed (#585).
-                .map(|_| n.text),
+                // With why its repair failed, as noted (#585).
+                .map(|now| match n.text.find(REPAIR_FAILED) {
+                    Some(at) => now + &n.text[at..],
+                    None => now,
+                }),
                 "secrets" => again(Severity::Warning, "secrets", self.secrets_message()?),
                 _ => Some(n.text),
             });

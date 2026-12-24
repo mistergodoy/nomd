@@ -426,6 +426,21 @@ fn a_note_of_the_slow_checks_goes_once_it_is_settled() {
             if index.contains("1 row(s) with outdated") && backup.contains("full")),
         "{notes:?}"
     );
+    // A repair that failed says why, for as long as it is needed (#585).
+    sql(
+        &s,
+        "CREATE TRIGGER refuse_search BEFORE UPDATE OF search_title ON items
+         BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+    );
+    let round = s.begin_upkeep(false).unwrap().unwrap();
+    s.run_upkeep(round, None).unwrap();
+    let notes = s.upkeep_notes().unwrap();
+    assert!(
+        matches!(notes.as_slice(), [index] if index.ends_with("(repair failed: refused)")),
+        "{notes:?}"
+    );
+    sql(&s, "DROP TRIGGER refuse_search");
+    std::fs::remove_dir_all(dir.path().join("backups")).unwrap();
     // The next run repairs the one and makes the other.
     let round = s.begin_upkeep(false).unwrap().unwrap();
     s.run_upkeep(round, None).unwrap();
