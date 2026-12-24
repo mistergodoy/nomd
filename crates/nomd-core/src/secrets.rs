@@ -112,6 +112,9 @@ pub struct Secret {
 /// What a masked secret becomes: `[secret: <kind>]`.
 pub const MASK_PREFIX: &str = "[secret: ";
 
+/// Within how many bytes a mask closes: more than any kind has.
+const MASK_MAX: usize = 200;
+
 /// The kind of a PEM private key.
 const PRIVATE_KEY: &str = "a private key";
 
@@ -154,6 +157,8 @@ pub fn scan(text: &str) -> Vec<Secret> {
 /// [`scan`] with where braces stand open in `text` read in `braces`, which
 /// reads them only when a name asks ([`key_at`]).
 fn scan_with(text: &str, braces: &Braces<'_>) -> Vec<Secret> {
+    #[cfg(test)]
+    tests::SCANNED.with(|bytes| bytes.set(bytes.get() + text.len()));
     let mut found = Vec::new();
     private_keys(text, &mut found);
     // Where the private keys start: found before the words, apart from what
@@ -173,7 +178,11 @@ fn scan_with(text: &str, braces: &Braces<'_>) -> Vec<Secret> {
         .iter()
         .enumerate()
         .filter(|(_, (_, tok))| tok.contains(['=', ':']))
-        .flat_map(|(i, &(pos, tok))| named_pairs(text, pos, tok).map(move |pair| (i, pair)))
+        .flat_map(|(i, &(pos, tok))| {
+            named_pairs(text, pos, tok)
+                .into_iter()
+                .map(move |pair| (i, pair))
+        })
         .collect();
     let mut assigning: Vec<(usize, usize)> = Vec::new();
     for &(i, _) in &named {
@@ -624,13 +633,16 @@ fn outside_strings(text: &str) -> bool {
 }
 
 /// The kind of the secret that `raw`, the string of `name` (in its quotes)
-/// in a JSON object, is by its name.
+/// in a JSON object, is by its name. The spaces at its ends are not in what
+/// [`value_span`] gives (#737: asked for the whole string, a value with one
+/// went as it was).
 fn named_secret(name: &str, raw: &str) -> Option<&'static str> {
     let pair = format!("{{{name}:\"{raw}\"}}");
-    let start = name.len() + 3;
+    let value = raw.trim();
+    let start = name.len() + 3 + (raw.len() - raw.trim_start().len());
     scan(&pair)
         .into_iter()
-        .find(|s| s.start == start && s.end >= start + raw.len())
+        .find(|s| s.start == start && s.end >= start + value.len())
         .map(|s| s.kind)
 }
 
@@ -748,11 +760,22 @@ fn tokens(text: &str) -> Vec<(usize, &str)> {
     out
 }
 
+/// How many characters of a name, from its end, [`secret_name`] reads: more
+/// than any name it knows and what comes before it to set it apart.
+const NAME_TAIL: usize = 64;
+
 /// Whether `key` names a secret: one of [`SECRET_NAMES`], alone or as the
 /// last words of the name, set apart by `_`, `-`, `.` or the capitals of
 /// camelCase (`dbPassword`, `clientSecret`, #359), or one of
 /// [`GLUED_NAMES`] at its end (`PGPASSWORD`).
 fn secret_name(key: &str) -> bool {
+    // Only its end tells: a name asked for at each pair of a word, lowercased
+    // whole each time, cost the square of the word's length (#695).
+    let key = key
+        .char_indices()
+        .rev()
+        .nth(NAME_TAIL - 1)
+        .map_or(key, |(at, _)| &key[at..]);
     let key = key.trim_start_matches(['-', '$', '@']);
     let plain = key.to_lowercase().replace('-', "_");
     let glued = GLUED_NAMES.iter().any(|n| {
@@ -902,13 +925,26 @@ fn assignment_spaced(
     assigning: &[(usize, usize)],
 ) -> Option<(usize, usize)> {
     let (pos, tok) = toks[i];
-    let at = last_name(tok)?;
+    // The word itself, when all of it names a secret (`#db_password`, #750):
+    // read as a prefix, what comes before its last name hid where it stands.
+    let at = if !tok.contains(['=', ':']) && secret_name(tok) {
+        0
+    } else {
+        last_name(tok)?
+    };
     let name = &tok[at..];
     if secret_name(name) {
         let (spos, s) = *toks.get(i + 1)?;
         let before = &text[pos + tok.len()..spos];
-        if (s == "=" || s == ":") && adjacent(before) {
-            let rest = &text[spos + 1..];
+        // `:=` gives a value as `=` does. A `=` may have the value glued to
+        // it (`password =hunter22`, #750), but is not part of another
+        // operator (`==`, `=>`, `=~`).
+        let glued = s.strip_prefix('=').is_some_and(|value| {
+            !value.starts_with(['=', '~']) && !text[spos + 1..].starts_with('>')
+        });
+        let sep_len = if s == ":=" { 2 } else { 1 };
+        if (glued || s == ":" || s == ":=") && adjacent(before) {
+            let rest = &text[spos + sep_len..];
             // A separator in quotes of its own is grammar, not an
             // assignment: `token "=" ( token / quoted-string )`. The quote
             // of `"key":` is the key's.
@@ -919,11 +955,14 @@ fn assignment_spaced(
                 return None;
             }
             let after = Value {
-                at: spos + 1,
-                sep: s.as_bytes()[0],
+                at: spos + sep_len,
+                sep: if s == ":" { b':' } else { b'=' },
                 amp: false,
                 until: None,
-                spaced: before.contains([' ', '\t']) && rest.starts_with([' ', '\t']),
+                // With the value glued to the `=`, a word of letters reads
+                // as code too.
+                spaced: before.contains([' ', '\t'])
+                    && (s.len() > sep_len || rest.starts_with([' ', '\t'])),
                 // The quote that closes the name: `"password":`.
                 quoted_name: before.starts_with(['"', '\'']),
                 name: (at == 0).then_some(pos),
@@ -936,16 +975,13 @@ fn assignment_spaced(
     None
 }
 
-/// The `name=value` pairs of a word, with their byte offsets (#281): the
-/// word itself, whose value runs to its end (`password=a&b#c` is one
-/// value; but see [`form_value`]), then what follows each `?`, `&` or `#` up to the next `&` (a
-/// query string, a form body: `user=bob&password=…`, `?api_key=…&page=2`).
-fn pairs(t: &str) -> impl Iterator<Item = (usize, &str)> {
-    std::iter::once((0, t)).chain(t.match_indices(['?', '&', '#']).map(|(i, s)| {
-        let start = i + s.len();
-        let rest = &t[start..];
-        (start, &rest[..rest.find('&').unwrap_or(rest.len())])
-    }))
+/// Where the `name=value` pairs of a word start (#281): the word itself,
+/// whose value runs to its end (`password=a&b#c` is one value; but see
+/// [`form_value`]), then what follows each `?`, `&` or `#`, up to the next
+/// `&` (a query string, a form body: `user=bob&password=…`,
+/// `?api_key=…&page=2`).
+fn pairs(t: &str) -> impl Iterator<Item = usize> + '_ {
+    std::iter::once(0).chain(t.match_indices(['?', '&', '#']).map(|(i, s)| i + s.len()))
 }
 
 /// A pair of a word whose name sounds secret ([`named_pairs`]).
@@ -964,20 +1000,60 @@ struct Pair {
 /// The pairs of the word `tok`, at `pos` in `text`, whose name sounds secret: those of [`pairs`],
 /// then those after a prefix ([`prefixed_pairs`]). The separator is not that
 /// of a path: `token::decode` is none (#283).
-fn named_pairs<'a>(text: &'a str, pos: usize, tok: &'a str) -> impl Iterator<Item = Pair> + 'a {
-    pairs(tok)
-        .filter_map(|(at, pair)| {
-            let sep_at = pair.find(['=', ':'])?;
-            let (key, rest) = pair.split_at(sep_at);
+///
+/// In a word of more than [`MANY_PAIRS`] of them, the value of each ends
+/// before the next, as after a prefix: read to the end of the word at each
+/// pair, a word of many (`#senha:…#senha:…`) cost the square of its length
+/// (#695).
+fn named_pairs(text: &str, pos: usize, tok: &str) -> Vec<Pair> {
+    // Where the separators of a name and the `&` are, each found once: looked
+    // for from each pair on, they were read to the end of the word again.
+    let separators: Vec<usize> = tok.match_indices(['=', ':']).map(|(i, _)| i).collect();
+    let amps: Vec<usize> = tok.match_indices('&').map(|(i, _)| i).collect();
+    let next = |found: &[usize], from: usize| {
+        found
+            .get(found.partition_point(|&i| i < from))
+            .copied()
+            .unwrap_or(tok.len())
+    };
+    let mut out: Vec<Pair> = pairs(tok)
+        .filter_map(|at| {
+            let sep = next(&separators, at);
+            // A pair further on ends at its `&`: its name is before it.
+            if sep == tok.len() || (at > 0 && sep > next(&amps, at)) {
+                return None;
+            }
+            let (key, rest) = (&tok[at..sep], &tok[sep..]);
             (!key.is_empty() && secret_name(key) && !rest.starts_with("::")).then_some(Pair {
                 at,
-                sep_at,
+                sep_at: sep - at,
                 amp: at > 0,
                 until: None,
             })
         })
-        .chain(prefixed_pairs(text, pos, tok))
+        .collect();
+    out.extend(prefixed_pairs(text, pos, tok));
+    if out.len() > MANY_PAIRS {
+        let mut starts: Vec<usize> = out.iter().map(|pair| pair.at).collect();
+        starts.sort_unstable();
+        for pair in &mut out {
+            // The next one past the separator: a name may hold a `#`, after
+            // which another pair starts within it.
+            let after = starts.partition_point(|&at| at <= pair.at + pair.sep_at + 1);
+            if let Some(&at) = starts.get(after) {
+                pair.until = Some(pair.until.map_or(at - 1, |until| until.min(at - 1)));
+            }
+        }
+    }
+    out
 }
+
+/// Above how many pairs that name a secret the value of each pair of a word
+/// ends before the next ([`named_pairs`]). Up to it, the value of the first
+/// runs to the end of its word (`password=a&b#pwd=c` is one value): more is
+/// no query string of a real page, and what reading each value costs stays
+/// within this many times the word.
+const MANY_PAIRS: usize = 8;
 
 /// The pairs of the word `tok`, at `pos` in `text`, that start after a `:` in it and whose name
 /// sounds secret (#690: `config:senha=…`, `1:file:password=…`), but not
@@ -1025,7 +1101,10 @@ fn prefixed_pairs(text: &str, pos: usize, tok: &str) -> Vec<Pair> {
 /// its kind: the `secret` of `arn:aws:secretsmanager:…:secret:prod/db-…`
 /// names an identifier, not a value (the review of 938d23b). Only that field:
 /// a name further on, or one with `=`, is still an assignment. A field may
-/// be a placeholder with `:` of its own (`${AWS::Region}`, `<account>`).
+/// be a placeholder with `:` of its own (`${AWS::Region}`, `<account>`), and
+/// with spaces and quotes (#742: `${{ env.REGION }}`, `<your region>`,
+/// `{{ lookup('env', 'REGION') }}`), which out of one end the word. The
+/// `arn` may come right after an escape as JSON writes it (`\narn:…`).
 /// Reads back at most 256 characters, so a word of many names costs no more
 /// than its length.
 fn arn_resource(before: &str) -> bool {
@@ -1038,12 +1117,15 @@ fn arn_resource(before: &str) -> bool {
             ':' if depth == 0 => {
                 colons += 1;
                 if colons == 4 {
-                    return before[..i]
-                        .strip_suffix("arn")
-                        .is_some_and(|b| !b.ends_with(|c: char| c.is_alphanumeric() || c == '_'));
+                    return before[..i].strip_suffix("arn").is_some_and(|b| {
+                        ends_escape(b) || !b.ends_with(|c: char| c.is_alphanumeric() || c == '_')
+                    });
                 }
             }
-            c if c.is_whitespace() || matches!(c, '"' | '\'' | '`') => return false,
+            '\n' | '\r' => return false,
+            c if depth == 0 && (c.is_whitespace() || matches!(c, '"' | '\'' | '`')) => {
+                return false;
+            }
             _ => {}
         }
     }
@@ -1337,9 +1419,12 @@ fn depths(text: &str) -> Read {
                     _ if comment || i < regex => {}
                     (Some(_), _) if escaped => escaped = false,
                     (Some(_), '\\') => escaped = true,
-                    // An apostrophe in a mapping in a quote of prose.
+                    // An apostrophe in a mapping in a quote of prose, or in a
+                    // string of it, whose own `}` closes nothing (#746).
                     (Some('\''), '\'')
-                        if held.as_ref().is_some_and(|held| held.depth > 0)
+                        if held
+                            .as_ref()
+                            .is_some_and(|held| held.depth > 0 || held.inner.is_some())
                             && apostrophe(prev, chars.peek().map(|&(_, n)| n)) => {}
                     (Some(q), _) if c == q => {
                         let next = chars.peek().map(|&(_, n)| n);
@@ -2462,7 +2547,10 @@ fn extent(
         return Some((body, end, Some(first), false));
     }
     let (from, cut) = if rest.starts_with(MASK_PREFIX) {
-        (rest.find(']').map_or(rest.len(), |i| i + 1), None)
+        // One not closed where a mask is holds no value (#750: looked for to
+        // the end of the text at each, many cost the square of their number).
+        let close = rest.bytes().take(MASK_MAX).position(|b| b == b']')?;
+        (close + 1, None)
     } else if is_delim(first) {
         return None;
     } else {
@@ -3086,28 +3174,57 @@ fn escape(t: &str) -> Option<(usize, u8)> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::cell::Cell;
+    use std::time::Duration;
 
     use super::*;
+
+    thread_local! {
+        /// How many bytes [`scan_with`] was given in this thread: what a test
+        /// asks to tell how much was read, with no clock (#752).
+        pub(super) static SCANNED: Cell<usize> = const { Cell::new(0) };
+    }
 
     fn kind(text: &str) -> Option<&'static str> {
         scan(text).first().map(|s| s.kind)
     }
 
-    /// What `run` gives, and how long it took.
-    fn timed<T>(run: impl FnOnce() -> T) -> (T, Duration) {
-        let clock = Instant::now();
-        let out = run();
-        (out, clock.elapsed())
+    /// The time the processor gave this thread so far: what it did, not what
+    /// it waited for while others ran (#759). On Windows, where std has no
+    /// such clock and this crate forbids `unsafe`, the time that went by.
+    #[cfg(unix)]
+    fn worked() -> Duration {
+        let t = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+        Duration::try_from(t).unwrap()
     }
+
+    #[cfg(not(unix))]
+    fn worked() -> Duration {
+        static START: std::sync::LazyLock<std::time::Instant> =
+            std::sync::LazyLock::new(std::time::Instant::now);
+        START.elapsed()
+    }
+
+    /// What `run` gives, and how long this thread worked on it ([`worked`]).
+    fn timed<T>(run: impl FnOnce() -> T) -> (T, Duration) {
+        let start = worked();
+        let out = run();
+        (out, worked() - start)
+    }
+
+    /// How many times [`assert_keeps_pace`] measures before it fails (#759:
+    /// after 6, what is linear was at 1.88 on a machine that built others).
+    const ROUNDS: usize = 20;
 
     /// Fails when `long` takes over 1.75 times as long as `times` runs of
     /// `short`. Timed against each other, not against a clock (#699): the
     /// two sides do about the same work, so they last about as long and a
     /// busy machine slows both alike (one short run could fit in a quiet
-    /// moment that a long one never gets). The short runs go half before
+    /// moment that a long one never gets), and by the work of the thread, not
+    /// the time that went by ([`worked`]). The short runs go half before
     /// and half after the long one, and a round over the limit is measured
-    /// again, the fastest of each side kept. Measured in a debug build with
+    /// again, the fastest of each side kept, up to [`ROUNDS`] times: what is
+    /// slower only by chance gets there, what grows faster never does. Measured in a debug build with
     /// the CPU at 100%: up to 1.26 for what is linear; from 2.2 with the
     /// search of df63ddd put back in [`scan`] (a square on top of a linear
     /// part).
@@ -3118,7 +3235,7 @@ mod tests {
         long: impl Fn() -> Duration,
     ) {
         let (mut shorts, mut longest) = (Duration::MAX, Duration::MAX);
-        for _ in 0..6 {
+        for _ in 0..ROUNDS {
             let before: Duration = (0..times / 2).map(|_| short()).sum();
             let took = long();
             let after: Duration = (times / 2..times).map(|_| short()).sum();
@@ -3137,6 +3254,28 @@ mod tests {
     /// quadratic ([`assert_keeps_pace`]).
     fn assert_linear(what: &str, n: usize, run: impl Fn(usize) -> Duration) {
         assert_keeps_pace(what, 8, || run(n / 8), || run(n));
+    }
+
+    /// The rule of [`assert_linear`], with made-up times: slowed three times
+    /// but in its last round, what is linear passes; what has a square that
+    /// takes the long run to 2.2 times the short ones fails.
+    #[test]
+    fn a_slow_machine_is_told_from_a_square() {
+        let runs = Cell::new(0);
+        assert_linear("linear", 8_000, |n| {
+            // Nine runs a round, the fifth of them the long one.
+            let run = runs.replace(runs.get() + 1);
+            let slow = run % 9 == 4 && run / 9 < ROUNDS - 1;
+            Duration::from_micros(n as u64 * if slow { 3 } else { 1 })
+        });
+        assert_eq!(runs.get(), 9 * ROUNDS);
+        let square = std::panic::catch_unwind(|| {
+            assert_linear("a square", 8_000, |n| {
+                let n = n as u64;
+                Duration::from_nanos(1000 * n + n * n / 5)
+            });
+        });
+        assert!(square.is_err());
     }
 
     const GH: &str = "ghp_1234567890abcdefghijABCDEFGHIJ123456";
@@ -5334,6 +5473,37 @@ mod tests {
         });
     }
 
+    /// #695: each pair after a `?`, `&` or `#` in one word read the value to
+    /// the end of the word, and its name from the pair to the next `&`.
+    #[test]
+    fn many_pairs_in_one_word_take_linear_time() {
+        for unit in [
+            "#password=hunter22",
+            "#senha:riverstone",
+            "#password=$x",
+            "?token=hunter22",
+            "#password=ab",
+            "#a",
+            "#a_token",
+            "&a",
+        ] {
+            assert_linear(unit, 20_000, |times| {
+                let text = format!("{}=x", unit.repeat(times));
+                let (found, took) = timed(|| scan(&text));
+                assert!(found.len() <= times + 1, "{unit:?}");
+                took
+            });
+        }
+        // Many pairs: each value on its own, all masked; few: the first one
+        // takes the rest of the word, as before.
+        let a = "[secret: a password or token assigned to a name]";
+        assert_eq!(
+            mask(&"#password=hunter22".repeat(MANY_PAIRS + 2)),
+            format!("#password={a}").repeat(MANY_PAIRS + 2)
+        );
+        assert_eq!(mask("password=a&b#pwd=hunter22"), format!("password={a}"));
+    }
+
     /// #691, the review of 27c7322: each container of a line looked for the
     /// first character past the spaces left, again at each: a line of many
     /// list items one in the other (`1. 1. …`) and a line after it with as
@@ -5711,6 +5881,13 @@ mod tests {
             "The log printed '{user: bob, it's on, password: \"riverstone\"}', before",
             "The log printed '{note: \"it's } on\", password: \"riverstone\"}', before",
             "The log printed '{user: bob, it's on, password: \"riverstone\", po...' and stopped",
+            // #746: a `}` in the string, then the apostrophe.
+            "The log printed '{note: \"a } it's on\", password: \"riverstone\"}', before",
+            "The log printed '{note: \"}} it's on\", password: \"riverstone\"}, before",
+            "The log printed '{a: {note: \"}} it's\"}, password: \"riverstone\"}' twice",
+            "The 'Config: ' {note: \"a } it's on\", password: \"riverstone\"} isn't active",
+            "The 'Config: ', followed by {note: \"} it's\", password: \"riverstone\"}",
+            "It says '{note: \"} it's\"}' and isn't {user: bob, password: \"riverstone\"}",
             "The log printed '{user: bob, it's on, password: \"riverstone\"}, before",
             "The log printed '{a: {it's: 1}, isn't: 2, password: \"riverstone\"}' twice",
             // Out of a mapping it closes the quote, or one after it.
@@ -5725,6 +5902,7 @@ mod tests {
             // The quote still closes, and the braces in it.
             "Type '{user: it's', then the user, password: \"Required\"",
             "It's '{it's: 1}', then the user, password: \"Required\"",
+            "Type '{note: \"} it's\"}', then the user, password: \"Required\"",
             // A `{` that prose names before a word with an apostrophe.
             "The UI says 'Press { if it isn't open, Password: \"Required\", then Save'.",
             "The UI says \"Press { if it isn't open, Password: 'Required', then Save\".",
@@ -5835,14 +6013,14 @@ mod tests {
             head(&edge, CUT_MARGIN + 200),
             (format!("{} ", "y".repeat(CUT_MARGIN + 190)).as_str(), true)
         );
-        // A page of a million assignments: only the start is read, so it
-        // takes no longer than one of ten thousand, past what is read too
-        // (masking it all took minutes).
-        let page = "password=hunter22 ".repeat(1_000_000);
-        let short = &page[..page.len() / 100];
-        assert!(short.len() > 2 * (CUT_MARGIN + 200));
-        let time = |page: &str| timed(|| mask_cut(page, 200)).1;
-        assert_keeps_pace("a long page", 2, || time(short), || time(&page));
+        // A page of many assignments: only its start goes to the detector,
+        // told by how much it was given, not by a clock (#752: two short
+        // runs of some 10 ms against another failed on a busy machine).
+        let page = "password=hunter22 ".repeat(10_000);
+        SCANNED.set(0);
+        mask_cut(&page, 200);
+        let read = SCANNED.get();
+        assert!((200..=CUT_MARGIN + 200).contains(&read), "{read}");
         let cut = mask_cut(&page, 200);
         assert!(!cut.contains("hunter22"), "{cut}");
         assert!(
@@ -6445,6 +6623,72 @@ mod tests {
         }
     }
 
+    /// #750: a word with `#`, `&` or `?` that names a secret as a whole
+    /// starts its line or its entry, as before #739; a `=` glued to its value
+    /// and `:=` assign as `=` does, after a prefix or not.
+    #[test]
+    fn assignments_with_spaces_of_a_whole_word_and_other_operators() {
+        let a = "[secret: a password or token assigned to a name]";
+        for (text, want) in [
+            (
+                "#db_password : \"riverstone\"",
+                format!("#db_password : \"{a}\""),
+            ),
+            (
+                "a&db_password : 'riverstone'",
+                format!("a&db_password : '{a}'"),
+            ),
+            (
+                "{x: 1, ?api_token : \"riverstone\"}",
+                format!("{{x: 1, ?api_token : \"{a}\"}}"),
+            ),
+            ("password =hunter22", format!("password ={a}")),
+            (
+                "config.py:12:password =hunter22",
+                format!("config.py:12:password ={a}"),
+            ),
+            ("password =\"riverstone\"", format!("password =\"{a}\"")),
+            ("password := \"riverstone\"", format!("password := \"{a}\"")),
+            (
+                "main.go:12:password := \"riverstone\"",
+                format!("main.go:12:password := \"{a}\""),
+            ),
+            ("token := hunter22", format!("token := {a}")),
+        ] {
+            assert_eq!(mask(text), want, "{text}");
+            assert!(scan(&want).is_empty(), "{want}: {:?}", scan(&want));
+        }
+        for text in [
+            "the a&db_password : \"expired\" field",
+            "if token ==abcd1234",
+            "token =~ hunter22",
+            "token =~hunter22",
+            "password => 'riverstone'",
+            "password =>hunter22",
+            "o token =metade",
+            "token := accessToken",
+            "token := req.Header.Get(\"X-Token\")",
+            "main.go:12:token := os.Getenv(\"TOKEN\")",
+            "password :=",
+        ] {
+            assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
+        }
+    }
+
+    /// #750: the `]` of a mask left open was looked for to the end of the
+    /// text at each one.
+    #[test]
+    fn many_masks_left_open_take_linear_time() {
+        for unit in ["password=[secret: ", "password = [secret: a "] {
+            assert_linear(unit, 40_000, |times| {
+                let text = unit.repeat(times);
+                let (found, took) = timed(|| scan(&text));
+                assert!(found.len() <= times, "{unit:?}");
+                took
+            });
+        }
+    }
+
     #[test]
     fn the_resource_of_an_arn_is_no_assignment() {
         // The review of 938d23b: an ARN names a secret, it does not hold it.
@@ -6457,6 +6701,13 @@ mod tests {
             "arn:aws:secretsmanager:us-east-1:123456789012:secret:db-a1B2c3:password::",
             "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:db-a1B2c3",
             "arn:aws:secretsmanager:<region>:123456789012:secret:db-a1B2c3",
+            // #742: placeholders with spaces and quotes, and after an escape.
+            "arn:aws:secretsmanager:${{ env.AWS_REGION }}:123456789012:secret:db-a1B2c3",
+            "arn:aws:secretsmanager:{{ region }}:{{ account }}:secret:db-a1B2c3",
+            "arn:aws:secretsmanager:{{ lookup('env', \"REGION\") }}:123456789012:secret:db-a1B2c3",
+            "arn:aws:secretsmanager:${self:custom.region, 'us-east-1'}:123456789012:secret:db-a1B2c3",
+            "arn:aws:secretsmanager:<your region>:<your account>:secret:db-a1B2c3",
+            r"see:\narn:aws:secretsmanager:us-east-1:123456789012:secret:db-a1B2c3",
         ] {
             assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
             assert!(refuse("the body", text).is_ok(), "{text}");
@@ -6469,6 +6720,10 @@ mod tests {
             "barn:a:b:c:d:secret:hunter2024",
             "a:b:c:d:e:secret:hunter2024",
             "arn:aws:s3:::x a:secret:hunter2024",
+            // A bracket that nothing opens, or opened on another line.
+            "arn:aws:x -> y:z:secret:hunter2024",
+            "arn:aws:{x\ny}:z:w:secret:hunter2024",
+            "arn:aws:x 'y':z:w:secret:hunter2024",
         ] {
             assert_eq!(scan(text).len(), 1, "{text}: {:?}", scan(text));
         }
